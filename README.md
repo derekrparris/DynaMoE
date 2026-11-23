@@ -136,15 +136,39 @@ Its context is 1,048,576 architectural positions; what you can actually use is w
 
 ### Inkling 2 Mini
 
-`thinkingmachines/Inkling-2-Mini` is a 24-layer decoder executed as a **fixed 48-visit loop** (layers 0-5 once, 6-17 three times, 18-23 once). Its runtime lives in `DynaMoE/DynaMoE/Inkling2/` (12 files), for the same reason DeepSeek's does: the generic loop assumes ordinary GQA, RoPE, one residual topology and per-layer KV, and none of that describes this graph. The weights are shared across loop passes while KV and the four convolution histories are per visit, so the executor state is 48 bundles: eight visits own a growing full-attention cache and forty are bounded chronological rings.
+`thinkingmachines/Inkling-2-Mini` is a 24-layer decoder executed as a **fixed 48-visit loop** (layers 0-5 once, 6-17 three times, 18-23 once). Its runtime lives in `DynaMoE/DynaMoE/Inkling2/` (22 files), for the same reason DeepSeek's does: the generic loop assumes ordinary GQA, RoPE, one residual topology and per-layer KV, and none of that describes this graph. The weights are shared across loop passes while KV and the four convolution histories are per visit, so the executor state is 48 bundles: eight visits own a growing full-attention cache and forty are bounded chronological rings.
 
 * **No RoPE.** Positions enter through a relative-distance bias bank (extent 1,024) plus a logarithmic query scale on full-attention layers, and every attention carries a learned sink.
 * **Block attention residuals** every six physical layers, plus **cross-pass message gates** that move state between loop passes through rank-64 controllers.
 * **2,304 hidden, 24 Q / 8 KV heads of 128, 128 routed experts top-8 with no shared expert, 201,024-row padded vocabulary, mixed NVFP4 (layers 0-19) / MXFP8 (20-23) experts**, ~20 GB of weights.
 
-The host graph is complete and runs the published checkpoint. The device graph runs the attention half, the MLP half and whole visits on the GPU, each compared stage by stage against the host; in the app's own turn path the same two-token turn measured **427-489 s on the host against 14.0-14.5 s on the device**. The checkpoint's own template is rendered for prompts and tools, and its call dialect (a model message naming the tool, an invoke marker, then JSON arguments) is parsed and canonicalized into the shared tool block.
+The host graph is complete and runs the published checkpoint, and it is the reference the device graph is measured against. The device graph runs a visit, a whole position and a batched prefill chunk on the GPU, each compared stage by stage against the host: in the app's own turn path the same two-token turn measured **427-489 s on the host against 14.0-14.5 s on the device**, a decoded position settles at **22.6-25.2 ms** once the sliding rings are full, and a prefill batches up to eight positions at a time (**1.07x** a per-position walk on an idle machine and **1.7-1.9x** on a contended one - the win is per-position overhead, so it grows with the machine's per-submission cost - plus **8.0-8.1%** off time-to-first-token in the app's own loop). The checkpoint's own template is rendered for prompts and tools, and its call dialect (a model message naming the tool, an invoke marker, then JSON arguments) is parsed and canonicalized into the shared tool block.
 
-What remains before it is finished: the vision tower is not wired into this family's turns (an attached image is refused by name), KV is FP32 host storage with FP8/INT8 planned, DSpark is not started, and the agent continuation is measured open - the first four ids agree with the reference and then drift into repetition, which is BF16 noise amplified over a long chain rather than a dialect bug, and re-measuring it needs the pinned reference environment rebuilt. The NVFP4 and MXFP8 activation quantizers are the two numerical rules still marked unverified in the family's conformance ledger.
+What it supports, and what it costs:
+
+* **Images.** The tower is built from the checkpoint's own vision tensors on the first image turn, one placeholder becomes one marker per 40-pixel cell, the span is priced *before* it is encoded (so an impossible prompt is refused rather than run), and the encoded span is cached per picture, so a picture kept in context is encoded once. The composer only offers the attachment button when the tower's weights are actually in the snapshot, and the local API accepts the same images on both protocols.
+* **Tool calls and agent turns.** An agent turn freezes on a complete call, the block is canonicalized into the shared parser, and a continuation after the result answers from that result (verified end to end on the published checkpoint: the call, the freeze, a 240 = 240 splice with 209 positions resumed, and an answer carrying the returned file's contents).
+* **A checkpoint it can identify, or a refusal.** The family's rules are read off one publication, so a turn
+  compares what is loaded against it first: the decoded config's structure, the tensor catalog's
+  name/dtype/shape mapping, and the digests of the tokenizer and template (the two files whose bytes change
+  answers without changing a weight). A republished `config.json` with the same meaning is reported, not
+  refused; a moved graph or tokenizer is refused by name instead of answering out of a graph nobody checked.
+  The identity is content rather than a revision id, because two hub revisions of this model are the same
+  bytes here - a directory-keyed check would have refused the one `main` names.
+* **KV in FP32 or INT8**, chosen in Settings per turn. INT8 is one signed byte plus an FP16 scale per KV head and token, read directly by the device attention - and it is the *cheaper* form at depth, not the cheaper-but-slower one: on a 32,768-position walk INT8 runs **1763 s (56.6 ms per position) against FP32's 1832 s (59.8-60.2)**, at a quarter of the KV bytes, with the same greedy token. Both forms batch their prefill.
+
+Closed by decision: **DSpark** (the checkpoint's draft head) is not wired and will not be. Phase 8's gate
+requires widths 2-8 to beat ordinary decode after every cost, and the deciding numbers come from the
+sibling DeepSeek port that did build its drafter: 31% of its drafts accepted against a bar of about 47%,
+and a narrow verify that costs 0.83-0.89x a walk per position. Nothing was measured for this family, and
+a decoded position here settles at 22.6-25.2 ms, which is the faster side of that ledger.
+
+Still open, named rather than implied, and both reference-bound (they need the reference environment this
+machine no longer has): the NVFP4 and MXFP8 **activation quantizers** are the two numerical rules the
+family's conformance ledger still marks unverified, and the load log now names them (it previously
+claimed to and did not); and the FP32 reference comparison has one unexplained early-position step,
+where positions 0-3 agree about 30x better than every row after them - a fidelity item that does not
+change the answer.
 
 ---
 
@@ -255,7 +279,7 @@ flowchart TD
 ```text
 DynaMoE/
 ├── DynaMoE/                         # The Xcode project folder
-│   ├── ComputeShaders.metal         # Every MSL kernel (~14k lines): Q4/Q8 affine, SwiGLU,
+│   ├── ComputeShaders.metal         # Every MSL kernel (~17.8k lines): Q4/Q8 affine, SwiGLU,
 │   │                                #   MXFP8/FP8, DeltaNet, GQA, tree verify, cosine, and
 │   │                                #   the self-contained dsv41_* / inkling_* families
 │   ├── DynaMoE.xcodeproj/            # Project, with file-system-synchronized source groups
@@ -310,9 +334,9 @@ DynaMoE/
 │   │   ├── InferenceEngine.swift    # GPU pipeline abstractions, tensor metadata and sampler
 │   │   ├── DiagLog.swift            # os.Logger facade (subsystem DRP.DynaMoE)
 │   │   ├── DeepSeekV41/             # 33 files: the DeepSeek-V4.1 runtime (see Model Families)
-│   │   ├── Inkling2/               # 12 files: the Inkling 2 runtime (see Model Families)
+│   │   ├── Inkling2/               # 22 files: the Inkling 2 runtime (see Model Families)
 │   │   └── Subagents/              # 19 files: scheduler, run store, backends, inspector, approvals
-│   ├── DynaMoETests/               # 86 XCTest files: pure logic plus opt-in model-bound cases
+│   ├── DynaMoETests/               # 102 XCTest files: pure logic plus opt-in model-bound cases
 │   └── DynaMoEUITests/              # UI tests
 ├── GeneratedFFI/                   # Auto-generated Swift UniFFI bindings
 │   ├── dynamoe_core.swift           # High-level Swift wrapper around the Rust engine
@@ -590,7 +614,7 @@ A slash command cannot carry images: the composer refuses the send and keeps the
 
 Attachments live beside the conversation files in `~/Library/Application Support/DynaMoE/sessions/assets/<session>/`, never inside the session JSON (base64 there would rewrite megabytes on every streaming save). Deleting a conversation, auto-deletion, and the orphan pass all remove their images.
 
-For local weights, image input is a property of the checkpoint rather than a switch: a family whose snapshot ships an image tower (DeepSeek-V4.1-Flash-1017 today) takes pictures in the chat window and over the local inference server; every other local family and the Apple on-device model are text-only, so attaching an image to one is refused with a notice rather than dropped, and a historical image renders a metadata-only notice in the local prompt. The local inference server answers a non-text content part with `400` and `"code": "unsupported_content"` when the loaded checkpoint publishes no tower, instead of stripping it.
+For local weights, image input is a property of the checkpoint rather than a switch: a family whose snapshot ships an image tower (DeepSeek-V4.1-Flash-1017 and Inkling-2-Mini today) takes pictures in the chat window and over the local inference server; every other local family and the Apple on-device model are text-only, so attaching an image to one is refused with a notice rather than dropped, and a historical image renders a metadata-only notice in the local prompt. The local inference server answers a non-text content part with `400` and `"code": "unsupported_content"` when the loaded checkpoint publishes no tower, instead of stripping it.
 
 ### Troubleshooting
 
