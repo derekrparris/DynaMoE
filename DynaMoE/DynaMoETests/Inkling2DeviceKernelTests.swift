@@ -4718,6 +4718,135 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         )
     }
 
+    // MARK: The two BF16 projection forms
+
+    /// `bf16_gemv` and `bf16_gemv_rows` must compute the same dot product.
+    ///
+    /// They are one piece of arithmetic with the reduction in a different place:
+    /// one thread walks a whole output row, or 128 lanes walk it and `simd_sum`.
+    /// Slice 42 turned the choice into a rule (`Inkling2MetalForward.gemvForm`),
+    /// so the two must agree to float rounding or the rule is choosing between
+    /// two different models. The reference is the host's own double-precision
+    /// dot product, not the other GPU form: two forms agreeing with each other
+    /// while both truncate the same column is the failure this shape of test is
+    /// for.
+    ///
+    /// `encodeProjection` is the production binding, called here rather than
+    /// re-implemented. A test with its own copy of the bindings would let the two
+    /// drift, and the binding is what is under test.
+    ///
+    /// The shapes are the published beds AND two deliberately awkward ones: an
+    /// odd row count and a column count that is not a multiple of four, so the
+    /// remainder loop and the last threadgroup's bounds run rather than being
+    /// assumed.
+    func testTheTwoProjectionFormsComputeTheSameDotProduct() throws {
+        let (device, library, queue) = try environment()
+        var pipelines: [Inkling2MetalForward.GemvForm: MTLComputePipelineState] = [:]
+        for form in Inkling2MetalForward.GemvForm.allCases {
+            let function = try XCTUnwrap(
+                library.makeFunction(name: form.kernelName),
+                "the shader library has no kernel '\(form.kernelName)'"
+            )
+            pipelines[form] = try device.makeComputePipelineState(function: function)
+        }
+        // (rows, columns, positions): the three published projection beds, the
+        // (rows, columns, positions): the three published projection beds, the
+        // router's narrow bed, and three ragged shapes -- two at one position and
+        // one at a full block of eight, because `bf16_gemv_rows8`'s remainder loop
+        // reads every position's row and a wrong row stride is invisible at one.
+        let shapes: [(rows: Int, columns: Int, positions: Int)] = [
+            (3_072, 2_304, 1), (1_024, 2_304, 1), (2_304, 3_072, 1), (128, 2_304, 1),
+            (129, 258, 1), (17, 30, 1), (129, 258, 8)
+        ]
+        for shape in shapes {
+            let (rows, columns, positions) = shape
+            // A weight with both signs and a wide exponent spread, truncated to
+            // BF16 the way the kernel reads it back. ONE matrix: the positions
+            // share it and vary only their input row, which is what the walk and
+            // the block path both bind.
+            var weightBits = [UInt16](repeating: 0, count: rows * columns)
+            for index in 0..<weightBits.count {
+                let mixed = (index &* 37 &+ 11) % 61
+                let sign: Float = index % 7 == 0 ? -1 : 1
+                let value = sign * (Float(mixed) + 0.5) / 32
+                weightBits[index] = UInt16(truncatingIfNeeded: value.bitPattern >> 16)
+            }
+            var input = [Float](repeating: 0, count: columns * positions)
+            for index in 0..<input.count {
+                let mixed = (index &* 23 &+ 5) % 47
+                input[index] = (Float(mixed) + 0.25) / 16 * (index % 5 == 0 ? -1 : 1)
+            }
+            let weightBuffer = try XCTUnwrap(
+                weightBits.withUnsafeBytes { bytes in
+                    device.makeBuffer(
+                        bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared
+                    )
+                }
+            )
+            let inputBuffer = try XCTUnwrap(
+                input.withUnsafeBytes { bytes in
+                    device.makeBuffer(
+                        bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared
+                    )
+                }
+            )
+            // The host's own double-precision dot product.
+            var reference = [Double](repeating: 0, count: rows * positions)
+            for token in 0..<positions {
+                for row in 0..<rows {
+                    var total = 0.0
+                    for column in 0..<columns {
+                        let bits = UInt32(weightBits[row * columns + column]) << 16
+                        total += Double(Float(bitPattern: bits)) * Double(input[token * columns + column])
+                    }
+                    reference[token * rows + row] = total
+                }
+            }
+            for form in Inkling2MetalForward.GemvForm.allCases {
+                let outputBuffer = try XCTUnwrap(
+                    device.makeBuffer(
+                        length: rows * positions * MemoryLayout<Float>.stride,
+                        options: .storageModeShared
+                    )
+                )
+                let arena = Inkling2ScalarArena(device: device)
+                defer { arena.clear() }
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                Inkling2MetalForward.encodeProjection(
+                    encoder, pipeline: try XCTUnwrap(pipelines[form]),
+                    weight: weightBuffer, weightOffset: 0,
+                    input: inputBuffer, inputOffset: 0,
+                    output: outputBuffer, outputOffset: 0,
+                    rows: rows, columns: columns, positions: positions,
+                    form: form, arena: arena
+                )
+                encoder.endEncoding()
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                if let error = commandBuffer.error { throw error }
+                let actual = outputBuffer.contents().bindMemory(
+                    to: Float.self, capacity: rows * positions
+                )
+                var worst = 0.0
+                for index in 0..<(rows * positions) {
+                    let expected = reference[index]
+                    let scale = max(abs(expected), 1e-6)
+                    worst = max(worst, abs(Double(actual[index]) - expected) / scale)
+                }
+                print(
+                    "\u{1F50E} [inkling2 gemv] \(form.rawValue) \(rows)x\(columns)x\(positions): "
+                        + String(format: "worst %.2e relative", worst)
+                )
+                // 1e-5: 3,072 products of order 10 summed in float accumulate a
+                // few 1e-7 relative, and the two forms reorder them.
+                XCTAssertLessThanOrEqual(
+                    worst, 1e-5, "\(form.rawValue) at \(rows)x\(columns)x\(positions)"
+                )
+            }
+        }
+    }
+
     // MARK: Where a past-the-window position spends its time
 
     /// `testAWalkPastTheWindowRollsTheRingAndKeepsEveryRowInOrder` measures the
@@ -4833,6 +4962,22 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // changes, so the walk prints the line the install already composed
         // rather than leaving the reader to infer it from the counters.
         print("\u{1F50E} [inkling2 where] arena: " + arenaLine)
+
+        // Slice 42's in-place arm: which BF16 projection form the walk
+        // dispatches. `gemvForm` answers `wideGrid` for a decode step, and the
+        // isolated A/B prices it at 3.0-11.2x a shape -- but an isolated probe is
+        // not an in-place walk, so the form is a variable a run can hold still.
+        // A file rather than a `defaults` key for the reason the capacity arm
+        // records: the test bundle's domain is the runner's own.
+        let formArm = "/tmp/dynamoe_inkling2_gemv_form"
+        if let raw = try? String(contentsOfFile: formArm, encoding: .utf8),
+           let form = Inkling2MetalForward.GemvForm(
+               rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines)
+           ) {
+            executor.gemvFormOverride = form
+            print("\u{1F50E} [inkling2 where] projection form arm: \(form.rawValue) from \(formArm)")
+        }
+        defer { executor.gemvFormOverride = nil }
 
         // Slice 36: the routing the walk actually asks the arenas for, recorded
         // so the eviction policy can be priced on it offline. Armed separately
@@ -4997,6 +5142,380 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             Double(tail) / Double(max(1, executor.visitProfile.visits)) / 1_000_000,
             splitPosition / Double(forward.sequence.visits.count) / 2,
             "the profile's attention tail must be at least the attention kernel it bills"
+        )
+    }
+
+    // MARK: What the attention family is made of
+
+    /// Slice 41 left the position at 109.2 ms and named the attention FAMILY the
+    /// largest block at 54.2 ms (49.6%), but that figure is three stage WALLS --
+    /// `attentionFront` 0.43, `attentionState` 0.19 and `attentionTail` 0.51 a
+    /// visit -- and a wall is encode + drain + host. Only `device` inside the
+    /// drain is arithmetic, and inside that window five projections and a
+    /// hand-written kernel sit side by side. So the wall cannot say whether the
+    /// next lever is a kernel, a submission or a copy, and this case prices the
+    /// PIECES instead of arguing about the sum.
+    ///
+    /// Two measurements in one process:
+    ///
+    ///  * a short walk with the profile armed on EVERY position, so each stage's
+    ///    device window is measured at the row count the pieces are timed at;
+    ///  * every dispatch those two committing buffers encode, timed in place on
+    ///    the real executor and the checkpoint's own weights -- with the five
+    ///    projections in BOTH BF16 forms, rotated round by round, because the
+    ///    arm that runs first on an idle GPU wins on clock ramp alone
+    ///    (`Benchmarks/PERF_FINDINGS.md`, "DSV4.1 #53").
+    ///
+    /// The projections are the point. Slice 41's arithmetic leaves them at
+    /// 107-177 GB/s against the 358 the head was measured at on this same
+    /// machine, so either the one-thread-per-row form is the defect or the
+    /// windows are mostly something else.
+    ///
+    /// Opt-in: 48 positions plus ~40 s of piece timing.
+    /// `touch /tmp/dynamoe_inkling2_attention_attribution` to run it.
+    func testWhatTheAttentionFamilysTimeIsMadeOfOnThePublishedCheckpoint() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_attention_attribution"),
+            "opt-in: touch /tmp/dynamoe_inkling2_attention_attribution (the attention piece table)"
+        )
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let summary = try inkling2MetalReadySummary(try engine.getSummary())
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+
+        // A short walk: the pieces below are timed on real weights and real
+        // visit states, and every stage's window is at the walk's row count.
+        let positions = 48
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+            executor.gemvFormOverride = nil
+        }
+        forward.visitRunner = { layer, pass, hidden, blockStates, messages, position in
+            executor.recordsVisitTiming = true
+            return try executor.runVisit(
+                layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
+                messages: messages, position: position, workspace: workspace
+            )
+        }
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+        let began = DispatchTime.now().uptimeNanoseconds
+        for (position, id) in ids.enumerated() {
+            _ = try forward.forwardToken(token: UInt32(id), position: position)
+        }
+        let seconds = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e9
+        executor.recordsVisitTiming = false
+        let visits = forward.sequence.visits
+        let profiles = executor.visitProfile
+        let visitCount = max(1, profiles.visits)
+        print(
+            String(
+                format: "\u{1F50E} [inkling2 attribution] %d positions in %.1f s = "
+                    + "%.1f ms/position, %d visit(s) profiled",
+                positions, seconds, seconds * 1_000 / Double(positions), profiles.visits
+            )
+        )
+        print("\u{1F50E} [inkling2 attribution] " + profiles.describe(label: "piece table"))
+        print("\u{1F50E} [inkling2 attribution] " + profiles.describeTiming(label: "piece table"))
+
+        let heads = config.numAttentionHeads
+        let kvHeads = config.numKeyValueHeads
+        let headDim = config.headDim
+        let hidden = config.hiddenSize
+        // The dynamic convolution taps exist only on a global layer, so the
+        // convolution arms must read one; a local layer would ask the weight
+        // source for a tensor this checkpoint does not publish.
+        let fullLayer = (0..<config.numHiddenLayers).first { !config.isLocalLayer($0) } ?? 0
+        let windowedVisit = visits.first { !$0.isFullAttention }
+        let attentionVisit = windowedVisit ?? visits[0]
+        let attentionRows = try workspace.stage(attentionVisit)
+
+        // One dispatch, in place, on its own command buffer. The GPU window is
+        // the measurement; a host encode that happens to be expensive does not
+        // reach it, and the first round is discarded.
+        func timed(
+            rounds: Int = 5,
+            _ encode: (MTLComputeCommandEncoder, Inkling2ScalarArena) throws -> Void
+        ) throws -> Double {
+            var best = Double.greatestFiniteMagnitude
+            for round in 0..<rounds {
+                let arena = Inkling2ScalarArena(device: device)
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                // A dispatch that throws must still end its encoder: Metal asserts
+                // on release, and that assertion is a process abort rather than an
+                // error a caller can read (the same rule `runVisit` follows).
+                var ended = false
+                defer {
+                    if !ended { encoder.endEncoding() }
+                    arena.clear()
+                }
+                try encode(encoder, arena)
+                encoder.endEncoding()
+                ended = true
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                if let error = commandBuffer.error { throw error }
+                let gpu = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1_000
+                if round > 0, gpu > 0 { best = min(best, gpu) }
+            }
+            return best
+        }
+
+        // MARK: The projections, in both forms
+        struct Projection {
+            let name: String
+            let role: Inkling2TensorRole
+            let rows: Int
+            let columns: Int
+            let input: MTLBuffer
+            let output: MTLBuffer
+        }
+        let projections = [
+            Projection(name: "attn.wq_du", role: .attnWqDu, rows: heads * headDim,
+                       columns: hidden, input: workspace.queryInput, output: workspace.query),
+            Projection(name: "attn.wk_dv", role: .attnWkDv, rows: kvHeads * headDim,
+                       columns: hidden, input: workspace.keyInput, output: workspace.key),
+            Projection(name: "attn.wv_dv", role: .attnWvDv, rows: kvHeads * headDim,
+                       columns: hidden, input: workspace.valueInput, output: workspace.value),
+            Projection(name: "attn.gate_attn", role: .attnGate, rows: heads * headDim,
+                       columns: hidden, input: workspace.queryInput, output: workspace.gate),
+            Projection(name: "attn.wo_ud", role: .attnWoUd, rows: hidden,
+                       columns: heads * headDim, input: workspace.attentionOutput,
+                       output: workspace.projectionOutput),
+            // The router's projection is the sixth `gemv` caller in a walk, and
+            // the only one in `mlpFront`. Its bed is 128 rows, which is small
+            // enough that the wide grid's 128 threadgroups might not pay.
+            Projection(name: "router.weight", role: .routerWeight,
+                       rows: config.numRoutedExperts, columns: hidden,
+                       input: workspace.attentionInput, output: workspace.routerScores)
+        ]
+        var cheapest: [String: Double] = [:]
+        var shipped: [String: Double] = [:]
+        for projection in projections {
+            let (weightBuffer, weightOffset) = try deviceWeights.tensor(
+                projection.role, layer: fullLayer
+            )
+            let forms: [Inkling2MetalForward.GemvForm] = [.rowThread, .wideGrid]
+            var totals: [Inkling2MetalForward.GemvForm: Double] = [:]
+            // Warm every pipeline and the clock once, then rotate so the arm
+            // that runs first cannot win on the ramp.
+            for form in forms {
+                executor.gemvFormOverride = form
+                _ = try timed(rounds: 2) { encoder, arena in
+                    try executor.gemv(
+                        encoder: encoder, weight: weightBuffer, weightOffset: weightOffset,
+                        input: projection.input, inputOffset: 0,
+                        output: projection.output, outputOffset: 0,
+                        rows: projection.rows, columns: projection.columns,
+                        positions: 1, arena: arena
+                    )
+                }
+            }
+            for round in 0..<6 {
+                for offset in 0..<forms.count {
+                    let form = forms[(offset + round) % forms.count]
+                    executor.gemvFormOverride = form
+                    let ms = try timed(rounds: 2) { encoder, arena in
+                        try executor.gemm(
+                            encoder: encoder, role: projection.role, layer: fullLayer,
+                            input: projection.input, inputOffset: 0,
+                            output: projection.output, outputOffset: 0,
+                            rows: projection.rows, columns: projection.columns,
+                            arena: arena
+                        )
+                    }
+                    if round > 0 { totals[form, default: 0] += ms }
+                }
+            }
+            executor.gemvFormOverride = nil
+            let weightBytes = Double(projection.rows * projection.columns * 2)
+            let rowThread = (totals[.rowThread] ?? 0) / 5
+            let wideGrid = (totals[.wideGrid] ?? 0) / 5
+            cheapest[projection.name] = min(rowThread, wideGrid)
+            // The walk's own window was measured with the form the RULE gives,
+            // so the piece table must use that form for its own comparison. The
+            // two sums are reported side by side rather than one being asserted
+            // against a window it was not measured in.
+            shipped[projection.name] = Inkling2MetalForward.gemvForm(
+                rows: projection.rows, columns: projection.columns, positions: 1
+            ) == .wideGrid ? wideGrid : rowThread
+            print(String(
+                format: "\u{1F50E} [inkling2 attribution] %@ %dx%d: rowThread %.4f ms "
+                    + "(%.0f GB/s), wideGrid %.4f ms (%.0f GB/s), %.2fx",
+                projection.name, projection.rows, projection.columns,
+                rowThread, weightBytes / 1e6 / rowThread,
+                wideGrid, weightBytes / 1e6 / wideGrid,
+                rowThread > 0 ? rowThread / wideGrid : 0
+            ))
+        }
+
+        // MARK: Everything else in the two committing buffers
+        let qScale = try deviceWeights.tensor(.attnQL2ClipScale, layer: fullLayer)
+        let tau = Inkling2Math.logScale(
+            position: positions - 1, alpha: config.logScalingAlpha, floor: config.logScalingNFloor
+        )
+        let qClip = try timed { encoder, arena in
+            try executor.l2Clip(
+                encoder: encoder, vector: workspace.query, vectorOffset: 0,
+                scale: qScale.0, scaleOffset: Int(qScale.1),
+                headDim: headDim, heads: heads, threshold: config.qkL2ClipThreshold,
+                tau: tau, arena: arena
+            )
+        }
+        let kClip = try timed { encoder, arena in
+            try executor.l2ClipPlain(
+                encoder: encoder, vector: workspace.convolvedKey,
+                headDim: headDim, heads: kvHeads, threshold: config.qkL2ClipThreshold,
+                arena: arena
+            )
+        }
+        let valueNorm = try timed { encoder, arena in
+            try executor.headNorm(
+                encoder: encoder, vector: workspace.convolvedValue,
+                headDim: headDim, heads: kvHeads, arena: arena
+            )
+        }
+        let gateMultiply = try timed { encoder, arena in
+            try executor.gateMultiply(
+                encoder: encoder, output: workspace.attentionOutput,
+                gate: workspace.gate, count: heads * headDim, arena: arena
+            )
+        }
+        let dynamicInput = [Float](repeating: 1, count: hidden)
+        var convolutions: [Double] = []
+        for (index, values) in [(0, workspace.key), (1, workspace.value)] {
+            let output = index == 0 ? workspace.convolvedKey : workspace.convolvedValue
+            convolutions.append(try timed { encoder, arena in
+                try executor.convolve(
+                    encoder: encoder, state: attentionVisit, index: index,
+                    values: values, valuesCount: kvHeads * headDim,
+                    dynamicInput: dynamicInput, layer: fullLayer, isFull: true,
+                    headDim: headDim, output: output, arena: arena
+                )
+            })
+        }
+        let attention = try timed { encoder, arena in
+            try executor.attention(
+                encoder: encoder, workspace: workspace, state: attentionVisit,
+                rows: attentionRows, position: positions - 1,
+                relative: workspace.relativeStates, bank: workspace.bank,
+                sink: workspace.sinkLogits, output: workspace.attentionOutput, arena: arena
+            )
+        }
+        let postAttention = try timed { encoder, arena in
+            try executor.encodePostAttentionConvolution(
+                encoder: encoder, state: attentionVisit,
+                values: workspace.projectionOutput, valuesCount: hidden,
+                dynamicInput: [], layer: fullLayer, output: workspace.hidden, arena: arena
+            )
+        }
+        let convolveK = convolutions.first ?? 0
+        let convolveV = convolutions.count > 1 ? convolutions[1] : 0
+
+        let frontPieces = (shipped["attn.wq_du"] ?? 0) + qClip
+            + (shipped["attn.wk_dv"] ?? 0) + convolveK + kClip
+            + (shipped["attn.wv_dv"] ?? 0) + convolveV + valueNorm
+        let tailPieces = (shipped["attn.gate_attn"] ?? 0) + gateMultiply
+            + (shipped["attn.wo_ud"] ?? 0) + postAttention
+        let frontPiecesCheapest = (cheapest["attn.wq_du"] ?? 0) + qClip
+            + (cheapest["attn.wk_dv"] ?? 0) + convolveK + kClip
+            + (cheapest["attn.wv_dv"] ?? 0) + convolveV + valueNorm
+        let tailPiecesCheapest = (cheapest["attn.gate_attn"] ?? 0) + gateMultiply
+            + (cheapest["attn.wo_ud"] ?? 0) + postAttention
+        let frontWindow = Double(profiles.timing(.attentionFront).deviceNanoseconds)
+            / Double(visitCount) / 1_000_000
+        let tailWindow = Double(profiles.timing(.attentionTail).deviceNanoseconds)
+            / Double(visitCount) / 1_000_000
+        let allShipped = shipped.values.reduce(0, +)
+        let allCheapest = cheapest.values.reduce(0, +)
+
+        print(String(
+            format: "\u{1F50E} [inkling2 attribution] front pieces %.4f ms against its window "
+                + "%.4f ms (%.0f%%); best form %.4f; qClip %.4f ks %.4f kClip %.4f vNorm %.4f",
+            frontPieces, frontWindow,
+            100 * frontPieces / max(frontWindow, 1e-9), frontPiecesCheapest,
+            qClip, convolveK, kClip, valueNorm
+        ))
+        print(String(
+            format: "\u{1F50E} [inkling2 attribution] tail pieces %.4f ms against its window "
+                + "%.4f ms (%.0f%%); best form %.4f; attention %.4f at %d rows, gateMul %.4f, "
+                + "postConv %.4f",
+            tailPieces + attention, tailWindow,
+            100 * (tailPieces + attention) / max(tailWindow, 1e-9), tailPiecesCheapest + attention,
+            attention, attentionRows, gateMultiply, postAttention
+        ))
+        print(String(
+            format: "\u{1F50E} [inkling2 attribution] the %d projections a walk dispatches are "
+                + "%.4f ms/visit as shipped, %.4f on the best form -- %.1f ms/position of %.1f, "
+                + "i.e. %.1f%%",
+            projections.count, allShipped, allCheapest,
+            (allShipped - allCheapest) * Double(visits.count),
+            seconds * 1_000 / Double(positions),
+            100 * (allShipped - allCheapest) * Double(visits.count)
+                / (seconds * 1_000 / Double(positions))
+        ))
+
+        // Non-degeneracy, and the enumeration check: the pieces cannot exceed
+        // the window they are inside, and a piece that stopped being encoded
+        // would leave the sum far below it. Both bounds are loose because the
+        // profile averages visits while `timed` takes the best window.
+        XCTAssertGreaterThan(attention, 0, "the attention kernel must bill")
+        XCTAssertGreaterThan(allShipped, 0, "the projections must bill")
+        XCTAssertLessThan(
+            frontPieces, frontWindow * 1.5,
+            "the front's pieces cannot cost more than the buffer they ride"
+        )
+        XCTAssertGreaterThan(
+            frontPieces, frontWindow * 0.5,
+            "a front dispatch is missing from the piece table"
+        )
+        XCTAssertLessThan(
+            tailPieces + attention, tailWindow * 1.5,
+            "the tail's pieces cannot cost more than the buffer they ride"
+        )
+        XCTAssertGreaterThan(
+            tailPieces + attention, tailWindow * 0.5,
+            "a tail dispatch is missing from the piece table"
         )
     }
 
