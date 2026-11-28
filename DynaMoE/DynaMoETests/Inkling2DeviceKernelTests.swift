@@ -4847,6 +4847,127 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
     }
 
+    // MARK: The scalar argument path
+
+    /// What a dispatch's `constant` arguments cost to bind, with and without a
+    /// whole `MTLBuffer` per argument.
+    ///
+    /// Every scalar the mixture's kernels take was bound through
+    /// `Inkling2ScalarArena.make`, i.e. as a `MTLBuffer` created to carry four or
+    /// eight bytes and dropped once the command buffer retired. A routed expert
+    /// binds 23 of them (nine for each projection, three for the SwiGLU, two for
+    /// the fold) and a visit routes eight, so the mixture encodes 184
+    /// allocations before it commits anything -- against slice 42's measurement
+    /// of 0.22 ms for that encode, the second-largest single number in a
+    /// position.
+    ///
+    /// This prices the mechanism on its own, with no checkpoint and no kernel
+    /// arithmetic to hide behind: the same 184 scalar binds, one way and then the
+    /// other, onto a live encoder. The arms are interleaved inside each round and
+    /// round one is discarded, because a first-timed arm reads slow for being
+    /// first and that artefact has already been recorded twice in this loop.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_bind_cost`.
+    func testWhatABufferPerScalarArgumentCostsToEncode() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_bind_cost"),
+            "opt-in: touch /tmp/dynamoe_inkling2_bind_cost"
+        )
+        let (device, library, queue) = try environment()
+        let function = try XCTUnwrap(
+            library.makeFunction(name: "inkling_weighted_accumulate_f32")
+        )
+        let pipeline = try device.makeComputePipelineState(function: function)
+        let width = 2_304
+        let accumulator = try XCTUnwrap(
+            device.makeBuffer(length: width * 4, options: .storageModeShared)
+        )
+        let source = try XCTUnwrap(
+            device.makeBuffer(length: width * 4, options: .storageModeShared)
+        )
+        // 23 binds a routed expert's four dispatches, eight experts a visit.
+        let binds = 8 * 23
+
+        enum Arm: String, CaseIterable {
+            case bufferPerScalar
+            case inlineBytes
+        }
+
+        /// One real dispatch behind the binds, encoded and waited on: an encoder
+        /// whose command buffer never runs is not the path the walk pays for, and
+        /// the buffers have to stay alive until it has.
+        func encode(_ arm: Arm) throws -> (encode: Double, drain: Double) {
+            let arena = Inkling2ScalarArena(device: device)
+            defer { arena.clear() }
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            var weight: Float = 1
+            let began = DispatchTime.now().uptimeNanoseconds
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(accumulator, offset: 0, index: 0)
+            encoder.setBuffer(source, offset: 0, index: 1)
+            encoder.setBytes(&weight, length: MemoryLayout<Float>.stride, index: 2)
+            switch arm {
+            case .bufferPerScalar:
+                for _ in 0..<binds {
+                    encoder.setBuffer(arena.make(UInt32(width)), offset: 0, index: 3)
+                }
+            case .inlineBytes:
+                for _ in 0..<binds {
+                    var count = UInt32(width)
+                    encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 3)
+                }
+            }
+            encoder.endEncoding()
+            let encoded = DispatchTime.now().uptimeNanoseconds
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            let drained = DispatchTime.now().uptimeNanoseconds
+            return (
+                Double(encoded - began) / 1e6,
+                Double(drained - encoded) / 1e6
+            )
+        }
+
+        let rounds = 5
+        var samples: [Arm: [(encode: Double, drain: Double)]] = [:]
+        for round in 0..<rounds {
+            for arm in (round % 2 == 0 ? Arm.allCases : Arm.allCases.reversed()) {
+                samples[arm, default: []].append(try encode(arm))
+            }
+        }
+        for arm in Arm.allCases {
+            let measured = Array(samples[arm]!.dropFirst())
+            let encode = measured.map(\.encode).reduce(0, +) / Double(measured.count)
+            let drain = measured.map(\.drain).reduce(0, +) / Double(measured.count)
+            print(
+                "\u{1F50E} [inkling2 bind] \(arm.rawValue): encode "
+                    + String(format: "%.4f ms", encode)
+                    + String(format: " for %d binds = %.3f us each", binds,
+                             encode * 1_000 / Double(binds))
+                    + String(format: ", drain %.4f ms", drain)
+            )
+        }
+        let perBuffer = Array(samples[.bufferPerScalar]!.dropFirst())
+            .map(\.encode).reduce(0, +) / Double(rounds - 1)
+        let inline = Array(samples[.inlineBytes]!.dropFirst())
+            .map(\.encode).reduce(0, +) / Double(rounds - 1)
+        print(
+            "\u{1F50E} [inkling2 bind] a mixture's encode: "
+                + String(format: "%.4f -> %.4f ms per visit (%.2fx)", perBuffer, inline,
+                         inline > 0 ? perBuffer / inline : 0)
+        )
+        // The direction is the assertion and the ratio is the result: if the
+        // allocation were never the cost, the inline arm would not be the faster
+        // one and this fails. The size of the win is printed, and is measured
+        // in place by the walk's `/tmp/dynamoe_inkling2_bind_form` arm.
+        XCTAssertLessThan(
+            inline, perBuffer,
+            "binding a scalar inline must be cheaper than allocating a buffer for it"
+        )
+    }
+
     // MARK: Where a past-the-window position spends its time
 
     /// `testAWalkPastTheWindowRollsTheRingAndKeepsEveryRowInOrder` measures the
@@ -4978,6 +5099,17 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             print("\u{1F50E} [inkling2 where] projection form arm: \(form.rawValue) from \(formArm)")
         }
         defer { executor.gemvFormOverride = nil }
+
+        // Slice 43's in-place arm: how a dispatch's scalars travel. "buffer" is
+        // the pre-slice-43 path -- one `MTLBuffer` per `constant` argument -- and
+        // "inline" (the default) is `setBytes`. Same call sites, same
+        // dispatches, so the delta IS the allocation.
+        let bindArm = "/tmp/dynamoe_inkling2_bind_form"
+        if let raw = try? String(contentsOfFile: bindArm, encoding: .utf8),
+           raw.trimmingCharacters(in: .whitespacesAndNewlines) == "buffer" {
+            executor.bindsScalarsThroughBuffers = true
+            print("\u{1F50E} [inkling2 where] scalar bind arm: buffer from \(bindArm)")
+        }
 
         // Slice 36: the routing the walk actually asks the arenas for, recorded
         // so the eviction policy can be priced on it offline. Armed separately
