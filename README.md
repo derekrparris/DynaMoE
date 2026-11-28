@@ -49,15 +49,15 @@ On macOS 26 or later with Apple Intelligence enabled, Apple's built-in **on-devi
 
 **The following models have been tested and should run well locally in DynaMoE:**
 
-* **deepseek-ai/DeepSeek-V4.1-Flash-1017** Deepseek is here and it's spectacular!
-* **Nanbeige/Nanbeige4.3-33B**
+* **deepseek-ai/DeepSeek-V4.1-Flash-1017** - a ~475 GB, 48-shard sparse MoE with compressed attention, Engram n-gram memory, a vision tower and a draft block, served by its own runtime. See DeepSeek-V4.1-Flash below.
+* **Nanbeige/Nanbeige4.3-33B** - a 33B dense LlamaForCausalLM (66 GB BF16, 52 layers of 7168 hidden, 56/8 query/key-value heads, native 524,288-token context) tuned for agentic tool use. It needs a large-Unified-Memory Mac to hold in Full RAM; on a smaller machine raise the KV cache to FP8 before driving it past ~100k tokens. Its Quantize to Q4 / Q8 action (Models → ⋯) rewrites the weights into one contiguous quantized blob next to the snapshot: 66 GB becomes ~34 GB at Q8 and ~22 GB at Q4, which is what decode throughput tracks, and a Q4 repack of the published checkpoint still answers its published turn, with the same opening tokens as the full-precision run. DynaMoE renders its own chat template (<|im_start|> framing, a  thinking channel, <tool_response> tool turns) and its qwen3_coder XML tool calls. Its checkpoint declares model_type: llama, so the app identifies it from the checkpoint's shape (a 166,912-row vocabulary) rather than from its name.
+* **thinkingmachines/Inkling-2-Mini** - a 24-layer decoder executed as a fixed 48-visit loop with relative-position attention, block attention residuals and mixed NVFP4/MXFP8 experts (~20 GB on disk, 128 experts top-8, 1M architectural context). See Inkling 2 Mini below.
 * **google/gemma-4-26B-A4B**
 * **ornith-ai/Ornith-1.5-35B-A3B**
 * **inclusionAI/Ling-3.0-tiny**
 * **Qwen/Qwen3.8-Flash-Next and Qwen/Qwen3.8-Flash-Next-FP8**
-* **XHToken/Spark-X2.5-4B** - a note on Spark - it uses an interesting hybrid attention architecture with one full attention layer and three sliding-window attention layers. Prefill takes a LONG time on my M1 Pro Macbook, but it has a native 1 million token context. So if you're willing to run it on some interesting longer horizon tasks during downtime, results can be interesting. Fun small model to play with.
-* **Nanbeige/Nanbeige4.3-33B** - a 33B dense `LlamaForCausalLM` (66 GB BF16, 52 layers of 7168 hidden, 56/8 query/key-value heads, native 524,288-token context) tuned for agentic tool use. It needs a large-Unified-Memory Mac to hold in Full RAM; on a smaller machine raise the KV cache to FP8 before driving it past ~100k tokens. Its **Quantize to Q4 / Q8** action (Models → ⋯) rewrites the weights into one contiguous quantized blob next to the snapshot: 66 GB becomes ~34 GB at Q8 and ~22 GB at Q4, which is what decode throughput tracks, and a Q4 repack of the published checkpoint still answers its published turn, with the same opening tokens as the full-precision run. DynaMoE renders its own chat template (`<|im_start|>` framing, a ` thinking` channel, `<tool_response>` tool turns) and its `qwen3_coder` XML tool calls. Its checkpoint declares `model_type: llama`, so the app identifies it from the checkpoint's shape (a 166,912-row vocabulary) rather than from its name.
-* **XHToken/Spark-X2.6-4B** - the same hybrid attention family as X2.5, with a graded reasoning template. The Thinking dropdown offers **High**, **Low**, and **Off** instead of a plain on/off switch; the choice is stored per conversation and rendered into the system prompt as `reasoning_effort`. Expect the same long prefill on an M1 Pro and the same 1 million token context.
+* **XHToken/Spark-X2.5-4B** - a note on Spark - it uses an interesting hybrid attention architecture with one full attention layer and three sliding-window attention layers. Prefill takes a LONG time on my M1 Pro MacBook, but it has a native 1 million token context. So if you're willing to run it on some interesting longer horizon tasks during downtime, results can be interesting. Fun small model to play with.
+* **XHToken/Spark-X2.6-4B** - the same hybrid attention family as X2.5, with a graded reasoning template. The Thinking dropdown offers High, Low, and Off instead of a plain on/off switch; the choice is stored per conversation and rendered into the system prompt as reasoning_effort. Expect the same long prefill on an M1 Pro and the same 1 million token context.
 
 ---
 
@@ -104,6 +104,46 @@ On Apple Silicon, JetSpec operates with zero host-to-device memory copy overhead
 
 ### MoE Expert Expansion & Dynamic Pruning
 When verifying $N$ candidate tree nodes simultaneously on an MoE model, each candidate node routes independently to its top-$K$ experts. The union of active experts $\mathcal{E}_l = \bigcup_{i \in \mathcal{T}} \text{TopK}(W_g \cdot h_{i,l})$ expands with tree width. DynaMoE incorporates an **expert-aware tree pruning engine** that prunes low-confidence branches when $|\mathcal{E}_l|$ exceeds the configured NVMe read bandwidth threshold ($E_{\text{max}}$), guaranteeing optimal speedups even during offloaded SSD streaming.
+
+---
+
+## 🧠 Model Families
+
+DynaMoE is data-driven about models: a family is recognised from its own checkpoint (config fields, tensor names, stored dtypes) and gets a runtime only when the generic decode loop cannot express its graph. Two families have one today, and both keep the generic path untouched for every other model.
+
+### DeepSeek-V4.1-Flash
+
+`deepseek-ai/DeepSeek-V4.1-Flash-1017` (48 shards, 96,085 tensors, ~475 GB) is not a bigger version of the other families: it is a different class of graph, and its runtime lives in `DynaMoE/DynaMoE/DeepSeekV41/` (33 files). `CompletionEngine.launchTurn` hands its turns to `DeepSeekV41TurnRunner` and keeps the built runtime between turns, since indexing 96k tensors, opening 50 descriptors and owning the expert arena are all work a follow-up should not repeat.
+
+* **Two halves of the depth.** 40 layers, the first 20 with a compression ratio of 2 and the last 20 at 1: the causal encoder half compresses its K/V into pooled rows and the decoder half attends over them. Attention is latent (a Q/K/V projection down to a small latent, then up), with a learned per-head sink, and sparse selection over the compressed rows (CSA2): an indexer scores every reachable compressed row and keeps the best `index_topk` (512), rather than simply the newest ones. The eight layers that own a compressed index stop the dense half once to read the scores back; the layer between two sources reuses its source's selection.
+* **4-stream mHC residuals.** Four residual streams are mixed by a Sinkhorn-normalized matrix (20 iterations) at every sub-layer, with a low-rank projection (rank 320) to and from the mix. This is what "Hyper-Connections" means in the tensor names (`hc_*`).
+* **Engram n-gram memory.** Layers 1 and 14 look up n-gram rows from prime-bucketed hash tables (~98 GB of E4M3 values plus a scale companion), streamed one row at a time. The hash is numpy's `default_rng` reproduced bit for bit, because the checkpoint stores the *results* of that generation and not the multipliers; the vocabulary is a compressed token map built from the checkpoint's own tokenizer through the Rust core.
+* **MXFP4 routed experts and an FP8 shared expert.** 384 routed experts per layer, 6 active per token, plus one shared expert. The router scores with `sqrtsoftplus`, and its bias selects experts without weighting them.
+* **Everything is streamed deliberately.** The routed experts stream through an arena of wired slots fed by `pread`; the dense backbone is pinned into resident buffers at load, because the zero-copy shard mapping is a GPU page fault per 16 KB once the stream evicts those pages (that pin took a turn from 60.7 s prefill + 348 s decode to 1.18 s + 2.19 s on the published checkpoint).
+
+What it supports today:
+
+| Area | State |
+| --- | --- |
+| Text turns | Full: prefill, decode, stop handling, prefix reuse, cancellation, thinking levels (`Reasoning Effort:` line), tool dialect measured from the weights |
+| Images | In-app turns and both API protocols: the vision tower runs as one device pass, the prompt is priced before the cache is provisioned, and an encoded span is cached by content digest |
+| KV cache | FP16 today (the checkpoint's design is FP8); the latent cache is cheap, so context is bounded by the machine's RAM budget rather than by KV |
+| Speculative verify / DSpark draft block | Not wired: the draft block's parts are built and checked against the host, but a narrow verify measured slower than walking (width two accepts 50-55% and is 0.83-0.89x a walk per position), so there is nothing to ship until acceptance improves |
+| Inkling-style tool grammar mask | Deliberately not installed: the mask's marker vocabulary is Qwen's, so the freeze is keyed on the DSML dialect the model actually emits |
+
+Its context is 1,048,576 architectural positions; what you can actually use is what `KVCacheProvisioning` affords on your machine, and a prompt past the server's 262,144-token default cap is refused with `context_length_exceeded`. The engine refuses the family by name when the runtime cannot serve a request (no tower for an image, a prompt the cache cannot hold) rather than running the wrong graph.
+
+### Inkling 2 Mini
+
+`thinkingmachines/Inkling-2-Mini` is a 24-layer decoder executed as a **fixed 48-visit loop** (layers 0-5 once, 6-17 three times, 18-23 once). Its runtime lives in `DynaMoE/DynaMoE/Inkling2/` (12 files), for the same reason DeepSeek's does: the generic loop assumes ordinary GQA, RoPE, one residual topology and per-layer KV, and none of that describes this graph. The weights are shared across loop passes while KV and the four convolution histories are per visit, so the executor state is 48 bundles: eight visits own a growing full-attention cache and forty are bounded chronological rings.
+
+* **No RoPE.** Positions enter through a relative-distance bias bank (extent 1,024) plus a logarithmic query scale on full-attention layers, and every attention carries a learned sink.
+* **Block attention residuals** every six physical layers, plus **cross-pass message gates** that move state between loop passes through rank-64 controllers.
+* **2,304 hidden, 24 Q / 8 KV heads of 128, 128 routed experts top-8 with no shared expert, 201,024-row padded vocabulary, mixed NVFP4 (layers 0-19) / MXFP8 (20-23) experts**, ~20 GB of weights.
+
+The host graph is complete and runs the published checkpoint. The device graph runs the attention half, the MLP half and whole visits on the GPU, each compared stage by stage against the host; in the app's own turn path the same two-token turn measured **427-489 s on the host against 14.0-14.5 s on the device**. The checkpoint's own template is rendered for prompts and tools, and its call dialect (a model message naming the tool, an invoke marker, then JSON arguments) is parsed and canonicalized into the shared tool block.
+
+What remains before it is finished: the vision tower is not wired into this family's turns (an attached image is refused by name), KV is FP32 host storage with FP8/INT8 planned, DSpark is not started, and the agent continuation is measured open - the first four ids agree with the reference and then drift into repetition, which is BF16 noise amplified over a long chain rather than a dialect bug, and re-measuring it needs the pinned reference environment rebuilt. The NVFP4 and MXFP8 activation quantizers are the two numerical rules still marked unverified in the family's conformance ledger.
 
 ---
 
