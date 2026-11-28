@@ -222,18 +222,35 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
 
 /// How many expert slots one packed layout's arena gets.
 ///
-/// The shipped answer is one POSITION's working set -- the experts a position's
-/// schedule revisits -- because that is what measurement paid for: an arena
-/// sized to the plan's fraction of RAM (6.53 GB across both layouts) ran a
-/// position in 102-118 s with the mixture at 672-857 ms/visit, against
-/// 0.43-1.35 s and 5.8-22.9 ms/visit at 1.71 GB. Wired arena memory displaces
-/// the mmap's own pages, so over-sizing the arena is slower, not merely
-/// wasteful.
+/// Two answers, and which one applies is a property of the machine:
+///
+/// - **Whole-set residency** when the plan can afford every bank of this
+///   layout AND one more working set on top (`planned >= distinct +
+///   workingSet`) inside the device ceiling. Every routed expert a position
+///   can ask for is then already resident, so the fill stops being a
+///   per-position read at all. On a 128 GB M5 Max the whole set is 2,560 NVFP4 banks plus
+///   512 MXFP8 ones, 14.7 GB of arena, which took a 1,032-position walk from
+///   122.0 to 109.2 ms/position (-10.5%): the fill fell from 594.3 GB read in
+///   9,137.9 ms to 11.3 GB in 555.3 ms at a 99.4% hit rate with zero
+///   evictions, and every attention stage was unchanged to 0.01 ms.
+/// - **One POSITION's working set** otherwise -- the experts a position's
+///   schedule revisits. That was the shipped answer, measured on a 16 GB
+///   machine: an arena sized to the plan's fraction of RAM (6.53 GB across
+///   both layouts) ran a position in 102-118 s with the mixture at 672-857
+///   ms/visit, against 0.43-1.35 s and 5.8-22.9 ms/visit at 1.71 GB.
+///   Resident arena memory displaces the mmap's own pages, so over-sizing
+///   was slower there, not merely wasteful. That trade needs the model to be
+///   a large fraction of RAM; a machine that can hold the whole set twice
+///   over is not trading its dense pages for the cache, and the fill is a
+///   read rather than a kernel, so the bytes are the only lever left on it.
+///
+/// `distinct` is the number of `(layer, expert)` banks the layout serves. Zero
+/// means the caller does not know it, and the working-set answer applies.
 ///
 /// `override` is the measurement seam (`dynamoe_inkling2_arena_slots`): a
-/// positive slot count replaces the working-set cap without a rebuild, and is
-/// still held under the device ceiling, because an arena past it cannot be
-/// allocated at all. Zero means "no override", which is what ships.
+/// positive slot count replaces both caps without a rebuild, and is still held
+/// under the device ceiling, because an arena past it cannot be allocated at
+/// all. Zero means "no override", which is what ships.
 ///
 /// `minimum` is the floor a working arena cannot go under: one visit routes
 /// `topK` experts and fills their slots BEFORE it encodes, so an arena with
@@ -249,12 +266,20 @@ nonisolated public enum Inkling2ArenaCapacity {
     public static let overrideDefaultsKey = "dynamoe_inkling2_arena_slots"
 
     public static func slots(
-        workingSet: Int, planned: Int, ceilingSlots: Int, override: Int = 0, minimum: Int = 1
+        workingSet: Int, planned: Int, ceilingSlots: Int,
+        distinct: Int = 0, override: Int = 0, minimum: Int = 1
     ) -> Int {
         let ceiling = max(1, ceilingSlots)
         let floor = max(1, min(minimum, ceiling))
         if override > 0 { return max(floor, min(override, ceiling)) }
-        return max(floor, min(workingSet, planned, ceiling))
+        let resident = max(floor, min(workingSet, planned, ceiling))
+        // Whole-set residency needs the full set inside the ceiling, the plan
+        // to afford it, and one more working set left over: the reserve is what
+        // keeps the dense backbone's pages from being paid for by the cache.
+        guard distinct > 0, ceiling >= distinct, planned >= distinct + workingSet else {
+            return resident
+        }
+        return max(floor, distinct)
     }
 }
 
