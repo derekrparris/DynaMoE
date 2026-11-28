@@ -1567,6 +1567,92 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         XCTAssertEqual(Inkling2ArenaCapacity.overrideDefaultsKey, "dynamoe_inkling2_arena_slots")
     }
 
+    /// A machine with room for every routed bank holds it; a machine that was
+    /// measured trading its dense pages for the cache does not.
+    ///
+    /// The two poles are the published checkpoint's own numbers. NVFP4 serves
+    /// 20 layers of 128 experts (2,560 distinct banks), MXFP8 serves 4 (512),
+    /// and a position revisits 352 and 32 of them. On a 128 GB machine the plan
+    /// affords 16,130 NVFP4 slots and 799 MXFP8 ones (measured by the slice-41
+    /// walk's own arena line), so both whole sets fit with a working set left
+    /// over. On the 16 GB machine the rule was measured on, those shares are
+    /// 1,437 and 71: the NVFP4 set does not fit, and the answer must stay the
+    /// working set it has always been.
+    func testTheArenaHoldsEveryBankOnAMachineThatCanAffordItTwice() {
+        // 128 GB poles (M5 Max: 86.6 GB max buffer, 19,336 and 10,546 slots).
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 352, planned: 16_130, ceilingSlots: 19_336, distinct: 2_560
+            ),
+            2_560
+        )
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 32, planned: 799, ceilingSlots: 10_546, distinct: 512
+            ),
+            512
+        )
+        // The 16 GB machine's plan, which is what the working-set rule was
+        // measured against: no reserve, so no whole set.
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 352, planned: 1_437, ceilingSlots: 2_839, distinct: 2_560
+            ),
+            352
+        )
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 32, planned: 71, ceilingSlots: 1_548, distinct: 512
+            ),
+            32
+        )
+        // A 32 GB machine is still below the reserve, so it keeps the measured
+        // answer rather than becoming the first machine to trade for the set.
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 352, planned: 2_700, ceilingSlots: 4_000, distinct: 2_560
+            ),
+            352
+        )
+        // Exactly one working set of room left over is enough.
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 352, planned: 2_912, ceilingSlots: 4_000, distinct: 2_560
+            ),
+            2_560
+        )
+        // A ceiling that cannot hold the set falls back to the working set.
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 352, planned: 14_470, ceilingSlots: 2_000, distinct: 2_560
+            ),
+            352
+        )
+        // An unknown bank count is the old rule, so every existing caller that
+        // does not know its layout keeps its answer.
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 352, planned: 16_130, ceilingSlots: 19_336
+            ),
+            352
+        )
+        // The override still replaces both caps, and the floor still holds.
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 352, planned: 1_437, ceilingSlots: 2_839, distinct: 2_560,
+                override: 704
+            ),
+            704
+        )
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(
+                workingSet: 352, planned: 14_470, ceilingSlots: 19_336, distinct: 2_560,
+                override: 3, minimum: 8
+            ),
+            8
+        )
+    }
+
     private func config() throws -> Inkling2Config {
         try Inkling2Config.decode(jsonData: Data(Inkling2ConfigTests.smallJSON.utf8))
     }

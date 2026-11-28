@@ -12942,11 +12942,16 @@ extension CompletionEngine {
         // than from a layer count: the loop core's layers run three times.
         var visitsPerLayout: [Inkling2ExpertQuantLayout: Int] = [:]
         var firstLayerPerLayout: [Inkling2ExpertQuantLayout: Int] = [:]
+        // The banks a layout can ever be asked for: a SET of physical layers,
+        // because a looped layer appears once per pass and one layer's banks
+        // are already all of them.
+        var layersPerLayout: [Inkling2ExpertQuantLayout: Set<Int>] = [:]
         let schedule = (try? config.makeVisitPlan()) ?? []
         if schedule.isEmpty {
             for layer in 0..<config.numHiddenLayers {
                 let layout = Inkling2MemoryPlan.expertLayout(forLayer: layer, config: config)
                 visitsPerLayout[layout, default: 0] += 1
+                layersPerLayout[layout, default: []].insert(layer)
                 if firstLayerPerLayout[layout] == nil { firstLayerPerLayout[layout] = layer }
             }
         } else {
@@ -12955,6 +12960,7 @@ extension CompletionEngine {
                     forLayer: visit.physicalLayer, config: config
                 )
                 visitsPerLayout[layout, default: 0] += 1
+                layersPerLayout[layout, default: []].insert(visit.physicalLayer)
                 if firstLayerPerLayout[layout] == nil {
                     firstLayerPerLayout[layout] = visit.physicalLayer
                 }
@@ -13015,22 +13021,30 @@ extension CompletionEngine {
                     refusals.append("\(layout.rawValue): shard \(shard)'s file origin is unknown")
                     continue
                 }
-                // One POSITION's working set, not the plan's whole budget. The
-                // plan's fraction (0.6 of RAM) prices an arena the size of a
-                // small model, and measured, that pays a page-fault cost the
-                // small arena never did: 6.53 GB across both layouts ran a
-                // position in 102-118 s with the mixture at 672-857 ms/visit,
-                // against 0.72-0.79 s and 10.8 ms/visit at 1.07 GB. Wired arena
-                // memory displaces the mmap's own pages, so the capacity that
-                // pays is the set a position actually revisits and no more.
-                // `Inkling2ArenaCapacity` owns the rule and the override seam.
+                // The whole layout's bank set when the plan can afford it, and
+                // one POSITION's working set otherwise.
+                //
+                // The working-set answer was measured on a 16 GB machine: its
+                // fraction of RAM (6.53 GB across both layouts) ran a position
+                // in 102-118 s with the mixture at 672-857 ms/visit, against
+                // 0.72-0.79 s and 10.8 ms/visit at 1.07 GB, because resident
+                // arena memory displaced the mmap's own pages. The whole-set
+                // answer needs the opposite trade to be safe, which is why the
+                // reserve is a working set: a machine that can hold every bank
+                // AND one more position's worth is not paying for the cache
+                // with its dense pages. `Inkling2ArenaCapacity` owns the rule,
+                // the reserve and the override seam; slice 41 measured both
+                // poles.
                 let workingSet = visits * config.numExpertsPerToken
                 let slots = max(1, geometry.slotBytes)
                 let planned = Int((budgetBytes * UInt64(visits) / UInt64(totalVisits)) / UInt64(slots))
+                let distinct = (layersPerLayout[layout]?.count ?? 0)
+                    * config.numRoutedExperts
                 let capacity = Inkling2ArenaCapacity.slots(
                     workingSet: workingSet,
                     planned: planned,
                     ceilingSlots: Int(ceiling / UInt64(slots)),
+                    distinct: distinct,
                     override: arenaSlotOverride,
                     // One visit fills this many slots before it encodes, so a
                     // smaller arena aliases two routed experts onto one slot.
@@ -13050,6 +13064,8 @@ extension CompletionEngine {
                         + " + \(scratch) scratch ("
                         + String(format: "%.2f GB", Double(bytes) / 1_073_741_824) + ") "
                         + layout.rawValue + " from layer \(layer)"
+                        + " (\(distinct) distinct bank(s), plan \(planned))"
+                        + (capacity >= distinct && distinct > 0 ? " [whole set]" : "")
                         + (arenaSlotOverride > 0 ? " [override \(arenaSlotOverride)]" : "")
                 )
                 DiagLog.info(
@@ -13058,7 +13074,8 @@ extension CompletionEngine {
                         + "\(scratch) scratch of \(slots) bytes = \(bytes) bytes, "
                         + "admission by frequency, filled by pread from "
                         + "\(url.lastPathComponent), geometry from layer \(layer), "
-                        + "\(visits) of \(totalVisits) visits"
+                        + "\(visits) of \(totalVisits) visits, \(distinct) distinct bank(s), "
+                        + "plan \(planned) slot(s)"
                         + (arenaSlotOverride > 0
                             ? ", override \(arenaSlotOverride) slot(s)"
                             : "")

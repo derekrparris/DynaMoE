@@ -4794,12 +4794,45 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             forward.headRunner = nil
             executor.removeExpertArena()
         }
+        // Capacity A/B seam. The test bundle's `UserDefaults.standard` is the
+        // runner's own domain, NOT the app's, so `defaults write DRP.DynaMoE`
+        // cannot reach this process (the arena profile case records the same
+        // thing). A file carries the arm instead, is applied in process, and is
+        // restored on the way out so one arm cannot leak into the next.
+        let capacityArm = "/tmp/dynamoe_inkling2_arena_slots"
+        let previousCapacityOverride = UserDefaults.standard.object(
+            forKey: Inkling2ArenaCapacity.overrideDefaultsKey
+        )
+        if let raw = try? String(contentsOfFile: capacityArm, encoding: .utf8),
+           let slots = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+           slots > 0 {
+            UserDefaults.standard.set(
+                slots, forKey: Inkling2ArenaCapacity.overrideDefaultsKey
+            )
+            print("\u{1F50E} [inkling2 where] capacity arm: \(slots) slot(s) from \(capacityArm)")
+        }
+        defer {
+            if let previousCapacityOverride {
+                UserDefaults.standard.set(
+                    previousCapacityOverride,
+                    forKey: Inkling2ArenaCapacity.overrideDefaultsKey
+                )
+            } else {
+                UserDefaults.standard.removeObject(
+                    forKey: Inkling2ArenaCapacity.overrideDefaultsKey
+                )
+            }
+        }
         let arenaLine = try inkling2InstallExpertArenas(
             executor: executor, weights: deviceWeights, summary: summary,
             snapshot: snapshot, config: config, catalog: catalog,
             positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
         )
         XCTAssertFalse(arenaLine.contains("no arena"), arenaLine)
+        // The capacity is the variable an A/B over `dynamoe_inkling2_arena_slots`
+        // changes, so the walk prints the line the install already composed
+        // rather than leaving the reader to infer it from the counters.
+        print("\u{1F50E} [inkling2 where] arena: " + arenaLine)
 
         // Slice 36: the routing the walk actually asks the arenas for, recorded
         // so the eviction policy can be priced on it offline. Armed separately
