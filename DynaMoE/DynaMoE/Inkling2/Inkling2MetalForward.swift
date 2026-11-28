@@ -524,6 +524,11 @@ nonisolated public final class Inkling2ScalarArena {
     public init(device: MTLDevice) { self.device = device }
 
     /// A copy of `value` as a buffer, retained until the arena dies.
+    ///
+    /// A SCALAR argument belongs in `bind` instead: this allocates a whole
+    /// `MTLBuffer` to carry four bytes, which is a cost slice 43 measured at
+    /// 1.01 us a bind. What is left here is the A/B's other arm and a caller
+    /// that needs the buffer itself rather than an argument binding.
     public func make<T>(_ value: T) -> MTLBuffer? {
         var copy = value
         guard let buffer = device.makeBuffer(
@@ -556,6 +561,38 @@ nonisolated public final class Inkling2ScalarArena {
         if let buffer { buffers.append(buffer) }
         return buffer
     }
+
+    /// Binds one scalar kernel argument, carrying it in the command buffer's own
+    /// argument storage rather than allocating a buffer for it.
+    ///
+    /// `setBytes` copies the value into the encoder, so nothing has to outlive
+    /// the commit -- which is exactly what `make` was doing, at the price of a
+    /// whole `MTLBuffer` per argument. That price is the reason this exists: a
+    /// routed expert binds 23 scalars across its four dispatches and a visit
+    /// routes eight experts, so the mixture allocated 184 buffers a visit to
+    /// carry under a kilobyte, and slice 43 measured that allocation, not the
+    /// encoding, as most of the stage's 0.22 ms encode.
+    ///
+    /// `make` stays for what still needs a buffer: a host ARRAY
+    /// (`make(staging:)`), which cannot travel inline.
+    public func bind<T>(_ value: T, to encoder: MTLComputeCommandEncoder, index: Int) {
+        if allocatesForScalars {
+            encoder.setBuffer(make(value), offset: 0, index: index)
+            return
+        }
+        withUnsafeBytes(of: value) { raw in
+            encoder.setBytes(raw.baseAddress!, length: raw.count, index: index)
+        }
+    }
+
+    /// Carries scalars in a `MTLBuffer` each, the way every dispatch bound them
+    /// before slice 43.
+    ///
+    /// Off in every production path. This is the A/B's other arm and the reason
+    /// it can be exact: the same `bind` call, the same dispatch, differing only
+    /// in how the four bytes travel. A measurement that reverted the call sites
+    /// instead would be comparing two builds.
+    public var allocatesForScalars = false
 
     /// Drops the retained buffers: call once the command buffer has completed.
     public func clear() { buffers.removeAll() }
@@ -609,6 +646,23 @@ nonisolated public final class Inkling2MetalForward {
     /// measurement avoids the clock-ramp artefact the head's A/B recorded)
     /// must not reach a second executor.
     public var gemvFormOverride: Inkling2MetalForward.GemvForm?
+
+    /// Carries every dispatch's scalars in a `MTLBuffer` each, the way they were
+    /// all bound before slice 43.
+    ///
+    /// Off in every production path. It exists so the A/B is one process and one
+    /// build: the same walk, the same `bind` call sites, the same dispatches,
+    /// differing only in whether four bytes travel inside the command buffer or
+    /// in a buffer of their own. See `Inkling2ScalarArena.bind`.
+    public var bindsScalarsThroughBuffers = false
+
+    /// The arena a stage's dispatches bind through. One place to apply the
+    /// measurement seam above, rather than six.
+    func scalarArena() -> Inkling2ScalarArena {
+        let arena = Inkling2ScalarArena(device: device)
+        arena.allocatesForScalars = bindsScalarsThroughBuffers
+        return arena
+    }
 
     /// The expert arena the mixture reads from, when one is installed.
     ///
@@ -799,7 +853,7 @@ nonisolated public final class Inkling2MetalForward {
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
             throw Inkling2ForwardError.unsupported("could not make a command buffer")
         }
-        let arena = Inkling2ScalarArena(device: device)
+        let arena = scalarArena()
         defer { arena.clear() }
         var encoded = false
         defer { if !encoded { encoder.endEncoding() } }
@@ -1000,21 +1054,15 @@ nonisolated public final class Inkling2MetalForward {
         form: GemvForm,
         arena: Inkling2ScalarArena
     ) {
-        let offset = arena.make(UInt64(weightOffset))
-        let inDim = arena.make(UInt32(columns))
-        let outDim = arena.make(UInt32(rows))
-        let zero: UInt32 = 0
-        let inputStride = arena.make(zero)
-        let outputStride = arena.make(zero)
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(weight, offset: 0, index: 0)
         encoder.setBuffer(input, offset: inputOffset, index: 1)
         encoder.setBuffer(output, offset: outputOffset, index: 2)
-        encoder.setBuffer(offset, offset: 0, index: 3)
-        encoder.setBuffer(inDim, offset: 0, index: 4)
-        encoder.setBuffer(outDim, offset: 0, index: 5)
-        encoder.setBuffer(inputStride, offset: 0, index: 6)
-        encoder.setBuffer(outputStride, offset: 0, index: 7)
+        arena.bind(UInt64(weightOffset), to: encoder, index: 3)
+        arena.bind(UInt32(columns), to: encoder, index: 4)
+        arena.bind(UInt32(rows), to: encoder, index: 5)
+        arena.bind(UInt32(0), to: encoder, index: 6)
+        arena.bind(UInt32(0), to: encoder, index: 7)
         // The two threadgroup forms both reduce through `[[threadgroup(0)]]`,
         // which needs one float per 32 lanes of the group.
         if form != .rowThread {
@@ -1090,27 +1138,21 @@ nonisolated public final class Inkling2MetalForward {
         try guardDenseBinding("head", roles: [.lmHead], layer: nil)
         let (weightBuffer, weightOffset) = try weights.tensor(.lmHead, layer: nil)
         let input = try staging(workspace.queryInput, hidden)
-        let arena = Inkling2ScalarArena(device: device)
+        let arena = scalarArena()
         var encoded = false
         let (commandBuffer, encoder) = try commandComponents()
         defer {
             if !encoded { encoder.endEncoding() }
             arena.clear()
         }
-        let offset = arena.make(UInt64(weightOffset))
-        let inDim = arena.make(UInt32(columns))
-        let outDim = arena.make(UInt32(rows))
-        let zero: UInt32 = 0
-        let inputStride = arena.make(zero)
-        let outputStride = arena.make(zero)
         encoder.setBuffer(weightBuffer, offset: 0, index: 0)
         encoder.setBuffer(input, offset: 0, index: 1)
         encoder.setBuffer(workspace.headLogits, offset: 0, index: 2)
-        encoder.setBuffer(offset, offset: 0, index: 3)
-        encoder.setBuffer(inDim, offset: 0, index: 4)
-        encoder.setBuffer(outDim, offset: 0, index: 5)
-        encoder.setBuffer(inputStride, offset: 0, index: 6)
-        encoder.setBuffer(outputStride, offset: 0, index: 7)
+        arena.bind(UInt64(weightOffset), to: encoder, index: 3)
+        arena.bind(UInt32(columns), to: encoder, index: 4)
+        arena.bind(UInt32(rows), to: encoder, index: 5)
+        arena.bind(UInt32(0), to: encoder, index: 6)
+        arena.bind(UInt32(0), to: encoder, index: 7)
         switch form {
         case .coalesced:
             let lanes = 128
@@ -1152,15 +1194,13 @@ nonisolated public final class Inkling2MetalForward {
         arena: Inkling2ScalarArena
     ) throws {
         let width = config.hiddenSize
-        let stackRowsValue = arena.make(UInt32(stackRows))
-        let widthValue = arena.make(UInt32(width))
         encoder.setComputePipelineState(try pipeline("inkling_block_read_f32"))
         encoder.setBuffer(stack, offset: 0, index: 0)
         encoder.setBuffer(partial, offset: partialOffset, index: 1)
         encoder.setBuffer(queries, offset: 0, index: 2)
         encoder.setBuffer(output, offset: outputOffset, index: 3)
-        encoder.setBuffer(stackRowsValue, offset: 0, index: 4)
-        encoder.setBuffer(widthValue, offset: 0, index: 5)
+        arena.bind(UInt32(stackRows), to: encoder, index: 4)
+        arena.bind(UInt32(width), to: encoder, index: 5)
         encoder.setThreadgroupMemoryLength(
             (32 + 64 + 64) * MemoryLayout<Float>.stride, index: 0
         )
@@ -1183,19 +1223,15 @@ nonisolated public final class Inkling2MetalForward {
         tau: Float,
         arena: Inkling2ScalarArena
     ) throws {
-        let headDimValue = arena.make(UInt32(headDim))
-        let scaleOffsetValue = arena.make(UInt64(scaleOffset))
-        let thresholdValue = arena.make(threshold)
-        let tauValue = arena.make(tau)
         encoder.setComputePipelineState(try pipeline("inkling_l2_clip_scale_f32"))
         encoder.setBuffer(vector, offset: vectorOffset, index: 0)
         // The scale's buffer at offset ZERO plus its byte offset as a constant:
         // a tensor's offset inside a shard is not buffer-aligned.
         encoder.setBuffer(scale, offset: 0, index: 1)
-        encoder.setBuffer(scaleOffsetValue, offset: 0, index: 2)
-        encoder.setBuffer(headDimValue, offset: 0, index: 3)
-        encoder.setBuffer(thresholdValue, offset: 0, index: 4)
-        encoder.setBuffer(tauValue, offset: 0, index: 5)
+        arena.bind(UInt64(scaleOffset), to: encoder, index: 2)
+        arena.bind(UInt32(headDim), to: encoder, index: 3)
+        arena.bind(threshold, to: encoder, index: 4)
+        arena.bind(tau, to: encoder, index: 5)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
         encoder.dispatchThreadgroups(
             MTLSize(width: heads, height: 1, depth: 1),
@@ -1214,8 +1250,8 @@ nonisolated public final class Inkling2MetalForward {
     ) throws {
         encoder.setComputePipelineState(try pipeline("inkling_l2_clip_f32"))
         encoder.setBuffer(vector, offset: 0, index: 0)
-        encoder.setBuffer(arena.make(UInt32(headDim)), offset: 0, index: 1)
-        encoder.setBuffer(arena.make(threshold), offset: 0, index: 2)
+        arena.bind(UInt32(headDim), to: encoder, index: 1)
+        arena.bind(threshold, to: encoder, index: 2)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
         encoder.dispatchThreadgroups(
             MTLSize(width: heads, height: 1, depth: 1),
@@ -1231,16 +1267,14 @@ nonisolated public final class Inkling2MetalForward {
         heads: Int,
         arena: Inkling2ScalarArena
     ) throws {
-        let headDimValue = arena.make(UInt32(headDim))
-        let epsValue = arena.make(config.rmsNormEps)
         encoder.setComputePipelineState(try pipeline("inkling_rmsnorm_no_gain_f32"))
         // In place: the kernel reads a row fully into its reduction before its
         // write loop touches it, and each threadgroup owns one head's row, so
         // no group reads another's.
         encoder.setBuffer(vector, offset: 0, index: 0)
         encoder.setBuffer(vector, offset: 0, index: 1)
-        encoder.setBuffer(headDimValue, offset: 0, index: 2)
-        encoder.setBuffer(epsValue, offset: 0, index: 3)
+        arena.bind(UInt32(headDim), to: encoder, index: 2)
+        arena.bind(config.rmsNormEps, to: encoder, index: 3)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
         // One threadgroup per head; the kernel normalizes rows of `dim`, and
         // the vector is heads * headDim, so the grid is the head count.
@@ -1404,9 +1438,6 @@ nonisolated public final class Inkling2MetalForward {
         guard let historyBuffer = arena.make(staging: flatHistory) else {
             throw Inkling2ForwardError.unsupported("could not stage the convolution history")
         }
-        let channels = arena.make(UInt32(valuesCount))
-        let tapCount = arena.make(UInt32(kernelSize))
-        let rows = arena.make(UInt32(historyRows))
         if isDynamic {
             guard let dynamicBuffer = arena.make(staging: dynamicTaps) else {
                 throw Inkling2ForwardError.unsupported("could not stage the dynamic convolution taps")
@@ -1417,19 +1448,19 @@ nonisolated public final class Inkling2MetalForward {
             encoder.setBuffer(tapsBuffer, offset: 0, index: 2)
             encoder.setBuffer(dynamicBuffer, offset: 0, index: 3)
             encoder.setBuffer(output, offset: 0, index: 4)
-            encoder.setBuffer(channels, offset: 0, index: 5)
-            encoder.setBuffer(tapCount, offset: 0, index: 6)
-            encoder.setBuffer(rows, offset: 0, index: 7)
-            encoder.setBuffer(arena.make(UInt32(headDim)), offset: 0, index: 8)
+            arena.bind(UInt32(valuesCount), to: encoder, index: 5)
+            arena.bind(UInt32(kernelSize), to: encoder, index: 6)
+            arena.bind(UInt32(historyRows), to: encoder, index: 7)
+            arena.bind(UInt32(headDim), to: encoder, index: 8)
         } else {
             encoder.setComputePipelineState(try pipeline("inkling_short_conv_f32"))
             encoder.setBuffer(values, offset: 0, index: 0)
             encoder.setBuffer(historyBuffer, offset: 0, index: 1)
             encoder.setBuffer(tapsBuffer, offset: 0, index: 2)
             encoder.setBuffer(output, offset: 0, index: 3)
-            encoder.setBuffer(channels, offset: 0, index: 4)
-            encoder.setBuffer(tapCount, offset: 0, index: 5)
-            encoder.setBuffer(rows, offset: 0, index: 6)
+            arena.bind(UInt32(valuesCount), to: encoder, index: 4)
+            arena.bind(UInt32(kernelSize), to: encoder, index: 5)
+            arena.bind(UInt32(historyRows), to: encoder, index: 6)
         }
         encoder.dispatchThreads(
             MTLSize(width: valuesCount, height: 1, depth: 1),
@@ -1442,11 +1473,10 @@ nonisolated public final class Inkling2MetalForward {
         encoder: MTLComputeCommandEncoder, output: MTLBuffer, gate: MTLBuffer,
         count: Int, arena: Inkling2ScalarArena
     ) throws {
-        let countValue = arena.make(UInt32(count))
         encoder.setComputePipelineState(try pipeline("inkling_gate_multiply_f32"))
         encoder.setBuffer(output, offset: 0, index: 0)
         encoder.setBuffer(gate, offset: 0, index: 1)
-        encoder.setBuffer(countValue, offset: 0, index: 2)
+        arena.bind(UInt32(count), to: encoder, index: 2)
         encoder.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -1503,9 +1533,11 @@ nonisolated public final class Inkling2MetalForward {
 
         let encodeStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         let (commandBuffer, encoder) = try commandComponents()
-        // Every dispatch's scalar argument lives in the arena until the command
-        // buffer has completed: the GPU reads them when it runs the work.
-        let arena = Inkling2ScalarArena(device: device)
+        // A dispatch's scalar arguments now travel inside the command buffer
+        // (`Inkling2ScalarArena.bind`), so the arena's remaining job is the host
+        // ARRAYS this stage stages -- which the GPU reads at run time, so they
+        // must outlive the commit.
+        let arena = scalarArena()
         defer { arena.clear() }
         // Every early throw below must still close the encoder: Metal asserts on
         // release, and that assertion is a process abort rather than an error a
@@ -1654,7 +1686,7 @@ nonisolated public final class Inkling2MetalForward {
             )
         }
         let (tailBuffer, tailEncoder) = try commandComponents()
-        let tailArena = Inkling2ScalarArena(device: device)
+        let tailArena = scalarArena()
         defer { tailArena.clear() }
         var tailEncoded = false
         defer { if !tailEncoded { tailEncoder.endEncoding() } }
@@ -1779,7 +1811,7 @@ nonisolated public final class Inkling2MetalForward {
             encoder.setBuffer(sink, offset: 0, index: 5)
             encoder.setBuffer(workspace.attentionPartials, offset: 0, index: 6)
             for (index, value) in values.enumerated() {
-                encoder.setBuffer(arena.make(value), offset: 0, index: 7 + index)
+                arena.bind(value, to: encoder, index: 7 + index)
             }
             // An optional score dump, into the CALLER's workspace buffer: the host
             // captures `scores_head0`, and comparing them is what separates the bias
@@ -1787,7 +1819,7 @@ nonisolated public final class Inkling2MetalForward {
             // the caller to read it, so it cannot be the arena's. Each split writes
             // its own row range, so head 0's slots are filled exactly once.
             encoder.setBuffer(workspace.scoreDump, offset: 0, index: 18)
-            encoder.setBuffer(arena.make(dumpsScores), offset: 0, index: 19)
+            arena.bind(dumpsScores, to: encoder, index: 19)
         case .int8:
             encoder.setComputePipelineState(try pipeline("inkling_attention_split_int8_f32"))
             encoder.setBuffer(workspace.query, offset: 0, index: 0)
@@ -1800,10 +1832,10 @@ nonisolated public final class Inkling2MetalForward {
             encoder.setBuffer(sink, offset: 0, index: 7)
             encoder.setBuffer(workspace.attentionPartials, offset: 0, index: 8)
             for (index, value) in values.enumerated() {
-                encoder.setBuffer(arena.make(value), offset: 0, index: 9 + index)
+                arena.bind(value, to: encoder, index: 9 + index)
             }
             encoder.setBuffer(workspace.scoreDump, offset: 0, index: 20)
-            encoder.setBuffer(arena.make(dumpsScores), offset: 0, index: 21)
+            arena.bind(dumpsScores, to: encoder, index: 21)
         }
         // A split stages only its own chunk, so this is 1.2 KB at the widest
         // arm instead of the whole row count -- which is what let the shipped
@@ -1821,9 +1853,9 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setComputePipelineState(try pipeline("inkling_attention_split_combine_f32"))
         encoder.setBuffer(workspace.attentionPartials, offset: 0, index: 0)
         encoder.setBuffer(output, offset: 0, index: 1)
-        encoder.setBuffer(arena.make(UInt32(heads)), offset: 0, index: 2)
-        encoder.setBuffer(arena.make(UInt32(headDim)), offset: 0, index: 3)
-        encoder.setBuffer(arena.make(UInt32(plan.splits)), offset: 0, index: 4)
+        arena.bind(UInt32(heads), to: encoder, index: 2)
+        arena.bind(UInt32(headDim), to: encoder, index: 3)
+        arena.bind(UInt32(plan.splits), to: encoder, index: 4)
         encoder.dispatchThreadgroups(
             MTLSize(width: heads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
@@ -1866,7 +1898,7 @@ nonisolated public final class Inkling2MetalForward {
         let mlpInputBuffer = try staging(workspace.hidden, mlpInput)
         let encodeStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         let (commandBuffer, encoder) = try commandComponents()
-        let arena = Inkling2ScalarArena(device: device)
+        let arena = scalarArena()
         defer { arena.clear() }
         var encoded = false
         defer { if !encoded { encoder.endEncoding() } }
@@ -1940,7 +1972,7 @@ nonisolated public final class Inkling2MetalForward {
         var mixtureBytes: UInt64 = 0
         let mixtureEncodeStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         let (mixtureBuffer, mixtureEncoder) = try commandComponents()
-        let mixtureArena = Inkling2ScalarArena(device: device)
+        let mixtureArena = scalarArena()
         var mixtureEncoded = false
         defer {
             if !mixtureEncoded { mixtureEncoder.endEncoding() }
@@ -2104,9 +2136,9 @@ nonisolated public final class Inkling2MetalForward {
         // binds at zero and its offset travels as a constant.
         encoder.setBuffer(gain, offset: 0, index: 1)
         encoder.setBuffer(output, offset: outputOffset, index: 2)
-        encoder.setBuffer(arena.make(UInt32(width)), offset: 0, index: 3)
-        encoder.setBuffer(arena.make(config.rmsNormEps), offset: 0, index: 4)
-        encoder.setBuffer(arena.make(UInt64(gainOffset)), offset: 0, index: 5)
+        arena.bind(UInt32(width), to: encoder, index: 3)
+        arena.bind(config.rmsNormEps, to: encoder, index: 4)
+        arena.bind(UInt64(gainOffset), to: encoder, index: 5)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
         encoder.dispatchThreadgroups(
             MTLSize(width: 1, height: 1, depth: 1),
@@ -2119,7 +2151,7 @@ nonisolated public final class Inkling2MetalForward {
     ) throws {
         encoder.setComputePipelineState(try pipeline("inkling_sigmoid_inplace_f32"))
         encoder.setBuffer(vector, offset: 0, index: 0)
-        encoder.setBuffer(arena.make(UInt32(count)), offset: 0, index: 1)
+        arena.bind(UInt32(count), to: encoder, index: 1)
         encoder.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -2133,8 +2165,8 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setComputePipelineState(try pipeline("inkling_weighted_accumulate_f32"))
         encoder.setBuffer(accumulator, offset: 0, index: 0)
         encoder.setBuffer(source, offset: 0, index: 1)
-        encoder.setBuffer(arena.make(weight), offset: 0, index: 2)
-        encoder.setBuffer(arena.make(UInt32(count)), offset: 0, index: 3)
+        arena.bind(weight, to: encoder, index: 2)
+        arena.bind(UInt32(count), to: encoder, index: 3)
         encoder.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -2148,9 +2180,9 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setComputePipelineState(try pipeline("inkling_softcapped_swiglu_interleaved_f32"))
         encoder.setBuffer(gateUp, offset: 0, index: 0)
         encoder.setBuffer(output, offset: 0, index: 1)
-        encoder.setBuffer(arena.make(UInt32(intermediate)), offset: 0, index: 2)
-        encoder.setBuffer(arena.make(config.mlpGateSoftcap), offset: 0, index: 3)
-        encoder.setBuffer(arena.make(config.mlpUpSoftcap), offset: 0, index: 4)
+        arena.bind(UInt32(intermediate), to: encoder, index: 2)
+        arena.bind(config.mlpGateSoftcap, to: encoder, index: 3)
+        arena.bind(config.mlpUpSoftcap, to: encoder, index: 4)
         encoder.dispatchThreads(
             MTLSize(width: intermediate, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -2167,12 +2199,12 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setBuffer(bias, offset: 0, index: 1)
         encoder.setBuffer(indices, offset: 0, index: 2)
         encoder.setBuffer(weights, offset: 0, index: 3)
-        encoder.setBuffer(arena.make(UInt32(numExperts)), offset: 0, index: 4)
-        encoder.setBuffer(arena.make(UInt32(topK)), offset: 0, index: 5)
-        encoder.setBuffer(arena.make(routeScale), offset: 0, index: 6)
+        arena.bind(UInt32(numExperts), to: encoder, index: 4)
+        arena.bind(UInt32(topK), to: encoder, index: 5)
+        arena.bind(routeScale, to: encoder, index: 6)
         // The bias binds at zero with its offset as a constant: a tensor's
         // offset inside its shard is not buffer-aligned.
-        encoder.setBuffer(arena.make(UInt64(biasOffset)), offset: 0, index: 7)
+        arena.bind(UInt64(biasOffset), to: encoder, index: 7)
         encoder.setThreadgroupMemoryLength(
             // 32 warp sums, the steered ranks padded to a threadgroup stride,
             // the chosen ids, then one (rank, id) pair per warp for the
@@ -2202,16 +2234,16 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setBuffer(scales, offset: 0, index: 1)
         encoder.setBuffer(input, offset: 0, index: 2)
         encoder.setBuffer(output, offset: 0, index: 3)
-        encoder.setBuffer(arena.make(UInt32(logicalColumns)), offset: 0, index: 4)
-        encoder.setBuffer(arena.make(UInt32(weightRowStride)), offset: 0, index: 5)
-        encoder.setBuffer(arena.make(UInt32(scaleRowStride)), offset: 0, index: 6)
-        encoder.setBuffer(arena.make(UInt32(layout.blockSize)), offset: 0, index: 7)
-        encoder.setBuffer(arena.make(layout == .nvfp4), offset: 0, index: 8)
-        encoder.setBuffer(arena.make(outerScale), offset: 0, index: 9)
-        encoder.setBuffer(arena.make(weightOffset), offset: 0, index: 10)
-        encoder.setBuffer(arena.make(scaleOffset), offset: 0, index: 11)
+        arena.bind(UInt32(logicalColumns), to: encoder, index: 4)
+        arena.bind(UInt32(weightRowStride), to: encoder, index: 5)
+        arena.bind(UInt32(scaleRowStride), to: encoder, index: 6)
+        arena.bind(UInt32(layout.blockSize), to: encoder, index: 7)
+        arena.bind(layout == .nvfp4, to: encoder, index: 8)
+        arena.bind(outerScale, to: encoder, index: 9)
+        arena.bind(weightOffset, to: encoder, index: 10)
+        arena.bind(scaleOffset, to: encoder, index: 11)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
-        encoder.setBuffer(arena.make(UInt32(rows)), offset: 0, index: 12)
+        arena.bind(UInt32(rows), to: encoder, index: 12)
         encoder.dispatchThreadgroups(
             MTLSize(width: (rows + rowsPerGroup - 1) / rowsPerGroup, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(

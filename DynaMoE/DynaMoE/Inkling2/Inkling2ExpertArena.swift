@@ -614,24 +614,20 @@ nonisolated public enum Inkling2SlotProjection {
         encoder.setBuffer(slot, offset: 0, index: 1)
         encoder.setBuffer(input, offset: 0, index: 2)
         encoder.setBuffer(output, offset: 0, index: 3)
-        encoder.setBuffer(arena.make(UInt32(logicalColumns)), offset: 0, index: 4)
-        encoder.setBuffer(arena.make(UInt32(region.weightRowStride)), offset: 0, index: 5)
-        encoder.setBuffer(arena.make(UInt32(region.scaleRowStride)), offset: 0, index: 6)
-        encoder.setBuffer(arena.make(UInt32(layout.blockSize)), offset: 0, index: 7)
-        encoder.setBuffer(arena.make(layout == .nvfp4), offset: 0, index: 8)
-        encoder.setBuffer(arena.make(outerScale), offset: 0, index: 9)
-        encoder.setBuffer(
-            arena.make(UInt64(slotBaseOffset + region.weightOffset)), offset: 0, index: 10
-        )
-        encoder.setBuffer(
-            arena.make(UInt64(slotBaseOffset + region.scaleOffset)), offset: 0, index: 11
-        )
+        arena.bind(UInt32(logicalColumns), to: encoder, index: 4)
+        arena.bind(UInt32(region.weightRowStride), to: encoder, index: 5)
+        arena.bind(UInt32(region.scaleRowStride), to: encoder, index: 6)
+        arena.bind(UInt32(layout.blockSize), to: encoder, index: 7)
+        arena.bind(layout == .nvfp4, to: encoder, index: 8)
+        arena.bind(outerScale, to: encoder, index: 9)
+        arena.bind(UInt64(slotBaseOffset + region.weightOffset), to: encoder, index: 10)
+        arena.bind(UInt64(slotBaseOffset + region.scaleOffset), to: encoder, index: 11)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
         // The group kernels take the row count so their last group can be
         // partial. It is bound whatever the pipeline is: an index a pipeline
         // does not declare is ignored, which is what lets a caller pass a
         // width-1 group kernel here without having to say so.
-        encoder.setBuffer(arena.make(UInt32(rows)), offset: 0, index: 12)
+        arena.bind(UInt32(rows), to: encoder, index: 12)
         encoder.dispatchThreadgroups(
             MTLSize(width: (rows + rowsPerGroup - 1) / rowsPerGroup, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: threadgroup, height: 1, depth: 1)
