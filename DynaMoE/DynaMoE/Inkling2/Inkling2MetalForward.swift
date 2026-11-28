@@ -601,6 +601,15 @@ nonisolated public final class Inkling2MetalForward {
     /// end; a turn that is cancelled still leaves what it measured.
     public let visitProfile = Inkling2VisitProfile()
 
+    /// Forces one BF16 GEMV form instead of asking `gemvForm`.
+    ///
+    /// Nil in every production path, so the rule decides. An INSTANCE property
+    /// rather than a global because this type is `nonisolated`: an A/B that
+    /// arms one arm and then the other in the same process (which is how the
+    /// measurement avoids the clock-ramp artefact the head's A/B recorded)
+    /// must not reach a second executor.
+    public var gemvFormOverride: Inkling2MetalForward.GemvForm?
+
     /// The expert arena the mixture reads from, when one is installed.
     ///
     /// Nil in every production path -- this family's banks are the shard mmap
@@ -857,6 +866,88 @@ nonisolated public final class Inkling2MetalForward {
         )
     }
 
+    /// Which BF16 GEMV kernel a projection takes.
+    ///
+    /// Two kernels compute the same dot product with the parallelism in
+    /// different places, and until slice 42 every projection of eight or fewer
+    /// positions took the first:
+    ///
+    /// - `rowThread` (`bf16_gemv`) gives a thread a whole output row, so the
+    ///   reduction is a serial loop and the grid is `outDim * positions`
+    ///   threads. The lanes of one warp then read 32 rows 4,608 bytes apart --
+    ///   32 sectors for 256 useful bytes per iteration of the published
+    ///   `attn.wq_du` -- and each lane's sum is one dependent FMA chain.
+    /// - `wideGrid` (`bf16_gemv_rows`) gives a row a threadgroup of 128 lanes
+    ///   that stride the columns, so a lane's load is adjacent to its
+    ///   neighbours' and the reduction is a `simd_sum`.
+    ///
+    /// The DeepSeek port measured this choice on ITS shapes: the wide grid wins
+    /// a DECODE step at every row count (1.4x to 22x) and loses on a tall block
+    /// above 8,192 threads, which is why `DeepSeekV41DevicePlan
+    /// .bf16GemvWantsWideGrid` answers `true` for `rows == 1` unconditionally.
+    /// This family's walk is a decode step with beds from 128 rows
+    /// (`router.weight`) to 3,072 (`attn.wq_du`), and slice 41 left its five big
+    /// projections at 107-177 GB/s against the 358 the head was measured at on
+    /// the very same machine -- so the same rule was the hypothesis, and slice 42
+    /// measured it on this checkpoint's own weights. `gemvForm` carries the table.
+    public enum GemvForm: String, Sendable, CaseIterable {
+        /// One thread per (row, position). The form every walk used before
+        /// slice 42.
+        case rowThread
+        /// One threadgroup per (row, position), 128 lanes across the columns.
+        case wideGrid
+        /// `bf16_gemv_rows8`: one threadgroup per row, streaming the weight
+        /// once for eight positions. Only a full block can take it, because the
+        /// kernel reads and writes exactly eight rows.
+        case blockEight
+
+        /// The shader this form dispatches. Not `rawValue`, because the cases
+        /// are named for the parallel decomposition and the kernels for their
+        /// arity.
+        public var kernelName: String {
+            switch self {
+            case .rowThread: return "bf16_gemv"
+            case .wideGrid: return "bf16_gemv_rows"
+            case .blockEight: return "bf16_gemv_rows8"
+            }
+        }
+    }
+
+    /// The form a projection of this shape takes.
+    ///
+    /// A full block of eight positions always takes `blockEight`: the weight is
+    /// read once instead of eight times, which measured 4.9-8.3x on this
+    /// checkpoint's own projection shapes, so there is no threshold to pick.
+    ///
+    /// A single position takes `wideGrid`, measured on the published weights at
+    /// every shape a walk dispatches (slice 42). These are the same bytes into
+    /// the same dot product, so the ratios are the whole result:
+    ///
+    /// | projection | rows x columns | rowThread | wideGrid | ratio |
+    /// |---|---|---|---|---|
+    /// | `attn.wq_du` | 3072x2304 | 0.0531 ms (267 GB/s) | 0.0175 (810) | 3.04x |
+    /// | `attn.wk_dv` | 1024x2304 | 0.0535 (88) | 0.0089 (531) | 6.02x |
+    /// | `attn.wv_dv` | 1024x2304 | 0.0535 (88) | 0.0091 (521) | 5.91x |
+    /// | `attn.gate_attn` | 3072x2304 | 0.0531 (267) | 0.0178 (795) | 2.98x |
+    /// | `attn.wo_ud` | 2304x3072 | 0.0699 (202) | 0.0180 (784) | 3.87x |
+    /// | `router.weight` | 128x2304 | 0.0537 (11) | 0.0048 (123) | 11.21x |
+    ///
+    /// The router is the largest ratio and the reason is the row count: 128 rows
+    /// is 128 THREADS in the one-thread form, a five-hundredth of the machine,
+    /// so it read its own weight at 11 GB/s. Summed over a walk's 48 visits the
+    /// six are 0.3368 -> 0.0761 ms a visit, i.e. **12.5 ms of a 107.2 ms
+    /// position (11.7%)**.
+    ///
+    /// A short block of two to seven positions keeps `rowThread` because it has
+    /// NOT been measured: the walk dispatches one position and a batched prefill
+    /// is a path this slice did not price, so it keeps the form it had.
+    public static func gemvForm(rows: Int, columns: Int, positions: Int) -> GemvForm {
+        if positions >= 8 { return .blockEight }
+        _ = rows
+        _ = columns
+        return positions <= 1 ? .wideGrid : .rowThread
+    }
+
     /// The shared body of `gemm`, for a weight already resolved (a fused bank's
     /// expert slice has no single role).
     ///
@@ -864,8 +955,8 @@ nonisolated public final class Inkling2MetalForward {
     /// contiguous in `input`/`output` take `bf16_gemv_rows8`, which streams the
     /// weight row ONCE for all of them. That is the batched-prefill win -- the
     /// walk re-reads the weight per position (measured 4.9-8.3x on this
-    /// checkpoint's own projection shapes). A shorter block falls back to the
-    /// one-thread-per-row form with its token axis, because the eight-position
+    /// checkpoint's own projection shapes). A shorter block falls back to
+    /// `gemvForm`'s two-way rule with the token axis, because the eight-position
     /// kernel reads eight rows unconditionally.
     func gemv(
         encoder: MTLComputeCommandEncoder,
@@ -875,7 +966,6 @@ nonisolated public final class Inkling2MetalForward {
         rows: Int, columns: Int, positions: Int = 1,
         arena: Inkling2ScalarArena
     ) throws {
-        let kernel = positions >= 8 ? "bf16_gemv_rows8" : "bf16_gemv"
         // The eight-position form reads and writes exactly eight rows; a taller
         // block would silently run only its first eight, so it is refused.
         if positions > 8 {
@@ -883,13 +973,40 @@ nonisolated public final class Inkling2MetalForward {
                 "a batched projection is one to eight positions, got \(positions)"
             )
         }
+        let form = gemvFormOverride
+            ?? Inkling2MetalForward.gemvForm(rows: rows, columns: columns, positions: positions)
+        Inkling2MetalForward.encodeProjection(
+            encoder, pipeline: try pipeline(form.kernelName),
+            weight: weight, weightOffset: weightOffset,
+            input: input, inputOffset: inputOffset,
+            output: output, outputOffset: outputOffset,
+            rows: rows, columns: columns, positions: positions,
+            form: form, arena: arena
+        )
+    }
+
+    /// Binds and dispatches one BF16 projection in `form`.
+    ///
+    /// Extracted from `gemv` so the form-parity test dispatches exactly what the
+    /// walk dispatches: a second copy of these bindings in a test would let the
+    /// two drift, and the thing under test IS the binding.
+    static func encodeProjection(
+        _ encoder: MTLComputeCommandEncoder,
+        pipeline: MTLComputePipelineState,
+        weight: MTLBuffer, weightOffset: UInt64,
+        input: MTLBuffer, inputOffset: Int,
+        output: MTLBuffer, outputOffset: Int,
+        rows: Int, columns: Int, positions: Int,
+        form: GemvForm,
+        arena: Inkling2ScalarArena
+    ) {
         let offset = arena.make(UInt64(weightOffset))
         let inDim = arena.make(UInt32(columns))
         let outDim = arena.make(UInt32(rows))
         let zero: UInt32 = 0
         let inputStride = arena.make(zero)
         let outputStride = arena.make(zero)
-        encoder.setComputePipelineState(try pipeline(kernel))
+        encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(weight, offset: 0, index: 0)
         encoder.setBuffer(input, offset: inputOffset, index: 1)
         encoder.setBuffer(output, offset: outputOffset, index: 2)
@@ -898,13 +1015,25 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setBuffer(outDim, offset: 0, index: 5)
         encoder.setBuffer(inputStride, offset: 0, index: 6)
         encoder.setBuffer(outputStride, offset: 0, index: 7)
-        if kernel == "bf16_gemv_rows8" {
+        // The two threadgroup forms both reduce through `[[threadgroup(0)]]`,
+        // which needs one float per 32 lanes of the group.
+        if form != .rowThread {
             encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        }
+        switch form {
+        case .blockEight:
             encoder.dispatchThreadgroups(
                 MTLSize(width: rows, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
-        } else {
+        case .wideGrid:
+            // `bf16_gemv_rows` reads `groupIdx % outDim` as the row, so the grid
+            // is flat over (row, position).
+            encoder.dispatchThreadgroups(
+                MTLSize(width: rows * positions, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+        case .rowThread:
             encoder.dispatchThreads(
                 MTLSize(width: rows, height: positions, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: min(rows, 128), height: 1, depth: 1)

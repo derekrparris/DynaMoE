@@ -1512,6 +1512,14 @@ kernel void bf16_gemv(
         dot0 += (bf16_to_fp32(w4.x) * in4.x) + (bf16_to_fp32(w4.y) * in4.y);
         dot1 += (bf16_to_fp32(w4.z) * in4.z) + (bf16_to_fp32(w4.w) * in4.w);
     }
+    // The columns past the last whole four. Every published row of this model is
+    // 2,304 or 3,072 wide, so this loop does not run in production -- but a kernel
+    // that silently drops `inDim % 4` columns for a shape its signature accepts is
+    // a wrong number rather than an error, and
+    // `testTheTwoProjectionFormsComputeTheSameDotProduct` is what caught it.
+    for (uint32_t i = num4 * 4; i < inDim; i++) {
+        dot0 += bf16_to_fp32(wRow[i]) * inPtr[i];
+    }
 
     outputVector[((uint64_t)tokenIdx * outStride) + row] = dot0 + dot1;
 }
@@ -1660,6 +1668,22 @@ kernel void bf16_gemv_rows8(
         acc5 += w0 * a5.x + w1 * a5.y + w2 * a5.z + w3 * a5.w;
         acc6 += w0 * a6.x + w1 * a6.y + w2 * a6.z + w3 * a6.w;
         acc7 += w0 * a7.x + w1 * a7.y + w2 * a7.z + w3 * a7.w;
+    }
+    // The columns past the last whole four, split across the lanes the same way.
+    // No published row of this model needs it (2,304 and 3,072 are both multiples
+    // of four), but `inDim % 4 != 0` is a shape the signature accepts and dropping
+    // those columns is a wrong number, not an error -- `bf16_gemv` had the same
+    // omission and `testTheTwoProjectionFormsComputeTheSameDotProduct` caught both.
+    for (uint32_t i = num4 * 4 + lane; i < inDim; i += laneCount) {
+        float w = bf16_to_fp32(wRow[i]);
+        acc0 += w * inPtr[i];
+        acc1 += w * *(inPtr + inStride + i);
+        acc2 += w * *(inPtr + 2 * inStride + i);
+        acc3 += w * *(inPtr + 3 * inStride + i);
+        acc4 += w * *(inPtr + 4 * inStride + i);
+        acc5 += w * *(inPtr + 5 * inStride + i);
+        acc6 += w * *(inPtr + 6 * inStride + i);
+        acc7 += w * *(inPtr + 7 * inStride + i);
     }
 
     // One warp sum per position, then a lane-0 pass over the partials. The layout is
