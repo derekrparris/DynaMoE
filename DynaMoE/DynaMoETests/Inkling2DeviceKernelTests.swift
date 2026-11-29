@@ -2931,6 +2931,148 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// writes one row over the other, and the gate then projects a vector whose
     /// second half is the first's -- a plausible-looking vector with the wrong
     /// message in it.
+    /// The controller gate's rank-wide vector, in ONE dispatch, against the
+    /// host's own rule at the published widths: `Wdown · [norm(current);
+    /// norm(message)]`, where the norm is unweighted and the matrix is the
+    /// checkpoint's BF16.
+    ///
+    /// The two things that make this kernel different from the host are exactly
+    /// what it has to prove: the norms are computed INLINE (the host
+    /// materializes a 2*width joined vector) and the projection is strided
+    /// across 64 lanes (the host runs one vDSP dot per row). A matrix read one
+    /// `width` late, a joined half swapped, or an inverse RMS applied to the
+    /// wrong row all move the vector, and none of them is an error the encoder
+    /// can see.
+    func testTheFusedGateVectorIsTheHostRuleAtThePublishedWidths() throws {
+        let (device, _, _) = try environment()
+        let width = 2_304, rank = 64
+        let current = values(width, seed: 81)
+        let message = values(width, seed: 82).map { $0 * 2 }
+        // The gate's matrix is BF16 in the checkpoint, behind a two-value pad so
+        // the constant byte offset is exercised the way a shard's is.
+        let down = values(rank * 2 * width, seed: 83)
+        var downBytes = [UInt16](repeating: 0, count: 2)
+        for value in down {
+            let bits = value.bitPattern
+            let rounding = UInt32(0x7FFF) + ((bits >> 16) & 1)
+            downBytes.append(UInt16(truncatingIfNeeded: (bits + rounding) >> 16))
+        }
+        let downBuffer = try XCTUnwrap(device.makeBuffer(
+            bytes: downBytes, length: downBytes.count * MemoryLayout<UInt16>.stride,
+            options: .storageModeShared
+        ))
+        let roundedDown = downBytes.dropFirst(2).map { Float(bitPattern: UInt32($0) << 16) }
+        let currentBuffer = try buffer(device, current)
+        let messageBuffer = try buffer(device, message)
+        let outputBuffer = try buffer(device, [Float](repeating: 0, count: rank))
+        let widthBuffer = try buffer(device, [UInt32(width)])
+        let epsBuffer = try buffer(device, [Float(1e-6)])
+        let offsetBuffer = try buffer(device, [UInt64(2 * MemoryLayout<UInt16>.stride)])
+        try run("inkling_gate_vector_f32", threads: (rank, 1, 1), threadgroup: (64, 1, 1),
+                threadgroupMemory: 32 * MemoryLayout<Float>.stride, byThreadgroup: true) { encoder in
+            encoder.setBuffer(currentBuffer, offset: 0, index: 0)
+            encoder.setBuffer(messageBuffer, offset: 0, index: 1)
+            encoder.setBuffer(downBuffer, offset: 0, index: 2)
+            encoder.setBuffer(outputBuffer, offset: 0, index: 3)
+            encoder.setBuffer(widthBuffer, offset: 0, index: 4)
+            encoder.setBuffer(epsBuffer, offset: 0, index: 5)
+            encoder.setBuffer(offsetBuffer, offset: 0, index: 6)
+        }
+        let actual = read(outputBuffer, rank)
+        let joined = Inkling2Math.rmsNorm(current, eps: 1e-6)
+            + Inkling2Math.rmsNorm(message, eps: 1e-6)
+        let expected = Inkling2Math.linear(roundedDown, joined, rows: rank)
+        let scale = expected.reduce(Float(0)) { max($0, abs($1)) }
+        let worst = zip(actual, expected).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+        print(
+            String(
+                format: "\u{1F50E} [inkling2 device] gate vector at %d x %d: %.2e relative",
+                rank, 2 * width, worst / scale
+            )
+        )
+        XCTAssertGreaterThan(scale, 0, "the fixture must not be all zeros")
+        XCTAssertLessThanOrEqual(worst / scale, 1e-4, "the gate's down projection")
+    }
+
+    /// The gate's apply, in ONE dispatch, against the host's rule -- and IN
+    /// PLACE, which is the form the visit uses (`attnReads` is both the input
+    /// row and the output row).
+    ///
+    /// The projection is a 64-wide dot per output element in both forms, so this
+    /// is the case where a transposed matrix (a row-major [width][rank] read as
+    /// [rank][width]) is the plausible bug -- and it would still produce
+    /// plausible-looking gates.
+    func testTheFusedGateApplyIsTheHostRuleAndInPlace() throws {
+        let (device, _, _) = try environment()
+        let width = 2_304, rank = 64
+        let current = values(width, seed: 84)
+        let message = values(width, seed: 85).map { $0 * 2 }
+        let gate = values(rank, seed: 86)
+        func projection(_ seed: Int) -> (bytes: [UInt16], rounded: [Float]) {
+            var bytes = [UInt16](repeating: 0, count: 3)
+            for value in values(width * rank, seed: seed) {
+                let bits = value.bitPattern
+                let rounding = UInt32(0x7FFF) + ((bits >> 16) & 1)
+                bytes.append(UInt16(truncatingIfNeeded: (bits + rounding) >> 16))
+            }
+            let rounded = bytes.dropFirst(3).map { Float(bitPattern: UInt32($0) << 16) }
+            return (bytes, rounded)
+        }
+        let forget = projection(87)
+        let gain = projection(88)
+        let forgetBuffer = try XCTUnwrap(device.makeBuffer(
+            bytes: forget.bytes, length: forget.bytes.count * MemoryLayout<UInt16>.stride,
+            options: .storageModeShared
+        ))
+        let gainBuffer = try XCTUnwrap(device.makeBuffer(
+            bytes: gain.bytes, length: gain.bytes.count * MemoryLayout<UInt16>.stride,
+            options: .storageModeShared
+        ))
+        let currentBuffer = try buffer(device, current)
+        let messageBuffer = try buffer(device, message)
+        let gateBuffer = try buffer(device, gate)
+        let widthBuffer = try buffer(device, [UInt32(width)])
+        let rankBuffer = try buffer(device, [UInt32(rank)])
+        let pad = UInt64(3 * MemoryLayout<UInt16>.stride)
+        let forgetOffsetBuffer = try buffer(device, [pad])
+        let gainOffsetBuffer = try buffer(device, [pad])
+        try run("inkling_gate_apply_f32", threads: (width, 1, 1), threadgroup: (64, 1, 1)) { encoder in
+            encoder.setBuffer(currentBuffer, offset: 0, index: 0)
+            encoder.setBuffer(messageBuffer, offset: 0, index: 1)
+            encoder.setBuffer(gateBuffer, offset: 0, index: 2)
+            encoder.setBuffer(forgetBuffer, offset: 0, index: 3)
+            encoder.setBuffer(gainBuffer, offset: 0, index: 4)
+            // The production shape: `current` is also the destination.
+            encoder.setBuffer(currentBuffer, offset: 0, index: 5)
+            encoder.setBuffer(widthBuffer, offset: 0, index: 6)
+            encoder.setBuffer(rankBuffer, offset: 0, index: 7)
+            encoder.setBuffer(forgetOffsetBuffer, offset: 0, index: 8)
+            encoder.setBuffer(gainOffsetBuffer, offset: 0, index: 9)
+        }
+        let actual = read(currentBuffer, width)
+        let expected = Inkling2Math.messageGate(
+            current: current, message: message,
+            forget: Inkling2Math.linear(forget.rounded, gate, rows: width),
+            gain: Inkling2Math.linear(gain.rounded, gate, rows: width)
+        )
+        let scale = expected.reduce(Float(0)) { max($0, abs($1)) }
+        let worst = zip(actual, expected).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+        print(
+            String(
+                format: "\u{1F50E} [inkling2 device] gate apply at %d x %d: %.2e relative, in place",
+                width, rank, worst / scale
+            )
+        )
+        XCTAssertGreaterThan(scale, 0, "the fixture must not be all zeros")
+        XCTAssertLessThanOrEqual(worst / scale, 1e-4, "the gate's apply")
+        // In place means every element moved: a buffer bound at the wrong index
+        // (the output aliasing `message`) would leave half the row unchanged.
+        XCTAssertGreaterThan(
+            zip(actual, current).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }, 1e-3,
+            "the apply must change the row it writes"
+        )
+    }
+
     func testTheGateInputJoinsTwoNormsAtTheirOwnOffsets() throws {
         let (device, _, _) = try environment()
         let width = 2_304
@@ -3983,6 +4125,135 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         withExtendedLifetime(engine) {}
     }
 
+    /// The attention half's input rule on the device, against the host's own
+    /// composition, on the checkpoint's weights (slice 47).
+    ///
+    /// `encodeAttentionGates` is the one place the three controller gates and
+    /// the three input norms are encoded together, so a wrong role (an `attn`
+    /// set where the `k` one belongs), a swapped message, a gain chosen by the
+    /// wrong `isFull` branch or an offset one row off is a plausible number with
+    /// no error path. The case pins the three buffers the projections read
+    /// against `host.messageGate` + `Inkling2Math.rmsNorm`, at a FULL core
+    /// layer's gains and a sliding one's shared gain, on three DIFFERENT reads
+    /// so a gate that ran on the wrong row cannot cancel.
+    func testTheFoldedAttentionGatesAreTheHostRule() throws {
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let summary = try inkling2MetalReadySummary(try engine.getSummary())
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let host = try Inkling2CPUForward(config: config, weights: source)
+        let deviceWeights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let metal = try Inkling2MetalForward(
+            device: device, library: library, queue: queue, weights: deviceWeights, host: host
+        )
+        let workspace = try Inkling2DeviceWorkspace(device: device, config: config, stagedPositions: 8)
+        let hidden = config.hiddenSize
+
+        func relative(_ mine: [Float], _ reference: [Float]) -> Float {
+            guard !reference.isEmpty, mine.count == reference.count else { return .infinity }
+            let scale = reference.reduce(Float(0)) { max($0, abs($1)) }
+            return zip(mine, reference).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+                / max(scale, 1e-9)
+        }
+
+        // Both branches, at a layer that HAS what each needs: `isFull` chooses
+        // the three per-projection gains or the one shared `attnNorm` -- and
+        // this checkpoint's core layers are 6-10 sliding and 11, 17 full, so a
+        // full core layer is the ONLY place both the gate's controllers and
+        // `q/k/v_input_norm` exist together. A first cut asked for the full
+        // branch at layer 6 and was refused by the catalog, which is the
+        // missing-weight path doing its job.
+        let slidingCore = config.loopCoreStart
+        let fullCore = (config.loopCoreStart..<config.loopCoreEnd).first {
+            !config.isLocalLayer($0)
+        }
+        guard let fullCore else {
+            throw XCTSkip("this config has no full-attention layer inside the loop core")
+        }
+        for (layer, isFull) in [(fullCore, true), (slidingCore, false)] {
+            // Three DISTINCT reads: a local layer reads its one query three
+            // times in production, so a case that fed one row would let a
+            // swapped row pass.
+            let reads = [values(hidden, seed: 91), values(hidden, seed: 92), values(hidden, seed: 93)]
+            let messages = [values(hidden, seed: 94), values(hidden, seed: 95), values(hidden, seed: 96)]
+            _ = try metal.stagingRows(workspace.attnReads, reads, width: hidden)
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            // A throw below must still close the encoder: Metal asserts on
+            // release, and that assertion is a process abort rather than the
+            // error the case is trying to read.
+            var ended = false
+            defer { if !ended { encoder.endEncoding() } }
+            let arena = Inkling2ScalarArena(device: device)
+            defer { arena.clear() }
+            try metal.encodeAttentionGates(
+                encoder: encoder, layer: layer, isFull: isFull,
+                messages: messages, workspace: workspace, arena: arena
+            )
+            encoder.endEncoding()
+            ended = true
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            let actual = [
+                metal.readBack(workspace.queryInput, count: hidden),
+                metal.readBack(workspace.keyInput, count: hidden),
+                metal.readBack(workspace.valueInput, count: hidden),
+            ]
+            let roles: [(Inkling2TensorRole, Inkling2TensorRole)] = [
+                (.controllerAttnDown, isFull ? .qInputNorm : .attnNorm),
+                (.controllerKDown, isFull ? .kInputNorm : .attnNorm),
+                (.controllerVDown, isFull ? .vInputNorm : .attnNorm),
+            ]
+            for index in 0..<3 {
+                let gated = try host.messageGate(
+                    role: roles[index].0, layer: layer,
+                    current: reads[index], message: messages[index]
+                )
+                let expected = Inkling2Math.rmsNorm(
+                    gated, gain: try source.matrix(roles[index].1, layer: layer),
+                    eps: config.rmsNormEps
+                )
+                XCTAssertLessThanOrEqual(
+                    relative(actual[index], expected), 1e-4,
+                    "layer \(layer)\(isFull ? ", full" : ", sliding") projection \(index)"
+                )
+            }
+            // The gate must have MOVED each row: an entry point that skipped it
+            // leaves the norms' own comparison intact and the projection inputs
+            // one gate short, which is exactly the defect the visit parity
+            // reports as a slow drift.
+            for index in 0..<3 {
+                let ungated = Inkling2Math.rmsNorm(
+                    reads[index],
+                    gain: try source.matrix(roles[index].1, layer: layer),
+                    eps: config.rmsNormEps
+                )
+                XCTAssertGreaterThan(
+                    relative(actual[index], ungated), 1e-3,
+                    "layer \(layer): the gate changed nothing on row \(index)"
+                )
+            }
+        }
+        withExtendedLifetime(engine) {}
+    }
 
     /// The agent half on the published checkpoint: the model writes a call, the
     /// result comes back in the family's own tool message, and the continuation
@@ -6116,6 +6387,18 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             print("\u{1F50E} [inkling2 where] MLP front arm: host from \(mlpFrontArm)")
         }
         defer { executor.foldsMLPFront = true }
+
+        // Slice 47's in-place arm: where the attention half's input rule (the
+        // three controller gates and the three input norms) runs. "host" is the
+        // pre-slice path exactly -- three `host.messageGate` calls and three
+        // host norms, staged by the attention half -- so the delta IS the fold.
+        let gateArm = "/tmp/dynamoe_inkling2_gate_form"
+        if let raw = try? String(contentsOfFile: gateArm, encoding: .utf8),
+           raw.trimmingCharacters(in: .whitespacesAndNewlines) == "host" {
+            executor.foldsMessageGates = false
+            print("\u{1F50E} [inkling2 where] gate arm: host from \(gateArm)")
+        }
+        defer { executor.foldsMessageGates = true }
 
         // Slice 36: the routing the walk actually asks the arenas for, recorded
         // so the eviction policy can be priced on it offline. Armed separately
