@@ -103,6 +103,82 @@ nonisolated public enum Inkling2KVQuantization {
     }
 }
 
+// MARK: - The FP32 ring's memory
+
+/// One FP32 ring's memory: two regions of `capacity * width` floats, keys and
+/// values, plus whatever owns them.
+///
+/// A ring is where a visit's rows are WRITTEN one at a time and READ whole, and
+/// the read has always been a copy into the device workspace. Holding the
+/// regions by pointer is what lets the read skip the copy instead: a device
+/// walk's `owner` is a pair of `.storageModeShared` Metal buffers, so the
+/// attention kernel binds the rows where the host appended them and the
+/// chronological view the kernel needs becomes a slot mapping
+/// (`(ringSlot + row) % ringSlots`) rather than 8.4 MB of memcpy a visit.
+nonisolated public final class Inkling2FP32Ring {
+    public let capacity: Int
+    public let width: Int
+    public let keys: UnsafeMutablePointer<Float>
+    public let values: UnsafeMutablePointer<Float>
+    /// The allocation behind `keys`/`values`. Opaque here: a host ring owns its
+    /// own memory, a device ring's owner is the Metal buffer pair the kernel is
+    /// handed, and keeping it here is what keeps the pointers valid.
+    public let owner: AnyObject?
+
+    public init(
+        capacity: Int,
+        width: Int,
+        keys: UnsafeMutablePointer<Float>,
+        values: UnsafeMutablePointer<Float>,
+        owner: AnyObject?
+    ) {
+        self.capacity = capacity
+        self.width = width
+        self.keys = keys
+        self.values = values
+        self.owner = owner
+    }
+
+    /// The default ring: memory this object owns and frees with the ring.
+    public static func host(capacity: Int, width: Int) -> Inkling2FP32Ring? {
+        let count = capacity * width
+        guard capacity > 0, width > 0, count > 0 else { return nil }
+        let keys = UnsafeMutablePointer<Float>.allocate(capacity: count)
+        let values = UnsafeMutablePointer<Float>.allocate(capacity: count)
+        keys.initialize(repeating: 0, count: count)
+        values.initialize(repeating: 0, count: count)
+        return Inkling2FP32Ring(
+            capacity: capacity, width: width, keys: keys, values: values,
+            owner: Inkling2HostRingOwner(keys: keys, values: values, count: count)
+        )
+    }
+}
+
+/// Frees a host ring's two regions when the ring goes away.
+nonisolated final class Inkling2HostRingOwner {
+    private let keys: UnsafeMutablePointer<Float>
+    private let values: UnsafeMutablePointer<Float>
+    private let count: Int
+
+    init(keys: UnsafeMutablePointer<Float>, values: UnsafeMutablePointer<Float>, count: Int) {
+        self.keys = keys
+        self.values = values
+        self.count = count
+    }
+
+    deinit {
+        keys.deinitialize(count: count)
+        keys.deallocate()
+        values.deinitialize(count: count)
+        values.deallocate()
+    }
+}
+
+/// Makes a ring of a given shape, or refuses it (nil). A host sequence gets the
+/// malloc'd form; a device walk attaches one that allocates Metal buffers, so
+/// the attention reads the rows rather than a copy of them.
+public typealias Inkling2FP32RingFactory = (_ capacity: Int, _ width: Int) -> Inkling2FP32Ring?
+
 // MARK: - Per-visit state
 
 /// One visit's KV rows and four convolution histories.
@@ -130,35 +206,54 @@ nonisolated public final class Inkling2VisitState {
     /// Per (row, KV head) FP16 scales, K and V separately. Empty in FP32.
     private var keyScales: [[UInt16]] = []
     private var valueScales: [[UInt16]] = []
-    /// The FP32 rows, in `float32` storage, as ONE flat ring: `ringCapacity`
-    /// rows of `ringWidth` floats, row 0 of the window at `ringHead`, row `i`
-    /// at `(ringHead + i) % ringCapacity`.
+    /// The FP32 rows, in `float32` storage, as ONE flat ring: `ringSlots` rows
+    /// of `ringWidth` floats, row 0 of the window at `ringSlot`, row `i` at
+    /// `(ringSlot + i) % ringSlots`.
     ///
-    /// A flat ring rather than `[[Float]]` because the device attention reads a
-    /// copy of the whole window and the copy is what this stage costs: at the
-    /// published 1,032-row context one visit stages 1,024 rows x 1,024 floats
-    /// x 2 regions = 8.4 MB, and a host-row-at-a-time copy of it was measured at
-    /// 1.28-1.54 ms of a 1.28-1.90 ms stage (slice 38). Out of a flat ring the
-    /// same bytes leave in at most TWO contiguous moves (a wrapped ring is two
-    /// spans), which the isolation probe priced at 1.6x the per-row form
-    /// (57.3 vs 34.5 GB/s).
+    /// A flat ring rather than `[[Float]]` because the device attention reads
+    /// the whole window: at the published 1,032-row context one visit reads
+    /// 1,024 rows x 1,024 floats x 2 regions = 8.4 MB. A row-at-a-time copy out
+    /// of it was measured at 1.28-1.54 ms of a 1.28-1.90 ms stage (slice 38)
+    /// and the contiguous form at 0.11 ms a visit (slice 43's walk profile).
+    /// The ring is ALSO where a device walk's rows live when `ringFactory`
+    /// allocates Metal buffers: the attention kernel binds it and maps a
+    /// chronological row to a slot, which is what removes that 0.11 ms
+    /// altogether (slice 44).
     ///
     /// `int8` keeps its `[[Int8]]` rows: its staging is a quarter of the bytes
     /// and the kernel reads a scale per (row, head), so there is nothing here
-    /// for a flat copy to win.
-    private var ringKeys: [Float] = []
-    private var ringValues: [Float] = []
+    /// for a flat ring to win.
+    ///
+    /// The ring a device walk binds, once it has attached a factory. Nil while
+    /// an `int8` visit, or before the first append of an FP32 one.
+    public private(set) var fp32Ring: Inkling2FP32Ring?
     /// Floats per row in the ring. Zero until the first append.
     private var ringWidth = 0
-    /// Rows the ring has room for. The ring is reserved, not compacted: a
-    /// windowed visit reserves its window on the first append and never grows,
-    /// a full visit doubles as its positions arrive. `residentBytes` reports
-    /// the rows HELD, which is the number a KV budget prices.
-    private var ringCapacity = 0
-    /// Ring slot holding the oldest retained row.
+    /// Ring slot holding the oldest retained row, and the rows currently held.
     private var ringHead = 0
-    /// Rows currently held.
     private var ringCount = 0
+    /// Where a new ring's memory comes from. The default is a host ring; a
+    /// device walk attaches a Metal-backed one before the first append.
+    private var ringFactory: Inkling2FP32RingFactory = { capacity, width in
+        Inkling2FP32Ring.host(capacity: capacity, width: width)
+    }
+
+    /// Slot the oldest held row occupies, and the slots the ring has. A reader
+    /// that binds the ring maps row `i` to `(ringSlot + i) % ringSlots`.
+    public var ringSlot: Int { ringHead }
+    public var ringSlots: Int { ringCapacity }
+    /// Rows the ring has room for. Reserved, not compacted: a windowed visit
+    /// ends up at its window, a full visit grows as its positions arrive.
+    /// `residentBytes` reports the rows HELD, which is what a KV budget prices.
+    private var ringCapacity: Int { fp32Ring?.capacity ?? 0 }
+
+    /// Hands every later ring allocation to this factory. A visit whose rows
+    /// already exist refuses it: moving live rows between allocations is the
+    /// caller's bug, not something a cache should do behind a reader's back.
+    public func attachRingFactory(_ factory: @escaping Inkling2FP32RingFactory) {
+        guard ringCount == 0, fp32Ring == nil else { return }
+        ringFactory = factory
+    }
 
     /// Keys and values as FP32, one row per retained position, chronologically.
     ///
@@ -171,11 +266,11 @@ nonisolated public final class Inkling2VisitState {
     /// read, and it is the price of the cache actually being a quarter of the
     /// size.
     public var keys: [[Float]] {
-        storage == .float32 ? ringRows(ringKeys)
+        storage == .float32 ? ringRows(fp32Ring?.keys)
             : zip(storedKeys, keyScales).map { Self.dequantize($0, $1, headWidth: headWidth) }
     }
     public var values: [[Float]] {
-        storage == .float32 ? ringRows(ringValues)
+        storage == .float32 ? ringRows(fp32Ring?.values)
             : zip(storedValues, valueScales).map { Self.dequantize($0, $1, headWidth: headWidth) }
     }
 
@@ -186,12 +281,12 @@ nonisolated public final class Inkling2VisitState {
     /// row. Zero rows in `int8`, whose staging walks stored bytes per row.
     @discardableResult
     public func copyKeyRows(into destination: UnsafeMutablePointer<Float>) -> Int {
-        copyRingRows(ringKeys, into: destination)
+        copyRingRows(fp32Ring?.keys, into: destination)
     }
 
     @discardableResult
     public func copyValueRows(into destination: UnsafeMutablePointer<Float>) -> Int {
-        copyRingRows(ringValues, into: destination)
+        copyRingRows(fp32Ring?.values, into: destination)
     }
 
     /// The stored bytes of a row and its per-head scales, for a reader that
@@ -257,18 +352,21 @@ nonisolated public final class Inkling2VisitState {
 
     /// Appends one position's K/V and returns the absolute range of rows the
     /// position may attend over.
-    public func append(key: [Float], value: [Float]) -> Range<Int> {
+    ///
+    /// Throws only when a ring has to GROW and its factory refuses the new
+    /// allocation: a silently short ring would be a cache that lost a position.
+    public func append(key: [Float], value: [Float]) throws -> Range<Int> {
         switch storage {
         case .float32:
-            if key.count != ringWidth { resizeRing(toWidth: key.count) }
+            if key.count != ringWidth { try resizeRing(toWidth: key.count) }
             guard ringWidth > 0 else {
                 // A zero-width row is not a position: without this the row
                 // count would advance while nothing became addressable.
                 return windowStart..<(windowStart + rowCount)
             }
-            ensureRingCapacity(ringCount + 1)
-            writeRingRow(key, into: &ringKeys, at: ringCount)
-            writeRingRow(value, into: &ringValues, at: ringCount)
+            try ensureRingCapacity(ringCount + 1)
+            writeRingRow(key, into: fp32Ring?.keys, at: ringCount)
+            writeRingRow(value, into: fp32Ring?.values, at: ringCount)
             ringCount += 1
         case .int8:
             // Per KV head, both directions, as the device kernel does it: one
@@ -400,10 +498,8 @@ nonisolated public final class Inkling2VisitState {
     }
 
     public func reset() {
-        ringKeys.removeAll()
-        ringValues.removeAll()
+        fp32Ring = nil
         ringWidth = 0
-        ringCapacity = 0
         ringHead = 0
         ringCount = 0
         storedKeys.removeAll()
@@ -418,16 +514,13 @@ nonisolated public final class Inkling2VisitState {
     // MARK: - The flat FP32 ring
 
     /// One row as `[[Float]]`, chronologically: the reader's form.
-    private func ringRows(_ storage: [Float]) -> [[Float]] {
-        guard ringWidth > 0, ringCount > 0, ringCapacity > 0 else { return [] }
+    private func ringRows(_ base: UnsafeMutablePointer<Float>?) -> [[Float]] {
+        guard let base, ringWidth > 0, ringCount > 0, ringCapacity > 0 else { return [] }
         var rows = [[Float]]()
         rows.reserveCapacity(ringCount)
-        storage.withUnsafeBufferPointer { source in
-            let base = source.baseAddress!
-            for row in 0..<ringCount {
-                let start = ((ringHead + row) % ringCapacity) * ringWidth
-                rows.append(Array(UnsafeBufferPointer(start: base + start, count: ringWidth)))
-            }
+        for row in 0..<ringCount {
+            let start = ((ringHead + row) % ringCapacity) * ringWidth
+            rows.append(Array(UnsafeBufferPointer(start: base + start, count: ringWidth)))
         }
         return rows
     }
@@ -435,34 +528,37 @@ nonisolated public final class Inkling2VisitState {
     /// Every retained row into `destination`, in position order: one `memcpy`
     /// from the head to the end of the ring, then one more for the rows that
     /// wrapped to its start. Returns the row count.
-    private func copyRingRows(_ storage: [Float], into destination: UnsafeMutablePointer<Float>) -> Int {
-        guard ringWidth > 0, ringCount > 0, ringCapacity > 0 else { return 0 }
+    private func copyRingRows(
+        _ base: UnsafeMutablePointer<Float>?, into destination: UnsafeMutablePointer<Float>
+    ) -> Int {
+        guard let base, ringWidth > 0, ringCount > 0, ringCapacity > 0 else { return 0 }
         let rowBytes = ringWidth * MemoryLayout<Float>.stride
         let leading = min(ringCount, ringCapacity - ringHead)
-        storage.withUnsafeBufferPointer { source in
-            let base = source.baseAddress!
-            if leading > 0 {
-                memcpy(destination, base + ringHead * ringWidth, leading * rowBytes)
-            }
-            let wrapped = ringCount - leading
-            if wrapped > 0 {
-                memcpy(destination + leading * ringWidth, base, wrapped * rowBytes)
-            }
+        if leading > 0 {
+            memcpy(destination, base + ringHead * ringWidth, leading * rowBytes)
+        }
+        let wrapped = ringCount - leading
+        if wrapped > 0 {
+            memcpy(destination + leading * ringWidth, base, wrapped * rowBytes)
         }
         return ringCount
     }
 
-    /// Writes one row at ring position `row` (0 is the oldest held row).
-    /// A short row is copied as far as it goes, which is what the row-at-a-time
-    /// staging copy did: a ragged row is a caller's bug, not a fault.
-    private func writeRingRow(_ row: [Float], into storage: inout [Float], at index: Int) {
-        guard ringWidth > 0, ringCapacity > 0 else { return }
+    /// Writes one row at ring position `index` (0 is the oldest held row).
+    /// A short row is copied as far as it goes and its tail zeroed, which is
+    /// what the array ring left behind: a ragged row is a caller's bug, not a
+    /// fault, and a peer's stale floats are worse than zeros.
+    private func writeRingRow(
+        _ row: [Float], into base: UnsafeMutablePointer<Float>?, at index: Int
+    ) {
+        guard let base, ringWidth > 0, ringCapacity > 0 else { return }
         let start = ((ringHead + index) % ringCapacity) * ringWidth
         let count = min(ringWidth, row.count)
-        _ = storage.withUnsafeMutableBufferPointer { destination in
-            row.withUnsafeBufferPointer { source in
-                memcpy(destination.baseAddress! + start, source.baseAddress!, count * MemoryLayout<Float>.stride)
-            }
+        row.withUnsafeBufferPointer { source in
+            memcpy(base + start, source.baseAddress!, count * MemoryLayout<Float>.stride)
+        }
+        if count < ringWidth {
+            memset(base + start + count, 0, (ringWidth - count) * MemoryLayout<Float>.stride)
         }
     }
 
@@ -473,55 +569,54 @@ nonisolated public final class Inkling2VisitState {
     /// and the growth copies are amortised to a few KB per position. It also
     /// keeps a half-full ring's slack bounded, which is what `residentBytes`
     /// reports against.
-    private func ensureRingCapacity(_ needed: Int) {
+    ///
+    /// Throws when the ring's factory refuses the new allocation, because a
+    /// ring that silently stayed at the old capacity would drop a position.
+    private func ensureRingCapacity(_ needed: Int) throws {
         guard needed > ringCapacity else { return }
-        relayoutRing(to: max(needed, ringCapacity + max(ringCapacity / 2, 16)))
+        try relayoutRing(to: max(needed, ringCapacity + max(ringCapacity / 2, 16)))
     }
 
     /// Re-lays the ring out chronologically into a new buffer of `capacity`
     /// rows. Rare: once per growth of a full-attention visit's cache.
-    private func relayoutRing(to capacity: Int) {
+    private func relayoutRing(to capacity: Int) throws {
         guard ringWidth > 0 else { return }
-        resizeRing(toWidth: ringWidth, capacity: capacity, rows: ringCount)
+        try resizeRing(toWidth: ringWidth, capacity: capacity, rows: ringCount)
     }
 
     /// Rebuilds the ring with a new row width and/or capacity, keeping the
     /// held rows in position order from slot 0.
-    private func resizeRing(toWidth width: Int, capacity: Int? = nil, rows: Int? = nil) {
+    ///
+    /// The allocation comes from `ringFactory`, so a device walk's growth is
+    /// another pair of shared Metal buffers and the old pair is released with
+    /// the old ring once its rows have been copied out.
+    private func resizeRing(
+        toWidth width: Int, capacity: Int? = nil, rows: Int? = nil
+    ) throws {
         guard width > 0 else { return }
         let held = rows ?? ringCount
         let target = capacity ?? max(held, 16)
-        var keys = [Float](repeating: 0, count: target * width)
-        var values = [Float](repeating: 0, count: target * width)
-        if ringWidth > 0, ringCapacity > 0, held > 0 {
-            let copyWidth = min(ringWidth, width)
-            ringKeys.withUnsafeBufferPointer { source in
-                keys.withUnsafeMutableBufferPointer { destination in
-                    for row in 0..<held {
-                        let from = ((ringHead + row) % ringCapacity) * ringWidth
-                        memcpy(
-                            destination.baseAddress! + row * width, source.baseAddress! + from,
-                            copyWidth * MemoryLayout<Float>.stride
-                        )
-                    }
-                }
-            }
-            ringValues.withUnsafeBufferPointer { source in
-                values.withUnsafeMutableBufferPointer { destination in
-                    for row in 0..<held {
-                        let from = ((ringHead + row) % ringCapacity) * ringWidth
-                        memcpy(
-                            destination.baseAddress! + row * width, source.baseAddress! + from,
-                            copyWidth * MemoryLayout<Float>.stride
-                        )
-                    }
-                }
+        guard let next = ringFactory(target, width) else {
+            throw Inkling2ForwardError.unsupported(
+                "could not allocate an FP32 KV ring of \(target) rows x \(width) floats"
+            )
+        }
+        if let old = fp32Ring, old.width > 0, old.capacity > 0, held > 0 {
+            let copyWidth = min(old.width, width)
+            for row in 0..<held {
+                let from = ((ringHead + row) % old.capacity) * old.width
+                memcpy(
+                    next.keys + row * width, old.keys + from,
+                    copyWidth * MemoryLayout<Float>.stride
+                )
+                memcpy(
+                    next.values + row * width, old.values + from,
+                    copyWidth * MemoryLayout<Float>.stride
+                )
             }
         }
-        ringKeys = keys
-        ringValues = values
+        fp32Ring = next
         ringWidth = width
-        ringCapacity = target
         ringHead = 0
         ringCount = held
     }

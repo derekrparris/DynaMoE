@@ -441,15 +441,15 @@ final class Inkling2KVStorageTests: XCTestCase {
     /// the stored ones. This is the whole point of the setting -- a decoded copy
     /// on the side is no memory saved at all -- so it is asserted on the byte
     /// count, not inferred from the field names.
-    func testInt8HoldsLessThanFloat32() {
+    func testInt8HoldsLessThanFloat32() throws {
         let rows = 64, width = 128
         let fp32 = visit(storage: .float32, window: 1_000, full: true, width: width)
         let int8 = visit(storage: .int8, heads: 4, window: 1_000, full: true, width: width)
         for row in 0..<rows {
             let key = (0..<width).map { Float($0 + row) / Float(width) }
             let value = (0..<width).map { Float(row) - Float($0) / Float(width) }
-            _ = fp32.append(key: key, value: value)
-            _ = int8.append(key: key, value: value)
+            _ = try fp32.append(key: key, value: value)
+            _ = try int8.append(key: key, value: value)
         }
         // FP32: 64 rows x 2 vectors x 128 values x 4 bytes.
         XCTAssertEqual(fp32.residentBytes, rows * 2 * width * 4)
@@ -466,11 +466,11 @@ final class Inkling2KVStorageTests: XCTestCase {
 
     /// A stored row is a row of the cache, and the cache still reads it back in
     /// full: same count, same width, same order.
-    func testTheCacheKeepsTheRowsItWasGiven() {
+    func testTheCacheKeepsTheRowsItWasGiven() throws {
         for storage in [Inkling2KVStorage.float32, .int8] {
             let state = visit(storage: storage)
-            _ = state.append(key: [1, 2, 3, 4], value: [5, 6, 7, 8])
-            _ = state.append(key: [9, 10, 11, 12], value: [13, 14, 15, 16])
+            _ = try state.append(key: [1, 2, 3, 4], value: [5, 6, 7, 8])
+            _ = try state.append(key: [9, 10, 11, 12], value: [13, 14, 15, 16])
             XCTAssertEqual(state.keys.count, 2, "\(storage)")
             XCTAssertEqual(state.values.count, 2, "\(storage)")
             XCTAssertEqual(state.keys[0].count, 4, "\(storage)")
@@ -482,14 +482,14 @@ final class Inkling2KVStorageTests: XCTestCase {
 
     /// A ring drops from the front in both storages, so a chronological read
     /// stays chronological: the oldest row is the one that goes.
-    func testTheRingDropsTheOldestRowInBothStorages() {
+    func testTheRingDropsTheOldestRowInBothStorages() throws {
         for storage in [Inkling2KVStorage.float32, .int8] {
             let state = visit(storage: storage, window: 2, full: false)
-            var range = state.append(key: [1, 0, 0, 0], value: [1, 0, 0, 0])
+            var range = try state.append(key: [1, 0, 0, 0], value: [1, 0, 0, 0])
             XCTAssertEqual(range, 0..<1)
-            range = state.append(key: [2, 0, 0, 0], value: [2, 0, 0, 0])
+            range = try state.append(key: [2, 0, 0, 0], value: [2, 0, 0, 0])
             XCTAssertEqual(range, 0..<2)
-            range = state.append(key: [3, 0, 0, 0], value: [3, 0, 0, 0])
+            range = try state.append(key: [3, 0, 0, 0], value: [3, 0, 0, 0])
             XCTAssertEqual(range, 1..<3, "\(storage): the window slid by one")
             XCTAssertEqual(state.keys.count, 2, "\(storage)")
             let tolerance: Float = storage == .int8 ? 0.03 : 0
@@ -499,17 +499,17 @@ final class Inkling2KVStorageTests: XCTestCase {
     }
 
     /// A rollback removes the same rows the append added, in both storages.
-    func testARollbackRemovesTheRowsInBothStorages() {
+    func testARollbackRemovesTheRowsInBothStorages() throws {
         for storage in [Inkling2KVStorage.float32, .int8] {
             let state = visit(storage: storage)
-            for index in 0..<4 { _ = state.append(key: [Float(index), 0, 0, 0], value: [Float(index), 0, 0, 0]) }
+            for index in 0..<4 { _ = try state.append(key: [Float(index), 0, 0, 0], value: [Float(index), 0, 0, 0]) }
             XCTAssertEqual(state.rollback(to: 2), 2, "\(storage)")
             XCTAssertEqual(state.keys.count, 2, "\(storage)")
             XCTAssertEqual(state.committedPositions, 2, "\(storage)")
             let tolerance: Float = storage == .int8 ? 0.03 : 0
             XCTAssertEqual(state.keys[1][0], 1, accuracy: tolerance, "\(storage)")
             // And the next append continues from there rather than skipping.
-            _ = state.append(key: [9, 0, 0, 0], value: [9, 0, 0, 0])
+            _ = try state.append(key: [9, 0, 0, 0], value: [9, 0, 0, 0])
             XCTAssertEqual(state.keys[2][0], 9, accuracy: tolerance, "\(storage)")
         }
     }
@@ -517,13 +517,13 @@ final class Inkling2KVStorageTests: XCTestCase {
     /// The flat ring hands a whole window to the staging buffer in position
     /// order, including after it has wrapped: the copy is at most two `memcpy`
     /// spans, so a wrapped ring is exactly where an off-by-one would show up.
-    func testTheFlatRingCopiesAWholeWindowInPositionOrder() {
+    func testTheFlatRingCopiesAWholeWindowInPositionOrder() throws {
         let state = visit(storage: .float32, window: 3, full: false, width: 5)
         // Nine appends over a three-row window: the ring wraps three times and
         // keeps rows 6, 7 and 8.
         for index in 0..<9 {
             let row = (0..<5).map { Float(index * 10 + $0) }
-            _ = state.append(key: row, value: row.map { -$0 })
+            _ = try state.append(key: row, value: row.map { -$0 })
         }
         XCTAssertEqual(state.rowCount, 3)
         XCTAssertEqual(state.rowWidth, 5)
@@ -550,10 +550,10 @@ final class Inkling2KVStorageTests: XCTestCase {
     /// strides: the rows already held keep their values, padded to the new
     /// width. Nothing in the forward pass does this, which is why it must not
     /// silently corrupt the cache if it ever does.
-    func testAWiderRowReLaysTheRingOutWithoutLosingRows() {
+    func testAWiderRowReLaysTheRingOutWithoutLosingRows() throws {
         let state = visit(storage: .float32, window: 4, full: false, width: 2)
-        _ = state.append(key: [1, 2], value: [3, 4])
-        _ = state.append(key: [5, 6, 7], value: [8, 9, 10])
+        _ = try state.append(key: [1, 2], value: [3, 4])
+        _ = try state.append(key: [5, 6, 7], value: [8, 9, 10])
         XCTAssertEqual(state.rowWidth, 3)
         XCTAssertEqual(state.keys, [[1, 2, 0], [5, 6, 7]])
         XCTAssertEqual(state.values, [[3, 4, 0], [8, 9, 10]])
@@ -561,10 +561,10 @@ final class Inkling2KVStorageTests: XCTestCase {
 
     /// A full-attention visit's cache grows by re-laying its ring out, and the
     /// rows survive every growth in position order.
-    func testAFullVisitKeepsItsRowsAcrossRingGrowth() {
+    func testAFullVisitKeepsItsRowsAcrossRingGrowth() throws {
         let state = visit(storage: .float32, window: 4, full: true, width: 2)
         for index in 0..<40 {
-            _ = state.append(key: [Float(index), Float(index) + 0.5], value: [0, 0])
+            _ = try state.append(key: [Float(index), Float(index) + 0.5], value: [0, 0])
         }
         XCTAssertEqual(state.rowCount, 40)
         XCTAssertEqual(state.keys.map { $0[0] }, (0..<40).map(Float.init))
@@ -573,10 +573,10 @@ final class Inkling2KVStorageTests: XCTestCase {
 
     /// The scale is per KV HEAD: one head's large values must not coarsen
     /// another head's small ones.
-    func testEachHeadGetsItsOwnScale() {
+    func testEachHeadGetsItsOwnScale() throws {
         // Two heads of width two: head 0 is tiny, head 1 is full scale.
         let state = visit(storage: .int8, heads: 2, width: 4)
-        _ = state.append(key: [0.001, -0.001, 127, -127], value: [0, 0, 0, 0])
+        _ = try state.append(key: [0.001, -0.001, 127, -127], value: [0, 0, 0, 0])
         let row = state.keys[0]
         // Head 0's step is 0.001/127, so its values survive to within that;
         // a row-wide scale would round them both to zero.
@@ -587,9 +587,9 @@ final class Inkling2KVStorageTests: XCTestCase {
 
     /// A zero row stays zero: the floored scale is finite, so nothing becomes
     /// NaN even though the FP16 scale rounds to zero.
-    func testAZeroRowStaysZero() {
+    func testAZeroRowStaysZero() throws {
         let state = visit(storage: .int8)
-        _ = state.append(key: [0, 0, 0, 0], value: [0, 0, 0, 0])
+        _ = try state.append(key: [0, 0, 0, 0], value: [0, 0, 0, 0])
         XCTAssertEqual(state.keys[0], [0, 0, 0, 0])
         XCTAssertEqual(state.values[0], [0, 0, 0, 0])
     }
@@ -991,13 +991,13 @@ final class Inkling2LayerRuleTests: XCTestCase {
     /// The KV row cap is a budget, not a ring: a full-attention visit reports
     /// capacity and stops growing, while a ring visit keeps dropping from the
     /// front and must never be refused at the same number.
-    func testTheRowCapAppliesToFullAttentionOnly() {
+    func testTheRowCapAppliesToFullAttentionOnly() throws {
         let full = Inkling2VisitState(
             isFullAttention: true, window: 2, stateWidths: [2, 2, 2, 2], historyDepth: 0, maxRows: 3
         )
         for position in 0..<3 {
             XCTAssertFalse(full.isAtCapacity, "position \(position) is inside the cap")
-            _ = full.append(key: [1, 1], value: [1, 1])
+            _ = try full.append(key: [1, 1], value: [1, 1])
         }
         XCTAssertTrue(full.isAtCapacity)
         XCTAssertEqual(full.keys.count, 3, "a full visit keeps every row it took")
@@ -1005,7 +1005,7 @@ final class Inkling2LayerRuleTests: XCTestCase {
         let ring = Inkling2VisitState(
             isFullAttention: false, window: 2, stateWidths: [2, 2, 2, 2], historyDepth: 0, maxRows: nil
         )
-        for _ in 0..<10 { _ = ring.append(key: [1, 1], value: [1, 1]) }
+        for _ in 0..<10 { _ = try ring.append(key: [1, 1], value: [1, 1]) }
         XCTAssertFalse(ring.isAtCapacity, "a ring is bounded by its window, never by the KV budget")
         XCTAssertEqual(ring.keys.count, 2)
         XCTAssertEqual(ring.windowStart, 8)

@@ -14163,6 +14163,13 @@ kernel void inkling_attention_split_f32(
     constant uint32_t& splits [[buffer(17)]],
     device float* scoreDump [[buffer(18)]],
     constant bool& dumpsScores [[buffer(19)]],
+    // The visit's FP32 ring, when the rows are read where the host wrote them
+    // rather than from a chronological copy: row `i` of the window lives at
+    // slot `(ringSlot + i) % ringSlots`. Both zero means the bound buffers are
+    // already in position order, which is what a staged copy (and every caller
+    // that predates the ring) passes.
+    constant uint32_t& ringSlot [[buffer(20)]],
+    constant uint32_t& ringSlots [[buffer(21)]],
     threadgroup float* shared [[threadgroup(0)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgSize [[threads_per_threadgroup]],
@@ -14186,8 +14193,10 @@ kernel void inkling_attention_split_f32(
     // The sink joins split 0's max and denominator so it enters the softmax
     // exactly once, which is the single-threadgroup kernel's `maximum`.
     float localMax = split == 0 ? sinkLogits[head] : -INFINITY;
+    uint slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+        ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
     for (uint row = firstRow; row < lastRow; row++) {
-        device const float* key = keys + ((uint64_t)row * kvWidth) + ((uint64_t)kvHead * headDim);
+        device const float* key = keys + ((uint64_t)slot * kvWidth) + ((uint64_t)kvHead * headDim);
         float localDot = 0.0f;
         for (uint d = tid; d < headDim; d += tgSize) { localDot += q[d] * key[d]; }
         float dot = threadgroup_reduce_sum(localDot, shared, tid, tgSize);
@@ -14204,6 +14213,7 @@ kernel void inkling_attention_split_f32(
         if (dumpsScores && head == 0 && tid == 0) { scoreDump[row] = score; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         localMax = max(localMax, score);
+        slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
     }
 
     float denominator = split == 0 ? exp(sinkLogits[head] - localMax) : 0.0f;
@@ -14215,19 +14225,30 @@ kernel void inkling_attention_split_f32(
     for (uint d = tid; d < headDim; d += tgSize) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         uint row = firstRow;
+        slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+            ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
         for (; row + 4 <= lastRow; row += 4) {
+            uint s0 = slot;
+            slot = (ringSlots > 0 && s0 + 1 == ringSlots) ? 0 : s0 + 1;
+            uint s1 = slot;
+            slot = (ringSlots > 0 && s1 + 1 == ringSlots) ? 0 : s1 + 1;
+            uint s2 = slot;
+            slot = (ringSlots > 0 && s2 + 1 == ringSlots) ? 0 : s2 + 1;
+            uint s3 = slot;
+            slot = (ringSlots > 0 && s3 + 1 == ringSlots) ? 0 : s3 + 1;
             a0 += exp(scores[row - firstRow] - localMax)
-                * values[(uint64_t)row * kvWidth + column + d];
+                * values[(uint64_t)s0 * kvWidth + column + d];
             a1 += exp(scores[row + 1 - firstRow] - localMax)
-                * values[(uint64_t)(row + 1) * kvWidth + column + d];
+                * values[(uint64_t)s1 * kvWidth + column + d];
             a2 += exp(scores[row + 2 - firstRow] - localMax)
-                * values[(uint64_t)(row + 2) * kvWidth + column + d];
+                * values[(uint64_t)s2 * kvWidth + column + d];
             a3 += exp(scores[row + 3 - firstRow] - localMax)
-                * values[(uint64_t)(row + 3) * kvWidth + column + d];
+                * values[(uint64_t)s3 * kvWidth + column + d];
         }
         for (; row < lastRow; row++) {
             a0 += exp(scores[row - firstRow] - localMax)
-                * values[(uint64_t)row * kvWidth + column + d];
+                * values[(uint64_t)slot * kvWidth + column + d];
+            slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
         }
         mine[2 + d] = (a0 + a1) + (a2 + a3);
     }

@@ -1306,7 +1306,7 @@ final class Inkling2KvStoreCostTests: XCTestCase {
         }
         let rows = (0..<visits).map { row(seed: $0) }
 
-        func position(storage: Inkling2KVStorage) -> (best: Double, states: [Inkling2VisitState]) {
+        func position(storage: Inkling2KVStorage) throws -> (best: Double, states: [Inkling2VisitState]) {
             var best = Double.greatestFiniteMagnitude
             var last: [Inkling2VisitState] = []
             // Best of three: the first loop pays for allocation and the last one
@@ -1321,7 +1321,7 @@ final class Inkling2KvStoreCostTests: XCTestCase {
                 }
                 let started = CFAbsoluteTimeGetCurrent()
                 for (visit, state) in states.enumerated() {
-                    _ = state.append(key: rows[visit], value: rows[visit])
+                    _ = try state.append(key: rows[visit], value: rows[visit])
                 }
                 best = min(best, (CFAbsoluteTimeGetCurrent() - started) * 1_000)
                 last = states
@@ -1329,8 +1329,8 @@ final class Inkling2KvStoreCostTests: XCTestCase {
             return (best, last)
         }
 
-        let exact = position(storage: .float32)
-        let compact = position(storage: .int8)
+        let exact = try position(storage: .float32)
+        let compact = try position(storage: .int8)
         for state in exact.states + compact.states {
             XCTAssertEqual(state.committedPositions, 1)
             XCTAssertEqual(state.rowCount, 1)
@@ -1420,7 +1420,7 @@ final class Inkling2StagingCostTests: XCTestCase {
         )
         for position in 0..<(appends ?? rows) {
             let values = row(width: width, seed: position)
-            _ = state.append(key: values, value: values)
+            _ = try state.append(key: values, value: values)
         }
         // A windowed visit's cache must have stopped at the window, or the
         // copy would grow with the position exactly as a full visit's does.
