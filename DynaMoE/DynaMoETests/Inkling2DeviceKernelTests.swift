@@ -587,7 +587,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
 
         /// The same rows as `splits` threadgroups per head plus a combine pass.
         func split(
-            rows: Int, keys: MTLBuffer, vals: MTLBuffer, splits: Int, rounds: Int = 5
+            rows: Int, keys: MTLBuffer, vals: MTLBuffer, splits: Int, rounds: Int = 5,
+            ringSlot: UInt32 = 0, ringSlots: UInt32 = 0
         ) throws -> (millis: Double, output: [Float]) {
             let chunk = (rows + splits - 1) / splits
             let output = try buffer(device, [Float](repeating: 0, count: heads * headDim))
@@ -601,6 +602,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 UInt32(0), UInt32(rows - 1), UInt32(dRel), UInt32(extent),
                 UInt32(chunk), UInt32(splits)
             ])
+            let ringConstants = try scalars([ringSlot, ringSlots])
             let combineConstants = try scalars([UInt32(heads), UInt32(headDim), UInt32(splits)])
             var best = Double.greatestFiniteMagnitude
             var result: [Float] = []
@@ -620,6 +622,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 }
                 encoder.setBuffer(scoreDump, offset: 0, index: 18)
                 encoder.setBuffer(dumpsScores, offset: 0, index: 19)
+                for (index, constant) in ringConstants.enumerated() {
+                    encoder.setBuffer(constant, offset: 0, index: 20 + index)
+                }
                 encoder.setThreadgroupMemoryLength(
                     (32 + chunk) * MemoryLayout<Float>.stride, index: 0
                 )
@@ -711,6 +716,238 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 )
             }
         }
+    }
+
+    // MARK: The KV ring a device visit appends into
+
+    /// Slice 44: a visit's FP32 rows are read where the host appended them.
+    ///
+    /// The kernel's only change is an index -- `(ringSlot + row) % ringSlots`
+    /// instead of `row` -- and that is exactly the kind of change that fails
+    /// quietly: one slot off reads a neighbouring row's floats, which is a
+    /// plausible number and a wrong answer. So the SAME rows are built twice,
+    /// once chronologically and once written into a wrapped ring at their
+    /// slots, and the two arms must agree to the bit at the published geometry.
+    ///
+    /// The second half drives `Inkling2VisitState` through a Metal ring factory
+    /// and walks it past its window, so what the kernel maps is the ring the
+    /// append-and-drop bookkeeping actually produced. It also prints what the
+    /// copy this replaces costs: the walk's own profile billed it at 0.11 ms of
+    /// a 1.71 ms visit (slice 43), and it is 8.4 MB a visit at this width.
+    func testTheAttentionReadsTheRingTheHostAppendedInto() throws {
+        let (device, library, queue) = try environment()
+        let heads = 24, kvHeads = 8, headDim = 128
+        let groups = heads / kvHeads
+        let kvWidth = kvHeads * headDim
+        let dRel = 16, extent = 1_024
+        let splitPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_f32"))))
+        let combinePipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_combine_f32"))))
+        let query = try buffer(device, values(heads * headDim, seed: 41))
+        let relative = try buffer(device, values(heads * dRel, seed: 42))
+        let bank = try buffer(device, values(dRel * extent, seed: 43))
+        let sink = try buffer(device, values(heads, seed: 44))
+
+        func scalars(_ values: [UInt32]) throws -> [MTLBuffer] {
+            try values.map { try buffer(device, [$0]) }
+        }
+
+        /// One pass of the shipped split pair over `rows` rows, with the ring
+        /// arguments given. `ringSlots == 0` is the staged (chronological) arm.
+        func attend(
+            keys: MTLBuffer, vals: MTLBuffer, rows: Int, position: Int,
+            ringSlot: UInt32, ringSlots: UInt32
+        ) throws -> [Float] {
+            let plan = Inkling2AttentionSplit.plan(rowCount: rows)
+            let partials = try buffer(
+                device, [Float](repeating: 0, count: plan.splits * heads * (headDim + 2)))
+            let output = try buffer(device, [Float](repeating: 0, count: heads * headDim))
+            let dump = try buffer(device, [Float](repeating: 0, count: rows))
+            var flag = false
+            let dumps = try XCTUnwrap(device.makeBuffer(
+                bytes: &flag, length: MemoryLayout<Bool>.stride, options: .storageModeShared))
+            let constants = try scalars([
+                UInt32(heads), UInt32(groups), UInt32(headDim), UInt32(kvWidth), UInt32(rows),
+                UInt32(0), UInt32(position), UInt32(dRel), UInt32(extent),
+                UInt32(plan.chunk), UInt32(plan.splits)
+            ])
+            let ringConstants = try scalars([ringSlot, ringSlots])
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            encoder.setComputePipelineState(splitPipeline)
+            encoder.setThreadgroupMemoryLength(
+                (32 + plan.chunk) * MemoryLayout<Float>.stride, index: 0)
+            encoder.setBuffer(query, offset: 0, index: 0)
+            encoder.setBuffer(keys, offset: 0, index: 1)
+            encoder.setBuffer(vals, offset: 0, index: 2)
+            encoder.setBuffer(relative, offset: 0, index: 3)
+            encoder.setBuffer(bank, offset: 0, index: 4)
+            encoder.setBuffer(sink, offset: 0, index: 5)
+            encoder.setBuffer(partials, offset: 0, index: 6)
+            for (index, constant) in constants.enumerated() {
+                encoder.setBuffer(constant, offset: 0, index: 7 + index)
+            }
+            encoder.setBuffer(dump, offset: 0, index: 18)
+            encoder.setBuffer(dumps, offset: 0, index: 19)
+            for (index, constant) in ringConstants.enumerated() {
+                encoder.setBuffer(constant, offset: 0, index: 20 + index)
+            }
+            encoder.dispatchThreadgroups(
+                MTLSize(width: heads * plan.splits, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+            )
+            encoder.endEncoding()
+            let combiner = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            combiner.setComputePipelineState(combinePipeline)
+            combiner.setBuffer(partials, offset: 0, index: 0)
+            combiner.setBuffer(output, offset: 0, index: 1)
+            for (index, constant) in try scalars([UInt32(heads), UInt32(headDim), UInt32(plan.splits)])
+                .enumerated() {
+                combiner.setBuffer(constant, offset: 0, index: 2 + index)
+            }
+            combiner.dispatchThreadgroups(
+                MTLSize(width: heads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+            )
+            combiner.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            return read(output, heads * headDim)
+        }
+
+        func difference(_ actual: [Float], _ expected: [Float]) -> Float {
+            guard actual.count == expected.count else { return .infinity }
+            var worst: Float = 0
+            for index in actual.indices { worst = max(worst, abs(actual[index] - expected[index])) }
+            return worst
+        }
+
+        // The window, chronological: what the staging copy handed the kernel
+        // before this slice, and the oracle for both ring arms.
+        let rows = 1_024
+        let chronologicalKeys = values(rows * kvWidth, seed: 45)
+        let chronologicalValues = values(rows * kvWidth, seed: 46)
+        let flat = try attend(
+            keys: try buffer(device, chronologicalKeys), vals: try buffer(device, chronologicalValues),
+            rows: rows, position: rows - 1, ringSlot: 0, ringSlots: 0
+        )
+        XCTAssertTrue(flat.allSatisfy(\.isFinite), "the staged arm must be finite")
+
+        // The SAME rows in a wrapped ring: a 1,024-slot ring whose oldest row
+        // sits at slot 300, so 724 rows are above the head and 300 below it.
+        // A mapping off by one wraps in the wrong place and reads its
+        // neighbour, which this catches exactly rather than approximately.
+        let head = 300
+        var wrappedKeys = [Float](repeating: 0, count: rows * kvWidth)
+        var wrappedValues = [Float](repeating: 0, count: rows * kvWidth)
+        for row in 0..<rows {
+            let slot = (head + row) % rows
+            wrappedKeys.replaceSubrange(
+                (slot * kvWidth)..<((slot + 1) * kvWidth),
+                with: chronologicalKeys[(row * kvWidth)..<((row + 1) * kvWidth)]
+            )
+            wrappedValues.replaceSubrange(
+                (slot * kvWidth)..<((slot + 1) * kvWidth),
+                with: chronologicalValues[(row * kvWidth)..<((row + 1) * kvWidth)]
+            )
+        }
+        let ringKeys = try buffer(device, wrappedKeys)
+        let ringValues = try buffer(device, wrappedValues)
+        let byRing = try attend(
+            keys: ringKeys, vals: ringValues, rows: rows, position: rows - 1,
+            ringSlot: UInt32(head), ringSlots: UInt32(rows)
+        )
+        XCTAssertEqual(
+            difference(byRing, flat), 0,
+            "a wrapped ring addressed by slot must read exactly the rows the copy held"
+        )
+        // And the mapping is load-bearing: the same buffer read as if it were
+        // chronological must NOT agree, or this case would pass with the slots
+        // ignored.
+        let misread = try attend(
+            keys: ringKeys, vals: ringValues, rows: rows, position: rows - 1,
+            ringSlot: 0, ringSlots: 0
+        )
+        XCTAssertGreaterThan(
+            difference(misread, flat), 1e-2, "the fixture must tell a ring from a copy"
+        )
+
+        // The state's own bookkeeping, through a Metal factory: append past the
+        // window so the ring wraps, then read it both ways.
+        let state = Inkling2VisitState(
+            isFullAttention: false, window: rows, stateWidths: [kvWidth], historyDepth: 3
+        )
+        state.attachRingFactory { capacity, width in
+            let bytes = capacity * width * MemoryLayout<Float>.stride
+            guard capacity > 0, width > 0, bytes > 0,
+                let keys = device.makeBuffer(length: bytes, options: .storageModeShared),
+                let values = device.makeBuffer(length: bytes, options: .storageModeShared)
+            else { return nil }
+            return Inkling2FP32Ring(
+                capacity: capacity, width: width,
+                keys: keys.contents().bindMemory(to: Float.self, capacity: capacity * width),
+                values: values.contents().bindMemory(to: Float.self, capacity: capacity * width),
+                owner: Inkling2DeviceRingOwner(keys: keys, values: values)
+            )
+        }
+        let appended = rows + 16
+        for index in 0..<appended {
+            try state.append(
+                key: values(kvWidth, seed: 900 + index), value: values(kvWidth, seed: 1_900 + index)
+            )
+        }
+        XCTAssertEqual(state.rowCount, rows, "the window must hold exactly its rows")
+        XCTAssertEqual(state.windowStart, appended - rows)
+        let ring = try XCTUnwrap(state.fp32Ring, "the factory must own the rows")
+        let owner = try XCTUnwrap(ring.owner as? Inkling2DeviceRingOwner)
+        XCTAssertGreaterThanOrEqual(ring.capacity, rows)
+
+        var copiedKeys = [Float](repeating: 0, count: rows * kvWidth)
+        var copiedValues = [Float](repeating: 0, count: rows * kvWidth)
+        let copiedRowCount = copiedKeys.withUnsafeMutableBufferPointer { pointer in
+            state.copyKeyRows(into: pointer.baseAddress!)
+        }
+        copiedValues.withUnsafeMutableBufferPointer { pointer in
+            state.copyValueRows(into: pointer.baseAddress!)
+        }
+        XCTAssertEqual(copiedRowCount, rows)
+        let rowAtATime = state.keys.flatMap { $0 }
+        XCTAssertEqual(difference(copiedKeys, rowAtATime), 0, "the copy is the ring, in order")
+
+        let position = state.windowStart + rows - 1
+        let fromCopy = try attend(
+            keys: try buffer(device, copiedKeys), vals: try buffer(device, copiedValues),
+            rows: rows, position: position, ringSlot: 0, ringSlots: 0
+        )
+        let fromRing = try attend(
+            keys: owner.keys, vals: owner.values, rows: rows, position: position,
+            ringSlot: UInt32(state.ringSlot), ringSlots: UInt32(state.ringSlots)
+        )
+        XCTAssertEqual(
+            difference(fromRing, fromCopy), 0,
+            "the visit's own ring must read as its own chronological copy"
+        )
+
+        // What the copy costs, for the record: this is what a visit paid before
+        // the ring, and it is the number the walk's profile billed at 0.11 ms.
+        let scratch = try buffer(device, [Float](repeating: 0, count: rows * kvWidth))
+        var best = Double.greatestFiniteMagnitude
+        for round in 0..<5 {
+            let began = DispatchTime.now().uptimeNanoseconds
+            let destination = scratch.contents().bindMemory(to: Float.self, capacity: rows * kvWidth)
+            _ = state.copyKeyRows(into: destination)
+            _ = state.copyValueRows(into: destination)
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+            if round > 0 { best = min(best, elapsed) }
+        }
+        print(String(
+            format: "inkling2 KV ring: %d rows x %d floats x 2 regions = %.2f MB copied out of a "
+                + "wrapped ring in %.4f ms (%.1f GB/s); a device visit reads the ring instead",
+            rows, kvWidth, Double(rows * kvWidth * 2 * 4) / 1_048_576, best,
+            Double(rows * kvWidth * 2 * 4) / 1_048_576 / 1_024 / best * 1_000
+        ))
     }
 
     // MARK: Experts
@@ -1682,7 +1919,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             historyDepth: 3, maxRows: keyRows, storage: .int8, heads: kvHeads
         )
         for row in 0..<keyRows {
-            _ = state.append(key: keyRowsFloat[row], value: valueRowsFloat[row])
+            _ = try state.append(key: keyRowsFloat[row], value: valueRowsFloat[row])
         }
         let relative = values(heads * dRel, seed: 92)
         let bank = values(dRel * extent, seed: 93)
@@ -1818,7 +2055,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             }
         }
         for index in 0..<3 {
-            _ = state.append(key: row(seed: 100 + index), value: row(seed: 110 + index))
+            _ = try state.append(key: row(seed: 100 + index), value: row(seed: 110 + index))
         }
         let rows = try quantized.stage(state)
         XCTAssertEqual(rows, 3)
@@ -1871,7 +2108,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             isFullAttention: true, window: 8, stateWidths: [kvWidth, kvWidth, 64, 64],
             historyDepth: 3, maxRows: capacity, storage: .float32, heads: config.numKeyValueHeads
         )
-        _ = plain.append(key: values(kvWidth, seed: 7), value: values(kvWidth, seed: 8))
+        _ = try plain.append(key: values(kvWidth, seed: 7), value: values(kvWidth, seed: 8))
         XCTAssertThrowsError(try quantized.stage(plain)) { error in
             XCTAssertTrue(
                 "\(error)".contains("float32"),
@@ -2067,7 +2304,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             historyDepth: config.convKernelSize - 1
         )
         for row in 0..<3 {
-            _ = state.append(
+            _ = try state.append(
                 key: values(kvHeads * headDim, seed: 60 + row),
                 value: values(kvHeads * headDim, seed: 70 + row)
             )
@@ -5111,6 +5348,18 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             print("\u{1F50E} [inkling2 where] scalar bind arm: buffer from \(bindArm)")
         }
 
+        // Slice 44's in-place arm: whether a visit's KV rows are copied into the
+        // workspace before the attention reads them. "copy" is the pre-slice-44
+        // path; the default binds the visit's own ring and maps rows to slots.
+        // The ring, the appends and the bytes are identical either way, so the
+        // delta IS the copy.
+        let ringArm = "/tmp/dynamoe_inkling2_ring_form"
+        if let raw = try? String(contentsOfFile: ringArm, encoding: .utf8),
+           raw.trimmingCharacters(in: .whitespacesAndNewlines) == "copy" {
+            executor.copiesRingsToTheWorkspace = true
+            print("\u{1F50E} [inkling2 where] KV ring arm: copy from \(ringArm)")
+        }
+
         // Slice 36: the routing the walk actually asks the arenas for, recorded
         // so the eviction policy can be priced on it offline. Armed separately
         // from the profile because a policy needs the WHOLE walk's routing and
@@ -5146,6 +5395,17 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 format: "\u{1F50E} [inkling2 where] %d positions in %.1f s = %.1f ms/position "
                     + "(profile on for the last %d)",
                 positions, seconds, seconds * 1_000 / Double(positions), positions - profiledFrom
+            )
+        )
+        // Slice 44's lazy rings: what the walk's reallocations cost, so the
+        // whole-walk total can be read against the steady-state per-visit one.
+        print(
+            String(
+                format: "\u{1F50E} [inkling2 where] KV rings: %d allocation(s), %.1f MB, %.1f ms "
+                    + "across the walk",
+                executor.ringAllocationStats.count,
+                Double(executor.ringAllocationStats.bytes) / 1_048_576,
+                Double(executor.ringAllocationStats.nanoseconds) / 1_000_000
             )
         )
         if let trace = executor.routingTrace {

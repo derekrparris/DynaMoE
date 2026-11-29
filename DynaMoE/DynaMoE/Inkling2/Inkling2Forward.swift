@@ -1050,7 +1050,7 @@ nonisolated public final class Inkling2CPUForward {
                     + "\(state.maxRows ?? 0). Start a new conversation or raise the context budget."
             )
         }
-        _ = state.append(key: key, value: value)
+        _ = try state.append(key: key, value: value)
 
         // Relative bias: R from the pre-attention hidden, banked by backward
         // distance, zero outside the extent.
