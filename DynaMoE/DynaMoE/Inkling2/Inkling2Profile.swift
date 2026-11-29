@@ -255,6 +255,7 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         expertBytes = 0
         attentionQueries = 0
         arena = nil
+        foldedAttentionHalves = 0
     }
 
     /// Takes the arena's counters as they stand. Cumulative on the arena's
@@ -295,6 +296,21 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         wallNanoseconds += wall
         attentionQueries += queries
     }
+
+    /// Records that one visit's attention front and tail shared a buffer.
+    ///
+    /// Both stages still bill their own wall, but only the tail bills the
+    /// COMMIT, so `attentionFront` legitimately has none -- and the stage gate
+    /// that says a committing stage must bill a buffer has to be able to tell
+    /// "this stage stopped measuring" from "this stage's buffer is the next
+    /// stage's" (slice 45).
+    public func recordFoldedAttentionHalf() {
+        foldedAttentionHalves += 1
+    }
+
+    /// Visits whose attention front and tail rode ONE command buffer, so the
+    /// front's stage legitimately bills no commit of its own.
+    public private(set) var foldedAttentionHalves: Int = 0
 
     /// Bills the routed experts one visit ran, and the bytes their banks occupy.
     public func recordExperts(count: Int, bytes: UInt64) {
@@ -337,6 +353,12 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         var line = "inkling2 profile [\(label)]: \(visits) visits at \(rate(wallNanoseconds)) ms"
         line += " (\(commits) commit(s), \(experts) experts, "
         line += String(format: "%.1f", Double(expertBytes) / 1_048_576) + " MB of expert banks)"
+        // A folded visit's two attention stages share one buffer, so the commit
+        // count alone cannot say whether the fold was taken or the path fell
+        // back -- this names it (slice 45).
+        if foldedAttentionHalves > 0 {
+            line += ", \(foldedAttentionHalves) attention half(es) on one commit"
+        }
         line += "; " + parts.joined(separator: " | ")
         line += "; drain \(rate(drain)) of which queue \(rate(queueWait)), device \(rate(device))"
         if let arena {

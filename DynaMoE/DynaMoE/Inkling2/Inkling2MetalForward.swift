@@ -604,8 +604,9 @@ nonisolated public final class Inkling2ScalarArena {
 /// binds these two buffers instead of a chronological copy of them: the host
 /// append writes a row at its ring slot and the kernel maps the row it wants to
 /// that slot. `.storageModeShared` is what makes the append a plain `memcpy`,
-/// exactly as the host ring's own write is.
-nonisolated final class Inkling2DeviceRingOwner {
+/// exactly as the host ring's own write is -- and, since slice 45, what lets a
+/// blit fill a row inside the command buffer that attends over it.
+nonisolated final class Inkling2DeviceRingOwner: Inkling2DeviceWritableRing {
     let keys: MTLBuffer
     let values: MTLBuffer
 
@@ -689,6 +690,26 @@ nonisolated public final class Inkling2MetalForward {
     /// append put it; this seam restores the copy so the two paths can be
     /// measured in one process over the same bytes.
     public var copiesRingsToTheWorkspace = false
+
+    /// Computes the relative states and the sink logits on the DEVICE, in the
+    /// front's own encoder, instead of on the host between the halves.
+    ///
+    /// Both are projections of `queryInput` -- an array the front stages
+    /// before it encodes anything -- so the GPU can produce them while the
+    /// tail's own buffer is still being built, and the host stops holding a
+    /// value the tail needs (slice 45). Off restores the host path so the two
+    /// can be measured in one build.
+    public var computesAttentionStateOnDevice = true
+
+    /// Encodes the attention front and the tail into ONE command buffer when
+    /// the compute seam above leaves nothing for the host to carry between
+    /// them: the row's slot is reserved before the tail is encoded and a blit
+    /// fills it in that same buffer.
+    ///
+    /// Off restores the two commits, which is what the walk paid before slice
+    /// 45; the seam exists because the saving IS the second commit's pickup and
+    /// a reader has to be able to price it against the same bytes.
+    public var foldsAttentionCommits = true
 
     /// Rings a device visit appends its rows into: one pair of `.storageModeShared`
     /// buffers per ring, attached to a state before its first append.
@@ -1557,6 +1578,14 @@ nonisolated public final class Inkling2MetalForward {
     /// copies the result back. The staging is a few hundred KB against tens of
     /// GFLOP of work at these widths, so it is not what the port is for -- the
     /// port is the arithmetic.
+    ///
+    /// It is ONE command buffer when the state's rows live where a blit can
+    /// write them: the relative states, the sink logits and the new KV row are
+    /// all produced inside the buffer the attention reads (slice 45), so the
+    /// host carries nothing between the halves and only the two convolution
+    /// histories and the result cross back. A host ring -- `int8`, the A/B's
+    /// copy arm, a caller that staged its own rows -- keeps the two commits,
+    /// because the host would have to write that row itself.
     public func attentionHalf(
         layer: Int,
         state: Inkling2VisitState,
@@ -1598,6 +1627,21 @@ nonisolated public final class Inkling2MetalForward {
         let queryInputBuffer = try staging(workspace.queryInput, queryInput)
         let keyInputBuffer = try staging(workspace.keyInput, keyInput)
         let valueInputBuffer = try staging(workspace.valueInput, valueInput)
+
+        // Whether the halves can be ONE buffer, decided before anything is
+        // encoded. It takes two things: the tail's host values computed on the
+        // device (so the host carries nothing between the halves), and a KV row
+        // the GPU can fill in place (a `.storageModeShared` ring with a
+        // reservation for the slot this position goes into). A host ring --
+        // the A/B's copy arm, every `int8` visit, and every state that staged
+        // its own rows -- takes the two-commit path, because the host would have
+        // to write the row before the tail could read it.
+        var reservation: Inkling2RingReservation?
+        if foldsAttentionCommits, computesAttentionStateOnDevice,
+           state.storage == .float32, !copiesRingsToTheWorkspace {
+            reservation = try state.reserveRingAppend(width: kvHeads * headDim)
+        }
+        let folds = reservation != nil
 
         let encodeStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         let (commandBuffer, encoder) = try commandComponents()
@@ -1671,38 +1715,88 @@ nonisolated public final class Inkling2MetalForward {
         )
         try headNorm(encoder: encoder, vector: workspace.convolvedValue, headDim: headDim, heads: kvHeads, arena: arena)
 
-        encoder.endEncoding()
-        encoded = true
-        let frontCommit = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        commandBuffer.commit()
-        let frontWaitBegan = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        commandBuffer.waitUntilCompleted()
-        let frontWaitEnded = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        if let error = commandBuffer.error { throw error }
-        if let profile {
-            var billed = Inkling2StageTiming()
-            billed.add(
-                Inkling2BufferClock(
-                    encodeStart: encodeStart, commit: frontCommit, buffer: commandBuffer
-                ),
-                drainNanoseconds: frontWaitEnded - frontWaitBegan
+        // The relative states and the sink logits were the tail's only HOST
+        // values. Both are projections of `queryInput`, which was staged before
+        // anything here was encoded, and `inkling_l2_clip_scale_f32` is the
+        // host's own scale-then-clip-then-`tau` rule -- the query path already
+        // uses it -- so the GPU can produce them while the front's buffer is
+        // still open. What that leaves the tail is nothing but device memory,
+        // which is what makes the two halves one commit (slice 45).
+        if computesAttentionStateOnDevice {
+            try gemm(
+                encoder: encoder, role: .attnWrDu, layer: layer,
+                input: queryInputBuffer, inputOffset: 0,
+                output: workspace.relativeStates, outputOffset: 0,
+                rows: heads * config.dRel, columns: hidden,
+                arena: arena
             )
-            profile.record(
-                stage: .attentionFront,
-                wallNanoseconds: frontWaitEnded - stageStart,
-                buffers: billed
+            let rScale = try weights.tensor(.attnRelL2ClipScale, layer: layer)
+            try l2Clip(
+                encoder: encoder, vector: workspace.relativeStates, vectorOffset: 0,
+                scale: rScale.buffer, scaleOffset: Int(rScale.offset),
+                headDim: config.dRel, heads: heads,
+                threshold: config.relL2ClipThreshold, tau: tau,
+                arena: arena
+            )
+            try gemm(
+                encoder: encoder, role: .attnSinkProj, layer: layer,
+                input: queryInputBuffer, inputOffset: 0,
+                output: workspace.sinkLogits, outputOffset: 0,
+                rows: heads, columns: hidden,
+                arena: arena
             )
         }
 
-        // The host state advances NOW, from what the GPU actually produced:
-        // the convolution histories take the projections, and the position's own
-        // K/V joins the cache before the attention is encoded -- the host's
-        // `attention` appends at exactly this point, and a row staged before the
-        // write would be the previous position's.
-        // This stage is host-only and is the largest bucket a kernel change
-        // cannot touch, so its pieces are billed one at a time when a profile is
-        // armed: four read-backs, the append, two host projections, three small
-        // stagings and the KV row copy that grows with the context.
+        encoder.endEncoding()
+        encoded = true
+        let frontCommit = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+        // A folded visit has ONE buffer for both halves, so the front has
+        // nothing to wait for: its stage is its own encode, and the tail below
+        // bills the commit and the window (which now spans both halves).
+        var frontWaitEnded = frontCommit
+        if folds {
+            if let profile {
+                profile.record(
+                    stage: .attentionFront,
+                    wallNanoseconds: frontCommit - stageStart,
+                    buffers: Inkling2StageTiming()
+                )
+                profile.recordFoldedAttentionHalf()
+            }
+        } else {
+            commandBuffer.commit()
+            let frontWaitBegan = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+            commandBuffer.waitUntilCompleted()
+            frontWaitEnded = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+            if let error = commandBuffer.error { throw error }
+            if let profile {
+                var billed = Inkling2StageTiming()
+                billed.add(
+                    Inkling2BufferClock(
+                        encodeStart: encodeStart, commit: frontCommit, buffer: commandBuffer
+                    ),
+                    drainNanoseconds: frontWaitEnded - frontWaitBegan
+                )
+                profile.record(
+                    stage: .attentionFront,
+                    wallNanoseconds: frontWaitEnded - stageStart,
+                    buffers: billed
+                )
+            }
+        }
+
+        // The host state advances: the convolution histories take the
+        // pre-convolution rows, and the position's own K/V joins the cache
+        // before the attention is encoded -- the host's `attention` appends at
+        // exactly this point, and a row staged before the write would be the
+        // previous position's.
+        //
+        // A FOLDED visit does the row with a blit into the slot the reservation
+        // named and leaves the histories for after its single wait: they are
+        // read by the NEXT visit, and the workspace buffers they read are
+        // untouched by the tail, so nothing needs a round trip to push them.
+        // What is left of this stage is the bank's staging -- the one host array
+        // the tail still reads -- plus the blit's encode.
         var stateStamp = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         func bill(_ detail: Inkling2VisitDetail) {
             guard let profile, stateStamp != 0 else { return }
@@ -1715,62 +1809,123 @@ nonisolated public final class Inkling2MetalForward {
             if stateStamp != 0 { stateStamp = DispatchTime.now().uptimeNanoseconds }
         }
 
-        let keyValues = readBack(workspace.key, count: kvHeads * headDim)
-        let valueValues = readBack(workspace.value, count: kvHeads * headDim)
-        let convolvedKey = readBack(workspace.convolvedKey, count: kvHeads * headDim)
-        let convolvedValue = readBack(workspace.convolvedValue, count: kvHeads * headDim)
-        bill(.kvReadBack)
-        state.pushConvolution(0, value: keyValues)
-        state.pushConvolution(1, value: valueValues)
-        _ = try state.append(key: convolvedKey, value: convolvedValue)
-        bill(.kvAppend)
-
-        // The relative states and the sink logits are small host-side
-        // projections; the kernel only needs their results, and computing them
-        // on the host keeps this stage's device part to what it is for.
-        let relative = try relativeStates(
-            layer: layer, queryInput: queryInput, position: position, isFull: isFull,
-            profile: profile
-        )
-        skip()
-        let sink = try sinkLogits(layer: layer, queryInput: queryInput, profile: profile)
-        skip()
-        let relativeBuffer = try staging(workspace.relativeStates, relative)
-        let sinkBuffer = try staging(workspace.sinkLogits, sink)
-        let bankValues = try hostMatrix(.attnRelLogitsProj, layer: layer)
-        let bankBuffer = try staging(workspace.bank, bankValues)
-        bill(.stateStaging)
-
-        // The KV rows this position attends over. A device ring is already in
-        // memory the attention binds, so there is nothing to move; a host ring
-        // (the A/B's arm, and every `int8` visit) is copied here first.
-        // A ring is bindable when its owner is the Metal pair this walk's
-        // factory makes. A state that already held rows when the factory was
-        // attached (a caller staging its own rows, which is how the stage's own
-        // tests fabricate one) keeps its host ring and takes the copy path, so
-        // the two forms cannot be confused for one another.
-        let ring = state.storage == .float32 && !copiesRingsToTheWorkspace
-            ? state.fp32Ring.flatMap { $0.owner is Inkling2DeviceRingOwner ? $0 : nil }
-            : nil
+        let relativeBuffer: MTLBuffer
+        let sinkBuffer: MTLBuffer
+        let bankBuffer: MTLBuffer
         let rows: Int
-        if let ring {
-            rows = state.rowCount
-            // The profile's staged-shape line is what a copy's rate is read
-            // against; a ring moves nothing, so it reports the shape only.
-            profile?.recordStagedShape(rows: rows, width: state.rowWidth, storage: "float32")
+        var attentionRing: Inkling2FP32Ring?
+        var ringMapping: (slot: Int, slots: Int)?
+        let tailBuffer: MTLCommandBuffer
+        var tailEncoder: MTLComputeCommandEncoder
+        if folds, let reservation {
+            guard let ring = state.fp32Ring,
+                  let deviceRing = ring.owner as? Inkling2DeviceRingOwner else {
+                throw Inkling2ForwardError.unsupported(
+                    "the reserved KV row has no Metal ring to write it into"
+                )
+            }
+            let bankValues = try hostMatrix(.attnRelLogitsProj, layer: layer)
+            bankBuffer = try staging(workspace.bank, bankValues)
+            bill(.stateStaging)
+            let rowBytes = kvHeads * headDim * MemoryLayout<Float>.stride
+            guard let blit = commandBuffer.makeBlitCommandEncoder() else {
+                throw Inkling2ForwardError.unsupported("could not make a blit encoder")
+            }
+            blit.copy(
+                from: workspace.convolvedKey, sourceOffset: 0,
+                to: deviceRing.keys, destinationOffset: reservation.slot * rowBytes,
+                size: rowBytes
+            )
+            blit.copy(
+                from: workspace.convolvedValue, sourceOffset: 0,
+                to: deviceRing.values, destinationOffset: reservation.slot * rowBytes,
+                size: rowBytes
+            )
+            blit.endEncoding()
+            relativeBuffer = workspace.relativeStates
+            sinkBuffer = workspace.sinkLogits
+            rows = reservation.rows
+            attentionRing = ring
+            // The reservation's base is the slot of the OLDEST row AFTER the
+            // append, which is what the kernel maps chronological row 0 to; the
+            // window it reports starts at the position the append advanced it to.
+            ringMapping = (slot: reservation.base, slots: state.ringSlots)
+            guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+                throw Inkling2ForwardError.unsupported("could not make a compute encoder")
+            }
+            tailEncoder = encoder
+            tailBuffer = commandBuffer
+            bill(.kvAppend)
+            profile?.recordStagedShape(
+                rows: rows, width: state.rowWidth, storage: "float32"
+            )
         } else {
-            rows = try workspace.stage(state, profile: profile)
+            let keyValues = readBack(workspace.key, count: kvHeads * headDim)
+            let valueValues = readBack(workspace.value, count: kvHeads * headDim)
+            let convolvedKey = readBack(workspace.convolvedKey, count: kvHeads * headDim)
+            let convolvedValue = readBack(workspace.convolvedValue, count: kvHeads * headDim)
+            bill(.kvReadBack)
+            state.pushConvolution(0, value: keyValues)
+            state.pushConvolution(1, value: valueValues)
+            _ = try state.append(key: convolvedKey, value: convolvedValue)
+            bill(.kvAppend)
+
+            // The relative states and the sink logits are small host-side
+            // projections; the kernel only needs their results, and computing
+            // them on the host keeps this stage's device part to what it is for.
+            if computesAttentionStateOnDevice {
+                relativeBuffer = workspace.relativeStates
+                sinkBuffer = workspace.sinkLogits
+            } else {
+                let relative = try relativeStates(
+                    layer: layer, queryInput: queryInput, position: position, isFull: isFull,
+                    profile: profile
+                )
+                skip()
+                relativeBuffer = try staging(workspace.relativeStates, relative)
+                let sink = try sinkLogits(layer: layer, queryInput: queryInput, profile: profile)
+                skip()
+                sinkBuffer = try staging(workspace.sinkLogits, sink)
+            }
+            let bankValues = try hostMatrix(.attnRelLogitsProj, layer: layer)
+            bankBuffer = try staging(workspace.bank, bankValues)
+            bill(.stateStaging)
+
+            // The KV rows this position attends over. A device ring is already
+            // in memory the attention binds, so there is nothing to move; a
+            // host ring (the A/B's arm, and every `int8` visit) is copied here
+            // first. A ring is bindable when its owner is the Metal pair this
+            // walk's factory makes; a state that already held rows when the
+            // factory was attached (a caller staging its own rows, which is how
+            // the stage's own tests fabricate one) keeps its host ring and
+            // takes the copy path, so the two forms cannot be confused.
+            let ring = state.storage == .float32 && !copiesRingsToTheWorkspace
+                ? state.fp32Ring.flatMap { $0.owner is Inkling2DeviceRingOwner ? $0 : nil }
+                : nil
+            attentionRing = ring
+            if let ring {
+                rows = state.rowCount
+                // The profile's staged-shape line is what a copy's rate is read
+                // against; a ring moves nothing, so it reports the shape only.
+                profile?.recordStagedShape(
+                    rows: rows, width: state.rowWidth, storage: "float32"
+                )
+            } else {
+                rows = try workspace.stage(state, profile: profile)
+            }
+            bill(.rowStaging)
+            let components = try commandComponents()
+            tailBuffer = components.0
+            tailEncoder = components.1
         }
-        bill(.rowStaging)
         let tailStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         if let profile {
             profile.record(
                 stage: .attentionState,
-                wallNanoseconds: tailStart - frontWaitEnded,
+                wallNanoseconds: tailStart - (folds ? frontCommit : frontWaitEnded),
                 buffers: Inkling2StageTiming()
             )
         }
-        let (tailBuffer, tailEncoder) = try commandComponents()
         let tailArena = scalarArena()
         defer { tailArena.clear() }
         var tailEncoded = false
@@ -1778,7 +1933,7 @@ nonisolated public final class Inkling2MetalForward {
 
         try attention(
             encoder: tailEncoder, workspace: workspace, state: state, rows: rows,
-            ring: ring,
+            ring: attentionRing, ringMapping: ringMapping,
             position: position, relative: relativeBuffer, bank: bankBuffer,
             sink: sinkBuffer, output: workspace.attentionOutput, arena: tailArena,
             dumpsScores: dumpsAttentionScores
@@ -1837,6 +1992,15 @@ nonisolated public final class Inkling2MetalForward {
                 buffers: billed
             )
         }
+        if folds {
+            // The histories the fold deferred. The workspace still holds this
+            // position's pre-convolution projections -- the tail never wrote
+            // them -- so the read-backs happen here instead of in a round trip
+            // before the tail, and the next visit's convolutions see the rows it
+            // expects.
+            state.pushConvolution(0, value: readBack(workspace.key, count: kvHeads * headDim))
+            state.pushConvolution(1, value: readBack(workspace.value, count: kvHeads * headDim))
+        }
         if foldsPostAttentionConvolution {
             state.pushConvolution(2, value: readBack(workspace.projectionOutput, count: hidden))
         }
@@ -1851,12 +2015,19 @@ nonisolated public final class Inkling2MetalForward {
     /// `i` to slot `(ringSlot + i) % ringSlots` and reads the ring; without one
     /// the rows come from the workspace's chronological staging copy (the A/B's
     /// arm, `int8`, and every test that dispatches the kernel directly).
+    ///
+    /// `ringMapping` overrides the mapping the STATE reports. A folded visit's
+    /// reservation has already advanced the state, so the two agree today --
+    /// the override is passed anyway so the mapping travels with the row the
+    /// blit filled, and a future booking that no longer mutates the state
+    /// cannot silently leave the kernel reading a window one row behind.
     func attention(
         encoder: MTLComputeCommandEncoder,
         workspace: Inkling2DeviceWorkspace,
         state: Inkling2VisitState,
         rows: Int,
         ring: Inkling2FP32Ring? = nil,
+        ringMapping: (slot: Int, slots: Int)? = nil,
         position: Int,
         relative: MTLBuffer,
         bank: MTLBuffer,
@@ -1922,8 +2093,14 @@ nonisolated public final class Inkling2MetalForward {
             // its own row range, so head 0's slots are filled exactly once.
             encoder.setBuffer(workspace.scoreDump, offset: 0, index: 18)
             arena.bind(dumpsScores, to: encoder, index: 19)
-            arena.bind(UInt32(ring == nil ? 0 : state.ringSlot), to: encoder, index: 20)
-            arena.bind(UInt32(ring == nil ? 0 : state.ringSlots), to: encoder, index: 21)
+            arena.bind(
+                UInt32(ring == nil ? 0 : (ringMapping?.slot ?? state.ringSlot)),
+                to: encoder, index: 20
+            )
+            arena.bind(
+                UInt32(ring == nil ? 0 : (ringMapping?.slots ?? state.ringSlots)),
+                to: encoder, index: 21
+            )
         case .int8:
             encoder.setComputePipelineState(try pipeline("inkling_attention_split_int8_f32"))
             encoder.setBuffer(workspace.query, offset: 0, index: 0)
