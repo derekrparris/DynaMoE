@@ -347,6 +347,20 @@ nonisolated public final class Inkling2DeviceWorkspace {
     public let mlpGate: MTLBuffer
     public let mlpForget: MTLBuffer
     public let mlpGain: MTLBuffer
+    /// The attention half's input rule when it runs on the device (slice 47):
+    /// `attnReads` holds the host block read's three rows (the gates' `current`
+    /// rows), `attnMessages` the three cross-pass messages (each gate's other
+    /// half), and `attnGate` the rank-wide vector one gate computes before its
+    /// apply. The gates write `attnReads` in place and the norms write
+    /// `queryInput`/`keyInput`/`valueInput`, which the projections already bind.
+    public let attnReads: MTLBuffer
+    public let attnMessages: MTLBuffer
+    public let attnGate: MTLBuffer
+    /// A full layer's per-head dynamic convolution taps: `weight_proj` applied
+    /// to the NORMED projection input, one `kernel`-wide row per KV head. Only
+    /// used when the input rule ran on the device -- the host path projects and
+    /// stages them itself -- so it is one small buffer for both geometries.
+    public let convTaps: MTLBuffer
 
     /// The most stack rows one visit's MLP read can be handed.
     ///
@@ -458,6 +472,16 @@ nonisolated public final class Inkling2DeviceWorkspace {
         mlpGate = try make(config.gateRank * MemoryLayout<Float>.stride, "mlp gate rank")
         mlpForget = try make(hiddenBytes, "mlp forget")
         mlpGain = try make(hiddenBytes, "mlp gain")
+        // Three rows each: the reads and the messages are one per projection
+        // (q, k, v), and a gate's apply writes its row back in place.
+        attnReads = try make(3 * hiddenBytes, "attention gate reads")
+        attnMessages = try make(3 * hiddenBytes, "attention gate messages")
+        attnGate = try make(config.gateRank * MemoryLayout<Float>.stride, "attention gate rank")
+        let tapHeads = max(config.numKeyValueHeads, config.swaNumKeyValueHeads)
+        convTaps = try make(
+            tapHeads * config.convKernelSize * MemoryLayout<Float>.stride,
+            "dynamic convolution taps"
+        )
     }
 
     /// Copies one visit's retained key and value rows into the staging buffers.
@@ -772,6 +796,23 @@ nonisolated public final class Inkling2MetalForward {
     /// which is the arm the fold is measured against.
     public var foldsMLPFront = true
 
+    /// Runs the attention half's input rule -- the three controller message
+    /// gates and the three input norms -- in the attention half's own front
+    /// buffer (slice 47).
+    ///
+    /// A gate is host arithmetic the GPU cannot overlap: it is 35.04 us at the
+    /// published widths and runs three times on every message-carrying visit, so
+    /// it is the largest host stage left in a position. Its inputs are the block
+    /// read's output (a host array the visit already holds) and the three
+    /// cross-pass messages, and its output is the three buffers the projections
+    /// bind, so nothing crosses back.
+    ///
+    /// Off restores the pre-slice path exactly -- three `host.messageGate`
+    /// calls and three host norms, staged by the attention half -- which is the
+    /// arm the fold is measured against. A visit that builds no messages keeps
+    /// the host path regardless: there is no gate to move.
+    public var foldsMessageGates = true
+
     /// Rings a device visit appends its rows into: one pair of `.storageModeShared`
     /// buffers per ring, attached to a state before its first append.
     ///
@@ -907,6 +948,8 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_short_conv_f32",
         "inkling_dynamic_conv_f32",
         "inkling_message_gate_f32",
+        "inkling_gate_vector_f32",
+        "inkling_gate_apply_f32",
         "inkling_l2_clip_scale_f32",
         "inkling_l2_clip_f32",
         "inkling_gate_multiply_f32",
@@ -1579,6 +1622,14 @@ nonisolated public final class Inkling2MetalForward {
         isFull: Bool,
         headDim: Int,
         output: MTLBuffer,
+        // A full layer's dynamic taps: the NORMED projection input on the
+        // device and the buffer the projected taps go into. Nil on every path
+        // whose caller still holds that vector on the host (the A/B's arm, the
+        // tests, the post-attention and post-MLP convolutions, which are static
+        // either way).
+        dynamicInputBuffer: MTLBuffer? = nil,
+        dynamicTapsBuffer: MTLBuffer? = nil,
+        dynamicInputWidth: Int = 0,
         arena: Inkling2ScalarArena
     ) throws {
         let kernelSize = config.convKernelSize
@@ -1591,6 +1642,13 @@ nonisolated public final class Inkling2MetalForward {
         // `mlp_sconv`) even though both are hidden-wide -- folding them onto
         // one made the post-MLP convolution read the attention's taps.
         let isDynamic = isFull && (index == 0 || index == 1)
+        // A dynamic layer's taps are a projection of the SAME input the K/V
+        // projection read, and that input is a DEVICE value once the attention
+        // input rule runs on the device (slice 47) -- so the projection is a
+        // dispatch here rather than a `host.linear` whose input the host does
+        // not have. The host path stays for every caller that still holds the
+        // normed vector (the A/B's arm, the tests).
+        var deviceDynamicTaps: MTLBuffer?
         let tapsRole: Inkling2TensorRole
         switch index {
         case 0: tapsRole = isDynamic ? .attnKSconvStatic : .attnKSconvWeight
@@ -1602,7 +1660,25 @@ nonisolated public final class Inkling2MetalForward {
         // The dynamic taps come from a projection of the SAME input the K/V
         // projection read, one `kernel`-wide vector per KV head.
         var dynamicTaps: [Float] = []
-        if isDynamic {
+        if isDynamic, let dynamicInputBuffer, let tapBuffer = dynamicTapsBuffer {
+            try gemm(
+                encoder: encoder, role: index == 0 ? .attnKSconvProj : .attnVSconvProj,
+                layer: layer, input: dynamicInputBuffer, inputOffset: 0,
+                output: tapBuffer, outputOffset: 0,
+                rows: (valuesCount / headDim) * kernelSize, columns: dynamicInputWidth,
+                arena: arena
+            )
+            deviceDynamicTaps = tapBuffer
+        } else if isDynamic {
+            // An EMPTY `dynamicInput` is the folded call's statement that the
+            // normed vector lives on the device. Reaching the host path with it
+            // would project a zero vector and compute plausible taps from
+            // nothing, so it is refused rather than run.
+            guard !dynamicInput.isEmpty else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "the dynamic convolution has no host input: pass its device buffer"
+                )
+            }
             let projection = try hostMatrix(
                 index == 0 ? .attnKSconvProj : .attnVSconvProj, layer: layer
             )
@@ -1625,7 +1701,13 @@ nonisolated public final class Inkling2MetalForward {
             throw Inkling2ForwardError.unsupported("could not stage the convolution history")
         }
         if isDynamic {
-            guard let dynamicBuffer = arena.make(staging: dynamicTaps) else {
+            let dynamicBuffer: MTLBuffer?
+            if let deviceDynamicTaps {
+                dynamicBuffer = deviceDynamicTaps
+            } else {
+                dynamicBuffer = arena.make(staging: dynamicTaps)
+            }
+            guard let dynamicBuffer else {
                 throw Inkling2ForwardError.unsupported("could not stage the dynamic convolution taps")
             }
             encoder.setComputePipelineState(try pipeline("inkling_dynamic_conv_f32"))
@@ -1708,6 +1790,12 @@ nonisolated public final class Inkling2MetalForward {
         // and it needs the host's own seed/stack/message, which the caller has
         // before the visit encodes.
         mlpFront: Inkling2MLPFrontInputs? = nil,
+        // Runs the three controller gates and the three input norms in this
+        // half's front buffer (slice 47). When it is set, the three vectors
+        // above are the block read's outputs -- the gates' `current` rows --
+        // and NOT normed inputs: the norm runs on the device, into the same
+        // three workspace buffers the projections bind.
+        messageGates: Inkling2AttentionGateInputs? = nil,
         profile: Inkling2VisitProfile? = nil
     ) throws -> [Float] {
         if mlpFront != nil, !foldsPostAttentionConvolution {
@@ -1737,10 +1825,24 @@ nonisolated public final class Inkling2MetalForward {
             "attention tail", roles: [.attnGate, .attnWoUd], layer: layer
         )
 
-        // Inputs staged once; every stage reads them.
-        let queryInputBuffer = try staging(workspace.queryInput, queryInput)
-        let keyInputBuffer = try staging(workspace.keyInput, keyInput)
-        let valueInputBuffer = try staging(workspace.valueInput, valueInput)
+        // Inputs staged once; every stage reads them. With the gates folded the
+        // three vectors are the pre-gate reads, so the buffers the projections
+        // bind are written by the device instead (see `encodeAttentionGates`).
+        let queryInputBuffer: MTLBuffer
+        let keyInputBuffer: MTLBuffer
+        let valueInputBuffer: MTLBuffer
+        if messageGates != nil {
+            try stagingRows(
+                workspace.attnReads, [queryInput, keyInput, valueInput], width: hidden
+            )
+            queryInputBuffer = workspace.queryInput
+            keyInputBuffer = workspace.keyInput
+            valueInputBuffer = workspace.valueInput
+        } else {
+            queryInputBuffer = try staging(workspace.queryInput, queryInput)
+            keyInputBuffer = try staging(workspace.keyInput, keyInput)
+            valueInputBuffer = try staging(workspace.valueInput, valueInput)
+        }
 
         // Whether the halves can be ONE buffer, decided before anything is
         // encoded. It takes two things: the tail's host values computed on the
@@ -1770,6 +1872,19 @@ nonisolated public final class Inkling2MetalForward {
         // caller can read (the same rule the vision kernels recorded).
         var encoded = false
         defer { if !encoded { encoder.endEncoding() } }
+
+        // The input rule, when it is folded: the three controller gates and the
+        // three input norms write `queryInput`/`keyInput`/`valueInput`, which
+        // the three projections below read. It runs FIRST because those
+        // projections bind its output, and on this encoder because a compute
+        // encoder's dispatches run in the order they were encoded.
+        if let messageGates {
+            try encodeAttentionGates(
+                encoder: encoder, layer: layer, isFull: isFull,
+                messages: messageGates.messages, workspace: workspace, arena: arena
+            )
+            profile?.recordFoldedMessageGates()
+        }
 
         // Q: project, then scale + L2 clip (+ log scale on a full layer).
         try gemm(
@@ -1802,8 +1917,16 @@ nonisolated public final class Inkling2MetalForward {
         )
         try convolve(
             encoder: encoder, state: state, index: 0,
-            values: workspace.key, valuesCount: kvHeads * headDim, dynamicInput: keyInput,
-            layer: layer, isFull: isFull, headDim: headDim, output: workspace.convolvedKey, arena: arena
+            values: workspace.key, valuesCount: kvHeads * headDim,
+            // A folded visit keeps NO normed vector on the host, so the dynamic
+            // taps are projected from the device's own copy of it.
+            dynamicInput: messageGates == nil ? keyInput : [],
+            layer: layer, isFull: isFull, headDim: headDim,
+            output: workspace.convolvedKey,
+            dynamicInputBuffer: messageGates == nil ? nil : keyInputBuffer,
+            dynamicTapsBuffer: messageGates == nil ? nil : workspace.convTaps,
+            dynamicInputWidth: hidden,
+            arena: arena
         )
         // The keys are clipped PLAINLY: the reference multiplies only the
         // queries by `q_l2_clip.scale`, so passing that scale here made K 0.47
@@ -1824,8 +1947,14 @@ nonisolated public final class Inkling2MetalForward {
         )
         try convolve(
             encoder: encoder, state: state, index: 1,
-            values: workspace.value, valuesCount: kvHeads * headDim, dynamicInput: valueInput,
-            layer: layer, isFull: isFull, headDim: headDim, output: workspace.convolvedValue, arena: arena
+            values: workspace.value, valuesCount: kvHeads * headDim,
+            dynamicInput: messageGates == nil ? valueInput : [],
+            layer: layer, isFull: isFull, headDim: headDim,
+            output: workspace.convolvedValue,
+            dynamicInputBuffer: messageGates == nil ? nil : valueInputBuffer,
+            dynamicTapsBuffer: messageGates == nil ? nil : workspace.convTaps,
+            dynamicInputWidth: hidden,
+            arena: arena
         )
         try headNorm(encoder: encoder, vector: workspace.convolvedValue, headDim: headDim, heads: kvHeads, arena: arena)
 
@@ -2264,6 +2393,110 @@ nonisolated public final class Inkling2MetalForward {
             MTLSize(width: heads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
         )
+    }
+
+    // MARK: The attention's input rule, on the device
+
+    /// The three cross-pass messages a message-carrying visit gates its
+    /// attention inputs with (slice 47), in q/k/v order.
+    ///
+    /// A gate is host arithmetic the GPU cannot overlap with anything, and it is
+    /// the largest host stage left in a visit: two unweighted RMS norms, a
+    /// rank-64 projection, two full-width projections and the rule itself, three
+    /// times over -- measured at 35.04 us a gate, 2.7 ms of a position. The
+    /// device form is two dispatches a gate: one per RMS-norm ephemeral (the host
+    /// materializes a 2*width joined buffer, the kernel normalizes inline) and
+    /// the same BF16 matrices already read for the dense stages.
+    public struct Inkling2AttentionGateInputs {
+        /// The three messages, one per projection. The host only builds them on
+        /// a core layer's later passes, so a visit without them keeps the host
+        /// rule entirely.
+        public let messages: [[Float]]
+
+        public init(messages: [[Float]]) {
+            self.messages = messages
+        }
+    }
+
+    /// The attention half's input rule, encoded into a caller's buffer: the
+    /// three controller gates and the three input norms, in the host's order
+    /// (gate, then norm), writing the same three buffers the projections bind.
+    ///
+    /// The gates' `current` rows are the host's own block read output -- that
+    /// read is 6.32 us a visit for all three queries and stays where it is,
+    /// because moving it would buy nothing and the gate is the whole stage. The
+    /// reads arrive in `workspace.attnReads` (staged by the caller) and each
+    /// gate's apply writes its row back IN PLACE: the rule reads only element
+    /// `i` of `current`, so a thread that owns `i` may overwrite it.
+    func encodeAttentionGates(
+        encoder: MTLComputeCommandEncoder,
+        layer: Int, isFull: Bool,
+        messages: [[Float]],
+        workspace: Inkling2DeviceWorkspace,
+        arena: Inkling2ScalarArena
+    ) throws {
+        let hidden = config.hiddenSize
+        guard messages.count == 3 else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "the attention gate takes three messages, got \(messages.count)"
+            )
+        }
+        let rank = config.gateRank
+        // One geometry per projection: a full layer gates q, k and v; a sliding
+        // one gates three reads that share the same norm gain but not the same
+        // controller.
+        let roles: [(down: Inkling2TensorRole, forget: Inkling2TensorRole, gain: Inkling2TensorRole)] = [
+            (.controllerAttnDown, .controllerAttnForget, .controllerAttnGain),
+            (.controllerKDown, .controllerKForget, .controllerKGain),
+            (.controllerVDown, .controllerVForget, .controllerVGain),
+        ]
+        // The three input-norm gains, which is the host's `if isFull` branch.
+        let normRoles: [Inkling2TensorRole] = isFull
+            ? [.qInputNorm, .kInputNorm, .vInputNorm]
+            : [.attnNorm, .attnNorm, .attnNorm]
+        let outputs = [workspace.queryInput, workspace.keyInput, workspace.valueInput]
+        let rowBytes = hidden * MemoryLayout<Float>.stride
+        try stagingRows(workspace.attnMessages, messages, width: hidden)
+        for (index, roles) in roles.enumerated() {
+            let down = try weights.tensor(roles.down, layer: layer)
+            let forget = try weights.tensor(roles.forget, layer: layer)
+            let gain = try weights.tensor(roles.gain, layer: layer)
+            // The kernels read BF16 bytes, so a checkpoint that stores these
+            // another way must not be handed to them: the FP16 reader would
+            // return plausible floats from the wrong bit pattern.
+            for role in [roles.down, roles.forget, roles.gain] {
+                let dtype = try weights.dtype(role, layer: layer)
+                guard dtype.uppercased().contains("BF16") || dtype.uppercased().contains("BFLOAT16") else {
+                    throw Inkling2ForwardError.unsupported(
+                        "the attention gate reads BF16 weights and \(role.rawValue) is \(dtype)"
+                    )
+                }
+            }
+            try gateVector(
+                encoder: encoder,
+                current: workspace.attnReads, currentOffset: index * rowBytes,
+                message: workspace.attnMessages, messageOffset: index * rowBytes,
+                down: down, output: workspace.attnGate,
+                width: hidden, rank: rank, arena: arena
+            )
+            try gateApply(
+                encoder: encoder,
+                current: workspace.attnReads, currentOffset: index * rowBytes,
+                message: workspace.attnMessages, messageOffset: index * rowBytes,
+                gate: workspace.attnGate,
+                forget: forget, gain: gain,
+                output: workspace.attnReads, outputOffset: index * rowBytes,
+                width: hidden, rank: rank, arena: arena
+            )
+            let normGain = try weights.tensor(normRoles[index], layer: layer)
+            try rmsNorm(
+                encoder: encoder,
+                input: workspace.attnReads, inputOffset: index * rowBytes,
+                gain: normGain.buffer, gainOffset: Int(normGain.offset),
+                output: outputs[index], outputOffset: 0,
+                width: hidden, arena: arena
+            )
+        }
     }
 
     // MARK: The MLP front, on the device
@@ -2841,6 +3074,70 @@ nonisolated public final class Inkling2MetalForward {
         )
     }
 
+    /// The message gate's rank-wide vector, in ONE dispatch: both unweighted RMS
+    /// norms of `current` and `message`, joined, times the controller's down
+    /// projection -- what the host does in two norms and a GEMM.
+    ///
+    /// The projection is bound as BYTES with its shard offset as a constant
+    /// (`gemm` does the same through `weights.tensor`), so the kernel reads the
+    /// checkpoint's BF16 storage rather than a dequantized copy: the host's
+    /// cache is FP32, which is twice the traffic for this shape and part of why
+    /// a gate is 35 us there.
+    func gateVector(
+        encoder: MTLComputeCommandEncoder,
+        current: MTLBuffer, currentOffset: Int,
+        message: MTLBuffer, messageOffset: Int,
+        down: (buffer: MTLBuffer, offset: UInt64),
+        output: MTLBuffer,
+        width: Int, rank: Int,
+        arena: Inkling2ScalarArena
+    ) throws {
+        encoder.setComputePipelineState(try pipeline("inkling_gate_vector_f32"))
+        encoder.setBuffer(current, offset: currentOffset, index: 0)
+        encoder.setBuffer(message, offset: messageOffset, index: 1)
+        encoder.setBuffer(down.buffer, offset: 0, index: 2)
+        encoder.setBuffer(output, offset: 0, index: 3)
+        arena.bind(UInt32(width), to: encoder, index: 4)
+        arena.bind(config.rmsNormEps, to: encoder, index: 5)
+        arena.bind(UInt64(down.offset), to: encoder, index: 6)
+        encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: rank, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+    }
+
+    /// The message gate's apply, in ONE dispatch: both full-width projections
+    /// and `(1 - tanh(forget)) * current + tanh(gain) * message`, one thread per
+    /// element. `current` may be `output` (the host rule's in-place form).
+    func gateApply(
+        encoder: MTLComputeCommandEncoder,
+        current: MTLBuffer, currentOffset: Int,
+        message: MTLBuffer, messageOffset: Int,
+        gate: MTLBuffer,
+        forget: (buffer: MTLBuffer, offset: UInt64),
+        gain: (buffer: MTLBuffer, offset: UInt64),
+        output: MTLBuffer, outputOffset: Int,
+        width: Int, rank: Int,
+        arena: Inkling2ScalarArena
+    ) throws {
+        encoder.setComputePipelineState(try pipeline("inkling_gate_apply_f32"))
+        encoder.setBuffer(current, offset: currentOffset, index: 0)
+        encoder.setBuffer(message, offset: messageOffset, index: 1)
+        encoder.setBuffer(gate, offset: 0, index: 2)
+        encoder.setBuffer(forget.buffer, offset: 0, index: 3)
+        encoder.setBuffer(gain.buffer, offset: 0, index: 4)
+        encoder.setBuffer(output, offset: outputOffset, index: 5)
+        arena.bind(UInt32(width), to: encoder, index: 6)
+        arena.bind(UInt32(rank), to: encoder, index: 7)
+        arena.bind(UInt64(forget.offset), to: encoder, index: 8)
+        arena.bind(UInt64(gain.offset), to: encoder, index: 9)
+        encoder.dispatchThreads(
+            MTLSize(width: width, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+    }
+
     func routerTopK(
         encoder: MTLComputeCommandEncoder, scores: MTLBuffer, bias: MTLBuffer, biasOffset: Int,
         indices: MTLBuffer, weights: MTLBuffer, numExperts: Int, topK: Int,
@@ -3157,33 +3454,50 @@ nonisolated public final class Inkling2MetalForward {
             kRead = isFull && reads.count > 1 ? reads[1] : reads[0]
             vRead = isFull && reads.count > 2 ? reads[2] : reads[0]
         }
-        var queryRead = qRead
-        var keyRead = kRead
-        var valueRead = vRead
-        if let messages, messages.count == 4 {
-            queryRead = try host.messageGate(role: .controllerAttnDown, layer: layer, current: queryRead, message: messages[0])
-            keyRead = try host.messageGate(role: .controllerKDown, layer: layer, current: keyRead, message: messages[1])
-            valueRead = try host.messageGate(role: .controllerVDown, layer: layer, current: valueRead, message: messages[2])
-        }
-        // 2. The three projection inputs, each normalized as the host does.
+        // 2. The controller gates and the three input norms. The gates are three
+        //    matrix projections the host runs serially while the GPU is idle --
+        //    35.04 us each at the published widths -- so they ride the attention
+        //    half's own front buffer when the fold is on (slice 47), together
+        //    with the norms that read their output. The block read above stays
+        //    host-side either way: it is 6.32 us for all three queries, and
+        //    moving it would buy nothing the gate does not.
+        let gateMessages = foldsMessageGates && messages != nil && messages!.count == 4
+            ? Array(messages!.prefix(3))
+            : nil
         let queryInput: [Float]
         let keyInput: [Float]
         let valueInput: [Float]
-        if isFull {
-            queryInput = Inkling2Math.rmsNorm(
-                queryRead, gain: try weights.hostMatrix(.qInputNorm, layer: layer), eps: config.rmsNormEps
-            )
-            keyInput = Inkling2Math.rmsNorm(
-                keyRead, gain: try weights.hostMatrix(.kInputNorm, layer: layer), eps: config.rmsNormEps
-            )
-            valueInput = Inkling2Math.rmsNorm(
-                valueRead, gain: try weights.hostMatrix(.vInputNorm, layer: layer), eps: config.rmsNormEps
-            )
+        if gateMessages != nil {
+            // The three vectors the projections would have taken are the gate's
+            // `current` rows here, and the norms run on the device.
+            queryInput = qRead
+            keyInput = kRead
+            valueInput = vRead
         } else {
-            let gain = try weights.hostMatrix(.attnNorm, layer: layer)
-            queryInput = Inkling2Math.rmsNorm(queryRead, gain: gain, eps: config.rmsNormEps)
-            keyInput = Inkling2Math.rmsNorm(keyRead, gain: gain, eps: config.rmsNormEps)
-            valueInput = Inkling2Math.rmsNorm(valueRead, gain: gain, eps: config.rmsNormEps)
+            var queryRead = qRead
+            var keyRead = kRead
+            var valueRead = vRead
+            if let messages, messages.count == 4 {
+                queryRead = try host.messageGate(role: .controllerAttnDown, layer: layer, current: queryRead, message: messages[0])
+                keyRead = try host.messageGate(role: .controllerKDown, layer: layer, current: keyRead, message: messages[1])
+                valueRead = try host.messageGate(role: .controllerVDown, layer: layer, current: valueRead, message: messages[2])
+            }
+            if isFull {
+                queryInput = Inkling2Math.rmsNorm(
+                    queryRead, gain: try weights.hostMatrix(.qInputNorm, layer: layer), eps: config.rmsNormEps
+                )
+                keyInput = Inkling2Math.rmsNorm(
+                    keyRead, gain: try weights.hostMatrix(.kInputNorm, layer: layer), eps: config.rmsNormEps
+                )
+                valueInput = Inkling2Math.rmsNorm(
+                    valueRead, gain: try weights.hostMatrix(.vInputNorm, layer: layer), eps: config.rmsNormEps
+                )
+            } else {
+                let gain = try weights.hostMatrix(.attnNorm, layer: layer)
+                queryInput = Inkling2Math.rmsNorm(queryRead, gain: gain, eps: config.rmsNormEps)
+                keyInput = Inkling2Math.rmsNorm(keyRead, gain: gain, eps: config.rmsNormEps)
+                valueInput = Inkling2Math.rmsNorm(valueRead, gain: gain, eps: config.rmsNormEps)
+            }
         }
 
         // 3. The attention half, on the device. The MLP front rides its last
@@ -3218,7 +3532,9 @@ nonisolated public final class Inkling2MetalForward {
         _ = try attentionHalf(
             layer: layer, state: state, queryInput: queryInput, keyInput: keyInput,
             valueInput: valueInput, position: position, workspace: workspace,
-            foldsPostAttentionConvolution: true, mlpFront: mlpFrontInputs, profile: profile
+            foldsPostAttentionConvolution: true, mlpFront: mlpFrontInputs,
+            messageGates: gateMessages.map { Inkling2AttentionGateInputs(messages: $0) },
+            profile: profile
         )
 
         // 4. The post-attention convolution, already run inside the attention

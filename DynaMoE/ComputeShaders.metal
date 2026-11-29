@@ -15188,3 +15188,96 @@ kernel void inkling_dynamic_conv_f32(
     }
     outVector[gid] = (convolved + x) / sqrt((float)(2 * tapCount + 1));
 }
+
+// =============================================================================
+// The message gate, fused: the controller's rank-64 vector and then its apply.
+//
+// The host rule (`Inkling2CPUForward.messageGate`) joins two UNWEIGHTED RMS
+// norms of `current` and `message` into one 2*width buffer, projects that
+// through `controllers.<role>.down_weight` to `gateRank`, projects the rank
+// vector through `forget_weight` and `gain_weight` to the full width, and then
+// applies `(1 - tanh(forget)) * current + tanh(gain) * message`. In the visit
+// that is four host stages per gate and three gates per message-carrying visit,
+// measured at 35.04 us a gate at the published widths -- 2.7 ms of a position.
+// These two kernels are the same arithmetic on the device, in two dispatches
+// instead of six, reading the same BF16 matrices the dense GEMMs read.
+// =============================================================================
+
+// The gate's rank-64 vector, in ONE dispatch: both unweighted RMS norms, the
+// joined pair, and the down projection. One threadgroup per gate logit, each
+// recomputing the two inverse norms -- they are reductions over `width` and
+// every threadgroup needs them, so the redundancy is two extra passes over two
+// rows and it saves materializing a 2*width joined buffer and paying a second
+// dispatch for its norm.
+kernel void inkling_gate_vector_f32(
+    device const float* current [[buffer(0)]],
+    device const float* message [[buffer(1)]],
+    device const uchar* down [[buffer(2)]],
+    device float* outVector [[buffer(3)]],
+    constant uint32_t& width [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    // The tensor's byte offset inside its shard: not 256-byte aligned, so it
+    // travels as a constant rather than as the bind offset.
+    constant uint64_t& downOffset [[buffer(6)]],
+    threadgroup float* sharedWarpSums [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]
+) {
+    float currentSquares = 0.0f;
+    float messageSquares = 0.0f;
+    for (uint i = tid; i < width; i += tgSize) {
+        float a = current[i];
+        float b = message[i];
+        currentSquares += a * a;
+        messageSquares += b * b;
+    }
+    // Two reductions back to back: `threadgroup_reduce_sum` opens with a barrier
+    // for exactly this, so the first call's result is read before the second
+    // call writes over its partials.
+    float currentTotal = threadgroup_reduce_sum(currentSquares, sharedWarpSums, tid, tgSize);
+    float messageTotal = threadgroup_reduce_sum(messageSquares, sharedWarpSums, tid, tgSize);
+    float inverseCurrent = rsqrt(currentTotal / (float)width + eps);
+    float inverseMessage = rsqrt(messageTotal / (float)width + eps);
+    // Row `row` of a [rank][2 * width] BF16 matrix: the joined vector's first
+    // `width` entries are the normalized `current`, the rest the normalized
+    // `message`.
+    device const uchar* rowBytes = down + downOffset + (uint64_t)row * (uint64_t)width * 4u;
+    float local = 0.0f;
+    for (uint i = tid; i < width; i += tgSize) {
+        local += read_bf16_unaligned(rowBytes + (uint64_t)i * 2) * current[i] * inverseCurrent;
+        local += read_bf16_unaligned(rowBytes + ((uint64_t)width + i) * 2) * message[i] * inverseMessage;
+    }
+    float total = threadgroup_reduce_sum(local, sharedWarpSums, tid, tgSize);
+    if (tid == 0) { outVector[row] = total; }
+}
+
+// The gate's apply, in ONE dispatch: both full-width projections and the rule
+// itself, one thread per output element. `current` may be `outVector` (the host
+// rule's in-place form): a thread reads only its own index from both inputs.
+kernel void inkling_gate_apply_f32(
+    device const float* current [[buffer(0)]],
+    device const float* message [[buffer(1)]],
+    device const float* gate [[buffer(2)]],
+    device const uchar* forget [[buffer(3)]],
+    device const uchar* gain [[buffer(4)]],
+    device float* outVector [[buffer(5)]],
+    constant uint32_t& width [[buffer(6)]],
+    constant uint32_t& rank [[buffer(7)]],
+    constant uint64_t& forgetOffset [[buffer(8)]],
+    constant uint64_t& gainOffset [[buffer(9)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= width) { return; }
+    device const uchar* forgetRow = forget + forgetOffset + (uint64_t)gid * (uint64_t)rank * 2u;
+    device const uchar* gainRow = gain + gainOffset + (uint64_t)gid * (uint64_t)rank * 2u;
+    float forgetValue = 0.0f;
+    float gainValue = 0.0f;
+    for (uint r = 0; r < rank; r++) {
+        float coefficient = gate[r];
+        forgetValue += read_bf16_unaligned(forgetRow + (uint64_t)r * 2) * coefficient;
+        gainValue += read_bf16_unaligned(gainRow + (uint64_t)r * 2) * coefficient;
+    }
+    float keep = 1.0f - tanh(forgetValue);
+    outVector[gid] = keep * current[gid] + tanh(gainValue) * message[gid];
+}

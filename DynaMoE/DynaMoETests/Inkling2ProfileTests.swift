@@ -505,6 +505,22 @@ final class Inkling2VisitProfileTests: XCTestCase {
                 + "\(profile.foldedMLPFronts) of \(profile.visits) visit(s)"
         )
         let foldsMLPFront = profile.foldedMLPFronts == profile.visits
+        // The attention gates (slice 47) are per-VISIT, not per-run: only the
+        // core passes after the first build the three messages, so the counter
+        // must land strictly between zero and the visit count -- exactly the
+        // visits whose `messages` were non-nil. A run that folded none of them
+        // is the seam being off; one that folded all is a schedule change.
+        XCTAssertGreaterThan(
+            profile.foldedMessageGates, 0,
+            "the gates must fold on the visits that build messages"
+        )
+        XCTAssertLessThan(profile.foldedMessageGates, profile.visits)
+        // The schedule itself: every core layer, on every pass but the first.
+        XCTAssertEqual(
+            profile.foldedMessageGates,
+            (harness.config.loopCoreEnd - harness.config.loopCoreStart)
+                * (harness.config.numPasses - 1)
+        )
         for stage in Inkling2VisitStage.allCases {
             let time = profile.timing(stage)
             if foldsMLPFront, stage == .mlpFront || stage == .mlpRead {

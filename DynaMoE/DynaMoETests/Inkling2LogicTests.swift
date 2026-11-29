@@ -906,6 +906,108 @@ final class Inkling2LayerRuleTests: XCTestCase {
         XCTAssertEqual(Inkling2Math.logScale(position: 100000, alpha: 0.1, floor: 8192), 1.2502022118, accuracy: 1e-6)
     }
 
+    /// What one visit's attention-input rule costs on the HOST, piece by piece.
+    ///
+    /// `runVisit`'s `hostPrep` stage is host arithmetic the GPU cannot overlap:
+    /// one block read over the visit's stack (three queries on a full layer, one
+    /// on a sliding one), three message gates on the core passes that build them,
+    /// and three input norms. The visit profile prices the whole stage at 0.09 ms
+    /// a visit, and this says how that splits -- which is what a fold has to beat
+    /// with dispatches (the MLP front's fold grew the attention tail's window
+    /// 0.05-0.06 ms for about twelve of them, so the device's own price per
+    /// dispatch is known independently).
+    ///
+    /// Synthesised data at the published widths; nothing here reads a checkpoint.
+    /// The mix is the schedule's own: 48 visits a position, 26 of them carrying
+    /// the three messages (the core passes after the first), 22 without.
+    func testWhatTheAttentionInputsHostRuleCostsPerVisit() {
+        let hidden = 2_304, gateRank = 64, stackRows = 4
+        func row(_ seed: Int, _ width: Int) -> [Float] {
+            (0..<width).map { index in
+                let mixed = (index &* 29 &+ seed &* 71) % 37
+                return (Float(mixed) - 18) / 18
+            }
+        }
+        let stack = (0..<stackRows).map { row($0, hidden) }
+        var partial = row(9, hidden)
+        let queries = (0..<3).map { row($0 + 20, hidden) }
+
+        // 1. The block read: the vectorized rule the graph runs, three queries.
+        var read = queries.map { $0 }
+        let readIterations = 200
+        let readStart = DispatchTime.now().uptimeNanoseconds
+        for iteration in 0..<readIterations {
+            // Vary an input so the compiler cannot hoist the call out of the loop.
+            partial[0] = Float(iteration % 7)
+            read = Inkling2Math.blockResidualReadVectorized(
+                blockStates: stack, partial: partial, queries: queries
+            )
+        }
+        let readMicroseconds = Double(
+            DispatchTime.now().uptimeNanoseconds - readStart
+        ) / 1_000 / Double(readIterations)
+
+        // 2. One message gate, as `Inkling2CPUForward.messageGate` composes it:
+        //    the joined unweighted norms, the rank-64 down projection, the two
+        //    full-width projections, then the gate itself.
+        let down = row(31, gateRank * 2 * hidden)
+        let forget = row(32, hidden * gateRank)
+        let gain = row(33, hidden * gateRank)
+        let current = read[0]
+        var message = row(40, hidden)
+        var gated = read[0]
+        let gateIterations = 100
+        let gateStart = DispatchTime.now().uptimeNanoseconds
+        for iteration in 0..<gateIterations {
+            message[0] = Float(iteration % 7)
+            let joined = Inkling2Math.rmsNorm(current, eps: 1e-6)
+                + Inkling2Math.rmsNorm(message, eps: 1e-6)
+            let gate = Inkling2Math.linear(down, joined, rows: gateRank)
+            let forgetValue = Inkling2Math.linear(forget, gate, rows: hidden)
+            let gainValue = Inkling2Math.linear(gain, gate, rows: hidden)
+            gated = Inkling2Math.messageGate(
+                current: current, message: message, forget: forgetValue, gain: gainValue
+            )
+        }
+        let gateMicroseconds = Double(
+            DispatchTime.now().uptimeNanoseconds - gateStart
+        ) / 1_000 / Double(gateIterations)
+
+        // 3. The three input norms (each with its own gain on a full layer).
+        var gains = (0..<3).map { row($0 + 50, hidden) }
+        var norms = (0..<3).map { _ in read[0] }
+        let normIterations = 200
+        let normStart = DispatchTime.now().uptimeNanoseconds
+        for iteration in 0..<normIterations {
+            gains[0][0] = Float(iteration % 7)
+            norms = (0..<3).map { index in
+                Inkling2Math.rmsNorm(read[index], gain: gains[index], eps: 1e-6)
+            }
+        }
+        let normMicroseconds = Double(
+            DispatchTime.now().uptimeNanoseconds - normStart
+        ) / 1_000 / Double(normIterations)
+
+        // The schedule's mix: a message-carrying visit pays the read, three gates
+        // and the three norms; a visit without messages pays the read and the norms.
+        let withMessages = 26.0, withoutMessages = 22.0
+        let perPosition = (readMicroseconds + 3 * gateMicroseconds + normMicroseconds)
+            * withMessages
+            + (readMicroseconds + normMicroseconds) * withoutMessages
+        print(
+            "\u{1F50E} [inkling2 host] attention inputs per visit: block read "
+                + String(format: "%.2f us, one gate %.2f us, three norms %.2f us; ",
+                         readMicroseconds, gateMicroseconds, normMicroseconds)
+                + String(format: "a position %.2f ms (26 visits with messages, 22 without)",
+                         perPosition / 1_000)
+        )
+        // The pieces must be real work on real values, not elided calls.
+        XCTAssertNotEqual(gated[0], 0)
+        XCTAssertNotEqual(norms[0][0], 0)
+        XCTAssertGreaterThan(readMicroseconds, 0)
+        XCTAssertGreaterThan(gateMicroseconds, 0)
+    }
+
     func testStaticShortConvolutionMatchesTheMirror() {
         let weights: [Float] = [0.1, -0.2, 0.3, -0.4]
         let history: [Float] = [0.5, -1.0, 2.0]   // newest last
@@ -1485,6 +1587,135 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         XCTAssertEqual(stats.bytesRead, UInt64(3 * geometry.slotBytes))
         XCTAssertEqual(stats.preadNanoseconds, 30)
         XCTAssertTrue(arena.describe().contains("1 eviction(s)"), arena.describe())
+    }
+
+    /// What the mixture's per-expert lookup costs at the arena sizes this port
+    /// actually runs, hits and misses separately. A priced NEGATIVE: it is linear
+    /// in the arena's population and small enough that an index is not worth a
+    /// slice, which is a result worth keeping rather than deleting.
+    ///
+    /// `resident` is the mixture's boundary: `fill` asks it once per requested
+    /// expert and only then can the encoder be handed a slot, so one visit asks
+    /// `numExpertsPerToken` times and one position 48 visits of that. The arena
+    /// keeps recency as an ARRAY and answers a hit by walking it -- find, remove,
+    /// insert, then the slot's own index -- so a lookup is linear in how much is
+    /// resident, and the shipped plan holds the WHOLE set (2,568 NVFP4 pairs)
+    /// rather than one position's working set (352). A miss walks it too, by
+    /// design: the victim is the least recently used.
+    ///
+    /// No checkpoint and no device: the bookkeeping alone, which is what the
+    /// visit's `expertMixture` stage carries on the host.
+    func testWhatAResidentLookupCostsAtTheArenaSizeThisPortShips() throws {
+        let geometry = try XCTUnwrap(
+            Inkling2ExpertSlotGeometry.make(
+                gateUpRows: 4, gateUpRowStride: 4, gateUpScaleRowStride: 1,
+                downRows: 4, downRowStride: 4, downScaleRowStride: 1
+            )
+        )
+        /// One arena with every slot spent, filled in pair order so slot `i`
+        /// holds pair `i`.
+        func spent(_ capacity: Int) -> Inkling2ExpertArena {
+            let arena = Inkling2ExpertArena(capacity: capacity, geometry: geometry)
+            for pair in 0..<capacity {
+                let slot = arena.slotForFill(layer: pair / 128, expert: pair % 128)
+                arena.didFill(
+                    slot: slot, layer: pair / 128, expert: pair % 128,
+                    gateUpSourceOffset: 0, downSourceOffset: 0, bytes: 0, preadNanoseconds: 0
+                )
+            }
+            return arena
+        }
+        /// One visit's bookkeeping: `perVisit` hits, each on a DIFFERENT pair so
+        /// a cached answer cannot hide the walk.
+        func hitsPerVisit(
+            _ capacity: Int, perVisit: Int = 8, visits: Int, rounds: Int = 5
+        ) -> Double {
+            var best = Double.greatestFiniteMagnitude
+            for _ in 0..<rounds {
+                let arena = spent(capacity)
+                var processed = 0
+                let started = DispatchTime.now().uptimeNanoseconds
+                for visit in 0..<visits {
+                    for index in 0..<perVisit {
+                        let pair = (visit * 7 + index * 131) % capacity
+                        if arena.resident(layer: pair / 128, expert: pair % 128) != nil {
+                            processed += 1
+                        }
+                    }
+                }
+                let elapsed = DispatchTime.now().uptimeNanoseconds - started
+                XCTAssertEqual(processed, visits * perVisit, "every lookup must be a hit")
+                best = Swift.min(best, Double(elapsed) / 1_000 / Double(visits))
+            }
+            return best
+        }
+        /// One visit's misses: a full arena, so every one of them evicts and the
+        /// victim has to be found. This is the first-touch regime, priced for
+        /// what it adds to the pass that fills the arena. Every ask is a pair the
+        /// arena has never held (a stride through a prime-sized space, so no key
+        /// repeats), which is what makes "every lookup must miss" an invariant
+        /// the probe can hold rather than a hope about the generator.
+        func missesPerVisit(_ capacity: Int, perVisit: Int = 8, visits: Int) -> Double {
+            let arena = spent(capacity)
+            var processed = 0
+            let started = DispatchTime.now().uptimeNanoseconds
+            for visit in 0..<visits {
+                for index in 0..<perVisit {
+                    // Above every pair `spent` installed (it fills pairs
+                    // 0..<capacity, at most 2,568), so no draw can start as a
+                    // hit -- and a prime-sized stride means no draw repeats.
+                    let drawn = 3_001 + (visit * perVisit + index) &* 7_919 % 100_003
+                    let layer = drawn / 128
+                    let expert = drawn % 128
+                    if arena.resident(layer: layer, expert: expert) != nil { continue }
+                    let slot = arena.slotForFill(layer: layer, expert: expert)
+                    arena.didFill(
+                        slot: slot, layer: layer, expert: expert,
+                        gateUpSourceOffset: 0, downSourceOffset: 0, bytes: 0, preadNanoseconds: 0
+                    )
+                    processed += 1
+                }
+            }
+            let elapsed = DispatchTime.now().uptimeNanoseconds - started
+            XCTAssertEqual(processed, visits * perVisit, "every lookup must miss")
+            return Double(elapsed) / 1_000 / Double(visits)
+        }
+        // The two sizes that matter: one position's working set, and the whole
+        // set the arena plan affords on this machine.
+        let workingSet = 352
+        let wholeSet = 2_568
+        let workingHits = hitsPerVisit(workingSet, visits: 2_000)
+        let wholeHits = hitsPerVisit(wholeSet, visits: 2_000)
+        let workingMisses = missesPerVisit(workingSet, visits: 500)
+        let wholeMisses = missesPerVisit(wholeSet, visits: 500)
+        print(
+            "\u{1F50E} [inkling2 policy] lookup per visit (8 experts): "
+                + String(
+                    format: "hits %.2f us at %d slots, %.2f us at %d slots (%.1fx); ",
+                    workingHits, workingSet, wholeHits, wholeSet, wholeHits / workingHits
+                )
+                + String(
+                    format: "misses %.2f us at %d, %.2f us at %d",
+                    workingMisses, workingSet, wholeMisses, wholeSet
+                )
+        )
+        // A priced NEGATIVE, and the bar is a regression bar rather than a
+        // target: the lookup walks the recency array, so it is linear in the
+        // arena's population (5.3x here) -- and it is still only ~10 us a visit,
+        // i.e. 0.5 ms of a 61 ms position, so an O(1) index is not worth a slice.
+        // The number to remember is the ratio: a form that made this quadratic
+        // (an O(n) scan per resident rather than one per lookup) would be three
+        // orders of magnitude out, not 5x.
+        XCTAssertLessThan(
+            wholeHits, 100,
+            "the whole-set lookup must stay tens of microseconds a visit: \(wholeHits) us"
+        )
+        XCTAssertGreaterThan(
+            wholeHits, workingHits,
+            "the shipped lookup is linear in the arena's population, and the probe is "
+                + "only honest if it says so: \(wholeHits) us at \(wholeSet) slots against "
+                + "\(workingHits) us at \(workingSet)"
+        )
     }
 
     /// An arena smaller than one visit's routing ALIASES two experts onto one

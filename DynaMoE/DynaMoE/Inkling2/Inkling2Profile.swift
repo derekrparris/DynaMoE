@@ -257,6 +257,7 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         arena = nil
         foldedAttentionHalves = 0
         foldedMLPFronts = 0
+        foldedMessageGates = 0
     }
 
     /// Takes the arena's counters as they stand. Cumulative on the arena's
@@ -327,6 +328,16 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
     /// `mlpRead` and `mlpFront` legitimately bill nothing.
     public private(set) var foldedMLPFronts: Int = 0
 
+    /// Records that one visit's controller gates and input norms ran on the
+    /// device (slice 47).
+    public func recordFoldedMessageGates() {
+        foldedMessageGates += 1
+    }
+
+    /// Visits whose three message gates rode the attention half's front buffer,
+    /// so `hostPrep` should have shrunk by three gates' worth of host work.
+    public private(set) var foldedMessageGates: Int = 0
+
     /// Bills the routed experts one visit ran, and the bytes their banks occupy.
     public func recordExperts(count: Int, bytes: UInt64) {
         experts += count
@@ -376,6 +387,9 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         }
         if foldedMLPFronts > 0 {
             line += ", \(foldedMLPFronts) MLP front(s) on the attention half's commit"
+        }
+        if foldedMessageGates > 0 {
+            line += ", \(foldedMessageGates) message gate set(s) on the attention front"
         }
         line += "; " + parts.joined(separator: " | ")
         line += "; drain \(rate(drain)) of which queue \(rate(queueWait)), device \(rate(device))"
