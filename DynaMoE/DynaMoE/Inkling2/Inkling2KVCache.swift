@@ -179,6 +179,39 @@ nonisolated final class Inkling2HostRingOwner {
 /// the attention reads the rows rather than a copy of them.
 public typealias Inkling2FP32RingFactory = (_ capacity: Int, _ width: Int) -> Inkling2FP32Ring?
 
+/// Marks a ring whose memory a device can both read and WRITE.
+///
+/// The cache deliberately does not know what owns a ring's memory: a host ring
+/// owns malloc'd pages, a device ring's owner is the Metal buffer pair the
+/// attention binds. It only has to answer one question -- may a blit inside a
+/// command buffer fill a row here? -- and this is that question, an empty
+/// marker so the answer does not couple the cache to Metal.
+public protocol Inkling2DeviceWritableRing: AnyObject {}
+
+/// The slot a device-written row goes into, and the view a reader of the ring
+/// will have once it is there.
+///
+/// A device visit's row is filled by a blit inside the command buffer that then
+/// attends over it, so the host cannot be the one that copies it: the host
+/// names the slot, the blit fills it, and the counts advance in the same call
+/// so the attention's mapping and the cache's own bookkeeping describe the same
+/// window (slice 45).
+public struct Inkling2RingReservation: Equatable, Sendable {
+    /// The slot the new row occupies.
+    public let slot: Int
+    /// The slot the OLDEST row occupies after the append: the base a reader
+    /// maps chronological row `i` from.
+    public let base: Int
+    /// Rows a reader sees after the append, capped at the ring's capacity.
+    public let rows: Int
+
+    public init(slot: Int, base: Int, rows: Int) {
+        self.slot = slot
+        self.base = base
+        self.rows = rows
+    }
+}
+
 // MARK: - Per-visit state
 
 /// One visit's KV rows and four convolution histories.
@@ -396,6 +429,43 @@ nonisolated public final class Inkling2VisitState {
             quantize(key, into: &storedKeys, scales: &keyScales)
             quantize(value, into: &storedValues, scales: &valueScales)
         }
+        return finishAppend()
+    }
+
+    /// Reserves the slot a DEVICE-written row goes into, growing the ring (and
+    /// learning its width) first.
+    ///
+    /// The counts advance here rather than after the blit, because everything a
+    /// reader derives from them -- the ring's base slot, the rows it holds, the
+    /// window that starts at this position, the kernel's own `windowStart` --
+    /// has to describe the post-append window while the reader is being
+    /// ENCODED, and the buffer that fills the slot may not have run yet. A blit
+    /// encoded into that same buffer is ordered before the dispatch that reads
+    /// the row, which is the whole reason the append can leave the host.
+    ///
+    /// Nil when the rows are not in memory a device can write: an `int8` visit,
+    /// a host ring, a zero-width row. The caller then takes `append`, which is
+    /// the copy path.
+    ///
+    /// Throws only when a growth's factory refuses the allocation, exactly as
+    /// `append` does.
+    public func reserveRingAppend(width: Int) throws -> Inkling2RingReservation? {
+        guard storage == .float32, width > 0 else { return nil }
+        if width != ringWidth { try resizeRing(toWidth: width) }
+        try ensureRingCapacity(ringCount + 1)
+        guard let ring = fp32Ring, ring.owner is Inkling2DeviceWritableRing,
+              ring.capacity > 0 else { return nil }
+        let slot = (ringHead + ringCount) % ring.capacity
+        ringCount += 1
+        _ = finishAppend()
+        return Inkling2RingReservation(slot: slot, base: ringSlot, rows: rowCount)
+    }
+
+    /// Advances the position counters and drops what a ring no longer holds.
+    /// Shared by `append` and `reserveRingAppend` so the two cannot disagree
+    /// about where a window starts.
+    @discardableResult
+    private func finishAppend() -> Range<Int> {
         committedPositions += 1
         if !isFullAttention {
             let excess = max(0, rowCount - window)

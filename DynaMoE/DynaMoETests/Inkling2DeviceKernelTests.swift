@@ -950,6 +950,412 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         ))
     }
 
+    // MARK: The attention half's one commit
+
+    /// The two projections the attention tail used to compute on the HOST, on
+    /// the device and against the host's own rule.
+    ///
+    /// Slice 45's mechanism is not a faster copy. The tail needed host VALUES
+    /// -- `wr_du @ queryInput` scaled per head, L2-clipped and log-scaled, and
+    /// `sink_proj @ queryInput` -- so the visit had to stop the queue between
+    /// its halves and wait for the front. Both are projections of a host array
+    /// the front already staged, and `inkling_l2_clip_scale_f32` is already the
+    /// host's scale-then-clip-then-`tau` rule (the query path uses it), so the
+    /// arithmetic can ride the front's encoder and the round trip has nothing
+    /// left to carry.
+    ///
+    /// The fixture bends both ways on purpose: head 0 carries the full weights,
+    /// so its scaled norm sits far above the threshold and the clip must bind;
+    /// head 1's rows are scaled down to a COMPUTED target of 2.0, so its norm
+    /// stays under and `min(..., 1)` must leave it alone. A probe where every
+    /// head clips cannot see a `min` that never binds, one where none does
+    /// cannot see the clip at all, and a hard-coded multiplier drifted out of
+    /// the band on the first seed it was tried with. The log scale is armed too
+    /// (`position` is past the floor), so the `tau` multiplication is exercised
+    /// rather than being a multiply by one.
+    ///
+    /// Printed: the host path's cost (production `Inkling2Math.linear` and
+    /// `l2Clip`, with the per-head loop transcribed from `relativeStates`) and
+    /// the MARGINAL device cost -- a real front buffer with and without these
+    /// three dispatches -- so the walk's 0.07 ms of host-only state work has a
+    /// model-free number beside it. The host figure excludes the `hostMatrix`
+    /// lookups, which are cached after the first visit and billed separately;
+    /// a commit of the composition's own would be the other case's number.
+    func testTheRelativeStatesAndSinkLogitsAreTheHostRuleOnTheDevice() throws {
+        let (device, library, queue) = try environment()
+        let heads = 24, dRel = 16, hidden = 2_304
+        let threshold: Float = 8
+        let position = 20_000
+        let tau = Inkling2Math.logScale(position: position, alpha: 0.1, floor: 8_192)
+        XCTAssertGreaterThan(tau, 1.01, "the fixture must exercise the log scale, not just 1.0")
+
+        func bfloat(_ value: Float) -> UInt16 {
+            UInt16(truncatingIfNeeded: value.bitPattern >> 16)
+        }
+        func decoded(_ bits: UInt16) -> Float {
+            Float(bitPattern: UInt32(bits) << 16)
+        }
+
+        // The shard's own bytes: BF16 truncated from a float, so the host
+        // reference reads exactly what the kernel reads.
+        let wrBits0 = values(heads * dRel * hidden, seed: 3).map(bfloat)
+        var wrBits = wrBits0
+        let sinkBits = values(heads * hidden, seed: 6).map(bfloat)
+        let scaleBits = values(heads * dRel, seed: 5).map(bfloat)
+        let input = values(hidden, seed: 4)
+
+        var wr = wrBits.map(decoded)
+        let sink = sinkBits.map(decoded)
+        let rScale = scaleBits.map(decoded)
+
+        // Head 1 is scaled down to a COMPUTED target rather than a guessed
+        // factor: its scaled norm must land under the threshold while head 0's
+        // stays far above, and a hard-coded multiplier drifts out of that band
+        // with a different `values` seed. The projection is linear, so scaling
+        // the weights scales that head's outputs by the same factor.
+        let unscaled = Inkling2Math.linear(wr, input, rows: heads * dRel)
+        var headOneSquares: Float = 0
+        for dimension in 0..<dRel {
+            let scaled = unscaled[dRel + dimension] * rScale[dRel + dimension]
+            headOneSquares += scaled * scaled
+        }
+        let target: Float = 2
+        let factor = target / max(headOneSquares.squareRoot(), 1e-6)
+        for dimension in 0..<dRel {
+            let row = dRel + dimension
+            for column in 0..<hidden {
+                wrBits[row * hidden + column] = bfloat(
+                    decoded(wrBits[row * hidden + column]) * factor
+                )
+            }
+        }
+        wr = wrBits.map(decoded)
+
+        // The host rule, exactly `relativeStates`' body plus `sinkLogits`.
+        var reference = Inkling2Math.linear(wr, input, rows: heads * dRel)
+        var norms: [Float] = []
+        for head in 0..<heads {
+            var slice = Array(reference[(head * dRel)..<((head + 1) * dRel)])
+            for dimension in 0..<dRel { slice[dimension] *= rScale[head * dRel + dimension] }
+            var squares: Float = 0
+            for value in slice { squares += value * value }
+            norms.append(squares.squareRoot())
+            slice = Inkling2Math.l2Clip(slice, threshold: threshold)
+            // A full layer multiplies by the log scale; that is what `isFull`
+            // armed in `relativeStates`, so the probe arms it too.
+            slice = slice.map { $0 * tau }
+            for dimension in 0..<dRel { reference[head * dRel + dimension] = slice[dimension] }
+        }
+        let sinkReference = Inkling2Math.linear(sink, input, rows: heads)
+        // Both branches of the `min` must run, or the comparison cannot tell a
+        // clamped head from an untouched one.
+        XCTAssertTrue(
+            norms.contains(where: { $0 > threshold }),
+            "no head's norm exceeds \(threshold); the clip never binds"
+        )
+        XCTAssertTrue(
+            norms.contains(where: { $0 < threshold }),
+            "every head's norm exceeds \(threshold); the unclipped branch is untested"
+        )
+
+        let wrBuffer = try bits(device, wrBits)
+        let sinkBuffer = try bits(device, sinkBits)
+        let scaleBuffer = try bits(device, scaleBits)
+        let inputBuffer = try buffer(device, input)
+        let relativeOutput = try XCTUnwrap(
+            device.makeBuffer(length: heads * dRel * 4, options: .storageModeShared)
+        )
+        let sinkOutput = try XCTUnwrap(
+            device.makeBuffer(length: heads * 4, options: .storageModeShared)
+        )
+        let wideGrid = try XCTUnwrap(
+            try device.makeComputePipelineState(
+                function: XCTUnwrap(library.makeFunction(name: Inkling2MetalForward.GemvForm.wideGrid.kernelName))
+            )
+        )
+        let clipPipeline = try XCTUnwrap(
+            try device.makeComputePipelineState(
+                function: XCTUnwrap(library.makeFunction(name: "inkling_l2_clip_scale_f32"))
+            )
+        )
+
+        // One encoder, three dispatches: the shape the front will carry.
+        func encode(_ encoder: MTLComputeCommandEncoder, arena: Inkling2ScalarArena) {
+            Inkling2MetalForward.encodeProjection(
+                encoder, pipeline: wideGrid,
+                weight: wrBuffer, weightOffset: 0,
+                input: inputBuffer, inputOffset: 0,
+                output: relativeOutput, outputOffset: 0,
+                rows: heads * dRel, columns: hidden, positions: 1,
+                form: .wideGrid, arena: arena
+            )
+            // The same bindings `Inkling2MetalForward.l2Clip` makes.
+            encoder.setComputePipelineState(clipPipeline)
+            encoder.setBuffer(relativeOutput, offset: 0, index: 0)
+            encoder.setBuffer(scaleBuffer, offset: 0, index: 1)
+            arena.bind(UInt64(0), to: encoder, index: 2)
+            arena.bind(UInt32(dRel), to: encoder, index: 3)
+            arena.bind(threshold, to: encoder, index: 4)
+            arena.bind(tau, to: encoder, index: 5)
+            encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: heads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+            Inkling2MetalForward.encodeProjection(
+                encoder, pipeline: wideGrid,
+                weight: sinkBuffer, weightOffset: 0,
+                input: inputBuffer, inputOffset: 0,
+                output: sinkOutput, outputOffset: 0,
+                rows: heads, columns: hidden, positions: 1,
+                form: .wideGrid, arena: arena
+            )
+        }
+
+        func runDevice() throws {
+            let arena = Inkling2ScalarArena(device: device)
+            defer { arena.clear() }
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            encode(encoder, arena: arena)
+            encoder.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+        }
+
+        try runDevice()
+        let actualRelative = read(relativeOutput, heads * dRel)
+        let actualSink = read(sinkOutput, heads)
+        var worstRelative = 0.0
+        for index in 0..<(heads * dRel) {
+            let expected = Double(reference[index])
+            worstRelative = max(worstRelative, abs(Double(actualRelative[index]) - expected) / max(abs(expected), 1e-6))
+        }
+        var worstSink = 0.0
+        for index in 0..<heads {
+            let expected = Double(sinkReference[index])
+            worstSink = max(worstSink, abs(Double(actualSink[index]) - expected) / max(abs(expected), 1e-6))
+        }
+        // 2,304 products of order 10 in float, then a clip: the device sums in a
+        // different order than vDSP does, and `(x*a)*b` against `x*(a*b)` on the
+        // `tau` multiply is one ulp more.
+        XCTAssertLessThanOrEqual(worstRelative, 1e-5, "relative states")
+        XCTAssertLessThanOrEqual(worstSink, 1e-5, "sink logits")
+
+        // The price, both ways. The host arm is the production rule. The device
+        // arm is MARGINAL: the front's own query projection alone, then the same
+        // buffer plus this composition -- because in production these three
+        // dispatches ride a buffer the visit already commits and already waits
+        // on, so what they add is three dispatches' work, not a commit of their
+        // own (the case below prices a commit). Round one is discarded, and the
+        // two arms alternate order per round, because a first-timed arm reads
+        // slow for being first.
+        let qRows = heads * 128
+        var qBits = [UInt16](repeating: 0, count: qRows * hidden)
+        let qValues = values(qRows * hidden, seed: 11)
+        for index in qBits.indices { qBits[index] = bfloat(qValues[index]) }
+        let qBuffer = try bits(device, qBits)
+        let qOutput = try XCTUnwrap(
+            device.makeBuffer(length: qRows * 4, options: .storageModeShared)
+        )
+
+        func runFront(withState: Bool) throws {
+            let arena = Inkling2ScalarArena(device: device)
+            defer { arena.clear() }
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            Inkling2MetalForward.encodeProjection(
+                encoder, pipeline: wideGrid,
+                weight: qBuffer, weightOffset: 0,
+                input: inputBuffer, inputOffset: 0,
+                output: qOutput, outputOffset: 0,
+                rows: qRows, columns: hidden, positions: 1,
+                form: .wideGrid, arena: arena
+            )
+            if withState { encode(encoder, arena: arena) }
+            encoder.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+        }
+
+        var hostBest = Double.greatestFiniteMagnitude
+        var baseBest = Double.greatestFiniteMagnitude
+        var composedBest = Double.greatestFiniteMagnitude
+        for round in 0..<6 {
+            let hostBegan = DispatchTime.now().uptimeNanoseconds
+            var relative = Inkling2Math.linear(wr, input, rows: heads * dRel)
+            for head in 0..<heads {
+                var slice = Array(relative[(head * dRel)..<((head + 1) * dRel)])
+                for dimension in 0..<dRel { slice[dimension] *= rScale[head * dRel + dimension] }
+                slice = Inkling2Math.l2Clip(slice, threshold: threshold)
+                slice = slice.map { $0 * tau }
+                for dimension in 0..<dRel { relative[head * dRel + dimension] = slice[dimension] }
+            }
+            let sinkLogits = Inkling2Math.linear(sink, input, rows: heads)
+            let hostElapsed = Double(DispatchTime.now().uptimeNanoseconds - hostBegan) / 1_000_000
+            XCTAssertEqual(relative.count, heads * dRel)
+            XCTAssertEqual(sinkLogits.count, heads)
+
+            var base = 0.0, composed = 0.0
+            for withState in (round % 2 == 0 ? [false, true] : [true, false]) {
+                let began = DispatchTime.now().uptimeNanoseconds
+                try runFront(withState: withState)
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+                if withState { composed = elapsed } else { base = elapsed }
+            }
+            if round > 0 {
+                hostBest = min(hostBest, hostElapsed)
+                baseBest = min(baseBest, base)
+                composedBest = min(composedBest, composed)
+            }
+        }
+        print(String(
+            format: "inkling2 attention state: host %.4f ms | device +%.4f ms per visit "
+                + "(worst %.1e / %.1e relative) -> %+.2f ms/position won at 48 visits",
+            hostBest, composedBest - baseBest, worstRelative, worstSink,
+            (hostBest - (composedBest - baseBest)) * 48
+        ))
+    }
+
+    /// What the commit between a visit's attention halves costs.
+    ///
+    /// One trivial projection, encoded two ways: two command buffers with a
+    /// commit and a wait each (the visit's shape before slice 45), or one
+    /// command buffer holding a compute encoder, the two 4 KB copies the ring
+    /// append became, and a second compute encoder. The dispatches, the bytes
+    /// and the arithmetic are identical, so the difference IS the second
+    /// boundary: a commit and its wait against a blit in the same buffer.
+    ///
+    /// A PRICE, not a bound. The two arms are both a few hundred microseconds
+    /// of an otherwise idle queue, and one run out of six read the fold arm
+    /// slower by as much as the other five read it faster -- the visiting arm's
+    /// state is a larger effect than the boundary is. What this case is
+    /// authoritative for is the SHAPE: a pickup is on the order of a tenth of a
+    /// millisecond, so removing one is worth several milliseconds a position,
+    /// and the in-place three-arm walk is what measures the actual win.
+    ///
+    /// Both arms must land on the same accumulator. The arithmetic is
+    /// deterministic and each step reads what the previous one wrote, so an
+    /// ordering that a fold broke shows up as a wrong value rather than a
+    /// suspiciously good time.
+    func testWhatASecondCommitCostsBetweenTwoHalves() throws {
+        let (device, library, queue) = try environment()
+        let width = 2_304
+        let pipeline = try XCTUnwrap(
+            try device.makeComputePipelineState(
+                function: XCTUnwrap(library.makeFunction(name: "inkling_weighted_accumulate_f32"))
+            )
+        )
+        func makeFloatBuffer() throws -> MTLBuffer {
+            try XCTUnwrap(device.makeBuffer(length: width * 4, options: .storageModeShared))
+        }
+        let source = try makeFloatBuffer()
+        let front = try makeFloatBuffer()
+        let ring = try makeFloatBuffer()
+        let output = try makeFloatBuffer()
+        let seed = values(width, seed: 9)
+        source.contents().bindMemory(to: Float.self, capacity: width)
+            .update(from: seed, count: width)
+        XCTAssertEqual(source.length, width * 4)
+
+        func encodeAccumulate(
+            _ encoder: MTLComputeCommandEncoder, into destination: MTLBuffer, from input: MTLBuffer
+        ) {
+            var weight: Float = 1
+            var count = UInt32(width)
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(destination, offset: 0, index: 0)
+            encoder.setBuffer(input, offset: 0, index: 1)
+            encoder.setBytes(&weight, length: MemoryLayout<Float>.stride, index: 2)
+            encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 3)
+            encoder.dispatchThreads(
+                MTLSize(width: width, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+            )
+        }
+
+        func reset(_ buffer: MTLBuffer) {
+            buffer.contents().bindMemory(to: Float.self, capacity: width)
+                .update(repeating: 0, count: width)
+        }
+
+        enum Arm: String, CaseIterable {
+            case twoCommits
+            case oneCommit
+        }
+
+        /// Front dispatch, the append's bytes, tail dispatch. The two arms make
+        /// the SAME three moves; only the commit boundaries differ.
+        func run(_ arm: Arm) throws -> Double {
+            reset(front)
+            reset(ring)
+            reset(output)
+            let began = DispatchTime.now().uptimeNanoseconds
+            switch arm {
+            case .twoCommits:
+                let first = try XCTUnwrap(queue.makeCommandBuffer())
+                let firstEncoder = try XCTUnwrap(first.makeComputeCommandEncoder())
+                encodeAccumulate(firstEncoder, into: front, from: source)
+                firstEncoder.endEncoding()
+                first.commit()
+                first.waitUntilCompleted()
+                if let error = first.error { throw error }
+                // The append, as the pre-slice-45 path makes it: a host copy of
+                // the row the tail needs.
+                ring.contents().bindMemory(to: Float.self, capacity: width)
+                    .update(from: front.contents().bindMemory(to: Float.self, capacity: width), count: width)
+                let second = try XCTUnwrap(queue.makeCommandBuffer())
+                let secondEncoder = try XCTUnwrap(second.makeComputeCommandEncoder())
+                encodeAccumulate(secondEncoder, into: output, from: ring)
+                secondEncoder.endEncoding()
+                second.commit()
+                second.waitUntilCompleted()
+                if let error = second.error { throw error }
+            case .oneCommit:
+                let buffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let firstEncoder = try XCTUnwrap(buffer.makeComputeCommandEncoder())
+                encodeAccumulate(firstEncoder, into: front, from: source)
+                firstEncoder.endEncoding()
+                let blit = try XCTUnwrap(buffer.makeBlitCommandEncoder())
+                blit.copy(
+                    from: front, sourceOffset: 0, to: ring, destinationOffset: 0,
+                    size: width * 4
+                )
+                blit.endEncoding()
+                let secondEncoder = try XCTUnwrap(buffer.makeComputeCommandEncoder())
+                encodeAccumulate(secondEncoder, into: output, from: ring)
+                secondEncoder.endEncoding()
+                buffer.commit()
+                buffer.waitUntilCompleted()
+                if let error = buffer.error { throw error }
+            }
+            // The ordering claim, per arm rather than at the end: the tail
+            // dispatch read what the front one wrote through the append's
+            // bytes, so a fold that let them overlap would land here.
+            let produced = read(output, width)
+            for index in 0..<width {
+                XCTAssertEqual(produced[index], seed[index], "\(arm.rawValue) reordered the dispatches")
+            }
+            return Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+        }
+
+        var totals: [Arm: [Double]] = [:]
+        for round in 0..<5 {
+            for arm in (round % 2 == 0 ? Arm.allCases : Arm.allCases.reversed()) {
+                totals[arm, default: []].append(try run(arm))
+            }
+        }
+        let two = totals[.twoCommits]!.dropFirst().min()!
+        let one = totals[.oneCommit]!.dropFirst().min()!
+        print(String(
+            format: "inkling2 attention fold: two commits %.4f ms | one %.4f ms per visit "
+                + "(%+.2f ms/position at 48 visits, %.3f ms of the saving is the second commit)",
+            two, one, (one - two) * 48, two - one
+        ))
+    }
+
     // MARK: Experts
 
     /// The block-scaled expert row against `Inkling2PackedExpertMatrix.project`,
@@ -5358,6 +5764,30 @@ final class Inkling2DeviceKernelTests: XCTestCase {
            raw.trimmingCharacters(in: .whitespacesAndNewlines) == "copy" {
             executor.copiesRingsToTheWorkspace = true
             print("\u{1F50E} [inkling2 where] KV ring arm: copy from \(ringArm)")
+        }
+
+        // Slice 45's in-place arm: how the attention half is committed.
+        // "twoCommits" keeps the device projections and restores the separate
+        // front and tail buffers; "host" also restores the host projections,
+        // which is the pre-slice-45 path exactly. Same rows, same appends, same
+        // arithmetic, so the delta IS the fold.
+        let attentionArm = "/tmp/dynamoe_inkling2_attention_form"
+        if let raw = try? String(contentsOfFile: attentionArm, encoding: .utf8) {
+            switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "twoCommits":
+                executor.foldsAttentionCommits = false
+                print("\u{1F50E} [inkling2 where] attention arm: twoCommits from \(attentionArm)")
+            case "host":
+                executor.foldsAttentionCommits = false
+                executor.computesAttentionStateOnDevice = false
+                print("\u{1F50E} [inkling2 where] attention arm: host from \(attentionArm)")
+            default:
+                break
+            }
+        }
+        defer {
+            executor.foldsAttentionCommits = true
+            executor.computesAttentionStateOnDevice = true
         }
 
         // Slice 36: the routing the walk actually asks the arenas for, recorded

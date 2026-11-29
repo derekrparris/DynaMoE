@@ -486,17 +486,35 @@ final class Inkling2VisitProfileTests: XCTestCase {
         XCTAssertEqual(profile.attentionQueries, queriesFromRunner)
         XCTAssertGreaterThan(profile.attentionQueries, 0)
 
-        // Every stage that runs is billed, and each one that commits did.
+        // Every stage that runs is billed, and each one that commits did --
+        // except the attention FRONT on a visit whose halves rode one buffer
+        // (slice 45): there the tail bills the single commit, and the front's
+        // stage is its own encode. The counter is what tells that apart from a
+        // stage that stopped billing itself, which is what this loop is for.
+        XCTAssertTrue(
+            profile.foldedAttentionHalves == 0 || profile.foldedAttentionHalves == profile.visits,
+            "the fold is a per-visit decision, so a half-folded run is a bug: "
+                + "\(profile.foldedAttentionHalves) of \(profile.visits) visit(s)"
+        )
         for stage in Inkling2VisitStage.allCases {
             let time = profile.timing(stage)
             XCTAssertGreaterThan(time.wallNanoseconds, 0, "\(stage) was never billed")
             if stage.commits {
-                XCTAssertGreaterThan(time.commits, 0, "\(stage) billed no buffer")
+                let foldedIntoTheTail = stage == .attentionFront
+                    && profile.foldedAttentionHalves == profile.visits
+                XCTAssertTrue(
+                    time.commits > 0 || foldedIntoTheTail, "\(stage) billed no buffer"
+                )
                 XCTAssertEqual(time.emptyWindows, 0, "\(stage) reported a buffer with no window")
                 XCTAssertLessThanOrEqual(time.deviceNanoseconds, time.wallNanoseconds, "\(stage)")
             } else {
                 XCTAssertEqual(time.commits, 0, "\(stage) committed a buffer")
             }
+        }
+        if profile.foldedAttentionHalves == profile.visits {
+            // One buffer for the half, so the front's dispatches are inside the
+            // tail's window and the tail bills it.
+            XCTAssertEqual(profile.timing(.attentionTail).commits, profile.visits)
         }
         // The whole mixture is ONE buffer per visit, whatever the routed expert
         // count: twelve commits a visit, and `topK` expert slices inside the

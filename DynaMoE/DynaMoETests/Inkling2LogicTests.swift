@@ -384,6 +384,30 @@ final class Inkling2ElementFormatTests: XCTestCase {
 /// implementation, so a change that keeps the code self-consistent still fails.
 final class Inkling2KVStorageTests: XCTestCase {
 
+    /// A ring owner that says "a device may write here", over malloc'd memory so
+    /// the reservation's bookkeeping is testable with no Metal device and no
+    /// executor in the way.
+    private final class WritableRingOwner: Inkling2DeviceWritableRing {
+        let keys: UnsafeMutablePointer<Float>
+        let values: UnsafeMutablePointer<Float>
+        let count: Int
+
+        init(count: Int) {
+            self.count = count
+            keys = .allocate(capacity: count)
+            keys.initialize(repeating: 0, count: count)
+            values = .allocate(capacity: count)
+            values.initialize(repeating: 0, count: count)
+        }
+
+        deinit {
+            keys.deinitialize(count: count)
+            keys.deallocate()
+            values.deinitialize(count: count)
+            values.deallocate()
+        }
+    }
+
     private func visit(
         storage: Inkling2KVStorage, heads: Int = 1, window: Int = 4, full: Bool = true, width: Int = 4
     ) -> Inkling2VisitState {
@@ -569,6 +593,92 @@ final class Inkling2KVStorageTests: XCTestCase {
         XCTAssertEqual(state.rowCount, 40)
         XCTAssertEqual(state.keys.map { $0[0] }, (0..<40).map(Float.init))
         XCTAssertEqual(state.keys.map { $0[1] }, (0..<40).map { Float($0) + 0.5 })
+    }
+
+    /// A device-written append names the slot a host append would have used, and
+    /// advances the ring exactly as one does.
+    ///
+    /// Slice 45 fills a visit's new row with a blit inside the command buffer
+    /// that then attends over it, so the host no longer copies it: the slot, the
+    /// base a reader maps from, the row count and the window a sliding visit
+    /// starts at all come from `reserveRingAppend`, and the attention is encoded
+    /// against them BEFORE the bytes exist. The pin is a TWIN: two states fed the
+    /// same rows, one through `append` and one through the reservation plus a
+    /// write into the slot it named, compared on every field a reader sees --
+    /// across a full-ring wrap (where the newest row overwrites the oldest slot)
+    /// and past a growth (where the ring re-lays itself out and the slots stop
+    /// matching one for one). A reservation that named the wrong slot, the wrong
+    /// base, or advanced the count twice fails on the rows themselves.
+    func testAReservedAppendNamesTheSlotAnAppendWouldHaveUsed() throws {
+        let width = 3, window = 4, positions = 20
+
+        /// The twin: `appended` grows through `append`, `reserved` through a
+        /// reservation plus a write into the slot it named, and every field a
+        /// reader can see must agree after every position.
+        func walk(full: Bool) throws -> (slots: Int, firstSlots: Int) {
+            let appended = visit(storage: .float32, window: window, full: full, width: width)
+            let reserved = visit(storage: .float32, window: window, full: full, width: width)
+            reserved.attachRingFactory { capacity, ringWidth in
+                let count = capacity * ringWidth
+                guard count > 0 else { return nil }
+                let owner = WritableRingOwner(count: count)
+                return Inkling2FP32Ring(
+                    capacity: capacity, width: ringWidth,
+                    keys: owner.keys, values: owner.values, owner: owner
+                )
+            }
+            var firstSlots = 0
+            for position in 0..<positions {
+                let key = (0..<width).map { Float(position * 100 + $0) }
+                let value = key.map { -$0 }
+                let range = try appended.append(key: key, value: value)
+                let reservation = try XCTUnwrap(reserved.reserveRingAppend(width: width))
+                let ring = try XCTUnwrap(reserved.fp32Ring)
+                for index in 0..<width {
+                    ring.keys[reservation.slot * width + index] = key[index]
+                    ring.values[reservation.slot * width + index] = value[index]
+                }
+                // What the attention will be encoded against.
+                XCTAssertEqual(reservation.base, reserved.ringSlot, "position \(position)")
+                XCTAssertEqual(reservation.rows, reserved.rowCount, "position \(position)")
+                XCTAssertEqual(
+                    range, reserved.windowStart..<(reserved.windowStart + reserved.rowCount),
+                    "position \(position)"
+                )
+                // What a reader of either state sees.
+                XCTAssertEqual(reserved.committedPositions, appended.committedPositions)
+                XCTAssertEqual(reserved.windowStart, appended.windowStart, "position \(position)")
+                XCTAssertEqual(reserved.ringSlots, appended.ringSlots, "position \(position)")
+                XCTAssertEqual(reserved.keys, appended.keys, "position \(position)")
+                XCTAssertEqual(reserved.values, appended.values, "position \(position)")
+                if position == 0 { firstSlots = reserved.ringSlots }
+            }
+            XCTAssertEqual(appended.rowCount, full ? positions : window)
+            return (reserved.ringSlots, firstSlots)
+        }
+
+        // A windowed visit wraps: the newest row overwrites the oldest slot, so
+        // the reader's base advances and the mapping is not "row i is row i".
+        // Its ring never grows, because the window caps what it holds.
+        let wrapped = try walk(full: false)
+        XCTAssertEqual(wrapped.slots, wrapped.firstSlots)
+
+        // A full visit does not wrap but GROWS, and a growth re-lays the ring
+        // out from slot 0, so the slot the reservation names stops agreeing with
+        // the host ring's slot count and only the rows can prove the mapping.
+        let grown = try walk(full: true)
+        XCTAssertGreaterThan(grown.slots, grown.firstSlots)
+
+        // A ring a device cannot write takes the host path rather than a blit
+        // nobody could encode.
+        XCTAssertNil(
+            try visit(storage: .float32).reserveRingAppend(width: width),
+            "a host ring is not device-writable"
+        )
+        XCTAssertNil(
+            try visit(storage: .int8).reserveRingAppend(width: width),
+            "an int8 visit has no FP32 ring"
+        )
     }
 
     /// The scale is per KV HEAD: one head's large values must not coarsen
