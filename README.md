@@ -17,45 +17,47 @@ I'm not great at keeping this readme up to date on all the latest and greatest c
 This project was undertaken purely for the joy of exploration by someone who is not a software engineer. Just someone who is enjoying learning with the help of AI.
 
 The following AI models have been used to code DynaMoE:
-* Gemini 3.6 Thinking, 3.7 Flash and 3.8 Flash
+* Gemini 3.6 Thinking, 3.7 Flash and 3.8 Flash, 4 Hydrogen, Neon and Carbon
 * Ling 3.0 Flash Fin Free (Opencode)
 * GLM 5.3
 * GLM 5.3 Flash
 * Big Pickle (Opencode)
 * Deepseek V4.1 Flash
-* Kimi K3
+* Kimi K3 & 3.1
+* SubQ Savant 1.4
 
 Special thanks and acknowledgement to the open-source projects, dependencies, and research that inspired this architecture and power it today:
 * **JetSpec** (Hao AI Lab / UC San Diego — [arXiv:2606.18394](https://arxiv.org/html/2606.18394v2)): Causal parallel tree drafting and tree-causal attention verification for breakthrough speculative decoding throughput.
 * **Flash-MoE** (https://github.com/danveloper/flash-moe) by Dan Woods: Pioneering work on MoE expert repackaging format and contiguous binary layer storage layout (`packed_experts/layer_XX.bin`). DynaMoE builds upon Flash-MoE's expert restructuring concepts to enable high-throughput asynchronous POSIX `pread` file streaming directly into shared Metal GPU buffers.
 * **Colibri** (https://github.com/JustVugg/colibri): Pioneering work on high-speed off-disk model execution.
 * **Hummingbird** (https://github.com/hummingbird-project/hummingbird): The Swift server framework that backs DynaMoE's local inference server, exposing the loaded model over OpenAI- and Anthropic-compatible APIs.
+* **Crush** (https://github.com/charmbracelet/crush): The majority of DynaMoE development has been done in Crush. Love Charm!
 
 ---
 
 ## Supported Architectures & Models
 
-**Development started on a 2021 MacBook Pro with an M1 Pro CPU, 16 GB RAM and a 512 GB SSD; the long-context and streaming numbers in this README were measured on an M5 Max with 128 GB, and the memory presets are still tuned for the M1 Pro.**
+**All development and validation up to the 26.7 release was been done on a 2021 Macbook Pro with an M1 Pro CPU, 16 GB RAM and 512 GB SSD.**
+
+**Starting with the 26.8 release, development and testing has been done on a Mac Studio M5 Max with 128 GB of RAM.**
 
 DynaMoE supports sparse Mixture-of-Experts, hybrid recurrent SSM/attention architectures, dense autoregressive transformers, and looped/recurrent-depth transformers with automatic architecture detection from the checkpoint's own config and tensor shapes.
 
-**Important Note:** DynaMoE uses custom Metal kernels and shaders to run models efficiently and to take full advantage of Apple's unified memory architecture. **There is no need to use MLX quantizations** in DynaMoE. In fact, in many cases, an MLX version will run slower or not run at all in DynaMoE. It is advisable to run the native (non-MLX and non-GGUF) versions of models in DynaMoE.
+**Important Note:** DynaMoE uses custom Metal kernels and shaders to run models efficiently and to take full advantage of Apple's unified memory architecture. **There is no need to use MLX quantizations** in DynaMoE. In fact, in many cases, an MLX version will run slower or not run at all in DynaMoE. It is advisable to run the native (non MLX and non-GGUF) versions of models in DynaMoE.
 
 On macOS 26 or later with Apple Intelligence enabled, Apple's built-in **on-device Foundation Model** is also selectable as a zero-install chat backend (plain chat; agent tools, JetSpec, thinking blocks, and KV-cache prefixing are local-weights features that do not apply). It appears in the chat model picker under **System Models**, and it summarizes `/compact` manual conversation compaction for local conversations; a cloud conversation is summarized by the provider model already answering it, so that command needs no Apple Intelligence. Either way a rolling general summary plus a detailed recap of the most recent work replace the evicted history, stay visible in an expandable summary card at the top of the chat, and ride into every later prompt. Cloud turns also compact automatically as they approach the model's recorded context window. The system model is a chat-only backend: the local inference server (below) always serves the locally loaded weights.
 
-**The following models have been tested and should run well in DynaMoE:**
+**The following models have been tested and should run well locally in DynaMoE:**
 
-* **deepseek-ai/DeepSeek-V4.1-Flash-1017** - a ~475 GB, 48-shard sparse MoE with compressed attention, Engram n-gram memory, a vision tower and a draft block, served by its own runtime. See [DeepSeek-V4.1-Flash](#deepseek-v41-flash) below.
-* **Nanbeige/Nanbeige4.3-33B** - a 33B dense `LlamaForCausalLM` (66 GB BF16, 52 layers of 7168 hidden, 56/8 query/key-value heads, native 524,288-token context) tuned for agentic tool use. It needs a large-Unified-Memory Mac to hold in Full RAM; on a smaller machine raise the KV cache to FP8 before driving it past ~100k tokens. Its **Quantize to Q4 / Q8** action (Models → ⋯) rewrites the weights into one contiguous quantized blob next to the snapshot: 66 GB becomes ~34 GB at Q8 and ~22 GB at Q4, which is what decode throughput tracks, and a Q4 repack of the published checkpoint still answers its published turn, with the same opening tokens as the full-precision run. DynaMoE renders its own chat template (`<|im_start|>` framing, a ` thinking` channel, `<tool_response>` tool turns) and its `qwen3_coder` XML tool calls. Its checkpoint declares `model_type: llama`, so the app identifies it from the checkpoint's shape (a 166,912-row vocabulary) rather than from its name.
-* **thinkingmachines/Inkling-2-Mini** - a 24-layer decoder executed as a fixed 48-visit loop with relative-position attention, block attention residuals and mixed NVFP4/MXFP8 experts (~20 GB on disk, 128 experts top-8, 1M architectural context). See [Inkling 2 Mini](#inkling-2-mini) below.
+* **deepseek-ai/DeepSeek-V4.1-Flash-1017** - a ~475 GB, 48-shard sparse MoE with compressed attention, Engram n-gram memory, a vision tower and a draft block, served by its own runtime. See DeepSeek-V4.1-Flash below.
+* **Nanbeige/Nanbeige4.3-33B** - a 33B dense LlamaForCausalLM (66 GB BF16, 52 layers of 7168 hidden, 56/8 query/key-value heads, native 524,288-token context) tuned for agentic tool use. It needs a large-Unified-Memory Mac to hold in Full RAM; on a smaller machine raise the KV cache to FP8 before driving it past ~100k tokens. Its Quantize to Q4 / Q8 action (Models → ⋯) rewrites the weights into one contiguous quantized blob next to the snapshot: 66 GB becomes ~34 GB at Q8 and ~22 GB at Q4, which is what decode throughput tracks, and a Q4 repack of the published checkpoint still answers its published turn, with the same opening tokens as the full-precision run. DynaMoE renders its own chat template (<|im_start|> framing, a  thinking channel, <tool_response> tool turns) and its qwen3_coder XML tool calls. Its checkpoint declares model_type: llama, so the app identifies it from the checkpoint's shape (a 166,912-row vocabulary) rather than from its name.
+* **thinkingmachines/Inkling-2-Mini** - a 24-layer decoder executed as a fixed 48-visit loop with relative-position attention, block attention residuals and mixed NVFP4/MXFP8 experts (~20 GB on disk, 128 experts top-8, 1M architectural context). See Inkling 2 Mini below.
 * **google/gemma-4-26B-A4B**
 * **ornith-ai/Ornith-1.5-35B-A3B**
 * **inclusionAI/Ling-3.0-tiny**
 * **Qwen/Qwen3.8-Flash-Next and Qwen/Qwen3.8-Flash-Next-FP8**
 * **XHToken/Spark-X2.5-4B** - a note on Spark - it uses an interesting hybrid attention architecture with one full attention layer and three sliding-window attention layers. Prefill takes a LONG time on my M1 Pro MacBook, but it has a native 1 million token context. So if you're willing to run it on some interesting longer horizon tasks during downtime, results can be interesting. Fun small model to play with.
-* **XHToken/Spark-X2.6-4B** - the same hybrid attention family as X2.5, with a graded reasoning template. The Thinking dropdown offers **High**, **Low**, and **Off** instead of a plain on/off switch; the choice is stored per conversation and rendered into the system prompt as `reasoning_effort`. Expect the same long prefill on an M1 Pro and the same 1 million token context.
-
-**Note:** I don't currently have enough disk space to fully repack Qwen3.8 Flash Next to test streaming optimizations. If anyone has the room to test speeds with full repacking, please do let me know. I will be able to conduct further tests once I get a new computer :)
+* **XHToken/Spark-X2.6-4B** - the same hybrid attention family as X2.5, with a graded reasoning template. The Thinking dropdown offers High, Low, and Off instead of a plain on/off switch; the choice is stored per conversation and rendered into the system prompt as reasoning_effort. Expect the same long prefill on an M1 Pro and the same 1 million token context.
 
 ---
 
@@ -335,24 +337,12 @@ DynaMoE/
 
 ---
 
-## Project Status - Check Issues to see what's in the hopper
-
-- [x] Add auto-update capability (Sparkle)
-- [x] MoE streaming bottleneck resolution (speed increase of over 500% compared to previous streaming speed)
-- [x] Support Apple Foundation Models
-- [x] Use Apple Foundation Model (AFM) to compact conversations
-- [x] Serve the loaded model over OpenAI- and Anthropic-compatible APIs, with streaming, tool calling, reasoning, and prefix reuse across stateless turns
-- [ ] UI/UX refinement
-
----
-
 ## Getting Started
 
-If you're interested in building and running the app in your own development environment:
+I try my best to keep the main branch stable, reflecting the most up-to-date deploy-ready iteration of the app at any given time. You will occasionally see new functionality and bug fixes merged to main before I decide to create a release. If you're interested in building and running the app in your own development environment:
 
 ### Prerequisites
 * macOS 26+ (the test targets require 26.5; Apple Intelligence enabled for the on-device Apple system model and for `/compact` on local conversations - a cloud conversation compacts with its own provider model)
-* Apple Silicon Mac (M1/M2/M3/M4/M5/M6, 16 GB+ Unified Memory recommended)
 * Xcode 26 or later with Command Line Tools (the project builds in Swift 5 language mode with default `MainActor` actor isolation)
 * Rust toolchain (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
 
@@ -374,7 +364,7 @@ If you're interested in building and running the app in your own development env
 4. On startup, DynaMoE automatically scans your `~/.cache/huggingface/hub` directory for downloaded models. Open **Settings (⌘,) $\to$ Models** to select your default model, or select any discovered model directly from the chat dropdown!
 5. For detailed explanations of every setting, sampling formulas, and hardware presets, consult the [**DynaMoE Settings & User Guide**](SETTINGS_GUIDE.md) or open it directly in the app via **Help $\to$ DynaMoE Help & Settings Guide** (`⌘?`).
 
-If you want to help test beta releases of the app, check the releases section and use the in-app documentation for guidance on the various settings.
+If you want to help test beta releases of the app, check the releases section. use the in-app documentation for guidance on using the various settings.
 
 Additional things to be aware of: 
 
@@ -434,14 +424,14 @@ Point any OpenAI-compatible client at base URL `http://127.0.0.1:8787/v1`, or an
 
 ### Request logging
 
-Every turn is recorded - API requests and in-app chat/agent turns alike - so you can answer "what did the server actually run?" after the fact without switching on debug flags. The Request Log card in **Settings → Server** shows the live list, and the same rows land in Console.app.
+Every turn is recorded — API requests and in-app chat/agent turns alike — so you can answer "what did the server actually run?" after the fact without switching on debug flags. The Request Log card in **Settings → Server** shows the live list, and the same rows land in Console.app.
 
 * **Metadata always.** Each row carries the method (a `TURN` for in-app turns), path (`chat` / `agent`, or the API route), `source` (`httpAPI` vs `chatUI`), wire status, streaming termination, model, input/output token counts, total duration, queue wait split from generation time, first-token latency, finish reason, tool names and the error message. The queue wait is stamped the instant the engine's single-flight slot opens, and stays `nil` rather than `0` for a turn that never ran (queue timeout, cancelled while queued), so "no wait" and "never ran" stay distinguishable. Client-supplied labels (OpenAI `metadata`, Anthropic `metadata.user_id`) are recorded here too, and a row with no bodies says whether that was the capture switch or the client's own `store: false`.
 * **Bodies are opt-in.** Turn on **Store Request Content** (`dynamoe_server_log_store_bodies`) to persist prompts and responses as well, clipped to 32 KB per field. API rows store the normalized client request; in-app rows store the rendered prompt the model actually saw (template included) plus the turn's reasoning and answer. Tool arguments (4 KB cap) follow the same toggle. With capture off, every body field records an explicit `[content withheld - metadata only]` marker, so "withheld" never reads as silence.
 * **Nothing sensitive leaves the machine.** Authorization headers and the configured API key never reach a row or a unified-log line. Wire errors that reflect client-supplied values (an invalid message `role`, a rejected tool choice, a tokenizer failure quoting prompt text) keep those values on the wire for the client but record a value-free rendering, so a persisted or logged error cannot smuggle request content.
-* **Where it lives.** An append-only SQLite database at `~/Library/Application Support/DynaMoE/logs/server-requests.sqlite` (raw SQLite C API; writes are fire-and-forget on a private serial queue). Retention is 30 days / 20,000 rows, and clearing or mass-pruning compacts the file so the disk space is actually reclaimed. `GET /health` is never logged - health polling would otherwise flood the store.
+* **Where it lives.** An append-only SQLite database at `~/Library/Application Support/DynaMoE/logs/server-requests.sqlite` (raw SQLite C API; writes are fire-and-forget on a private serial queue). Retention is 30 days / 20,000 rows, and clearing or mass-pruning compacts the file so the disk space is actually reclaimed. `GET /health` is never logged — health polling would otherwise flood the store.
 * **Dashboard and export.** The Request Log card offers full-text search (matched against the persisted JSON, so what you type is what you find), an Errors Only switch, a per-row detail sheet, and **Export** to JSON Lines honoring the current filter. The list refreshes from the store's own change stream, so new rows appear without polling.
-* **Console.app.** Every row also emits a metadata-only line under subsystem `DRP.DynaMoE`, category `server.request`. Each line leads with `id=<shortId>`, the lowercase 8-hex prefix of the row id - paste that short id into the dashboard search to jump straight from a Console line to its row.
+* **Console.app.** Every row also emits a metadata-only line under subsystem `DRP.DynaMoE`, category `server.request`. Each line leads with `id=<shortId>`, the lowercase 8-hex prefix of the row id — paste that short id into the dashboard search to jump straight from a Console line to its row.
 
 ### Guardrails & tuning keys (UserDefaults)
 
@@ -455,7 +445,6 @@ The Server tab writes the enable toggle, port, API key, inline reasoning and con
 | `dynamoe_server_queue_timeout` | `120` seconds | Requests waiting longer in the queue are rejected (408 / SSE error). `0` disables |
 | `dynamoe_server_max_prompt_tokens` | `262144` tokens | Longer prompts are rejected with 400 before prefill. `0` disables |
 | `dynamoe_agent_session_floor` | `8192` rows | KV rows an agent (tools-enabled) turn reserves for its tool loop, in-app and API alike. The budget still wins: the reserve is capped to what the machine affords, so it can never reject a prompt that fits. `0` keeps 8,192; values above the 32,768-row provision ceiling are clamped to it. Chat turns without tools reserve 2,048 |
-| `dynamoe_max_tokens` | `8192` | The Generation setting's default reply budget, also used by an OpenAI request that omits its own |
 | `dynamoe_server_inline_reasoning` | `false` | OpenAI endpoint only: fold reasoning into `content` inside the model's reasoning tags instead of reporting it as `reasoning_content`, so clients that ignore that extension still display it (and echo it back) |
 | `dynamoe_server_log_store_bodies` | `false` | Persist request/response bodies (and tool arguments) in the request log, for API and in-app rows alike. Off keeps rows metadata-only (the Settings → Server "Store Request Content" toggle writes this) |
 
@@ -478,9 +467,9 @@ Cloud turns run through the provider's OpenAI-compatible chat-completions API. W
 
 Grammar masking, JetSpec, local KV prefix caching, KV precision, and the memory/SSD controls do not apply to a cloud turn. Switching to a cloud model releases any resident weights engine (the same principle as the Apple on-device model), so the RAM budget is not held by a backend that will not use it.
 
-**Provider prompt caching does apply, and the app asks for it.** Every step of an agent run re-sends the whole conversation, so the only thing that keeps that from costing the full prompt every time is the provider's own prefix cache. Unless a provider's **Prompt Caching** row is set to `Off`, each request carries stable `x-session-id` / `x-session-affinity` headers (so a router keeps one conversation on one replica), and providers registered with the `Session affinity + cache key` capability also send OpenAI's `prompt_cache_key`. Both hints are recoverable: a provider that rejects the body field is retried once without it and the field stays disabled for that model only if the retry succeeds **and the refusal names the field** (the refusal is remembered per model, so one model on a shared gateway cannot switch the hint off for the rest, and a vague or transient `400` - a concurrency limit, a rate-limit message - never latches it), while a provider that answers with a body naming one of the headers is retried once without the headers - the default is on for providers configured before the setting existed, so a non-conforming endpoint would otherwise fail every turn over a hint nobody chose. A built-in's read-only row offers **Forget Refusals** so a remembered rejection can still be cleared. The capability is set per provider under **Settings → Cloud Providers → Prompt Caching**.
+**Provider prompt caching does apply, and the app asks for it.** Every step of an agent run re-sends the whole conversation, so the only thing that keeps that from costing the full prompt every time is the provider's own prefix cache. Unless a provider's **Prompt Caching** row is set to `Off`, each request carries stable `x-session-id` / `x-session-affinity` headers (so a router keeps one conversation on one replica), and providers registered with the `Session affinity + cache key` capability also send OpenAI's `prompt_cache_key`. Both hints are recoverable: a provider that rejects the body field is retried once without it and the field stays disabled for that model only if the retry succeeds **and the refusal names the field** (the refusal is remembered per model, so one model on a shared gateway cannot switch the hint off for the rest, and a vague or transient `400` — a concurrency limit, a rate-limit message — never latches it), while a provider that answers with a body naming one of the headers is retried once without the headers — the default is on for providers configured before the setting existed, so a non-conforming endpoint would otherwise fail every turn over a hint nobody chose. A built-in's read-only row offers **Forget Refusals** so a remembered rejection can still be cleared. The capability is set per provider under **Settings → Cloud Providers → Prompt Caching**.
 
-Cache reads are reported rather than hidden: a usage block is decoded from all three wire shapes (`prompt_tokens_details.cached_tokens`, `prompt_cache_hit_tokens`, `cache_read_input_tokens`) and merged across a stream's chunks rather than replaced, the Request Log row shows `input→output tok · N cached` (and `N cached, M billable` in its detail sheet), and the session odometer reports the context the last request carried rather than the sum of what each step billed - one meaning on every backend, so moving a conversation between a local and a cloud model does not inflate it. The Console line carries `cached=N` too. Anthropic's three-column split is decoded and priced as well - its `input_tokens` is only the uncached share, so the app normalises to `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` before pricing - but that decoding is ahead of the transport that will carry it: the Anthropic cloud flavor is a stub, so every cloud turn today goes over the OpenAI-compatible surface and its two spellings.
+Cache reads are reported rather than hidden: a usage block is decoded from all three wire shapes (`prompt_tokens_details.cached_tokens`, `prompt_cache_hit_tokens`, `cache_read_input_tokens`) and merged across a stream's chunks rather than replaced, the Request Log row shows `input→output tok · N cached` (and `N cached, M billable` in its detail sheet), and the session odometer reports the context the last request carried rather than the sum of what each step billed — one meaning on every backend, so moving a conversation between a local and a cloud model does not inflate it. The Console line carries `cached=N` too. Anthropic's three-column split is decoded and priced as well — its `input_tokens` is only the uncached share, so the app normalises to `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` before pricing — but that decoding is ahead of the transport that will carry it: the Anthropic cloud flavor is a stub, so every cloud turn today goes over the OpenAI-compatible surface and its two spellings.
 
 Re-sending pictures is optional: **Settings → Cloud Providers → Request Behaviour → Re-send Images** (default on) controls whether every picture in the conversation rides every request, or only the newest user turn's (pictures from earlier turns become a one-line notice). Turning it off stops a text follow-up from paying again for a picture attached to an earlier question; the newest user turn's own pictures still ride while that turn is being answered.
 
@@ -488,7 +477,7 @@ Two registration facts feed the cost and context displays. Prices are hand-enter
 
 ```bash
 # Context windows are also writable directly ("model=window", entries separated
-# by "; ") - the UI field is the supported path, but this is still honoured and
+# by "; ") — the UI field is the supported path, but this is still honoured and
 # picked up the next time the pane appears. A model with no window of its own
 # falls back to a window the provider's catalog published, then to
 # dynamoe_cloud_context_window_tokens, then to a 16,384-token reply budget.
@@ -518,7 +507,7 @@ The Thinking toggle is hidden for cloud models: the OpenAI-compatible surface ha
 
 1. Open **Settings (⌘,) → Cloud Providers**.
 2. Paste a Synthetic API key and press **Save**. The key is stored in the Keychain (`DRP.DynaMoE.cloud`), never in UserDefaults or on disk. If an earlier version stored it, the **Stored Credentials** card just below copies it forward with one system prompt (choose **Always Allow**); after that macOS never asks again, including after an update.
-3. Press **Test & Sync Models**. DynaMoE calls `GET /openai/v1/models`, which validates the key and registers the provider's live chat models in one pass - no model ids to type. A bad key fails with `401` before spending a completion.
+3. Press **Test & Sync Models**. DynaMoE calls `GET /openai/v1/models`, which validates the key and registers the provider's live chat models in one pass — no model ids to type. A bad key fails with `401` before spending a completion.
 4. Pick a model from the composer's **Cloud Models** section. The same action re-runs whenever the provider adds or retires models.
 
 ### Endpoints
@@ -528,7 +517,7 @@ Synthetic offers both wire dialects. DynaMoE implements the OpenAI-compatible on
 | Flavor | Base URL | Status |
 | --- | --- | --- |
 | OpenAI-compatible | `https://api.synthetic.new/openai/v1` (`chat/completions`, `models`) | Implemented |
-| Anthropic-compatible | `https://api.synthetic.new/anthropic` (`/v1/messages`) | Stub - fails explicitly |
+| Anthropic-compatible | `https://api.synthetic.new/anthropic` (`/v1/messages`) | Stub — fails explicitly |
 
 Authentication is `Authorization: Bearer <key>`. Streaming uses SSE with `stream_options.include_usage`, so the turn's final row carries real token counts; a compatible endpoint that rejects that optional field is retried once without it (the turn then reports estimated counts). Reasoning arrives as `reasoning_content` deltas when the model supports it and is shown in the usual thinking accordion.
 
@@ -559,7 +548,7 @@ Zen's catalog is a superset of what it serves on this wire: the `gpt-5.x` family
 
 ### Registered models
 
-**Test & Sync Models** (or the **Sync Models** button on the Models row) replaces the provider's registered list with its current `/models` response, filtered to chat models - embeddings, rerankers, speech, moderation, and image generators are skipped so they cannot become pickable entries that fail on the first send. The list rescans immediately, so working with Synthetic is "connect once, see everything it serves". The registered names are listed in the Settings card and appear under **Cloud Models** in the composer, with the provider in parentheses (`DeepSeek-V4.1-Flash-1017 (Synthetic)`).
+**Test & Sync Models** (or the **Sync Models** button on the Models row) replaces the provider's registered list with its current `/models` response, filtered to chat models — embeddings, rerankers, speech, moderation, and image generators are skipped so they cannot become pickable entries that fail on the first send. The list rescans immediately, so working with Synthetic is "connect once, see everything it serves". The registered names are listed in the Settings card and appear under **Cloud Models** in the composer, with the provider in parentheses (`DeepSeek-V4.1-Flash-1017 (Synthetic)`).
 
 The list is stored in `dynamoe_cloud_<provider>_models`. You can still set it by hand when you want a narrower or pinned set:
 
@@ -591,7 +580,7 @@ A cloud model marked vision-capable accepts screenshots and photos. There are fo
 * **Paste** a screenshot from the clipboard into the composer (⌘V).
 * **Drag** an image file onto the composer card.
 * **Attach Image…** from the composer's **+** menu (a file picker).
-* **Type an absolute path** to an image; it becomes an attachment chip automatically. The app reads the file itself - the agent's `file_read` tool deliberately refuses binary, so the model can never open an image path on its own.
+* **Type an absolute path** to an image; it becomes an attachment chip automatically. The app reads the file itself — the agent's `file_read` tool deliberately refuses binary, so the model can never open an image path on its own.
 
 Each image is oriented, stripped of metadata, downscaled so its longest edge is 1024 px, and re-encoded (PNG for screenshots, including TIFF clipboard captures, so text stays legible; JPEG for photos) before it leaves the machine. Limits are 4 MB per image and 6 images per message; a file that is not an image, or is over 32 MB on disk, is refused with a message instead of being silently skipped.
 
@@ -613,7 +602,7 @@ For local weights, image input is a property of the checkpoint rather than a swi
 | A model is missing from the picker | Press **Sync Models** in **Settings → Cloud Providers**, then open the composer's **Cloud Models** section |
 | A hand-written `defaults` value is not picked up | Preference caches: quit and relaunch, or use **Sync Models** |
 | "The Anthropic API flavor is not implemented yet" | Only the OpenAI-compatible flavor is implemented in this release |
-| HTTP 400/422 on an agent turn | Either the model rejects `tools` (add it to `dynamoe_cloud_<provider>_no_tools`) or the conversation overflowed the context window (start a new chat, `/compact`, or pick a longer-context model) - the chat message says which |
+| HTTP 400/422 on an agent turn | Either the model rejects `tools` (add it to `dynamoe_cloud_<provider>_no_tools`) or the conversation overflowed the context window (start a new chat, `/compact`, or pick a longer-context model) — the chat message says which |
 | "This model cannot see images" | Mark the model vision-capable in **Settings → Cloud Providers → Registered Cloud Models**, or switch to one that is |
 | A screenshot turn is retried without the image | The provider rejected the image part; the model is un-marked as vision-capable, and you can re-mark it after confirming support |
 | "The request timed out" | The provider sent no bytes for two minutes; a wedged connection is dropped at that point while long generations continue |
@@ -623,3 +612,4 @@ For local weights, image input is a property of the checkpoint rather than a swi
 ## License
 
 Distributed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for details.
+
