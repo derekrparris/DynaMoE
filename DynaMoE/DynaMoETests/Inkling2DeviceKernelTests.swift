@@ -2877,6 +2877,98 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
     }
 
+    /// The same read at the PUBLISHED width against the rule the graph actually
+    /// runs (`blockResidualReadVectorized`, not the scalar definition the case
+    /// above uses), with the stack depth a live visit hands it and one query --
+    /// the MLP half's shape (slice 46).
+    ///
+    /// The kernel's reduction order differs from vDSP's, so the bar is relative
+    /// and generous; what it catches is an offset, a row order or an eps.
+    func testTheBlockReadMatchesTheGraphsRuleAtThePublishedWidth() throws {
+        let (device, _, _) = try environment()
+        let width = 2_304, stackRows = 5, queries = 1
+        XCTAssertLessThan(stackRows + 1, 64, "the kernel's staged slots")
+        let stack = values(stackRows * width, seed: 71)
+        let partial = values(width, seed: 72)
+        let queryRows = values(queries * width, seed: 73)
+        let stackBuffer = try buffer(device, stack)
+        let partialBuffer = try buffer(device, partial)
+        let queryBuffer = try buffer(device, queryRows)
+        let outputBuffer = try buffer(device, [Float](repeating: 0, count: queries * width))
+        let stackRowsBuffer = try buffer(device, [UInt32(stackRows)])
+        let widthBuffer = try buffer(device, [UInt32(width)])
+        try run("inkling_block_read_f32", threads: (queries, 1, 1), threadgroup: (64, 1, 1),
+                threadgroupMemory: 160 * MemoryLayout<Float>.stride, byThreadgroup: true) { encoder in
+            encoder.setBuffer(stackBuffer, offset: 0, index: 0)
+            encoder.setBuffer(partialBuffer, offset: 0, index: 1)
+            encoder.setBuffer(queryBuffer, offset: 0, index: 2)
+            encoder.setBuffer(outputBuffer, offset: 0, index: 3)
+            encoder.setBuffer(stackRowsBuffer, offset: 0, index: 4)
+            encoder.setBuffer(widthBuffer, offset: 0, index: 5)
+        }
+        let actual = read(outputBuffer, queries * width)
+        let stackIRows: [[Float]] = (0..<stackRows).map { row in
+            Array(stack[(row * width)..<((row + 1) * width)])
+        }
+        let expected = Inkling2Math.blockResidualReadVectorized(
+            blockStates: stackIRows, partial: partial, queries: [Array(queryRows[0..<width])]
+        )[0]
+        let scale = expected.reduce(Float(0)) { max($0, abs($1)) }
+        let worst = zip(actual, expected).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+        print(
+            String(
+                format: "\u{1F50E} [inkling2 device] block read at %d x %d rows: %.2e relative",
+                width, stackRows, worst / scale
+            )
+        )
+        XCTAssertLessThanOrEqual(worst / scale, 1e-4, "the read against the graph's own rule")
+    }
+
+    /// The controller gate's joined input: two unweighted norms sharing ONE
+    /// buffer, the second written at the first's byte offset (slice 46).
+    ///
+    /// This is the binding that has no error path: an offset dropped or doubled
+    /// writes one row over the other, and the gate then projects a vector whose
+    /// second half is the first's -- a plausible-looking vector with the wrong
+    /// message in it.
+    func testTheGateInputJoinsTwoNormsAtTheirOwnOffsets() throws {
+        let (device, _, _) = try environment()
+        let width = 2_304
+        let current = values(width, seed: 74)
+        let message = values(width, seed: 75).map { $0 * 3 }
+        let currentBuffer = try buffer(device, current)
+        let messageBuffer = try buffer(device, message)
+        let joinedBuffer = try buffer(device, [Float](repeating: 0, count: 2 * width))
+        let widthBuffer = try buffer(device, [UInt32(width)])
+        let epsBuffer = try buffer(device, [Float(1e-6)])
+        try run("inkling_rmsnorm_no_gain_f32", threads: (1, 1, 1), threadgroup: (128, 1, 1),
+                threadgroupMemory: 32 * MemoryLayout<Float>.stride, byThreadgroup: true) { encoder in
+            encoder.setBuffer(currentBuffer, offset: 0, index: 0)
+            encoder.setBuffer(joinedBuffer, offset: 0, index: 1)
+            encoder.setBuffer(widthBuffer, offset: 0, index: 2)
+            encoder.setBuffer(epsBuffer, offset: 0, index: 3)
+        }
+        try run("inkling_rmsnorm_no_gain_f32", threads: (1, 1, 1), threadgroup: (128, 1, 1),
+                threadgroupMemory: 32 * MemoryLayout<Float>.stride, byThreadgroup: true) { encoder in
+            encoder.setBuffer(messageBuffer, offset: 0, index: 0)
+            encoder.setBuffer(joinedBuffer, offset: width * MemoryLayout<Float>.stride, index: 1)
+            encoder.setBuffer(widthBuffer, offset: 0, index: 2)
+            encoder.setBuffer(epsBuffer, offset: 0, index: 3)
+        }
+        let actual = read(joinedBuffer, 2 * width)
+        let expectedCurrent = Inkling2Math.rmsNorm(current, eps: 1e-6)
+        let expectedMessage = Inkling2Math.rmsNorm(message, eps: 1e-6)
+        for index in 0..<width {
+            XCTAssertEqual(actual[index], expectedCurrent[index], accuracy: 2e-5, "current \(index)")
+            XCTAssertEqual(
+                actual[width + index], expectedMessage[index], accuracy: 2e-5, "message \(index)"
+            )
+        }
+        // And the two halves are not the same vector: a write that landed both
+        // rows at offset 0 would leave the second one holding the first.
+        XCTAssertNotEqual(actual[width], actual[0])
+    }
+
     // MARK: Mixture pieces
 
     /// The router's in-place sigmoid against `Inkling2Math.sigmoid`, at a width
@@ -3610,8 +3702,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // The device half drives the reference's visit state (it advances the
         // convolution history itself), which the oracle never touched.
         let actual = try metal.mlpHalf(
-            layer: layer, state: reference.states[0], mlpInput: mlpInput,
-            residual: residualToAdd, workspace: workspace
+            layer: layer, state: reference.states[0],
+            front: .host(mlpInput: mlpInput, residual: residualToAdd),
+            workspace: workspace
         )
 
         // The host's own tail, appended to its captured mixture, is the value
@@ -3665,6 +3758,227 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             mixtureDelta / mixtureScale, 1e-4,
             "the folded mixture accumulator against the host graph"
+        )
+        withExtendedLifetime(engine) {}
+    }
+
+    /// The folded MLP front (slice 46) against the host rules it replaces, on
+    /// the checkpoint's own weights -- and what the chain costs as device work.
+    ///
+    /// `encodeMLPFront` is the one place the residual add, the block read, the
+    /// controller gate and the router are encoded together, so a wrong offset
+    /// there is a wrong number with no error: the visit's parity case could
+    /// still pass if two mistakes shifted together. This case checks each
+    /// output against the rule it came from, at the published widths:
+    ///
+    /// - the residual against BOTH of its forms (a boundary visit is the
+    ///   post-attention vector alone, not that plus the seed);
+    /// - the read against `Inkling2Math.blockResidualReadVectorized`, the graph's
+    ///   own rule, with the boundary append in the stack;
+    /// - the gate against `Inkling2CPUForward.messageGate`, and that it CHANGED
+    ///   the row (a gate skipped is invisible to every tolerance);
+    /// - the selection against `Inkling2Math.route` over the host's own scores,
+    ///   indices exactly.
+    ///
+    /// The price is the chain's own GPU window beside the host rule's time: the
+    /// fold's saving is a commit (slice 45 priced one at 0.18-0.24 ms a visit),
+    /// so this is the arithmetic the saving has to be worth more than.
+    func testTheFoldedMLPFrontIsTheHostRule() throws {
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let summary = try inkling2MetalReadySummary(try engine.getSummary())
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let host = try Inkling2CPUForward(config: config, weights: source)
+        let deviceWeights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let metal = try Inkling2MetalForward(
+            device: device, library: library, queue: queue, weights: deviceWeights, host: host
+        )
+        let workspace = try Inkling2DeviceWorkspace(device: device, config: config, stagedPositions: 8)
+
+        let hidden = config.hiddenSize
+        let topK = config.numExpertsPerToken
+        // The tail's convolution output, which is the only device value the
+        // front reads; the seed is the visit's input, the stack is the caller's
+        // residual stack and the message the controller's vector.
+        let postAttention = values(hidden, seed: 81)
+        let seed = values(hidden, seed: 82)
+        let stack = [values(hidden, seed: 83), values(hidden, seed: 84), values(hidden, seed: 85)]
+        let message = values(hidden, seed: 86)
+
+        func relative(_ mine: [Float], _ reference: [Float]) -> Float {
+            guard !reference.isEmpty, mine.count == reference.count else { return .infinity }
+            let scale = reference.reduce(Float(0)) { max($0, abs($1)) }
+            return zip(mine, reference).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+                / max(scale, 1e-9)
+        }
+
+        struct Run {
+            let residual: [Float]
+            let input: [Float]
+            let indices: [Int]
+            let weights: [Float]
+            /// The chain's own GPU window, in milliseconds.
+            let deviceMilliseconds: Double
+            /// Commit to completion on the host, in milliseconds.
+            let wallMilliseconds: Double
+        }
+
+        func runFront(layer: Int, appendsSeed: Bool, message: [Float]?) throws -> Run {
+            // The buffer the tail's post-attention convolution would have
+            // written, staged by hand because no attention half runs here.
+            _ = try metal.staging(workspace.hidden, postAttention)
+            let stackForRead = appendsSeed ? stack + [seed] : stack
+            let inputs = Inkling2MetalForward.Inkling2MLPFrontInputs(
+                seed: seed, stack: stackForRead, message: message, appendsSeed: appendsSeed
+            )
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            let arena = Inkling2ScalarArena(device: device)
+            defer { arena.clear() }
+            try metal.encodeMLPFront(
+                encoder: encoder, layer: layer, inputs: inputs, workspace: workspace, arena: arena
+            )
+            encoder.endEncoding()
+            let began = DispatchTime.now().uptimeNanoseconds
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            let wall = Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+            if let error = commandBuffer.error { throw error }
+            let window = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1_000
+            return Run(
+                residual: metal.readBack(workspace.mlpResidual, count: hidden),
+                input: metal.readBack(workspace.mlpInput, count: hidden),
+                indices: metal.readBackIndices(workspace.routeIndices, count: topK),
+                weights: metal.readBack(workspace.routeWeights, count: topK),
+                deviceMilliseconds: window > 0 ? window : wall,
+                wallMilliseconds: wall
+            )
+        }
+
+        /// The host's own front, rule for rule: the residual, the read, the
+        /// gate, the norm, the sigmoid router and `Inkling2Math.route`.
+        func hostFront(
+            layer: Int, appendsSeed: Bool, message: [Float]?
+        ) throws -> (residual: [Float], input: [Float], indices: [Int], weights: [Float]) {
+            let residual = appendsSeed ? postAttention : zip(seed, postAttention).map(+)
+            var input = Inkling2Math.blockResidualReadVectorized(
+                blockStates: appendsSeed ? stack + [seed] : stack,
+                partial: residual,
+                queries: [try source.matrix(.attnResMlpQuery, layer: layer)]
+            )[0]
+            if let message {
+                input = try host.messageGate(
+                    role: .controllerMlpDown, layer: layer, current: input, message: message
+                )
+            }
+            let normed = Inkling2Math.rmsNorm(
+                input, gain: try source.matrix(.mlpNorm, layer: layer), eps: config.rmsNormEps
+            )
+            var scores = Inkling2Math.linear(
+                try source.matrix(.routerWeight, layer: layer), normed,
+                rows: config.numRoutedExperts
+            )
+            for index in scores.indices { scores[index] = Inkling2Math.sigmoid(scores[index]) }
+            let route = Inkling2Math.route(
+                scores: scores, bias: try source.matrix(.routerBias, layer: layer),
+                topK: topK, routeScale: config.routeScale
+            )
+            return (residual, input, route.indices, route.weights)
+        }
+
+        // (layer, appendsSeed, message): layer 0 has no controller weights, so
+        // it is the CORE loop's layers that take the gate; the boundary form is
+        // exercised twice so the two layers do not share one residual rule.
+        let cases: [(layer: Int, appendsSeed: Bool, message: [Float]?)] = [
+            (6, false, message),
+            (6, true, message),
+            (0, false, nil),
+            (0, true, nil)
+        ]
+        var hostMilliseconds = Double.greatestFiniteMagnitude
+        for (index, one) in cases.enumerated() {
+            let actual = try runFront(
+                layer: one.layer, appendsSeed: one.appendsSeed, message: one.message
+            )
+            let expected = try hostFront(
+                layer: one.layer, appendsSeed: one.appendsSeed, message: one.message
+            )
+            let label = "layer \(one.layer)\(one.appendsSeed ? ", boundary" : "")"
+                + (one.message == nil ? "" : ", gate")
+            // The residual is an add or a copy, so it is exact rather than
+            // approximate: a boundary visit that added the seed would differ by
+            // the seed's whole magnitude.
+            XCTAssertEqual(
+                relative(actual.residual, expected.residual), 0, accuracy: 1e-7,
+                "\(label): the residual against the host's"
+            )
+            XCTAssertLessThanOrEqual(
+                relative(actual.input, expected.input), 1e-4,
+                "\(label): the block read and gate against the host's"
+            )
+            XCTAssertEqual(
+                actual.indices, expected.indices,
+                "\(label): the selection's indices against the host's"
+            )
+            XCTAssertLessThanOrEqual(
+                relative(actual.weights, expected.weights), 1e-5,
+                "\(label): the selection's weights against the host's"
+            )
+            if index == 0 {
+                // The gate must have moved the row: skipping it leaves every
+                // tolerance above intact and the front one gate short.
+                XCTAssertGreaterThan(
+                    relative(actual.input, try runFront(layer: 6, appendsSeed: false, message: nil).input),
+                    1e-3,
+                    "the controller gate changed nothing"
+                )
+            }
+            // The host rule's own time, best of five, for the price.
+            for _ in 0..<5 {
+                let began = DispatchTime.now().uptimeNanoseconds
+                _ = try hostFront(layer: one.layer, appendsSeed: one.appendsSeed, message: one.message)
+                hostMilliseconds = min(
+                    hostMilliseconds,
+                    Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+                )
+            }
+        }
+        // The PRICE, warm: a chain's first commit in a young process pays
+        // pipeline creation and the weights' page faults (this case's first run
+        // wall was 106 ms for 0.26 ms of window), so the arm that is quoted is
+        // the best of five after a discarded warm-up -- the same rule the
+        // decode-position probes record ("DSV4.1 #53").
+        _ = try runFront(layer: 6, appendsSeed: false, message: message)
+        var deviceMilliseconds = Double.greatestFiniteMagnitude
+        var wallMilliseconds = Double.greatestFiniteMagnitude
+        for _ in 0..<5 {
+            let one = try runFront(layer: 6, appendsSeed: false, message: message)
+            deviceMilliseconds = min(deviceMilliseconds, one.deviceMilliseconds)
+            wallMilliseconds = min(wallMilliseconds, one.wallMilliseconds)
+        }
+        print(
+            String(
+                format: "\u{1F50E} [inkling2 device] MLP front (warm): %.3f ms on the device (window), "
+                    + "%.3f ms commit-to-done; the host rules take %.3f ms",
+                deviceMilliseconds, wallMilliseconds, hostMilliseconds
+            )
         )
         withExtendedLifetime(engine) {}
     }
@@ -5789,6 +6103,19 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             executor.foldsAttentionCommits = true
             executor.computesAttentionStateOnDevice = true
         }
+
+        // Slice 46's in-place arm: where the MLP half's front runs. "host" is
+        // the pre-slice path exactly -- the host's block read and message gate,
+        // a command buffer of its own for the norm and router, its own wait,
+        // and the host's residual add. Same rows, same routing, same
+        // arithmetic, so the delta IS the fold.
+        let mlpFrontArm = "/tmp/dynamoe_inkling2_mlp_form"
+        if let raw = try? String(contentsOfFile: mlpFrontArm, encoding: .utf8),
+           raw.trimmingCharacters(in: .whitespacesAndNewlines) == "host" {
+            executor.foldsMLPFront = false
+            print("\u{1F50E} [inkling2 where] MLP front arm: host from \(mlpFrontArm)")
+        }
+        defer { executor.foldsMLPFront = true }
 
         // Slice 36: the routing the walk actually asks the arenas for, recorded
         // so the eviction policy can be priced on it offline. Armed separately

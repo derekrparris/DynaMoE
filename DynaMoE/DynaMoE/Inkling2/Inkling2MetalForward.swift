@@ -329,6 +329,45 @@ nonisolated public final class Inkling2DeviceWorkspace {
     /// The unembedding's output: one FP32 logit per vocab row, so it is the one
     /// workspace buffer sized by the vocabulary rather than by the width.
     public let headLogits: MTLBuffer
+    /// The MLP half's front, when a visit folds it into the attention half's
+    /// last command buffer (slice 46). `mlpStack` holds the block-attention
+    /// read's rows flattened one hidden-wide row each; `mlpResidual` is the
+    /// residual the mixture adds AFTER its convolution; `mlpInput` is the
+    /// read's output (the gate's input, then the router's input through the
+    /// norm); the rest are the controller gate's joined input, its rank-wide
+    /// projection and its two hidden-wide halves.
+    public let mlpStack: MTLBuffer
+    /// The most stack rows one visit can hand the read.
+    public let mlpStackRows: Int
+    public let mlpResidual: MTLBuffer
+    public let mlpInput: MTLBuffer
+    public let mlpQuery: MTLBuffer
+    public let mlpMessage: MTLBuffer
+    public let mlpJoined: MTLBuffer
+    public let mlpGate: MTLBuffer
+    public let mlpForget: MTLBuffer
+    public let mlpGain: MTLBuffer
+
+    /// The most stack rows one visit's MLP read can be handed.
+    ///
+    /// The walk appends a block state at every boundary layer, resets the stack
+    /// to the pre-loop entries at each pass, and the read of a boundary layer
+    /// adds its seed on top -- so the deepest read is one row past every append
+    /// the schedule makes, and one row of slack covers a config whose rates land
+    /// exactly on the bound.
+    ///
+    /// It is a function of the config rather than of an instance so the bound
+    /// can be asserted against a schedule with no device (slice 46).
+    public static func mlpStackRows(config: Inkling2Config) -> Int {
+        let block = max(1, config.nLayersPerAttnResBlock)
+        func appends(_ layers: Range<Int>) -> Int {
+            layers.reduce(0) { $0 + ($1 % block == 0 ? 1 : 0) }
+        }
+        let preLoop = appends(0..<config.loopCoreStart)
+        let perPass = appends(config.loopCoreStart..<config.loopCoreEnd)
+        let postLoop = appends(config.loopCoreEnd..<config.numHiddenLayers)
+        return preLoop + perPass + postLoop + 2
+    }
 
     /// `stagedPositions` bounds the KV staging, i.e. the longest sequence one
     /// attention dispatch can read. The default is the checkpoint's declared
@@ -409,6 +448,16 @@ nonisolated public final class Inkling2DeviceWorkspace {
         headLogits = try make(
             config.unpaddedVocabSize * MemoryLayout<Float>.stride, "head logits"
         )
+        mlpStackRows = Inkling2DeviceWorkspace.mlpStackRows(config: config)
+        mlpStack = try make(mlpStackRows * hiddenBytes, "mlp stack")
+        mlpResidual = try make(hiddenBytes, "mlp residual")
+        mlpInput = try make(hiddenBytes, "mlp input")
+        mlpQuery = try make(hiddenBytes, "mlp read query")
+        mlpMessage = try make(hiddenBytes, "mlp message")
+        mlpJoined = try make(2 * hiddenBytes, "mlp gate input")
+        mlpGate = try make(config.gateRank * MemoryLayout<Float>.stride, "mlp gate rank")
+        mlpForget = try make(hiddenBytes, "mlp forget")
+        mlpGain = try make(hiddenBytes, "mlp gain")
     }
 
     /// Copies one visit's retained key and value rows into the staging buffers.
@@ -710,6 +759,18 @@ nonisolated public final class Inkling2MetalForward {
     /// 45; the seam exists because the saving IS the second commit's pickup and
     /// a reader has to be able to price it against the same bytes.
     public var foldsAttentionCommits = true
+
+    /// Encodes the MLP half's front -- the residual add, the block-attention
+    /// read, the controller gate, the norm and the router -- into the attention
+    /// half's last command buffer, so the visit waits once for the routing
+    /// instead of twice: the front's only input from the buffer before it is
+    /// the post-attention vector, and its outputs are two routing buffers the
+    /// host reads at one point either way (slice 46).
+    ///
+    /// Off restores the pre-slice path exactly -- the host's read and gate, a
+    /// command buffer of its own, its own wait, and the host's residual add --
+    /// which is the arm the fold is measured against.
+    public var foldsMLPFront = true
 
     /// Rings a device visit appends its rows into: one pair of `.storageModeShared`
     /// buffers per ring, attached to a state before its first append.
@@ -1351,19 +1412,40 @@ nonisolated public final class Inkling2MetalForward {
         heads: Int,
         arena: Inkling2ScalarArena
     ) throws {
-        encoder.setComputePipelineState(try pipeline("inkling_rmsnorm_no_gain_f32"))
         // In place: the kernel reads a row fully into its reduction before its
         // write loop touches it, and each threadgroup owns one head's row, so
         // no group reads another's.
-        encoder.setBuffer(vector, offset: 0, index: 0)
-        encoder.setBuffer(vector, offset: 0, index: 1)
-        arena.bind(UInt32(headDim), to: encoder, index: 2)
+        try noGainNorm(
+            encoder: encoder, input: vector, inputOffset: 0,
+            output: vector, outputOffset: 0, rowWidth: headDim, rows: heads, arena: arena
+        )
+    }
+
+    /// An unweighted RMS norm, one threadgroup per row.
+    ///
+    /// The caller's offsets travel as bind offsets, not constants: the kernel
+    /// indexes rows as `tgIdx * rowWidth`, so two rows can share one buffer --
+    /// which is how the controller gate's joined input is built (current, then
+    /// message) at the published width.
+    ///
+    /// In place is safe for the reason `headNorm` records: a threadgroup owns
+    /// its row, and it reads the whole row into the reduction before its write
+    /// loop runs.
+    func noGainNorm(
+        encoder: MTLComputeCommandEncoder,
+        input: MTLBuffer, inputOffset: Int,
+        output: MTLBuffer, outputOffset: Int,
+        rowWidth: Int, rows: Int,
+        arena: Inkling2ScalarArena
+    ) throws {
+        encoder.setComputePipelineState(try pipeline("inkling_rmsnorm_no_gain_f32"))
+        encoder.setBuffer(input, offset: inputOffset, index: 0)
+        encoder.setBuffer(output, offset: outputOffset, index: 1)
+        arena.bind(UInt32(rowWidth), to: encoder, index: 2)
         arena.bind(config.rmsNormEps, to: encoder, index: 3)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
-        // One threadgroup per head; the kernel normalizes rows of `dim`, and
-        // the vector is heads * headDim, so the grid is the head count.
         encoder.dispatchThreadgroups(
-            MTLSize(width: heads, height: 1, depth: 1),
+            MTLSize(width: rows, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
         )
     }
@@ -1380,6 +1462,26 @@ nonisolated public final class Inkling2MetalForward {
         let pointer = buffer.contents().bindMemory(to: Float.self, capacity: values.count)
         for index in values.indices { pointer[index] = values[index] }
         return buffer
+    }
+
+    /// Copies stacked host rows into one workspace buffer, row after row, with
+    /// no intermediate flattened array: the stack is a handful of rows and this
+    /// runs on a visit's critical path.
+    func stagingRows(_ buffer: MTLBuffer, _ rows: [[Float]], width: Int) throws {
+        guard rows.count * width * MemoryLayout<Float>.stride <= buffer.length else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "staging \(rows.count) rows of \(width) into a \(buffer.length)-byte buffer"
+            )
+        }
+        let pointer = buffer.contents().bindMemory(to: Float.self, capacity: rows.count * width)
+        for (row, values) in rows.enumerated() {
+            guard values.count >= width else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "row \(row) is \(values.count) wide, not \(width)"
+                )
+            }
+            for index in 0..<width { pointer[row * width + index] = values[index] }
+        }
     }
 
     func readBack(_ buffer: MTLBuffer, count: Int) -> [Float] {
@@ -1600,8 +1702,20 @@ nonisolated public final class Inkling2MetalForward {
         // caller then owns the wait, the history push and the read-back, which
         // is what `runVisit` does.
         foldsPostAttentionConvolution: Bool = false,
+        // Folds the MLP half's front into the same buffer (slice 46). It needs
+        // the post-attention convolution in that buffer because that is what
+        // writes the only device value the front reads, so the pair is refused,
+        // and it needs the host's own seed/stack/message, which the caller has
+        // before the visit encodes.
+        mlpFront: Inkling2MLPFrontInputs? = nil,
         profile: Inkling2VisitProfile? = nil
     ) throws -> [Float] {
+        if mlpFront != nil, !foldsPostAttentionConvolution {
+            throw Inkling2ForwardError.unsupported(
+                "the MLP front folds into the attention tail only behind the "
+                    + "post-attention convolution that writes its input"
+            )
+        }
         let stageStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         // This visit's rows will be appended below, and they go into memory the
         // attention can bind: the state is the host forward's, so this is the
@@ -1971,6 +2085,15 @@ nonisolated public final class Inkling2MetalForward {
                 layer: layer, output: workspace.hidden, arena: tailArena
             )
         }
+        // The MLP front rides the same buffer (slice 46), after the
+        // convolution it reads and before the single commit.
+        if let mlpFront {
+            try encodeMLPFront(
+                encoder: tailEncoder, layer: layer, inputs: mlpFront,
+                workspace: workspace, arena: tailArena
+            )
+            profile?.recordFoldedMLPFront()
+        }
 
         tailEncoder.endEncoding()
         tailEncoded = true
@@ -2143,23 +2266,201 @@ nonisolated public final class Inkling2MetalForward {
         )
     }
 
+    // MARK: The MLP front, on the device
+
+    /// The host values a visit's MLP front needs when it rides the attention
+    /// half's command buffer instead of one of its own (slice 46).
+    ///
+    /// Every field is something the host already holds BEFORE the visit
+    /// encodes: `seed` is the visit's own input, `stack` is the caller's
+    /// residual stack with this visit's boundary append already made, and
+    /// `message` is the controller's vector built from the previous pass. The
+    /// one device value the front needs is `workspace.hidden`, which the
+    /// attention half's post-attention convolution writes immediately before
+    /// the front is encoded -- that is what lets the two share one buffer.
+    public struct Inkling2MLPFrontInputs {
+        /// The visit's input vector: the residual's block input, and the row a
+        /// boundary layer appends to its own MLP stack.
+        public let seed: [Float]
+        /// The stack the MLP read attends over, boundary append included.
+        public let stack: [[Float]]
+        /// The controller's MLP message, when this pass builds one.
+        public let message: [Float]?
+        /// Whether the seed went into the stack (a block boundary), which is
+        /// what decides the residual's own rule: `hidden` alone at a boundary,
+        /// and `seed + hidden` elsewhere.
+        public let appendsSeed: Bool
+
+        public init(seed: [Float], stack: [[Float]], message: [Float]?, appendsSeed: Bool) {
+            self.seed = seed
+            self.stack = stack
+            self.message = message
+            self.appendsSeed = appendsSeed
+        }
+    }
+
+    /// The MLP half's front, encoded into a caller's buffer.
+    ///
+    /// The order is the host's: residual, block read, message gate, norm,
+    /// router and selection. What that buys is not the arithmetic -- the same
+    /// dispatches ran in a buffer of their own -- but the boundary: the front's
+    /// only input from the buffer before it is `workspace.hidden`, and its
+    /// outputs are two routing buffers, so the visit stops the queue once for
+    /// the routing read-back instead of twice (slice 46).
+    ///
+    /// Every rule here is the host's own, with the device's summation order:
+    /// - the residual is `seed + hidden`, or `hidden` alone at a boundary;
+    /// - the read is `inkling_block_read_f32`, the same softmax-over-rows rule
+    ///   `Inkling2Math.blockResidualReadVectorized` runs;
+    /// - the gate is the joined `[norm(current); norm(message)]`, the rank-64
+    ///   projection, the two hidden-wide halves and `inkling_message_gate_f32`;
+    /// - the norm and the router are the same dispatches the front ran before.
+    func encodeMLPFront(
+        encoder: MTLComputeCommandEncoder,
+        layer: Int,
+        inputs: Inkling2MLPFrontInputs,
+        workspace: Inkling2DeviceWorkspace,
+        arena: Inkling2ScalarArena
+    ) throws {
+        let hidden = config.hiddenSize
+        let experts = config.numRoutedExperts
+        let topK = config.numExpertsPerToken
+        try guardDenseBinding(
+            "mlp front", roles: [.mlpNorm, .routerWeight, .routerBias], layer: layer
+        )
+        if inputs.message != nil {
+            try guardDenseBinding(
+                "mlp front gate",
+                roles: [.controllerMlpDown, .controllerMlpForget, .controllerMlpGain],
+                layer: layer
+            )
+        }
+
+        // 1. The residual. A boundary visit's seed IS the stack's last row, so
+        //    the add is the post-attention value alone; otherwise it is that
+        //    plus the seed. Both land in `mlpResidual`, which the read takes as
+        //    its partial row and the mixture adds back after its convolution.
+        if inputs.appendsSeed {
+            // A copy through the accumulator: `out = hidden` with no second
+            // host vector to stage, and `1 * x + 0` is exact.
+            memset(workspace.mlpResidual.contents(), 0, hidden * MemoryLayout<Float>.stride)
+            try weightedAccumulate(
+                encoder: encoder, accumulator: workspace.mlpResidual,
+                source: workspace.hidden, weight: 1, count: hidden, arena: arena
+            )
+        } else {
+            try staging(workspace.mlpResidual, inputs.seed)
+            try vectorAdd(
+                encoder: encoder, a: workspace.mlpResidual, b: workspace.hidden,
+                output: workspace.mlpResidual, count: hidden, arena: arena
+            )
+        }
+
+        // 2. The block-attention read: the stack's rows plus the residual.
+        guard inputs.stack.count <= workspace.mlpStackRows else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "the MLP read takes \(workspace.mlpStackRows) stack rows, got \(inputs.stack.count)"
+            )
+        }
+        try stagingRows(workspace.mlpStack, inputs.stack, width: hidden)
+        try staging(workspace.mlpQuery, hostMatrix(.attnResMlpQuery, layer: layer))
+        try blockRead(
+            encoder: encoder, stack: workspace.mlpStack, stackRows: inputs.stack.count,
+            partial: workspace.mlpResidual, partialOffset: 0,
+            queries: workspace.mlpQuery, queryCount: 1,
+            output: workspace.mlpInput, outputOffset: 0, arena: arena
+        )
+
+        // 3. The controller's gate, when this pass builds a message.
+        if let message = inputs.message {
+            try staging(workspace.mlpMessage, message)
+            try noGainNorm(
+                encoder: encoder, input: workspace.mlpInput, inputOffset: 0,
+                output: workspace.mlpJoined, outputOffset: 0,
+                rowWidth: hidden, rows: 1, arena: arena
+            )
+            try noGainNorm(
+                encoder: encoder, input: workspace.mlpMessage, inputOffset: 0,
+                output: workspace.mlpJoined, outputOffset: hidden * MemoryLayout<Float>.stride,
+                rowWidth: hidden, rows: 1, arena: arena
+            )
+            try gemm(
+                encoder: encoder, role: .controllerMlpDown, layer: layer,
+                input: workspace.mlpJoined, inputOffset: 0,
+                output: workspace.mlpGate, outputOffset: 0,
+                rows: config.gateRank, columns: 2 * hidden, arena: arena
+            )
+            try gemm(
+                encoder: encoder, role: .controllerMlpForget, layer: layer,
+                input: workspace.mlpGate, inputOffset: 0,
+                output: workspace.mlpForget, outputOffset: 0,
+                rows: hidden, columns: config.gateRank, arena: arena
+            )
+            try gemm(
+                encoder: encoder, role: .controllerMlpGain, layer: layer,
+                input: workspace.mlpGate, inputOffset: 0,
+                output: workspace.mlpGain, outputOffset: 0,
+                rows: hidden, columns: config.gateRank, arena: arena
+            )
+            try messageGate(
+                encoder: encoder, current: workspace.mlpInput, message: workspace.mlpMessage,
+                forget: workspace.mlpForget, gain: workspace.mlpGain, output: workspace.mlpInput,
+                width: hidden, arena: arena
+            )
+        }
+
+        // 4. The norm, the router and the selection, exactly as the front ran
+        //    them; `attentionInput` is also the mixture's expert input.
+        let normGain = try weights.tensor(.mlpNorm, layer: layer)
+        try rmsNorm(
+            encoder: encoder, input: workspace.mlpInput, inputOffset: 0,
+            gain: normGain.buffer, gainOffset: Int(normGain.offset),
+            output: workspace.attentionInput, outputOffset: 0, width: hidden, arena: arena
+        )
+        try gemm(
+            encoder: encoder, role: .routerWeight, layer: layer,
+            input: workspace.attentionInput, inputOffset: 0,
+            output: workspace.routerScores, outputOffset: 0,
+            rows: experts, columns: hidden, arena: arena
+        )
+        try sigmoidInPlace(encoder: encoder, vector: workspace.routerScores, count: experts, arena: arena)
+        let bias = try weights.tensor(.routerBias, layer: layer)
+        try routerTopK(
+            encoder: encoder, scores: workspace.routerScores,
+            bias: bias.buffer, biasOffset: Int(bias.offset),
+            indices: workspace.routeIndices, weights: workspace.routeWeights,
+            numExperts: experts, topK: topK, routeScale: config.routeScale, arena: arena
+        )
+    }
+
     // MARK: The MLP half
 
-    /// The MLP half of one visit: the MLP norm, the router and its selection,
-    /// the expert mixture, the post-MLP convolution and the residual add.
+    /// Where the MLP half's front ran.
+    public enum Inkling2MLPHalfFront {
+        /// The host computed it (the pre-slice path): the block read, the
+        /// message gate, a command buffer of its own and a wait for the routing.
+        case host(mlpInput: [Float], residual: [Float])
+        /// The attention half's last buffer ran it (slice 46): the routing
+        /// buffers are already written, the residual is in
+        /// `workspace.mlpResidual`, and the mixture's own last dispatch adds it
+        /// back after the convolution.
+        case folded
+    }
+
+    /// The MLP half of one visit: the MLP front (host or folded), the expert
+    /// mixture, the post-MLP convolution and the residual add.
     ///
-    /// `mlpInput` is the block-read result (and its message gate) the host
-    /// computed, and `residual` is the vector the host adds back -- two values,
-    /// not one: at a block boundary the read's stack carries the layer's input
-    /// while the add is the post-attention value alone. The read itself stays on
-    /// the host with the stack it reads; the kernel that would do it exists and
-    /// is tested, and moving it here would stage the whole stack to save a
-    /// softmax over a few dozen rows.
+    /// A `.host` front takes two vectors, not one: `mlpInput` is the block
+    /// read's output (and its message gate) and `residual` is what the host adds
+    /// back -- at a block boundary the read's stack carries the layer's input
+    /// while the add is the post-attention value alone. A `.folded` front has
+    /// neither on the host: `encodeMLPFront` already ran in the attention
+    /// half's buffer, and its residual is added by this half's own last
+    /// dispatch.
     public func mlpHalf(
         layer: Int,
         state: Inkling2VisitState,
-        mlpInput: [Float],
-        residual: [Float],
+        front: Inkling2MLPHalfFront,
         workspace: Inkling2DeviceWorkspace,
         profile: Inkling2VisitProfile? = nil
     ) throws -> [Float] {
@@ -2169,71 +2470,88 @@ nonisolated public final class Inkling2MetalForward {
         let experts = config.numRoutedExperts
         let topK = config.numExpertsPerToken
 
-        // The front's own bindings, priced before it encodes; the mixture prices
-        // itself once its eight experts are resolved.
-        try guardDenseBinding(
-            "mlp front", roles: [.mlpNorm, .routerWeight, .routerBias], layer: layer
-        )
+        let mixtureStart: UInt64
+        let indices: [Int]
+        let routeWeights: [Float]
+        let hostResidual: [Float]
+        var mixtureDynamicInput: [Float] = []
+        switch front {
+        case .host(let mlpInput, let residual):
+            hostResidual = residual
+            mixtureDynamicInput = mlpInput
+            // The front's own bindings, priced before it encodes; the mixture
+            // prices itself once its eight experts are resolved.
+            try guardDenseBinding(
+                "mlp front", roles: [.mlpNorm, .routerWeight, .routerBias], layer: layer
+            )
 
-        // 1. The MLP norm, then the router and its selection, in one buffer.
-        let mlpInputBuffer = try staging(workspace.hidden, mlpInput)
-        let encodeStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        let (commandBuffer, encoder) = try commandComponents()
-        let arena = scalarArena()
-        defer { arena.clear() }
-        var encoded = false
-        defer { if !encoded { encoder.endEncoding() } }
-        let normGain = try weights.tensor(.mlpNorm, layer: layer)
-        try rmsNorm(
-            encoder: encoder, input: mlpInputBuffer, inputOffset: 0,
-            gain: normGain.buffer, gainOffset: Int(normGain.offset),
-            output: workspace.attentionInput, outputOffset: 0, width: hiddenWidth, arena: arena
-        )
-        try gemm(
-            encoder: encoder, role: .routerWeight, layer: layer,
-            input: workspace.attentionInput, inputOffset: 0,
-            output: workspace.routerScores, outputOffset: 0,
-            rows: experts, columns: hiddenWidth, arena: arena
-        )
-        try sigmoidInPlace(encoder: encoder, vector: workspace.routerScores, count: experts, arena: arena)
-        let biasTensor = try weights.tensor(.routerBias, layer: layer)
-        try routerTopK(
-            encoder: encoder, scores: workspace.routerScores,
-            bias: biasTensor.buffer, biasOffset: Int(biasTensor.offset),
-            indices: workspace.routeIndices, weights: workspace.routeWeights,
-            numExperts: experts, topK: topK, routeScale: config.routeScale, arena: arena
-        )
-        encoder.endEncoding()
-        encoded = true
-        let frontCommit = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        commandBuffer.commit()
-        let frontWaitBegan = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        commandBuffer.waitUntilCompleted()
-        let frontWaitEnded = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-        if let error = commandBuffer.error { throw error }
-        if let profile {
-            var billed = Inkling2StageTiming()
-            billed.add(
-                Inkling2BufferClock(
-                    encodeStart: encodeStart, commit: frontCommit, buffer: commandBuffer
-                ),
-                drainNanoseconds: frontWaitEnded - frontWaitBegan
+            // 1. The MLP norm, then the router and its selection, in one buffer.
+            let mlpInputBuffer = try staging(workspace.hidden, mlpInput)
+            let encodeStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+            let (commandBuffer, encoder) = try commandComponents()
+            let arena = scalarArena()
+            defer { arena.clear() }
+            var encoded = false
+            defer { if !encoded { encoder.endEncoding() } }
+            let normGain = try weights.tensor(.mlpNorm, layer: layer)
+            try rmsNorm(
+                encoder: encoder, input: mlpInputBuffer, inputOffset: 0,
+                gain: normGain.buffer, gainOffset: Int(normGain.offset),
+                output: workspace.attentionInput, outputOffset: 0, width: hiddenWidth, arena: arena
             )
-            profile.record(
-                stage: .mlpFront,
-                wallNanoseconds: frontWaitEnded - stageStart,
-                buffers: billed
+            try gemm(
+                encoder: encoder, role: .routerWeight, layer: layer,
+                input: workspace.attentionInput, inputOffset: 0,
+                output: workspace.routerScores, outputOffset: 0,
+                rows: experts, columns: hiddenWidth, arena: arena
             )
+            try sigmoidInPlace(encoder: encoder, vector: workspace.routerScores, count: experts, arena: arena)
+            let biasTensor = try weights.tensor(.routerBias, layer: layer)
+            try routerTopK(
+                encoder: encoder, scores: workspace.routerScores,
+                bias: biasTensor.buffer, biasOffset: Int(biasTensor.offset),
+                indices: workspace.routeIndices, weights: workspace.routeWeights,
+                numExperts: experts, topK: topK, routeScale: config.routeScale, arena: arena
+            )
+            encoder.endEncoding()
+            encoded = true
+            let frontCommit = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+            commandBuffer.commit()
+            let frontWaitBegan = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+            commandBuffer.waitUntilCompleted()
+            let frontWaitEnded = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+            if let error = commandBuffer.error { throw error }
+            if let profile {
+                var billed = Inkling2StageTiming()
+                billed.add(
+                    Inkling2BufferClock(
+                        encodeStart: encodeStart, commit: frontCommit, buffer: commandBuffer
+                    ),
+                    drainNanoseconds: frontWaitEnded - frontWaitBegan
+                )
+                profile.record(
+                    stage: .mlpFront,
+                    wallNanoseconds: frontWaitEnded - stageStart,
+                    buffers: billed
+                )
+            }
+
+            // The selection is a device value the host needs to address the
+            // bank. The mixture's clock starts where the front's ended, so the
+            // read-back and the accumulator clear are billed to the mixture
+            // rather than falling between two stages.
+            mixtureStart = frontWaitEnded
+            indices = readBackIndices(workspace.routeIndices, count: topK)
+            routeWeights = readBack(workspace.routeWeights, count: topK)
+        case .folded:
+            hostResidual = []
+            // The attention half's buffer already ran the front and waited for
+            // it, so this half starts at the routing read-back -- the same two
+            // reads, one stage later.
+            mixtureStart = stageStart
+            indices = readBackIndices(workspace.routeIndices, count: topK)
+            routeWeights = readBack(workspace.routeWeights, count: topK)
         }
-
-        // The selection is a device value the host needs to address the bank.
-        // The mixture's clock starts where the front's ended, so the two
-        // read-backs and the accumulator clear are billed to the mixture rather
-        // than falling between two stages.
-        let mixtureStart = frontWaitEnded
-        let indices = readBackIndices(workspace.routeIndices, count: topK)
-        let routeWeights = readBack(workspace.routeWeights, count: topK)
-
         // 2. The experts. Each one is gate/up over the normed input, the
         //    softcapped SwiGLU, the down projection, and a weighted fold into
         //    the accumulator. All of it is ONE command buffer for the whole
@@ -2365,10 +2683,20 @@ nonisolated public final class Inkling2MetalForward {
         try convolve(
             encoder: mixtureEncoder, state: state, index: 3,
             values: workspace.residualAccumulator, valuesCount: hiddenWidth,
-            dynamicInput: mlpInput,
+            dynamicInput: mixtureDynamicInput,
             layer: layer, isFull: false, headDim: config.headDim,
             output: workspace.hidden, arena: mixtureArena
         )
+        // A folded front's residual was computed in the attention half's
+        // buffer: the host's `residual + convolved` is this one dispatch, and
+        // it runs after the convolution because the residual is added to its
+        // OUTPUT, never to its input.
+        if case .folded = front {
+            try vectorAdd(
+                encoder: mixtureEncoder, a: workspace.mlpResidual, b: workspace.hidden,
+                output: workspace.hidden, count: hiddenWidth, arena: mixtureArena
+            )
+        }
         mixtureEncoder.endEncoding()
         mixtureEncoded = true
         let mixtureCommit = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
@@ -2399,7 +2727,10 @@ nonisolated public final class Inkling2MetalForward {
                 ))
             }
         }
-        return zip(residual, convolved).map(+)
+        // A folded front's row already carries the residual: the mixture's last
+        // dispatch added it, so the answer is the buffer as it stands.
+        if case .folded = front { return convolved }
+        return zip(hostResidual, convolved).map(+)
     }
 
     /// `out = rmsnorm(input, gain)`, one threadgroup over the row.
@@ -2466,6 +2797,46 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(config.mlpUpSoftcap, to: encoder, index: 4)
         encoder.dispatchThreads(
             MTLSize(width: intermediate, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+    }
+
+    /// `out = a + b`, elementwise. In place (`out` one of the inputs) is safe:
+    /// a thread reads its own index and writes it, and no element appears twice.
+    func vectorAdd(
+        encoder: MTLComputeCommandEncoder,
+        a: MTLBuffer, b: MTLBuffer, output: MTLBuffer,
+        count: Int, arena: Inkling2ScalarArena
+    ) throws {
+        encoder.setComputePipelineState(try pipeline("vector_add_f32"))
+        encoder.setBuffer(a, offset: 0, index: 0)
+        encoder.setBuffer(b, offset: 0, index: 1)
+        encoder.setBuffer(output, offset: 0, index: 2)
+        arena.bind(UInt32(count), to: encoder, index: 3)
+        encoder.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+    }
+
+    /// The controller's mixture gate: `(1 - tanh(forget)) * current + tanh(gain) * message`.
+    ///
+    /// `current` and `output` may be one buffer (the elementwise rule above).
+    func messageGate(
+        encoder: MTLComputeCommandEncoder,
+        current: MTLBuffer, message: MTLBuffer,
+        forget: MTLBuffer, gain: MTLBuffer, output: MTLBuffer,
+        width: Int, arena: Inkling2ScalarArena
+    ) throws {
+        encoder.setComputePipelineState(try pipeline("inkling_message_gate_f32"))
+        encoder.setBuffer(current, offset: 0, index: 0)
+        encoder.setBuffer(message, offset: 0, index: 1)
+        encoder.setBuffer(forget, offset: 0, index: 2)
+        encoder.setBuffer(gain, offset: 0, index: 3)
+        encoder.setBuffer(output, offset: 0, index: 4)
+        arena.bind(UInt32(width), to: encoder, index: 5)
+        encoder.dispatchThreads(
+            MTLSize(width: width, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
         )
     }
@@ -2815,7 +3186,28 @@ nonisolated public final class Inkling2MetalForward {
             valueInput = Inkling2Math.rmsNorm(valueRead, gain: gain, eps: config.rmsNormEps)
         }
 
-        // 3. The attention half, on the device.
+        // 3. The attention half, on the device. The MLP front rides its last
+        //    buffer when the fold is on (slice 46): every value the front needs
+        //    is already a host array here, and the only device value is the
+        //    post-attention vector that buffer itself writes.
+        let foldsFront = foldsMLPFront
+        let mlpStack: [[Float]]
+        if layer % blocks == 0 {
+            // The boundary append is LOCAL to the MLP read: the walk appends
+            // this visit's input after the visit, and the read needs it now.
+            mlpStack = blockStates + [blockResidual]
+        } else {
+            mlpStack = blockStates
+        }
+        var mlpFrontInputs: Inkling2MLPFrontInputs?
+        if foldsFront {
+            mlpFrontInputs = Inkling2MLPFrontInputs(
+                seed: blockResidual,
+                stack: mlpStack,
+                message: messages.flatMap { $0.count == 4 ? $0[3] : nil },
+                appendsSeed: layer % blocks == 0
+            )
+        }
         if let profile {
             profile.record(
                 stage: .hostPrep,
@@ -2826,39 +3218,48 @@ nonisolated public final class Inkling2MetalForward {
         _ = try attentionHalf(
             layer: layer, state: state, queryInput: queryInput, keyInput: keyInput,
             valueInput: valueInput, position: position, workspace: workspace,
-            foldsPostAttentionConvolution: true, profile: profile
+            foldsPostAttentionConvolution: true, mlpFront: mlpFrontInputs, profile: profile
         )
+
         // 4. The post-attention convolution, already run inside the attention
         //    half's last buffer: it read that projection and wrote
         //    `workspace.hidden`, and the history took the pre-convolution value.
-        let postAttention = readBack(workspace.hidden, count: config.hiddenSize)
-        let mlpReadStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
-
-        // 5. The residual: the boundary append is LOCAL to the MLP read.
-        var residual = postAttention
-        var mlpStack = blockStates
-        if layer % blocks == 0 {
-            mlpStack.append(blockResidual)
+        //
+        // 5. The residual, the block read and the message gate, whose rule is
+        //    `Inkling2Math.blockResidualReadVectorized` over `blockStates` plus
+        //    the appended seed. Folded, all three ran in that same buffer and
+        //    the host carries none of them.
+        let front: Inkling2MLPHalfFront
+        if foldsFront {
+            front = .folded
         } else {
-            residual = zip(blockResidual, postAttention).map(+)
+            let postAttention = readBack(workspace.hidden, count: config.hiddenSize)
+            let mlpReadStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+            let residual = layer % blocks == 0
+                ? postAttention
+                : zip(blockResidual, postAttention).map(+)
+            let mlpPacked = try weights.hostMatrix(.attnResMlpQuery, layer: layer)
+            var mlpHidden = host.blockRead(
+                blockStates: mlpStack, partial: residual, queries: [mlpPacked]
+            )[0]
+            if let messages, messages.count == 4 {
+                mlpHidden = try host.messageGate(
+                    role: .controllerMlpDown, layer: layer, current: mlpHidden, message: messages[3]
+                )
+            }
+            if let profile {
+                profile.record(
+                    stage: .mlpRead,
+                    wallNanoseconds: DispatchTime.now().uptimeNanoseconds - mlpReadStart,
+                    buffers: Inkling2StageTiming()
+                )
+            }
+            front = .host(mlpInput: mlpHidden, residual: residual)
         }
-        let mlpPacked = try weights.hostMatrix(.attnResMlpQuery, layer: layer)
-        var mlpHidden = host.blockRead(blockStates: mlpStack, partial: residual, queries: [mlpPacked])[0]
-        if let messages, messages.count == 4 {
-            mlpHidden = try host.messageGate(
-                role: .controllerMlpDown, layer: layer, current: mlpHidden, message: messages[3]
-            )
-        }
-        // 6. The MLP half, on the device (it returns residual + convolved mixture).
-        if let profile {
-            profile.record(
-                stage: .mlpRead,
-                wallNanoseconds: DispatchTime.now().uptimeNanoseconds - mlpReadStart,
-                buffers: Inkling2StageTiming()
-            )
-        }
+        // 6. The MLP half, on the device: the mixture and its convolution, plus
+        //    the residual add -- the host's, or a folded front's own dispatch.
         let output = try mlpHalf(
-            layer: layer, state: state, mlpInput: mlpHidden, residual: residual,
+            layer: layer, state: state, front: front,
             workspace: workspace, profile: profile
         )
         if let profile {
