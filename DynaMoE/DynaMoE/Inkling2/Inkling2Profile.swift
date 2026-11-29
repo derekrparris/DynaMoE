@@ -256,6 +256,7 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         attentionQueries = 0
         arena = nil
         foldedAttentionHalves = 0
+        foldedMLPFronts = 0
     }
 
     /// Takes the arena's counters as they stand. Cumulative on the arena's
@@ -312,6 +313,20 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
     /// front's stage legitimately bills no commit of its own.
     public private(set) var foldedAttentionHalves: Int = 0
 
+    /// Records that one visit's MLP front rode the attention half's buffer.
+    ///
+    /// Both `mlpRead` and `mlpFront` then bill nothing at all -- their work is
+    /// inside the tail's window -- so the stage gate that says a stage must be
+    /// billed has to be able to tell "this stage stopped measuring" from "this
+    /// stage is another stage's" (slice 46).
+    public func recordFoldedMLPFront() {
+        foldedMLPFronts += 1
+    }
+
+    /// Visits whose MLP front rode the attention half's command buffer, so
+    /// `mlpRead` and `mlpFront` legitimately bill nothing.
+    public private(set) var foldedMLPFronts: Int = 0
+
     /// Bills the routed experts one visit ran, and the bytes their banks occupy.
     public func recordExperts(count: Int, bytes: UInt64) {
         experts += count
@@ -358,6 +373,9 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         // back -- this names it (slice 45).
         if foldedAttentionHalves > 0 {
             line += ", \(foldedAttentionHalves) attention half(es) on one commit"
+        }
+        if foldedMLPFronts > 0 {
+            line += ", \(foldedMLPFronts) MLP front(s) on the attention half's commit"
         }
         line += "; " + parts.joined(separator: " | ")
         line += "; drain \(rate(drain)) of which queue \(rate(queueWait)), device \(rate(device))"

@@ -496,8 +496,22 @@ final class Inkling2VisitProfileTests: XCTestCase {
             "the fold is a per-visit decision, so a half-folded run is a bug: "
                 + "\(profile.foldedAttentionHalves) of \(profile.visits) visit(s)"
         )
+        // The MLP front is the same kind of decision (slice 46), and its two
+        // stages bill NOTHING once it is folded -- their work is inside the
+        // tail's wall and window.
+        XCTAssertTrue(
+            profile.foldedMLPFronts == 0 || profile.foldedMLPFronts == profile.visits,
+            "the MLP front fold is a per-visit decision, so a half-folded run is a bug: "
+                + "\(profile.foldedMLPFronts) of \(profile.visits) visit(s)"
+        )
+        let foldsMLPFront = profile.foldedMLPFronts == profile.visits
         for stage in Inkling2VisitStage.allCases {
             let time = profile.timing(stage)
+            if foldsMLPFront, stage == .mlpFront || stage == .mlpRead {
+                XCTAssertEqual(time.wallNanoseconds, 0, "\(stage) billed a folded stage")
+                XCTAssertEqual(time.commits, 0, "\(stage) billed a folded stage's buffer")
+                continue
+            }
             XCTAssertGreaterThan(time.wallNanoseconds, 0, "\(stage) was never billed")
             if stage.commits {
                 let foldedIntoTheTail = stage == .attentionFront
@@ -534,9 +548,16 @@ final class Inkling2VisitProfileTests: XCTestCase {
         // are what prove no stage stopped billing itself -- this one is the
         // coarse backstop, so it should not be the thing that fails first when
         // a fold legitimately moves a clock.
+        //
+        // A folded MLP front lowers it to 80% by construction: `mlpFront` and
+        // `mlpRead` are host-side stages whose whole wall (0.22 of a 1.35 ms
+        // visit) now sits INSIDE `attentionTail`'s interval rather than beside
+        // it, so the sum of the remaining walls is a smaller share of the same
+        // visit. Nothing stops being measured; that is the fold.
         XCTAssertLessThanOrEqual(profile.billedWallNanoseconds, profile.wallNanoseconds)
         XCTAssertGreaterThanOrEqual(
-            profile.billedWallNanoseconds * 100, profile.wallNanoseconds * 90
+            profile.billedWallNanoseconds * 100,
+            profile.wallNanoseconds * (foldsMLPFront ? 80 : 90)
         )
         // And each bucket is inside the interval that contained it. A drain only
         // covers the wait, while the encode and the queue wait are measured from

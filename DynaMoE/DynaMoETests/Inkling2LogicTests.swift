@@ -2391,6 +2391,37 @@ final class Inkling2PublishedConfigTests: XCTestCase {
         XCTAssertEqual(plan[47].pass, 0)
     }
 
+    /// The MLP read's stack never outgrows the workspace, on the published
+    /// schedule (slice 46).
+    ///
+    /// The walk appends a block state after every visit of a block-boundary
+    /// layer, resets the stack to the pre-loop entries at each pass boundary,
+    /// and the MLP read of a boundary visit adds its own seed -- so the deepest
+    /// read is a function of the schedule, and a workspace that was one row
+    /// short would not fail until a particular pass of a particular position.
+    func testTheMLPReadsStackNeverOutgrowsItsWorkspace() throws {
+        let config = try published()
+        let plan = try config.makeVisitPlan()
+        let block = config.nLayersPerAttnResBlock
+        var stack = 0
+        var preLoop = 0
+        var deepest = 0
+        for (index, visit) in plan.enumerated() {
+            let boundary = visit.physicalLayer % block == 0
+            // A pass restarts from the pre-loop stack, not from the last pass's.
+            if index > 0, visit.pass > plan[index - 1].pass { stack = preLoop }
+            // The read is handed the stack plus this visit's own seed.
+            deepest = max(deepest, stack + (boundary ? 1 : 0))
+            if boundary { stack += 1 }
+            if visit.pass == 0, visit.physicalLayer < config.loopCoreStart { preLoop = stack }
+        }
+        XCTAssertEqual(preLoop, 1, "the published schedule appends at layer 0")
+        XCTAssertLessThanOrEqual(
+            deepest, Inkling2DeviceWorkspace.mlpStackRows(config: config),
+            "the deepest MLP read (\(deepest) rows) against the workspace's bound"
+        )
+    }
+
     func testTheTowersGeometryIsValidatedNotExecuted() throws {
         let config = try published()
         let vision = try XCTUnwrap(config.vision)
