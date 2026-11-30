@@ -825,6 +825,591 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
     }
 
+    // MARK: Sharing one KV head's rows across its query group
+
+    /// The published grouping is three query heads per KV head, for BOTH the
+    /// sliding and the full visit (24 over 8, `swa_*` the same).
+    ///
+    /// `inkling_attention_split_f32` gives every (query head, split) its own
+    /// threadgroup, so the three heads that share a KV head each read the same
+    /// key and value rows: a 1,024-row window is 8.4 MB of KV, read three times
+    /// = 25.2 MB a visit. `inkling_attention_split_group_f32` gives a (KV head,
+    /// split) pair one threadgroup and scores all three of the group's heads
+    /// from one pass over those rows.
+    ///
+    /// What makes that safe is that nothing about a head is shared downstream:
+    /// each keeps its own query, its own relative vector, its own softmax
+    /// statistics and its own slot in `partials`, so the combine pass is
+    /// untouched. This case pins the grouped kernel against the per-head one the
+    /// app ships -- same rows, same splits, same partial layout, same combine --
+    /// and it asserts BIT equality, because the arithmetic per head is the same
+    /// expression in the same order (only the three dots of a row share a
+    /// reduction round).
+    ///
+    /// No checkpoint, well under a second. The fixture is wide-ranging, so a
+    /// head that read a sibling's query, a sibling's relative vector or a
+    /// sibling's partial cannot cancel out.
+    func testTheGroupedAttentionMatchesThePerHeadKernel() throws {
+        let (device, library, queue) = try environment()
+        let heads = 24, kvHeads = 8, headDim = 128
+        let groups = heads / kvHeads
+        XCTAssertEqual(groups, 3, "the grouped kernel is the published grouping only")
+        let kvWidth = kvHeads * headDim
+        let dRel = 16, extent = 1_024
+        let splitPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_f32"))))
+        let groupPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_group_f32"))))
+        let combinePipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_combine_f32"))))
+        let query = try buffer(device, values(heads * headDim, seed: 51))
+        let relative = try buffer(device, values(heads * dRel, seed: 52))
+        let bank = try buffer(device, values(dRel * extent, seed: 53))
+        let sink = try buffer(device, values(heads, seed: 54))
+        let dumps = try flag(device, false)
+
+        /// One complete pair: the split kernel (or its grouped twin), then the
+        /// combine the app runs after it.
+        ///
+        /// `chunk` is the ceiling of rows over splits, which is the relation
+        /// `Inkling2AttentionSplit.plan` produces; a caller-chosen `splits` can
+        /// violate the invariant that keeps every split's first row inside the
+        /// keys, so this asserts it rather than letting a split publish nothing.
+        func attention(
+            rows: Int, splits: Int, keys: MTLBuffer, vals: MTLBuffer,
+            ringSlot: UInt32, ringSlots: UInt32, grouped: Bool
+        ) throws -> [Float] {
+            let chunk = (rows + splits - 1) / splits
+            XCTAssertLessThan((splits - 1) * chunk, rows, "every split must own a row")
+            let output = try buffer(device, [Float](repeating: 0, count: heads * headDim))
+            let partials = try buffer(
+                device, [Float](repeating: 0, count: splits * heads * (headDim + 2)))
+            let scoreDump = try buffer(device, [Float](repeating: 0, count: rows))
+            let core = try [
+                UInt32(heads), UInt32(groups), UInt32(headDim), UInt32(kvWidth),
+                UInt32(rows), UInt32(0), UInt32(rows - 1), UInt32(dRel),
+                UInt32(extent), UInt32(chunk), UInt32(splits)
+            ].map { try buffer(device, [$0]) }
+            let ring = try [ringSlot, ringSlots].map { try buffer(device, [$0]) }
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            encoder.setComputePipelineState(grouped ? groupPipeline : splitPipeline)
+            encoder.setBuffer(query, offset: 0, index: 0)
+            encoder.setBuffer(keys, offset: 0, index: 1)
+            encoder.setBuffer(vals, offset: 0, index: 2)
+            encoder.setBuffer(relative, offset: 0, index: 3)
+            encoder.setBuffer(bank, offset: 0, index: 4)
+            encoder.setBuffer(sink, offset: 0, index: 5)
+            encoder.setBuffer(partials, offset: 0, index: 6)
+            for (index, constant) in core.enumerated() {
+                encoder.setBuffer(constant, offset: 0, index: 7 + index)
+            }
+            if grouped {
+                encoder.setBuffer(try buffer(device, [UInt32(kvHeads)]), offset: 0, index: 18)
+                encoder.setBuffer(scoreDump, offset: 0, index: 19)
+                encoder.setBuffer(dumps, offset: 0, index: 20)
+                encoder.setBuffer(ring[0], offset: 0, index: 21)
+                encoder.setBuffer(ring[1], offset: 0, index: 22)
+                encoder.setThreadgroupMemoryLength(
+                    (32 + 3 * chunk) * MemoryLayout<Float>.stride, index: 0)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: kvHeads * splits, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            } else {
+                encoder.setBuffer(scoreDump, offset: 0, index: 18)
+                encoder.setBuffer(dumps, offset: 0, index: 19)
+                encoder.setBuffer(ring[0], offset: 0, index: 20)
+                encoder.setBuffer(ring[1], offset: 0, index: 21)
+                encoder.setThreadgroupMemoryLength(
+                    (32 + chunk) * MemoryLayout<Float>.stride, index: 0)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: heads * splits, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            }
+            encoder.endEncoding()
+
+            let combiner = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            combiner.setComputePipelineState(combinePipeline)
+            combiner.setBuffer(partials, offset: 0, index: 0)
+            combiner.setBuffer(output, offset: 0, index: 1)
+            for (index, value) in [
+                UInt32(heads), UInt32(headDim), UInt32(splits)
+            ].enumerated() {
+                combiner.setBuffer(try buffer(device, [value]), offset: 0, index: 2 + index)
+            }
+            combiner.dispatchThreadgroups(
+                MTLSize(width: heads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            combiner.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            return read(output, heads * headDim)
+        }
+
+        func disagreement(_ left: [Float], _ right: [Float]) -> (abs: Float, relative: Float) {
+            var worstAbs: Float = 0
+            var scale: Float = 0
+            for index in 0..<left.count {
+                worstAbs = max(worstAbs, abs(left[index] - right[index]))
+                scale = max(scale, abs(left[index]))
+            }
+            return (worstAbs, scale > 0 ? worstAbs / scale : worstAbs)
+        }
+
+        // A short single-split arm, a mid arm where the fold's four-row unroll
+        // leaves a tail, and a WINDOW arm: rows past the bias extent, so the
+        // rows outside it take the zero-bias path.
+        for (rows, splits) in [(200, 1), (201, 4), (1_024, 16)] {
+            let keys = try buffer(device, values(rows * kvWidth, seed: 55 + rows))
+            let vals = try buffer(device, values(rows * kvWidth, seed: 56 + rows))
+            let perHead = try attention(
+                rows: rows, splits: splits, keys: keys, vals: vals,
+                ringSlot: 0, ringSlots: 0, grouped: false)
+            let grouped = try attention(
+                rows: rows, splits: splits, keys: keys, vals: vals,
+                ringSlot: 0, ringSlots: 0, grouped: true)
+            for value in grouped {
+                XCTAssertTrue(value.isFinite, "\(rows) rows: grouped output must be finite")
+            }
+            let delta = disagreement(perHead, grouped)
+            print(
+                String(
+                    format: "inkling2 grouped attention parity: %5d rows  splits %2d  "
+                        + "|diff| %.2e rel %.2e",
+                    rows, splits, delta.abs, delta.relative
+                )
+            )
+            XCTAssertEqual(
+                delta.abs, 0,
+                "\(rows) rows, \(splits) splits: the grouped fold must be the per-head fold "
+                    + "(worst \(delta.abs) absolute, \(delta.relative) relative)"
+            )
+        }
+
+        // The ring arm: both kernels must map `(ringSlot + row) % ringSlots` the
+        // same way, including the wrap. The fixture is written in RING order, so
+        // a kernel that read the buffer chronologically would disagree with both
+        // -- the point is only that the two agree.
+        let ringRows = 40, ringSlots = 64, ringSlot = 13
+        let ringKeys = try buffer(device, values(ringSlots * kvWidth, seed: 71))
+        let ringVals = try buffer(device, values(ringSlots * kvWidth, seed: 72))
+        let perHeadRing = try attention(
+            rows: ringRows, splits: 2, keys: ringKeys, vals: ringVals,
+            ringSlot: UInt32(ringSlot), ringSlots: UInt32(ringSlots), grouped: false)
+        let groupedRing = try attention(
+            rows: ringRows, splits: 2, keys: ringKeys, vals: ringVals,
+            ringSlot: UInt32(ringSlot), ringSlots: UInt32(ringSlots), grouped: true)
+        let ringDelta = disagreement(perHeadRing, groupedRing)
+        print(
+            String(
+                format: "inkling2 grouped attention parity: %5d rows ring %2d/%2d  "
+                    + "|diff| %.2e rel %.2e",
+                ringRows, ringSlot, ringSlots, ringDelta.abs, ringDelta.relative
+            )
+        )
+        XCTAssertEqual(ringDelta.abs, 0, "the wrapped ring read must match (\(ringDelta.abs))")
+    }
+
+    /// What sharing a KV head's rows across its query group is worth, priced at
+    /// the published geometry.
+    ///
+    /// The per-head kernel's KV traffic is three times the resident rows: 24
+    /// heads x `rows` x 128 wide x 4 B, keys and values separately. The grouped
+    /// kernel's is 8 x the same, i.e. a third. Whether that reaches the clock is
+    /// NOT obvious, and that is why this case exists rather than an argument: the
+    /// three re-reads may already be served from L1/L2, in which case the win is
+    /// nothing and the grouping's lower threadgroup count could even lose. So the
+    /// table carries BOTH split counts -- the app's own plan, where the grouped
+    /// arm runs a third of the threadgroups, and a widened one that restores the
+    /// per-head arm's threadgroup count so the byte count is the only variable.
+    ///
+    /// Two instrument rules, both learned here. Every arm's buffers are allocated
+    /// ONCE, because a fresh `makeBuffer` per round is fresh pages the GPU
+    /// faults in and that alone read 3x slow. And the arms rotate by round with
+    /// twenty rounds and round one discarded, because one dispatch is 0.1-0.9 ms
+    /// and the GPU ramps its clock over the first few milliseconds of a process.
+    ///
+    /// Parity is asserted (the two kernels must agree); timing is printed and
+    /// never asserted.
+    func testWhatSharingAQueryGroupsKVReadSaves() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_attention_gqa"),
+            "opt-in: touch /tmp/dynamoe_inkling2_attention_gqa (the GQA fan-out table)"
+        )
+        let (device, library, queue) = try environment()
+        let heads = 24, kvHeads = 8, headDim = 128
+        let groups = heads / kvHeads
+        let kvWidth = kvHeads * headDim
+        let dRel = 16, extent = 1_024
+        let splitPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_f32"))))
+        let groupPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_group_f32"))))
+        let combinePipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_combine_f32"))))
+        let query = try buffer(device, values(heads * headDim, seed: 81))
+        let relative = try buffer(device, values(heads * dRel, seed: 82))
+        let bank = try buffer(device, values(dRel * extent, seed: 83))
+        let sink = try buffer(device, values(heads, seed: 84))
+        let dumps = try flag(device, false)
+        let zero = try buffer(device, [UInt32(0)])
+
+        print(
+            "inkling2 gqa fan-out: \(device.name), \(heads) query heads over \(kvHeads) KV heads "
+                + "(\(groups) each), headDim \(headDim), window \(extent)"
+        )
+
+        func gpuMilliseconds(_ commandBuffer: MTLCommandBuffer, cpu: Double) -> Double {
+            let device = commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
+            return device > 0 ? device * 1_000 : cpu
+        }
+
+        /// One arm, with every buffer it binds allocated up front. `run` returns
+        /// the dispatch's device time.
+        final class Arm {
+            let label: String
+            let grouped: Bool
+            let splits: Int
+            let threadgroups: Int
+            var best = Double.greatestFiniteMagnitude
+            var worst = 0.0
+            private let execute: () throws -> Double
+            private let readOutput: () -> [Float]
+            init(
+                label: String, grouped: Bool, splits: Int, threadgroups: Int,
+                execute: @escaping () throws -> Double,
+                readOutput: @escaping () -> [Float]
+            ) {
+                self.label = label
+                self.grouped = grouped
+                self.splits = splits
+                self.threadgroups = threadgroups
+                self.execute = execute
+                self.readOutput = readOutput
+            }
+            func run() throws -> Double { try execute() }
+            func output() -> [Float] { readOutput() }
+        }
+
+        func makeArm(
+            label: String, grouped: Bool, splits: Int, rows: Int,
+            keys: MTLBuffer, vals: MTLBuffer
+        ) throws -> Arm {
+            let chunk = (rows + splits - 1) / splits
+            XCTAssertLessThan((splits - 1) * chunk, rows, "every split must own a row")
+            let output = try buffer(device, [Float](repeating: 0, count: heads * headDim))
+            let partials = try buffer(
+                device, [Float](repeating: 0, count: splits * heads * (headDim + 2)))
+            let scoreDump = try buffer(device, [Float](repeating: 0, count: rows))
+            let core = try [
+                UInt32(heads), UInt32(groups), UInt32(headDim), UInt32(kvWidth),
+                UInt32(rows), UInt32(0), UInt32(rows - 1), UInt32(dRel),
+                UInt32(extent), UInt32(chunk), UInt32(splits)
+            ].map { try buffer(device, [$0]) }
+            let kvHeadsBuffer = try buffer(device, [UInt32(kvHeads)])
+            let combine = try [
+                UInt32(heads), UInt32(headDim), UInt32(splits)
+            ].map { try buffer(device, [$0]) }
+            let pipeline = grouped ? groupPipeline : splitPipeline
+            let grid = (grouped ? kvHeads : heads) * splits
+            let memory = (32 + (grouped ? 3 * chunk : chunk)) * MemoryLayout<Float>.stride
+            let execute: () throws -> Double = {
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                encoder.setComputePipelineState(pipeline)
+                encoder.setBuffer(query, offset: 0, index: 0)
+                encoder.setBuffer(keys, offset: 0, index: 1)
+                encoder.setBuffer(vals, offset: 0, index: 2)
+                encoder.setBuffer(relative, offset: 0, index: 3)
+                encoder.setBuffer(bank, offset: 0, index: 4)
+                encoder.setBuffer(sink, offset: 0, index: 5)
+                encoder.setBuffer(partials, offset: 0, index: 6)
+                for (index, constant) in core.enumerated() {
+                    encoder.setBuffer(constant, offset: 0, index: 7 + index)
+                }
+                if grouped {
+                    encoder.setBuffer(kvHeadsBuffer, offset: 0, index: 18)
+                    encoder.setBuffer(scoreDump, offset: 0, index: 19)
+                    encoder.setBuffer(dumps, offset: 0, index: 20)
+                    encoder.setBuffer(zero, offset: 0, index: 21)
+                    encoder.setBuffer(zero, offset: 0, index: 22)
+                } else {
+                    encoder.setBuffer(scoreDump, offset: 0, index: 18)
+                    encoder.setBuffer(dumps, offset: 0, index: 19)
+                    encoder.setBuffer(zero, offset: 0, index: 20)
+                    encoder.setBuffer(zero, offset: 0, index: 21)
+                }
+                encoder.setThreadgroupMemoryLength(memory, index: 0)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: grid, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                encoder.endEncoding()
+                let combiner = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                combiner.setComputePipelineState(combinePipeline)
+                combiner.setBuffer(partials, offset: 0, index: 0)
+                combiner.setBuffer(output, offset: 0, index: 1)
+                for (index, constant) in combine.enumerated() {
+                    combiner.setBuffer(constant, offset: 0, index: 2 + index)
+                }
+                combiner.dispatchThreadgroups(
+                    MTLSize(width: heads, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                combiner.endEncoding()
+                let began = DispatchTime.now().uptimeNanoseconds
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                if let error = commandBuffer.error { throw error }
+                let cpu = Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+                return gpuMilliseconds(commandBuffer, cpu: cpu)
+            }
+            return Arm(
+                label: label, grouped: grouped, splits: splits, threadgroups: grid,
+                execute: execute, readOutput: { self.read(output, heads * headDim) })
+        }
+
+        func disagreement(_ left: [Float], _ right: [Float]) -> Float {
+            var worst: Float = 0
+            var scale: Float = 0
+            for index in 0..<left.count {
+                worst = max(worst, abs(left[index] - right[index]))
+                scale = max(scale, abs(left[index]))
+            }
+            return scale > 0 ? worst / scale : worst
+        }
+
+        // The window (every sliding visit, and every full visit until the context
+        // passes it) and the log-scale floor, which is what a long context's four
+        // full visits cost.
+        for rows in [1_024, 8_192] {
+            let plan = Inkling2AttentionSplit.plan(rowCount: rows)
+            // The widened count restores the per-head arm's threadgroup count, so
+            // the grouped arm is not simply running a third of the machine.
+            var widened = min(Inkling2AttentionSplit.maximumSplits, plan.splits * 3)
+            // `chunk` is the ceiling of rows over splits, so a hand-picked count
+            // can leave the last split owning no row and publishing nothing.
+            while widened > 1 && (widened - 1) * ((rows + widened - 1) / widened) >= rows {
+                widened -= 1
+            }
+            let keys = try buffer(device, values(rows * kvWidth, seed: 31 + rows))
+            let vals = try buffer(device, values(rows * kvWidth, seed: 41 + rows))
+            let arms = [
+                try makeArm(label: "per-head, plan", grouped: false, splits: plan.splits,
+                            rows: rows, keys: keys, vals: vals),
+                try makeArm(label: "grouped,  plan", grouped: true, splits: plan.splits,
+                            rows: rows, keys: keys, vals: vals),
+                try makeArm(label: "per-head, wide", grouped: false, splits: widened,
+                            rows: rows, keys: keys, vals: vals),
+                try makeArm(label: "grouped,  wide", grouped: true, splits: widened,
+                            rows: rows, keys: keys, vals: vals)
+            ]
+            // A discarded warm-up: one dispatch is well under a millisecond, so
+            // a table taken from idle measures the clock ramp as much as the
+            // kernel.
+            for _ in 0..<40 { _ = try arms[0].run() }
+            let rounds = 20
+            var trace: [Double] = []
+            for round in 0..<rounds {
+                for offset in 0..<arms.count {
+                    let arm = arms[(round + offset) % arms.count]
+                    let millis = try arm.run()
+                    if round > 0 {
+                        arm.best = min(arm.best, millis)
+                        arm.worst = max(arm.worst, millis)
+                        if arm === arms[0] { trace.append(millis) }
+                    }
+                }
+            }
+            print(
+                "inkling2 gqa fan-out:   per-head plan by round: "
+                    + trace.map { String(format: "%.3f", $0) }.joined(separator: " ")
+            )
+            // A drift control: the first arm again, at the end, on its own buffers.
+            var control = Double.greatestFiniteMagnitude
+            for _ in 0..<4 { control = min(control, try arms[0].run()) }
+
+            let baseline = arms[0].best
+            let bytes = Double(rows * kvHeads * headDim * 2 * 4) / 1e6
+            print(
+                String(
+                    format: "inkling2 gqa fan-out: %5d rows  %d threadgroups per-head / %d grouped "
+                        + "at plan splits %d (%.1f MB of KV resident)",
+                    rows, heads * plan.splits, kvHeads * plan.splits, plan.splits, bytes
+                )
+            )
+            for (index, arm) in arms.enumerated() {
+                let delta = index == 0 ? 0 : disagreement(arms[0].output(), arm.output())
+                // What the grouping asks the machine to read: the resident rows
+                // once for a grouped arm, once per query head otherwise.
+                let traffic = bytes * (arm.grouped ? 1 : Double(groups))
+                print(
+                    String(
+                        format: "inkling2 gqa fan-out:   %@  splits %3d  %5d tg  %8.4f ms  "
+                            + "(worst %8.4f)  %6.1f GB/s over %.1f MB  %5.2fx  |diff| %.2e",
+                        arm.label, arm.splits, arm.threadgroups, arm.best, arm.worst,
+                        traffic / arm.best, traffic, baseline / arm.best, delta
+                    )
+                )
+            }
+            print(
+                String(
+                    format: "inkling2 gqa fan-out:   drift control (per-head, plan) %8.4f ms "
+                        + "against %8.4f -> %.3fx",
+                    control, baseline, control / baseline
+                )
+            )
+        }
+    }
+
+    /// Where `Inkling2AttentionSplit` should cut its rows, swept at every row
+    /// count a visit actually reaches.
+    ///
+    /// The plan picks `splits = ceil(rows / 64)`, i.e. a chunk of at most 64
+    /// rows, and that is one parameter for a curve with a maximum. The GQA table
+    /// beside this case found it by accident: at the 1,024-row window the plan
+    /// runs 384 threadgroups where 768 measured **1.5x faster**, which is what a
+    /// latency-bound stage looks like when it is given too little parallelism.
+    /// So this case sweeps the split count against the row count and prints the
+    /// whole surface, which is what a rule has to be chosen from.
+    ///
+    /// Only the shipped per-head kernel is timed: the split count is independent
+    /// of which kernel form runs. The instrument rules are the ones the GQA case
+    /// had to learn -- every arm's buffers allocated once, a discarded warm-up,
+    /// arms rotated, round one dropped -- because a fresh buffer per round reads
+    /// 3x slow and an idle GPU reads 3x slow, and both look like a result.
+    func testWhereTheAttentionSplitShouldCutItsRows() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_attention_gqa"),
+            "opt-in: touch /tmp/dynamoe_inkling2_attention_gqa (the attention split sweep)"
+        )
+        let (device, library, queue) = try environment()
+        let heads = 24, kvHeads = 8, headDim = 128
+        let groups = heads / kvHeads
+        let kvWidth = kvHeads * headDim
+        let dRel = 16, extent = 1_024
+        let splitPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_f32"))))
+        let combinePipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_combine_f32"))))
+        let query = try buffer(device, values(heads * headDim, seed: 91))
+        let relative = try buffer(device, values(heads * dRel, seed: 92))
+        let bank = try buffer(device, values(dRel * extent, seed: 93))
+        let sink = try buffer(device, values(heads, seed: 94))
+        let dumps = try flag(device, false)
+        let zero = try buffer(device, [UInt32(0)])
+
+        func gpuMilliseconds(_ commandBuffer: MTLCommandBuffer, cpu: Double) -> Double {
+            let device = commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
+            return device > 0 ? device * 1_000 : cpu
+        }
+
+        /// One split count's buffers and dispatch. Returns nil for a split count
+        /// that would leave its last split no row, which is the one way a
+        /// hand-picked count can read a stale partial.
+        func arm(
+            rows: Int, splits: Int, keys: MTLBuffer, vals: MTLBuffer
+        ) throws -> (() throws -> Double)? {
+            let chunk = (rows + splits - 1) / splits
+            guard (splits - 1) * chunk < rows else { return nil }
+            guard chunk <= Inkling2AttentionSplit.maximumChunk else { return nil }
+            let output = try buffer(device, [Float](repeating: 0, count: heads * headDim))
+            let partials = try buffer(
+                device, [Float](repeating: 0, count: splits * heads * (headDim + 2)))
+            let scoreDump = try buffer(device, [Float](repeating: 0, count: rows))
+            let core = try [
+                UInt32(heads), UInt32(groups), UInt32(headDim), UInt32(kvWidth),
+                UInt32(rows), UInt32(0), UInt32(rows - 1), UInt32(dRel),
+                UInt32(extent), UInt32(chunk), UInt32(splits)
+            ].map { try buffer(device, [$0]) }
+            let combine = try [
+                UInt32(heads), UInt32(headDim), UInt32(splits)
+            ].map { try buffer(device, [$0]) }
+            return {
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                encoder.setComputePipelineState(splitPipeline)
+                encoder.setBuffer(query, offset: 0, index: 0)
+                encoder.setBuffer(keys, offset: 0, index: 1)
+                encoder.setBuffer(vals, offset: 0, index: 2)
+                encoder.setBuffer(relative, offset: 0, index: 3)
+                encoder.setBuffer(bank, offset: 0, index: 4)
+                encoder.setBuffer(sink, offset: 0, index: 5)
+                encoder.setBuffer(partials, offset: 0, index: 6)
+                for (index, constant) in core.enumerated() {
+                    encoder.setBuffer(constant, offset: 0, index: 7 + index)
+                }
+                encoder.setBuffer(scoreDump, offset: 0, index: 18)
+                encoder.setBuffer(dumps, offset: 0, index: 19)
+                encoder.setBuffer(zero, offset: 0, index: 20)
+                encoder.setBuffer(zero, offset: 0, index: 21)
+                encoder.setThreadgroupMemoryLength(
+                    (32 + chunk) * MemoryLayout<Float>.stride, index: 0)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: heads * splits, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                encoder.endEncoding()
+                let combiner = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                combiner.setComputePipelineState(combinePipeline)
+                combiner.setBuffer(partials, offset: 0, index: 0)
+                combiner.setBuffer(output, offset: 0, index: 1)
+                for (index, constant) in combine.enumerated() {
+                    combiner.setBuffer(constant, offset: 0, index: 2 + index)
+                }
+                combiner.dispatchThreadgroups(
+                    MTLSize(width: heads, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                combiner.endEncoding()
+                let began = DispatchTime.now().uptimeNanoseconds
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                if let error = commandBuffer.error { throw error }
+                let cpu = Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+                return gpuMilliseconds(commandBuffer, cpu: cpu)
+            }
+        }
+
+        let counts = [8, 16, 24, 32, 40, 48, 64, 96, 128, 192, 256]
+        print("inkling2 attention split sweep: \(device.name), \(heads) heads, window \(extent)")
+        for rows in [512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768] {
+            let keys = try buffer(device, values(rows * kvWidth, seed: 21 + rows))
+            let vals = try buffer(device, values(rows * kvWidth, seed: 22 + rows))
+            var arms: [(splits: Int, chunk: Int, run: () throws -> Double)] = []
+            for splits in counts {
+                guard let run = try arm(rows: rows, splits: splits, keys: keys, vals: vals)
+                else { continue }
+                arms.append((splits, (rows + splits - 1) / splits, run))
+            }
+            let plan = Inkling2AttentionSplit.plan(rowCount: rows)
+            // A discarded warm-up, then the rotation.
+            for index in 0..<40 { _ = try arms[index % arms.count].run() }
+            var best = [Double](repeating: .greatestFiniteMagnitude, count: arms.count)
+            let rounds = 12
+            for round in 0..<rounds {
+                for offset in 0..<arms.count {
+                    let index = (round + offset) % arms.count
+                    let millis = try arms[index].run()
+                    if round > 0 { best[index] = min(best[index], millis) }
+                }
+            }
+            let floor = best.min() ?? .nan
+            print(String(format: "inkling2 attention split sweep: %5d rows", rows))
+            for (index, arm) in arms.enumerated() {
+                let marker = arm.splits == plan.splits ? "  <- plan" : ""
+                print(
+                    String(
+                        format: "inkling2 attention split sweep:     splits %3d (chunk %4d)  "
+                            + "%5d tg  %8.4f ms  %5.2fx vs best  %6.2fx vs plan%@",
+                        arm.splits, arm.chunk, heads * arm.splits, best[index],
+                        floor / best[index],
+                        (best[arms.firstIndex { $0.splits == plan.splits } ?? 0])
+                            / best[index],
+                        marker
+                    )
+                )
+            }
+        }
+    }
+
     // MARK: The KV ring a device visit appends into
 
     /// Slice 44: a visit's FP32 rows are read where the host appended them.
