@@ -13051,8 +13051,19 @@ extension CompletionEngine {
                     minimum: config.numExpertsPerToken
                 )
                 let reader = try Inkling2ArenaShardReader(url: url)
+                // A whole-set arena gets a FIXED pair-to-slot map (slice 48),
+                // which is what lets the mixture resolve an expert on the device
+                // and lets a visit commit once. Anything smaller keeps the
+                // recency rule, because two pairs sharing a slot would make a
+                // device-addressed read serve one expert's bytes as another's.
                 try executor.installExpertArena(
-                    capacity: capacity, geometry: geometry, reader: reader
+                    capacity: capacity, geometry: geometry, reader: reader,
+                    // SORTED: the slot ordinal is the position in this list, so
+                    // an unordered set would put the same pair in a different
+                    // slot from one load to the next.
+                    canonicalLayers: capacity >= distinct
+                        ? (layersPerLayout[layout] ?? []).sorted()
+                        : []
                 )
                 // The allocation is the residents PLUS the scratch slots an
                 // admission bypass is read through -- one per expert of a
@@ -13092,7 +13103,25 @@ extension CompletionEngine {
             let why = refusals.isEmpty ? "nothing to install" : refusals.joined(separator: "; ")
             return ", no arena (\(why))"
         }
-        return ", arena " + installed.joined(separator: " + ")
+        // A fixed-map arena is only DEVICE-ADDRESSABLE once every pair it packs
+        // is resident (slice 48): an unfilled slot would serve whoever holds it,
+        // which is a plausible number rather than a crash. Filling it here pays
+        // the bytes the first positions would have read anyway, off the walk's
+        // critical path, and it is what turns the mixture's fold on.
+        var preload = ""
+        do {
+            let filled = try executor.preloadExpertArenas()
+            if filled.pairs > 0 {
+                preload = String(
+                    format: ", preloaded %d pair(s) %.2f GB in %.2f s",
+                    filled.pairs, Double(filled.bytes) / 1_073_741_824,
+                    Double(filled.nanoseconds) / 1_000_000_000
+                )
+            }
+        } catch {
+            preload = ", preload refused (\(error))"
+        }
+        return ", arena " + installed.joined(separator: " + ") + preload
             + (refusals.isEmpty ? "" : " (refused " + refusals.joined(separator: "; ") + ")")
     }
 

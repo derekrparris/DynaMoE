@@ -258,6 +258,7 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         foldedAttentionHalves = 0
         foldedMLPFronts = 0
         foldedMessageGates = 0
+        foldedMixtures = 0
     }
 
     /// Takes the arena's counters as they stand. Cumulative on the arena's
@@ -338,6 +339,17 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
     /// so `hostPrep` should have shrunk by three gates' worth of host work.
     public private(set) var foldedMessageGates: Int = 0
 
+    /// Records that one visit's expert mixture ran in the attention half's own
+    /// command buffer (slice 48), so the visit paid ONE commit and not two.
+    public func recordFoldedMixture() {
+        foldedMixtures += 1
+    }
+
+    /// Visits whose expert mixture rode the attention half's commit. A run where
+    /// this is not exactly the visit count is a fold that silently did not
+    /// engage -- the two-commit path still runs, and it still bills correctly.
+    public private(set) var foldedMixtures: Int = 0
+
     /// Bills the routed experts one visit ran, and the bytes their banks occupy.
     public func recordExperts(count: Int, bytes: UInt64) {
         experts += count
@@ -390,6 +402,9 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         }
         if foldedMessageGates > 0 {
             line += ", \(foldedMessageGates) message gate set(s) on the attention front"
+        }
+        if foldedMixtures > 0 {
+            line += ", \(foldedMixtures) mixture(s) on the attention half's commit"
         }
         line += "; " + parts.joined(separator: " | ")
         line += "; drain \(rate(drain)) of which queue \(rate(queueWait)), device \(rate(device))"

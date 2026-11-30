@@ -14445,6 +14445,45 @@ inline float inkling_e4m3(uint byte) {
     return sign * magnitude;
 }
 
+// One routed expert's addressing, resolved ON THE DEVICE.
+//
+// A mixture's eight slots are data-dependent: they come from the router's top-k,
+// which is a device value, so a host that wants to bind them has to stop the
+// queue and read them back -- one of the two commits a visit used to pay, and
+// the one this entry removes. The slot and the two outer scales are properties
+// of the EXPERT, not of the route, so the host writes ONE table per layer; a
+// dispatch gathers eight entries out of it by the router's own indices, and the
+// expert kernels read their entry instead of taking a constant.
+//
+// `slot` is an arena INDEX rather than a byte offset so the value stays small: a
+// kernel multiplies it by the stride it is given, in 64-bit, which is exact.
+//
+// The plan kernels below are SEPARATE instantiations of the same bodies the mmap
+// path runs, not new arithmetic: a caller that has no plan keeps the constant
+// form it always had, and the two forms cannot drift.
+struct InklingRouteEntry {
+    uint slot;
+    float outerGateUp;
+    float outerDown;
+    float weight;
+};
+
+// Gathers one visit's plan: each routed expert's table entry, plus the weight
+// this route folds it in with.
+kernel void inkling_route_plan_f32(
+    device const uint* indices [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    device const InklingRouteEntry* table [[buffer(2)]],
+    constant uint32_t& topK [[buffer(3)]],
+    device InklingRouteEntry* plan [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= topK) { return; }
+    InklingRouteEntry entry = table[indices[gid]];
+    entry.weight = weights[gid];
+    plan[gid] = entry;
+}
+
 // One output row of an expert projection: `sum_c bf16(dequant(w[c]) * scale) *
 // x[c]`, block-scaled. One threadgroup per output row; the lanes split the
 // columns.
@@ -14743,10 +14782,28 @@ inline void inkling_expert_row_group_body(
     float outerScale,
     uint64_t weightOffset,
     uint64_t scaleOffset,
+    // The plan form (slice 48). Nil is the constant form, which is what every
+    // caller without a device-resolved route keeps using -- so a plan and a
+    // constant dispatch run THIS body, and the slot base it uses becomes a
+    // device value without a second copy of the arithmetic.
+    device const InklingRouteEntry* plan,
+    uint planIndex,
+    uint64_t slotStride,
+    bool planUsesGateUp,
     uint tid,
     uint group,
     uint rows
 ) {
+    if (plan != nullptr) {
+        InklingRouteEntry entry = plan[planIndex];
+        // The slot base lands in the same offsets a host-addressed slot puts in
+        // the constants, before `vectorLoads` reads them -- a base that did not
+        // move would take the packed path on an unaligned row.
+        uint64_t base = (uint64_t)entry.slot * slotStride;
+        weightOffset += base;
+        scaleOffset += base;
+        outerScale = planUsesGateUp ? entry.outerGateUp : entry.outerDown;
+    }
     uint baseRow = group * ROWS;
     if (baseRow >= rows) { return; }
     uint groupRows = min(ROWS, rows - baseRow);
@@ -14911,7 +14968,41 @@ kernel void NAME(                                                             \
     inkling_expert_row_group_body<ROWS, ROUND>(                               \
         weight, scales, input, outVector, logicalColumns, weightRowStride,    \
         scaleRowStride, blockSize, layoutIsNVFP4, outerScale, weightOffset,   \
-        scaleOffset, tid, group, rows);                                       \
+        scaleOffset, nullptr, 0u, 0u, true, tid, group, rows);                \
+}
+
+// The same body with a device-resolved route. It binds four arguments the
+// constant form does not (13-16), so it is a kernel of its own rather than an
+// optional binding: a caller either has a plan or it does not, and the mmap path
+// keeps the argument list it was measured with.
+#define INKLING_EXPERT_ROW_GROUP_PLAN_KERNEL(NAME, ROWS, ROUND)                \
+kernel void NAME(                                                             \
+    device const uchar* weight [[buffer(0)]],                                 \
+    device const uchar* scales [[buffer(1)]],                                 \
+    device const float* input [[buffer(2)]],                                  \
+    device float* outVector [[buffer(3)]],                                    \
+    constant uint32_t& logicalColumns [[buffer(4)]],                          \
+    constant uint32_t& weightRowStride [[buffer(5)]],                         \
+    constant uint32_t& scaleRowStride [[buffer(6)]],                          \
+    constant uint32_t& blockSize [[buffer(7)]],                               \
+    constant bool& layoutIsNVFP4 [[buffer(8)]],                               \
+    constant float& outerScale [[buffer(9)]],                                 \
+    constant uint64_t& weightOffset [[buffer(10)]],                           \
+    constant uint64_t& scaleOffset [[buffer(11)]],                            \
+    constant uint32_t& rows [[buffer(12)]],                                   \
+    device const InklingRouteEntry* plan [[buffer(13)]],                      \
+    constant uint32_t& planIndex [[buffer(14)]],                              \
+    constant uint64_t& slotStride [[buffer(15)]],                             \
+    constant bool& planUsesGateUp [[buffer(16)]],                             \
+    uint tid [[thread_position_in_threadgroup]],                              \
+    uint group [[threadgroup_position_in_grid]]                               \
+) {                                                                           \
+    if (tid >= 32u) { return; }                                               \
+    inkling_expert_row_group_body<ROWS, ROUND>(                               \
+        weight, scales, input, outVector, logicalColumns, weightRowStride,    \
+        scaleRowStride, blockSize, layoutIsNVFP4, outerScale, weightOffset,   \
+        scaleOffset, plan, planIndex, slotStride, planUsesGateUp, tid, group, \
+        rows);                                                                \
 }
 
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group2_f32, 2, true)
@@ -14925,6 +15016,10 @@ INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group8_f32, 8, true)
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group1_f32, 1, true)
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_noround_f32, 1, false)
 #undef INKLING_EXPERT_ROW_GROUP_KERNEL
+// The width-1 body again, addressed by a route plan (slice 48). `group1` is
+// what ships, so this is the shape the folded mixture dispatches.
+INKLING_EXPERT_ROW_GROUP_PLAN_KERNEL(inkling_expert_row_group1_plan_f32, 1, true)
+#undef INKLING_EXPERT_ROW_GROUP_PLAN_KERNEL
 
 // Inkling 2's router selection: sigmoid every expert score, add the bias ONLY
 // to steer which experts are chosen, then renormalize the SELECTED raw scores
@@ -15125,6 +15220,22 @@ kernel void inkling_weighted_accumulate_f32(
 ) {
     if (gid >= count) { return; }
     accumulator[gid] += weight * source[gid];
+}
+
+// The same fold with its weight read from the route plan (slice 48), so a
+// mixture whose routing the host never saw can still fold in route order. The
+// arithmetic is the kernel above, line for line; only where the scalar came
+// from moved.
+kernel void inkling_weighted_accumulate_plan_f32(
+    device float* accumulator [[buffer(0)]],
+    device const float* source [[buffer(1)]],
+    constant uint32_t& count [[buffer(3)]],
+    device const InklingRouteEntry* plan [[buffer(4)]],
+    constant uint32_t& planIndex [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) { return; }
+    accumulator[gid] += plan[planIndex].weight * source[gid];
 }
 
 // The fused `w13` bank interleaves gate and up along its output dimension (even

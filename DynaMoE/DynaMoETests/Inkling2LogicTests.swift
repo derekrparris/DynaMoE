@@ -2065,6 +2065,115 @@ final class Inkling2MemoryPlanTests: XCTestCase {
 
 // MARK: - Prompt
 
+/// The fixed pair-to-slot map (slice 48), which is what lets a device address an
+/// expert the host never saw routed.
+///
+/// What has to hold is narrow and load-bearing: a pair's slot is a function of the
+/// pair, it does not move, and "every pair resident" is answerable. A device that
+/// read a slot the map did not guarantee would serve another expert's bytes as a
+/// plausible number -- the failure this port refuses to serve -- so the map is
+/// refused outright when the arena cannot give every pair a slot of its own.
+final class Inkling2CanonicalSlotTests: XCTestCase {
+
+    private func geometry() throws -> Inkling2ExpertSlotGeometry {
+        try XCTUnwrap(Inkling2ExpertSlotGeometry.make(
+            gateUpRows: 4, gateUpRowStride: 4, gateUpScaleRowStride: 1,
+            downRows: 4, downRowStride: 4, downScaleRowStride: 1
+        ))
+    }
+
+    /// A capacity that cannot give every pair its own slot has no fixed map: the
+    /// arena keeps recency, and the fold's gate stays off.
+    func testAFixedMapIsRefusedWhenTheArenaCannotHoldEveryPair() throws {
+        XCTAssertNil(Inkling2CanonicalSlots.slots(for: [6, 7], experts: 8, capacity: 15))
+        let exact = try XCTUnwrap(Inkling2CanonicalSlots.slots(for: [6, 7], experts: 8, capacity: 16))
+        XCTAssertEqual(exact.pairCount, 16)
+        XCTAssertNil(Inkling2CanonicalSlots.slots(for: [], experts: 8, capacity: 64))
+        XCTAssertNil(Inkling2CanonicalSlots.slots(for: [6], experts: 0, capacity: 64))
+    }
+
+    /// Every pair gets its own slot, the slot never moves, and completeness is
+    /// answered without a scan.
+    func testAFixedSlotIsAPairForTheArenasWholeLife() throws {
+        let geometry = try geometry()
+        let slots = try XCTUnwrap(
+            Inkling2CanonicalSlots.slots(for: [6, 11], experts: 4, capacity: 12)
+        )
+        let arena = Inkling2ExpertArena(
+            capacity: 12, geometry: geometry, canonical: slots
+        )
+        XCTAssertFalse(arena.isComplete, "an empty arena cannot be addressable")
+        for (ordinal, layer) in [6, 11].enumerated() {
+            for expert in 0..<4 {
+                XCTAssertEqual(
+                    arena.canonicalSlot(layer: layer, expert: expert),
+                    ordinal * 4 + expert,
+                    "layer \(layer) expert \(expert) is not at its own slot"
+                )
+            }
+        }
+        XCTAssertNil(arena.canonicalSlot(layer: 7, expert: 0), "a layer the arena does not pack")
+        XCTAssertNil(arena.canonicalSlot(layer: 6, expert: 4), "an expert past the count")
+
+        var filled = 0
+        for layer in [6, 11] {
+            for expert in 0..<4 {
+                XCTAssertNil(arena.resident(layer: layer, expert: expert))
+                let slot = arena.slotForFill(layer: layer, expert: expert)
+                XCTAssertEqual(
+                    slot, arena.canonicalSlot(layer: layer, expert: expert),
+                    "the fill did not take the fixed slot"
+                )
+                arena.didFill(
+                    slot: slot, layer: layer, expert: expert,
+                    gateUpSourceOffset: UInt64(filled), downSourceOffset: UInt64(filled),
+                    bytes: 0, preadNanoseconds: 0
+                )
+                filled += 1
+                XCTAssertEqual(
+                    arena.isComplete, filled == 8,
+                    "completeness after \(filled) of 8 pairs"
+                )
+            }
+        }
+        // Every pair answers with the slot it was given, and asking does not move
+        // anything: a fixed map has nothing to reorder.
+        for (ordinal, layer) in [6, 11].enumerated() {
+            for expert in 0..<4 {
+                XCTAssertEqual(arena.resident(layer: layer, expert: expert), ordinal * 4 + expert)
+            }
+        }
+        // A pair the arena does not pack is a miss and must not be served.
+        XCTAssertNil(arena.resident(layer: 7, expert: 0))
+        let stats = arena.statistics
+        XCTAssertEqual(stats.misses, 8)
+        XCTAssertEqual(stats.evictions, 0, "a fixed map never evicts")
+        XCTAssertEqual(stats.slotsAllocated, 8)
+        XCTAssertTrue(arena.describe().contains("device-addressable"), arena.describe())
+        // A reset makes it unaddressable again, because the bytes are gone.
+        arena.evictAll()
+        XCTAssertFalse(arena.isComplete)
+    }
+
+    /// An arena with no fixed map is never complete, however full it is: the gate
+    /// the fold reads must not be satisfiable by an arena that can still evict.
+    func testAnEvictingArenaIsNeverDeviceAddressable() throws {
+        let geometry = try geometry()
+        let arena = Inkling2ExpertArena(capacity: 4, geometry: geometry)
+        for expert in 0..<4 {
+            let slot = arena.slotForFill(layer: 0, expert: expert)
+            arena.didFill(
+                slot: slot, layer: 0, expert: expert,
+                gateUpSourceOffset: UInt64(expert), downSourceOffset: UInt64(expert),
+                bytes: 0, preadNanoseconds: 0
+            )
+        }
+        XCTAssertEqual(arena.statistics.slotsAllocated, 4)
+        XCTAssertFalse(arena.isComplete, "an evicting arena has no fixed slot to address")
+        XCTAssertNil(arena.canonicalSlot(layer: 0, expert: 0))
+    }
+}
+
 final class Inkling2PromptTests: XCTestCase {
 
     private let prompt = Inkling2Prompt()
