@@ -14266,6 +14266,537 @@ kernel void inkling_attention_split_f32(
     }
 }
 
+// `inkling_attention_split_f32` with the per-row barrier removed.
+//
+// Slice 54 measured the barrier, not the lane count: at the published window
+// the shipped kernel runs 768 threadgroups of ONE warp, and a single-warp
+// threadgroup pays for a reduction it has already done. `threadgroup_reduce_sum`
+// is four barriers -- one leading, a shared write, and two around the read --
+// to hand back the value `simd_sum` already broadcast to every lane; the score
+// staging then adds two more per row. That is six threadgroup barriers a row, on
+// a chain where every row waits for the one before it, and the width sweep says
+// the kernel is nowhere near its issue rate: widening the threadgroup from 32
+// lanes to 64/128/256 costs 0.85x / 0.60x / 0.36x at the window, and pointing
+// every query head at ONE KV head (1 MB of rows instead of 8.4) moves the same
+// dispatch by 0.2%, so neither lanes nor bytes are the constraint.
+//
+// So this kernel keeps the shipped arithmetic and stops paying for the same
+// softmax weight in every lane:
+//
+//  * one warp reduces with `simd_sum` alone, which is the value the threadgroup
+//    helper computes and returns bit for bit (its warp-0 pass sums the single
+//    staged warp total against zeros);
+//  * the score is written by lane 0 and read only AFTER the row loop, so the
+//    two barriers around each store are hoisted out: one barrier for the whole
+//    split, before the denominator and the value fold read `scores`;
+//  * `exp(score - max)` is a function of the ROW and the max, never of the
+//    output dimension, but the shipped fold calls it from inside its `d` loop
+//    -- four times per row at a 128-wide head, in all 32 lanes -- and the
+//    denominator loop calls it once per lane per row again. The rows' weights
+//    are computed once, into the scores the fold already reads, which is 32
+//    SFU calls a threadgroup at the published shape instead of 5,120.
+//
+// Every lane computes the same `score`, because `simd_sum` broadcasts, so
+// `localMax` needs no staging either. Wider threadgroups take the helper and its
+// barriers, because a multi-warp reduction genuinely has to stage.
+//
+// The buffers and the arithmetic are the shipped kernel's own, so the two agree
+// to the bit; what changes is how many times the threadgroup synchronizes and
+// how many times the exponential is evaluated.
+kernel void inkling_attention_split_lean_f32(
+    device const float* query [[buffer(0)]],
+    device const float* keys [[buffer(1)]],
+    device const float* values [[buffer(2)]],
+    device const float* relative [[buffer(3)]],
+    device const float* bank [[buffer(4)]],
+    device const float* sinkLogits [[buffer(5)]],
+    device float* partials [[buffer(6)]],
+    constant uint32_t& heads [[buffer(7)]],
+    constant uint32_t& groups [[buffer(8)]],
+    constant uint32_t& headDim [[buffer(9)]],
+    constant uint32_t& kvWidth [[buffer(10)]],
+    constant uint32_t& keyRows [[buffer(11)]],
+    constant uint32_t& windowStart [[buffer(12)]],
+    constant uint32_t& position [[buffer(13)]],
+    constant uint32_t& dRel [[buffer(14)]],
+    constant uint32_t& extent [[buffer(15)]],
+    constant uint32_t& chunk [[buffer(16)]],
+    constant uint32_t& splits [[buffer(17)]],
+    device float* scoreDump [[buffer(18)]],
+    constant bool& dumpsScores [[buffer(19)]],
+    constant uint32_t& ringSlot [[buffer(20)]],
+    constant uint32_t& ringSlots [[buffer(21)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]
+) {
+    uint head = group % heads;
+    uint split = group / heads;
+    if (head >= heads || split >= splits) { return; }
+    uint firstRow = split * chunk;
+    if (firstRow >= keyRows) { return; }
+    uint lastRow = min(firstRow + chunk, keyRows);
+    uint kvHead = head / groups;
+    device const float* q = query + ((uint64_t)head * headDim);
+    device const float* rel = relative + ((uint64_t)head * dRel);
+    device float* mine = partials + ((uint64_t)split * heads + head) * (headDim + 2);
+    float scaling = rsqrt((float)headDim);
+    threadgroup float* scores = shared + 32;
+    bool singleWarp = tgSize == 32;
+
+    float localMax = split == 0 ? sinkLogits[head] : -INFINITY;
+    uint slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+        ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
+    for (uint row = firstRow; row < lastRow; row++) {
+        device const float* key = keys + ((uint64_t)slot * kvWidth) + ((uint64_t)kvHead * headDim);
+        float localDot = 0.0f;
+        for (uint d = tid; d < headDim; d += tgSize) { localDot += q[d] * key[d]; }
+        // One warp: the helper's shared round trip returns exactly this value.
+        float dot = singleWarp
+            ? simd_sum(localDot)
+            : threadgroup_reduce_sum(localDot, shared, tid, tgSize);
+        int distance = (int)position - (int)(windowStart + row);
+        float bias = 0.0f;
+        if (distance >= 0 && distance < (int)extent) {
+            for (uint r = 0; r < dRel; r++) { bias += rel[r] * bank[r * extent + (uint)distance]; }
+        }
+        float score = dot * scaling + bias;
+        // Nobody reads `scores` until the fold below, so the store needs no
+        // barrier of its own: the one after the loop orders it for the whole
+        // threadgroup.
+        if (tid == 0) {
+            scores[row - firstRow] = score;
+            if (dumpsScores && head == 0) { scoreDump[row] = score; }
+        }
+        localMax = max(localMax, score);
+        slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
+    }
+
+    // One softmax weight per row, in the row's own slot: the same value the
+    // shipped kernel recomputes in every lane and every output dimension, and
+    // the same association -- the denominator still accumulates left to right
+    // over rows, and the fold still multiplies by the same float.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rowCount = lastRow - firstRow;
+    for (uint index = tid; index < rowCount; index += tgSize) {
+        scores[index] = exp(scores[index] - localMax);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float denominator = split == 0 ? exp(sinkLogits[head] - localMax) : 0.0f;
+    for (uint row = firstRow; row < lastRow; row++) {
+        denominator += scores[row - firstRow];
+    }
+
+    uint64_t column = (uint64_t)kvHead * headDim;
+    for (uint d = tid; d < headDim; d += tgSize) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint row = firstRow;
+        slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+            ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
+        for (; row + 4 <= lastRow; row += 4) {
+            uint s0 = slot;
+            slot = (ringSlots > 0 && s0 + 1 == ringSlots) ? 0 : s0 + 1;
+            uint s1 = slot;
+            slot = (ringSlots > 0 && s1 + 1 == ringSlots) ? 0 : s1 + 1;
+            uint s2 = slot;
+            slot = (ringSlots > 0 && s2 + 1 == ringSlots) ? 0 : s2 + 1;
+            uint s3 = slot;
+            slot = (ringSlots > 0 && s3 + 1 == ringSlots) ? 0 : s3 + 1;
+            a0 += scores[row - firstRow] * values[(uint64_t)s0 * kvWidth + column + d];
+            a1 += scores[row + 1 - firstRow] * values[(uint64_t)s1 * kvWidth + column + d];
+            a2 += scores[row + 2 - firstRow] * values[(uint64_t)s2 * kvWidth + column + d];
+            a3 += scores[row + 3 - firstRow] * values[(uint64_t)s3 * kvWidth + column + d];
+        }
+        for (; row < lastRow; row++) {
+            a0 += scores[row - firstRow] * values[(uint64_t)slot * kvWidth + column + d];
+            slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
+        }
+        mine[2 + d] = (a0 + a1) + (a2 + a3);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        mine[0] = localMax;
+        mine[1] = denominator;
+    }
+}
+
+// `inkling_attention_split_lean_f32` with TWO rows in flight per pass.
+//
+// The width sweep says the threadgroup's SLOTS are this kernel's scarce
+// resource, not its lanes: widening 32 lanes to 64/128/256 costs 0.86x / 0.61x
+// / 0.38x on identical work, because a wider threadgroup is one fewer
+// independent chain for a core to switch to. Removing barriers and the
+// redundant exponential was worth 1.05x, and pointing every query head at one
+// KV head (1 MB of rows instead of 8.4) moved nothing. What that leaves is the
+// row loop itself, which is serial for no reason: nothing in one row depends on
+// the previous row -- the ring slot is an index, the max is a max, and the
+// scores go to their own slots -- so two rows can be in flight and their dots,
+// biases and value reads interleave.
+//
+// The arithmetic per row is unchanged and in the same order, so this kernel's
+// answer is the shipped kernel's BIT for bit: the two dot products are reduced
+// by two independent `simd_sum` calls, each bias keeps its own 16-term chain,
+// and `localMax` takes `max(max(localMax, a), b)`, which a max's exactness makes
+// immune to the grouping. The fold below is lean's, untouched.
+kernel void inkling_attention_split_pair_f32(
+    device const float* query [[buffer(0)]],
+    device const float* keys [[buffer(1)]],
+    device const float* values [[buffer(2)]],
+    device const float* relative [[buffer(3)]],
+    device const float* bank [[buffer(4)]],
+    device const float* sinkLogits [[buffer(5)]],
+    device float* partials [[buffer(6)]],
+    constant uint32_t& heads [[buffer(7)]],
+    constant uint32_t& groups [[buffer(8)]],
+    constant uint32_t& headDim [[buffer(9)]],
+    constant uint32_t& kvWidth [[buffer(10)]],
+    constant uint32_t& keyRows [[buffer(11)]],
+    constant uint32_t& windowStart [[buffer(12)]],
+    constant uint32_t& position [[buffer(13)]],
+    constant uint32_t& dRel [[buffer(14)]],
+    constant uint32_t& extent [[buffer(15)]],
+    constant uint32_t& chunk [[buffer(16)]],
+    constant uint32_t& splits [[buffer(17)]],
+    device float* scoreDump [[buffer(18)]],
+    constant bool& dumpsScores [[buffer(19)]],
+    constant uint32_t& ringSlot [[buffer(20)]],
+    constant uint32_t& ringSlots [[buffer(21)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]
+) {
+    uint head = group % heads;
+    uint split = group / heads;
+    if (head >= heads || split >= splits) { return; }
+    uint firstRow = split * chunk;
+    if (firstRow >= keyRows) { return; }
+    uint lastRow = min(firstRow + chunk, keyRows);
+    uint kvHead = head / groups;
+    device const float* q = query + ((uint64_t)head * headDim);
+    device const float* rel = relative + ((uint64_t)head * dRel);
+    device float* mine = partials + ((uint64_t)split * heads + head) * (headDim + 2);
+    float scaling = rsqrt((float)headDim);
+    threadgroup float* scores = shared + 32;
+    bool singleWarp = tgSize == 32;
+
+    float localMax = split == 0 ? sinkLogits[head] : -INFINITY;
+    uint slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+        ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
+    uint row = firstRow;
+    // Two rows a pass: every step of one is independent of the other's, so the
+    // pair's dots, biases and value reads interleave instead of each waiting for
+    // the one before it -- which is what a single-warp threadgroup cannot do
+    // across threadgroups when a core holds only a few of them.
+    for (; row + 1 < lastRow; row += 2) {
+        uint slot0 = slot;
+        uint slot1 = (ringSlots > 0 && slot0 + 1 == ringSlots) ? 0 : slot0 + 1;
+        slot = (ringSlots > 0 && slot1 + 1 == ringSlots) ? 0 : slot1 + 1;
+        device const float* key0 = keys + ((uint64_t)slot0 * kvWidth) + ((uint64_t)kvHead * headDim);
+        device const float* key1 = keys + ((uint64_t)slot1 * kvWidth) + ((uint64_t)kvHead * headDim);
+        float dot0Local = 0.0f, dot1Local = 0.0f;
+        for (uint d = tid; d < headDim; d += tgSize) {
+            dot0Local += q[d] * key0[d];
+            dot1Local += q[d] * key1[d];
+        }
+        float dot0, dot1;
+        if (singleWarp) {
+            // Two independent collectives: the shuffles of one do not wait on
+            // the other's result.
+            dot0 = simd_sum(dot0Local);
+            dot1 = simd_sum(dot1Local);
+        } else {
+            dot0 = threadgroup_reduce_sum(dot0Local, shared, tid, tgSize);
+            dot1 = threadgroup_reduce_sum(dot1Local, shared, tid, tgSize);
+        }
+        int distance0 = (int)position - (int)(windowStart + row);
+        int distance1 = distance0 - 1;
+        float bias0 = 0.0f, bias1 = 0.0f;
+        if (distance0 >= 0 && distance0 < (int)extent) {
+            for (uint r = 0; r < dRel; r++) { bias0 += rel[r] * bank[r * extent + (uint)distance0]; }
+        }
+        if (distance1 >= 0 && distance1 < (int)extent) {
+            for (uint r = 0; r < dRel; r++) { bias1 += rel[r] * bank[r * extent + (uint)distance1]; }
+        }
+        float score0 = dot0 * scaling + bias0;
+        float score1 = dot1 * scaling + bias1;
+        // Nobody reads `scores` until the fold below, so these stores need no
+        // barrier of their own: the one after the loop orders them.
+        if (tid == 0) {
+            scores[row - firstRow] = score0;
+            scores[row + 1 - firstRow] = score1;
+            if (dumpsScores && head == 0) {
+                scoreDump[row] = score0;
+                scoreDump[row + 1] = score1;
+            }
+        }
+        localMax = max(localMax, max(score0, score1));
+    }
+    // An odd row count leaves the last row on its own.
+    for (; row < lastRow; row++) {
+        device const float* key = keys + ((uint64_t)slot * kvWidth) + ((uint64_t)kvHead * headDim);
+        float localDot = 0.0f;
+        for (uint d = tid; d < headDim; d += tgSize) { localDot += q[d] * key[d]; }
+        float dot = singleWarp
+            ? simd_sum(localDot)
+            : threadgroup_reduce_sum(localDot, shared, tid, tgSize);
+        int distance = (int)position - (int)(windowStart + row);
+        float bias = 0.0f;
+        if (distance >= 0 && distance < (int)extent) {
+            for (uint r = 0; r < dRel; r++) { bias += rel[r] * bank[r * extent + (uint)distance]; }
+        }
+        float score = dot * scaling + bias;
+        if (tid == 0) {
+            scores[row - firstRow] = score;
+            if (dumpsScores && head == 0) { scoreDump[row] = score; }
+        }
+        localMax = max(localMax, score);
+        slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
+    }
+
+    // One softmax weight per row, in the row's own slot: the same value the
+    // shipped kernel recomputes in every lane and every output dimension, and
+    // the same association -- the denominator still accumulates left to right
+    // over rows, and the fold still multiplies by the same float.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rowCount = lastRow - firstRow;
+    for (uint index = tid; index < rowCount; index += tgSize) {
+        scores[index] = exp(scores[index] - localMax);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float denominator = split == 0 ? exp(sinkLogits[head] - localMax) : 0.0f;
+    for (uint row = firstRow; row < lastRow; row++) {
+        denominator += scores[row - firstRow];
+    }
+
+    uint64_t column = (uint64_t)kvHead * headDim;
+    for (uint d = tid; d < headDim; d += tgSize) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint row = firstRow;
+        slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+            ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
+        for (; row + 4 <= lastRow; row += 4) {
+            uint s0 = slot;
+            slot = (ringSlots > 0 && s0 + 1 == ringSlots) ? 0 : s0 + 1;
+            uint s1 = slot;
+            slot = (ringSlots > 0 && s1 + 1 == ringSlots) ? 0 : s1 + 1;
+            uint s2 = slot;
+            slot = (ringSlots > 0 && s2 + 1 == ringSlots) ? 0 : s2 + 1;
+            uint s3 = slot;
+            slot = (ringSlots > 0 && s3 + 1 == ringSlots) ? 0 : s3 + 1;
+            a0 += scores[row - firstRow] * values[(uint64_t)s0 * kvWidth + column + d];
+            a1 += scores[row + 1 - firstRow] * values[(uint64_t)s1 * kvWidth + column + d];
+            a2 += scores[row + 2 - firstRow] * values[(uint64_t)s2 * kvWidth + column + d];
+            a3 += scores[row + 3 - firstRow] * values[(uint64_t)s3 * kvWidth + column + d];
+        }
+        for (; row < lastRow; row++) {
+            a0 += scores[row - firstRow] * values[(uint64_t)slot * kvWidth + column + d];
+            slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
+        }
+        mine[2 + d] = (a0 + a1) + (a2 + a3);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        mine[0] = localMax;
+        mine[1] = denominator;
+    }
+}
+
+// `inkling_attention_split_pair_f32` with FOUR rows in flight per pass.
+//
+// The pair measured 1.19x on identical work and a bit-identical answer, which
+// says the row loop's serialization -- not its lanes, not its bytes, not its
+// barriers -- is what the kernel was paying. This asks where the knee is: four
+// rows per pass doubles the independent chains again, at the cost of the
+// registers two more dots and two more biases occupy in a 32-lane threadgroup.
+//
+// The arithmetic per row is the pair's, unchanged, so the answer is the shipped
+// kernel's BIT for bit as well.
+kernel void inkling_attention_split_quad_f32(
+    device const float* query [[buffer(0)]],
+    device const float* keys [[buffer(1)]],
+    device const float* values [[buffer(2)]],
+    device const float* relative [[buffer(3)]],
+    device const float* bank [[buffer(4)]],
+    device const float* sinkLogits [[buffer(5)]],
+    device float* partials [[buffer(6)]],
+    constant uint32_t& heads [[buffer(7)]],
+    constant uint32_t& groups [[buffer(8)]],
+    constant uint32_t& headDim [[buffer(9)]],
+    constant uint32_t& kvWidth [[buffer(10)]],
+    constant uint32_t& keyRows [[buffer(11)]],
+    constant uint32_t& windowStart [[buffer(12)]],
+    constant uint32_t& position [[buffer(13)]],
+    constant uint32_t& dRel [[buffer(14)]],
+    constant uint32_t& extent [[buffer(15)]],
+    constant uint32_t& chunk [[buffer(16)]],
+    constant uint32_t& splits [[buffer(17)]],
+    device float* scoreDump [[buffer(18)]],
+    constant bool& dumpsScores [[buffer(19)]],
+    constant uint32_t& ringSlot [[buffer(20)]],
+    constant uint32_t& ringSlots [[buffer(21)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]
+) {
+    uint head = group % heads;
+    uint split = group / heads;
+    if (head >= heads || split >= splits) { return; }
+    uint firstRow = split * chunk;
+    if (firstRow >= keyRows) { return; }
+    uint lastRow = min(firstRow + chunk, keyRows);
+    uint kvHead = head / groups;
+    device const float* q = query + ((uint64_t)head * headDim);
+    device const float* rel = relative + ((uint64_t)head * dRel);
+    device float* mine = partials + ((uint64_t)split * heads + head) * (headDim + 2);
+    float scaling = rsqrt((float)headDim);
+    threadgroup float* scores = shared + 32;
+    bool singleWarp = tgSize == 32;
+
+    float localMax = split == 0 ? sinkLogits[head] : -INFINITY;
+    uint slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+        ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
+    uint row = firstRow;
+    // Four rows a pass: the same argument as the pair, taken to four and
+    // checked against it so the knee is measured rather than assumed.
+    for (; row + 4 <= lastRow; row += 4) {
+        uint slot0 = slot;
+        uint slot1 = (ringSlots > 0 && slot0 + 1 == ringSlots) ? 0 : slot0 + 1;
+        uint slot2 = (ringSlots > 0 && slot1 + 1 == ringSlots) ? 0 : slot1 + 1;
+        uint slot3 = (ringSlots > 0 && slot2 + 1 == ringSlots) ? 0 : slot2 + 1;
+        slot = (ringSlots > 0 && slot3 + 1 == ringSlots) ? 0 : slot3 + 1;
+        device const float* key0 = keys + ((uint64_t)slot0 * kvWidth) + ((uint64_t)kvHead * headDim);
+        device const float* key1 = keys + ((uint64_t)slot1 * kvWidth) + ((uint64_t)kvHead * headDim);
+        device const float* key2 = keys + ((uint64_t)slot2 * kvWidth) + ((uint64_t)kvHead * headDim);
+        device const float* key3 = keys + ((uint64_t)slot3 * kvWidth) + ((uint64_t)kvHead * headDim);
+        float local0 = 0.0f, local1 = 0.0f, local2 = 0.0f, local3 = 0.0f;
+        for (uint d = tid; d < headDim; d += tgSize) {
+            local0 += q[d] * key0[d];
+            local1 += q[d] * key1[d];
+            local2 += q[d] * key2[d];
+            local3 += q[d] * key3[d];
+        }
+        float dot0, dot1, dot2, dot3;
+        if (singleWarp) {
+            dot0 = simd_sum(local0);
+            dot1 = simd_sum(local1);
+            dot2 = simd_sum(local2);
+            dot3 = simd_sum(local3);
+        } else {
+            dot0 = threadgroup_reduce_sum(local0, shared, tid, tgSize);
+            dot1 = threadgroup_reduce_sum(local1, shared, tid, tgSize);
+            dot2 = threadgroup_reduce_sum(local2, shared, tid, tgSize);
+            dot3 = threadgroup_reduce_sum(local3, shared, tid, tgSize);
+        }
+        int distance0 = (int)position - (int)(windowStart + row);
+        float bias0 = 0.0f, bias1 = 0.0f, bias2 = 0.0f, bias3 = 0.0f;
+        if (distance0 >= 0 && distance0 < (int)extent) {
+            for (uint r = 0; r < dRel; r++) { bias0 += rel[r] * bank[r * extent + (uint)distance0]; }
+        }
+        int distance1 = distance0 - 1;
+        if (distance1 >= 0 && distance1 < (int)extent) {
+            for (uint r = 0; r < dRel; r++) { bias1 += rel[r] * bank[r * extent + (uint)distance1]; }
+        }
+        int distance2 = distance0 - 2;
+        if (distance2 >= 0 && distance2 < (int)extent) {
+            for (uint r = 0; r < dRel; r++) { bias2 += rel[r] * bank[r * extent + (uint)distance2]; }
+        }
+        int distance3 = distance0 - 3;
+        if (distance3 >= 0 && distance3 < (int)extent) {
+            for (uint r = 0; r < dRel; r++) { bias3 += rel[r] * bank[r * extent + (uint)distance3]; }
+        }
+        float score0 = dot0 * scaling + bias0;
+        float score1 = dot1 * scaling + bias1;
+        float score2 = dot2 * scaling + bias2;
+        float score3 = dot3 * scaling + bias3;
+        if (tid == 0) {
+            scores[row - firstRow] = score0;
+            scores[row + 1 - firstRow] = score1;
+            scores[row + 2 - firstRow] = score2;
+            scores[row + 3 - firstRow] = score3;
+            if (dumpsScores && head == 0) {
+                scoreDump[row] = score0;
+                scoreDump[row + 1] = score1;
+                scoreDump[row + 2] = score2;
+                scoreDump[row + 3] = score3;
+            }
+        }
+        localMax = max(max(localMax, max(score0, score1)), max(score2, score3));
+    }
+    // The rows a quad pass could not fill -- up to three, and ALL of them when
+    // a split stages fewer than four -- take the single-row path. Without it the
+    // tail slots keep whatever the buffer held, which reads as a finite wrong
+    // answer at a 5-row chunk and as NaN when the whole split is tail.
+    for (; row < lastRow; row++) {
+        device const float* key = keys + ((uint64_t)slot * kvWidth) + ((uint64_t)kvHead * headDim);
+        float localDot = 0.0f;
+        for (uint d = tid; d < headDim; d += tgSize) { localDot += q[d] * key[d]; }
+        float dot = singleWarp
+            ? simd_sum(localDot)
+            : threadgroup_reduce_sum(localDot, shared, tid, tgSize);
+        int distance = (int)position - (int)(windowStart + row);
+        float bias = 0.0f;
+        if (distance >= 0 && distance < (int)extent) {
+            for (uint r = 0; r < dRel; r++) { bias += rel[r] * bank[r * extent + (uint)distance]; }
+        }
+        float score = dot * scaling + bias;
+        if (tid == 0) {
+            scores[row - firstRow] = score;
+            if (dumpsScores && head == 0) { scoreDump[row] = score; }
+        }
+        localMax = max(localMax, score);
+        slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
+    }
+    // One softmax weight per row, in the row's own slot: the same value the
+    // shipped kernel recomputes in every lane and every output dimension, and
+    // the same association -- the denominator still accumulates left to right
+    // over rows, and the fold still multiplies by the same float.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rowCount = lastRow - firstRow;
+    for (uint index = tid; index < rowCount; index += tgSize) {
+        scores[index] = exp(scores[index] - localMax);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float denominator = split == 0 ? exp(sinkLogits[head] - localMax) : 0.0f;
+    for (uint row = firstRow; row < lastRow; row++) {
+        denominator += scores[row - firstRow];
+    }
+
+    uint64_t column = (uint64_t)kvHead * headDim;
+    for (uint d = tid; d < headDim; d += tgSize) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint row = firstRow;
+        slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+            ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
+        for (; row + 4 <= lastRow; row += 4) {
+            uint s0 = slot;
+            slot = (ringSlots > 0 && s0 + 1 == ringSlots) ? 0 : s0 + 1;
+            uint s1 = slot;
+            slot = (ringSlots > 0 && s1 + 1 == ringSlots) ? 0 : s1 + 1;
+            uint s2 = slot;
+            slot = (ringSlots > 0 && s2 + 1 == ringSlots) ? 0 : s2 + 1;
+            uint s3 = slot;
+            slot = (ringSlots > 0 && s3 + 1 == ringSlots) ? 0 : s3 + 1;
+            a0 += scores[row - firstRow] * values[(uint64_t)s0 * kvWidth + column + d];
+            a1 += scores[row + 1 - firstRow] * values[(uint64_t)s1 * kvWidth + column + d];
+            a2 += scores[row + 2 - firstRow] * values[(uint64_t)s2 * kvWidth + column + d];
+            a3 += scores[row + 3 - firstRow] * values[(uint64_t)s3 * kvWidth + column + d];
+        }
+        for (; row < lastRow; row++) {
+            a0 += scores[row - firstRow] * values[(uint64_t)slot * kvWidth + column + d];
+            slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
+        }
+        mine[2 + d] = (a0 + a1) + (a2 + a3);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        mine[0] = localMax;
+        mine[1] = denominator;
+    }
+}
+
 /// Helper: `threadgroup_reduce_sum` for three sums at once.
 ///
 /// The grouped attention scores three query heads against one KV head's rows,

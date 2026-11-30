@@ -1410,6 +1410,451 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
     }
 
+    // MARK: The four-row attention pass
+
+    /// Slice 54: the form that ships, and that it is the same arithmetic.
+    ///
+    /// The probe below measures the forms side by side at the published window;
+    /// this is the part that has to hold on every run, with no checkpoint and no
+    /// marker. Two things are checked that a plausible mistake would break:
+    ///
+    /// 1. every kernel name the float32 path can pick is one this graph's
+    ///    registry builds -- a missing pipeline throws at RUNTIME, on the first
+    ///    visit, not at load (`groupsAttentionHeads`' lesson), and
+    /// 2. the four-row form is the per-head form BIT for bit, at a chunk that
+    ///    fills its quad passes AND at an odd chunk whose last row has to fall
+    ///    back to the single-row loop. A pair/quad kernel that dropped, doubled
+    ///    or mis-slotted its last rows would still be finite and still be fast.
+    func testTheFourRowAttentionPassIsTheShippedFormAndTheSameArithmetic() throws {
+        let (device, library, queue) = try environment()
+        let names = [
+            Inkling2MetalForward.floatSplitKernelName(grouped: false, fourRow: true),
+            Inkling2MetalForward.floatSplitKernelName(grouped: false, fourRow: false),
+            Inkling2MetalForward.floatSplitKernelName(grouped: true, fourRow: true)
+        ]
+        XCTAssertEqual(names[0], "inkling_attention_split_quad_f32")
+        XCTAssertEqual(names[1], "inkling_attention_split_f32")
+        XCTAssertEqual(names[2], "inkling_attention_split_group_f32")
+        for name in names {
+            XCTAssertTrue(
+                Inkling2MetalForward.kernelNames.contains(name),
+                "\(name) is dispatched but absent from the pipeline registry"
+            )
+            XCTAssertNoThrow(
+                try device.makeComputePipelineState(
+                    function: XCTUnwrap(library.makeFunction(name: name))),
+                "\(name) does not build"
+            )
+        }
+
+        let splitPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_f32"))))
+        let combinePipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_combine_f32"))))
+        let quadPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_quad_f32"))))
+        let heads = 3, kvHeads = 1, headDim = 8, dRel = 2, extent = 4
+        let kvWidth = kvHeads * headDim
+        let query = try buffer(device, values(heads * headDim, seed: 11))
+        let relative = try buffer(device, values(heads * dRel, seed: 12))
+        let bank = try buffer(device, values(dRel * extent, seed: 13))
+        let sink = try buffer(device, values(heads, seed: 14))
+        let dumps = try flag(device, false)
+        let zero = try buffer(device, [UInt32(0)])
+
+        /// One dispatch of one form. `chunk` 5 runs one four-row pass and one
+        /// single row; `chunk` 8 runs two full passes and no single row.
+        func run(
+            input: MTLBuffer, pipeline: MTLComputePipelineState,
+            rows: Int, splits: Int, chunk: Int, keys: MTLBuffer, vals: MTLBuffer
+        ) throws -> [Float] {
+            let output = try buffer(device, [Float](repeating: 0, count: heads * headDim))
+            let partials = try buffer(
+                device, [Float](repeating: 0, count: splits * heads * (headDim + 2)))
+            let scoreDump = try buffer(device, [Float](repeating: 0, count: rows))
+            let core = try [
+                UInt32(heads), UInt32(heads / kvHeads), UInt32(headDim), UInt32(kvWidth),
+                UInt32(rows), UInt32(0), UInt32(rows - 1), UInt32(dRel),
+                UInt32(extent), UInt32(chunk), UInt32(splits)
+            ].map { try buffer(device, [$0]) }
+            let combine = try [UInt32(heads), UInt32(headDim), UInt32(splits)]
+                .map { try buffer(device, [$0]) }
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(query, offset: 0, index: 0)
+            encoder.setBuffer(keys, offset: 0, index: 1)
+            encoder.setBuffer(vals, offset: 0, index: 2)
+            encoder.setBuffer(relative, offset: 0, index: 3)
+            encoder.setBuffer(bank, offset: 0, index: 4)
+            encoder.setBuffer(sink, offset: 0, index: 5)
+            encoder.setBuffer(partials, offset: 0, index: 6)
+            for (index, constant) in core.enumerated() {
+                encoder.setBuffer(constant, offset: 0, index: 7 + index)
+            }
+            encoder.setBuffer(scoreDump, offset: 0, index: 18)
+            encoder.setBuffer(dumps, offset: 0, index: 19)
+            encoder.setBuffer(zero, offset: 0, index: 20)
+            encoder.setBuffer(zero, offset: 0, index: 21)
+            encoder.setThreadgroupMemoryLength(
+                (32 + chunk) * MemoryLayout<Float>.stride, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: heads * splits, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            encoder.endEncoding()
+            let combiner = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            combiner.setComputePipelineState(combinePipeline)
+            combiner.setBuffer(partials, offset: 0, index: 0)
+            combiner.setBuffer(output, offset: 0, index: 1)
+            for (index, constant) in combine.enumerated() {
+                combiner.setBuffer(constant, offset: 0, index: 2 + index)
+            }
+            combiner.dispatchThreadgroups(
+                MTLSize(width: heads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            combiner.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            let count = heads * headDim
+            let pointer = output.contents().bindMemory(to: Float.self, capacity: count)
+            return Array(UnsafeBufferPointer(start: pointer, count: count))
+        }
+
+        for (rows, splits, chunk) in [(13, 3, 5), (16, 2, 8), (10, 2, 5)] {
+            XCTAssertLessThanOrEqual((splits - 1) * chunk, rows - 1)
+            XCTAssertGreaterThanOrEqual(splits * chunk, rows)
+            let keys = try buffer(device, values(rows * kvWidth, seed: 31 + rows))
+            let vals = try buffer(device, values(rows * kvWidth, seed: 41 + rows))
+            let reference = try run(
+                input: query, pipeline: splitPipeline, rows: rows,
+                splits: splits, chunk: chunk, keys: keys, vals: vals
+            )
+            XCTAssertTrue(reference.allSatisfy { $0.isFinite })
+            let four = try run(
+                input: query, pipeline: quadPipeline, rows: rows,
+                splits: splits, chunk: chunk, keys: keys, vals: vals
+            )
+            // A NaN would slip past a `max`-built worst case, and the shape
+            // that exposed the missing tail loop produced one exactly this way.
+            XCTAssertTrue(
+                four.allSatisfy { $0.isFinite },
+                "\(rows) rows over \(splits) splits of \(chunk) is degenerate"
+            )
+            let worst = zip(four, reference).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+            XCTAssertEqual(
+                worst, 0,
+                "\(rows) rows over \(splits) splits of \(chunk) is not the per-head answer"
+            )
+        }
+    }
+
+    // MARK: The attention threadgroup's width
+
+    /// Slice 54: what an attention threadgroup's WIDTH is worth at the window.
+    ///
+    /// Slice 52 swept the split COUNT (8...256, a shallow curve with the 32 floor
+    /// at its knee), so at the published window a visit runs 24 heads x 32 splits
+    /// = 768 threadgroups of 32 lanes. That fixes the threadgroup's shape as well
+    /// as its count: at 32 lanes the 128-wide dot is four FMAs a lane, the value
+    /// fold owns four output dimensions a lane, and the 16-term relative bias is
+    /// computed identically by EVERY lane. A wider threadgroup changes all three
+    /// -- fewer FMAs a lane, fewer output dimensions a lane, the same redundant
+    /// bias spread over more lanes -- and pays a two-tier reduction across warps
+    /// instead of one `simd_sum`.
+    ///
+    /// The width is a DISPATCH parameter, not a kernel change: the kernel reads
+    /// `tgSize` from `threads_per_threadgroup` and its reduction helper is
+    /// already sized for any number of warps, so the first four arms cost no
+    /// kernel at all. What the table then recommends -- four rows in flight --
+    /// is `inkling_attention_split_quad_f32`, which is what a float32 visit
+    /// DISPATCHES; the per-head kernel it is measured against stays here so the
+    /// comparison can be re-run on another machine.
+    ///
+    /// Three things beside the sweep, because a width that wins or loses needs a
+    /// mechanism:
+    ///
+    /// 1. a KV-LOCALITY arm -- the same work with `groups = heads`, so every
+    ///    query head reads KV head 0's rows (1 MB distinct instead of 8.4). Flat
+    ///    against production means the kernel is bound on its own instructions
+    ///    rather than on row traffic, which is what decides whether a width is
+    ///    the right lever at all;
+    /// 2. the 4-row context, the row count the journal's per-visit cut is taken
+    ///    at, so the two contexts can be compared on one table;
+    /// 3. the width arms' answers against the shipped one, at the 1e-5 relative
+    ///    bar the split form is already held to -- a wider threadgroup changes
+    ///    the dot's association, so the bar cannot be bit equality, and a width
+    ///    is only a candidate if it lands inside it.
+    ///
+    /// The KV-locality arm is timed and NOT compared: it computes a different
+    /// answer on purpose.
+    ///
+    /// The instrument rules are slice 52's and 53's -- every arm's buffers
+    /// allocated once (a fresh allocation is fresh pages, 3x), a discarded
+    /// warm-up, arms rotated every round, and per-round differences summarised
+    /// by median rather than the arms themselves.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_attention_shape`.
+    func testWhatAnAttentionThreadgroupsWidthIsWorthAtTheWindow() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_attention_shape"),
+            "opt-in: touch /tmp/dynamoe_inkling2_attention_shape (the attention width sweep)"
+        )
+        let (device, library, queue) = try environment()
+        let heads = 24, kvHeads = 8, headDim = 128
+        let groups = heads / kvHeads
+        let kvWidth = kvHeads * headDim
+        let dRel = 16, extent = 1_024
+        let splitPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_f32"))))
+        let combinePipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_combine_f32"))))
+        let leanPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_lean_f32"))))
+        let pairPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_pair_f32"))))
+        let quadPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_quad_f32"))))
+        // Scaled by 1/3 so the dot's and the fold's associations are NOT exact:
+        // the helper's own fixture is a multiple of 1/16, and on it every width
+        // returned the shipped answer to the bit, which would let a
+        // re-association pass a bit-equality assertion.
+        func inexact(_ count: Int, seed: Int) -> [Float] { values(count, seed: seed).map { $0 / 3 } }
+        let query = try buffer(device, inexact(heads * headDim, seed: 91))
+        let relative = try buffer(device, inexact(heads * dRel, seed: 92))
+        let bank = try buffer(device, inexact(dRel * extent, seed: 93))
+        let sink = try buffer(device, inexact(heads, seed: 94))
+        let dumps = try flag(device, false)
+        let zero = try buffer(device, [UInt32(0)])
+
+        /// One dispatch shape. `compares` marks the arms whose answer is the
+        /// production one; the locality control is timed only.
+        /// `form` names the kernel: the shipped one, the barrier-free twin, or
+        /// the twin with two independent rows in flight.
+        struct Arm {
+            let label: String
+            let width: Int
+            let groups: Int
+            let form: String
+            let compares: Bool
+            var splitCount: Int? = nil
+        }
+        var planArms: [Arm] = []
+        for width in [32, 64, 128, 256] {
+            planArms.append(
+                Arm(label: "w\(width)", width: width, groups: groups,
+                    form: "split", compares: true))
+        }
+        for width in [32, 128] {
+            // `head / groups` is the KV head, so `groups = heads` sends every
+            // query head to KV head 0: identical work, one key/value row set.
+            planArms.append(
+                Arm(label: "w\(width)/kv1", width: width, groups: heads,
+                    form: "split", compares: false))
+        }
+        // The barrier-free twin, and the twin with two rows in flight. Both keep
+        // the shipped arithmetic, so at the shipping width both must be the bit.
+        for width in [32, 64] {
+            planArms.append(
+                Arm(label: "w\(width)/lean", width: width, groups: groups,
+                    form: "lean", compares: true))
+        }
+        for width in [32, 64] {
+            planArms.append(
+                Arm(label: "w\(width)/pair", width: width, groups: groups,
+                    form: "pair", compares: true))
+        }
+        for width in [32, 64] {
+            planArms.append(
+                Arm(label: "w\(width)/quad", width: width, groups: groups,
+                    form: "quad", compares: true))
+        }
+
+        func median(_ samples: [Double]) -> Double {
+            let sorted = samples.sorted()
+            guard !sorted.isEmpty else { return 0 }
+            return sorted.count % 2 == 1
+                ? sorted[sorted.count / 2]
+                : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+        }
+
+        let rounds = 12
+        print("inkling2 attention shape: \(device.name), \(heads) heads over \(kvHeads) KV heads")
+        for rowCount in [4, 1_024] {
+            let plan = Inkling2AttentionSplit.plan(rowCount: rowCount)
+            var arms = planArms
+            if rowCount >= 512 {
+                // The split count and the rows in flight interact: the sweep
+                // that chose 32 ran a kernel with ONE row in flight, so the
+                // optimum is re-asked on the form that ships.
+                for splits in [16, 64, 128] {
+                    arms.append(
+                        Arm(label: "quad/\(splits)sp", width: 32, groups: groups,
+                            form: "quad", compares: true, splitCount: splits))
+                }
+            }
+            let keys = try buffer(device, values(rowCount * kvWidth, seed: 21 + rowCount))
+            let vals = try buffer(device, values(rowCount * kvWidth, seed: 22 + rowCount))
+            var runs: [() throws -> Double] = []
+            var outputs: [MTLBuffer] = []
+            for arm in arms {
+                let splits = arm.splitCount ?? plan.splits
+                let armChunk = (rowCount + splits - 1) / splits
+                XCTAssertLessThanOrEqual((splits - 1) * armChunk, rowCount - 1,
+                                         "\(arm.label) would leave its last split no row")
+                let output = try buffer(device, [Float](repeating: 0, count: heads * headDim))
+                let partials = try buffer(
+                    device, [Float](repeating: 0,
+                                    count: splits * heads * (headDim + 2)))
+                let scoreDump = try buffer(device, [Float](repeating: 0, count: rowCount))
+                let core = try [
+                    UInt32(heads), UInt32(arm.groups), UInt32(headDim), UInt32(kvWidth),
+                    UInt32(rowCount), UInt32(0), UInt32(rowCount - 1), UInt32(dRel),
+                    UInt32(extent), UInt32(armChunk), UInt32(splits)
+                ].map { try buffer(device, [$0]) }
+                let combine = try [
+                    UInt32(heads), UInt32(headDim), UInt32(splits)
+                ].map { try buffer(device, [$0]) }
+                let width = arm.width
+                let pipeline: MTLComputePipelineState
+                switch arm.form {
+                case "lean": pipeline = leanPipeline
+                case "pair": pipeline = pairPipeline
+                case "quad": pipeline = quadPipeline
+                default: pipeline = splitPipeline
+                }
+                runs.append {
+                    let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                    let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                    encoder.setComputePipelineState(pipeline)
+                    encoder.setBuffer(query, offset: 0, index: 0)
+                    encoder.setBuffer(keys, offset: 0, index: 1)
+                    encoder.setBuffer(vals, offset: 0, index: 2)
+                    encoder.setBuffer(relative, offset: 0, index: 3)
+                    encoder.setBuffer(bank, offset: 0, index: 4)
+                    encoder.setBuffer(sink, offset: 0, index: 5)
+                    encoder.setBuffer(partials, offset: 0, index: 6)
+                    for (index, constant) in core.enumerated() {
+                        encoder.setBuffer(constant, offset: 0, index: 7 + index)
+                    }
+                    encoder.setBuffer(scoreDump, offset: 0, index: 18)
+                    encoder.setBuffer(dumps, offset: 0, index: 19)
+                    encoder.setBuffer(zero, offset: 0, index: 20)
+                    encoder.setBuffer(zero, offset: 0, index: 21)
+                    // The staging is the 32 reduction slots plus this arm's own
+                    // chunk: a width of 256 stages eight warps, which still fits
+                    // the 32 slots every arm reserves.
+                    encoder.setThreadgroupMemoryLength(
+                        (32 + armChunk) * MemoryLayout<Float>.stride, index: 0)
+                    encoder.dispatchThreadgroups(
+                        MTLSize(width: heads * splits, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+                    encoder.endEncoding()
+                    let combiner = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                    combiner.setComputePipelineState(combinePipeline)
+                    combiner.setBuffer(partials, offset: 0, index: 0)
+                    combiner.setBuffer(output, offset: 0, index: 1)
+                    for (index, constant) in combine.enumerated() {
+                        combiner.setBuffer(constant, offset: 0, index: 2 + index)
+                    }
+                    combiner.dispatchThreadgroups(
+                        MTLSize(width: heads, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                    combiner.endEncoding()
+                    let began = DispatchTime.now().uptimeNanoseconds
+                    commandBuffer.commit()
+                    commandBuffer.waitUntilCompleted()
+                    if let error = commandBuffer.error { throw error }
+                    let cpu = Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+                    let gpu = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1_000
+                    return gpu > 0 ? gpu : cpu
+                }
+                outputs.append(output)
+            }
+            // A discarded warm-up, rotating, so the GPU's clock ramp is not the
+            // first arm's advantage.
+            for index in 0..<40 { _ = try runs[index % runs.count]() }
+            var samples = [[Double]](repeating: [], count: runs.count)
+            for round in 0..<rounds {
+                for offset in 0..<runs.count {
+                    let index = (round + offset) % runs.count
+                    samples[index].append(try runs[index]())
+                }
+            }
+
+            // The requested bytes the per-head form asks for: every query head
+            // reads its own KV head's key and value rows, so the three heads a
+            // KV head serves each read them.
+            let requested = Double(heads * rowCount * headDim * 4 * 2) / 1_000_000
+            let distinct = Double(kvHeads * rowCount * headDim * 4 * 2) / 1_000_000
+            print(
+                String(
+                    format: "inkling2 attention shape: %5d rows, plan %d splits (chunk %d), "
+                        + "%d threadgroups, requests %.2f MB / touches %.2f MB",
+                    rowCount, plan.splits, plan.chunk, heads * plan.splits, requested, distinct
+                )
+            )
+            let base = median(samples[0])
+            for (index, arm) in arms.enumerated() {
+                let mine = samples[index]
+                let deltas = zip(samples[0], mine).map { $0 - $1 }
+                let paired = median(deltas)
+                let trace = mine.map { String(format: "%.3f", $0) }.joined(separator: " ")
+                print(
+                    String(
+                        format: "inkling2 attention shape:   %-9@ %8.4f ms  %5.2fx vs per-head "
+                            + "paired %+7.4f ms  %6.1f GB/s  %@%@",
+                        arm.label as NSString, median(mine), base / max(median(mine), 1e-9),
+                        paired,
+                        arm.compares
+                            ? requested / max(median(mine), 1e-9)
+                            : distinct / max(median(mine), 1e-9),
+                        arm.compares ? "" : "(distinct) ",
+                        trace as NSString
+                    )
+                )
+            }
+
+            // A wider threadgroup re-associates the dot, so the answer is held
+            // to the split form's own bar rather than to the bit.
+            func hostOutput(_ raw: MTLBuffer) -> [Float] {
+                let count = heads * headDim
+                let pointer = raw.contents().bindMemory(to: Float.self, capacity: count)
+                return Array(UnsafeBufferPointer(start: pointer, count: count))
+            }
+            let reference = hostOutput(outputs[0])
+            XCTAssertTrue(reference.allSatisfy { $0.isFinite })
+            let scale = reference.reduce(Float(0)) { max($0, abs($1)) }
+            for (index, arm) in arms.enumerated() where arm.compares && index > 0 {
+                let mine = hostOutput(outputs[index])
+                XCTAssertEqual(mine.count, reference.count)
+                let worst = zip(mine, reference).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+                let difference = worst / max(scale, 1e-9)
+                print(
+                    String(
+                        format: "inkling2 attention shape:   %@ leaves the per-head answer by "
+                            + "%.2e relative",
+                        arm.label, difference
+                    )
+                )
+                // The lean twin keeps the shipped arithmetic and only drops
+                // barriers and redundant exponentials, so at the shipping
+                // width it must be the BIT; anything wider re-associates the
+                // dot and is held to the split form's own bar instead.
+                // Bit equality holds for a kernel that keeps the shipped
+                // arithmetic AT THE PLAN'S OWN SPLIT COUNT. A different split
+                // count re-associates the softmax across splits, exactly as the
+                // split form already does against the single-threadgroup kernel.
+                let keepsTheArithmetic =
+                    arm.form != "split" && arm.width == 32 && arm.splitCount == nil
+                XCTAssertLessThanOrEqual(
+                    difference, keepsTheArithmetic ? 0 : 1e-5,
+                    "\(arm.label) is not the shipped answer"
+                )
+            }
+        }
+    }
+
     // MARK: The KV ring a device visit appends into
 
     /// Slice 44: a visit's FP32 rows are read where the host appended them.
