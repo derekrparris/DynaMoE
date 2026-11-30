@@ -1086,6 +1086,531 @@ final class Inkling2VisitProfileTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(windowAttention * 1.05, shortAttention)
     }
 
+    // MARK: The dispatch census and its injection
+
+    /// Slice 55's two seams: off in every production path, exactly one census
+    /// entry per dispatch, and an injected dispatch that cannot move an answer.
+    ///
+    /// The census is what makes "a visit issues N dispatches" a measurement
+    /// rather than an estimate, so the two ways it can lie are both pinned here:
+    /// a site that dispatches WITHOUT bumping (caught by driving a count the
+    /// test knows -- N trivial dispatches must read N), and a counter that keeps
+    /// counting once the seam is off.
+    ///
+    /// The injection writes four floats of a scratch buffer the visit has
+    /// already consumed, so its own inertness has to be proven rather than
+    /// argued: the same visit with and without it must return the SAME bytes.
+    func testTheDispatchSeamsAreInertUntilTheirInstrumentIsOn() throws {
+        let harness = try harness()
+        let config = harness.config
+        let metal = harness.metal
+        let workspace = harness.workspace
+        let device = metal.device
+        let queue = metal.queue
+
+        // Production defaults. A seam left armed would put work in every visit
+        // of every turn with nothing in the graph saying so.
+        XCTAssertFalse(metal.countsDispatches, "the census is a measurement seam")
+        XCTAssertEqual(metal.injectedDispatchRepeats, 0, "nothing injects by default")
+        XCTAssertEqual(metal.dispatchCensus, 0, "a fresh graph has counted nothing")
+
+        // One dispatch site, driven a KNOWN number of times. This is the half of
+        // the pin that catches a missed bump: the count must be exact, not
+        // approximately right.
+        let scratch = Inkling2ScalarArena(device: device)
+        defer { scratch.clear() }
+        func trivial(_ encoder: MTLComputeCommandEncoder) throws {
+            try metal.vectorAdd(
+                encoder: encoder, a: workspace.attentionOutput, b: workspace.gate,
+                output: workspace.gate, count: 4, arena: scratch
+            )
+        }
+        metal.countsDispatches = true
+        metal.resetDispatchCensus()
+        for count in [1, 7] {
+            guard let buffer = queue.makeCommandBuffer(),
+                  let encoder = buffer.makeComputeCommandEncoder() else {
+                return XCTFail("could not make a command buffer")
+            }
+            do {
+                for _ in 0..<count { try trivial(encoder) }
+            } catch {
+                encoder.endEncoding()
+                throw error
+            }
+            encoder.endEncoding()
+            buffer.commit()
+            buffer.waitUntilCompleted()
+            if let error = buffer.error { throw error }
+            XCTAssertEqual(
+                metal.dispatchCensus, count,
+                "the census must count every dispatch exactly once"
+            )
+            metal.resetDispatchCensus()
+        }
+
+        // One visit, at four rows: cheap, deterministic, and it issues the same
+        // dispatch set every time.
+        let kvWidth = config.swaNumKeyValueHeads * config.swaHeadDim
+        let layer = 0
+        let state = harness.forward.states[
+            try harness.forward.visitIndex(layer: layer, pass: 0)
+        ]
+        XCTAssertFalse(state.isFullAttention)
+        state.attachRingFactory(metal.fp32RingFactory)
+        func row(_ seed: Int) -> [Float] {
+            (0..<kvWidth).map { index in
+                let value = Float((index &* 31 &+ seed &* 17) % 251) - 125
+                return value / 125
+            }
+        }
+        // The fixture is scaled by 1/3 on purpose: `values`-style fixtures that
+        // are multiples of 1/16 make every dot sum exactly representable, and a
+        // bit-equality check on one cannot fail (slice 54).
+        let queryInput = (0..<config.hiddenSize).map { index in
+            (Float((index &* 13 &+ 61) % 97) / 97 - 0.5) / 3
+        }
+        let keyInput = (0..<config.hiddenSize).map { index in
+            (Float((index &* 7 &+ 62) % 89) / 89 - 0.5) / 3
+        }
+        let valueInput = (0..<config.hiddenSize).map { index in
+            (Float((index &* 11 &+ 63) % 83) / 83 - 0.5) / 3
+        }
+        let seedVector = (0..<config.hiddenSize).map { index in
+            (Float((index &* 5 &+ 71) % 79) / 79 - 0.5) / 3
+        }
+        func visit(repeats: Int) throws -> (output: [Float], census: Int) {
+            metal.injectedDispatchRepeats = repeats
+            defer { metal.injectedDispatchRepeats = 0 }
+            metal.resetDispatchCensus()
+            state.reset()
+            for index in 0..<3 {
+                _ = try state.append(key: row(index), value: row(index + 5_000))
+            }
+            let output = try metal.attentionHalf(
+                layer: layer, state: state,
+                queryInput: queryInput, keyInput: keyInput, valueInput: valueInput,
+                position: state.committedPositions, workspace: workspace,
+                foldsPostAttentionConvolution: true,
+                mlpFront: Inkling2MetalForward.Inkling2MLPFrontInputs(
+                    seed: seedVector, stack: [seedVector], message: nil, appendsSeed: true
+                )
+            )
+            return (output, metal.dispatchCensus)
+        }
+
+        let unarmed = try visit(repeats: 0)
+        XCTAssertGreaterThan(unarmed.census, 0, "a visit must issue dispatches")
+        XCTAssertTrue(
+            unarmed.output.allSatisfy { $0.isFinite }, "the unarmed visit is degenerate"
+        )
+        // Determinism first: the same call twice must count the same, or the
+        // exactness below would be a coincidence.
+        let repeated = try visit(repeats: 0)
+        XCTAssertEqual(repeated.census, unarmed.census, "the census is not deterministic")
+
+        for repeats in [1, 5] {
+            let armed = try visit(repeats: repeats)
+            XCTAssertEqual(
+                armed.census, unarmed.census + repeats,
+                "+\(repeats): the injection must add exactly \(repeats) dispatch(es)"
+            )
+            // Finiteness BEFORE the comparison: `Swift.max(0, .nan)` is 0, so a
+            // max-built worst case swallows a NaN and reports a clean run
+            // (slice 54's own bug).
+            XCTAssertTrue(
+                armed.output.allSatisfy { $0.isFinite }, "+\(repeats): the visit went degenerate"
+            )
+            XCTAssertEqual(armed.output.count, unarmed.output.count, "+\(repeats): shape moved")
+            let drift = zip(armed.output, unarmed.output).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertEqual(
+                drift, 0, "+\(repeats): an injected dispatch moved the answer"
+            )
+        }
+
+        // Off again: the counter stops and nothing is injected.
+        metal.countsDispatches = false
+        metal.resetDispatchCensus()
+        let quiet = try visit(repeats: 0)
+        XCTAssertEqual(metal.dispatchCensus, 0, "the census counted with its seam off")
+        XCTAssertEqual(quiet.output.count, unarmed.output.count)
+        let quietDrift = zip(quiet.output, unarmed.output).map { abs($0 - $1) }.max() ?? 0
+        XCTAssertEqual(quietDrift, 0, "turning the census on and off moved the answer")
+        XCTAssertEqual(metal.injectedDispatchRepeats, 0, "the seam must restore itself")
+    }
+
+    // MARK: What one dispatch costs
+
+    /// What ONE compute dispatch costs inside a visit, and how many dispatches
+    /// a visit and a position issue -- the two numbers a fusion has to beat.
+    ///
+    /// A per-visit cut bills a stage as ONE buffer window and this port measures
+    /// a SMALL dispatch at 7-9 us of that window (slice 47: the MLP front's six
+    /// dispatches measure 0.058 ms, the convolution's three 0.021, the single
+    /// gate multiply 0.013 -- exactly 7-9 us each). Two readings fit that and
+    /// they differ by 7x:
+    ///
+    /// 1. a fed queue charges 7-9 us a launch, so a visit issuing 50-90
+    ///    dispatches pays most of its 0.64 ms device leg to launches and a
+    ///    fusion that removes dispatches beats every kernel left in the graph;
+    /// 2. a follower in a fed queue costs about a microsecond (the DeepSeek
+    ///    port's answer, `Benchmarks/PERF_FINDINGS.md` "DSV4.1 #66") and the
+    ///    7-9 us is a dispatch waiting behind the one before it, so fusion is
+    ///    closed.
+    ///
+    /// Three regimes are measured rather than argued about:
+    ///
+    /// - the FED queue: K trivial dispatches in ONE command buffer, the regime a
+    ///   position's schedule runs in (three commits a position);
+    /// - the STARVED queue: K command buffers of one dispatch each, committed
+    ///   without waiting -- what the 7-9 us could also be;
+    /// - the VISIT's own buffer: the same trivial dispatch repeated K times
+    ///   inside a windowed visit's attention half, after its last real dispatch
+    ///   and before its close (`injectedDispatchRepeats`). This is the number a
+    ///   fusion actually saves, and it is also where the visit's own dispatch
+    ///   count comes from (`countsDispatches`).
+    ///
+    /// Opt-in (`touch /tmp/dynamoe_inkling2_dispatch_cost`), `-O` only.
+    func testWhatOneDispatchCostsInsideAVisit() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_dispatch_cost"),
+            "opt-in: touch /tmp/dynamoe_inkling2_dispatch_cost (the dispatch cost table)"
+        )
+        let harness = try harness()
+        let config = harness.config
+        let metal = harness.metal
+        let workspace = harness.workspace
+        let device = metal.device
+        let queue = metal.queue
+        let arenaLine = try inkling2InstallExpertArenas(
+            executor: metal, weights: metal.weights, summary: harness.summary,
+            snapshot: try snapshot(), config: config, catalog: metal.weights.catalog,
+            positions: 8
+        )
+        print("\u{1F50E} [inkling2 dispatch] arena: " + arenaLine)
+
+        // One dispatch of the smallest shape this graph issues: three buffer
+        // binds and one scalar over four values. Every arm repeats exactly this,
+        // so the difference between two arms is a LAUNCH.
+        let scratch = Inkling2ScalarArena(device: device)
+        defer { scratch.clear() }
+        func trivial(_ encoder: MTLComputeCommandEncoder) throws {
+            try metal.vectorAdd(
+                encoder: encoder, a: workspace.attentionOutput, b: workspace.gate,
+                output: workspace.gate, count: 4, arena: scratch
+            )
+        }
+
+        /// K dispatches in ONE command buffer: the fed queue.
+        func fedQueue(dispatches: Int) throws -> (device: Double, encode: Double) {
+            guard let buffer = queue.makeCommandBuffer() else {
+                throw Inkling2ForwardError.unsupported("could not make a command buffer")
+            }
+            let encodeStart = DispatchTime.now().uptimeNanoseconds
+            guard let encoder = buffer.makeComputeCommandEncoder() else {
+                throw Inkling2ForwardError.unsupported("could not make a compute encoder")
+            }
+            // A dispatch that throws must still close its encoder: Metal asserts
+            // on release and that assertion is a process abort.
+            do {
+                for _ in 0..<dispatches { try trivial(encoder) }
+            } catch {
+                encoder.endEncoding()
+                throw error
+            }
+            encoder.endEncoding()
+            let encodeEnd = DispatchTime.now().uptimeNanoseconds
+            buffer.commit()
+            buffer.waitUntilCompleted()
+            if let error = buffer.error { throw error }
+            return (
+                (buffer.gpuEndTime - buffer.gpuStartTime) * 1_000,
+                Double(encodeEnd - encodeStart) / 1_000_000
+            )
+        }
+
+        /// K buffers of one dispatch each, committed back to back: starved.
+        func starved(dispatches: Int) throws -> Double {
+            var last: MTLCommandBuffer?
+            let start = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<dispatches {
+                guard let buffer = queue.makeCommandBuffer(),
+                      let encoder = buffer.makeComputeCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("could not make a command buffer")
+                }
+                do {
+                    try trivial(encoder)
+                } catch {
+                    encoder.endEncoding()
+                    throw error
+                }
+                encoder.endEncoding()
+                buffer.commit()
+                last = buffer
+            }
+            last?.waitUntilCompleted()
+            if let error = last?.error { throw error }
+            return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        }
+
+        func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            guard !sorted.isEmpty else { return 0 }
+            return sorted.count % 2 == 1
+                ? sorted[sorted.count / 2]
+                : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+        }
+
+        // (1) The fed queue. A slope between two arms, taken per round, so a
+        // clock ramp inside a round cannot land on one count.
+        let fedCounts = [8, 32, 128, 512]
+        var fed: [Int: [(device: Double, encode: Double)]] = [:]
+        for value in fedCounts { _ = try fedQueue(dispatches: value) }
+        for _ in 0..<5 {
+            for value in fedCounts {
+                fed[value, default: []].append(try fedQueue(dispatches: value))
+            }
+        }
+        let fedLow = fed[8] ?? []
+        let fedHigh = fed[512] ?? []
+        let fedDevice = median(zip(fedHigh, fedLow).map { ($0.device - $1.device) / 504.0 })
+        let fedEncode = median(zip(fedHigh, fedLow).map { ($0.encode - $1.encode) / 504.0 })
+        print(
+            "\u{1F50E} [inkling2 dispatch] fed queue: 8 dispatches "
+                + "\(String(format: "%.4f", median(fedLow.map { $0.device }))) ms, 512 "
+                + "\(String(format: "%.4f", median(fedHigh.map { $0.device }))) ms -> "
+                + "\(String(format: "%.3f", fedDevice * 1_000)) us of DEVICE and "
+                + "\(String(format: "%.3f", fedEncode * 1_000)) us of ENCODE a dispatch"
+        )
+        for value in fedCounts {
+            let trace = (fed[value] ?? []).map { String(format: "%.4f", $0.device) }
+            print("\u{1F50E} [inkling2 dispatch]   fed \(value): " + trace.joined(separator: " "))
+        }
+        XCTAssertGreaterThan(
+            median(fedHigh.map { $0.device }), median(fedLow.map { $0.device }),
+            "512 dispatches must take longer than 8"
+        )
+
+        // (2) The starved queue, alternated with the same counts.
+        let starvedCounts = [8, 32, 128]
+        var starvedSamples: [Int: [Double]] = [:]
+        for value in starvedCounts { _ = try starved(dispatches: value) }
+        for _ in 0..<5 {
+            for value in starvedCounts {
+                starvedSamples[value, default: []].append(try starved(dispatches: value))
+            }
+        }
+        var starvedPer = 0.0
+        for value in starvedCounts {
+            let per = median((starvedSamples[value] ?? []).map { $0 / Double(value) })
+            if value == 128 { starvedPer = per }
+            print(
+                "\u{1F50E} [inkling2 dispatch] starved \(value): "
+                    + "\(String(format: "%.4f", median(starvedSamples[value] ?? []))) ms total, "
+                    + "\(String(format: "%.3f", per * 1_000)) us a dispatch"
+            )
+        }
+
+        // (3) Inside a visit's own buffer, at the 1,024-row window. The rows are
+        // seeded into the visit's own ring and each arm ROLLS one row, so every
+        // arm attends over the same 1,024 rows in the SAME allocation -- a reset
+        // per arm allocates a fresh ring and fresh pages read 3x (slice 52).
+        let kvWidth = config.swaNumKeyValueHeads * config.swaHeadDim
+        let layer = 0
+        let state = harness.forward.states[
+            try harness.forward.visitIndex(layer: layer, pass: 0)
+        ]
+        XCTAssertFalse(state.isFullAttention)
+        state.attachRingFactory(metal.fp32RingFactory)
+        func row(_ seed: Int) -> [Float] {
+            (0..<kvWidth).map { index in
+                let value = Float((index &* 31 &+ seed &* 17) % 251) - 125
+                return value / 125
+            }
+        }
+        let queryInput = (0..<config.hiddenSize).map { index in
+            Float((index &* 13 &+ 61) % 97) / 97 - 0.5
+        }
+        let keyInput = (0..<config.hiddenSize).map { index in
+            Float((index &* 7 &+ 62) % 89) / 89 - 0.5
+        }
+        let valueInput = (0..<config.hiddenSize).map { index in
+            Float((index &* 11 &+ 63) % 83) / 83 - 0.5
+        }
+        let seedVector = (0..<config.hiddenSize).map { index in
+            Float((index &* 5 &+ 71) % 79) / 79 - 0.5
+        }
+        state.reset()
+        for index in 0..<(config.slidingWindowSize - 1) {
+            _ = try state.append(key: row(index), value: row(index + 5_000))
+        }
+        metal.recordsVisitTiming = true
+        defer { metal.recordsVisitTiming = false }
+        let profile = metal.visitProfile
+
+        func visit(
+            repeats: Int
+        ) throws -> (device: Double, encode: Double, census: Int, output: [Float]) {
+            metal.injectedDispatchRepeats = repeats
+            defer { metal.injectedDispatchRepeats = 0 }
+            metal.countsDispatches = true
+            defer { metal.countsDispatches = false }
+            metal.resetDispatchCensus()
+            profile.reset()
+            // The SHIPPING tail: the post-attention convolution and the MLP
+            // front ride this buffer, so they are inside the window the profile
+            // bills and must be in the arms.
+            let output = try metal.attentionHalf(
+                layer: layer, state: state,
+                queryInput: queryInput, keyInput: keyInput, valueInput: valueInput,
+                position: state.committedPositions, workspace: workspace,
+                foldsPostAttentionConvolution: true,
+                mlpFront: Inkling2MetalForward.Inkling2MLPFrontInputs(
+                    seed: seedVector, stack: [seedVector], message: nil, appendsSeed: true
+                ),
+                profile: profile
+            )
+            let tail = profile.timing(.attentionTail)
+            return (
+                Double(tail.deviceNanoseconds) / 1_000_000,
+                Double(tail.encodeNanoseconds) / 1_000_000,
+                metal.dispatchCensus,
+                output
+            )
+        }
+
+        let repeats = [0, 8, 32, 128]
+        var samples: [Int: [(device: Double, encode: Double, census: Int, output: [Float])]] = [:]
+        var order = Array(repeats.indices)
+        // One discarded pass per arm, then rotated rounds; every arm is paired
+        // against the unarmed one INSIDE its round.
+        for value in repeats { _ = try visit(repeats: value) }
+        for _ in 0..<7 {
+            for step in order {
+                let value = repeats[step]
+                samples[value, default: []].append(try visit(repeats: value))
+            }
+            order = Array(order.dropFirst()) + [order[0]]
+        }
+        guard let unarmed = samples[0] else { return XCTFail("no unarmed arm") }
+        let stub = median(unarmed.map { $0.device })
+        let stubEncode = median(unarmed.map { $0.encode })
+        let dispatchesPerVisit = unarmed[0].census
+        print(
+            "\u{1F50E} [inkling2 dispatch] a windowed visit (this half, no mixture): "
+                + "\(dispatchesPerVisit) dispatch(es), "
+                + "\(String(format: "%.4f", stub)) ms of device and "
+                + "\(String(format: "%.4f", stubEncode)) ms of encode"
+        )
+        var inVisit: [Int: Double] = [:]
+        for value in repeats where value > 0 {
+            guard let arm = samples[value] else { continue }
+            // The seam issues exactly K dispatches and nothing else changes, so
+            // the census is an exact check that the injection did what it says.
+            XCTAssertEqual(
+                arm[0].census, dispatchesPerVisit + value,
+                "the census must track the injected repeats exactly"
+            )
+            let device = median(zip(arm, unarmed).map { ($0.device - $1.device) / Double(value) })
+            let encode = median(zip(arm, unarmed).map { ($0.encode - $1.encode) / Double(value) })
+            inVisit[value] = device
+            print(
+                "\u{1F50E} [inkling2 dispatch]   +\(value) inside the visit: "
+                    + "\(String(format: "%.3f", device * 1_000)) us of DEVICE and "
+                    + "\(String(format: "%.3f", encode * 1_000)) us of ENCODE a dispatch"
+            )
+            XCTAssertTrue(
+                arm[0].output.allSatisfy { $0.isFinite },
+                "+\(value): the visit went degenerate"
+            )
+        }
+        for value in repeats {
+            let trace = (samples[value] ?? []).map { String(format: "%.4f", $0.device) }
+            print("\u{1F50E} [inkling2 dispatch]   trace +\(value): " + trace.joined(separator: " "))
+        }
+
+        // (3b) Inertness, with the rows held still. The timing arms above ROLL
+        // one row each (which is what keeps the ring's allocation constant), so
+        // their answers differ for a reason that has nothing to do with the
+        // injection -- comparing them would have blamed the seam for the roll.
+        // Here every arm re-seeds the same rows, so the only variable is K.
+        func seededVisit(repeats: Int) throws -> [Float] {
+            metal.injectedDispatchRepeats = repeats
+            defer { metal.injectedDispatchRepeats = 0 }
+            state.reset()
+            for index in 0..<(config.slidingWindowSize - 1) {
+                _ = try state.append(key: row(index), value: row(index + 5_000))
+            }
+            return try metal.attentionHalf(
+                layer: layer, state: state,
+                queryInput: queryInput, keyInput: keyInput, valueInput: valueInput,
+                position: state.committedPositions, workspace: workspace,
+                foldsPostAttentionConvolution: true,
+                mlpFront: Inkling2MetalForward.Inkling2MLPFrontInputs(
+                    seed: seedVector, stack: [seedVector], message: nil, appendsSeed: true
+                )
+            )
+        }
+        let stillUnarmed = try seededVisit(repeats: 0)
+        XCTAssertTrue(
+            stillUnarmed.allSatisfy { $0.isFinite }, "the seeded visit is degenerate"
+        )
+        for value in [8, 128] {
+            let armed = try seededVisit(repeats: value)
+            XCTAssertEqual(armed.count, stillUnarmed.count, "+\(value): shape moved")
+            // Finiteness BEFORE the comparison: `Swift.max(0, .nan)` is 0, so a
+            // max-built worst case swallows a NaN and reports a clean run.
+            XCTAssertTrue(
+                armed.allSatisfy { $0.isFinite }, "+\(value): the visit went degenerate"
+            )
+            let drift = zip(armed, stillUnarmed).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertEqual(
+                drift, 0, "+\(value): an injected dispatch moved the answer"
+            )
+        }
+
+        // (4) The whole visit, through the shipped visit path WITH the mixture
+        // folded in: the dispatches the census counts here are what a position
+        // actually issues, which is the count a fusion would be removing from.
+        metal.injectedDispatchRepeats = 0
+        metal.countsDispatches = true
+        metal.resetDispatchCensus()
+        profile.reset()
+        harness.forward.reset()
+        _ = try harness.forward.forwardToken(token: 0, position: 0)
+        let positionDispatches = metal.dispatchCensus
+        metal.countsDispatches = false
+        let visits = max(profile.visits, 1)
+        let experts = profile.experts
+        print(
+            "\u{1F50E} [inkling2 dispatch] one position: \(positionDispatches) dispatch(es) over "
+                + "\(visits) visit(s) = "
+                + "\(String(format: "%.1f", Double(positionDispatches) / Double(visits))) "
+                + "a visit, \(experts) expert slice(s) inside them"
+        )
+        XCTAssertGreaterThan(experts, 0, "the mixture must ride this walk or the count is short")
+        XCTAssertGreaterThan(
+            Double(positionDispatches) / Double(visits), Double(dispatchesPerVisit),
+            "the mixture adds dispatches to the visit this case counted"
+        )
+
+        // What the numbers mean, in the units the route asked for.
+        let perVisit = Double(positionDispatches) / Double(visits)
+        let marginal = inVisit[128] ?? (inVisit[32] ?? 0)
+        let launchMs = perVisit * marginal
+        print(
+            "\u{1F50E} [inkling2 dispatch] at "
+                + "\(String(format: "%.3f", marginal * 1_000)) us a dispatch inside a visit, "
+                + "\(String(format: "%.1f", perVisit)) dispatches are "
+                + "\(String(format: "%.3f", launchMs)) ms of a visit, "
+                + "\(String(format: "%.2f", launchMs * 48)) ms of a 39.2 ms position "
+                + "(\(String(format: "%.1f", 100 * launchMs * 48 / 39.2))%), against a fed "
+                + "queue's \(String(format: "%.3f", fedDevice * 1_000)) us and a starved "
+                + "queue's \(String(format: "%.3f", starvedPer * 1_000)) us"
+        )
+        XCTAssertGreaterThan(marginal, 0, "an injected dispatch must cost something")
+    }
+
     // MARK: The cold/warm arena comparison
 
 
