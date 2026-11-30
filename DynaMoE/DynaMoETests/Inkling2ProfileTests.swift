@@ -452,6 +452,12 @@ final class Inkling2VisitProfileTests: XCTestCase {
         let profile = harness.metal.visitProfile
         XCTAssertFalse(harness.metal.recordsVisitTiming)
         XCTAssertEqual(profile.visits, 0)
+        // Slice 53's two measurement seams are inert in the same way: a walk
+        // that never arms them must not skip a piece or fan a KV head out.
+        XCTAssertNil(harness.metal.ablatesAttentionTailPiece)
+        XCTAssertFalse(harness.metal.groupsAttentionHeads)
+        XCTAssertEqual(Inkling2AttentionTailPiece.allCases.count, 6)
+        XCTAssertTrue(Inkling2AttentionTailPiece.allCases.contains(.mlpFront))
 
         // Arm one: off. A position runs and the table stays empty.
         _ = try harness.forward.forwardToken(token: 0, position: 0)
@@ -718,7 +724,370 @@ final class Inkling2VisitProfileTests: XCTestCase {
         XCTAssertGreaterThan(profile.wallNanoseconds, 0)
     }
 
+    // MARK: The attention tail, piece by piece
+
+    /// What the attention tail is made of, at the published geometry, at the
+    /// window and at the row count the journal's per-visit cut actually runs at.
+    ///
+    /// The profile bills `attentionTail` as ONE buffer window, and every slice
+    /// that quoted a per-visit cut quoted that number -- but that cut is taken at
+    /// positions 0...3, where a sliding visit attends over 1...4 rows. So the
+    /// attention kernel, the piece slices 51 and 52 were routed to speed up, is
+    /// almost absent from the figure the journal has been using, and what fills
+    /// it is the two output projections, the convolution and the folded MLP
+    /// front, none of which depend on the context at all.
+    ///
+    /// A piece's cost here is the difference between the unarmed arm and the arm
+    /// that leaves it out (`ablatesAttentionTailPiece`): the same command buffer,
+    /// the same commits, the same following stages, one dispatch group removed.
+    ///
+    /// The rows come from the visit's own ring rather than from a walk: the
+    /// factory is attached BEFORE the first append, so the seeded rows are
+    /// written straight into the Metal buffers the attention binds and no
+    /// staging copy is in the way. At the window the state ROLLS (one row in,
+    /// one out) so every arm sees the same 1,024 rows in the same allocation --
+    /// a reset there would allocate a fresh ring per arm and measure page
+    /// faults. At four rows a reset is cheap and exact.
+    ///
+    /// Three things this case reports beside the table, because the table alone
+    /// would be read as more than it is:
+    ///
+    /// 1. the attention kernel priced DIRECTLY, on the ring the visit holds, in
+    ///    both the per-head and the grouped form -- the ablation over-attributes
+    ///    a piece that shares a buffer with the rest (removing 25 MB of row
+    ///    traffic lets the following projections run out of a cache they would
+    ///    otherwise miss);
+    /// 2. the projections' COLD rate per form, over eight distinct layers, which
+    ///    is what a walk pays and what slice 42's isolated table was not;
+    /// 3. the kernels and buffers the ablation does not apply to.
+    ///
+    /// Opt-in (`touch /tmp/dynamoe_inkling2_tail_pieces`), `-O` only.
+    func testWhatEachPieceOfAnAttentionTailCostsOnThePublishedCheckpoint() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_tail_pieces"),
+            "opt-in: touch /tmp/dynamoe_inkling2_tail_pieces (the tail's piece table)"
+        )
+        let harness = try harness()
+        let config = harness.config
+        let metal = harness.metal
+        let workspace = harness.workspace
+        metal.recordsVisitTiming = true
+        let profile = metal.visitProfile
+
+        let kvWidth = config.swaNumKeyValueHeads * config.swaHeadDim
+        XCTAssertEqual(config.swaNumAttentionHeads % config.swaNumKeyValueHeads, 0)
+        let layer = 0
+        let state = harness.forward.states[try harness.forward.visitIndex(layer: layer, pass: 0)]
+        XCTAssertFalse(state.isFullAttention)
+        state.attachRingFactory(metal.fp32RingFactory)
+        func row(_ seed: Int) -> [Float] {
+            (0..<kvWidth).map { index in
+                let value = Float((index &* 31 &+ seed &* 17) % 251) - 125
+                return value / 125
+            }
+        }
+        // The K/V projections' inputs: this case prices the TAIL, so their values
+        // only have to be finite and of the right width.
+        let queryInput = (0..<config.hiddenSize).map { index in
+            Float((index &* 13 &+ 61) % 97) / 97 - 0.5
+        }
+        let keyInput = (0..<config.hiddenSize).map { index in
+            Float((index &* 7 &+ 62) % 89) / 89 - 0.5
+        }
+        let valueInput = (0..<config.hiddenSize).map { index in
+            Float((index &* 11 &+ 63) % 83) / 83 - 0.5
+        }
+        let seedVector = (0..<config.hiddenSize).map { index in
+            Float((index &* 5 &+ 71) % 79) / 79 - 0.5
+        }
+
+        var lastUnarmed: [Float] = []
+        var totals: [String: (full: Double, pieces: [String: Double], unarmed: [Float])] = [:]
+
+        /// One piece's worth of tail: the unarmed arm and every piece left out.
+        ///
+        /// `seedRows` is nil for the WINDOW context, and that is not a shortcut:
+        /// resetting the state there would make the ring factory allocate a
+        /// fresh pair of Metal buffers for every arm, and a fresh allocation is
+        /// fresh pages the GPU faults in -- 3x on one dispatch, which is the
+        /// defect slice 52's first table measured. A sliding state at the window
+        /// rolls instead: each call appends one row and drops one, so the row
+        /// count and the ring's address are the same on every arm.
+        func sweep(context: String, seedRows: Int?, warmUps: Int, rounds: Int) throws {
+            let pieces: [Inkling2AttentionTailPiece?] =
+                [nil] + Inkling2AttentionTailPiece.allCases.map { $0 }
+            var samples: [String: [Double]] = [:]
+            var rowsSeen: Set<Int> = []
+            func seed() throws {
+                state.reset()
+                for index in 0..<(seedRows ?? 0) {
+                    _ = try state.append(key: row(index), value: row(index + 5_000))
+                }
+            }
+            if seedRows == nil {
+                state.reset()
+                for index in 0..<(config.slidingWindowSize - 1) {
+                    _ = try state.append(key: row(index), value: row(index + 5_000))
+                }
+            }
+            func run(_ piece: Inkling2AttentionTailPiece?) throws -> ([Float], Double) {
+                if seedRows != nil { try seed() }
+                metal.ablatesAttentionTailPiece = piece
+                profile.reset()
+                // The SHIPPING tail: the post-attention convolution and the MLP
+                // front ride this buffer, so they are in the window the profile
+                // bills and must be in the arms.
+                let output = try metal.attentionHalf(
+                    layer: layer, state: state, queryInput: queryInput,
+                    keyInput: keyInput, valueInput: valueInput,
+                    position: state.committedPositions, workspace: workspace,
+                    foldsPostAttentionConvolution: true,
+                    mlpFront: Inkling2MetalForward.Inkling2MLPFrontInputs(
+                        seed: seedVector, stack: [seedVector],
+                        message: nil, appendsSeed: true
+                    ),
+                    profile: profile
+                )
+                let device = Double(profile.timing(.attentionTail).deviceNanoseconds) / 1_000_000
+                return (output, device)
+            }
+            // A discarded run first: the GPU ramps its clock over the first tens
+            // of milliseconds of sub-millisecond dispatches, which once made a
+            // one-shot table read 3x high (slice 52).
+            for _ in 0..<warmUps { _ = try run(nil) }
+            // The arm order rotates every round, so drift cannot land on one piece.
+            var order = Array(pieces.indices)
+            for round in 0..<rounds {
+                for step in order {
+                    let piece = pieces[step]
+                    let (output, device) = try run(piece)
+                    rowsSeen.insert(state.rowCount)
+                    samples[piece?.rawValue ?? "full", default: []].append(device)
+                    if piece == nil {
+                        XCTAssertFalse(output.isEmpty, "\(context): the unarmed arm produced no output")
+                        XCTAssertTrue(
+                            output.allSatisfy { $0.isFinite },
+                            "\(context): the unarmed arm is degenerate"
+                        )
+                        if round == rounds - 1 { lastUnarmed = output }
+                    }
+                }
+                order = Array(order.dropFirst()) + [order[0]]
+            }
+            metal.ablatesAttentionTailPiece = nil
+            XCTAssertEqual(rowsSeen.count, 1, "\(context): the row count moved between arms: \(rowsSeen)")
+            // PAIRED differences, then the median of them. The arms are
+            // interleaved inside a round, so a drift that moves the whole round
+            // -- the GPU's clock over the first tens of milliseconds, which is
+            // why the trace decays -- cancels inside each difference and the
+            // difference itself is what gets summarised. Summarising the arms
+            // first and subtracting afterwards is what made slice 52's first
+            // table read 3x high.
+            func median(_ values: [Double]) -> Double {
+                let sorted = values.sorted()
+                guard !sorted.isEmpty else { return 0 }
+                return sorted.count % 2 == 1
+                    ? sorted[sorted.count / 2]
+                    : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+            }
+            let fullSamples = samples["full"] ?? []
+            let full = median(fullSamples)
+            print(
+                "🔎 [inkling2 tail] \(context): \(rowsSeen.first ?? 0) rows, "
+                    + "\(String(format: "%.3f", full)) ms of tail device over \(rounds) rounds"
+            )
+            var sum = 0.0
+            var measured: [String: Double] = [:]
+            for piece in Inkling2AttentionTailPiece.allCases {
+                let ablated = samples[piece.rawValue] ?? fullSamples
+                let deltas = zip(fullSamples, ablated).map { $0 - $1 }
+                let cost = median(deltas)
+                measured[piece.rawValue] = cost
+                sum += cost
+                let spread = (deltas.max() ?? 0) - (deltas.min() ?? 0)
+                print(
+                    "🔎 [inkling2 tail]   \(piece.rawValue): "
+                        + "\(String(format: "%.3f", cost)) ms "
+                        + "(\(String(format: "%.1f", full > 0 ? 100 * cost / full : 0))%, "
+                        + "paired spread \(String(format: "%.3f", spread)))"
+                )
+            }
+            print(
+                "🔎 [inkling2 tail]   pieces sum \(String(format: "%.3f", sum)) of "
+                    + "\(String(format: "%.3f", full)) ms"
+            )
+            for piece in [nil] + Inkling2AttentionTailPiece.allCases.map({ Optional($0) }) {
+                let name = piece?.rawValue ?? "full"
+                let trace = (samples[name] ?? []).map { String(format: "%.3f", $0) }
+                print("🔎 [inkling2 tail]   trace \(name): " + trace.joined(separator: " "))
+            }
+            XCTAssertGreaterThan(full, 0, "\(context): the tail billed no device time")
+            totals[context] = (full: full, pieces: measured, unarmed: lastUnarmed)
+        }
+
+        /// The attention kernel priced DIRECTLY, in place, on the rows this
+        /// visit's own ring holds.
+        ///
+        /// The ablation above prices it inside a buffer that also holds the
+        /// front, so a difference there is the kernel PLUS whatever its 25 MB of
+        /// row traffic evicted. This asks the dispatch itself, which is the
+        /// number the walk's stage total is in.
+        func directAttention(grouped: Bool = false) throws -> Double {
+            metal.groupsAttentionHeads = grouped
+            defer { metal.groupsAttentionHeads = false }
+            var best = Double.greatestFiniteMagnitude
+            for round in 0..<4 {
+                guard let buffer = metal.queue.makeCommandBuffer(),
+                      let encoder = buffer.makeComputeCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("could not make a command buffer")
+                }
+                let arena = Inkling2ScalarArena(device: metal.device)
+                defer { arena.clear() }
+                // A dispatch that THROWS must still end its encoder: Metal
+                // asserts on release, and that assertion is a process abort
+                // rather than an error a caller can read.
+                do {
+                    try metal.attention(
+                        encoder: encoder, workspace: workspace, state: state,
+                        rows: state.rowCount, ring: state.fp32Ring, ringMapping: nil,
+                        position: state.committedPositions - 1,
+                        relative: workspace.relativeStates, bank: workspace.bank,
+                        sink: workspace.sinkLogits, output: workspace.attentionOutput,
+                        arena: arena
+                    )
+                } catch {
+                    encoder.endEncoding()
+                    throw error
+                }
+                encoder.endEncoding()
+                buffer.commit()
+                buffer.waitUntilCompleted()
+                if let error = buffer.error { throw error }
+                let gpu = (buffer.gpuEndTime - buffer.gpuStartTime) * 1_000
+                if round > 0 { best = min(best, gpu) }
+            }
+            return best
+        }
+
+        try sweep(context: "window", seedRows: nil, warmUps: 40, rounds: 7)
+        // In place, on the visit's own ring, in both forms. The ring is the
+        // live one and the rows were just written, so this is the traffic a real
+        // position's visit pays rather than a resident fixture.
+        var windowDirect = Double.greatestFiniteMagnitude
+        var windowGrouped = Double.greatestFiniteMagnitude
+        for round in 0..<5 {
+            let plain = try directAttention()
+            let grouped = try directAttention(grouped: true)
+            if round > 0 {
+                windowDirect = min(windowDirect, plain)
+                windowGrouped = min(windowGrouped, grouped)
+            }
+        }
+        print(
+            "🔎 [inkling2 tail] the kernel alone at the window's \(state.rowCount) rows, "
+                + "on the ring the visit holds: per-head "
+                + "\(String(format: "%.3f", windowDirect)) ms, grouped "
+                + "\(String(format: "%.3f", windowGrouped)) ms "
+                + "(\(String(format: "%.2fx", windowDirect / max(windowGrouped, 1e-9))))"
+        )
+        // The seam is a WIRING, not just a kernel: the bind indices shift by one
+        // for the grouped form. So the two forms are compared in place, on the
+        // ring, and the answer must be the same arithmetic -- the ablation
+        // cannot see a wrong bind because a wrong bind is a plausible number.
+        let attentionWidth = config.swaNumAttentionHeads * config.swaHeadDim
+        _ = try directAttention()
+        let perHeadOutput = metal.readBack(workspace.attentionOutput, count: attentionWidth)
+        _ = try directAttention(grouped: true)
+        let groupedOutput = metal.readBack(workspace.attentionOutput, count: attentionWidth)
+        XCTAssertEqual(
+            groupedOutput, perHeadOutput,
+            "the grouped KV fan-out must produce the per-head kernel's answer exactly"
+        )
+        try sweep(context: "4 rows", seedRows: 3, warmUps: 60, rounds: 7)
+        let shortDirect = try directAttention()
+        let shortGrouped = try directAttention(grouped: true)
+        print(
+            "🔎 [inkling2 tail] the kernel alone at \(state.rowCount) rows: per-head "
+                + "\(String(format: "%.3f", shortDirect)) ms, grouped "
+                + "\(String(format: "%.3f", shortGrouped)) ms "
+                + "(\(String(format: "%.2fx", shortDirect / max(shortGrouped, 1e-9))))"
+        )
+
+        // The projections' COLD rate, per form, which the in-place table above
+        // cannot separate from the cache it is measured in.
+        //
+        // Slice 42's isolated table put these same shapes at 780-810 GB/s for
+        // `wideGrid`, and in place they read 14.2 MB in ~0.1 ms, i.e. 130. The
+        // difference is not a contradiction: that table took the BEST of three
+        // rounds on one weight, so it measured L2. A walk reads each layer's
+        // weight once per position and 24 layers apart, so the number that
+        // matters is the cold one -- and it is what decides whether the form the
+        // rule picks is the form a cold read wants.
+        let shapes: [(String, Inkling2TensorRole, Int, Int)] = [
+            ("attn.wq_du", .attnWqDu, config.swaNumAttentionHeads * config.swaHeadDim, config.hiddenSize),
+            ("attn.wk_dv", .attnWkDv, config.swaNumKeyValueHeads * config.swaHeadDim, config.hiddenSize),
+            ("attn.gate_attn", .attnGate, config.swaNumAttentionHeads * config.swaHeadDim, config.hiddenSize),
+            ("attn.wo_ud", .attnWoUd, config.hiddenSize, config.swaNumAttentionHeads * config.swaHeadDim),
+            ("router.weight", .routerWeight, config.numRoutedExperts, config.hiddenSize)
+        ]
+        let coldLayers = [0, 1, 2, 3, 4, 5, 7, 8]
+        for (name, role, rows, columns) in shapes {
+            var line = "🔎 [inkling2 cold] \(name) \(rows)x\(columns):"
+            let bytes = Double(rows) * Double(columns) * 2
+            for form in Inkling2MetalForward.GemvForm.allCases where form != .blockEight {
+                metal.gemvFormOverride = form
+                var samples: [Double] = []
+                for layer in coldLayers {
+                    guard let buffer = metal.queue.makeCommandBuffer(),
+                          let encoder = buffer.makeComputeCommandEncoder() else {
+                        throw Inkling2ForwardError.unsupported("could not make a command buffer")
+                    }
+                    let arena = Inkling2ScalarArena(device: metal.device)
+                    defer { arena.clear() }
+                    try metal.gemm(
+                        encoder: encoder, role: role, layer: layer,
+                        input: workspace.attentionInput, inputOffset: 0,
+                        output: workspace.gate, outputOffset: 0,
+                        rows: rows, columns: columns, arena: arena
+                    )
+                    encoder.endEncoding()
+                    buffer.commit()
+                    buffer.waitUntilCompleted()
+                    if let error = buffer.error { throw error }
+                    samples.append((buffer.gpuEndTime - buffer.gpuStartTime) * 1_000)
+                }
+                samples.sort()
+                let median = samples[samples.count / 2]
+                line += " \(form.rawValue) \(String(format: "%.3f", median)) ms "
+                    + "(\(String(format: "%.0f", bytes / median / 1e6)) GB/s)"
+            }
+            metal.gemvFormOverride = nil
+            print(line)
+        }
+
+        // The finding this case exists for: the pieces that do not depend on the
+        // context are most of the tail at four rows, and the attention kernel is
+        // a fraction of it at the window.
+        guard let window = totals["window"], let short = totals["4 rows"] else {
+            return XCTFail("both contexts must be measured")
+        }
+        print(
+            "🔎 [inkling2 tail] 4 rows \(String(format: "%.3f", short.full)) ms against "
+                + "the window's \(String(format: "%.3f", window.full)) ms"
+        )
+        let windowAttention = window.pieces["attention"] ?? 0
+        let shortAttention = short.pieces["attention"] ?? 0
+        print(
+            "🔎 [inkling2 tail] attention piece \(String(format: "%.3f", windowAttention)) ms at the "
+                + "window against \(String(format: "%.3f", shortAttention)) ms at four rows"
+        )
+        // The attention is the ONLY piece that may grow with the row count, so a
+        // window visit must not spend less on it than a four-row one.
+        XCTAssertGreaterThanOrEqual(windowAttention * 1.05, shortAttention)
+    }
+
     // MARK: The cold/warm arena comparison
+
 
 
     /// Does a bounded resident expert set pay on the published checkpoint?
