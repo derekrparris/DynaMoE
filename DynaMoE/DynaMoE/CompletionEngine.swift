@@ -1086,6 +1086,35 @@ public final class CompletionEngine: @unchecked Sendable {
                     )
                 }
             }
+            // The position loop (slice 49): one commit for a whole position
+            // instead of one per visit, which the executor can do because it
+            // holds the cross-visit state on the device. `foldsPositionSchedule`
+            // is the executor's own seam, so an A/B can hold it still in one
+            // build; when it is off the turn walks per visit exactly as before.
+            var inklingPositionRunner: Inkling2CPUForward.PositionRunner?
+            if let half = deviceHalfForTurn {
+                if (try? half.executor.canRunPositionSchedule()) == true {
+                    inklingPositionRunner = { position, embedding in
+                        try half.executor.runPosition(
+                            embedding, position: position, workspace: half.workspace
+                        )
+                    }
+                } else {
+                    // A model whose arena is not whole-set keeps the per-visit
+                    // walk: the loop cannot address an expert the arena does not
+                    // hold, and the walk answers the same numbers more slowly.
+                    DiagLog.info(
+                        "inkling2.position",
+                        "per-visit walk: this model has no complete fixed-map expert arena"
+                    )
+                }
+            }
+            // A host turn that follows a device one writes the device-owned
+            // convolution histories back first: the loop keeps its own rotation
+            // while it runs and the host's rows are a mirror it has moved past.
+            if deviceHalfForTurn == nil, let deviceHalf {
+                deviceHalf.executor.syncHistoriesToHost()
+            }
             // The unembedding rides with the visit runner: it is 922 MB of BF16
             // read once per token, which the GPU does at its own request rate
             // and the host does through a decode. Installed and cleared with the
@@ -1154,10 +1183,12 @@ public final class CompletionEngine: @unchecked Sendable {
                 }
                 engineSelf.turnDidBegin(myGenerationId)
                 forward.visitRunner = inklingVisitRunner
+                forward.positionRunner = inklingPositionRunner
                 forward.headRunner = inklingHeadRunner
                 if let executor = deviceHalfForTurn?.executor { executor.visitProfile.reset() }
                 defer {
                     forward.visitRunner = nil
+                    forward.positionRunner = nil
                     forward.headRunner = nil
                     if inklingProfileRequested, let executor = deviceHalfForTurn?.executor,
                        executor.visitProfile.visits > 0 {

@@ -5200,6 +5200,459 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         withExtendedLifetime(engine) {}
     }
 
+    // MARK: One position on one commit (slice 49)
+
+    /// The convolution-history mirror is the host's `pushConvolution`, written
+    /// as a rotation instead of a shift.
+    ///
+    /// The host drops the oldest row with `removeFirst`; the mirror overwrites
+    /// it in place at `next % depth` and reads its oldest at `next - count`. A
+    /// mirror that only ever wrote row 0 would agree for the first `depth`
+    /// pushes and diverge silently afterwards, so this fixture pushes FIVE at a
+    /// depth of three -- two wraps -- and reads every row back both the way the
+    /// kernel binds it (base + row) and the way a host turn needs it
+    /// (`syncHistoryToHost`).
+    func testTheDeviceHistoryMirrorRotatesLikeTheHostPush() throws {
+        let (device, _, queue) = try environment()
+        let config = try Inkling2Config.decode(jsonData: Data(Inkling2ConfigTests.smallJSON.utf8))
+        let depth = max(1, config.convKernelSize - 1)
+        XCTAssertEqual(depth, 3, "the fixture's history depth")
+        let widths = [
+            config.numKeyValueHeads * config.headDim,
+            config.numKeyValueHeads * config.headDim,
+            config.hiddenSize,
+            config.hiddenSize,
+        ]
+        let mirror = try Inkling2DevicePositionState(device: device, config: config, visitCount: 1)
+        let pushed = Inkling2VisitState(
+            isFullAttention: true, window: 8, stateWidths: widths, historyDepth: depth
+        )
+        let writtenBack = Inkling2VisitState(
+            isFullAttention: true, window: 8, stateWidths: widths, historyDepth: depth
+        )
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+        for round in 0..<5 {
+            for index in widths.indices {
+                let row = values(widths[index], seed: round &* 7 &+ index &* 3 &+ 1)
+                pushed.pushConvolution(index, value: row)
+                writtenBack.pushConvolution(index, value: row)
+                let source = try buffer(device, row)
+                let write = mirror.historyWriteRow(visit: 0, index: index)
+                blit.copy(
+                    from: source, sourceOffset: 0,
+                    to: mirror.historyMirrors[0][index],
+                    destinationOffset: write * widths[index] * MemoryLayout<Float>.stride,
+                    size: widths[index] * MemoryLayout<Float>.stride
+                )
+                mirror.noteDevicePush(visit: 0, index: index)
+            }
+        }
+        blit.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        if let error = commandBuffer.error { throw error }
+
+        for index in widths.indices {
+            let rows = mirror.historyRows(visit: 0, index: index)
+            let base = mirror.historyBase(visit: 0, index: index)
+            XCTAssertEqual(rows, pushed.history(index).count, "history \(index)'s row count")
+            XCTAssertEqual(rows, depth, "history \(index) is at its depth after five pushes")
+            let pointer = mirror.historyMirrors[0][index].contents()
+                .bindMemory(to: Float.self, capacity: depth * widths[index])
+            for row in 0..<rows {
+                let slot = (base + row) % depth
+                let actual = Array(UnsafeBufferPointer(
+                    start: pointer + slot * widths[index], count: widths[index]
+                ))
+                XCTAssertEqual(
+                    actual, pushed.history(index)[row],
+                    "history \(index) row \(row) at slot \(slot)"
+                )
+            }
+        }
+        mirror.syncHistoryToHost(visit: 0, state: writtenBack)
+        for index in widths.indices {
+            XCTAssertEqual(
+                writtenBack.history(index), pushed.history(index),
+                "history \(index) after the write-back"
+            )
+        }
+    }
+
+    /// The position loop's stack, as the schedule moves it: the boundary
+    /// append, the snapshot, and the restore every pass restarts from.
+    ///
+    /// The counts are host integers and the rows are device buffers, so a
+    /// restore that blitted the wrong row count would leave the NEXT read
+    /// attending over the previous pass's stack.
+    func testThePositionStackSnapshotRestoresItsRows() throws {
+        let (device, _, queue) = try environment()
+        let config = try Inkling2Config.decode(jsonData: Data(Inkling2ConfigTests.smallJSON.utf8))
+        let state = try Inkling2DevicePositionState(device: device, config: config, visitCount: 1)
+        let width = config.hiddenSize
+        let rowBytes = width * MemoryLayout<Float>.stride
+        var host: [[Float]] = []
+        var snapshot: [[Float]] = []
+        let rows = (0..<6).map { values(width, seed: $0 &* 11 &+ 1) }
+
+        func append(_ row: [Float]) throws {
+            let source = try buffer(device, row)
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+            blit.copy(
+                from: source, sourceOffset: 0, to: state.blocks,
+                destinationOffset: state.blocksCount * rowBytes, size: rowBytes
+            )
+            blit.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            host.append(row)
+            state.noteAppend()
+        }
+
+        func takeSnapshot() throws {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+            let count = state.blocksCount
+            blit.copy(
+                from: state.blocks, sourceOffset: 0, to: state.snapshotBlocks,
+                destinationOffset: 0, size: count * rowBytes
+            )
+            blit.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            snapshot = host
+            state.noteSnapshot()
+        }
+
+        func restart() throws {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+            let count = state.snapshotCount
+            blit.copy(
+                from: state.snapshotBlocks, sourceOffset: 0, to: state.blocks,
+                destinationOffset: 0, size: count * rowBytes
+            )
+            blit.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            host = snapshot
+            state.restoreSnapshot()
+        }
+
+        state.beginPosition()
+        try append(rows[0])
+        try takeSnapshot()
+        try append(rows[1])
+        try restart()
+        XCTAssertEqual(state.blocksCount, snapshot.count)
+        try append(rows[2])
+        try append(rows[3])
+        try restart()
+        try append(rows[4])
+
+        XCTAssertEqual(state.blocksCount, host.count, "the count")
+        let pointer = state.blocks.contents().bindMemory(to: Float.self, capacity: host.count * width)
+        for row in host.indices {
+            let actual = Array(UnsafeBufferPointer(start: pointer + row * width, count: width))
+            XCTAssertEqual(actual, host[row], "row \(row)")
+        }
+        XCTAssertEqual(host, [rows[0], rows[4]], "the restores kept the pre-loop row only")
+    }
+
+    /// What a visit's blit step costs on the device.
+    ///
+    /// A position loop has to move five small regions between two visits'
+    /// dispatches -- four convolution-history pushes and the mixture
+    /// accumulator's clear -- and none of them is a copy the host could make
+    /// instead (the values are the previous visit's GPU output). This prices
+    /// them the way the port prices every seam: the same 48 visits of the same
+    /// trivial dispatch, with and without the blit encoder in front of each, in
+    /// one process and one build.
+    func testWhatAVisitsBlitStepCostsOnTheDevice() throws {
+        let (device, library, queue) = try environment()
+        let pipeline = try XCTUnwrap(
+            try device.makeComputePipelineState(
+                function: XCTUnwrap(library.makeFunction(name: "vector_add_f32"))
+            )
+        )
+        let width = 1_024
+        let bytes = width * MemoryLayout<Float>.stride
+        let a = try buffer(device, values(width, seed: 1))
+        let b = try buffer(device, values(width, seed: 2))
+        let out = try buffer(device, [Float](repeating: 0, count: width))
+        let source = try buffer(device, values(width, seed: 3))
+        let mirrors = try (0..<5).map { _ in
+            try XCTUnwrap(device.makeBuffer(length: 4 * bytes, options: .storageModeShared))
+        }
+        let visits = 48
+
+        func encode(withBlits: Bool) throws -> (cpu: Double, gpu: Double) {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            for visit in 0..<visits {
+                if withBlits {
+                    let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+                    for (index, mirror) in mirrors.enumerated() {
+                        blit.copy(
+                            from: source, sourceOffset: 0, to: mirror,
+                            destinationOffset: ((visit + index) % 4) * bytes, size: bytes
+                        )
+                    }
+                    blit.endEncoding()
+                }
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                encoder.setComputePipelineState(pipeline)
+                encoder.setBuffer(a, offset: 0, index: 0)
+                encoder.setBuffer(b, offset: 0, index: 1)
+                encoder.setBuffer(out, offset: 0, index: 2)
+                var count = UInt32(width)
+                encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 3)
+                encoder.dispatchThreads(
+                    MTLSize(width: width, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                )
+                encoder.endEncoding()
+            }
+            let began = DispatchTime.now().uptimeNanoseconds
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            let drained = DispatchTime.now().uptimeNanoseconds
+            return (
+                Double(drained - began) / 1e6,
+                (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1_000
+            )
+        }
+
+        var plain: [(cpu: Double, gpu: Double)] = []
+        var blitted: [(cpu: Double, gpu: Double)] = []
+        for round in 0..<6 {
+            if round % 2 == 0 {
+                plain.append(try encode(withBlits: false))
+                blitted.append(try encode(withBlits: true))
+            } else {
+                blitted.append(try encode(withBlits: true))
+                plain.append(try encode(withBlits: false))
+            }
+        }
+        func mean(
+            _ samples: [(cpu: Double, gpu: Double)],
+            _ key: ((cpu: Double, gpu: Double)) -> Double
+        ) -> Double {
+            let measured = Array(samples.dropFirst())
+            return measured.map(key).reduce(0, +) / Double(measured.count)
+        }
+        let plainGpu = mean(plain, \.gpu)
+        let blittedGpu = mean(blitted, \.gpu)
+        let plainCpu = mean(plain, \.cpu)
+        let blittedCpu = mean(blitted, \.cpu)
+        print(String(
+            format: "\u{1F50E} [inkling2 blit] %d visits of one dispatch: gpu %.3f -> %.3f ms "
+                + "(%.3f us a visit, %.1f us a blit), wall %.3f -> %.3f (%.3f us a visit)",
+            visits, plainGpu, blittedGpu,
+            (blittedGpu - plainGpu) * 1_000 / Double(visits),
+            (blittedGpu - plainGpu) * 1_000 / Double(visits) / Double(mirrors.count),
+            plainCpu, blittedCpu, (blittedCpu - plainCpu) * 1_000 / Double(visits)
+        ))
+        // The direction is the assertion: a blit step that cost nothing would
+        // mean the loop's five copies are free, and the slice's accounting says
+        // they are not.
+        XCTAssertGreaterThan(
+            blittedGpu, plainGpu,
+            "the blit step must cost device time, or it is not what the loop pays"
+        )
+    }
+
+    /// One position on ONE commit is the per-visit walk, visit by visit.
+    ///
+    /// Three arms, each its own forward and executor over the same shards: the
+    /// per-visit walk (what ships before this slice, and what the parity case
+    /// has always compared), the position loop committing per visit (so every
+    /// visit's output is read back and the state plumbing is checked on its
+    /// own), and the shipping loop (one commit, nothing read back per visit).
+    ///
+    /// The last two must agree BIT for bit, because a commit boundary is not
+    /// arithmetic; the loop against the walk is held to the parity case's own
+    /// 1e-3 bar. Opt-in for a second position:
+    /// `touch /tmp/dynamoe_inkling2_position_parity`.
+    func testAPositionOnOneCommitMatchesTheVisitsWalk() throws {
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let prompt = try Inkling2Prompt().render(
+            turns: [
+                .system("You are a helpful assistant."),
+                .user([.text("Name the capital of France, then the capital of Japan.")])
+            ],
+            effort: 0, tools: []
+        )
+        let promptIds = try tokenizer.encode(text: prompt).map { Int($0) }
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let (device, library, queue) = try environment()
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+
+        func makeArm() throws -> (
+            forward: Inkling2CPUForward, metal: Inkling2MetalForward,
+            workspace: Inkling2DeviceWorkspace
+        ) {
+            let forward = try Inkling2CPUForward(config: config, weights: source)
+            let weights = Inkling2DeviceWeights(
+                config: config, catalog: catalog, shardBuffers: shardBuffers,
+                fileOrigins: InferenceEngine.shardFileOrigins(
+                    original: rawSummary, segmented: summary
+                )
+            )
+            let metal = try Inkling2MetalForward(
+                device: device, library: library, queue: queue,
+                weights: weights, host: forward
+            )
+            let workspace = try Inkling2DeviceWorkspace(
+                device: device, config: config, stagedPositions: 2_048
+            )
+            let line = try inkling2InstallExpertArenas(
+                executor: metal, weights: weights, summary: summary, snapshot: snapshot,
+                config: config, catalog: catalog, positions: 2_048
+            )
+            XCTAssertFalse(line.contains("no arena"), line)
+            return (forward, metal, workspace)
+        }
+
+        func worst(_ actual: [Float], _ expected: [Float]) -> Float {
+            guard actual.count == expected.count, !actual.isEmpty else { return .infinity }
+            var scale: Float = 0
+            var maximum: Float = 0
+            for index in 0..<actual.count {
+                scale = max(scale, abs(expected[index]))
+                maximum = max(maximum, abs(actual[index] - expected[index]))
+            }
+            return scale > 0 ? maximum / scale : maximum
+        }
+
+        let extended = FileManager.default.fileExists(
+            atPath: "/tmp/dynamoe_inkling2_position_parity"
+        )
+        let positions = min(extended ? 2 : 1, promptIds.count)
+        for position in 0..<positions {
+            // A: the per-visit walk.
+            var walkLogits: [Float] = []
+            var walkVisits: [Int: [Float]] = [:]
+            do {
+                let arm = try makeArm()
+                defer { arm.metal.removeExpertArena() }
+                arm.forward.visitRunner = { layer, pass, hidden, blockStates, messages, visitPosition in
+                    let (output, queries) = try arm.metal.runVisit(
+                        layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
+                        messages: messages, position: visitPosition, workspace: arm.workspace
+                    )
+                    if let index = try? arm.forward.visitIndex(layer: layer, pass: pass) {
+                        walkVisits[index] = output
+                    }
+                    return (output, queries)
+                }
+                arm.forward.headRunner = {
+                    try arm.metal.headLogits(hidden: $0, workspace: arm.workspace)
+                }
+                walkLogits = try arm.forward.forwardToken(
+                    token: UInt32(promptIds[position]), position: position
+                )
+            }
+
+            // B: the loop, committing per visit so each output is readable.
+            var loopLogitsPerVisit: [Float] = []
+            var loopVisits: [Int: [Float]] = [:]
+            do {
+                let arm = try makeArm()
+                defer { arm.metal.removeExpertArena() }
+                arm.metal.positionCommitEveryVisit = true
+                arm.forward.positionRunner = { visitPosition, embedding in
+                    try arm.metal.runPosition(
+                        embedding, position: visitPosition, workspace: arm.workspace
+                    )
+                }
+                arm.forward.headRunner = {
+                    try arm.metal.headLogits(hidden: $0, workspace: arm.workspace)
+                }
+                loopLogitsPerVisit = try arm.forward.forwardToken(
+                    token: UInt32(promptIds[position]), position: position
+                )
+                loopVisits = arm.metal.positionVisitOutputs
+            }
+
+            // C: the shipping loop, one commit and nothing read back per visit.
+            var loopLogits: [Float] = []
+            do {
+                let arm = try makeArm()
+                defer { arm.metal.removeExpertArena() }
+                arm.forward.positionRunner = { visitPosition, embedding in
+                    try arm.metal.runPosition(
+                        embedding, position: visitPosition, workspace: arm.workspace
+                    )
+                }
+                arm.forward.headRunner = {
+                    try arm.metal.headLogits(hidden: $0, workspace: arm.workspace)
+                }
+                loopLogits = try arm.forward.forwardToken(
+                    token: UInt32(promptIds[position]), position: position
+                )
+                XCTAssertEqual(
+                    arm.metal.positionVisitOutputs.count, 0,
+                    "the shipping loop reads nothing back per visit"
+                )
+            }
+
+            XCTAssertEqual(loopLogits, loopLogitsPerVisit, "a commit boundary is not arithmetic")
+            var worstVisit: (index: Int, relative: Float) = (-1, 0)
+            for (index, expected) in walkVisits {
+                guard let actual = loopVisits[index] else {
+                    XCTFail("visit \(index) missing from the position loop")
+                    continue
+                }
+                let error = worst(actual, expected)
+                if error > worstVisit.relative { worstVisit = (index, error) }
+                print(String(
+                    format: "\u{1F50E} [inkling2 position] visit %2d: rel %.3e", index, error
+                ))
+            }
+            XCTAssertEqual(loopVisits.count, walkVisits.count, "every visit on both sides")
+            print(String(
+                format: "\u{1F50E} [inkling2 position] %d: logits rel %.3e (per-visit commits %.3e), "
+                    + "worst visit %d at %.3e",
+                position, worst(loopLogits, walkLogits), worst(loopLogitsPerVisit, walkLogits),
+                worstVisit.index, worstVisit.relative
+            ))
+            XCTAssertLessThanOrEqual(
+                worst(loopLogits, walkLogits), 1e-3,
+                "position \(position)'s logits against the per-visit walk"
+            )
+            XCTAssertLessThanOrEqual(
+                worstVisit.relative, 1e-3,
+                "visit \(worstVisit.index) at position \(position)"
+            )
+        }
+        withExtendedLifetime(engine) {}
+    }
+
     /// One shard's zero-copy Metal buffer, or nil when the segment cannot be
     /// mapped.
     private func deviceBuffer(_ shard: ShardMetadata, _ pointer: UnsafeMutableRawPointer) -> MTLBuffer? {
@@ -6660,6 +7113,17 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
         defer { executor.foldsMixtureIntoAttentionHalf = true }
 
+        // Slice 49's in-place arm: whether a position's whole schedule rides ONE
+        // command buffer. "perVisit" is the pre-slice path exactly -- a commit
+        // and a wait for every visit -- so the delta IS the loop.
+        let positionArm = "/tmp/dynamoe_inkling2_position_form"
+        var foldsPosition = true
+        if let raw = try? String(contentsOfFile: positionArm, encoding: .utf8),
+           raw.trimmingCharacters(in: .whitespacesAndNewlines) == "perVisit" {
+            foldsPosition = false
+            print("\u{1F50E} [inkling2 where] position arm: perVisit from \(positionArm)")
+        }
+
         // Slice 36: the routing the walk actually asks the arenas for, recorded
         // so the eviction policy can be priced on it offline. Armed separately
         // from the profile because a policy needs the WHOLE walk's routing and
@@ -6679,6 +7143,15 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
                 messages: messages, position: position, workspace: workspace
             )
+        }
+        if foldsPosition {
+            forward.positionRunner = { position, embedding in
+                executor.recordsVisitTiming = position >= profiledFrom
+                return try executor.runPosition(
+                    embedding, position: position, workspace: workspace,
+                    profile: position >= profiledFrom ? executor.visitProfile : nil
+                )
+            }
         }
         forward.headRunner = { hidden in
             try executor.headLogits(hidden: hidden, workspace: workspace)
@@ -6843,12 +7316,31 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         )
         // The share the profile can see: the attention kernel is one piece of
         // `attentionTail`, so a visit's tail must be at least it.
-        let tail = executor.visitProfile.timing(.attentionTail).wallNanoseconds
-        XCTAssertGreaterThan(
-            Double(tail) / Double(max(1, executor.visitProfile.visits)) / 1_000_000,
-            splitPosition / Double(forward.sequence.visits.count) / 2,
-            "the profile's attention tail must be at least the attention kernel it bills"
-        )
+        // A folded position bills the whole schedule, not a visit's tail: the
+        // comparison is only meaningful on the per-visit arm, and the loop's own
+        // line is printed instead.
+        if !foldsPosition {
+            let tail = executor.visitProfile.timing(.attentionTail).wallNanoseconds
+            XCTAssertGreaterThan(
+                Double(tail) / Double(max(1, executor.visitProfile.visits)) / 1_000_000,
+                splitPosition / Double(forward.sequence.visits.count) / 2,
+                "the profile's attention tail must be at least the attention kernel it bills"
+            )
+        } else {
+            let schedule = executor.visitProfile.timing(.positionSchedule)
+            XCTAssertGreaterThan(
+                schedule.commits, 0, "the position loop commits at least one segment a position"
+            )
+            print(String(
+                format: "\u{1F50E} [inkling2 where] position schedule: %d commit(s) over %d visit(s), "
+                    + "%.3f ms a visit (encode %.3f, drain %.3f of which device %.3f)",
+                schedule.commits, executor.visitProfile.visits,
+                Double(schedule.wallNanoseconds) / Double(max(1, executor.visitProfile.visits)) / 1_000_000,
+                Double(schedule.encodeNanoseconds) / 1_000_000,
+                Double(schedule.drainNanoseconds) / 1_000_000,
+                Double(schedule.deviceNanoseconds) / 1_000_000
+            ))
+        }
     }
 
     // MARK: What the attention family is made of
