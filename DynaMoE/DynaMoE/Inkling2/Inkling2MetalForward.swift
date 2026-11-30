@@ -930,6 +930,34 @@ nonisolated public final class Inkling2MetalForward {
     /// did not score would leave a stale partial behind.
     public var groupsAttentionHeads = false
 
+    /// Runs a split's row loop four rows at a time (slice 54), instead of one
+    /// row per pass around a dependency the arithmetic does not have.
+    ///
+    /// At the published window a visit is 24 heads x 32 splits = 768
+    /// threadgroups of ONE warp, 32 rows each. Slice 54 priced that shape on
+    /// identical work: widening the threadgroup to 64/128/256 lanes costs 0.86x
+    /// / 0.61x / 0.38x (fewer independent chains for a core to switch to),
+    /// pointing every query head at one KV head moves it 2%, and removing the
+    /// per-row barriers and the four-times-redundant exponential is worth 1.05x.
+    /// What was left was the row loop itself, serial for no reason: the ring
+    /// slot is an index, the max is a max, and each row's score goes to its own
+    /// slot, so four rows can be in flight and their dots, biases and value
+    /// reads interleave. That is 1.19-1.23x on the kernel, bit-identical.
+    ///
+    /// On in production. The seam exists so an in-place A/B can ask the same
+    /// question again on a different machine, and so the per-head kernel the
+    /// four-row form was measured against stays reachable from the graph rather
+    /// than only from a test fixture.
+    public var fourRowAttentionPasses = true
+
+    /// Which kernel a float32 visit's split pass runs. A pure function of the
+    /// two seams so that a test can name the shipped choice and check that every
+    /// name it can return is a pipeline this graph builds at load.
+    nonisolated public static func floatSplitKernelName(grouped: Bool, fourRow: Bool) -> String {
+        if grouped { return "inkling_attention_split_group_f32" }
+        return fourRow ? "inkling_attention_split_quad_f32" : "inkling_attention_split_f32"
+    }
+
     /// Rings a device visit appends its rows into: one pair of `.storageModeShared`
     /// buffers per ring, attached to a state before its first append.
     ///
@@ -1146,6 +1174,7 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_attention_f32",
         "inkling_attention_int8_f32",
         "inkling_attention_split_f32",
+        "inkling_attention_split_quad_f32",
         "inkling_attention_split_group_f32",
         "inkling_attention_split_int8_f32",
         "inkling_attention_split_combine_f32",
@@ -2726,9 +2755,11 @@ nonisolated public final class Inkling2MetalForward {
             let groups = heads / kvHeads
             let grouped = groupsAttentionHeads && groups == 3
             encoder.setComputePipelineState(
-                try pipeline(grouped
-                    ? "inkling_attention_split_group_f32"
-                    : "inkling_attention_split_f32")
+                try pipeline(
+                    Inkling2MetalForward.floatSplitKernelName(
+                        grouped: grouped, fourRow: fourRowAttentionPasses
+                    )
+                )
             )
             // A ring is bound where the host wrote it; a staged buffer is the
             // chronological copy and needs no mapping (capacity 0 means "row i
