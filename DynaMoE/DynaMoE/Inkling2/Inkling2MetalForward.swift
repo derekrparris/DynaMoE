@@ -950,6 +950,52 @@ nonisolated public final class Inkling2MetalForward {
     /// than only from a test fixture.
     public var fourRowAttentionPasses = true
 
+    /// Counts the compute dispatches this graph issues, and a seam that repeats
+    /// one trivial dispatch inside a visit's own buffer (slice 55).
+    ///
+    /// A per-visit cut bills one `stage` as ONE buffer window, and this port
+    /// measures a SMALL dispatch at 7-9 us of that window (slice 47). Two
+    /// different readings fit that number and they differ by 7x: if a fed queue
+    /// charges 7-9 us a launch, a visit issuing 50-90 dispatches pays most of its
+    /// device leg to launches and a fusion that removes dispatches beats every
+    /// kernel left in the graph; if a follower in a fed queue costs about a
+    /// microsecond (the DeepSeek port's answer, `Benchmarks/PERF_FINDINGS.md`
+    /// "DSV4.1 #66"), then the 7-9 us is a dispatch waiting behind the one
+    /// before it and fusion is closed. Measured, never assumed.
+    ///
+    /// Measured (slice 55): a visit issues **49.7** dispatches (2,385 a
+    /// position, 74% of them the expert mixture's), and a launch inside a visit
+    /// is **1.0-1.4 us** of device plus 0.09-0.19 us of encode, against 3.7 us
+    /// in a fed queue of dependent trivial dispatches and 14.5 us starved. So
+    /// removing EVERY dispatch is 8.8-12.4% of a position, and slice 53's 7-9 us
+    /// per small dispatch was each kernel's own WORK rather than a launch.
+    ///
+    /// The counter is STATIC because the projection binder is static: a site
+    /// that dispatches through `encodeProjection` has no instance to count on,
+    /// and a census that skipped it would undercount exactly the six projections
+    /// a visit is mostly made of. One graph runs at a time in this port (the
+    /// engine is single-flight), so the instance accessors below are the seam's
+    /// readable face and there is no second counter to drift from.
+    nonisolated(unsafe) public static var countsDispatches = false
+    nonisolated(unsafe) public private(set) static var dispatchCensus = 0
+    public static func resetDispatchCensus() { dispatchCensus = 0 }
+    static func bumpDispatch() { if countsDispatches { dispatchCensus += 1 } }
+
+    public var countsDispatches: Bool {
+        get { Self.countsDispatches }
+        set { Self.countsDispatches = newValue }
+    }
+    public var dispatchCensus: Int { Self.dispatchCensus }
+    public func resetDispatchCensus() { Self.resetDispatchCensus() }
+
+    /// Repeats a trivial dispatch (a four-value vector add: three buffer binds
+    /// and one scalar, the smallest shape this graph issues) inside the
+    /// attention tail's own buffer, after the visit's last real dispatch and
+    /// before its `endEncoding`. Its slope over K is what ONE dispatch costs
+    /// inside a visit -- device AND encode -- which is what a fusion would save.
+    /// Off in every production path; the arm it writes is scratch.
+    public var injectedDispatchRepeats = 0
+
     /// Which kernel a float32 visit's split pass runs. A pure function of the
     /// two seams so that a test can name the shipped choice and check that every
     /// name it can return is a pipeline this graph builds at load.
@@ -1480,6 +1526,7 @@ nonisolated public final class Inkling2MetalForward {
         }
         switch form {
         case .blockEight:
+            Self.bumpDispatch()
             encoder.dispatchThreadgroups(
                 MTLSize(width: rows, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -1487,11 +1534,13 @@ nonisolated public final class Inkling2MetalForward {
         case .wideGrid:
             // `bf16_gemv_rows` reads `groupIdx % outDim` as the row, so the grid
             // is flat over (row, position).
+            Self.bumpDispatch()
             encoder.dispatchThreadgroups(
                 MTLSize(width: rows * positions, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
         case .rowThread:
+            Self.bumpDispatch()
             encoder.dispatchThreads(
                 MTLSize(width: rows, height: positions, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: min(rows, 128), height: 1, depth: 1)
@@ -1570,12 +1619,14 @@ nonisolated public final class Inkling2MetalForward {
             // One float per 32 lanes, sized for the widest group a caller can
             // ask for rather than for this one.
             encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+            Self.bumpDispatch()
             encoder.dispatchThreadgroups(
                 MTLSize(width: rows, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1)
             )
         case .rowThread:
             encoder.setComputePipelineState(try pipeline("bf16_gemv"))
+            Self.bumpDispatch()
             encoder.dispatchThreads(
                 MTLSize(width: rows, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -1614,6 +1665,7 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setThreadgroupMemoryLength(
             (32 + 64 + 64) * MemoryLayout<Float>.stride, index: 0
         )
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: queryCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -1643,6 +1695,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(threshold, to: encoder, index: 4)
         arena.bind(tau, to: encoder, index: 5)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: heads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -1663,6 +1716,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(headDim), to: encoder, index: 1)
         arena.bind(threshold, to: encoder, index: 2)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: heads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -1709,6 +1763,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(rowWidth), to: encoder, index: 2)
         arena.bind(config.rmsNormEps, to: encoder, index: 3)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: rows, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -1983,6 +2038,7 @@ nonisolated public final class Inkling2MetalForward {
             arena.bind(UInt32(historyBase), to: encoder, index: 7)
             arena.bind(UInt32(historyDepth), to: encoder, index: 8)
         }
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: valuesCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -1998,6 +2054,7 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setBuffer(output, offset: 0, index: 0)
         encoder.setBuffer(gate, offset: 0, index: 1)
         arena.bind(UInt32(count), to: encoder, index: 2)
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -2565,6 +2622,17 @@ nonisolated public final class Inkling2MetalForward {
             }
         }
 
+        // Slice 55's measurement seam: K trivial dispatches in this visit's own
+        // buffer, between the last real dispatch and the close. `gate` is
+        // scratch the gate multiply already consumed, so writing four of its
+        // values here cannot change the answer.
+        for _ in 0..<injectedDispatchRepeats {
+            try vectorAdd(
+                encoder: tailEncoder, a: workspace.attentionOutput,
+                b: workspace.gate, output: workspace.gate, count: 4, arena: tailArena
+            )
+        }
+
         tailEncoder.endEncoding()
         tailEncoded = true
         let tailCommit = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
@@ -2826,6 +2894,7 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setThreadgroupMemoryLength(
             threadgroupFloats * MemoryLayout<Float>.stride, index: 0
         )
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: gridHeads * plan.splits, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
@@ -2839,6 +2908,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(heads), to: encoder, index: 2)
         arena.bind(UInt32(headDim), to: encoder, index: 3)
         arena.bind(UInt32(plan.splits), to: encoder, index: 4)
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: heads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
@@ -3731,6 +3801,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(config.rmsNormEps, to: encoder, index: 4)
         arena.bind(UInt64(gainOffset), to: encoder, index: 5)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: 1, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -3743,6 +3814,7 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setComputePipelineState(try pipeline("inkling_sigmoid_inplace_f32"))
         encoder.setBuffer(vector, offset: 0, index: 0)
         arena.bind(UInt32(count), to: encoder, index: 1)
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -3758,6 +3830,7 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setBuffer(source, offset: 0, index: 1)
         arena.bind(weight, to: encoder, index: 2)
         arena.bind(UInt32(count), to: encoder, index: 3)
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -3779,6 +3852,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(count), to: encoder, index: 3)
         encoder.setBuffer(plan, offset: 0, index: 4)
         arena.bind(UInt32(planIndex), to: encoder, index: 5)
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -3795,6 +3869,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(intermediate), to: encoder, index: 2)
         arena.bind(config.mlpGateSoftcap, to: encoder, index: 3)
         arena.bind(config.mlpUpSoftcap, to: encoder, index: 4)
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: intermediate, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -3813,6 +3888,7 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setBuffer(b, offset: 0, index: 1)
         encoder.setBuffer(output, offset: 0, index: 2)
         arena.bind(UInt32(count), to: encoder, index: 3)
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -3835,6 +3911,7 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setBuffer(gain, offset: 0, index: 3)
         encoder.setBuffer(output, offset: 0, index: 4)
         arena.bind(UInt32(width), to: encoder, index: 5)
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: width, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -3868,6 +3945,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(config.rmsNormEps, to: encoder, index: 5)
         arena.bind(UInt64(down.offset), to: encoder, index: 6)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: rank, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -3899,6 +3977,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(rank), to: encoder, index: 7)
         arena.bind(UInt64(forget.offset), to: encoder, index: 8)
         arena.bind(UInt64(gain.offset), to: encoder, index: 9)
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: width, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -3929,6 +4008,7 @@ nonisolated public final class Inkling2MetalForward {
             (32 + ((numExperts + 63) / 64) * 64 + 32 + 16 + 16) * MemoryLayout<Float>.stride,
             index: 0
         )
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: 1, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
@@ -3960,6 +4040,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(scaleOffset, to: encoder, index: 11)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
         arena.bind(UInt32(rows), to: encoder, index: 12)
+        Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: (rows + rowsPerGroup - 1) / rowsPerGroup, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(
@@ -4276,6 +4357,7 @@ nonisolated public final class Inkling2MetalForward {
         encoder.setBuffer(table, offset: 0, index: 2)
         arena.bind(UInt32(topK), to: encoder, index: 3)
         encoder.setBuffer(workspace.routePlan, offset: 0, index: 4)
+        Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: topK, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
