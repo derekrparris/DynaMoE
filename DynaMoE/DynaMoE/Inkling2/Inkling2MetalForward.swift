@@ -346,6 +346,14 @@ nonisolated public final class Inkling2DeviceWorkspace {
     public let expertGateUp: MTLBuffer
     public let expertIntermediate: MTLBuffer
     public let expertDown: MTLBuffer
+    /// One slice per routed expert (slice 56): the fused route form writes all
+    /// `topK` routes' gate/up, intermediate and down rows side by side, so one
+    /// dispatch per kernel covers the whole mixture. Allocated unconditionally
+    /// -- 166 KB at the published widths -- and kept apart from the single-route
+    /// buffers above so the per-route form and the fused form can never alias.
+    public let expertGateUpRoutes: MTLBuffer
+    public let expertIntermediateRoutes: MTLBuffer
+    public let expertDownRoutes: MTLBuffer
     public let residualAccumulator: MTLBuffer
     public let projectionOutput: MTLBuffer
     /// Scratch for the reduction kernels' warp sums.
@@ -483,6 +491,18 @@ nonisolated public final class Inkling2DeviceWorkspace {
         expertGateUp = try make(2 * config.moeIntermediateSize * MemoryLayout<Float>.stride, "expert gate/up")
         expertIntermediate = try make(config.moeIntermediateSize * MemoryLayout<Float>.stride, "expert intermediate")
         expertDown = try make(hiddenBytes, "expert down")
+        expertGateUpRoutes = try make(
+            config.numExpertsPerToken * 2 * config.moeIntermediateSize
+                * MemoryLayout<Float>.stride,
+            "expert gate/up routes"
+        )
+        expertIntermediateRoutes = try make(
+            config.numExpertsPerToken * config.moeIntermediateSize * MemoryLayout<Float>.stride,
+            "expert intermediate routes"
+        )
+        expertDownRoutes = try make(
+            config.numExpertsPerToken * hiddenBytes, "expert down routes"
+        )
         residualAccumulator = try make(hiddenBytes, "residual accumulator")
         projectionOutput = try make(hiddenBytes, "projection output")
         reductionScratch = try make(32 * MemoryLayout<Float>.stride, "reduction scratch")
@@ -963,12 +983,19 @@ nonisolated public final class Inkling2MetalForward {
     /// "DSV4.1 #66"), then the 7-9 us is a dispatch waiting behind the one
     /// before it and fusion is closed. Measured, never assumed.
     ///
-    /// Measured (slice 55): a visit issues **49.7** dispatches (2,385 a
-    /// position, 74% of them the expert mixture's), and a launch inside a visit
-    /// is **1.0-1.4 us** of device plus 0.09-0.19 us of encode, against 3.7 us
-    /// in a fed queue of dependent trivial dispatches and 14.5 us starved. So
-    /// removing EVERY dispatch is 8.8-12.4% of a position, and slice 53's 7-9 us
-    /// per small dispatch was each kernel's own WORK rather than a launch.
+    /// Measured (slice 55): a launch inside a visit is **1.0-1.4 us** of device
+    /// plus 0.09-0.19 us of encode, against 3.7 us in a fed queue of dependent
+    /// trivial dispatches and 14.5 us starved. So removing EVERY dispatch is
+    /// 8.8-12.4% of a position, and slice 53's 7-9 us per small dispatch was
+    /// each kernel's own WORK rather than a launch.
+    ///
+    /// **Slice 56 corrected the COUNT, not the cost.** The two
+    /// `Inkling2SlotProjection` binders were the only dispatch sites this
+    /// counter could not reach, and they are where every per-route expert row
+    /// is dispatched -- so a visit's real count is **65.7**, not 49.7, and the
+    /// mixture is **33 of them, half** rather than 74%. The cost figure stands,
+    /// and a dependent mixture dispatch costs the fed queue's ~3.7 us: fusing
+    /// the mixture's route axis measured 43.35 -> 39.49 ms a position (9.0%).
     ///
     /// The counter is STATIC because the projection binder is static: a site
     /// that dispatches through `encodeProjection` has no instance to count on,
@@ -978,8 +1005,12 @@ nonisolated public final class Inkling2MetalForward {
     /// readable face and there is no second counter to drift from.
     nonisolated(unsafe) public static var countsDispatches = false
     nonisolated(unsafe) public private(set) static var dispatchCensus = 0
-    public static func resetDispatchCensus() { dispatchCensus = 0 }
-    static func bumpDispatch() { if countsDispatches { dispatchCensus += 1 } }
+    public nonisolated static func resetDispatchCensus() { dispatchCensus = 0 }
+    /// Nonisolated on purpose: the two slot projections are dispatched by
+    /// `Inkling2SlotProjection`, a `nonisolated` enum, and a site the census
+    /// cannot reach is a launch it does not count -- exactly the defect slice
+    /// 56 found in slice 55's number.
+    nonisolated static func bumpDispatch() { if countsDispatches { dispatchCensus += 1 } }
 
     public var countsDispatches: Bool {
         get { Self.countsDispatches }
@@ -991,10 +1022,39 @@ nonisolated public final class Inkling2MetalForward {
     /// Repeats a trivial dispatch (a four-value vector add: three buffer binds
     /// and one scalar, the smallest shape this graph issues) inside the
     /// attention tail's own buffer, after the visit's last real dispatch and
-    /// before its `endEncoding`. Its slope over K is what ONE dispatch costs
-    /// inside a visit -- device AND encode -- which is what a fusion would save.
+    /// before its `endEncoding`. Its slope over K is what ONE INDEPENDENT
+    /// dispatch costs inside a visit -- device AND encode. A mixture dispatch is
+    /// DEPENDENT on the one before it and costs the fed queue's ~3.7 us instead
+    /// (slice 56 fused 28 of them for 3.9 ms a position).
     /// Off in every production path; the arm it writes is scratch.
     public var injectedDispatchRepeats = 0
+
+    /// Runs the expert mixture's ROUTE axis on the grid instead of in a host
+    /// loop (slice 56).
+    ///
+    /// A visit's mixture was the census's concentration: the eight routes each
+    /// dispatched gate/up, the softcapped SwiGLU, down and the weighted fold,
+    /// which is 32 of a visit's 65.7 launches. With this on, those become FOUR
+    /// dispatches over the whole mixture -- the route is the grid's y
+    /// coordinate, the plan is read per threadgroup, and the fold keeps the
+    /// routes' order -- so the visit issues 28 fewer launches. No thread's
+    /// arithmetic moves: the fused expert body is the same
+    /// `inkling_expert_row_group_body`, the fused SwiGLU is the per-route
+    /// kernel's expressions in the same order, and the fused fold adds route r
+    /// to the sum routes 0..r-1 built, in that order.
+    /// `testTheFusedMixtureRoutesComputeThePerRouteBits` pins all three against
+    /// the per-route form to the bit.
+    ///
+    /// Measured on the published checkpoint at one position, seven rotated
+    /// pairs: **43.962 -> 39.931 ms, a 3.64 ms saving (8.3%)** -- larger than the
+    /// launch count alone predicts, because a per-route mixture dispatch is
+    /// DEPENDENT on the one before it, so it costs the fed queue's ~3.7 us
+    /// rather than slice 55's injected ~1 us. The same run corrected slice 55's
+    /// census: the two `Inkling2SlotProjection` binders were the only dispatch
+    /// sites the counter could not reach, so the true count is 65.7 dispatches a
+    /// visit (49.7 + 16 expert rows) and the mixture is 33 of them -- half, not
+    /// 74%. The fused form removes all 28.
+    public var fusesMixtureRoutes = true
 
     /// Which kernel a float32 visit's split pass runs. A pure function of the
     /// two seams so that a test can name the shipped choice and check that every
@@ -1206,6 +1266,7 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_rmsnorm_no_gain_f32",
         "inkling_softcapped_swiglu_f32",
         "inkling_softcapped_swiglu_interleaved_f32",
+        "inkling_softcapped_swiglu_interleaved_routes_f32",
         "inkling_sigmoid_inplace_f32",
         "inkling_weighted_accumulate_f32",
         "inkling_short_conv_f32",
@@ -1227,8 +1288,10 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_expert_row_f32",
         Inkling2ExpertRowDispatch.kernelName,
         Inkling2ExpertRowDispatch.planKernelName,
+        Inkling2ExpertRowDispatch.plannedRoutesKernelName,
         "inkling_route_plan_f32",
         "inkling_weighted_accumulate_plan_f32",
+        "inkling_weighted_accumulate_plan_routes_f32",
         "inkling_router_topk_f32",
         "bf16_gemv_rows8",
         "bf16_gemv_rows",
@@ -3859,6 +3922,28 @@ nonisolated public final class Inkling2MetalForward {
         )
     }
 
+    /// The same fold over every route in ONE dispatch (slice 56), in route
+    /// order: `sum` starts at the accumulated value and route 0's product lands
+    /// on it, then route 1's, exactly as the eight per-route dispatches did.
+    func weightedAccumulatePlannedRoutes(
+        encoder: MTLComputeCommandEncoder, accumulator: MTLBuffer, source: MTLBuffer,
+        plan: MTLBuffer, routeCount: Int, sourceRouteStride: Int,
+        count: Int, arena: Inkling2ScalarArena
+    ) throws {
+        encoder.setComputePipelineState(try pipeline("inkling_weighted_accumulate_plan_routes_f32"))
+        encoder.setBuffer(accumulator, offset: 0, index: 0)
+        encoder.setBuffer(source, offset: 0, index: 1)
+        arena.bind(UInt32(count), to: encoder, index: 3)
+        encoder.setBuffer(plan, offset: 0, index: 4)
+        arena.bind(UInt32(routeCount), to: encoder, index: 5)
+        arena.bind(UInt32(sourceRouteStride), to: encoder, index: 6)
+        Self.bumpDispatch()
+        encoder.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+    }
+
     func softcappedSwiGLUInterleaved(
         encoder: MTLComputeCommandEncoder, gateUp: MTLBuffer, output: MTLBuffer,
         intermediate: Int, arena: Inkling2ScalarArena
@@ -3872,6 +3957,30 @@ nonisolated public final class Inkling2MetalForward {
         Self.bumpDispatch()
         encoder.dispatchThreads(
             MTLSize(width: intermediate, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+    }
+
+    /// The same softcapped SwiGLU over every route in one dispatch (slice 56),
+    /// with the route on the grid's y axis. `gateUp` is bound at route 0's base
+    /// and sliced by `2 * intermediate`; the output by `intermediate`.
+    func softcappedSwiGLUInterleavedRoutes(
+        encoder: MTLComputeCommandEncoder, gateUp: MTLBuffer, output: MTLBuffer,
+        intermediate: Int, routeCount: Int, arena: Inkling2ScalarArena
+    ) throws {
+        encoder.setComputePipelineState(
+            try pipeline("inkling_softcapped_swiglu_interleaved_routes_f32")
+        )
+        encoder.setBuffer(gateUp, offset: 0, index: 0)
+        encoder.setBuffer(output, offset: 0, index: 1)
+        arena.bind(UInt32(intermediate), to: encoder, index: 2)
+        arena.bind(config.mlpGateSoftcap, to: encoder, index: 3)
+        arena.bind(config.mlpUpSoftcap, to: encoder, index: 4)
+        arena.bind(UInt32(2 * intermediate), to: encoder, index: 5)
+        arena.bind(UInt32(intermediate), to: encoder, index: 6)
+        Self.bumpDispatch()
+        encoder.dispatchThreads(
+            MTLSize(width: intermediate, height: routeCount, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
         )
     }
@@ -4102,6 +4211,41 @@ nonisolated public final class Inkling2MetalForward {
             slotStride: slotStride,
             address: address, isGateUp: isGateUp,
             input: input, output: output, rows: rows, logicalColumns: logicalColumns,
+            layout: layout,
+            rowsPerGroup: Inkling2ExpertRowDispatch.rowsPerThreadgroup,
+            arena: arena
+        )
+    }
+
+    /// One expert projection for every route in ONE dispatch (slice 56): the
+    /// route is the grid's y coordinate, so each threadgroup runs the same body
+    /// on the same plan entry its per-route dispatch ran on.
+    ///
+    /// `inputRouteStride` is ZERO for gate/up (every route reads the one
+    /// attention input) and `intermediate` for down (each route reads its own
+    /// SwiGLU row). `outputRouteStride` slices the destination: `2 *
+    /// intermediate` for gate/up, `hidden` for down.
+    func slotExpertRowPlannedRoutes(
+        encoder: MTLComputeCommandEncoder,
+        slot: MTLBuffer,
+        plan: MTLBuffer, slotStride: Int,
+        address: Inkling2ExpertSlotGeometry.SlotAddress,
+        isGateUp: Bool,
+        input: MTLBuffer, output: MTLBuffer,
+        inputRouteStride: Int, outputRouteStride: Int, routeCount: Int,
+        rows: Int, logicalColumns: Int,
+        layout: Inkling2ExpertQuantLayout,
+        arena: Inkling2ScalarArena
+    ) throws {
+        Inkling2SlotProjection.encodePlannedRoutes(
+            pipeline: try pipeline(Inkling2ExpertRowDispatch.plannedRoutesKernelName),
+            encoder: encoder, slot: slot, plan: plan,
+            slotStride: slotStride,
+            address: address, isGateUp: isGateUp,
+            input: input, output: output,
+            inputRouteStride: inputRouteStride, outputRouteStride: outputRouteStride,
+            routeCount: routeCount,
+            rows: rows, logicalColumns: logicalColumns,
             layout: layout,
             rowsPerGroup: Inkling2ExpertRowDispatch.rowsPerThreadgroup,
             arena: arena
@@ -4403,32 +4547,72 @@ nonisolated public final class Inkling2MetalForward {
         let accumulator = workspace.residualAccumulator.contents()
             .bindMemory(to: Float.self, capacity: hiddenWidth)
         for index in 0..<hiddenWidth { accumulator[index] = 0 }
-        for route in 0..<topK {
-            try slotExpertRowPlanned(
+        if fusesMixtureRoutes {
+            // Four dispatches over the whole mixture instead of four per route
+            // (slice 56): the route is the grid's y coordinate, the plan is
+            // read per threadgroup, and the fold adds the routes in order. The
+            // per-route form stays below as the arm this is measured against
+            // and as the path a seam can put back.
+            try slotExpertRowPlannedRoutes(
                 encoder: encoder, slot: slotBuffer,
-                plan: workspace.routePlan, planIndex: route,
-                slotStride: slotStride, address: address, isGateUp: true,
-                input: workspace.attentionInput, output: workspace.expertGateUp,
+                plan: workspace.routePlan, slotStride: slotStride,
+                address: address, isGateUp: true,
+                input: workspace.attentionInput, output: workspace.expertGateUpRoutes,
+                inputRouteStride: 0, outputRouteStride: 2 * intermediate,
+                routeCount: topK,
                 rows: 2 * intermediate, logicalColumns: hiddenWidth,
                 layout: gateUp.layout, arena: arena
             )
-            try softcappedSwiGLUInterleaved(
-                encoder: encoder, gateUp: workspace.expertGateUp,
-                output: workspace.expertIntermediate, intermediate: intermediate, arena: arena
+            try softcappedSwiGLUInterleavedRoutes(
+                encoder: encoder, gateUp: workspace.expertGateUpRoutes,
+                output: workspace.expertIntermediateRoutes,
+                intermediate: intermediate, routeCount: topK, arena: arena
             )
-            try slotExpertRowPlanned(
+            try slotExpertRowPlannedRoutes(
                 encoder: encoder, slot: slotBuffer,
-                plan: workspace.routePlan, planIndex: route,
-                slotStride: slotStride, address: address, isGateUp: false,
-                input: workspace.expertIntermediate, output: workspace.expertDown,
+                plan: workspace.routePlan, slotStride: slotStride,
+                address: address, isGateUp: false,
+                input: workspace.expertIntermediateRoutes,
+                output: workspace.expertDownRoutes,
+                inputRouteStride: intermediate, outputRouteStride: hiddenWidth,
+                routeCount: topK,
                 rows: hiddenWidth, logicalColumns: intermediate,
                 layout: down.layout, arena: arena
             )
-            try weightedAccumulatePlanned(
+            try weightedAccumulatePlannedRoutes(
                 encoder: encoder, accumulator: workspace.residualAccumulator,
-                source: workspace.expertDown, plan: workspace.routePlan,
-                planIndex: route, count: hiddenWidth, arena: arena
+                source: workspace.expertDownRoutes, plan: workspace.routePlan,
+                routeCount: topK, sourceRouteStride: hiddenWidth,
+                count: hiddenWidth, arena: arena
             )
+        } else {
+            for route in 0..<topK {
+                try slotExpertRowPlanned(
+                    encoder: encoder, slot: slotBuffer,
+                    plan: workspace.routePlan, planIndex: route,
+                    slotStride: slotStride, address: address, isGateUp: true,
+                    input: workspace.attentionInput, output: workspace.expertGateUp,
+                    rows: 2 * intermediate, logicalColumns: hiddenWidth,
+                    layout: gateUp.layout, arena: arena
+                )
+                try softcappedSwiGLUInterleaved(
+                    encoder: encoder, gateUp: workspace.expertGateUp,
+                    output: workspace.expertIntermediate, intermediate: intermediate, arena: arena
+                )
+                try slotExpertRowPlanned(
+                    encoder: encoder, slot: slotBuffer,
+                    plan: workspace.routePlan, planIndex: route,
+                    slotStride: slotStride, address: address, isGateUp: false,
+                    input: workspace.expertIntermediate, output: workspace.expertDown,
+                    rows: hiddenWidth, logicalColumns: intermediate,
+                    layout: down.layout, arena: arena
+                )
+                try weightedAccumulatePlanned(
+                    encoder: encoder, accumulator: workspace.residualAccumulator,
+                    source: workspace.expertDown, plan: workspace.routePlan,
+                    planIndex: route, count: hiddenWidth, arena: arena
+                )
+            }
         }
         try convolve(
             encoder: encoder, state: state, index: 3,

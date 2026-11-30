@@ -15799,6 +15799,58 @@ INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_noround_f32, 1, false)
 INKLING_EXPERT_ROW_GROUP_PLAN_KERNEL(inkling_expert_row_group1_plan_f32, 1, true)
 #undef INKLING_EXPERT_ROW_GROUP_PLAN_KERNEL
 
+// SLICE 56: the same width-1 body with the ROUTE on the grid's y axis.
+//
+// A visit's mixture used to dispatch four kernels per route -- thirty-two
+// launches, 74% of the visit's whole dispatch census (`#55`). This instantiation
+// issues each route's rows as the y coordinate of ONE grid, so every
+// threadgroup does exactly what the per-route dispatch did: same plan entry,
+// same input vector, same column order, same `simd_sum`. Nothing in a thread's
+// arithmetic moves, which is why the fused form can be checked against the
+// per-route form to the bit -- only which dispatch issued it changes.
+//
+// `outputRouteStride` is the destination's per-route slice width (`2 *
+// intermediate` for gate/up, `hidden` for down), so buffer 3 keeps a route-0
+// base and one buffer holds every route. `inputRouteStride` is the same for a
+// per-route INPUT: the down projection's is `intermediate`, while gate/up's is
+// ZERO because every route reads the same attention input. Buffer 14 is
+// deliberately NOT declared: the route index comes from the grid, and a route
+// kernel that bound it as well could disagree with its own grid.
+#define INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(NAME, ROWS, ROUND)           \
+kernel void NAME(                                                             \
+    device const uchar* weight [[buffer(0)]],                                 \
+    device const uchar* scales [[buffer(1)]],                                 \
+    device const float* input [[buffer(2)]],                                  \
+    device float* outVector [[buffer(3)]],                                    \
+    constant uint32_t& logicalColumns [[buffer(4)]],                          \
+    constant uint32_t& weightRowStride [[buffer(5)]],                         \
+    constant uint32_t& scaleRowStride [[buffer(6)]],                          \
+    constant uint32_t& blockSize [[buffer(7)]],                               \
+    constant bool& layoutIsNVFP4 [[buffer(8)]],                               \
+    constant float& outerScale [[buffer(9)]],                                 \
+    constant uint64_t& weightOffset [[buffer(10)]],                           \
+    constant uint64_t& scaleOffset [[buffer(11)]],                            \
+    constant uint32_t& rows [[buffer(12)]],                                   \
+    device const InklingRouteEntry* plan [[buffer(13)]],                      \
+    constant uint64_t& slotStride [[buffer(15)]],                             \
+    constant bool& planUsesGateUp [[buffer(16)]],                             \
+    constant uint32_t& outputRouteStride [[buffer(17)]],                      \
+    constant uint32_t& inputRouteStride [[buffer(18)]],                       \
+    uint2 tid [[thread_position_in_threadgroup]],                             \
+    uint2 group [[threadgroup_position_in_grid]]                              \
+) {                                                                           \
+    if (tid.x >= 32u) { return; }                                             \
+    inkling_expert_row_group_body<ROWS, ROUND>(                               \
+        weight, scales,                                                   \
+        input + (uint64_t)group.y * inputRouteStride,                         \
+        outVector + (uint64_t)group.y * outputRouteStride,                    \
+        logicalColumns, weightRowStride, scaleRowStride, blockSize,           \
+        layoutIsNVFP4, outerScale, weightOffset, scaleOffset,                 \
+        plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows);     \
+}
+INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(inkling_expert_row_group1_plan_routes_f32, 1, true)
+#undef INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL
+
 // Inkling 2's router selection: sigmoid every expert score, add the bias ONLY
 // to steer which experts are chosen, then renormalize the SELECTED raw scores
 // and scale. The bias never weights the output -- a softmax over the steered
@@ -16016,6 +16068,31 @@ kernel void inkling_weighted_accumulate_plan_f32(
     accumulator[gid] += plan[planIndex].weight * source[gid];
 }
 
+// The same fold over EVERY route in ONE dispatch, in route order.
+//
+// The per-route form added each contribution to the accumulator buffer in turn,
+// so route r's product landed on the sum the first r routes had built. This
+// kernel keeps that exact order -- `sum` starts at the accumulated value and
+// adds route 0, then 1, and so on -- and only stops writing the partial sum
+// back to memory between them. `sourceRouteStride` is the source's per-route
+// slice width, so the eight down projections live in one buffer.
+kernel void inkling_weighted_accumulate_plan_routes_f32(
+    device float* accumulator [[buffer(0)]],
+    device const float* source [[buffer(1)]],
+    constant uint32_t& count [[buffer(3)]],
+    device const InklingRouteEntry* plan [[buffer(4)]],
+    constant uint32_t& routeCount [[buffer(5)]],
+    constant uint32_t& sourceRouteStride [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) { return; }
+    float sum = accumulator[gid];
+    for (uint route = 0; route < routeCount; route++) {
+        sum = sum + plan[route].weight * source[(uint64_t)route * sourceRouteStride + gid];
+    }
+    accumulator[gid] = sum;
+}
+
 // The fused `w13` bank interleaves gate and up along its output dimension (even
 // rows gate, odd rows up), so a SwiGLU over it reads PAIRS rather than two
 // halves. Same arithmetic as `inkling_softcapped_swiglu_f32`, different layout:
@@ -16035,6 +16112,30 @@ kernel void inkling_softcapped_swiglu_interleaved_f32(
     float gated = tanh(gate / gateSoftcap) * gateSoftcap;
     float activated = gated * (1.0f / (1.0f + exp(-gate)));
     outVector[gid] = activated * (tanh(up / upSoftcap) * upSoftcap);
+}
+
+// The same SwiGLU with the ROUTE on the grid's y axis (slice 56): one dispatch
+// over (route, column). Every expression is the per-route kernel's, in the same
+// order, so an element's bits cannot move; the only change is that route 1's
+// column 700 now rides the dispatch route 0's column 0 is in.
+kernel void inkling_softcapped_swiglu_interleaved_routes_f32(
+    device const float* gateUp [[buffer(0)]],
+    device float* outVector [[buffer(1)]],
+    constant uint32_t& intermediate [[buffer(2)]],
+    constant float& gateSoftcap [[buffer(3)]],
+    constant float& upSoftcap [[buffer(4)]],
+    constant uint32_t& inputRouteStride [[buffer(5)]],
+    constant uint32_t& outputRouteStride [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= intermediate) { return; }
+    device const float* in = gateUp + (uint64_t)gid.y * inputRouteStride + 2 * gid.x;
+    float gate = in[0];
+    float up = in[1];
+    float gated = tanh(gate / gateSoftcap) * gateSoftcap;
+    float activated = gated * (1.0f / (1.0f + exp(-gate)));
+    outVector[(uint64_t)gid.y * outputRouteStride + gid.x] =
+        activated * (tanh(up / upSoftcap) * upSoftcap);
 }
 
 // The DYNAMIC short convolution of a full-attention K/V stream, one thread per
