@@ -13781,6 +13781,11 @@ kernel void inkling_short_conv_f32(
     constant uint32_t& channels [[buffer(4)]],
     constant uint32_t& tapCount [[buffer(5)]],
     constant uint32_t& historyRows [[buffer(6)]],
+    // The history is a RING of `historyDepth` rows whose oldest retained row is
+    // `historyBase`; zero depth means a linear buffer (a staged copy), which is
+    // why the modulo is guarded rather than assumed.
+    constant uint32_t& historyBase [[buffer(7)]],
+    constant uint32_t& historyDepth [[buffer(8)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= channels) { return; }
@@ -13795,7 +13800,9 @@ kernel void inkling_short_conv_f32(
         if (age == 0) {
             source = x;
         } else if (age - 1 < historyRows) {
-            source = history[(historyRows - 1 - (age - 1)) * channels + gid];
+            uint row = historyRows - 1 - (age - 1);
+            uint slot = historyDepth == 0 ? row : (historyBase + row) % historyDepth;
+            source = history[slot * channels + gid];
         }
         convolved += taps[gid * tapCount + tap] * source;
     }
@@ -15276,6 +15283,10 @@ kernel void inkling_dynamic_conv_f32(
     constant uint32_t& tapCount [[buffer(6)]],
     constant uint32_t& historyRows [[buffer(7)]],
     constant uint32_t& headDim [[buffer(8)]],
+    // The ring, as in `inkling_short_conv_f32`: oldest retained row at
+    // `historyBase`, `historyDepth` slots, zero depth meaning linear.
+    constant uint32_t& historyBase [[buffer(9)]],
+    constant uint32_t& historyDepth [[buffer(10)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= channels) { return; }
@@ -15293,7 +15304,9 @@ kernel void inkling_dynamic_conv_f32(
         if (lag == 0) {
             source = x;
         } else if (lag - 1 < historyRows) {
-            source = history[(historyRows - lag) * channels + gid];
+            uint row = historyRows - lag;
+            uint slot = historyDepth == 0 ? row : (historyBase + row) % historyDepth;
+            source = history[slot * channels + gid];
         }
         convolved += (staticTaps[lag * channels + gid] + dynamicTaps[head * tapCount + lag]) * source;
     }

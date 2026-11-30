@@ -276,6 +276,10 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let channelsBuffer = try buffer(device, [UInt32(channels)])
         let tapsCountBuffer = try buffer(device, [UInt32(tapCount)])
         let historyRowsBuffer = try buffer(device, [UInt32(historyRows)])
+        // Zero depth is the LINEAR form: the buffer holds `historyRows`
+        // consecutive rows from row 0, which is what the staged copy is.
+        let historyBaseBuffer = try buffer(device, [UInt32(0)])
+        let historyDepthBuffer = try buffer(device, [UInt32(0)])
         try run("inkling_short_conv_f32", threads: (channels, 1, 1), threadgroup: (32, 1, 1)) { encoder in
             encoder.setBuffer(currentBuffer, offset: 0, index: 0)
             encoder.setBuffer(historyBuffer, offset: 0, index: 1)
@@ -284,6 +288,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             encoder.setBuffer(channelsBuffer, offset: 0, index: 4)
             encoder.setBuffer(tapsCountBuffer, offset: 0, index: 5)
             encoder.setBuffer(historyRowsBuffer, offset: 0, index: 6)
+            encoder.setBuffer(historyBaseBuffer, offset: 0, index: 7)
+            encoder.setBuffer(historyDepthBuffer, offset: 0, index: 8)
         }
         let actual = read(outputBuffer, channels)
         // The host primitive takes BACKWARD-DISTANCE taps; the kernel reads the
@@ -325,6 +331,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let tapsCountBuffer = try buffer(device, [UInt32(tapCount)])
         let historyRowsBuffer = try buffer(device, [UInt32(historyRows)])
         let headDimBuffer = try buffer(device, [UInt32(headDim)])
+        let historyBaseBuffer = try buffer(device, [UInt32(0)])
+        let historyDepthBuffer = try buffer(device, [UInt32(0)])
         try run("inkling_dynamic_conv_f32", threads: (channels, 1, 1), threadgroup: (32, 1, 1)) { encoder in
             encoder.setBuffer(currentBuffer, offset: 0, index: 0)
             encoder.setBuffer(historyBuffer, offset: 0, index: 1)
@@ -335,6 +343,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             encoder.setBuffer(tapsCountBuffer, offset: 0, index: 6)
             encoder.setBuffer(historyRowsBuffer, offset: 0, index: 7)
             encoder.setBuffer(headDimBuffer, offset: 0, index: 8)
+            encoder.setBuffer(historyBaseBuffer, offset: 0, index: 9)
+            encoder.setBuffer(historyDepthBuffer, offset: 0, index: 10)
         }
         let actual = read(outputBuffer, channels)
         for channel in 0..<channels {
@@ -347,6 +357,103 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 dynamicWeights: (0..<tapCount).map { dynamicTaps[head * tapCount + $0] }
             )
             XCTAssertEqual(actual[channel], expected, accuracy: 1e-6, "channel \(channel)")
+        }
+    }
+
+    /// Both short convolutions read a ROTATED history as the host's push does.
+    ///
+    /// The device mirror is a ring: the oldest retained row sits at
+    /// `historyBase` and a chronological row wraps at `historyDepth`. Binding
+    /// the base as a buffer OFFSET instead read a wrapped ring linearly -- one
+    /// row past the mirror's last slot -- which agreed with the walk for the
+    /// three positions a depth-3 history stays linear and parted company at the
+    /// fourth. The fixture is four pushes into a depth-3 ring, so the base is 1
+    /// and one row has wrapped; the slot order below is the ring's, NOT the
+    /// chronology's, which is the whole point.
+    func testTheShortConvolutionsWrapARotatedHistoryLikeTheHostPush() throws {
+        let (device, _, _) = try environment()
+        let channels = 7, tapCount = 4, depth = 3
+        let pushed = (0..<4).map { values(channels, seed: 40 + $0) }
+        // After four pushes into three slots: slot 0 holds push 3 (the wrap),
+        // slot 1 holds push 1, slot 2 holds push 2. Chronology is 1, 2, 3.
+        let ring = pushed[3] + pushed[1] + pushed[2]
+        let chronological = (0..<depth).map { pushed[$0 + 1] }
+        let baseRow = 1
+        let current = values(channels, seed: 50)
+        let currentBuffer = try buffer(device, current)
+        let ringBuffer = try buffer(device, ring)
+        let outputBuffer = try buffer(device, [Float](repeating: 0, count: channels))
+        let channelsBuffer = try buffer(device, [UInt32(channels)])
+        let tapsCountBuffer = try buffer(device, [UInt32(tapCount)])
+        let historyRowsBuffer = try buffer(device, [UInt32(depth)])
+        let historyBaseBuffer = try buffer(device, [UInt32(baseRow)])
+        let historyDepthBuffer = try buffer(device, [UInt32(depth)])
+
+        let taps = values(channels * tapCount, seed: 51)
+        let tapsBuffer = try buffer(device, taps)
+        try run("inkling_short_conv_f32", threads: (channels, 1, 1), threadgroup: (32, 1, 1)) { encoder in
+            encoder.setBuffer(currentBuffer, offset: 0, index: 0)
+            encoder.setBuffer(ringBuffer, offset: 0, index: 1)
+            encoder.setBuffer(tapsBuffer, offset: 0, index: 2)
+            encoder.setBuffer(outputBuffer, offset: 0, index: 3)
+            encoder.setBuffer(channelsBuffer, offset: 0, index: 4)
+            encoder.setBuffer(tapsCountBuffer, offset: 0, index: 5)
+            encoder.setBuffer(historyRowsBuffer, offset: 0, index: 6)
+            encoder.setBuffer(historyBaseBuffer, offset: 0, index: 7)
+            encoder.setBuffer(historyDepthBuffer, offset: 0, index: 8)
+        }
+        let staticActual = read(outputBuffer, channels)
+        for channel in 0..<channels {
+            let channelHistory = chronological.map { $0[channel] }
+            let channelTaps = (0..<tapCount).map { taps[channel * tapCount + tapCount - 1 - $0] }
+            let expected = Inkling2Math.staticShortConvolution(
+                current: current[channel], history: channelHistory, weights: channelTaps
+            )
+            XCTAssertEqual(
+                staticActual[channel], expected, accuracy: 1e-6,
+                "static channel \(channel) on a wrapped ring"
+            )
+            // The linear reading of the same bytes is a DIFFERENT answer, so the
+            // case cannot pass by the wrap being a no-op at this base.
+            let linear = Inkling2Math.staticShortConvolution(
+                current: current[channel], history: (0..<depth).map { ring[$0 * channels + channel] },
+                weights: channelTaps
+            )
+            XCTAssertNotEqual(expected, linear, "channel \(channel) must distinguish the two reads")
+        }
+
+        let headDim = 1, heads = channels
+        let staticTaps = values(tapCount * channels, seed: 52)
+        let dynamicTaps = values(heads * tapCount, seed: 53)
+        let staticBuffer = try buffer(device, staticTaps)
+        let dynamicBuffer = try buffer(device, dynamicTaps)
+        let headDimBuffer = try buffer(device, [UInt32(headDim)])
+        try run("inkling_dynamic_conv_f32", threads: (channels, 1, 1), threadgroup: (32, 1, 1)) { encoder in
+            encoder.setBuffer(currentBuffer, offset: 0, index: 0)
+            encoder.setBuffer(ringBuffer, offset: 0, index: 1)
+            encoder.setBuffer(staticBuffer, offset: 0, index: 2)
+            encoder.setBuffer(dynamicBuffer, offset: 0, index: 3)
+            encoder.setBuffer(outputBuffer, offset: 0, index: 4)
+            encoder.setBuffer(channelsBuffer, offset: 0, index: 5)
+            encoder.setBuffer(tapsCountBuffer, offset: 0, index: 6)
+            encoder.setBuffer(historyRowsBuffer, offset: 0, index: 7)
+            encoder.setBuffer(headDimBuffer, offset: 0, index: 8)
+            encoder.setBuffer(historyBaseBuffer, offset: 0, index: 9)
+            encoder.setBuffer(historyDepthBuffer, offset: 0, index: 10)
+        }
+        let dynamicActual = read(outputBuffer, channels)
+        for channel in 0..<channels {
+            let head = channel / headDim
+            let expected = Inkling2Math.dynamicShortConvolution(
+                current: current[channel],
+                history: chronological.map { $0[channel] },
+                staticWeights: (0..<tapCount).map { staticTaps[$0 * channels + channel] },
+                dynamicWeights: (0..<tapCount).map { dynamicTaps[head * tapCount + $0] }
+            )
+            XCTAssertEqual(
+                dynamicActual[channel], expected, accuracy: 1e-6,
+                "dynamic channel \(channel) on a wrapped ring"
+            )
         }
     }
 
@@ -5478,7 +5585,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// The last two must agree BIT for bit, because a commit boundary is not
     /// arithmetic; the loop against the walk is held to the parity case's own
     /// 1e-3 bar. Opt-in for a second position:
-    /// `touch /tmp/dynamoe_inkling2_position_parity`.
+    /// `touch /tmp/dynamoe_inkling2_position_parity`. One position is not
+    /// enough for every state this checks (`sconv_kernel_size` is 4, so the
+    /// convolution mirror's ring only wraps at position 4), which is why
+    /// `testWhatAPrefillChunkPaysForItsLogits` compares EVERY position of the
+    /// first chunk and is not opt-in for that comparison: this case installs
+    /// three arenas a position, and eight of those is more memory than the run
+    /// needs to answer the question.
     func testAPositionOnOneCommitMatchesTheVisitsWalk() throws {
         let snapshot = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
@@ -5650,6 +5763,329 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 "visit \(worstVisit.index) at position \(position)"
             )
         }
+        withExtendedLifetime(engine) {}
+    }
+
+    /// What a prefill chunk pays for the logits it does not return, and which
+    /// visit order is cheaper at a chunk.
+    ///
+    /// Three arms over the same shards, the same stream and the same whole-set
+    /// arena, rotated over rounds with the first discarded (`#53`'s rule): the
+    /// block form asking every position for logits (what shipped through slice
+    /// 49), the prefill form asking only the last (slice 50), and the
+    /// visit-major block from before slice 49's position loop. The arena's
+    /// counters are printed and compared because a fill difference would be the
+    /// one thing that makes the arms incomparable -- the install is whole-set,
+    /// so the expectation is the same bytes in all three.
+    ///
+    /// The position-by-position comparison is NOT opt-in: it is the check that
+    /// caught the convolution mirror being read past its ring, which no
+    /// two-position parity case could see (`sconv_kernel_size` is 4, so the
+    /// first wrapped read is position 4). The timing arms are, behind
+    /// `/tmp/dynamoe_inkling2_prefill_form` (~30 s at `-O`).
+    func testWhatAPrefillChunkPaysForItsLogits() throws {
+        let timing = FileManager.default.fileExists(
+            atPath: "/tmp/dynamoe_inkling2_prefill_form"
+        )
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        let positions = 32
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let weights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: weights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+        }
+        let arenaLine = try inkling2InstallExpertArenas(
+            executor: executor, weights: weights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        XCTAssertFalse(arenaLine.contains("no arena"), arenaLine)
+        print("\u{1F50E} [inkling2 prefill] arena: " + arenaLine)
+
+        let visitRunner: Inkling2CPUForward.VisitRunner = {
+            layer, pass, hidden, blockStates, messages, position in
+            try executor.runVisit(
+                layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
+                messages: messages, position: position, workspace: workspace
+            )
+        }
+        let positionRunner: Inkling2CPUForward.PositionRunner = { position, embedding in
+            try executor.runPosition(embedding, position: position, workspace: workspace)
+        }
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        enum Arm: String, CaseIterable {
+            case fullBlock, lastOnly, visitMajor
+        }
+
+        func merged() -> Inkling2ArenaCounters {
+            Inkling2ArenaCounters.merged(executor.arenaStatistics)
+        }
+        func run(_ arm: Arm) throws -> (
+            seconds: Double, rows: [Int: [Float]], counters: Inkling2ArenaCounters
+        ) {
+            forward.reset()
+            forward.visitRunner = arm == .visitMajor ? visitRunner : nil
+            forward.positionRunner = arm == .visitMajor ? nil : positionRunner
+            var rows: [Int: [Float]] = [:]
+            let before = merged()
+            let began = DispatchTime.now().uptimeNanoseconds
+            var start = 0
+            while start < ids.count {
+                let end = min(start + 8, ids.count)
+                let chunk = Array(ids[start..<end])
+                if arm == .lastOnly {
+                    rows[end - 1] = try forward.forwardPrefillRecording(
+                        tokenIds: chunk, startingAt: start
+                    )
+                } else {
+                    rows[end - 1] = try forward.forwardBlockRecording(
+                        tokenIds: chunk, startingAt: start
+                    ).last ?? []
+                }
+                start = end
+            }
+            let seconds = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e9
+            XCTAssertEqual(forward.storedPositions, ids.count, "\(arm.rawValue) commits the block")
+            let after = merged()
+            var delta = Inkling2ArenaCounters()
+            delta.hits = after.hits - before.hits
+            delta.misses = after.misses - before.misses
+            delta.evictions = after.evictions - before.evictions
+            delta.bytesRead = after.bytesRead &- before.bytesRead
+            return (seconds, rows, delta)
+        }
+
+        // Before the timing: WHERE the two paths part, position by position.
+        // Chunks of ONE make every position's row readable, so a divergence is
+        // pinned to the first position that has it rather than to a chunk end.
+        func prefixRows(_ arm: Arm, count: Int) throws -> [[Float]] {
+            forward.reset()
+            forward.visitRunner = arm == .visitMajor ? visitRunner : nil
+            forward.positionRunner = arm == .visitMajor ? nil : positionRunner
+            var rows: [[Float]] = []
+            for position in 0..<count {
+                let chunk = [ids[position]]
+                if arm == .lastOnly {
+                    rows.append(try forward.forwardPrefillRecording(tokenIds: chunk, startingAt: position))
+                } else {
+                    rows.append(
+                        try forward.forwardBlockRecording(tokenIds: chunk, startingAt: position).last ?? []
+                    )
+                }
+            }
+            return rows
+        }
+        func relative(_ actual: [Float], _ reference: [Float]) -> Float {
+            guard actual.count == reference.count, !actual.isEmpty else { return .infinity }
+            var scale: Float = 0
+            var maximum: Float = 0
+            for index in 0..<actual.count {
+                scale = max(scale, abs(reference[index]))
+                maximum = max(maximum, abs(actual[index] - reference[index]))
+            }
+            return scale > 0 ? maximum / scale : maximum
+        }
+        do {
+            let walkRows = try runOnLargeStack { () -> Result<[[Float]], Error> in
+                do { return .success(try prefixRows(.visitMajor, count: 8)) } catch { return .failure(error) }
+            }.get()
+            let loopRows = try runOnLargeStack { () -> Result<[[Float]], Error> in
+                do { return .success(try prefixRows(.lastOnly, count: 8)) } catch { return .failure(error) }
+            }.get()
+            let loopAgain = try runOnLargeStack { () -> Result<[[Float]], Error> in
+                do { return .success(try prefixRows(.lastOnly, count: 8)) } catch { return .failure(error) }
+            }.get()
+            for position in 0..<8 {
+                let fromWalk = relative(loopRows[position], walkRows[position])
+                let fromLoop = relative(loopAgain[position], loopRows[position])
+                print(String(
+                    format: "\u{1F50E} [inkling2 prefill] position %d: loop %.3e from the walk, "
+                        + "loop again %.3e from the loop",
+                    position, fromWalk, fromLoop
+                ))
+                // The bar is the parity case's own: a commit boundary and a
+                // history rotation are not arithmetic.
+                XCTAssertLessThanOrEqual(
+                    fromWalk, 1e-5, "the loop at position \(position) against the walk"
+                )
+                XCTAssertEqual(fromLoop, 0, "the loop at position \(position) is not repeatable")
+            }
+        }
+        guard timing else {
+            print(
+                "\u{1F50E} [inkling2 prefill] timing arms skipped: "
+                    + "touch /tmp/dynamoe_inkling2_prefill_form"
+            )
+            withExtendedLifetime(engine) {}
+            return
+        }
+
+        var samples: [Arm: [Double]] = [:]
+        var rowsByArm: [Arm: [Int: [Float]]] = [:]
+        var countersByArm: [Arm: Inkling2ArenaCounters] = [:]
+        let rounds = 3
+        for round in 0..<rounds {
+            let rotated = (0..<Arm.allCases.count).map {
+                Arm.allCases[($0 + round) % Arm.allCases.count]
+            }
+            for arm in rotated {
+                // The block driver is deeper than a worker thread's stack
+                // (AGENTS.md records the SIGBUS), so it runs on the large one.
+                let result = runOnLargeStack {
+                    () -> Result<
+                        (seconds: Double, rows: [Int: [Float]], counters: Inkling2ArenaCounters),
+                        Error
+                    > in
+                    do { return .success(try run(arm)) } catch { return .failure(error) }
+                }
+                let measured = try result.get()
+                if round > 0 { samples[arm, default: []].append(measured.seconds) }
+                rowsByArm[arm] = measured.rows
+                countersByArm[arm] = measured.counters
+                print(String(
+                    format: "\u{1F50E} [inkling2 prefill] round %d %@: %.1f ms/position, "
+                        + "%d hit(s), %d miss(es), %llu B",
+                    round, arm.rawValue, measured.seconds * 1_000 / Double(positions),
+                    measured.counters.hits, measured.counters.misses, measured.counters.bytesRead
+                ))
+                // Repeatability control: the same arm twice in a row must return
+                // the same rows, or a cross-arm comparison means nothing. Billed
+                // per chunk so a divergence is LOCALISED to the chunk it starts
+                // in, which is what says whether the first position, the first
+                // continuation, or the whole loop is wrong.
+                let repeated = try runOnLargeStack {
+                    () -> Result<
+                        (seconds: Double, rows: [Int: [Float]], counters: Inkling2ArenaCounters),
+                        Error
+                    > in
+                    do { return .success(try run(arm)) } catch { return .failure(error) }
+                }.get()
+                var drifts: [String] = []
+                var worstDrift: Float = 0
+                for position in measured.rows.keys.sorted() {
+                    let a = measured.rows[position] ?? []
+                    let b = repeated.rows[position] ?? []
+                    let drift = zip(a, b).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+                    worstDrift = max(worstDrift, drift)
+                    drifts.append(String(format: "%d:%.3g", position, drift))
+                }
+                print(String(
+                    format: "\u{1F50E} [inkling2 prefill] round %d %@ repeat: %@ (worst %.3g), "
+                        + "%.1f ms/position",
+                    round, arm.rawValue, drifts.joined(separator: " "), worstDrift,
+                    repeated.seconds * 1_000 / Double(positions)
+                ))
+                if arm != .visitMajor {
+                    XCTAssertEqual(
+                        worstDrift, 0,
+                        "\(arm.rawValue) is not repeatable in round \(round)"
+                    )
+                }
+            }
+        }
+        func mean(_ arm: Arm) -> Double {
+            let measured = samples[arm] ?? []
+            return measured.isEmpty ? .infinity : measured.reduce(0, +) / Double(measured.count)
+        }
+        for arm in Arm.allCases {
+            print(String(
+                format: "\u{1F50E} [inkling2 prefill] mean %@: %.1f ms/position",
+                arm.rawValue, mean(arm) * 1_000 / Double(positions)
+            ))
+        }
+        print(String(
+            format: "\u{1F50E} [inkling2 prefill] fullBlock/lastOnly %.3f, visitMajor/lastOnly %.3f",
+            mean(.fullBlock) / mean(.lastOnly), mean(.visitMajor) / mean(.lastOnly)
+        ))
+
+        let reference = try XCTUnwrap(countersByArm[.lastOnly])
+        for arm in Arm.allCases {
+            let counters = try XCTUnwrap(countersByArm[arm], "\(arm.rawValue) counters")
+            print(String(
+                format: "\u{1F50E} [inkling2 prefill] %@ last round: %d hit(s), %d miss(es), %llu B",
+                arm.rawValue, counters.hits, counters.misses, counters.bytesRead
+            ))
+            // The control: the install is whole-set, so a fill difference here
+            // would mean the arms were not comparing the same work.
+            XCTAssertEqual(counters.misses, reference.misses, "\(arm.rawValue) misses")
+            XCTAssertEqual(counters.bytesRead, reference.bytesRead, "\(arm.rawValue) bytes")
+        }
+        // Answer first: skipping seven heads a chunk changes which rows are
+        // asked for, never the row that is sampled from.
+        let expected = try XCTUnwrap(rowsByArm[.lastOnly])
+        func worst(_ actual: [Float], _ reference: [Float]) -> Float {
+            guard actual.count == reference.count, !actual.isEmpty else { return .infinity }
+            var scale: Float = 0
+            var maximum: Float = 0
+            for index in 0..<actual.count {
+                scale = max(scale, abs(reference[index]))
+                maximum = max(maximum, abs(actual[index] - reference[index]))
+            }
+            return scale > 0 ? maximum / scale : maximum
+        }
+        for arm in [Arm.fullBlock, .visitMajor] {
+            let actual = try XCTUnwrap(rowsByArm[arm])
+            for position in expected.keys.sorted() {
+                let relative = worst(actual[position] ?? [], expected[position] ?? [])
+                print(String(
+                    format: "\u{1F50E} [inkling2 prefill] %@ against lastOnly at %d: %.3e",
+                    arm.rawValue, position, relative
+                ))
+                XCTAssertLessThanOrEqual(
+                    relative, 1e-5, "\(arm.rawValue) at position \(position)"
+                )
+            }
+        }
+        // The direction is the finding. Seven fewer 926 MB reads a chunk cannot
+        // be slower, and an equality would say the head was not what a chunk was
+        // paying for.
+        XCTAssertLessThan(mean(.lastOnly), mean(.fullBlock), "the prefill form's saving")
         withExtendedLifetime(engine) {}
     }
 

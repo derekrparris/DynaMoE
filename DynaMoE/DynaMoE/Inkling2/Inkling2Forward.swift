@@ -487,8 +487,49 @@ nonisolated public final class Inkling2CPUForward {
         imageRows: [Int: [Float]] = [:],
         onPosition: ((Int, [Float]) -> Void)? = nil
     ) throws -> [[Float]] {
+        let logits = try forwardBlockPositions(
+            tokenIds: tokenIds, startingAt: startPosition, imageRows: imageRows,
+            wantsLogits: { _ in true }, onPosition: onPosition
+        )
+        return tokenIds.indices.map { logits[$0] ?? [] }
+    }
+
+    /// The same block, asking only the LAST position for logits.
+    ///
+    /// The unembedding is 926 MB of BF16 behind one dispatch, 2.0-3.1 ms at the
+    /// published table (`Inkling2PublishedHeadTests`), and a prefill caller
+    /// samples from its last position alone -- so every other position still
+    /// runs its whole schedule (its KV rows are what makes the prefix usable)
+    /// and skips only the output read, the final norm and the head.
+    /// `testAPrefillAsksOnlyTheLastPositionForLogits` counts the head calls,
+    /// which is the part a numeric tolerance cannot see.
+    public func forwardPrefill(
+        tokenIds: [Int],
+        startingAt startPosition: Int,
+        imageRows: [Int: [Float]] = [:],
+        onPosition: ((Int, [Float]) -> Void)? = nil
+    ) throws -> [Float] {
+        guard let last = tokenIds.indices.last else { return [] }
+        let logits = try forwardBlockPositions(
+            tokenIds: tokenIds, startingAt: startPosition, imageRows: imageRows,
+            wantsLogits: { $0 == last }, onPosition: onPosition
+        )
+        return logits[last] ?? []
+    }
+
+    /// The block's body, with each position's logits requested by BLOCK OFFSET
+    /// (not absolute position). A skipped position is still RUN -- its visits
+    /// commit its KV rows and its histories -- and only its logits are dropped,
+    /// so the sequence afterwards is the same either way.
+    private func forwardBlockPositions(
+        tokenIds: [Int],
+        startingAt startPosition: Int,
+        imageRows: [Int: [Float]],
+        wantsLogits: (Int) -> Bool,
+        onPosition: ((Int, [Float]) -> Void)?
+    ) throws -> [Int: [Float]] {
         let count = tokenIds.count
-        guard count > 0 else { return [] }
+        guard count > 0 else { return [:] }
         try sequence.checkCapacity(position: startPosition + count - 1)
         // Every position's embedding first: a position's visits read only its
         // own hidden state, so nothing depends on the order of this pass.
@@ -524,16 +565,16 @@ nonisolated public final class Inkling2CPUForward {
             // One position at a time, each its own schedule: the runner holds
             // the cross-visit state, so the loop's per-visit interleaving has
             // nothing to share.
-            var results: [[Float]] = []
-            results.reserveCapacity(block.count)
-            for position in block {
+            var results: [Int: [Float]] = [:]
+            for (offset, position) in block.enumerated() {
                 let normed = try positionRunner(position.position, position.hidden)
+                guard wantsLogits(offset) else { continue }
                 let logits = try rawLogits(normed)
                 let softcapped = Inkling2Math.finalLogitSoftcap(
                     logits, softcap: config.finalLogitSoftcapping
                 )
                 onPosition?(position.position, softcapped)
-                results.append(softcapped)
+                results[offset] = softcapped
             }
             return results
         }
@@ -585,8 +626,10 @@ nonisolated public final class Inkling2CPUForward {
                 block[index].hidden = output
             }
         }
+        var results: [Int: [Float]] = [:]
+        guard block.indices.contains(where: wantsLogits) else { return results }
         let outputQuery = try weights.matrix(.attnResOutputQuery, layer: nil)
-        return try block.map { position -> [Float] in
+        for (offset, position) in block.enumerated() where wantsLogits(offset) {
             var hidden = blockRead(
                 blockStates: position.blockStates, partial: position.hidden, queries: [outputQuery]
             )[0]
@@ -598,8 +641,9 @@ nonisolated public final class Inkling2CPUForward {
                 logits, softcap: config.finalLogitSoftcapping
             )
             onPosition?(position.position, softcapped)
-            return softcapped
+            results[offset] = softcapped
         }
+        return results
     }
 
     /// Prefills `tokenIds` as one block and records them as the sequence's own
@@ -617,6 +661,27 @@ nonisolated public final class Inkling2CPUForward {
         onPosition: ((Int, [Float]) -> Void)? = nil
     ) throws -> [[Float]] {
         let logits = try forwardBlock(
+            tokenIds: tokenIds, startingAt: startPosition, imageRows: imageRows,
+            onPosition: onPosition
+        )
+        for offset in tokenIds.indices {
+            sequence.record(
+                token: imageRows[offset] != nil ? config.imageTokenID : tokenIds[offset]
+            )
+        }
+        return logits
+    }
+
+    /// The prefill form's recording wrapper: the same committed prefix as
+    /// `forwardBlockRecording`, and only the last position's logits.
+    @discardableResult
+    public func forwardPrefillRecording(
+        tokenIds: [Int],
+        startingAt startPosition: Int,
+        imageRows: [Int: [Float]] = [:],
+        onPosition: ((Int, [Float]) -> Void)? = nil
+    ) throws -> [Float] {
+        let logits = try forwardPrefill(
             tokenIds: tokenIds, startingAt: startPosition, imageRows: imageRows,
             onPosition: onPosition
         )

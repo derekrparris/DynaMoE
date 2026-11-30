@@ -292,18 +292,20 @@ nonisolated public enum Inkling2TurnRunner {
             }
             // A chunk of plain tokens goes through the BLOCK entry when the
             // forward has one: the same positions in the same order, but one
-            // block the device can share weight reads across (see
-            // `Inkling2CPUForward.forwardBlockRecording`). A chunk carrying an
-            // image row keeps the walk, because a supplied row has its own seam
-            // and the block would have to stop at it.
+            // entry per chunk (a progress report and a cancellation point) and
+            // -- since the draw reads the LAST position's logits alone -- the
+            // prefill form asks only that position for them. The unembedding is
+            // 926 MB behind one dispatch (2.0-3.1 ms at the published table), so
+            // a chunk of eight was buying seven rows nothing samples from.
+            // A chunk carrying an image row keeps the walk, because a supplied
+            // row has its own seam and the block would have to stop at it.
             let carriesImage = (position..<end).contains { imageRows[$0] != nil }
             if !carriesImage, let blocks = forward as? Inkling2CPUForward {
                 do {
                     let chunkIds = (position..<end).map { promptTokenIds[$0] }
-                    let chunkLogits = try blocks.forwardBlockRecording(
+                    logits = try blocks.forwardPrefillRecording(
                         tokenIds: chunkIds, startingAt: position
                     )
-                    logits = chunkLogits.last ?? logits
                 } catch {
                     throw Inkling2TurnError.prefillFailed(position: position, underlying: "\(error)")
                 }
