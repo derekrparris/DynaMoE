@@ -270,13 +270,15 @@ final class Inkling2StageTimingTests: XCTestCase {
         XCTAssertEqual(
             Set(committing),
             [.attentionFront, .attentionTail,
-             .mlpFront, .expertMixture]
+             .mlpFront, .expertMixture, .positionSchedule]
         )
         // Nine until slice 5 folded the post-attention convolution into the
         // attention tail and slice 6 folded the post-MLP one into the mixture:
         // a stage that can never be recorded is a lie in the table, so each was
-        // removed rather than left behind.
-        XCTAssertEqual(Inkling2VisitStage.allCases.count, 7)
+        // removed rather than left behind. Slice 49 ADDED one -- a whole
+        // position's schedule on one buffer -- and it commits, so it belongs to
+        // this set.
+        XCTAssertEqual(Inkling2VisitStage.allCases.count, 8)
     }
 }
 
@@ -535,6 +537,19 @@ final class Inkling2VisitProfileTests: XCTestCase {
         )
         for stage in Inkling2VisitStage.allCases {
             let time = profile.timing(stage)
+            if stage == .positionSchedule {
+                // Slice 49: a whole position on one buffer is a DRIVER's stage,
+                // and this harness walks per visit (it installs no arena, so the
+                // position loop falls back). A per-visit run that billed it, or a
+                // loop that did not, is the failure -- the loop's own assertion
+                // is in the walk that uses it.
+                XCTAssertEqual(
+                    time.wallNanoseconds, 0,
+                    "the per-visit walk billed a position schedule"
+                )
+                XCTAssertEqual(time.commits, 0)
+                continue
+            }
             if foldsMLPFront, stage == .mlpFront || stage == .mlpRead {
                 XCTAssertEqual(time.wallNanoseconds, 0, "\(stage) billed a folded stage")
                 XCTAssertEqual(time.commits, 0, "\(stage) billed a folded stage's buffer")

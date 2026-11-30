@@ -67,13 +67,20 @@ nonisolated public enum Inkling2VisitStage: String, Sendable, CaseIterable {
     /// down projection and the weighted fold -- and, since slice 6, the post-MLP
     /// convolution, which rides this buffer rather than paying its own commit.
     case expertMixture
+    /// A whole POSITION's schedule, when the position loop encodes every visit
+    /// into one command buffer (slice 49). It replaces every visit stage above
+    /// for that walk -- the per-visit cut is what the loop removes -- and it is
+    /// recorded once per SEGMENT (three a position: one per loop-core pass),
+    /// because a pass's cross-pass messages are built on the host and that is
+    /// where the loop has to stop.
+    case positionSchedule
 
     /// The stages that commit at least one command buffer.
     public var commits: Bool {
         switch self {
         case .hostPrep, .attentionState, .mlpRead: return false
         case .attentionFront, .attentionTail,
-             .mlpFront, .expertMixture: return true
+             .mlpFront, .expertMixture, .positionSchedule: return true
         }
     }
 }

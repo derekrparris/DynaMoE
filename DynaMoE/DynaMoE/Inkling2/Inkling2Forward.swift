@@ -207,6 +207,19 @@ nonisolated public final class Inkling2CPUForward {
     public typealias HeadRunner = (_ hidden: [Float]) throws -> [Float]
     public var headRunner: HeadRunner?
 
+    /// Runs a WHOLE position -- its schedule, the final residual read and the
+    /// final norm -- in place of the visit loop, or nil for the per-visit walk.
+    ///
+    /// A visit runner substitutes a visit because the schedule must have one
+    /// copy. This is the seam for the opposite trade: a driver that can hold
+    /// every cross-visit value on the device does not have to stop between
+    /// visits, and stopping is what a per-visit commit is. It returns the
+    /// NORMED final row -- the output residual read and the final norm are part
+    /// of the schedule it ran -- so this forward applies only the unembedding
+    /// and the softcap, exactly once, on top.
+    public typealias PositionRunner = (_ position: Int, _ embedding: [Float]) throws -> [Float]
+    public var positionRunner: PositionRunner?
+
     /// The unembedding's raw logits for one hidden row. The device head
     /// replaces `weights.logits` and nothing else.
     public func rawLogits(_ hidden: [Float]) throws -> [Float] {
@@ -350,6 +363,13 @@ nonisolated public final class Inkling2CPUForward {
         // detect and none may trust. Refusing here commits nothing.
         try sequence.checkCapacity(position: position)
         currentPosition = position
+        if let positionRunner {
+            let normed = try positionRunner(position, embedding)
+            let logits = try rawLogits(normed)
+            return Inkling2Math.finalLogitSoftcap(
+                logits, softcap: config.finalLogitSoftcapping
+            )
+        }
         var hidden = embedding
         // The attention-residual stack: one entry per append, as the reference
         // builds it (a boundary layer contributes its input twice).
@@ -500,6 +520,23 @@ nonisolated public final class Inkling2CPUForward {
                 Inkling2BlockPosition(hidden: hidden, blockStates: [], position: position)
             )
         }
+        if let positionRunner {
+            // One position at a time, each its own schedule: the runner holds
+            // the cross-visit state, so the loop's per-visit interleaving has
+            // nothing to share.
+            var results: [[Float]] = []
+            results.reserveCapacity(block.count)
+            for position in block {
+                let normed = try positionRunner(position.position, position.hidden)
+                let logits = try rawLogits(normed)
+                let softcapped = Inkling2Math.finalLogitSoftcap(
+                    logits, softcap: config.finalLogitSoftcapping
+                )
+                onPosition?(position.position, softcapped)
+                results.append(softcapped)
+            }
+            return results
+        }
         var snapshot: [(hidden: [Float], blockStates: [[Float]])]?
         var previous: [(hidden: [Float], blocks: [[Float]])] = Array(
             repeating: ([], []), count: count
@@ -633,6 +670,15 @@ nonisolated public final class Inkling2CPUForward {
         visitIndexForDebug = visitIndex
         passForDebug = pass
         let state = states[visitIndex]
+        // A device position loop owns the convolution histories while it runs,
+        // and the rows here are a mirror it has moved past. Fail closed: a
+        // stale tap computes a plausible number, not an error.
+        guard !state.historiesAreDeviceOwned else {
+            throw Inkling2ForwardError.unsupported(
+                "visit \(visitIndex)'s convolution histories belong to the device "
+                    + "position loop; write them back before running a host visit"
+            )
+        }
         let isFull = !config.isLocalLayer(layer)
         let block = config.nLayersPerAttnResBlock
         let blockResidual = initial

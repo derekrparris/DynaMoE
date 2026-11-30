@@ -280,6 +280,23 @@ nonisolated public final class Inkling2VisitState {
     /// `residentBytes` reports the rows HELD, which is what a KV budget prices.
     private var ringCapacity: Int { fp32Ring?.capacity ?? 0 }
 
+    /// Grows the FP32 ring so a batch of appends cannot have to grow it in the
+    /// middle of one command buffer.
+    ///
+    /// A device position encodes every visit's append into ONE buffer, and a
+    /// re-layout copies the held rows out of the old ring with `memcpy` on the
+    /// HOST -- rows the GPU has not written yet. Reserving before the position
+    /// is what keeps the growth where the previous segment has already been
+    /// waited for.
+    public func reserveRing(width: Int, rows: Int) throws {
+        guard storage == .float32, width > 0, rows > 0 else { return }
+        if fp32Ring == nil {
+            try resizeRing(toWidth: width, capacity: rows, rows: 0)
+        } else {
+            try ensureRingCapacity(rows)
+        }
+    }
+
     /// Hands every later ring allocation to this factory. A visit whose rows
     /// already exist refuses it: moving live rows between allocations is the
     /// caller's bug, not something a cache should do behind a reader's back.
@@ -357,6 +374,22 @@ nonisolated public final class Inkling2VisitState {
     /// Absolute position of `keys[0]`; a ring drops from the front.
     public private(set) var windowStart = 0
     public private(set) var convolutionHistory: [[[Float]]]
+
+    /// True while a device position loop owns this visit's convolution
+    /// histories: the rows above are then a mirror the device has moved past,
+    /// and the host graph refuses to run a visit on them rather than compute
+    /// from a stale tap (`Inkling2CPUForward.runVisit`). Cleared by every
+    /// host-side mutation -- a push, a reset, a rollback, a write-back -- so a
+    /// kind of interleaving the flag does not know about still re-uploads.
+    public private(set) var historiesAreDeviceOwned = false
+
+    /// Marks this visit's histories as the device loop's, once it has mirrored
+    /// them.
+    public func noteHistoriesMirrored() { historiesAreDeviceOwned = true }
+
+    /// Hands the histories back to the host graph, which the device loop calls
+    /// when a host turn needs them (through `syncHistoriesToHost`).
+    public func adoptHostHistories() { historiesAreDeviceOwned = false }
 
     /// Rows this visit may hold, or nil for no cap. A full-attention visit
     /// keeps every position, so this is the KV budget's cap on it; a ring visit
@@ -552,6 +585,7 @@ nonisolated public final class Inkling2VisitState {
         for index in convolutionHistory.indices where convolutionHistory[index].count > positions {
             convolutionHistory[index].removeLast(convolutionHistory[index].count - positions)
         }
+        historiesAreDeviceOwned = false
     }
 
     public func pushConvolution(_ index: Int, value: [Float]) {
@@ -559,6 +593,18 @@ nonisolated public final class Inkling2VisitState {
         convolutionHistory[index].append(value)
         let excess = convolutionHistory[index].count - historyDepth
         if excess > 0 { convolutionHistory[index].removeFirst(excess) }
+        // A host push means the host's rows are the current ones again, so a
+        // device mirror has to re-upload rather than keep its own rotation.
+        historiesAreDeviceOwned = false
+    }
+
+    /// Replaces one history wholesale, which is how a device mirror writes its
+    /// rows back into the sequence's own record.
+    public func replaceConvolutionHistory(_ index: Int, with rows: [[Float]]) {
+        guard index >= 0, index < convolutionHistory.count else { return }
+        let trimmed = rows.count > historyDepth ? Array(rows.suffix(historyDepth)) : rows
+        convolutionHistory[index] = trimmed
+        historiesAreDeviceOwned = false
     }
 
     /// The history for a convolution, oldest first, newest last.
@@ -579,6 +625,7 @@ nonisolated public final class Inkling2VisitState {
         committedPositions = 0
         windowStart = 0
         convolutionHistory = convolutionHistory.map { _ in [] }
+        historiesAreDeviceOwned = false
     }
 
     // MARK: - The flat FP32 ring
