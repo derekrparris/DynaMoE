@@ -570,6 +570,11 @@ nonisolated public enum Inkling2ExpertRowDispatch {
     /// measured with, and the two bodies cannot drift because they are one
     /// `inkling_expert_row_group_body`.
     public static let planKernelName = "inkling_expert_row_group1_plan_f32"
+    /// The same width-1 body with the ROUTE on the grid's y axis (slice 56).
+    /// One dispatch covers every route, which is thirty-one fewer launches a
+    /// visit than the per-route loop; a threadgroup's own work is identical, so
+    /// the fused form is checked against the per-route form to the bit.
+    public static let plannedRoutesKernelName = "inkling_expert_row_group1_plan_routes_f32"
     public static let threadgroup = 32
     /// Output rows one threadgroup projects. More than 1 is the priced shape
     /// that lost; it stays available so the table can be re-measured.
@@ -634,8 +639,69 @@ nonisolated public enum Inkling2SlotProjection {
         // does not declare is ignored, which is what lets a caller pass a
         // width-1 group kernel here without having to say so.
         arena.bind(UInt32(rows), to: encoder, index: 12)
+        Inkling2MetalForward.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: (rows + rowsPerGroup - 1) / rowsPerGroup, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threadgroup, height: 1, depth: 1)
+        )
+    }
+
+    /// The same projection over EVERY route in one dispatch (slice 56).
+    ///
+    /// `planIndex` is the grid's y coordinate here, so a route is issued by the
+    /// grid rather than by a host constant -- the difference from `encodePlanned`
+    /// and the whole of it. `outputRouteStride` slices the destination by route
+    /// (`2 * intermediate` for gate/up, `hidden` for down) and
+    /// `inputRouteStride` slices the source (`0` when every route reads the same
+    /// vector, as gate/up does; `intermediate` for down).
+    public static func encodePlannedRoutes(
+        pipeline: MTLComputePipelineState,
+        encoder: MTLComputeCommandEncoder,
+        slot: MTLBuffer,
+        plan: MTLBuffer,
+        slotStride: Int,
+        address: Inkling2ExpertSlotGeometry.SlotAddress,
+        isGateUp: Bool,
+        input: MTLBuffer, output: MTLBuffer,
+        inputRouteStride: Int, outputRouteStride: Int,
+        routeCount: Int,
+        rows: Int, logicalColumns: Int,
+        layout: Inkling2ExpertQuantLayout,
+        threadgroup: Int = Inkling2ExpertRowDispatch.threadgroup,
+        rowsPerGroup: Int = 1,
+        arena: Inkling2ScalarArena
+    ) {
+        let region = address.projection(isGateUp: isGateUp)
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(slot, offset: 0, index: 0)
+        encoder.setBuffer(slot, offset: 0, index: 1)
+        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(output, offset: 0, index: 3)
+        arena.bind(UInt32(logicalColumns), to: encoder, index: 4)
+        arena.bind(UInt32(region.weightRowStride), to: encoder, index: 5)
+        arena.bind(UInt32(region.scaleRowStride), to: encoder, index: 6)
+        arena.bind(UInt32(layout.blockSize), to: encoder, index: 7)
+        arena.bind(layout == .nvfp4, to: encoder, index: 8)
+        arena.bind(Float(1), to: encoder, index: 9)
+        arena.bind(UInt64(region.weightOffset), to: encoder, index: 10)
+        arena.bind(UInt64(region.scaleOffset), to: encoder, index: 11)
+        encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        arena.bind(UInt32(rows), to: encoder, index: 12)
+        encoder.setBuffer(plan, offset: 0, index: 13)
+        // Index 14 is the per-route plan index, which this kernel does not
+        // declare: its route IS the grid's y coordinate. Binding it anyway would
+        // be ignored, but leaving it unbound is what keeps the grid the only
+        // source of a route.
+        arena.bind(UInt64(slotStride), to: encoder, index: 15)
+        arena.bind(isGateUp, to: encoder, index: 16)
+        arena.bind(UInt32(outputRouteStride), to: encoder, index: 17)
+        arena.bind(UInt32(inputRouteStride), to: encoder, index: 18)
+        Inkling2MetalForward.bumpDispatch()
+        encoder.dispatchThreadgroups(
+            MTLSize(
+                width: (rows + rowsPerGroup - 1) / rowsPerGroup,
+                height: routeCount, depth: 1
+            ),
             threadsPerThreadgroup: MTLSize(width: threadgroup, height: 1, depth: 1)
         )
     }
@@ -686,6 +752,7 @@ nonisolated public enum Inkling2SlotProjection {
         arena.bind(UInt32(planIndex), to: encoder, index: 14)
         arena.bind(UInt64(slotStride), to: encoder, index: 15)
         arena.bind(isGateUp, to: encoder, index: 16)
+        Inkling2MetalForward.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: (rows + rowsPerGroup - 1) / rowsPerGroup, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: threadgroup, height: 1, depth: 1)

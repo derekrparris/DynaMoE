@@ -10239,6 +10239,317 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         withExtendedLifetime(downInput) {}
     }
 
+    /// The fused route form computes the per-route form's bits (slice 56).
+    ///
+    /// The mixture's route axis used to live in a host loop: four kernels per
+    /// route, thirty-two launches a visit, 74% of the dispatch census. Slice 56
+    /// puts the route on the grid's y axis, and that is only a shape change if
+    /// nothing in a thread's arithmetic moves -- every threadgroup must run the
+    /// same body on the same plan entry its per-route dispatch ran on, and the
+    /// fold must add route r to the sum routes 0..r-1 built. This case is the
+    /// proof, not the argument: both arms read the SAME slot bytes, the same
+    /// plan and the same activation, and every final accumulator value has to be
+    /// BIT-identical.
+    ///
+    /// Three things make it fail for a plausible bug rather than pass for a
+    /// fixture: the plan's slots are shuffled (a kernel that folded its own
+    /// route index instead of the plan's entry reads another expert), the
+    /// weights are signed and distinct (a fold that reversed the route order
+    /// moves a rounding), and both published quantizations run -- NVFP4 with a
+    /// per-expert outer scale and MXFP8 with none -- because the checkpoint
+    /// mixes them. A three-route mixture runs too: the grid's height is the
+    /// route count, and a kernel that read it from the config instead would
+    /// fold rows it does not have.
+    func testTheFusedMixtureRoutesComputeThePerRouteBits() throws {
+        let (device, library, queue) = try environment()
+        let hidden = 2_304, intermediate = 1_152
+
+        func pipeline(_ name: String) throws -> MTLComputePipelineState {
+            try XCTUnwrap(try device.makeComputePipelineState(
+                function: XCTUnwrap(library.makeFunction(name: name))
+            ))
+        }
+        let planned = try pipeline(Inkling2ExpertRowDispatch.planKernelName)
+        let plannedRoutes = try pipeline(Inkling2ExpertRowDispatch.plannedRoutesKernelName)
+        let swiglu = try pipeline("inkling_softcapped_swiglu_interleaved_f32")
+        let swigluRoutes = try pipeline("inkling_softcapped_swiglu_interleaved_routes_f32")
+        let accumulate = try pipeline("inkling_weighted_accumulate_plan_f32")
+        let accumulateRoutes = try pipeline("inkling_weighted_accumulate_plan_routes_f32")
+
+        // The two published layouts, at the published widths. The gate/up and
+        // down regions have different strides in BOTH, so a kernel that used one
+        // region's stride for the other is a wrong value.
+        let cases: [(name: String, layout: Inkling2ExpertQuantLayout, geometry: Inkling2ExpertSlotGeometry)] = [
+            ("nvfp4", .nvfp4, try XCTUnwrap(Inkling2ExpertSlotGeometry.make(
+                gateUpRows: 2 * intermediate, gateUpRowStride: hidden / 2,
+                gateUpScaleRowStride: hidden / 16,
+                downRows: hidden, downRowStride: intermediate / 2,
+                downScaleRowStride: intermediate / 16
+            ))),
+            ("mxfp8", .mxfp8, try XCTUnwrap(Inkling2ExpertSlotGeometry.make(
+                gateUpRows: 2 * intermediate, gateUpRowStride: hidden,
+                gateUpScaleRowStride: hidden / 32,
+                downRows: hidden, downRowStride: intermediate,
+                downScaleRowStride: intermediate / 32
+            ))),
+        ]
+
+        for entry in cases {
+            let layout = entry.layout
+            let geometry = entry.geometry
+            let address = geometry.slotAddress
+            let slotBytes = geometry.slotBytes
+            // Eight slots with a wide, signed byte pattern. The scale bytes
+            // are chosen for the SWIGLU's OWN ENVELOPE, not for "small": its
+            // `tanh(x / softcap)` returns NaN once |x| is past ~1,200 at
+            // softcap 30 (the ledger's `tanh` is an exp ratio under fast math,
+            // so the ratio is inf/inf), which is a fixture that has left the
+            // checkpoint's value range rather than a kernel bug -- measured
+            // here, twice. NVFP4 folds an outer scale of ~0.05, so E4M3 scales
+            // near 2^0 (56..60) land the gate at ~200; MXFP8 has no outer
+            // scale, so its E8M0 bytes are 116..120 (2^-11..2^-7) and the gate
+            // lands in single digits -- the range a real mixture runs in.
+            let slotCount = 8
+            let slotBuffer = try XCTUnwrap(
+                device.makeBuffer(length: slotCount * slotBytes, options: .storageModeShared)
+            )
+            let slotPointer = slotBuffer.contents()
+                .bindMemory(to: UInt8.self, capacity: slotCount * slotBytes)
+            for index in 0..<(slotCount * slotBytes) {
+                let inSlot = index % slotBytes
+                let isScale = (inSlot >= geometry.gateUpScaleOffset && inSlot < geometry.downWeightOffset)
+                    || inSlot >= geometry.downScaleOffset
+                slotPointer[index] = isScale
+                    ? (layout == .nvfp4 ? UInt8(56 + (index &* 7) % 5)
+                                         : UInt8(116 + (index &* 7) % 5))
+                    : UInt8(1 + (index &* 37) % 0x7E)
+            }
+
+            // The plan: shuffled slots, signed and distinct weights, and outer
+            // scales that differ per route.
+            let slots: [UInt32] = [5, 0, 7, 2, 3, 6, 1, 4]
+            let weights: [Float] = [0.5, -0.25, 0.375, -0.125, 0.0625, 0.25, -0.5, 0.125]
+            let planValues = (0..<slotCount).map { route in
+                Inkling2RouteEntry(
+                    slot: slots[route],
+                    outerGateUp: 0.05 + Float(route) * 0.01,
+                    outerDown: 0.125 + Float(route) * 0.02,
+                    weight: weights[route]
+                )
+            }
+            let plan = try XCTUnwrap(
+                device.makeBuffer(
+                    bytes: planValues,
+                    length: planValues.count * MemoryLayout<Inkling2RouteEntry>.stride,
+                    options: .storageModeShared
+                )
+            )
+
+            let input = try buffer(device, values(hidden, seed: 41))
+            let gateUpSingle = try buffer(device, [Float](repeating: 0, count: 2 * intermediate))
+            let intermediateSingle = try buffer(device, [Float](repeating: 0, count: intermediate))
+            let downSingle = try buffer(device, [Float](repeating: 0, count: hidden))
+            let accumulatorSingle = try buffer(device, [Float](repeating: 0, count: hidden))
+            let gateUpRoutesBuffer = try buffer(
+                device, [Float](repeating: 0, count: slotCount * 2 * intermediate)
+            )
+            let intermediateRoutesBuffer = try buffer(
+                device, [Float](repeating: 0, count: slotCount * intermediate)
+            )
+            let downRoutesBuffer = try buffer(
+                device, [Float](repeating: 0, count: slotCount * hidden)
+            )
+            let accumulatorRoutes = try buffer(device, [Float](repeating: 0, count: hidden))
+            // `setBytes` takes an inout pointer, so these travel as vars.
+            var intermediateConstant = UInt32(intermediate)
+            var hiddenConstant = UInt32(hidden)
+            var gateUpRouteStride = UInt32(2 * intermediate)
+            var softcapConstant = Float(30)
+
+            func clear(_ buffer: MTLBuffer, _ count: Int) {
+                let pointer = buffer.contents().bindMemory(to: Float.self, capacity: count)
+                for index in 0..<count { pointer[index] = 0 }
+            }
+
+            // One mixture through the per-route form, then the same mixture
+            // through the fused form, each in ONE command buffer and each from
+            // an identical starting state.
+            func perRoute(_ routeCount: Int) throws -> [Float] {
+                clear(accumulatorSingle, hidden)
+                let arena = Inkling2ScalarArena(device: device)
+                defer { arena.clear() }
+                guard let command = queue.makeCommandBuffer(),
+                      let encoder = command.makeComputeCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("could not make a command buffer")
+                }
+                do {
+                    for route in 0..<routeCount {
+                        Inkling2SlotProjection.encodePlanned(
+                            pipeline: planned, encoder: encoder, slot: slotBuffer,
+                            plan: plan, planIndex: route, slotStride: slotBytes,
+                            address: address, isGateUp: true,
+                            input: input, output: gateUpSingle,
+                            rows: 2 * intermediate, logicalColumns: hidden,
+                            layout: layout, arena: arena
+                        )
+                        encoder.setComputePipelineState(swiglu)
+                        encoder.setBuffer(gateUpSingle, offset: 0, index: 0)
+                        encoder.setBuffer(intermediateSingle, offset: 0, index: 1)
+                        encoder.setBytes(&intermediateConstant, length: MemoryLayout<UInt32>.stride, index: 2)
+                        encoder.setBytes(&softcapConstant, length: MemoryLayout<Float>.stride, index: 3)
+                        encoder.setBytes(&softcapConstant, length: MemoryLayout<Float>.stride, index: 4)
+                        encoder.dispatchThreads(
+                            MTLSize(width: intermediate, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                        )
+                        Inkling2SlotProjection.encodePlanned(
+                            pipeline: planned, encoder: encoder, slot: slotBuffer,
+                            plan: plan, planIndex: route, slotStride: slotBytes,
+                            address: address, isGateUp: false,
+                            input: intermediateSingle, output: downSingle,
+                            rows: hidden, logicalColumns: intermediate,
+                            layout: layout, arena: arena
+                        )
+                        encoder.setComputePipelineState(accumulate)
+                        encoder.setBuffer(accumulatorSingle, offset: 0, index: 0)
+                        encoder.setBuffer(downSingle, offset: 0, index: 1)
+                        encoder.setBytes(&hiddenConstant, length: MemoryLayout<UInt32>.stride, index: 3)
+                        encoder.setBuffer(plan, offset: 0, index: 4)
+                        var planIndex = UInt32(route)
+                        encoder.setBytes(&planIndex, length: MemoryLayout<UInt32>.stride, index: 5)
+                        encoder.dispatchThreads(
+                            MTLSize(width: hidden, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                        )
+                    }
+                } catch {
+                    encoder.endEncoding()
+                    throw error
+                }
+                encoder.endEncoding()
+                command.commit()
+                command.waitUntilCompleted()
+                if let error = command.error { throw error }
+                return read(accumulatorSingle, hidden)
+            }
+            func fused(_ routeCount: Int) throws -> [Float] {
+                clear(accumulatorRoutes, hidden)
+                let arena = Inkling2ScalarArena(device: device)
+                defer { arena.clear() }
+                guard let command = queue.makeCommandBuffer(),
+                      let encoder = command.makeComputeCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("could not make a command buffer")
+                }
+                do {
+                    Inkling2SlotProjection.encodePlannedRoutes(
+                        pipeline: plannedRoutes, encoder: encoder, slot: slotBuffer,
+                        plan: plan, slotStride: slotBytes,
+                        address: address, isGateUp: true,
+                        input: input, output: gateUpRoutesBuffer,
+                        inputRouteStride: 0, outputRouteStride: 2 * intermediate,
+                        routeCount: routeCount,
+                        rows: 2 * intermediate, logicalColumns: hidden,
+                        layout: layout, arena: arena
+                    )
+                    encoder.setComputePipelineState(swigluRoutes)
+                    encoder.setBuffer(gateUpRoutesBuffer, offset: 0, index: 0)
+                    encoder.setBuffer(intermediateRoutesBuffer, offset: 0, index: 1)
+                    encoder.setBytes(&intermediateConstant, length: MemoryLayout<UInt32>.stride, index: 2)
+                    encoder.setBytes(&softcapConstant, length: MemoryLayout<Float>.stride, index: 3)
+                    encoder.setBytes(&softcapConstant, length: MemoryLayout<Float>.stride, index: 4)
+                    encoder.setBytes(&gateUpRouteStride, length: MemoryLayout<UInt32>.stride, index: 5)
+                    encoder.setBytes(&intermediateConstant, length: MemoryLayout<UInt32>.stride, index: 6)
+                    encoder.dispatchThreads(
+                        MTLSize(width: intermediate, height: routeCount, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                    )
+                    Inkling2SlotProjection.encodePlannedRoutes(
+                        pipeline: plannedRoutes, encoder: encoder, slot: slotBuffer,
+                        plan: plan, slotStride: slotBytes,
+                        address: address, isGateUp: false,
+                        input: intermediateRoutesBuffer, output: downRoutesBuffer,
+                        inputRouteStride: intermediate, outputRouteStride: hidden,
+                        routeCount: routeCount,
+                        rows: hidden, logicalColumns: intermediate,
+                        layout: layout, arena: arena
+                    )
+                    encoder.setComputePipelineState(accumulateRoutes)
+                    encoder.setBuffer(accumulatorRoutes, offset: 0, index: 0)
+                    encoder.setBuffer(downRoutesBuffer, offset: 0, index: 1)
+                    encoder.setBytes(&hiddenConstant, length: MemoryLayout<UInt32>.stride, index: 3)
+                    encoder.setBuffer(plan, offset: 0, index: 4)
+                    var routeCountConstant = UInt32(routeCount)
+                    encoder.setBytes(&routeCountConstant, length: MemoryLayout<UInt32>.stride, index: 5)
+                    encoder.setBytes(&hiddenConstant, length: MemoryLayout<UInt32>.stride, index: 6)
+                    encoder.dispatchThreads(
+                        MTLSize(width: hidden, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                    )
+                } catch {
+                    encoder.endEncoding()
+                    throw error
+                }
+                encoder.endEncoding()
+                command.commit()
+                command.waitUntilCompleted()
+                if let error = command.error { throw error }
+                return read(accumulatorRoutes, hidden)
+            }
+
+            for routeCount in [slotCount, 3] {
+                let one = try perRoute(routeCount)
+                // Diagnostics for the fixture: the last route's gate/up and the
+                // SwiGLU output, so a NaN can be located before it is blamed on
+                // the fusion.
+                let gateUpProbe = read(gateUpSingle, 2 * intermediate)
+                let intermediateProbe = read(intermediateSingle, intermediate)
+                print(
+                    "\u{1F50E} [inkling2 fusion pin] \(entry.name) \(routeCount) probe: "
+                        + "gateUp \(gateUpProbe.min() ?? 0)...\(gateUpProbe.max() ?? 0) "
+                        + "nan \(gateUpProbe.filter { !$0.isFinite }.count), "
+                        + "intermediate \(intermediateProbe.min() ?? 0)..."
+                        + "\(intermediateProbe.max() ?? 0) "
+                        + "nan \(intermediateProbe.filter { !$0.isFinite }.count), "
+                        + "slot \(geometry.slotBytes) B, "
+                        + "gateUpStride \(address.gateUpWeightRowStride)/"
+                        + "\(address.gateUpScaleRowStride), "
+                        + "downStride \(address.downWeightRowStride)/"
+                        + "\(address.downScaleRowStride)"
+                )
+                let other = try fused(routeCount)
+                XCTAssertTrue(
+                    one.allSatisfy { $0.isFinite },
+                    "\(entry.name) \(routeCount): the PER-ROUTE arm went degenerate"
+                )
+                XCTAssertTrue(
+                    other.allSatisfy { $0.isFinite },
+                    "\(entry.name) \(routeCount): the FUSED arm went degenerate"
+                )
+                print(
+                    "\u{1F50E} [inkling2 fusion pin] \(entry.name) \(routeCount): "
+                        + "per-route \(one.min() ?? 0)...\(one.max() ?? 0), "
+                        + "fused \(other.min() ?? 0)...\(other.max() ?? 0), "
+                        + "nan \(one.filter { !$0.isFinite }.count)/\(other.filter { !$0.isFinite }.count)"
+                )
+                // The fixture must not be all zeros: two arms that both computed
+                // nothing would be bit-identical for the wrong reason.
+                XCTAssertGreaterThan(
+                    one.map { abs($0) }.max() ?? 0, 0,
+                    "\(entry.name) \(routeCount): the mixture is identically zero"
+                )
+                var worst = 0.0
+                for column in 0..<hidden {
+                    let scale = max(abs(one[column]), 1e-6)
+                    worst = max(worst, Double(abs(other[column] - one[column]) / scale))
+                }
+                XCTAssertEqual(
+                    worst, 0,
+                    "\(entry.name) \(routeCount): the fused form is not the per-route form's bits"
+                )
+            }
+        }
+    }
+
     /// The shipped expert row kernel and the block kernel compute the same
     /// mixture at the published slot shape.
     ///

@@ -1611,6 +1611,162 @@ final class Inkling2VisitProfileTests: XCTestCase {
         XCTAssertGreaterThan(marginal, 0, "an injected dispatch must cost something")
     }
 
+    // MARK: Fusing the mixture's route axis
+
+    /// What fusing the mixture's route axis is worth to a whole position, and
+    /// proof that it moved only the launches (slice 56).
+    ///
+    /// Slice 55 counted the dispatches: 49.7 a visit, 74% of them the expert
+    /// mixture's four kernels times eight routes, and one launch inside a visit
+    /// costs about a microsecond. So this is the fusion that count named: the
+    /// route becomes the grid's y coordinate, four dispatches cover the whole
+    /// mixture instead of thirty-two, and the per-route loop stays reachable as
+    /// the arm it is measured against.
+    ///
+    /// Two claims are checked here rather than argued:
+    ///
+    ///   * the census falls by EXACTLY `4 * (topK - 1)` a visit -- fewer is a
+    ///     route the fusion dropped, more is a launch it added somewhere else;
+    ///   * the position's final normed row is BIT-identical between the arms.
+    ///     The fusion is a shape change, so any drift at all is a bug, and a
+    ///     full position is the widest test of that: 48 visits, 384 expert
+    ///     slices and a residual path in between.
+    ///
+    /// The wall difference is measured in rotated PAIRS inside a round, never
+    /// arm-first: the GPU ramps its clock over the first tens of milliseconds
+    /// and a first pass here is several percent fast for being first (slice 53).
+    ///
+    /// Opt-in (`touch /tmp/dynamoe_inkling2_route_fusion`), `-O` only.
+    func testWhatFusingTheMixtureRoutesIsWorthToAPosition() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_route_fusion"),
+            "opt-in: touch /tmp/dynamoe_inkling2_route_fusion (the route-fusion measurement)"
+        )
+        let harness = try harness()
+        let config = harness.config
+        let metal = harness.metal
+        let workspace = harness.workspace
+        let arenaLine = try inkling2InstallExpertArenas(
+            executor: metal, weights: metal.weights, summary: harness.summary,
+            snapshot: try snapshot(), config: config, catalog: metal.weights.catalog,
+            positions: 8
+        )
+        print("\u{1F50E} [inkling2 fusion] arena: " + arenaLine)
+        print(
+            "\u{1F50E} [inkling2 fusion] the seam's default is "
+                + "\(metal.fusesMixtureRoutes) (the dipstick, not the claim)"
+        )
+        XCTAssertGreaterThan(config.numExpertsPerToken, 1, "a fusion needs a route axis")
+
+        // Count the visits a position runs, so the expected launch saving is
+        // derived rather than assumed.
+        var visits = 0
+        let forward = harness.forward
+        let originalRunner = forward.visitRunner
+        forward.visitRunner = { layer, pass, hidden, blockStates, messages, position in
+            visits += 1
+            guard let runner = originalRunner else {
+                throw Inkling2ForwardError.unsupported("no visit runner")
+            }
+            return try runner(layer, pass, hidden, &blockStates, messages, position)
+        }
+        defer { forward.visitRunner = originalRunner }
+
+        let steps = max(1, config.numExpertsPerToken - 1) * 4
+        var arm: [Bool: [(millis: Double, census: Int, output: [Float], visits: Int)]] = [:]
+        func run(fused: Bool) throws -> (millis: Double, census: Int, output: [Float], visits: Int) {
+            metal.fusesMixtureRoutes = fused
+            defer { metal.fusesMixtureRoutes = true }
+            forward.reset()
+            metal.resetDispatchCensus()
+            metal.countsDispatches = true
+            visits = 0
+            let began = CFAbsoluteTimeGetCurrent()
+            let output = try forward.forwardToken(token: 0, position: 0)
+            let seconds = CFAbsoluteTimeGetCurrent() - began
+            metal.countsDispatches = false
+            return (seconds * 1_000, metal.dispatchCensus, output, visits)
+        }
+
+        // One discarded pass per arm: the first position of a process pays ring
+        // allocation and page faults that belong to neither form.
+        _ = try run(fused: false)
+        _ = try run(fused: true)
+
+        var order = [false, true]
+        for _ in 0..<8 {
+            for fused in order { arm[fused, default: []].append(try run(fused: fused)) }
+            order = [order[1], order[0]]
+        }
+        guard let off = arm[false], let on = arm[true],
+              off.count == on.count, !off.isEmpty else {
+            return XCTFail("an arm recorded nothing")
+        }
+
+        // Determinism and shape before anything is compared: a max-built worst
+        // case swallows a NaN and reports a clean run (slice 54's own bug).
+        let offOutput = off[0].output
+        XCTAssertFalse(offOutput.isEmpty, "the position produced nothing")
+        XCTAssertTrue(
+            offOutput.allSatisfy { $0.isFinite } && on.allSatisfy { $0.output.allSatisfy { $0.isFinite } },
+            "a position went degenerate before it was compared"
+        )
+        let oneVisits = off[0].visits
+        XCTAssertEqual(oneVisits, on[0].visits, "the arms ran different visits")
+        XCTAssertGreaterThan(oneVisits, 0, "no visit ran")
+        // EXACT: the fusion removes `4 * (topK - 1)` launches a visit and adds
+        // none, so a count that is merely close is a bug either way.
+        let expected = (off[0].census - on[0].census)
+        XCTAssertEqual(
+            expected, steps * oneVisits,
+            "the fusion must remove exactly \(steps) launches a visit"
+        )
+        for (index, other) in on.enumerated() {
+            XCTAssertEqual(
+                other.census, on[0].census, "the fused census moved between rounds"
+            )
+            XCTAssertEqual(
+                off[index].census, off[0].census, "the per-route census moved between rounds"
+            )
+            XCTAssertEqual(other.output.count, offOutput.count, "the position's shape moved")
+            let drift = zip(other.output, offOutput).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertEqual(
+                drift, 0,
+                "round \(index): the fused form is not the per-route form's bits"
+            )
+            let offDrift = zip(off[index].output, offOutput).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertEqual(offDrift, 0, "round \(index): the per-route arm is not deterministic")
+        }
+
+        func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            return sorted.isEmpty ? 0 : sorted[sorted.count / 2]
+        }
+        // A saving is `per-route - fused`: the per-route arm is the baseline,
+        // so a negative difference would mean the fusion LOST.
+        let paired = zip(off, on).map { $0.millis - $1.millis }
+        let saved = median(paired)
+        let offMedian = median(off.map { $0.millis })
+        let onMedian = median(on.map { $0.millis })
+        print(
+            "\u{1F50E} [inkling2 fusion] per-route "
+                + "\(String(format: "%.3f", offMedian)) ms, fused "
+                + "\(String(format: "%.3f", onMedian)) ms per position; paired saving "
+                + "\(String(format: "%.3f", saved)) ms "
+                + "(\(String(format: "%.2f", 100 * saved / max(offMedian, 1e-9)))%)"
+        )
+        print(
+            "\u{1F50E} [inkling2 fusion] \(off[0].census) -> \(on[0].census) dispatch(es) "
+                + "over \(oneVisits) visit(s): \(expected) removed = "
+                + "\(steps) x \(oneVisits)"
+        )
+        let traces = zip(off, on).map {
+            String(format: "%.3f/%.3f", $0.millis, $1.millis)
+        }
+        print("\u{1F50E} [inkling2 fusion] paired trace (per-route/fused): " + traces.joined(separator: " "))
+        XCTAssertGreaterThan(saved, 0, "the fusion is not worth a position")
+    }
+
     // MARK: The cold/warm arena comparison
 
 
