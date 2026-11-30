@@ -69,6 +69,7 @@ nonisolated public final class Inkling2DeviceWeights {
     private let cacheLock = NSLock()
     private var matrixCache: [String: [Float]] = [:]
 
+
     public init(
         config: Inkling2Config, catalog: Inkling2WeightCatalog, shardBuffers: [UInt32: MTLBuffer],
         fileOrigins: [UInt32: UInt64] = [:]
@@ -283,6 +284,10 @@ nonisolated public final class Inkling2DeviceWorkspace {
     public let routerScores: MTLBuffer
     public let routeIndices: MTLBuffer
     public let routeWeights: MTLBuffer
+    /// One visit's route plan (slice 48): the slot and outer scales of each
+    /// routed expert, gathered out of its layer's table by the router's own
+    /// indices so the host never reads the selection back. One entry per route.
+    public let routePlan: MTLBuffer
     public let expertGateUp: MTLBuffer
     public let expertIntermediate: MTLBuffer
     public let expertDown: MTLBuffer
@@ -417,6 +422,9 @@ nonisolated public final class Inkling2DeviceWorkspace {
         routerScores = try make(config.numRoutedExperts * MemoryLayout<Float>.stride, "router scores")
         routeIndices = try make(config.numExpertsPerToken * MemoryLayout<UInt32>.stride, "route indices")
         routeWeights = try make(config.numExpertsPerToken * MemoryLayout<Float>.stride, "route weights")
+        routePlan = try make(
+            config.numExpertsPerToken * MemoryLayout<Inkling2RouteEntry>.stride, "route plan"
+        )
         expertGateUp = try make(2 * config.moeIntermediateSize * MemoryLayout<Float>.stride, "expert gate/up")
         expertIntermediate = try make(config.moeIntermediateSize * MemoryLayout<Float>.stride, "expert intermediate")
         expertDown = try make(hiddenBytes, "expert down")
@@ -813,6 +821,22 @@ nonisolated public final class Inkling2MetalForward {
     /// the host path regardless: there is no gate to move.
     public var foldsMessageGates = true
 
+    /// Runs the expert mixture in the attention half's own buffer (slice 48), so
+    /// a visit commits once instead of twice.
+    ///
+    /// The second commit existed for one reason: the eight slots a mixture reads
+    /// are the router's top-k, a DEVICE value, so the host had to stop the queue
+    /// and read it back before it could bind them. With a fixed pair-to-slot map
+    /// (a complete canonical arena) the slot is a function of an expert index the
+    /// kernel can read for itself, and the host no longer needs the selection at
+    /// all. Slice 45 priced the boundary this removes at 0.136-0.212 ms a visit.
+    ///
+    /// It requires a canonical arena that is COMPLETE. A device-addressed read of
+    /// a pair that was never filled would serve another expert's bytes as a
+    /// plausible number, so the fold refuses to engage rather than risk it, and
+    /// `runVisit` falls back to the two-commit path.
+    public var foldsMixtureIntoAttentionHalf = true
+
     /// Rings a device visit appends its rows into: one pair of `.storageModeShared`
     /// buffers per ring, attached to a state before its first append.
     ///
@@ -871,6 +895,12 @@ nonisolated public final class Inkling2MetalForward {
     /// `Inkling2ArenaCapacity` floors it there.
     public private(set) var expertArenas: [Inkling2InstalledExpertArena] = []
 
+    /// Per-layer route tables (slice 48), keyed by layer and tagged with the
+    /// arena capacity they were built against so a re-install rebuilds them: the
+    /// slot map changes with the arena, and a stale table would address another
+    /// expert's bytes while every shape still looked right.
+    private var mixtureTables: [Int: (buffer: MTLBuffer, arenaIndex: Int)] = [:]
+
     /// Every arena's counters as they stand now. The profile reads the same
     /// snapshot per visit; this is what a walk takes once, at the end, when it
     /// wants the whole run's figures for a replay to reproduce.
@@ -899,11 +929,18 @@ nonisolated public final class Inkling2MetalForward {
     /// Installing the same geometry twice replaces the first arena of that
     /// layout (a re-install is a resize, not a second cache); a different
     /// geometry adds one beside it, because the two cannot share slots.
+    ///
+    /// `canonicalLayers` asks for a FIXED pair-to-slot map (slice 48), which is
+    /// what lets a device resolve an expert's slot from the router's own index
+    /// and removes the routing read-back from a visit. It is honoured only when
+    /// the arena can hold every pair those layers pack; otherwise the arena
+    /// keeps the recency rule and the fold stays off.
     public func installExpertArena(
         capacity: Int,
         geometry: Inkling2ExpertSlotGeometry,
         reader: Inkling2ArenaShardReader,
-        admission: Inkling2ArenaAdmission = .byFrequency
+        admission: Inkling2ArenaAdmission = .byFrequency,
+        canonicalLayers: [Int] = []
     ) throws {
         // A bypassed miss is READ and thrown away, so it still needs a slot that
         // outlives the fill -- and one fill carries a whole visit's routing.
@@ -919,13 +956,72 @@ nonisolated public final class Inkling2MetalForward {
         }
         let arena = Inkling2ExpertArena(
             capacity: capacity, geometry: geometry,
-            scratchSlots: scratch, admission: admission
+            scratchSlots: scratch, admission: admission,
+            canonical: Inkling2CanonicalSlots.slots(
+                for: canonicalLayers, experts: config.numRoutedExperts, capacity: capacity
+            )
         )
         arena.attachSlotBuffer(buffer)
         expertArenas.removeAll { $0.geometry == geometry }
         expertArenas.append(Inkling2InstalledExpertArena(
             geometry: geometry, arena: arena, reader: reader
         ))
+    }
+
+    /// Fills every slot of every fixed-map arena, so the mixture may address an
+    /// expert on the DEVICE.
+    ///
+    /// The gate the fold needs is "every pair this arena packs is resident", not
+    /// "nothing was evicted lately": a device-addressed read of an unfilled pair
+    /// serves whoever holds that slot, which is a plausible number rather than a
+    /// crash. Filling up front is what makes the gate true, and it is why this
+    /// runs at install rather than inside a turn -- the bytes are the ones the
+    /// first positions would have read anyway, and reading them here keeps them
+    /// off a position's critical path.
+    ///
+    /// Returns what it read, for the load log.
+    @discardableResult
+    public func preloadExpertArenas() throws -> (pairs: Int, bytes: UInt64, nanoseconds: UInt64) {
+        var pairs = 0
+        var bytes: UInt64 = 0
+        let started = DispatchTime.now().uptimeNanoseconds
+        for installed in expertArenas {
+            guard let canonical = installed.arena.canonical else { continue }
+            if installed.arena.isComplete { continue }
+            var requests: [Inkling2ExpertArena.FillRequest] = []
+            requests.reserveCapacity(canonical.pairCount)
+            for layer in canonical.layers {
+                for expert in 0..<canonical.experts where
+                    installed.arena.canonicalSlot(layer: layer, expert: expert) != nil {
+                    let gateUp = try weights.expertBank(.expertW13, layer: layer, expert: expert)
+                    let down = try weights.expertBank(.expertW2, layer: layer, expert: expert)
+                    requests.append(Inkling2ExpertArena.FillRequest(
+                        layer: layer, expert: expert,
+                        gateUpSourceOffset: gateUp.fileWeightOffset,
+                        gateUpScaleSourceOffset: gateUp.fileScaleOffset,
+                        downSourceOffset: down.fileWeightOffset,
+                        downScaleSourceOffset: down.fileScaleOffset
+                    ))
+                }
+            }
+            pairs += requests.count
+            bytes &+= UInt64(try installed.arena.fill(requests, reader: installed.reader).count)
+                &* UInt64(installed.geometry.slotBytes)
+        }
+        let elapsed = DispatchTime.now().uptimeNanoseconds - started
+        return (pairs, bytes, elapsed)
+    }
+
+    /// True when the layer's mixture can be encoded with a device-resolved route:
+    /// an arena holds every expert of this layer at a fixed slot, and the arena
+    /// is complete.
+    public func canonicalArena(forLayer layer: Int) -> Inkling2InstalledExpertArena? {
+        for installed in expertArenas {
+            guard installed.arena.isComplete,
+                  installed.arena.canonicalSlot(layer: layer, expert: 0) != nil else { continue }
+            return installed
+        }
+        return nil
     }
 
     /// Removes every arena, so the mixture goes back to the shard mmap.
@@ -961,6 +1057,9 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_attention_split_combine_f32",
         "inkling_expert_row_f32",
         Inkling2ExpertRowDispatch.kernelName,
+        Inkling2ExpertRowDispatch.planKernelName,
+        "inkling_route_plan_f32",
+        "inkling_weighted_accumulate_plan_f32",
         "inkling_router_topk_f32",
         "bf16_gemv_rows8",
         "bf16_gemv_rows",
@@ -1796,12 +1895,24 @@ nonisolated public final class Inkling2MetalForward {
         // and NOT normed inputs: the norm runs on the device, into the same
         // three workspace buffers the projections bind.
         messageGates: Inkling2AttentionGateInputs? = nil,
+        // Runs the expert mixture in this half's last buffer too (slice 48), so a
+        // visit commits once. It needs the MLP front for the same reason the
+        // front needed the convolution: that is what writes the routing it reads,
+        // and the fold's own gate -- a complete fixed-map arena -- is the
+        // caller's to check.
+        mixture: Inkling2AttentionHalfMixture? = nil,
         profile: Inkling2VisitProfile? = nil
     ) throws -> [Float] {
         if mlpFront != nil, !foldsPostAttentionConvolution {
             throw Inkling2ForwardError.unsupported(
                 "the MLP front folds into the attention tail only behind the "
                     + "post-attention convolution that writes its input"
+            )
+        }
+        if mixture != nil, mlpFront == nil {
+            throw Inkling2ForwardError.unsupported(
+                "the mixture folds into the attention half only behind the MLP "
+                    + "front whose routing it reads"
             )
         }
         let stageStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
@@ -2223,6 +2334,24 @@ nonisolated public final class Inkling2MetalForward {
             )
             profile?.recordFoldedMLPFront()
         }
+        // The expert mixture rides it too (slice 48): the front above wrote the
+        // routing, and the plan turns that device value into eight slots, so
+        // nothing here needs the host to have read the selection.
+        if let mixture {
+            let bytes = try encodePlannedMixture(
+                encoder: tailEncoder, layer: layer, state: state,
+                installed: mixture.installed, table: mixture.table,
+                addsFoldedResidual: mixture.addsFoldedResidual,
+                workspace: workspace, arena: tailArena
+            )
+            profile?.recordFoldedMixture()
+            profile?.recordExperts(count: config.numExpertsPerToken, bytes: bytes)
+            if !expertArenas.isEmpty {
+                profile?.recordArena(Inkling2ArenaCounters.merged(
+                    expertArenas.map { $0.arena.statistics }
+                ))
+            }
+        }
 
         tailEncoder.endEncoding()
         tailEncoded = true
@@ -2255,6 +2384,13 @@ nonisolated public final class Inkling2MetalForward {
         }
         if foldsPostAttentionConvolution {
             state.pushConvolution(2, value: readBack(workspace.projectionOutput, count: hidden))
+        }
+        if mixture != nil {
+            // The mixture's own history is the accumulator BEFORE its
+            // convolution -- the same value the two-commit path pushes -- and the
+            // visit's output is the folded residual the last dispatch wrote.
+            state.pushConvolution(3, value: readBack(workspace.residualAccumulator, count: hidden))
+            return readBack(workspace.hidden, count: hidden)
         }
         return readBack(workspace.projectionOutput, count: hidden)
     }
@@ -2529,6 +2665,30 @@ nonisolated public final class Inkling2MetalForward {
             self.stack = stack
             self.message = message
             self.appendsSeed = appendsSeed
+        }
+    }
+
+    /// What the mixture needs when the DEVICE resolves its routing (slice 48).
+    ///
+    /// `installed` is the arena that holds every expert of this layer at a fixed
+    /// slot -- the caller only builds one of these when that arena is COMPLETE,
+    /// because an unfilled slot would serve another expert's bytes -- and `table`
+    /// is the layer's own slot-and-outer-scale table the plan gathers from.
+    public struct Inkling2AttentionHalfMixture {
+        public let installed: Inkling2InstalledExpertArena
+        public let table: MTLBuffer
+        /// Whether the residual the mixture is added back to lives in
+        /// `workspace.mlpResidual` (a folded front), which is the only form this
+        /// fold supports.
+        public let addsFoldedResidual: Bool
+
+        public init(
+            installed: Inkling2InstalledExpertArena, table: MTLBuffer,
+            addsFoldedResidual: Bool
+        ) {
+            self.installed = installed
+            self.table = table
+            self.addsFoldedResidual = addsFoldedResidual
         }
     }
 
@@ -3018,6 +3178,27 @@ nonisolated public final class Inkling2MetalForward {
         )
     }
 
+    /// The same fold, with the route's weight read from the plan (slice 48).
+    ///
+    /// Buffer 2 is skipped on purpose: the plan kernel declares no `weight`
+    /// constant, and the scalar arena hands out slots in call order, so binding
+    /// one anyway would make this dispatch's layout depend on the kernel chosen.
+    func weightedAccumulatePlanned(
+        encoder: MTLComputeCommandEncoder, accumulator: MTLBuffer, source: MTLBuffer,
+        plan: MTLBuffer, planIndex: Int, count: Int, arena: Inkling2ScalarArena
+    ) throws {
+        encoder.setComputePipelineState(try pipeline("inkling_weighted_accumulate_plan_f32"))
+        encoder.setBuffer(accumulator, offset: 0, index: 0)
+        encoder.setBuffer(source, offset: 0, index: 1)
+        arena.bind(UInt32(count), to: encoder, index: 3)
+        encoder.setBuffer(plan, offset: 0, index: 4)
+        arena.bind(UInt32(planIndex), to: encoder, index: 5)
+        encoder.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+    }
+
     func softcappedSwiGLUInterleaved(
         encoder: MTLComputeCommandEncoder, gateUp: MTLBuffer, output: MTLBuffer,
         intermediate: Int, arena: Inkling2ScalarArena
@@ -3232,6 +3413,34 @@ nonisolated public final class Inkling2MetalForward {
         )
     }
 
+    /// One expert projection whose slot the DEVICE resolves (slice 48).
+    ///
+    /// Nothing about the arithmetic moves -- this is the same
+    /// `inkling_expert_row_group_body`, instantiated with a plan argument list --
+    /// and the host only names the ROUTE's position, not the expert.
+    func slotExpertRowPlanned(
+        encoder: MTLComputeCommandEncoder,
+        slot: MTLBuffer,
+        plan: MTLBuffer, planIndex: Int, slotStride: Int,
+        address: Inkling2ExpertSlotGeometry.SlotAddress,
+        isGateUp: Bool,
+        input: MTLBuffer, output: MTLBuffer,
+        rows: Int, logicalColumns: Int,
+        layout: Inkling2ExpertQuantLayout,
+        arena: Inkling2ScalarArena
+    ) throws {
+        Inkling2SlotProjection.encodePlanned(
+            pipeline: try pipeline(Inkling2ExpertRowDispatch.planKernelName),
+            encoder: encoder, slot: slot, plan: plan, planIndex: planIndex,
+            slotStride: slotStride,
+            address: address, isGateUp: isGateUp,
+            input: input, output: output, rows: rows, logicalColumns: logicalColumns,
+            layout: layout,
+            rowsPerGroup: Inkling2ExpertRowDispatch.rowsPerThreadgroup,
+            arena: arena
+        )
+    }
+
     /// The slots holding every routed expert of one mixture, filling the misses
     /// in ONE fan-out.
     ///
@@ -3405,6 +3614,173 @@ nonisolated public final class Inkling2MetalForward {
         try binding.refuse(over: mixtureBindingBudget)
     }
 
+    // MARK: The mixture, addressed by the device
+
+    /// One layer's route table: every expert's slot and its two outer scales, in
+    /// expert order.
+    ///
+    /// The host can build this because a slot and an amax are properties of the
+    /// EXPERT, which the host knows at load; only which eight the router picks is
+    /// a device value. A dispatch gathers the eight out of this table by the
+    /// router's own indices, so the host never reads the selection.
+    ///
+    /// Nil when no complete fixed-map arena holds this layer, which is the fold's
+    /// own gate: an incomplete arena could serve another expert's bytes.
+    func mixtureTable(
+        layer: Int
+    ) throws -> (buffer: MTLBuffer, installed: Inkling2InstalledExpertArena)? {
+        guard let installed = canonicalArena(forLayer: layer) else { return nil }
+        if let cached = mixtureTables[layer], cached.arenaIndex == installed.arena.capacity {
+            return (cached.buffer, installed)
+        }
+        let count = config.numRoutedExperts
+        var entries = [Inkling2RouteEntry](
+            repeating: .init(slot: 0, outerGateUp: 1, outerDown: 1), count: count
+        )
+        let layout = try weights.expertBank(.expertW13, layer: layer, expert: 0).layout
+        var gateUpAmax: [Float] = []
+        var gateUpDenominator: Float = 1
+        var downAmax: [Float] = []
+        var downDenominator: Float = 1
+        if layout.requiresAmaxDenominator {
+            gateUpAmax = try weights.hostMatrix(.expertW13Amax, layer: layer)
+            gateUpDenominator = try weights.hostMatrix(.expertW13OuterScaleDenominator, layer: layer)[0]
+            downAmax = try weights.hostMatrix(.expertW2Amax, layer: layer)
+            downDenominator = try weights.hostMatrix(.expertW2OuterScaleDenominator, layer: layer)[0]
+        }
+        for expert in 0..<count {
+            guard let slot = installed.arena.canonicalSlot(layer: layer, expert: expert) else {
+                throw Inkling2ForwardError.unsupported(
+                    "layer \(layer) expert \(expert) has no fixed slot in its arena"
+                )
+            }
+            entries[expert] = Inkling2RouteEntry(
+                slot: UInt32(slot),
+                outerGateUp: layout.requiresAmaxDenominator && gateUpDenominator > 0
+                    ? gateUpAmax[expert] / gateUpDenominator : 1,
+                outerDown: layout.requiresAmaxDenominator && downDenominator > 0
+                    ? downAmax[expert] / downDenominator : 1
+            )
+        }
+        let bytes = entries.count * MemoryLayout<Inkling2RouteEntry>.stride
+        guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "a route table of \(bytes) bytes for layer \(layer) was refused"
+            )
+        }
+        entries.withUnsafeBytes { source in
+            if let base = source.baseAddress {
+                buffer.contents().copyMemory(from: base, byteCount: bytes)
+            }
+        }
+        mixtureTables[layer] = (buffer, installed.arena.capacity)
+        return (buffer, installed)
+    }
+
+    /// Gathers this visit's plan: the eight table entries the router selected,
+    /// each carrying the weight its output is folded in with.
+    func encodeRoutePlan(
+        encoder: MTLComputeCommandEncoder, table: MTLBuffer,
+        workspace: Inkling2DeviceWorkspace, arena: Inkling2ScalarArena
+    ) throws {
+        let topK = config.numExpertsPerToken
+        encoder.setComputePipelineState(try pipeline("inkling_route_plan_f32"))
+        encoder.setBuffer(workspace.routeIndices, offset: 0, index: 0)
+        encoder.setBuffer(workspace.routeWeights, offset: 0, index: 1)
+        encoder.setBuffer(table, offset: 0, index: 2)
+        arena.bind(UInt32(topK), to: encoder, index: 3)
+        encoder.setBuffer(workspace.routePlan, offset: 0, index: 4)
+        encoder.dispatchThreads(
+            MTLSize(width: topK, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+        )
+    }
+
+    /// The mixture encoded without the host knowing the routing: the plan, the
+    /// eight routes, the post-MLP convolution and the folded residual, all in the
+    /// caller's buffer.
+    ///
+    /// Every arithmetic step is the resolved path's, with the slot base and the
+    /// route weight read from the plan instead of bound as constants, and the
+    /// expert kernels are the same body instantiated twice.
+    @discardableResult
+    func encodePlannedMixture(
+        encoder: MTLComputeCommandEncoder,
+        layer: Int,
+        state: Inkling2VisitState,
+        installed: Inkling2InstalledExpertArena,
+        table: MTLBuffer,
+        addsFoldedResidual: Bool,
+        workspace: Inkling2DeviceWorkspace,
+        arena: Inkling2ScalarArena
+    ) throws -> UInt64 {
+        let hiddenWidth = config.hiddenSize
+        let intermediate = config.moeIntermediateSize
+        let topK = config.numExpertsPerToken
+        let slotStride = installed.geometry.slotBytes
+        let address = installed.geometry.slotAddress
+        let gateUp = try weights.expertBank(.expertW13, layer: layer, expert: 0)
+        let down = try weights.expertBank(.expertW2, layer: layer, expert: 0)
+        guard let slotBuffer = installed.arena.slotBuffer else {
+            throw Inkling2ForwardError.unsupported(
+                "the arena for layer \(layer) has no slot buffer to address"
+            )
+        }
+        try encodeRoutePlan(encoder: encoder, table: table, workspace: workspace, arena: arena)
+        installed.arena.recordDeviceAddresses(topK)
+        // The accumulator is `.storageModeShared` and the previous visit's buffer
+        // was waited on before this one encoded, so a host clear is ordered
+        // against the folds that follow it.
+        let accumulator = workspace.residualAccumulator.contents()
+            .bindMemory(to: Float.self, capacity: hiddenWidth)
+        for index in 0..<hiddenWidth { accumulator[index] = 0 }
+        for route in 0..<topK {
+            try slotExpertRowPlanned(
+                encoder: encoder, slot: slotBuffer,
+                plan: workspace.routePlan, planIndex: route,
+                slotStride: slotStride, address: address, isGateUp: true,
+                input: workspace.attentionInput, output: workspace.expertGateUp,
+                rows: 2 * intermediate, logicalColumns: hiddenWidth,
+                layout: gateUp.layout, arena: arena
+            )
+            try softcappedSwiGLUInterleaved(
+                encoder: encoder, gateUp: workspace.expertGateUp,
+                output: workspace.expertIntermediate, intermediate: intermediate, arena: arena
+            )
+            try slotExpertRowPlanned(
+                encoder: encoder, slot: slotBuffer,
+                plan: workspace.routePlan, planIndex: route,
+                slotStride: slotStride, address: address, isGateUp: false,
+                input: workspace.expertIntermediate, output: workspace.expertDown,
+                rows: hiddenWidth, logicalColumns: intermediate,
+                layout: down.layout, arena: arena
+            )
+            try weightedAccumulatePlanned(
+                encoder: encoder, accumulator: workspace.residualAccumulator,
+                source: workspace.expertDown, plan: workspace.routePlan,
+                planIndex: route, count: hiddenWidth, arena: arena
+            )
+        }
+        try convolve(
+            encoder: encoder, state: state, index: 3,
+            values: workspace.residualAccumulator, valuesCount: hiddenWidth,
+            dynamicInput: [], layer: layer, isFull: false, headDim: config.headDim,
+            output: workspace.hidden, arena: arena
+        )
+        if addsFoldedResidual {
+            try vectorAdd(
+                encoder: encoder, a: workspace.mlpResidual, b: workspace.hidden,
+                output: workspace.hidden, count: hiddenWidth, arena: arena
+            )
+        }
+        let gateUpRegion = address.projection(isGateUp: true)
+        let downRegion = address.projection(isGateUp: false)
+        let perRoute = UInt64(2 * intermediate)
+            &* UInt64(gateUpRegion.weightRowStride &+ gateUpRegion.scaleRowStride)
+            &+ UInt64(hiddenWidth) &* UInt64(downRegion.weightRowStride &+ downRegion.scaleRowStride)
+        return perRoute &* UInt64(topK)
+    }
+
     // MARK: The whole visit
 
     /// One visit with both halves on the device: the host's own
@@ -3529,13 +3905,37 @@ nonisolated public final class Inkling2MetalForward {
                 buffers: Inkling2StageTiming()
             )
         }
-        _ = try attentionHalf(
+        // The mixture rides this half too when the device can resolve its routing
+        // (slice 48): a complete fixed-map arena is the gate, and its absence is
+        // the two-commit path rather than a wrong number.
+        var foldedMixture: Inkling2AttentionHalfMixture?
+        if foldsMixtureIntoAttentionHalf, foldsFront,
+           let resolved = try mixtureTable(layer: layer) {
+            foldedMixture = Inkling2AttentionHalfMixture(
+                installed: resolved.installed, table: resolved.buffer,
+                addsFoldedResidual: true
+            )
+        }
+        let attentionOutput = try attentionHalf(
             layer: layer, state: state, queryInput: queryInput, keyInput: keyInput,
             valueInput: valueInput, position: position, workspace: workspace,
             foldsPostAttentionConvolution: true, mlpFront: mlpFrontInputs,
             messageGates: gateMessages.map { Inkling2AttentionGateInputs(messages: $0) },
+            mixture: foldedMixture,
             profile: profile
         )
+        if foldedMixture != nil {
+            // One commit covered both halves, so the mixture half has nothing
+            // left to run: its output, its convolution history and the residual
+            // add are all inside the attention half's own buffer.
+            if let profile {
+                profile.closeVisit(
+                    wallNanoseconds: DispatchTime.now().uptimeNanoseconds - visitStart,
+                    attentionQueries: attentionQueries
+                )
+            }
+            return (attentionOutput, attentionQueries)
+        }
 
         // 4. The post-attention convolution, already run inside the attention
         //    half's last buffer: it read that projection and wrote

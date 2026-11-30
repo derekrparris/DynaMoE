@@ -1628,6 +1628,252 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
     }
 
+    /// The PLAN form of the expert row against the constant form, on the same
+    /// bytes (slice 48).
+    ///
+    /// This is the claim the fold rests on: a dispatch that reads its slot and its
+    /// outer scale from a route plan computes what the host-addressed dispatch
+    /// computes, because they are one body. The fixture gives the plan entry slot
+    /// 1 and the constant form slot 1's base, so a plan that ignored its entry
+    /// would land on slot 0's bytes -- and the two bytes differ in every region.
+    /// Bit equality is required: the same lane map, the same sums, the same
+    /// rounding.
+    func testThePlannedSlotProjectionIsTheHostAddressedForm() throws {
+        let (device, library, queue) = try environment()
+        let constant = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: Inkling2ExpertRowDispatch.kernelName))
+        ))
+        let planned = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: Inkling2ExpertRowDispatch.planKernelName))
+        ))
+        for layout in [Inkling2ExpertQuantLayout.nvfp4, .mxfp8] {
+            let valuesPerByte = layout.valuesPerByte
+            let gateUpRows = 4, gateUpColumns = 40
+            let downRows = 3, downColumns = 24
+            let gateUpPacked = gateUpColumns / valuesPerByte + 2
+            let downPacked = downColumns / valuesPerByte + 1
+            let gateUpScaleStride = gateUpColumns / layout.blockSize + 1
+            let downScaleStride = downColumns / layout.blockSize + 1
+            let geometry = try XCTUnwrap(Inkling2ExpertSlotGeometry.make(
+                gateUpRows: gateUpRows, gateUpRowStride: gateUpPacked,
+                gateUpScaleRowStride: gateUpScaleStride,
+                downRows: downRows, downRowStride: downPacked,
+                downScaleRowStride: downScaleStride
+            ))
+            let address = geometry.slotAddress
+            let slots = 3
+            var slotBytes = [UInt8](repeating: 0, count: slots * geometry.slotBytes)
+            for slot in 0..<slots {
+                let base = slot * geometry.slotBytes
+                func isScale(_ index: Int) -> Bool {
+                    (index >= geometry.gateUpScaleOffset && index < geometry.downWeightOffset)
+                        || index >= geometry.downScaleOffset
+                }
+                for index in 0..<geometry.slotBytes {
+                    if isScale(index) {
+                        slotBytes[base + index] = layout == .nvfp4
+                            ? UInt8(122 + (index &+ slot) % 5)
+                            : UInt8(126 + (index &+ slot) % 3)
+                    } else {
+                        slotBytes[base + index] = UInt8(0x01 + (index &* 7 &+ slot &* 53) % 0x7E)
+                    }
+                }
+            }
+            let slotBuffer = try XCTUnwrap(device.makeBuffer(
+                bytes: slotBytes, length: slotBytes.count, options: .storageModeShared
+            ))
+            let arena = Inkling2ScalarArena(device: device)
+            defer { arena.clear() }
+
+            let slotIndex = 1
+            let amax: Float = 3.5, denominator: Float = 4
+            let outerScale = layout.requiresAmaxDenominator ? amax / denominator : 1
+            let table = try XCTUnwrap(device.makeBuffer(
+                length: MemoryLayout<Inkling2RouteEntry>.stride, options: .storageModeShared
+            ))
+            table.contents().bindMemory(to: Inkling2RouteEntry.self, capacity: 1)[0] =
+                Inkling2RouteEntry(slot: UInt32(slotIndex), outerGateUp: outerScale,
+                                   outerDown: outerScale, weight: 0.75)
+
+            for (isGateUp, rows, columns) in [
+                (true, gateUpRows, gateUpColumns), (false, downRows, downColumns)
+            ] {
+                let inputBuffer = try buffer(device, values(columns, seed: isGateUp ? 11 : 13))
+                let constantOut = try XCTUnwrap(device.makeBuffer(
+                    length: rows * MemoryLayout<Float>.stride, options: .storageModeShared
+                ))
+                let plannedOut = try XCTUnwrap(device.makeBuffer(
+                    length: rows * MemoryLayout<Float>.stride, options: .storageModeShared
+                ))
+                // One command buffer, two dispatches: the same input, the same
+                // slot, two argument lists.
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                Inkling2SlotProjection.encode(
+                    pipeline: constant, encoder: encoder,
+                    slot: slotBuffer, slotBaseOffset: slotIndex * geometry.slotBytes,
+                    address: address, isGateUp: isGateUp,
+                    input: inputBuffer, output: constantOut,
+                    rows: rows, logicalColumns: columns,
+                    layout: layout, outerScale: outerScale, arena: arena
+                )
+                Inkling2SlotProjection.encodePlanned(
+                    pipeline: planned, encoder: encoder,
+                    slot: slotBuffer, plan: table, planIndex: 0,
+                    slotStride: geometry.slotBytes,
+                    address: address, isGateUp: isGateUp,
+                    input: inputBuffer, output: plannedOut,
+                    rows: rows, logicalColumns: columns,
+                    layout: layout, arena: arena
+                )
+                encoder.endEncoding()
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                if let error = commandBuffer.error { throw error }
+
+                let expected = read(constantOut, rows)
+                let actual = read(plannedOut, rows)
+                for row in 0..<rows {
+                    XCTAssertEqual(
+                        actual[row], expected[row], accuracy: 0,
+                        "\(layout) \(isGateUp ? "gate/up" : "down") row \(row) moved"
+                    )
+                }
+                XCTAssertTrue(
+                    expected.contains { abs($0) > 1e-3 },
+                    "the fixture projected zeros, so equality would prove nothing"
+                )
+            }
+        }
+    }
+
+    /// The plan gather: every entry comes from the table's row for the router's
+    /// index, with the ROUTE's weight rather than the table's.
+    ///
+    /// Model-free, and it is the only place the gather can be wrong in a way the
+    /// expert kernels would not notice: a plan that kept the table's weight would
+    /// fold every expert in with whatever that row's default was.
+    func testTheRoutePlanGathersItsLayerTableByTheRouterIndices() throws {
+        let (device, library, queue) = try environment()
+        let pipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_route_plan_f32"))
+        ))
+        let arena = Inkling2ScalarArena(device: device)
+        defer { arena.clear() }
+
+        let experts = 6, topK = 4
+        let table = (0..<experts).map { expert in
+            Inkling2RouteEntry(
+                slot: UInt32(400 + expert),
+                outerGateUp: Float(expert) + 0.25,
+                outerDown: Float(expert) + 0.5
+            )
+        }
+        let tableBuffer = device.makeBuffer(
+            length: experts * MemoryLayout<Inkling2RouteEntry>.stride, options: .storageModeShared
+        )
+        let tableRaw = try XCTUnwrap(tableBuffer)
+        tableRaw.contents().bindMemory(to: Inkling2RouteEntry.self, capacity: experts)
+            .update(from: table, count: experts)
+        // Deliberately out of order and non-monotone, with one repeat.
+        let indices: [UInt32] = [4, 0, 5, 4]
+        let weights: [Float] = [0.5, 0.125, -0.25, 0.0625]
+        let plan = try XCTUnwrap(device.makeBuffer(
+            length: topK * MemoryLayout<Inkling2RouteEntry>.stride, options: .storageModeShared
+        ))
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(try buffer(device, indices), offset: 0, index: 0)
+        encoder.setBuffer(try buffer(device, weights), offset: 0, index: 1)
+        encoder.setBuffer(tableRaw, offset: 0, index: 2)
+        arena.bind(UInt32(topK), to: encoder, index: 3)
+        encoder.setBuffer(plan, offset: 0, index: 4)
+        encoder.dispatchThreads(
+            MTLSize(width: topK, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+        )
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        if let error = commandBuffer.error { throw error }
+
+        let gathered = Array(UnsafeBufferPointer(
+            start: plan.contents().bindMemory(to: Inkling2RouteEntry.self, capacity: topK),
+            count: topK
+        ))
+        for route in 0..<topK {
+            let source = table[Int(indices[route])]
+            XCTAssertEqual(gathered[route].slot, source.slot, "route \(route) slot")
+            XCTAssertEqual(gathered[route].outerGateUp, source.outerGateUp, "route \(route) up")
+            XCTAssertEqual(gathered[route].outerDown, source.outerDown, "route \(route) down")
+            XCTAssertEqual(gathered[route].weight, weights[route], "route \(route) weight")
+        }
+        XCTAssertEqual(MemoryLayout<Inkling2RouteEntry>.stride, 16)
+    }
+
+    /// The planned fold is the constant fold, with the weight read from the
+    /// entry: bit-identical, because both kernels run `a += w * b`.
+    func testThePlannedAccumulateFoldsWithTheRoutesWeight() throws {
+        let (device, library, queue) = try environment()
+        let constant = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_weighted_accumulate_f32"))
+        ))
+        let planned = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_weighted_accumulate_plan_f32"))
+        ))
+        let arena = Inkling2ScalarArena(device: device)
+        defer { arena.clear() }
+        let width = 96
+        let seed = values(width, seed: 21)
+        let sourceValues = values(width, seed: 22)
+        let source = try buffer(device, sourceValues)
+        let constantOut = try buffer(device, seed)
+        let plannedOut = try buffer(device, seed)
+        let weight: Float = 0.375
+        let plan = try XCTUnwrap(device.makeBuffer(
+            length: MemoryLayout<Inkling2RouteEntry>.stride, options: .storageModeShared
+        ))
+        plan.contents().bindMemory(to: Inkling2RouteEntry.self, capacity: 1)[0] =
+            Inkling2RouteEntry(slot: 0, outerGateUp: 1, outerDown: 1, weight: weight)
+
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+        encoder.setComputePipelineState(constant)
+        encoder.setBuffer(constantOut, offset: 0, index: 0)
+        encoder.setBuffer(source, offset: 0, index: 1)
+        arena.bind(weight, to: encoder, index: 2)
+        arena.bind(UInt32(width), to: encoder, index: 3)
+        encoder.dispatchThreads(
+            MTLSize(width: width, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+        encoder.setComputePipelineState(planned)
+        encoder.setBuffer(plannedOut, offset: 0, index: 0)
+        encoder.setBuffer(source, offset: 0, index: 1)
+        arena.bind(UInt32(width), to: encoder, index: 3)
+        encoder.setBuffer(plan, offset: 0, index: 4)
+        arena.bind(UInt32(0), to: encoder, index: 5)
+        encoder.dispatchThreads(
+            MTLSize(width: width, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        if let error = commandBuffer.error { throw error }
+
+        let expected = read(constantOut, width)
+        let actual = read(plannedOut, width)
+        var moved = false
+        for index in 0..<width {
+            XCTAssertEqual(actual[index], expected[index], accuracy: 0,
+                           "element \(index) moved")
+            if abs(actual[index] - seed[index]) > 1e-6 { moved = true }
+        }
+        XCTAssertTrue(moved, "the fold added nothing, so equality would prove nothing")
+    }
+
     /// The PUBLISHED slot shape against the host rule, at the width the mixture
     /// dispatches.
     ///
@@ -6400,6 +6646,20 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
         defer { executor.foldsMessageGates = true }
 
+        // Slice 48's in-place arm: whether the expert mixture rides the attention
+        // half's own commit. "twoCommits" is the pre-slice path exactly -- the
+        // routing read-back, the host's slot resolution and a buffer of its own
+        // with its own wait -- so the delta IS the fold. It needs a COMPLETE
+        // fixed-map arena, which the install's preload provides; without one the
+        // executor falls back to the two-commit path on its own.
+        let mixtureArm = "/tmp/dynamoe_inkling2_mixture_form"
+        if let raw = try? String(contentsOfFile: mixtureArm, encoding: .utf8),
+           raw.trimmingCharacters(in: .whitespacesAndNewlines) == "twoCommits" {
+            executor.foldsMixtureIntoAttentionHalf = false
+            print("\u{1F50E} [inkling2 where] mixture arm: twoCommits from \(mixtureArm)")
+        }
+        defer { executor.foldsMixtureIntoAttentionHalf = true }
+
         // Slice 36: the routing the walk actually asks the arenas for, recorded
         // so the eviction policy can be priced on it offline. Armed separately
         // from the profile because a policy needs the WHOLE walk's routing and
@@ -6463,7 +6723,21 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                     + "hits \(header.counters.map(\.hits)) misses \(header.counters.map(\.misses))"
             )
         }
-        print("\u{1F50E} [inkling2 where] " + executor.visitProfile.describe(label: "past the window"))
+        let profile = executor.visitProfile
+        // The fold is a per-visit decision with a hard gate, so a run either
+        // folded every visit or none -- and a run whose arm was the two-commit
+        // path must have folded none. "Some" is the declaration being read as
+        // permission, which is the failure this asserts against.
+        if executor.foldsMixtureIntoAttentionHalf {
+            XCTAssertEqual(
+                profile.foldedMixtures, profile.visits,
+                "the mixture must ride every visit's attention commit: the arena is a "
+                    + "complete fixed map, so the gate cannot be the reason"
+            )
+        } else {
+            XCTAssertEqual(profile.foldedMixtures, 0, "the two-commit arm folded the mixture")
+        }
+        print("\u{1F50E} [inkling2 where] " + profile.describe(label: "past the window"))
         print(
             "\u{1F50E} [inkling2 where] "
                 + executor.visitProfile.describeTiming(label: "past the window")

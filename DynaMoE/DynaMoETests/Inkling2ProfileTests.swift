@@ -521,6 +521,18 @@ final class Inkling2VisitProfileTests: XCTestCase {
             (harness.config.loopCoreEnd - harness.config.loopCoreStart)
                 * (harness.config.numPasses - 1)
         )
+        // The mixture's fold (slice 48) is the same per-visit decision, with a
+        // harder gate: it needs a complete fixed-map arena, and this harness
+        // installs none, so a folded mixture here would be the gate being skipped.
+        XCTAssertTrue(
+            profile.foldedMixtures == 0 || profile.foldedMixtures == profile.visits,
+            "the mixture fold is a per-visit decision: "
+                + "\(profile.foldedMixtures) of \(profile.visits) visit(s)"
+        )
+        XCTAssertEqual(
+            profile.foldedMixtures, 0,
+            "no arena is installed here, so the fold has no fixed map to address"
+        )
         for stage in Inkling2VisitStage.allCases {
             let time = profile.timing(stage)
             if foldsMLPFront, stage == .mlpFront || stage == .mlpRead {

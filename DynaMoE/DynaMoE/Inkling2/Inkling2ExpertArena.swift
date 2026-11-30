@@ -564,6 +564,12 @@ nonisolated private final class Inkling2ReadFailure: @unchecked Sendable {
 /// 0.00e+00 over the mixture's 2,304 outputs). That is what ships.
 nonisolated public enum Inkling2ExpertRowDispatch {
     public static let kernelName = "inkling_expert_row_group1_f32"
+    /// The same width-1 body addressed by a route plan (slice 48), for a mixture
+    /// whose slots a device resolves. A second KERNEL rather than an optional
+    /// binding on the first: the mmap path keeps the argument list it was
+    /// measured with, and the two bodies cannot drift because they are one
+    /// `inkling_expert_row_group_body`.
+    public static let planKernelName = "inkling_expert_row_group1_plan_f32"
     public static let threadgroup = 32
     /// Output rows one threadgroup projects. More than 1 is the priced shape
     /// that lost; it stays available so the table can be re-measured.
@@ -633,6 +639,58 @@ nonisolated public enum Inkling2SlotProjection {
             threadsPerThreadgroup: MTLSize(width: threadgroup, height: 1, depth: 1)
         )
     }
+
+    /// The same projection with its slot and outer scale taken from a route plan
+    /// entry instead of from constants (slice 48).
+    ///
+    /// `planIndex` is the ROUTE's position, which is a host value -- the host
+    /// still encodes eight dispatches, it just no longer has to know which expert
+    /// each one reads. `slotStride` turns the entry's slot index into a byte base.
+    public static func encodePlanned(
+        pipeline: MTLComputePipelineState,
+        encoder: MTLComputeCommandEncoder,
+        slot: MTLBuffer,
+        plan: MTLBuffer,
+        planIndex: Int,
+        slotStride: Int,
+        address: Inkling2ExpertSlotGeometry.SlotAddress,
+        isGateUp: Bool,
+        input: MTLBuffer, output: MTLBuffer,
+        rows: Int, logicalColumns: Int,
+        layout: Inkling2ExpertQuantLayout,
+        threadgroup: Int = Inkling2ExpertRowDispatch.threadgroup,
+        rowsPerGroup: Int = 1,
+        arena: Inkling2ScalarArena
+    ) {
+        let region = address.projection(isGateUp: isGateUp)
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(slot, offset: 0, index: 0)
+        encoder.setBuffer(slot, offset: 0, index: 1)
+        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(output, offset: 0, index: 3)
+        arena.bind(UInt32(logicalColumns), to: encoder, index: 4)
+        arena.bind(UInt32(region.weightRowStride), to: encoder, index: 5)
+        arena.bind(UInt32(region.scaleRowStride), to: encoder, index: 6)
+        arena.bind(UInt32(layout.blockSize), to: encoder, index: 7)
+        arena.bind(layout == .nvfp4, to: encoder, index: 8)
+        // Index 9 is unread by the plan form -- the entry carries the outer scale
+        // -- but the scalar arena hands out slots in call order, so it is bound
+        // anyway: a conditional binding would make this dispatch's layout depend
+        // on which kernel was selected.
+        arena.bind(Float(1), to: encoder, index: 9)
+        arena.bind(UInt64(region.weightOffset), to: encoder, index: 10)
+        arena.bind(UInt64(region.scaleOffset), to: encoder, index: 11)
+        encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        arena.bind(UInt32(rows), to: encoder, index: 12)
+        encoder.setBuffer(plan, offset: 0, index: 13)
+        arena.bind(UInt32(planIndex), to: encoder, index: 14)
+        arena.bind(UInt64(slotStride), to: encoder, index: 15)
+        arena.bind(isGateUp, to: encoder, index: 16)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (rows + rowsPerGroup - 1) / rowsPerGroup, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threadgroup, height: 1, depth: 1)
+        )
+    }
 }
 
 /// Whether a miss is allowed to take a residency.
@@ -651,6 +709,69 @@ nonisolated public enum Inkling2SlotProjection {
 nonisolated public enum Inkling2ArenaAdmission: Sendable, Equatable {
     case always
     case byFrequency
+}
+
+/// A whole-set arena: every (layer, expert) pair this arena packs has ONE fixed
+/// slot for the arena's whole life.
+///
+/// That is what lets a device address an expert without the host knowing the
+/// routing (slice 48). The router's top-k is a device value, so a host that
+/// wanted to bind an expert's slot had to stop the queue and read it back -- a
+/// commit per visit. With a fixed map the slot is a function of the pair, a
+/// dispatch can compute it from the router's own index, and the host never has
+/// to look.
+///
+/// The map is only sound when the arena can hold every pair it packs: with
+/// `capacity < pairCount` two pairs would share a slot and a device-addressed
+/// read would serve one expert's bytes as another's. `slots(for:)` returns nil
+/// in that case, and the arena keeps the recency rule it always had.
+nonisolated public struct Inkling2CanonicalSlots: Sendable, Equatable {
+    /// The layers this arena packs, in slot-ordinal order.
+    public let layers: [Int]
+    /// Experts per layer.
+    public let experts: Int
+
+    public init(layers: [Int], experts: Int) {
+        self.layers = layers
+        self.experts = max(0, experts)
+    }
+
+    public var pairCount: Int { layers.count * experts }
+
+    /// The whole-set map for `layers`, or nil when the arena is not big enough
+    /// to give every pair a slot of its own.
+    public static func slots(
+        for layers: [Int], experts: Int, capacity: Int
+    ) -> Inkling2CanonicalSlots? {
+        guard !layers.isEmpty, experts > 0, layers.count * experts <= capacity else { return nil }
+        return Inkling2CanonicalSlots(layers: layers, experts: experts)
+    }
+}
+
+/// One routed expert's addressing, as `inkling_route_plan_f32` writes it and the
+/// plan-form expert kernels read it.
+///
+/// The field order IS the shader's `struct InklingRouteEntry`; both are four
+/// 4-byte fields with no padding, which `Inkling2RouteEntryTests` pins against
+/// `MemoryLayout<Inkling2RouteEntry>.stride`.
+nonisolated public struct Inkling2RouteEntry: Sendable, Equatable {
+    /// The arena slot, not a byte offset: a kernel multiplies it by the slot
+    /// stride in 64-bit, so the value stays small enough to be exact.
+    public var slot: UInt32
+    /// `amax[expert] / denominator` for the gate/up projection, 1 when the
+    /// layout does not fold an outer scale (MXFP8).
+    public var outerGateUp: Float
+    /// The same for the down projection, which publishes its own amax.
+    public var outerDown: Float
+    /// The routing weight this route folds its output in with.
+    public var weight: Float
+
+    public init(slot: UInt32, outerGateUp: Float, outerDown: Float, weight: Float = 0) {
+        self.slot = slot
+        self.outerGateUp = outerGateUp
+        self.outerDown = outerDown
+        self.weight = weight
+    }
 }
 
 /// A least-recently-used set of resident (layer, expert) pairs backed by
@@ -672,6 +793,14 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// buffer wants.
     public let scratchSlots: Int
     public let admission: Inkling2ArenaAdmission
+    /// The fixed pair-to-slot map, when this arena has one. Nil keeps the
+    /// recency rule, evictions included.
+    public let canonical: Inkling2CanonicalSlots?
+    /// Layer to slot ordinal, so a lookup is not a scan.
+    private let canonicalOrdinals: [Int: Int]
+    /// How many of the canonical slots hold their pair, so `isComplete` is not a
+    /// 3,072-entry scan on every visit.
+    private var canonicalFilled = 0
     private var residents: [Inkling2ResidentExpert?]
     /// Most recently used first.
     private var order: [(layer: Int, expert: Int)] = []
@@ -688,13 +817,42 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         capacity: Int,
         geometry: Inkling2ExpertSlotGeometry,
         scratchSlots: Int = 0,
-        admission: Inkling2ArenaAdmission = .always
+        admission: Inkling2ArenaAdmission = .always,
+        canonical: Inkling2CanonicalSlots? = nil
     ) {
         self.capacity = max(1, capacity)
         self.geometry = geometry
         self.scratchSlots = max(0, scratchSlots)
         self.admission = scratchSlots > 0 ? admission : .always
+        self.canonical = canonical
+        self.canonicalOrdinals = canonical.map { slots in
+            var ordinals: [Int: Int] = [:]
+            for (ordinal, layer) in slots.layers.enumerated() { ordinals[layer] = ordinal }
+            return ordinals
+        } ?? [:]
         self.residents = Array(repeating: nil, count: max(1, capacity))
+    }
+
+    /// The slot a pair occupies for the arena's whole life, when there is a
+    /// fixed map. Nil for an arena that evicts: there, a slot belongs to
+    /// whichever pair reached it last.
+    public func canonicalSlot(layer: Int, expert: Int) -> Int? {
+        guard let canonical, let ordinal = canonicalOrdinals[layer],
+              expert >= 0, expert < canonical.experts else { return nil }
+        let slot = ordinal * canonical.experts + expert
+        return slot < capacity ? slot : nil
+    }
+
+    /// Every pair this arena packs is resident, so a device-addressed read
+    /// cannot land on another expert's bytes.
+    ///
+    /// This is the fold's gate. It is deliberately a whole-set answer and not
+    /// "no evictions yet": a pair that was never filled has no slot, and a
+    /// dispatch that addressed it would compute a plausible number from whoever
+    /// holds that slot -- the failure this port refuses to serve.
+    public var isComplete: Bool {
+        guard let canonical else { return false }
+        return canonical.pairCount <= capacity && canonicalFilled >= canonical.pairCount
     }
 
     /// The slots the arena's buffer must hold: one per resident plus the scratch
@@ -709,6 +867,16 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
 
     /// The slot holding (layer, expert), if any, marking it most recently used.
     public func resident(layer: Int, expert: Int) -> Int? {
+        // A fixed map makes this a bounds check and a comparison instead of a
+        // scan of the recency list -- the scan slice 47 priced at 10.29 us a
+        // visit once the arena held its whole set.
+        if canonical != nil {
+            guard let slot = canonicalSlot(layer: layer, expert: expert),
+                  let entry = residents[slot],
+                  entry.layer == layer, entry.expert == expert else { return nil }
+            counters.hits += 1
+            return slot
+        }
         guard let index = order.firstIndex(where: { $0.layer == layer && $0.expert == expert })
         else { return nil }
         let entry = order.remove(at: index)
@@ -757,6 +925,17 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// every miss of the batch would pick the same free slot (slice 34).
     private func take(layer: Int, expert: Int) -> (slot: Int, kept: Bool) {
         counters.misses += 1
+        // A fixed map means the slot is decided by the PAIR, so there is nothing
+        // to choose and nothing to evict: a whole-set arena never overflows, and
+        // its recency list would be dead bookkeeping.
+        if let slot = canonicalSlot(layer: layer, expert: expert) {
+            if residents[slot] == nil { canonicalFilled += 1 }
+            residents[slot] = Inkling2ResidentExpert(
+                layer: layer, expert: expert, slot: slot,
+                gateUpSourceOffset: 0, downSourceOffset: 0
+            )
+            return (slot, true)
+        }
         let wanted = admission == .byFrequency ? noteRequest(layer: layer, expert: expert) : 0
         if let empty = residents.firstIndex(where: { $0 == nil }) {
             install(empty, layer: layer, expert: expert)
@@ -822,8 +1001,11 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
                 layer: layer, expert: expert, slot: slot,
                 gateUpSourceOffset: gateUpSourceOffset, downSourceOffset: downSourceOffset
             )
-            order.removeAll { $0.layer == layer && $0.expert == expert }
-            order.insert((layer, expert), at: 0)
+            // A fixed map needs no recency list: nothing in it can be evicted.
+            if canonical == nil {
+                order.removeAll { $0.layer == layer && $0.expert == expert }
+                order.insert((layer, expert), at: 0)
+            }
         }
         counters.bytesRead += bytes
         counters.preadNanoseconds += preadNanoseconds
@@ -1066,6 +1248,16 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     public func evictAll() {
         residents = Array(repeating: nil, count: capacity)
         order.removeAll()
+        canonicalFilled = 0
+    }
+
+    /// Bills routes a DEVICE addressed itself (slice 48).
+    ///
+    /// A folded mixture never asks the host for a slot, so without this the
+    /// arena's own line reads "0 hit(s)" on a walk that served 9,216 of them --
+    /// a statement about host lookups that reads like the cache never ran.
+    public func recordDeviceAddresses(_ count: Int) {
+        counters.hits += count
     }
 
     /// Records an expert whose bank this arena cannot hold (see
@@ -1088,5 +1280,9 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
                         ? gigabytes / (Double(stats.preadNanoseconds) / 1_000_000_000) : 0,
                      100 * stats.hitRate)
             + (stats.incompatible > 0 ? ", \(stats.incompatible) refused (a bank this slot cannot hold)" : "")
+            + (canonical.map { slots in
+                ", \(canonicalFilled)/\(slots.pairCount) pair(s) at a fixed slot"
+                    + (isComplete ? " (complete, device-addressable)" : "")
+            } ?? "")
     }
 }
