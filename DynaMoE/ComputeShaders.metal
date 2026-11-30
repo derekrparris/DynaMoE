@@ -1101,6 +1101,34 @@ kernel void bf16_down_proj_accumulate(
 // =============================================================================
 
 /// Helper: 2-Tier SIMD Reduction across threadgroup for Sum of Squares
+/// The maximum of `localMax` across a threadgroup, broadcast to every thread.
+///
+/// The sibling of the sum above, and NOT interchangeable with it: a
+/// quantization scale taken from a SUM of the threads' maxima is a multiple of
+/// the block's largest value (slice 57's first cut, which produced scales four
+/// to sixteen exponents too large and codes that were the host's divided by the
+/// same factor). Same barriers as the sum helper, for the same reason.
+inline float threadgroup_reduce_max(float localMax, threadgroup float* sharedWarpSums, uint tid, uint tgSize) {
+    float warpMax = simd_max(localMax);
+    uint warpIdx = tid / 32;
+    uint laneIdx = tid % 32;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (laneIdx == 0) {
+        sharedWarpSums[warpIdx] = warpMax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint numWarps = (tgSize + 31) / 32;
+    if (warpIdx == 0) {
+        float myWarpValue = (laneIdx < numWarps) ? sharedWarpSums[laneIdx] : -INFINITY;
+        float totalMax = simd_max(myWarpValue);
+        if (laneIdx == 0) {
+            sharedWarpSums[0] = totalMax;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sharedWarpSums[0];
+}
+
 inline float threadgroup_reduce_sum(float localSum, threadgroup float* sharedWarpSums, uint tid, uint tgSize) {
     float warpSum = simd_sum(localSum);
     uint warpIdx = tid / 32;
@@ -16276,4 +16304,283 @@ kernel void inkling_gate_apply_f32(
     }
     float keep = 1.0f - tanh(forgetValue);
     outVector[gid] = keep * current[gid] + tanh(gainValue) * message[gid];
+}
+
+// The dense projections in weight-only FP8 (E4M3 values, one E8M0 scale per
+// 32x32 block), decoded through a table instead of a `pow` per value.
+//
+// A visit reads five BF16 projections -- the query up, the key and value downs,
+// the output up and the attention gate -- and at the published widths they are
+// 52.0 MB of BF16, read at 439 GB/s, which is this machine's measured coalesced
+// ceiling. So no kernel form is left on them and the only lever is BYTES; but
+// the borrowed MXFP8 decode (`dsv41_fp8_block32_gemv_rows`, measured as an arm
+// on these shapes) reads HALF the bytes and lands at 0.86-1.01x, because
+// `unpack_e4m3` calls `pow(2, exp - 7)` once per VALUE: the kernel is
+// instruction-bound at ~7.5 operations a value while the BF16 form is
+// bandwidth-bound at ~2.25, so 196 GB/s against 439.
+//
+// Two changes make the decode pay, and neither touches the arithmetic:
+//   * a 256-entry table in threadgroup memory, indexed by the raw code byte
+//     (the sign is IN the entry), built once per threadgroup from the
+//     format's own definition, so a value costs ONE lookup;
+//   * the block scale is a bit shift rather than an `exp2`, for the same
+//     reason (E8M0 IS an exponent byte).
+// Per 32-value block a lane now issues eight `uchar4` weight loads, eight
+// `float4` input loads, 32 lookups and 32 FMAs -- ~2.6 operations a value -- so
+// 26.8 MB a visit is read at the bandwidth ceiling instead of the decode rate.
+// 0x7F is the format's NaN and the quantizer saturates at 0x7E, so the table's
+// entry for it is the arithmetic's value rather than a branch in the inner
+// loop.
+//
+// The buffers, the offsets, the two accumulators and the reduction are
+// `bf16_gemv_rows`'s own; what differs is the weight's element format and the
+// scale grid (32 consecutive output rows share one scale row, so
+// `scaleRowBase` is `(row / 32) * blockCount`).
+/// E4M3 (`float8_e4m3fn`) nearest-even for a MAGNITUDE, i.e. the rule
+/// `Inkling2Element.encodeE4M3` reaches by exhaustive search, by bit
+/// arithmetic. The sign is the caller's, and a NaN magnitude is outside the
+/// rule (the checkpoint publishes none, and a corrupt weight is caught by the
+/// block's own max being non-finite).
+inline uchar inkling_e4m3_encode_magnitude(float magnitude) {
+    if (!(magnitude > 0.0f)) return 0u;
+    if (magnitude >= 448.0f) return 0x7Eu;          // the format's largest finite value
+    if (magnitude < 0.0009765625f) return 0u;       // below half a subnormal step (2^-10)
+    uint bits = as_type<uint>(magnitude);
+    int exponent = int((bits >> 23) & 0xFFu) - 127;
+    if (exponent < -6) {
+        // Subnormal range: the step is 2^-9, so the code is the rounded count.
+        return uchar(min(int(rint(magnitude * 512.0f)), 8));
+    }
+    uint mantissa = bits & 0x7FFFFFu;
+    uint rounded = mantissa + 0x7FFFFu + ((mantissa >> 20) & 1u);
+    int code = (exponent + 7) << 3;
+    if ((rounded & 0x800000u) != 0u) { code += 8; }         // carry into the exponent
+    else { code += int((rounded >> 20) & 0x7u); }
+    if (code >= 0x7F) return 0x7Eu;                          // saturate, never NaN
+    return uchar(code);
+}
+
+/// Fills a threadgroup-memory E4M3 decode table and barriers.
+///
+/// The table is indexed by the RAW BYTE, so it has 256 entries and the sign is
+/// in the entry: the first cut sized it 128 (`code < 128`) while the kernels
+/// index it with `w.x`, an unsigned byte, so every NEGATIVE code read past the
+/// table into the partials and the block's negative half vanished -- invisible
+/// on a fixture whose codes were all below 0x80 (`slice 57`).
+///
+/// The exponent is a float exponent field and the mantissa a multiply, so no
+/// entry costs a `pow`; 0x7F is the format's NaN and the quantizer saturates at
+/// 0x7E, so its entry is the arithmetic's value rather than a branch.
+inline void inkling_fp8_build_table(threadgroup float* table, uint lane, uint laneCount) {
+    for (uint code = lane; code < 256u; code += laneCount) {
+        uint magnitudeBits = code & 0x7Fu;
+        uint exponent = (magnitudeBits >> 3) & 0x0Fu;
+        float magnitude = exponent == 0u
+            ? (float)(magnitudeBits & 7u) * 0.001953125f
+            : (1.0f + (float)(magnitudeBits & 7u) * 0.125f)
+                * as_type<float>((exponent + 120u) << 23);
+        table[code] = (code & 0x80u) != 0u ? -magnitude : magnitude;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+/// One 32-value block of one output row: 32 codes against 32 inputs.
+inline float inkling_fp8_block_dot(
+    device const uchar* weights,
+    float4 x0, float4 x1, float4 x2, float4 x3,
+    float4 x4, float4 x5, float4 x6, float4 x7,
+    threadgroup float* table
+) {
+    uchar4 w0 = *(device const uchar4*)(weights);
+    uchar4 w1 = *(device const uchar4*)(weights + 4u);
+    uchar4 w2 = *(device const uchar4*)(weights + 8u);
+    uchar4 w3 = *(device const uchar4*)(weights + 12u);
+    uchar4 w4 = *(device const uchar4*)(weights + 16u);
+    uchar4 w5 = *(device const uchar4*)(weights + 20u);
+    uchar4 w6 = *(device const uchar4*)(weights + 24u);
+    uchar4 w7 = *(device const uchar4*)(weights + 28u);
+    float blockDot0 = 0.0f;
+    blockDot0 += table[w0.x] * x0.x;
+    blockDot0 += table[w0.y] * x0.y;
+    blockDot0 += table[w0.z] * x0.z;
+    blockDot0 += table[w0.w] * x0.w;
+    blockDot0 += table[w1.x] * x1.x;
+    blockDot0 += table[w1.y] * x1.y;
+    blockDot0 += table[w1.z] * x1.z;
+    blockDot0 += table[w1.w] * x1.w;
+    blockDot0 += table[w2.x] * x2.x;
+    blockDot0 += table[w2.y] * x2.y;
+    blockDot0 += table[w2.z] * x2.z;
+    blockDot0 += table[w2.w] * x2.w;
+    blockDot0 += table[w3.x] * x3.x;
+    blockDot0 += table[w3.y] * x3.y;
+    blockDot0 += table[w3.z] * x3.z;
+    blockDot0 += table[w3.w] * x3.w;
+    float blockDot1 = 0.0f;
+    blockDot1 += table[w4.x] * x4.x;
+    blockDot1 += table[w4.y] * x4.y;
+    blockDot1 += table[w4.z] * x4.z;
+    blockDot1 += table[w4.w] * x4.w;
+    blockDot1 += table[w5.x] * x5.x;
+    blockDot1 += table[w5.y] * x5.y;
+    blockDot1 += table[w5.z] * x5.z;
+    blockDot1 += table[w5.w] * x5.w;
+    blockDot1 += table[w6.x] * x6.x;
+    blockDot1 += table[w6.y] * x6.y;
+    blockDot1 += table[w6.z] * x6.z;
+    blockDot1 += table[w6.w] * x6.w;
+    blockDot1 += table[w7.x] * x7.x;
+    blockDot1 += table[w7.y] * x7.y;
+    blockDot1 += table[w7.z] * x7.z;
+    blockDot1 += table[w7.w] * x7.w;
+    return blockDot0 + blockDot1;
+}
+
+kernel void inkling_fp8_block32_gemv_rows(
+    device const uchar* rawWeightBuffer [[buffer(0)]],
+    device const uchar* rawScaleBuffer [[buffer(1)]],
+    device const float* inputVector [[buffer(2)]],
+    device float* outputVector [[buffer(3)]],
+    constant uint64_t& weightOffset [[buffer(4)]],
+    constant uint64_t& scaleOffset [[buffer(5)]],
+    constant uint32_t& inDim [[buffer(6)]],
+    constant uint32_t& outDim [[buffer(7)]],
+    constant uint32_t& inputRowStride [[buffer(8)]],
+    constant uint32_t& outputRowStride [[buffer(9)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint groupIdx [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (inDim == 0u || outDim == 0u || (inDim % 32u) != 0u) return;
+
+    // The table first, then a barrier: it is the only threadgroup-memory the
+    // decode reads, and every lane reads every entry it looks up.
+    inkling_fp8_build_table(shared, lane, laneCount);
+    threadgroup float* table = shared;
+    threadgroup float* partials = shared + 256;
+
+    uint32_t row = groupIdx % outDim;
+    uint32_t tokenIdx = groupIdx / outDim;
+    uint32_t inStride = inputRowStride != 0u ? inputRowStride : inDim;
+    uint32_t outStride = outputRowStride != 0u ? outputRowStride : outDim;
+    uint32_t blockCount = inDim / 32u;
+    uint32_t scaleRowBase = (row / 32u) * blockCount;
+    device const uchar* wRow = rawWeightBuffer + weightOffset + ((uint64_t)row * inDim);
+    device const uchar* sRow = rawScaleBuffer + scaleOffset + scaleRowBase;
+    device const float* xRow = inputVector + ((uint64_t)tokenIdx * inStride);
+
+    // Two accumulators: the block loop is short (72 steps over 32 lanes at the
+    // published widths), and a dependent FMA chain in one register is the
+    // defect this family already paid for.
+    float dot0 = 0.0f;
+    float dot1 = 0.0f;
+    for (uint32_t block = lane; block < blockCount; block += laneCount) {
+        // E8M0 IS an exponent byte, so the scale is the float with that field.
+        // Byte 0 (which the quantizer emits only for an all-zero block) decodes
+        // to +0.0, which is the same contribution.
+        float blockScale = as_type<float>(uint32_t(sRow[block]) << 23);
+        uint32_t base = block * 32u;
+        device const float* x = xRow + base;
+        float4 x0 = *(device const float4*)(x);
+        float4 x1 = *(device const float4*)(x + 4u);
+        float4 x2 = *(device const float4*)(x + 8u);
+        float4 x3 = *(device const float4*)(x + 12u);
+        float4 x4 = *(device const float4*)(x + 16u);
+        float4 x5 = *(device const float4*)(x + 20u);
+        float4 x6 = *(device const float4*)(x + 24u);
+        float4 x7 = *(device const float4*)(x + 28u);
+        dot0 += inkling_fp8_block_dot(wRow + base, x0, x1, x2, x3, x4, x5, x6, x7, table)
+            * blockScale;
+    }
+
+    float warpTotal = simd_sum(dot0 + dot1);
+    if (laneCount <= 32u) {
+        if (lane == 0u) {
+            outputVector[((uint64_t)tokenIdx * outStride) + row] = warpTotal;
+        }
+        return;
+    }
+    if (laneInSimd == 0u) partials[simdIdx] = warpTotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float total = 0.0f;
+        for (uint32_t group = 0; group < simdCount; ++group) {
+            total += partials[group];
+        }
+        outputVector[((uint64_t)tokenIdx * outStride) + row] = total;
+    }
+}
+
+// The weight-side half of `inkling_fp8_block32_gemv_rows`: one BF16 matrix
+// quantized to E4M3 with one E8M0 scale per 32x32 block.
+//
+// The rule is `Inkling2ProjectionQuantization`'s, and this kernel has to produce
+// its BYTES, not merely something close: the scale is the smallest power of two
+// that keeps the block's largest magnitude inside E4M3's 448, and a code is the
+// format's own nearest-even rounding of value / scale. A host loop doing the
+// same for this model's 624M values would take minutes (the format's reference
+// encoder searches all 128 codes per value), which is why the load quantizes on
+// the device: one threadgroup per block, 128 lanes over the block's 1,024
+// values, a threadgroup max, then the encode.
+kernel void inkling_quantize_e4m3_block32(
+    device const ushort* source [[buffer(0)]],
+    device uchar* codes [[buffer(1)]],
+    device uchar* scales [[buffer(2)]],
+    constant uint64_t& sourceOffset [[buffer(3)]],
+    constant uint64_t& codeOffset [[buffer(4)]],
+    constant uint64_t& scaleOffset [[buffer(5)]],
+    constant uint32_t& rows [[buffer(6)]],
+    constant uint32_t& columns [[buffer(7)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    uint32_t columnBlocks = columns / 32u;
+    uint32_t rowBlocks = rows / 32u;
+    if (columnBlocks == 0u || rowBlocks == 0u || group >= columnBlocks * rowBlocks) return;
+    uint32_t columnBlock = group % columnBlocks;
+    uint32_t rowBlock = group / columnBlocks;
+    device const ushort* src = source + (sourceOffset / 2u)
+        + ((uint64_t)(rowBlock * 32u) * columns + columnBlock * 32u);
+    device uchar* dst = codes + codeOffset
+        + ((uint64_t)(rowBlock * 32u) * columns + columnBlock * 32u);
+
+    float localMax = 0.0f;
+    for (uint index = tid; index < 1024u; index += tgSize) {
+        uint64_t at = (uint64_t)(index / 32u) * columns + (index % 32u);
+        localMax = fmax(localMax, fabs(bf16_to_fp32(src[at])));
+    }
+    float blockMax = threadgroup_reduce_max(localMax, shared, tid, tgSize);
+
+    // The scale, byte for byte the host rule's.
+    uint scaleByte = 0u;
+    if (blockMax > 0.0f && isfinite(blockMax)) {
+        float wanted = blockMax / 448.0f;
+        int exponent = ilogb(wanted);
+        if (exp2((float)exponent) < wanted) { exponent += 1; }
+        int biased = exponent + 127;
+        if (biased > 0) { scaleByte = uint(min(biased, 0xFE)); }
+    }
+    if (tid == 0u) {
+        uint64_t at = (uint64_t)(rowBlock * columnBlocks + columnBlock);
+        scales[scaleOffset + at] = uchar(scaleByte);
+    }
+    // Byte 0 is the zero block: its values are zero, so a zero scale writes the
+    // same zeros `decode_e8m0_scale` would.
+    float scale = scaleByte == 0u ? 0.0f : exp2((float)(int(scaleByte) - 127));
+    for (uint index = tid; index < 1024u; index += tgSize) {
+        uint64_t at = (uint64_t)(index / 32u) * columns + (index % 32u);
+        float value = bf16_to_fp32(src[at]);
+        uchar code = 0u;
+        if (scale > 0.0f) {
+            code = inkling_e4m3_encode_magnitude(fabs(value) / scale);
+            if (value < 0.0f) { code |= 0x80u; }
+        }
+        dst[at] = code;
+    }
 }

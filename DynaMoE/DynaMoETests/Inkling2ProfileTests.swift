@@ -724,6 +724,182 @@ final class Inkling2VisitProfileTests: XCTestCase {
         XCTAssertGreaterThan(profile.wallNanoseconds, 0)
     }
 
+    // MARK: The weight-only FP8 projections
+
+    /// The store, built from the checkpoint's own BF16 projections.
+    private func projectionStore(_ harness: Harness) throws -> Inkling2QuantizedProjections {
+        let library = try XCTUnwrap(harness.metal.device.makeDefaultLibrary())
+        return try Inkling2QuantizedProjections.build(
+            device: harness.metal.device, queue: harness.metal.queue, library: library,
+            weights: harness.metal.weights, config: harness.config
+        )
+    }
+
+    /// Walks a real prompt on ONE arm, then feeds its own greedy choice back for
+    /// `steps` tokens, and returns each position's logits, the token it chose
+    /// and the top-two margin the choice was made by.
+    private func projectionArm(
+        _ harness: Harness, store: Inkling2QuantizedProjections?, ids: [UInt32], steps: Int
+    ) throws -> (logits: [[Float]], tokens: [Int], margins: [Float], millis: Double) {
+        harness.metal.quantizedProjections = store
+        harness.forward.reset()
+        let started = CFAbsoluteTimeGetCurrent()
+        var logits: [[Float]] = []
+        var tokens: [Int] = []
+        var margins: [Float] = []
+        for position in 0..<(ids.count + steps) {
+            let token = position < ids.count ? ids[position] : UInt32(tokens[position - ids.count])
+            let row = try harness.forward.forwardToken(token: token, position: position)
+            logits.append(row)
+            var best = 0
+            var second = -Float.infinity
+            for index in row.indices {
+                if row[index] > row[best] {
+                    second = row[best]
+                    best = index
+                } else if row[index] > second {
+                    second = row[index]
+                }
+            }
+            tokens.append(best)
+            margins.append(row[best] - second)
+        }
+        let seconds = CFAbsoluteTimeGetCurrent() - started
+        return (logits, tokens, margins, seconds / Double(max(1, ids.count + steps)) * 1_000)
+    }
+
+    /// Weight-only FP8 on the five dense projections keeps a real prompt's
+    /// greedy continuation (slice 57's accuracy gate).
+    ///
+    /// The quantization moves every logit -- it is a different matrix, not a
+    /// reassociation -- so a bar on the drift would be a bar on the model's own
+    /// noise. The honest gate is the DECISION, taken over a greedy
+    /// CONTINUATION: each arm walks the prompt and then feeds its OWN choice
+    /// back for `steps` tokens. Every prompt position must agree, and a
+    /// continuation that diverges may only do so at a position whose BF16
+    /// top-two margin was inside the drift the quantization caused -- so the
+    /// agreement is a decision and not a coin flip, and the margin and the
+    /// drift are printed beside it.
+    func testTheQuantizedProjectionsKeepTheGreedyTokens() throws {
+        let harness = try harness(stagedPositions: 32)
+        let directory = try snapshot()
+        let store = try projectionStore(harness)
+        XCTAssertGreaterThan(store.bytes, 0)
+        print(
+            "🔎 [inkling2 fp8] store: \(store.bytes / 1_048_576) MB in "
+                + String(format: "%.0f", store.seconds * 1_000) + " ms"
+        )
+        XCTAssertGreaterThan(store.entry(.attnWqDu, layer: 0)?.rows ?? 0, 0)
+
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: directory.appendingPathComponent("tokenizer.json").path
+        )
+        let ids = try tokenizer.encode(text: "The capital of France is")
+        XCTAssertGreaterThan(ids.count, 4)
+        let steps = 12
+        let off = try projectionArm(harness, store: nil, ids: ids, steps: steps)
+        let on = try projectionArm(harness, store: store, ids: ids, steps: steps)
+        XCTAssertEqual(off.tokens.count, on.tokens.count)
+
+        // The drift that matters: the logits the DECISION was taken between,
+        // absolute (they are the same scale in both arms).
+        var drift = 0.0
+        for (position, row) in off.logits.enumerated() {
+            var bf16Best = 0, fp8Best = 0
+            for index in row.indices {
+                if row[index] > row[bf16Best] { bf16Best = index }
+                if on.logits[position][index] > on.logits[position][fp8Best] { fp8Best = index }
+            }
+            for index in [bf16Best, fp8Best] {
+                drift = max(drift, abs(Double(on.logits[position][index] - row[index])))
+            }
+        }
+
+        // The prompt must agree in FULL. Its continuation may diverge, but only
+        // at a position whose BF16 margin was inside the drift the quantization
+        // caused -- otherwise the token was a decision and it moved.
+        var compared = 0
+        for position in 0..<off.tokens.count {
+            guard off.tokens[position] == on.tokens[position] else {
+                print(
+                    "🔎 [inkling2 fp8] diverged at position \(position): bf16 \(off.tokens[position]) "
+                        + String(format: "(margin %.3f)", off.margins[position])
+                        + " fp8 \(on.tokens[position]) "
+                        + String(format: "(margin %.3f)", on.margins[position])
+                )
+                XCTAssertLessThanOrEqual(
+                    off.margins[position], max(0.1, Float(3 * drift)),
+                    "position \(position) moved a token its BF16 margin had decided "
+                        + "(margin \(off.margins[position]), drift \(drift))"
+                )
+                break
+            }
+            compared += 1
+        }
+        print(
+            "🔎 [inkling2 fp8] agreed on \(compared) of \(off.tokens.count) position(s), "
+                + "top-logit drift " + String(format: "%.4f", drift)
+        )
+        XCTAssertGreaterThanOrEqual(
+            compared, ids.count, "the prompt's own greedy tokens must all agree"
+        )
+    }
+
+    /// What the quantized projections are worth to a position on the published
+    /// checkpoint.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_projection_position`, `-O` only.
+    ///
+    /// Eight rotated pairs of a real prompt, each arm from a fresh sequence, so
+    /// the first-arm advantage of a young process cannot decide it ("DSV4.1
+    /// #53"). The saving is paired per round and reported as a median, because
+    /// the machine's GPU clock ramps under a longer run and the arms share it.
+    func testWhatTheQuantizedProjectionsAreWorthToAPosition() throws {
+        let marker = "/tmp/dynamoe_inkling2_projection_position"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the paired FP8 position price)")
+        }
+        let harness = try harness(stagedPositions: 8)
+        let directory = try snapshot()
+        let store = try projectionStore(harness)
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: directory.appendingPathComponent("tokenizer.json").path
+        )
+        let ids = try tokenizer.encode(text: "The capital of France is")
+
+        // One discarded pass per arm: the first walk on a young runtime pays the
+        // pipelines' first dispatch and the page cache.
+        _ = try projectionArm(harness, store: nil, ids: ids, steps: 0)
+        _ = try projectionArm(harness, store: store, ids: ids, steps: 0)
+
+        var pairs: [(off: Double, on: Double)] = []
+        for round in 0..<8 {
+            let offFirst = round % 2 == 0
+            let first = try projectionArm(harness, store: offFirst ? nil : store, ids: ids, steps: 0)
+            let second = try projectionArm(harness, store: offFirst ? store : nil, ids: ids, steps: 0)
+            pairs.append(offFirst
+                ? (off: first.millis, on: second.millis)
+                : (off: second.millis, on: first.millis))
+        }
+        let savings = pairs.map { $0.off - $0.on }.sorted()
+        let median = savings[savings.count / 2]
+        for (round, pair) in pairs.enumerated() {
+            print(String(
+                format: "🔎 [inkling2 fp8] round %d: bf16 %.2f ms, fp8 %.2f ms, %.2f ms",
+                round, pair.off, pair.on, pair.off - pair.on
+            ))
+        }
+        print(String(
+            format: "🔎 [inkling2 fp8] a position: %.2f -> %.2f ms, saving %.2f ms (%.1f%%), "
+                + "paired spread %.2f...%.2f",
+            pairs.map { $0.off }.reduce(0, +) / Double(pairs.count),
+            pairs.map { $0.on }.reduce(0, +) / Double(pairs.count),
+            median, 100 * median / (pairs.map { $0.off }.reduce(0, +) / Double(pairs.count)),
+            savings.first ?? 0, savings.last ?? 0
+        ))
+        XCTAssertGreaterThan(median, 0, "the quantized projections are not worth a position")
+    }
+
     // MARK: The attention tail, piece by piece
 
     /// What the attention tail is made of, at the published geometry, at the

@@ -10239,6 +10239,574 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         withExtendedLifetime(downInput) {}
     }
 
+    // MARK: What weight-only FP8 would save on the dense projections
+
+    /// Prices weight-only FP8 on the six dense projections BEFORE anything is
+    /// built.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_projection_fp8`.
+    ///
+    /// A visit reads six dense projections -- the query up, the key and value
+    /// downs, the output up, the attention gate and the router -- and at the
+    /// published widths they are 52.5 MB of BF16 a visit, read at 315-489 GB/s,
+    /// which the journal established is this machine's coalesced ceiling
+    /// (`Benchmarks/PERF_FINDINGS.md`, "DSV4.1 #53"), so no kernel form is left
+    /// on them and the only lever is BYTES: weight-only FP8 (E4M3 values, one
+    /// E8M0 scale per 32x32 block) halves them. This case prices that swap on
+    /// the published widths -- the shipped `bf16_gemv_rows` against
+    /// `dsv41_fp8_block32_gemv_rows`, one activation row, resident buffers,
+    /// arms rotated inside every round, best of N -- before a production path
+    /// exists.
+    ///
+    /// Every shape runs over EIGHT distinct copies of its own bytes, one per
+    /// dispatch, because a repeat of one copy would read L2 and price a rate no
+    /// visit sees (slice 53's method). Both arms are checked against a host dot
+    /// over their own bytes first, so a wrong scale row, offset or stride is a
+    /// failure rather than a fast number. The two arms read DIFFERENT bytes (a
+    /// BF16 fixture and an E4M3 code pattern), so their outputs are each checked
+    /// against their own bytes and never against each other: this case prices a
+    /// rate, and the quality question belongs to a gate of its own.
+    func testWhatWeightOnlyFP8WouldSaveOnTheSixDenseProjections() throws {
+        let marker = "/tmp/dynamoe_inkling2_projection_fp8"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("touch \(marker) to price weight-only FP8 on the dense projections")
+        }
+        let (device, library, queue) = try environment()
+
+        // The six projections a visit reads, at the published widths: the query
+        // up and the gate are 24 heads of 128 over hidden, the key and value
+        // downs are 8 KV heads, the output up lifts the 24 heads back to
+        // hidden, and the router scores 128 experts.
+        let shapes: [(name: String, outDim: Int, inDim: Int)] = [
+            ("attnWqDu", 3_072, 2_304), ("attnWkDv", 1_024, 2_304),
+            ("attnWvDv", 1_024, 2_304), ("attnWoUd", 2_304, 3_072),
+            ("attnGate", 3_072, 2_304), ("routerWeight", 128, 2_304),
+        ]
+        let copies = 8
+        let activation = values(3_072, seed: 71)
+        let input = try buffer(device, activation)
+        let output = try buffer(device, [Float](repeating: 0, count: 3_072))
+
+        struct Bank {
+            let name: String
+            let outDim: Int
+            let inDim: Int
+            let weights: [Float]
+            let codes: [UInt8]
+            let scales: [UInt8]
+            let bf16Buffer: MTLBuffer
+            let codeBuffer: MTLBuffer
+            let scaleBuffer: MTLBuffer
+            var bytesPerCopy: Int { outDim * inDim }
+            var scalesPerCopy: Int { (outDim / 32) * (inDim / 32) }
+        }
+
+        var banks: [Bank] = []
+        for (index, shape) in shapes.enumerated() {
+            let count = shape.outDim * shape.inDim
+            let weights = values(count, seed: 101 + index).map { Inkling2Element.roundToBF16($0) }
+            let blockCount = shape.inDim / 32
+            let rowBlocks = shape.outDim / 32
+            // A deterministic, wide E4M3 code pattern (no 0x7F NaN and no zero
+            // block) and one E8M0 scale per 32x32 block, so the FP8 arm reads
+            // real bytes at the published width.
+            var codes = [UInt8](repeating: 0, count: count)
+            for at in 0..<count { codes[at] = UInt8(1 + ((at &* 37) &+ index * 11) % 0x7E) }
+            var scales = [UInt8](repeating: 0, count: rowBlocks * blockCount)
+            for block in 0..<(rowBlocks * blockCount) { scales[block] = UInt8(120 + (block % 3)) }
+
+            var bits = [UInt16](repeating: 0, count: count * copies)
+            var allCodes = [UInt8](repeating: 0, count: count * copies)
+            var allScales = [UInt8](repeating: 0, count: scales.count * copies)
+            for copy in 0..<copies {
+                for at in 0..<count {
+                    bits[copy * count + at] = UInt16(truncatingIfNeeded: weights[at].bitPattern >> 16)
+                }
+                allCodes.replaceSubrange(copy * count..<(copy + 1) * count, with: codes)
+                allScales.replaceSubrange(
+                    copy * scales.count..<(copy + 1) * scales.count, with: scales
+                )
+            }
+            let bf16Buffer = try XCTUnwrap(device.makeBuffer(
+                bytes: bits, length: bits.count * 2, options: .storageModeShared
+            ))
+            let codeBuffer = try XCTUnwrap(device.makeBuffer(
+                bytes: allCodes, length: allCodes.count, options: .storageModeShared
+            ))
+            let scaleBuffer = try XCTUnwrap(device.makeBuffer(
+                bytes: allScales, length: allScales.count, options: .storageModeShared
+            ))
+            banks.append(Bank(
+                name: shape.name, outDim: shape.outDim, inDim: shape.inDim,
+                weights: weights, codes: codes, scales: scales,
+                bf16Buffer: bf16Buffer, codeBuffer: codeBuffer, scaleBuffer: scaleBuffer
+            ))
+        }
+
+        let bf16Pipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "bf16_gemv_rows"))
+        ))
+        let fp8Pipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "dsv41_fp8_block32_gemv_rows"))
+        ))
+        let fastPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_fp8_block32_gemv_rows"))
+        ))
+        let partials = 32 * MemoryLayout<Float>.stride
+        // The fast decode's threadgroup memory: a 256-entry table (the code
+        // byte IS the index), then one partial per 32 lanes (four row sets in
+        // the four-row form).
+        let fastShared = (256 + 32) * MemoryLayout<Float>.stride
+
+        func dispatchBF16(_ encoder: MTLComputeCommandEncoder, _ bank: Bank, copy: Int) {
+            var offset = UInt64(copy * bank.bytesPerCopy * 2)
+            var inDim = UInt32(bank.inDim)
+            var outDim = UInt32(bank.outDim)
+            var zero = UInt32(0)
+            encoder.setComputePipelineState(bf16Pipeline)
+            encoder.setBuffer(bank.bf16Buffer, offset: 0, index: 0)
+            encoder.setBuffer(input, offset: 0, index: 1)
+            encoder.setBuffer(output, offset: 0, index: 2)
+            encoder.setBytes(&offset, length: 8, index: 3)
+            encoder.setBytes(&inDim, length: 4, index: 4)
+            encoder.setBytes(&outDim, length: 4, index: 5)
+            encoder.setBytes(&zero, length: 4, index: 6)
+            encoder.setBytes(&zero, length: 4, index: 7)
+            encoder.setThreadgroupMemoryLength(partials, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: bank.outDim, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+            )
+        }
+
+        func dispatchFP8(
+            _ encoder: MTLComputeCommandEncoder, _ bank: Bank, copy: Int, lanes: Int
+        ) {
+            var weightOffset = UInt64(copy * bank.bytesPerCopy)
+            var scaleOffset = UInt64(copy * bank.scalesPerCopy)
+            var inDim = UInt32(bank.inDim)
+            var outDim = UInt32(bank.outDim)
+            var zero = UInt32(0)
+            encoder.setComputePipelineState(fp8Pipeline)
+            encoder.setBuffer(bank.codeBuffer, offset: 0, index: 0)
+            encoder.setBuffer(bank.scaleBuffer, offset: 0, index: 1)
+            encoder.setBuffer(input, offset: 0, index: 2)
+            encoder.setBuffer(output, offset: 0, index: 3)
+            encoder.setBytes(&weightOffset, length: 8, index: 4)
+            encoder.setBytes(&scaleOffset, length: 8, index: 5)
+            encoder.setBytes(&inDim, length: 4, index: 6)
+            encoder.setBytes(&outDim, length: 4, index: 7)
+            encoder.setBytes(&zero, length: 4, index: 8)
+            encoder.setBytes(&zero, length: 4, index: 9)
+            encoder.setThreadgroupMemoryLength(partials, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: bank.outDim, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1)
+            )
+        }
+
+        /// The fast decode: the same bytes and the same buffers, with a table
+        /// instead of a `pow` per value (slice 57).
+        func dispatchFast(
+            _ encoder: MTLComputeCommandEncoder, _ bank: Bank, copy: Int, lanes: Int
+        ) {
+            var weightOffset = UInt64(copy * bank.bytesPerCopy)
+            var scaleOffset = UInt64(copy * bank.scalesPerCopy)
+            var inDim = UInt32(bank.inDim)
+            var outDim = UInt32(bank.outDim)
+            var zero = UInt32(0)
+            encoder.setComputePipelineState(fastPipeline)
+            encoder.setBuffer(bank.codeBuffer, offset: 0, index: 0)
+            encoder.setBuffer(bank.scaleBuffer, offset: 0, index: 1)
+            encoder.setBuffer(input, offset: 0, index: 2)
+            encoder.setBuffer(output, offset: 0, index: 3)
+            encoder.setBytes(&weightOffset, length: 8, index: 4)
+            encoder.setBytes(&scaleOffset, length: 8, index: 5)
+            encoder.setBytes(&inDim, length: 4, index: 6)
+            encoder.setBytes(&outDim, length: 4, index: 7)
+            encoder.setBytes(&zero, length: 4, index: 8)
+            encoder.setBytes(&zero, length: 4, index: 9)
+            encoder.setThreadgroupMemoryLength(fastShared, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: bank.outDim, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1)
+            )
+        }
+
+        enum Arm { case bf16, borrowed, fast }
+
+        func runOne(_ bank: Bank, copy: Int, arm: Arm, lanes: Int) throws -> [Float] {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            switch arm {
+            case .bf16: dispatchBF16(encoder, bank, copy: copy)
+            case .borrowed: dispatchFP8(encoder, bank, copy: copy, lanes: lanes)
+            case .fast: dispatchFast(encoder, bank, copy: copy, lanes: lanes)
+            }
+            encoder.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            return read(output, bank.outDim)
+        }
+
+        // The correctness half: each arm's last row against a host dot over its
+        // own bytes, in Double so the bar measures the KERNEL's rounding rather
+        // than the host's.
+        func expectedBF16(_ bank: Bank, row: Int) -> Double {
+            var sum = 0.0
+            for column in 0..<bank.inDim {
+                sum += Double(bank.weights[row * bank.inDim + column]) * Double(activation[column])
+            }
+            return sum
+        }
+
+        func expectedFP8(_ bank: Bank, row: Int) -> Double {
+            let blockCount = bank.inDim / 32
+            var sum = 0.0
+            for block in 0..<blockCount {
+                let scale = Double(Inkling2Element.decode(
+                    bank.scales[(row / 32) * blockCount + block], as: .e8m0
+                ))
+                var blockSum = 0.0
+                for column in 0..<32 {
+                    let code = bank.codes[row * bank.inDim + block * 32 + column]
+                    blockSum += Double(Inkling2Element.decode(code, as: .e4m3))
+                        * Double(activation[block * 32 + column])
+                }
+                sum += blockSum * scale
+            }
+            return sum
+        }
+
+        for bank in banks {
+            let row = bank.outDim - 1
+            let exact = try runOne(bank, copy: copies - 1, arm: .bf16, lanes: 128)
+            let expected = expectedBF16(bank, row: row)
+            XCTAssertLessThanOrEqual(
+                abs(Double(exact[row]) - expected) / max(abs(expected), 1e-6), 1e-4,
+                "\(bank.name) bf16 row \(row) is not the host dot"
+            )
+            let quantizedExpected = expectedFP8(bank, row: row)
+            for (arm, lanes) in [(Arm.borrowed, 64), (.fast, 32), (.fast, 64)] {
+                let quantized = try runOne(bank, copy: copies - 1, arm: arm, lanes: lanes)
+                XCTAssertLessThanOrEqual(
+                    abs(Double(quantized[row]) - quantizedExpected)
+                        / max(abs(quantizedExpected), 1e-6), 1e-4,
+                    "\(bank.name) \(arm) @\(lanes) row \(row) is not the host dot over its own codes"
+                )
+            }
+        }
+
+        /// One arm's whole table: a command buffer per shape with `copies`
+        /// dispatches, each on a distinct region, so the arm reads every byte
+        /// once and nothing twice.
+        func time(_ arm: Arm, lanes: Int) throws -> [Double] {
+            var millis: [Double] = []
+            for bank in banks {
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                for copy in 0..<copies {
+                    switch arm {
+                    case .bf16: dispatchBF16(encoder, bank, copy: copy)
+                    case .borrowed: dispatchFP8(encoder, bank, copy: copy, lanes: lanes)
+                    case .fast: dispatchFast(encoder, bank, copy: copy, lanes: lanes)
+                    }
+                }
+                encoder.endEncoding()
+                let began = DispatchTime.now().uptimeNanoseconds
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                if let error = commandBuffer.error { throw error }
+                let cpu = Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+                let device = commandBuffer.gpuEndTime > commandBuffer.gpuStartTime
+                    ? (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1_000 : cpu
+                millis.append(device)
+            }
+            return millis
+        }
+
+        let armNames = ["bf16", "fp8-64", "fast-32", "fast-64"]
+        var best = [String: [Double]]()
+        for name in armNames {
+            best[name] = [Double](repeating: .greatestFiniteMagnitude, count: banks.count)
+        }
+        func measure(_ name: String) throws {
+            let arm: Arm = name.hasPrefix("bf16")
+                ? .bf16
+                : (name.hasPrefix("fast") ? .fast : .borrowed)
+            let lanes = arm == .bf16 ? 128 : Int(name.split(separator: "-").last!)!
+            for (index, millis) in try time(arm, lanes: lanes).enumerated() {
+                best[name]![index] = min(best[name]![index], millis)
+            }
+        }
+        let rounds = 12
+        for round in 0..<rounds {
+            // The first-timed arm is several percent fast for being first
+            // ("DSV4.1 #53"), so the order rotates instead of repeating.
+            let offset = round % armNames.count
+            for step in 0..<armNames.count {
+                try measure(armNames[(step + offset) % armNames.count])
+            }
+        }
+
+        // One command buffer per shape covers all EIGHT copies, so a shape's
+        // number is eight dispatches over 8 distinct regions: bytes and time
+        // are both per eight, and the per-visit column divides by eight.
+        var totalBF16 = 0.0
+        var totalFast = 0.0
+        print("\u{1F4CA} [inkling2 projection fp8] the five projections a visit reads, published widths")
+        for (index, bank) in banks.enumerated() {
+            let values = Double(bank.bytesPerCopy)
+            let fp8Bytes = values + Double(bank.scalesPerCopy)
+            let bf16 = best["bf16"]![index]
+            totalBF16 += bf16 / Double(copies)
+            totalFast += best["fast-32"]![index] / Double(copies)
+            var line = String(
+                format: "\u{1F4CA} [inkling2 projection fp8] %@ %dx%d: bf16 %.3f ms (%.0f GB/s)",
+                bank.name, bank.outDim, bank.inDim,
+                bf16, values * Double(copies) * 2 / (bf16 / 1_000) / 1e9
+            )
+            for name in ["fp8-64", "fast-32", "fast-64"] {
+                let millis = best[name]![index]
+                line += String(
+                    format: " | %@ %.3f ms (%.0f GB/s) %.2fx",
+                    name, millis, fp8Bytes * Double(copies) / (millis / 1_000) / 1e9, bf16 / millis
+                )
+            }
+            print(line)
+        }
+        print(String(
+            format: "\u{1F4CA} [inkling2 projection fp8] one visit: bf16 %.3f ms, fast %.3f ms; "
+                + "a position (48 visits): %.2f -> %.2f ms, saving %.2f ms (%.1f%%)",
+            totalBF16, totalFast, totalBF16 * 48, totalFast * 48,
+            (totalBF16 - totalFast) * 48, 100 * (totalBF16 - totalFast) / totalBF16
+        ))
+    }
+
+    // MARK: The weight-only FP8 projections
+
+    /// The quantizer kernel and the shipped FP8 projection, pinned against the
+    /// host rule at the published widths (slice 57).
+    ///
+    /// Two claims, one case, because the second depends on the first: the
+    /// quantizer has to write `Inkling2ProjectionQuantization`'s BYTES (a scale
+    /// one exponent too small saturates a block, one too large throws a mantissa
+    /// away), and the projection has to compute the dot product over those
+    /// bytes. The five published shapes are the ones the walk dispatches, and a
+    /// small sixth matrix carries the rule's edges: a block of zeros, a block
+    /// whose ratio lands exactly on a power of two, and values down in the
+    /// format's subnormal range.
+    ///
+    /// The fixture is BF16-ROUNDED before it is quantized, because the kernel
+    /// reads BF16 bits and a host rule fed the unrounded Floats would be
+    /// comparing two different matrices.
+    func testTheQuantizerAndTheShippedFP8ProjectionMatchTheHostRule() throws {
+        let (device, library, queue) = try environment()
+
+        let shapes: [(name: String, role: Inkling2TensorRole, layer: Int, rows: Int, columns: Int)] = [
+            ("attnWqDu", .attnWqDu, 0, 3_072, 2_304),
+            ("attnWkDv", .attnWkDv, 0, 1_024, 2_304),
+            ("attnWvDv", .attnWvDv, 0, 1_024, 2_304),
+            ("attnWoUd", .attnWoUd, 0, 2_304, 3_072),
+            ("attnGate", .attnGate, 0, 3_072, 2_304),
+            // The edges, on a layer the published roles above do not use.
+            ("edges", .attnWkDv, 1, 64, 96),
+        ]
+
+        /// Values spread over 2^-8 ... 2^3 with both signs, so no block's scale
+        /// can be a rounded accident.
+        func fixture(_ count: Int, seed: Int) -> [Float] {
+            (0..<count).map { index in
+                let mixed = (index &* 37 &+ seed &* 101) % 97
+                let sign: Float = (index &+ seed) % 3 == 0 ? -1 : 1
+                let exponent = (index &* 7 &+ seed) % 12 - 8
+                return Inkling2Element.roundToBF16(
+                    sign * (0.5 + Float(mixed) / 97) * powf(2, Float(exponent))
+                )
+            }
+        }
+
+        var sources: [Inkling2QuantizedProjections.Source] = []
+        var fixtures: [[Float]] = []
+        for (index, shape) in shapes.enumerated() {
+            var values = fixture(shape.rows * shape.columns, seed: 30 + index)
+            if shape.name == "edges" {
+                // Block 0 of the first row-block: zeros. Its neighbour: a value
+                // that makes the ratio exactly 448 (2^0 * 448).
+                for row in 0..<32 {
+                    for column in 0..<32 { values[row * shape.columns + column] = 0 }
+                }
+                values[32] = 448
+                // A value below the format's smallest normal but above half its
+                // subnormal step, i.e. a code in the subnormal range.
+                values[33] = Inkling2Element.roundToBF16(0x1p-8)
+            }
+            fixtures.append(values)
+            var bits = [UInt16](repeating: 0, count: values.count)
+            for at in 0..<values.count { bits[at] = UInt16(values[at].bitPattern >> 16) }
+            let buffer = try XCTUnwrap(device.makeBuffer(
+                bytes: bits, length: bits.count * 2, options: .storageModeShared
+            ))
+            sources.append(Inkling2QuantizedProjections.Source(
+                role: shape.role, layer: shape.layer, buffer: buffer, offset: 0,
+                rows: shape.rows, columns: shape.columns
+            ))
+        }
+
+        let store = try Inkling2QuantizedProjections.quantize(
+            sources, device: device, queue: queue, library: library
+        )
+        XCTAssertGreaterThan(store.bytes, 0)
+        XCTAssertLessThanOrEqual(store.seconds, 10, "the load's quantization is not a daemon")
+
+        let codes = Array(UnsafeBufferPointer(
+            start: store.codes.contents().bindMemory(to: UInt8.self, capacity: store.codes.length),
+            count: store.codes.length
+        ))
+        let scales = Array(UnsafeBufferPointer(
+            start: store.scales.contents().bindMemory(to: UInt8.self, capacity: store.scales.length),
+            count: store.scales.length
+        ))
+
+        for (index, shape) in shapes.enumerated() {
+            let entry = try XCTUnwrap(
+                store.entry(shape.role, layer: shape.layer), "no entry for \(shape.name)"
+            )
+            XCTAssertEqual(entry.rows, shape.rows)
+            XCTAssertEqual(entry.columns, shape.columns)
+            XCTAssertEqual(entry.weightOffset % 16, 0, "a codes entry must be 16-byte aligned")
+            XCTAssertEqual(entry.scaleOffset % 16, 0, "a scales entry must be 16-byte aligned")
+
+            // The quantizer, against the host rule, byte for byte. Aggregated:
+            // a mismatch is reported as a count plus the first few with their
+            // block's scale, because a per-element assertion over 26M values is
+            // both slow and unreadable.
+            let expected = Inkling2ProjectionQuantization.quantize(
+                fixtures[index], rows: shape.rows, columns: shape.columns
+            )
+            let blockCount = (shape.rows / 32) * (shape.columns / 32)
+            var scaleMismatches = 0
+            for at in 0..<blockCount where scales[Int(entry.scaleOffset) + at] != expected.scales[at] {
+                scaleMismatches += 1
+            }
+            XCTAssertEqual(scaleMismatches, 0, "\(shape.name): \(scaleMismatches) scale byte(s) differ")
+            var codeMismatches = 0
+            var reports: [String] = []
+            for at in 0..<(shape.rows * shape.columns) {
+                let actual = codes[Int(entry.weightOffset) + at]
+                guard actual != expected.codes[at] else { continue }
+                codeMismatches += 1
+                if reports.count < 6 {
+                    let row = at / shape.columns
+                    let column = at % shape.columns
+                    let block = (row / 32) * (shape.columns / 32) + column / 32
+                    reports.append(
+                        "row \(row) column \(column): store \(actual) host \(expected.codes[at]) "
+                            + "store scale \(scales[Int(entry.scaleOffset) + block]) "
+                            + "host scale \(expected.scales[block]) "
+                            + "source \(fixtures[index][at])"
+                    )
+                }
+            }
+            XCTAssertEqual(
+                codeMismatches, 0,
+                "\(shape.name): \(codeMismatches) code(s) differ; first: \(reports)"
+            )
+        }
+
+        // The projection, against a host dot over the STORE's own bytes.
+        let activation = fixture(3_072, seed: 77)
+        let input = try buffer(device, activation)
+        let output = try buffer(device, [Float](repeating: 0, count: 3_072))
+        let pipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: Inkling2MetalForward.fp8ProjectionKernelName))
+        ))
+        // The MXFP8 sibling, pinned by the DeepSeek port, over the SAME bytes:
+        // it is the control that says whether a difference is this kernel's or
+        // this test's.
+        let siblingPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "dsv41_fp8_block32_gemv_rows"))
+        ))
+        for shape in shapes {
+            let entry = try XCTUnwrap(store.entry(shape.role, layer: shape.layer))
+            let arena = Inkling2ScalarArena(device: device)
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            Inkling2MetalForward.encodeFP8Projection(
+                encoder, pipeline: pipeline, store: store,
+                weightOffset: entry.weightOffset, scaleOffset: entry.scaleOffset,
+                input: input, inputOffset: 0, output: output, outputOffset: 0,
+                rows: shape.rows, columns: shape.columns, positions: 1,
+                lanes: Inkling2MetalForward.fp8ProjectionLanes, arena: arena
+            )
+            encoder.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            let produced = read(output, shape.rows)
+            // The sibling's arm, into a second output buffer.
+            let siblingOut = try buffer(device, [Float](repeating: 0, count: 3_072))
+            let second = try XCTUnwrap(queue.makeCommandBuffer())
+            let secondEncoder = try XCTUnwrap(second.makeComputeCommandEncoder())
+            let siblingArena = Inkling2ScalarArena(device: device)
+            var zero = UInt32(0)
+            secondEncoder.setComputePipelineState(siblingPipeline)
+            secondEncoder.setBuffer(store.codes, offset: 0, index: 0)
+            secondEncoder.setBuffer(store.scales, offset: 0, index: 1)
+            secondEncoder.setBuffer(input, offset: 0, index: 2)
+            secondEncoder.setBuffer(siblingOut, offset: 0, index: 3)
+            siblingArena.bind(entry.weightOffset, to: secondEncoder, index: 4)
+            siblingArena.bind(entry.scaleOffset, to: secondEncoder, index: 5)
+            siblingArena.bind(UInt32(shape.columns), to: secondEncoder, index: 6)
+            siblingArena.bind(UInt32(shape.rows), to: secondEncoder, index: 7)
+            secondEncoder.setBytes(&zero, length: 4, index: 8)
+            secondEncoder.setBytes(&zero, length: 4, index: 9)
+            secondEncoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+            secondEncoder.dispatchThreadgroups(
+                MTLSize(width: shape.rows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+            )
+            secondEncoder.endEncoding()
+            second.commit()
+            second.waitUntilCompleted()
+            if let error = second.error { throw error }
+            let sibling = read(siblingOut, shape.rows)
+            let blockCount = shape.columns / 32
+            for row in [0, shape.rows / 2, shape.rows - 1] {
+                var expected = 0.0
+                for block in 0..<blockCount {
+                    let scale = Double(Inkling2Element.decode(
+                        scales[Int(entry.scaleOffset) + (row / 32) * blockCount + block],
+                        as: .e8m0
+                    ))
+                    var blockSum = 0.0
+                    for column in 0..<32 {
+                        let code = codes[
+                            Int(entry.weightOffset) + row * shape.columns + block * 32 + column
+                        ]
+                        blockSum += Double(Inkling2Element.decode(code, as: .e4m3))
+                            * Double(activation[block * 32 + column])
+                    }
+                    expected += blockSum * scale
+                }
+                print(String(
+                    format: "📊 [inkling2 fp8 pin] %@ row %d: host %.4f, shipped %.4f, sibling %.4f",
+                    shape.name, row, expected, produced[row], sibling[row]
+                ))
+                XCTAssertLessThanOrEqual(
+                    abs(Double(produced[row]) - expected) / max(abs(expected), 1e-6), 1e-4,
+                    "\(shape.name) row \(row) is not the host dot over the store's bytes"
+                )
+                XCTAssertLessThanOrEqual(
+                    abs(Double(sibling[row]) - expected) / max(abs(expected), 1e-6), 1e-4,
+                    "\(shape.name) row \(row): the pinned sibling disagrees with the host"
+                )
+            }
+        }
+        withExtendedLifetime(fixtures) {}
+    }
+
     /// The fused route form computes the per-route form's bits (slice 56).
     ///
     /// The mixture's route axis used to live in a host loop: four kernels per

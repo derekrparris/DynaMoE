@@ -382,6 +382,105 @@ final class Inkling2ElementFormatTests: XCTestCase {
 /// clamped to +/-127, the scale kept as FP16, and a read back `stored * scale`.
 /// These expectations were worked out from that formula alone, not from the
 /// implementation, so a change that keeps the code self-consistent still fails.
+/// The weight-only FP8 rule for the dense projections (slice 57), on the host:
+/// the scale, the codes, and what they reconstruct.
+///
+/// The device quantizer is pinned against THIS rule in
+/// `Inkling2DeviceKernelTests` (`testTheQuantizerAndTheShippedFP8ProjectionMatchTheHostRule`),
+/// so these cases are the definition rather than a second implementation.
+final class Inkling2ProjectionQuantizationTests: XCTestCase {
+
+    /// The scale is the SMALLEST power of two that keeps the block inside E4M3,
+    /// which is the property that makes it deterministic and saturation-free.
+    func testTheScaleIsTheSmallestPowerOfTwoThatCannotSaturate() {
+        // Hand-worked: 448/448 = 1 -> 2^0 (byte 127); twice that needs 2^1.
+        XCTAssertEqual(Inkling2ProjectionQuantization.scaleByte(maxMagnitude: 448), 127)
+        XCTAssertEqual(Inkling2ProjectionQuantization.scaleByte(maxMagnitude: 448.5), 128)
+        XCTAssertEqual(Inkling2ProjectionQuantization.scaleByte(maxMagnitude: 224), 126)
+        // 2.0 / 448 = 0.004464: 2^-8 = 0.003906 is too small, so 2^-7 (byte 120).
+        XCTAssertEqual(Inkling2ProjectionQuantization.scaleByte(maxMagnitude: 2.0), 120)
+        // A zero block has no scale; the kernels read the byte 0 as zero.
+        XCTAssertEqual(Inkling2ProjectionQuantization.scaleByte(maxMagnitude: 0), 0)
+
+        // The two-sided property over a wide range of maxima: the chosen scale
+        // never saturates, and half of it would.
+        var magnitude: Float = 1e-6
+        while magnitude < 1e5 {
+            let byte = Inkling2ProjectionQuantization.scaleByte(maxMagnitude: magnitude)
+            let scale = Inkling2Element.decode(byte, as: .e8m0)
+            XCTAssertLessThanOrEqual(magnitude / scale, 448.0, "max \(magnitude) saturates")
+            XCTAssertGreaterThan(
+                magnitude / (scale / 2), 448.0,
+                "max \(magnitude): the scale is not the smallest that fits"
+            )
+            magnitude *= 1.37
+        }
+    }
+
+    /// A block's codes reconstruct it within half a step, and the value that
+    /// SET the scale is the one that proves the range.
+    func testTheCodesReconstructTheirBlockWithinHalfAStep() {
+        let rows = 64, columns = 96
+        var values = [Float](repeating: 0, count: rows * columns)
+        for index in values.indices {
+            let sign: Float = index % 3 == 0 ? -1 : 1
+            values[index] = sign * Float((index &* 37) % 101) / 101
+        }
+        // The largest magnitude in the first block is exactly E4M3's ceiling
+        // ratio for its scale, i.e. the case a rounding rule gets wrong.
+        values[0] = 2.0
+        let quantized = Inkling2ProjectionQuantization.quantize(values, rows: rows, columns: columns)
+        let rebuilt = Inkling2ProjectionQuantization.dequantized(quantized)
+        XCTAssertEqual(quantized.scales.count, (rows / 32) * (columns / 32))
+        for (index, value) in values.enumerated() {
+            let row = index / columns
+            let column = index % columns
+            let scale = Inkling2Element.decode(
+                quantized.scales[(row / 32) * (columns / 32) + column / 32], as: .e8m0
+            )
+            // E4M3 has three mantissa bits, so a NORMAL value's half-step is
+            // |value| / 16; below the format's smallest normal the step is
+            // fixed at 2^-9 of the scale, and that floor is what a small value's
+            // error is bounded by.
+            let halfStep = max(abs(value) / 16, scale * 0.0009765625 / 2)
+            XCTAssertLessThanOrEqual(
+                abs(rebuilt[index] - value), halfStep + 1e-7,
+                "value \(index) is more than half a step off"
+            )
+            // A zero stays a zero: the code 0 decodes to 0 whatever the scale.
+            if value == 0 { XCTAssertEqual(rebuilt[index], 0) }
+        }
+        // The value that SET the scale lands exactly: 2.0 / 2^-7 = 256, which
+        // E4M3 represents as an exact code.
+        XCTAssertEqual(rebuilt[0], 2.0, accuracy: 1e-6)
+    }
+
+    /// A zero block takes byte 0 and still reconstructs to zeros, which is the
+    /// one case where the host's `decodeE8M0(0)` and the kernels' "byte 0 is
+    /// zero" disagree without any visible effect.
+    func testAZeroBlockTakesTheByteZeroAndReconstructsToZeros() {
+        let rows = 32, columns = 64
+        var values = [Float](repeating: 0, count: rows * columns)
+        // Column block 0 holds a value, column block 1 is entirely zero.
+        for row in 0..<rows {
+            values[row * columns] = 0.25
+            values[row * columns + 5] = -0.5
+        }
+        let quantized = Inkling2ProjectionQuantization.quantize(values, rows: rows, columns: columns)
+        XCTAssertEqual(
+            quantized.scales[0], Inkling2ProjectionQuantization.scaleByte(maxMagnitude: 0.5)
+        )
+        XCTAssertEqual(quantized.scales[1], 0, "the second block is all zeros")
+        let rebuilt = Inkling2ProjectionQuantization.dequantized(quantized)
+        for row in 0..<rows {
+            XCTAssertEqual(rebuilt[row * columns], 0.25, accuracy: 1e-3)
+            for column in 32..<columns {
+                XCTAssertEqual(rebuilt[row * columns + column], 0, "a zero block must reconstruct to zeros")
+            }
+        }
+    }
+}
+
 final class Inkling2KVStorageTests: XCTestCase {
 
     /// A ring owner that says "a device may write here", over malloc'd memory so

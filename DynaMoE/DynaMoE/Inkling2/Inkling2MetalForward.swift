@@ -786,6 +786,14 @@ nonisolated public final class Inkling2MetalForward {
     /// parity test compares against. It reads the same weights.
     public let host: Inkling2CPUForward
 
+    /// The five dense projections in weight-only FP8 (slice 57), or nil when
+    /// the store is off: the `dynamoe_inkling2_projection_fp8_off` seam, a
+    /// machine whose plan cannot afford the bytes, or a build that never ran.
+    ///
+    /// It is set by the turn engine after construction (the load decides, and
+    /// logs why), and a test sets it directly to run both arms of an A/B.
+    public var quantizedProjections: Inkling2QuantizedProjections?
+
     /// Touches every byte of a weight range on the HOST before a dispatch reads
     /// it, so the GPU meets resident pages instead of faulting them in.
     ///
@@ -1296,8 +1304,19 @@ nonisolated public final class Inkling2MetalForward {
         "bf16_gemv_rows8",
         "bf16_gemv_rows",
         "bf16_gemv",
+        Inkling2MetalForward.fp8ProjectionKernelName,
         "vector_add_f32"
     ]
+
+    /// The FP8 projections' kernel, and the width they dispatch.
+    ///
+    /// The decode is a table lookup per value (see the kernel), which is what
+    /// turns weight-only FP8 from a loss into 1.44-1.76x on the five published
+    /// shapes: the borrowed MXFP8 decode that calls `pow` per value measured
+    /// 0.83-1.10x. Sixty-four lanes, matching the MXFP8 sibling's shipped
+    /// width, was within 1% of 32 across the shapes and ahead in the sum.
+    public static let fp8ProjectionKernelName = "inkling_fp8_block32_gemv_rows"
+    public static let fp8ProjectionLanes = 64
 
     public init(
         device: MTLDevice,
@@ -1431,11 +1450,87 @@ nonisolated public final class Inkling2MetalForward {
         positions: Int = 1,
         arena: Inkling2ScalarArena
     ) throws {
+        // A quantized projection reads the FP8 store instead of the shard's
+        // BF16 bytes. The two forms compute the same dot product over different
+        // values -- the store's are the checkpoint's own, rounded to E4M3 with a
+        // 32x32 block scale -- so the seam is a numeric choice, which is why it
+        // is measured and gated rather than assumed.
+        if let store = quantizedProjections, let layer,
+           let entry = store.entry(role, layer: layer) {
+            guard entry.rows == rows, entry.columns == columns else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "\(role.rawValue) layer \(layer): the FP8 store is "
+                        + "\(entry.rows)x\(entry.columns), the caller asked for \(rows)x\(columns)"
+                )
+            }
+            if positions > 8 {
+                throw Inkling2ForwardError.unsupported(
+                    "a batched projection is one to eight positions, got \(positions)"
+                )
+            }
+            Inkling2MetalForward.encodeFP8Projection(
+                encoder, pipeline: try pipeline(Inkling2MetalForward.fp8ProjectionKernelName),
+                store: store, weightOffset: entry.weightOffset,
+                scaleOffset: entry.scaleOffset,
+                input: input, inputOffset: inputOffset,
+                output: output, outputOffset: outputOffset,
+                rows: rows, columns: columns, positions: positions,
+                lanes: Inkling2MetalForward.fp8ProjectionLanes, arena: arena
+            )
+            return
+        }
         let (weightBuffer, weightOffset) = try weights.tensor(role, layer: layer)
         try gemv(
             encoder: encoder, weight: weightBuffer, weightOffset: weightOffset,
             input: input, inputOffset: inputOffset, output: output, outputOffset: outputOffset,
             rows: rows, columns: columns, positions: positions, arena: arena
+        )
+    }
+
+    /// Binds and dispatches one quantized projection.
+    ///
+    /// The buffers are `inkling_fp8_block32_gemv_rows`'s own: the store's codes
+    /// at 0 and scales at 1, the activation and the output, the two entry
+    /// offsets, the shape, and the two zero row strides (a batched call runs
+    /// `rows * positions` threadgroups and the kernel derives the token from the
+    /// group index). Extracted from `gemm` so a test dispatches exactly what the
+    /// walk dispatches -- the bindings ARE what a parity case has to see.
+    static func encodeFP8Projection(
+        _ encoder: MTLComputeCommandEncoder,
+        pipeline: MTLComputePipelineState,
+        store: Inkling2QuantizedProjections,
+        weightOffset: UInt64,
+        scaleOffset: UInt64,
+        input: MTLBuffer,
+        inputOffset: Int,
+        output: MTLBuffer,
+        outputOffset: Int,
+        rows: Int,
+        columns: Int,
+        positions: Int,
+        lanes: Int,
+        arena: Inkling2ScalarArena
+    ) {
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(store.codes, offset: 0, index: 0)
+        encoder.setBuffer(store.scales, offset: 0, index: 1)
+        encoder.setBuffer(input, offset: inputOffset, index: 2)
+        encoder.setBuffer(output, offset: outputOffset, index: 3)
+        arena.bind(weightOffset, to: encoder, index: 4)
+        arena.bind(scaleOffset, to: encoder, index: 5)
+        arena.bind(UInt32(columns), to: encoder, index: 6)
+        arena.bind(UInt32(rows), to: encoder, index: 7)
+        arena.bind(UInt32(0), to: encoder, index: 8)
+        arena.bind(UInt32(0), to: encoder, index: 9)
+        // A 256-entry decode table (indexed by the raw byte, so the sign is in
+        // the entry), then one partial per 32 lanes.
+        encoder.setThreadgroupMemoryLength(
+            (256 + 32) * MemoryLayout<Float>.stride, index: 0
+        )
+        Self.bumpDispatch()
+        encoder.dispatchThreadgroups(
+            MTLSize(width: rows * positions, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1)
         )
     }
 

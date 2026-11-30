@@ -842,6 +842,41 @@ public final class CompletionEngine: @unchecked Sendable {
                             device: device, config: inklingConfig,
                             stagedPositions: contextLength, storage: inklingStorage
                         )
+                        // The dense projections in weight-only FP8 (slice 57):
+                        // 2.02-2.09 ms of a position, 3.9-4.1% of the in-place
+                        // walk form and ~5.7% of the one-commit schedule. The
+                        // store is built only when the measurement seam is off
+                        // AND this machine can hold it beside the plan's own
+                        // claims: it is memory the model does not need in order
+                        // to run at all.
+                        var fp8Status = "off (dynamoe_inkling2_projection_fp8_off)"
+                        if !UserDefaults.standard.bool(
+                            forKey: "dynamoe_inkling2_projection_fp8_off"
+                        ) {
+                            do {
+                                let sources = try Inkling2QuantizedProjections.sources(
+                                    weights: deviceWeights, config: inklingConfig
+                                )
+                                let bytes = Inkling2QuantizedProjections.expectedBytes(sources)
+                                if Inkling2QuantizedProjections.affords(
+                                    bytes: bytes,
+                                    physicalBytes: ProcessInfo.processInfo.physicalMemory
+                                ) {
+                                    let store = try Inkling2QuantizedProjections.quantize(
+                                        sources, device: device, queue: queue, library: library
+                                    )
+                                    executor.quantizedProjections = store
+                                    fp8Status = String(
+                                        format: "%.0f MB in %.0f ms",
+                                        Double(store.bytes) / 1e6, store.seconds * 1_000
+                                    )
+                                } else {
+                                    fp8Status = "off (\(bytes / 1_048_576) MB does not fit)"
+                                }
+                            } catch {
+                                fp8Status = "failed: \(error)"
+                            }
+                        }
                         // The resident expert arena, sized by the plan. It is
                         // what makes this family runnable on a 16 GB machine at
                         // all: the mmap path binds the segments a layer's bank
@@ -880,11 +915,13 @@ public final class CompletionEngine: @unchecked Sendable {
                         }
                         inklingDeviceHalfStatus = "built at \(contextLength) positions "
                             + "(\(inklingStorage.rawValue) KV)\(arenaStatus)"
+                            + "; FP8 projections \(fp8Status)"
                         DiagLog.info(
                             "inkling2.plan",
                             "provisioned \(contextLength) position(s) at "
                                 + "\(inklingStorage.rawValue) KV: "
                                 + arenaPlan.describe(expertSlots: residentSlots)
+                                + "; FP8 projections \(fp8Status)"
                         )
                     } catch {
                         inklingDeviceHalfStatus = "failed: \(error)"
