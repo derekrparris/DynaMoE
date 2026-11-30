@@ -3726,6 +3726,65 @@ final class Inkling2HostForwardTests: XCTestCase {
         }
     }
 
+    /// A prefill asks the head once, not once a position.
+    ///
+    /// The unembedding is 926 MB of BF16 behind a single dispatch (2.0-3.1 ms
+    /// at the published table, `Inkling2PublishedHeadTests`) and a turn samples
+    /// from its prompt's LAST position alone, so `forwardPrefill` runs every
+    /// position's schedule and asks only that position for logits. The
+    /// mechanism is a CALL COUNT, which no logits tolerance can see: the head
+    /// runner here counts its calls, and the two paths must agree on the answer
+    /// while disagreeing on the calls.
+    func testAPrefillAsksOnlyTheLastPositionForLogits() throws {
+        let forward = try makeForward()
+        let forwardEngine = engine
+        try withExtendedLifetime(forwardEngine) {
+            let tokenizer = try DynaMoeTokenizer(
+                tokenizerPath: try snapshot().appendingPathComponent("tokenizer.json").path
+            )
+            let tokens = try tokenizer.encode(text: "Hi there, friend").map { Int($0) }
+            XCTAssertGreaterThanOrEqual(tokens.count, 3)
+            let vocabulary = forward.config.unpaddedVocabSize
+            let width = forward.config.hiddenSize
+            var headCalls = 0
+            // A cheap deterministic stand-in for the table. Both arms feed the
+            // SAME last hidden row through it, so an equality below is about
+            // which rows were asked for, and the count is the rule itself.
+            forward.headRunner = { hidden in
+                headCalls += 1
+                var logits = [Float](repeating: 0, count: vocabulary)
+                for index in 0..<vocabulary {
+                    logits[index] = hidden[index % width] + Float(index % 7)
+                }
+                return logits
+            }
+
+            let full = try forward.forwardBlockRecording(tokenIds: tokens, startingAt: 0)
+            XCTAssertEqual(headCalls, tokens.count, "the block form asks once a position")
+            XCTAssertEqual(full.count, tokens.count)
+            XCTAssertEqual(forward.storedPositions, tokens.count)
+
+            forward.reset()
+            XCTAssertEqual(forward.storedPositions, 0)
+            headCalls = 0
+            let last = try forward.forwardPrefillRecording(tokenIds: tokens, startingAt: 0)
+            XCTAssertEqual(headCalls, 1, "the prefill form asks the head ONCE")
+            XCTAssertEqual(last, try XCTUnwrap(full.last), "the same last row, bit for bit")
+            XCTAssertEqual(
+                forward.storedPositions, tokens.count,
+                "a skipped logits request still commits the position's KV rows"
+            )
+
+            // A one-position chunk is the same rule at length one, which is what
+            // makes it a rule rather than a saving that only exists at chunks of
+            // more than one.
+            forward.reset()
+            headCalls = 0
+            _ = try forward.forwardPrefillRecording(tokenIds: [tokens[0]], startingAt: 0)
+            XCTAssertEqual(headCalls, 1)
+        }
+    }
+
     /// A cancelled turn leaves the cache holding exactly its committed prefix,
     /// and a resumed turn from that point answers what a fresh prefill answers.
     ///

@@ -1800,10 +1800,20 @@ nonisolated public final class Inkling2MetalForward {
         let historyRows: Int
         let historyBuffer: MTLBuffer
         let historyOffset: Int
+        // The mirror is a RING whose oldest row is `historyBase`: a chronological
+        // row is `(historyBase + i) % historyDepth`, which the kernels apply.
+        // Sizing the offset by `baseRow` instead read a wrapped ring linearly --
+        // past the mirror's last slot -- which is why a position loop agreed with
+        // the walk for the three positions a depth-3 history stays linear and
+        // parted company at the fourth (the published `sconv_kernel_size` is 4).
+        var historyBase = 0
+        var historyDepth = 0
         if let deviceHistory {
             historyRows = deviceHistory.rows
             historyBuffer = deviceHistory.buffer
-            historyOffset = deviceHistory.baseRow * valuesCount * MemoryLayout<Float>.stride
+            historyBase = deviceHistory.baseRow
+            historyDepth = deviceHistory.depth
+            historyOffset = 0
         } else {
             historyRows = history.count
             var flatHistory = [Float](repeating: 0, count: historyRows * valuesCount)
@@ -1836,6 +1846,8 @@ nonisolated public final class Inkling2MetalForward {
             arena.bind(UInt32(kernelSize), to: encoder, index: 6)
             arena.bind(UInt32(historyRows), to: encoder, index: 7)
             arena.bind(UInt32(headDim), to: encoder, index: 8)
+            arena.bind(UInt32(historyBase), to: encoder, index: 9)
+            arena.bind(UInt32(historyDepth), to: encoder, index: 10)
         } else {
             encoder.setComputePipelineState(try pipeline("inkling_short_conv_f32"))
             encoder.setBuffer(values, offset: 0, index: 0)
@@ -1845,6 +1857,8 @@ nonisolated public final class Inkling2MetalForward {
             arena.bind(UInt32(valuesCount), to: encoder, index: 4)
             arena.bind(UInt32(kernelSize), to: encoder, index: 5)
             arena.bind(UInt32(historyRows), to: encoder, index: 6)
+            arena.bind(UInt32(historyBase), to: encoder, index: 7)
+            arena.bind(UInt32(historyDepth), to: encoder, index: 8)
         }
         encoder.dispatchThreads(
             MTLSize(width: valuesCount, height: 1, depth: 1),
@@ -2762,13 +2776,20 @@ nonisolated public final class Inkling2MetalForward {
     /// with one blit a push instead of a shift-down.
     public struct Inkling2DeviceHistoryBinding {
         public let buffer: MTLBuffer
+        /// The mirror's OLDEST retained row. The mirror is a ring of `depth`
+        /// rows, so a chronological row `i` of `rows` sits at
+        /// `(baseRow + i) % depth`.
         public let baseRow: Int
         public let rows: Int
+        /// Ring rows in the mirror. Zero means "linear": the buffer holds
+        /// `rows` consecutive rows and the base is not wrapped.
+        public let depth: Int
 
-        public init(buffer: MTLBuffer, baseRow: Int, rows: Int) {
+        public init(buffer: MTLBuffer, baseRow: Int, rows: Int, depth: Int) {
             self.buffer = buffer
             self.baseRow = baseRow
             self.rows = rows
+            self.depth = depth
         }
     }
 
@@ -4767,7 +4788,8 @@ nonisolated public final class Inkling2MetalForward {
                     Inkling2DeviceHistoryBinding(
                         buffer: positionState.historyMirrors[visitIndex][index],
                         baseRow: positionState.historyBase(visit: visitIndex, index: index),
-                        rows: positionState.historyRows(visit: visitIndex, index: index)
+                        rows: positionState.historyRows(visit: visitIndex, index: index),
+                        depth: positionState.historyDepth
                     )
                 }
                 guard let command else {
