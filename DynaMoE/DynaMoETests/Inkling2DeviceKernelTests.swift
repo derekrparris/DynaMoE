@@ -8942,18 +8942,35 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     ///
     /// Opt-in: `touch /tmp/dynamoe_inkling2_mixture_gpu`.
     ///
-    /// The stage profile bills 3.42 ms of device time to a visit's mixture --
-    /// ~164 ms of a 672 ms position, the second-largest term after the fill --
-    /// and the shipped row kernel decodes its block scale once per COLUMN (a
-    /// block holds sixteen values) and runs a transcendental per FP4 nibble.
-    /// This prices that kernel against one whose decodes are bit patterns, at
-    /// four threadgroup widths, over the published slot shape and the same
-    /// eight-slot mixture the forward pass encodes.
+    /// Every arm here reads the same 35.83 MB -- the published slot shape, eight
+    /// slots, the same mixture the forward pass encodes -- so the table is one
+    /// question: which body reads those bytes fastest, and is the arithmetic
+    /// decode what stops it.
+    ///
+    /// The SHIPPED body used to be missing from this table, which is the defect
+    /// slice 51 fixed: slice 37 chose `inkling_expert_row_group1_f32` over the
+    /// block kernel and the walk has dispatched it ever since, so a table that
+    /// priced only the legacy row kernel and the block kernel could not say what
+    /// a mixture costs. On this machine (M5 Max), at the published shape, best
+    /// of twenty rounds with the arms interleaved:
+    ///
+    /// | arm | ms | GB/s |
+    /// |---|---|---|
+    /// | shipped `group1` at its 32-lane width | 0.206 | 173.8 |
+    /// | block, 32 / 64 / 128 lanes | 0.213 / 0.234 / 0.223 | 153-168 |
+    /// | bit-pattern decode, 256 lanes | 0.706 | 50.8 |
+    /// | legacy one-thread-per-row, 64 lanes | 1.261 | 28.4 |
+    ///
+    /// So the shipped body is the fastest of its family and its device leg is
+    /// 0.226 ms a visit in place (`Inkling2VisitProfileTests`), i.e. 44% of a
+    /// visit's device time and 10.8 ms of a position -- at the rate the best
+    /// body reaches, which is what closes the kernel: the remaining levers are
+    /// fewer bytes, not a better row body.
     ///
     /// The bit-pattern kernel's column-to-lane map and accumulation order are
-    /// the shipped kernel's, so at a matching width its output is asserted to
-    /// be the shipped kernel's BYTES -- that is the whole reason the swap can
-    /// land without moving any downstream parity bar.
+    /// the legacy kernel's, so at a matching width its output is asserted to be
+    /// that kernel's BYTES -- and every arm is bounded against it, which is what
+    /// would catch a body that read the wrong scale row.
     func testWhatTheMixtureGPUWorkCostsAndWhetherTheDecodeIsTheCost() throws {
         let marker = "/tmp/dynamoe_inkling2_mixture_gpu"
         guard FileManager.default.fileExists(atPath: marker) else {
@@ -9121,6 +9138,29 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             )
             arms.append(("block \(threadgroup)", millis, output))
         }
+        // The SHIPPED body, which this table never measured: slice 37 chose the
+        // width-1 group kernel over the block one at 0.960 against 1.000 and the
+        // walk has dispatched it ever since. Two other families in this table
+        // read 4-5x apart from that ratio, so the shipped form is measured here
+        // rather than quoted -- a table that prices two kernels nobody ships
+        // cannot say what a mixture costs.
+        let groupPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(
+                library.makeFunction(name: Inkling2ExpertRowDispatch.kernelName)
+            )
+        ))
+        // ONE width: the group body reduces with a bare `simd_sum`, so a
+        // threadgroup wider than a warp would drop every lane past 32 and the
+        // parity assertion below would (correctly) fail. Its shipping width is
+        // the only shape this body has.
+        do {
+            let (millis, output) = try mixtureArm(
+                "shipped group1 \(Inkling2ExpertRowDispatch.threadgroup)",
+                pipeline: groupPipeline,
+                threadgroup: Inkling2ExpertRowDispatch.threadgroup
+            )
+            arms.append(("shipped group1 \(Inkling2ExpertRowDispatch.threadgroup)", millis, output))
+        }
 
         let bytes = Double(mixture * slotBytes)
         let reference = try XCTUnwrap(arms.first)
@@ -9167,6 +9207,153 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             }
         }
         withExtendedLifetime(downInput) {}
+    }
+
+    /// The shipped expert row kernel and the block kernel compute the same
+    /// mixture at the published slot shape.
+    ///
+    /// Four bodies exist for this projection: a legacy one-thread-per-row
+    /// kernel, the block body slice 35 shipped, the width-1 group body slice 37
+    /// chose, and the bit-pattern decode. The walk dispatches ONE of them, so a
+    /// swap between them is meant to be a pure shape change -- and the two it
+    /// actually competes between are compared here, on the published NVFP4 slot
+    /// geometry, through the exact sequence `mlpHalf` encodes: gate/up, the
+    /// softcapped SwiGLU, the down projection and the weighted fold, twice, over
+    /// two experts. Both arms are encoded into one command buffer each, on the
+    /// same fixture, so a difference cannot come from the bytes.
+    ///
+    /// Not opt-in: it costs a dozen dispatches and needs no checkpoint. The
+    /// timing table that CHOOSES between the bodies is the opt-in case above,
+    /// which is why this one asserts only that a choice cannot move the answer.
+    func testTheShippedExpertRowKernelMatchesTheBlockKernelAtThePublishedShape() throws {
+        let (device, library, queue) = try environment()
+        let hidden = 2_304, intermediate = 1_152, experts = 2
+
+        let geometry = try XCTUnwrap(Inkling2ExpertSlotGeometry.make(
+            gateUpRows: 2 * intermediate, gateUpRowStride: hidden / 2,
+            gateUpScaleRowStride: hidden / 16,
+            downRows: hidden, downRowStride: intermediate / 2,
+            downScaleRowStride: intermediate / 16
+        ))
+        let address = geometry.slotAddress
+        let slotBytes = geometry.slotBytes
+        XCTAssertEqual(slotBytes, 4_478_976, "the published slot's four ranges")
+
+        let slotBuffer = try XCTUnwrap(
+            device.makeBuffer(length: experts * slotBytes, options: .storageModeShared)
+        )
+        let slotPointer = slotBuffer.contents()
+            .bindMemory(to: UInt8.self, capacity: experts * slotBytes)
+        for index in 0..<(experts * slotBytes) {
+            let inSlot = index % slotBytes
+            let isScale = (inSlot >= geometry.gateUpScaleOffset && inSlot < geometry.downWeightOffset)
+                || inSlot >= geometry.downScaleOffset
+            // E4M3 codes 56..60 (1.0..1.5) with a small outer scale: a fixture
+            // whose scales are 2^7 turns the softcapped SwiGLU into a NaN.
+            slotPointer[index] = isScale
+                ? UInt8(56 + (index &* 7) % 5)
+                : UInt8(1 + (index &* 37) % 0x7E)
+        }
+
+        func pipeline(_ name: String) throws -> MTLComputePipelineState {
+            try XCTUnwrap(try device.makeComputePipelineState(
+                function: XCTUnwrap(library.makeFunction(name: name))
+            ))
+        }
+        let shippedPipeline = try pipeline(Inkling2ExpertRowDispatch.kernelName)
+        let blockPipeline = try pipeline("inkling_expert_row_block_f32")
+        let swigluPipeline = try pipeline("inkling_softcapped_swiglu_interleaved_f32")
+        let accumulatePipeline = try pipeline("inkling_weighted_accumulate_f32")
+
+        let input = try buffer(device, values(hidden, seed: 51))
+        let gateUpOut = try buffer(device, [Float](repeating: 0, count: 2 * intermediate))
+        let intermediateOut = try buffer(device, [Float](repeating: 0, count: intermediate))
+        let downOut = try buffer(device, [Float](repeating: 0, count: hidden))
+        let accumulator = try buffer(device, [Float](repeating: 0, count: hidden))
+        let intermediateConstant = try buffer(device, [UInt32(intermediate)])
+        let capConstant = try buffer(device, [Float(30)])
+        let routeWeight = try buffer(device, [Float(0.125)])
+        let countConstant = try buffer(device, [UInt32(hidden)])
+        let outerScale: Float = 0.05
+
+        /// One arm: two experts through the four dispatches each, folded into
+        /// one accumulator, exactly as `encodePlannedMixture` encodes them.
+        func mixture(_ pipeline: MTLComputePipelineState, threadgroup: Int) throws -> [Float] {
+            let accumulatorPointer = accumulator.contents()
+                .bindMemory(to: Float.self, capacity: hidden)
+            for index in 0..<hidden { accumulatorPointer[index] = 0 }
+            let arena = Inkling2ScalarArena(device: device)
+            defer { arena.clear() }
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            for expert in 0..<experts {
+                Inkling2SlotProjection.encode(
+                    pipeline: pipeline, encoder: encoder,
+                    slot: slotBuffer, slotBaseOffset: expert * slotBytes,
+                    address: address, isGateUp: true,
+                    input: input, output: gateUpOut,
+                    rows: 2 * intermediate, logicalColumns: hidden,
+                    layout: .nvfp4, outerScale: outerScale,
+                    threadgroup: threadgroup, arena: arena
+                )
+                encoder.setComputePipelineState(swigluPipeline)
+                encoder.setBuffer(gateUpOut, offset: 0, index: 0)
+                encoder.setBuffer(intermediateOut, offset: 0, index: 1)
+                encoder.setBuffer(intermediateConstant, offset: 0, index: 2)
+                encoder.setBuffer(capConstant, offset: 0, index: 3)
+                encoder.setBuffer(capConstant, offset: 0, index: 4)
+                encoder.dispatchThreads(
+                    MTLSize(width: intermediate, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                )
+                Inkling2SlotProjection.encode(
+                    pipeline: pipeline, encoder: encoder,
+                    slot: slotBuffer, slotBaseOffset: expert * slotBytes,
+                    address: address, isGateUp: false,
+                    input: intermediateOut, output: downOut,
+                    rows: hidden, logicalColumns: intermediate,
+                    layout: .nvfp4, outerScale: outerScale,
+                    threadgroup: threadgroup, arena: arena
+                )
+                encoder.setComputePipelineState(accumulatePipeline)
+                encoder.setBuffer(accumulator, offset: 0, index: 0)
+                encoder.setBuffer(downOut, offset: 0, index: 1)
+                // The fold's weight is a `constant float&`: one value, and the
+                // same one for both experts, because only the shapes differ here.
+                encoder.setBuffer(routeWeight, offset: 0, index: 2)
+                encoder.setBuffer(countConstant, offset: 0, index: 3)
+                encoder.dispatchThreads(
+                    MTLSize(width: hidden, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                )
+            }
+            encoder.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            return read(accumulator, hidden)
+        }
+
+        let shipped = try mixture(
+            shippedPipeline, threadgroup: Inkling2ExpertRowDispatch.threadgroup
+        )
+        let block = try mixture(blockPipeline, threadgroup: 32)
+        var worst = 0.0
+        for index in 0..<hidden {
+            let scale = max(abs(shipped[index]), 1e-6)
+            worst = max(worst, Double(abs(block[index] - shipped[index]) / scale))
+        }
+        print(
+            "\u{1F50E} [inkling2 expert row] shipped group1 against the block body, "
+                + "2 experts: worst \(String(format: "%.2e", worst)) relative"
+        )
+        // 1e-5: the two bodies add a row's columns in the same order over the
+        // same 32 lanes and only the row-to-warp map differs, so this is the
+        // reduction's own rounding rather than a tolerance the flag could move.
+        XCTAssertLessThanOrEqual(
+            worst, 1e-5,
+            "the shipped expert row body and the block body must agree at the published slot shape"
+        )
     }
 
     /// What the KV row staging copy costs, and whether it is its bytes, its
