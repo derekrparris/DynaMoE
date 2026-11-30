@@ -284,6 +284,36 @@ nonisolated public enum Inkling2AttentionSplit {
     }
 }
 
+/// The pieces of an attention tail, in the order the tail encodes them.
+///
+/// The stage is ONE command buffer, so the profile can only bill its wall and
+/// its device window; what fills that window is this list. The cut is the
+/// tail's own structure -- one dispatch group each, plus the one stage that
+/// folds into it -- so a difference against the unarmed arm prices a piece
+/// without inventing an isolated fixture the production graph never runs.
+///
+/// `mlpFront` is in the list because it rides the same buffer, but its price is
+/// read the other way: `foldsMLPFront` off moves it into a buffer of its own,
+/// where the profile already bills it as `mlpFront`.
+nonisolated public enum Inkling2AttentionTailPiece: String, Sendable, CaseIterable {
+    /// The split attention kernel and its combine: the only piece that grows
+    /// with the row count.
+    case attention
+    /// The output gate's projection, `heads * headDim` by `hidden`.
+    case gate
+    /// The gate multiply over `heads * headDim`.
+    case gateMultiply
+    /// The grouped output projection, `hidden` by `heads * headDim`. Together
+    /// with `gate` this is the tail's weight traffic.
+    case output
+    /// The post-attention convolution, which writes the vector the MLP front
+    /// reads.
+    case convolution
+    /// The MLP front (residual add, block read, controller gate, norm, router),
+    /// folded into this buffer since slice 46.
+    case mlpFront
+}
+
 /// The device buffers a visit's stages share.
 ///
 /// Sized for ONE position and one visit: the staging vectors are
@@ -862,6 +892,44 @@ nonisolated public final class Inkling2MetalForward {
     /// `runVisit` falls back to the two-commit path.
     public var foldsMixtureIntoAttentionHalf = true
 
+    /// Skips ONE piece of the attention tail, so that piece's cost inside the
+    /// tail's single command buffer can be read as a difference (slice 53).
+    ///
+    /// The profile bills `attentionTail` one way only: a buffer's device
+    /// window. That window covers the attention kernel and its combine, the
+    /// output gate, the gate multiply, the grouped output projection, the
+    /// post-attention convolution and -- when they fold -- the MLP front and
+    /// the mixture, and this GPU offers no per-dispatch device timestamp
+    /// (`Benchmarks/PERF_FINDINGS.md`: compute-encoder counter sampling aborts
+    /// here even where it reports support). So the only honest way to split the
+    /// stage is to leave one dispatch group out at a time and time the same
+    /// buffer.
+    ///
+    /// Every arm keeps the same commits, the same binds and the same following
+    /// stages, so the difference between two arms is one piece's device time.
+    /// The arithmetic is deliberately WRONG in an armed run: this is a
+    /// measurement seam, nil in every production path, and the unarmed arm is
+    /// what the probe checks the walk's own answer against.
+    public var ablatesAttentionTailPiece: Inkling2AttentionTailPiece?
+
+    /// Scores a KV head's three query heads from ONE pass over its rows
+    /// (slice 53), instead of one pass per query head.
+    ///
+    /// The per-head kernel gives every (query head, split) its own threadgroup,
+    /// so the three heads of a group each read the same 8.4 MB of window: 25.2
+    /// MB a visit at the published window. Slice 52 built the grouped twin and
+    /// pinned it BIT-IDENTICAL, then priced it at 0.97x in an isolated probe
+    /// whose 8.4 MB was resident, and left it unwired. In place, at a real
+    /// position, the per-head kernel reads those rows at 168 GB/s -- so the
+    /// question the isolated probe could not ask is whether a third of that
+    /// traffic is worth more than the threadgroups it costs.
+    ///
+    /// Off in every production path until an in-place A/B says otherwise, and
+    /// only reachable where the grouping is three (the published 24 heads over
+    /// 8 KV heads); any other ratio keeps the per-head kernel because a group it
+    /// did not score would leave a stale partial behind.
+    public var groupsAttentionHeads = false
+
     /// Rings a device visit appends its rows into: one pair of `.storageModeShared`
     /// buffers per ring, attached to a state before its first append.
     ///
@@ -1078,6 +1146,7 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_attention_f32",
         "inkling_attention_int8_f32",
         "inkling_attention_split_f32",
+        "inkling_attention_split_group_f32",
         "inkling_attention_split_int8_f32",
         "inkling_attention_split_combine_f32",
         "inkling_expert_row_f32",
@@ -2374,40 +2443,57 @@ nonisolated public final class Inkling2MetalForward {
         var tailEncoded = false
         defer { if !tailEncoded { tailEncoder.endEncoding() } }
 
-        try attention(
-            encoder: tailEncoder, workspace: workspace, state: state, rows: rows,
-            ring: attentionRing, ringMapping: ringMapping,
-            position: position, relative: relativeBuffer, bank: bankBuffer,
-            sink: sinkBuffer, output: workspace.attentionOutput, arena: tailArena,
-            dumpsScores: dumpsAttentionScores
-        )
+        let ablation = ablatesAttentionTailPiece
+        // The front is what WRITES the routing the folded mixture reads, so
+        // removing it would let the mixture address a slot from an unwritten
+        // buffer -- a plausible expert, not an error. Refuse instead.
+        if ablation == .mlpFront, mixture != nil {
+            throw Inkling2ForwardError.unsupported(
+                "the MLP front cannot be ablated while the mixture rides the same buffer"
+            )
+        }
+        if ablation != .attention {
+            try attention(
+                encoder: tailEncoder, workspace: workspace, state: state, rows: rows,
+                ring: attentionRing, ringMapping: ringMapping,
+                position: position, relative: relativeBuffer, bank: bankBuffer,
+                sink: sinkBuffer, output: workspace.attentionOutput, arena: tailArena,
+                dumpsScores: dumpsAttentionScores
+            )
+        }
 
         // The output gate, then the grouped output projection.
-        try gemm(
-            encoder: tailEncoder, role: .attnGate, layer: layer,
-            input: queryInputBuffer, inputOffset: 0,
-            output: workspace.gate, outputOffset: 0,
-            rows: heads * headDim, columns: hidden,
-            arena: tailArena
-        )
-        try gateMultiply(
-            encoder: tailEncoder, output: workspace.attentionOutput,
-            gate: workspace.gate, count: heads * headDim, arena: tailArena
-        )
-        try gemm(
-            encoder: tailEncoder, role: .attnWoUd, layer: layer,
-            input: workspace.attentionOutput, inputOffset: 0,
-            output: workspace.projectionOutput, outputOffset: 0,
-            rows: hidden, columns: heads * headDim,
-            arena: tailArena
-        )
+        if ablation != .gate {
+            try gemm(
+                encoder: tailEncoder, role: .attnGate, layer: layer,
+                input: queryInputBuffer, inputOffset: 0,
+                output: workspace.gate, outputOffset: 0,
+                rows: heads * headDim, columns: hidden,
+                arena: tailArena
+            )
+        }
+        if ablation != .gateMultiply {
+            try gateMultiply(
+                encoder: tailEncoder, output: workspace.attentionOutput,
+                gate: workspace.gate, count: heads * headDim, arena: tailArena
+            )
+        }
+        if ablation != .output {
+            try gemm(
+                encoder: tailEncoder, role: .attnWoUd, layer: layer,
+                input: workspace.attentionOutput, inputOffset: 0,
+                output: workspace.projectionOutput, outputOffset: 0,
+                rows: hidden, columns: heads * headDim,
+                arena: tailArena
+            )
+        }
         // The post-attention convolution rides this buffer when the caller asks
         // for it: it reads `projectionOutput` (this buffer's own last write) and
         // writes `workspace.hidden`, which nothing here touches, so the tail
         // pays one commit for both. Its history takes the pre-convolution value,
         // pushed by the caller after the wait; the next reader of that history
         // is the next visit.
-        if foldsPostAttentionConvolution {
+        if foldsPostAttentionConvolution, ablation != .convolution {
             try encodePostAttentionConvolution(
                 encoder: tailEncoder, state: state, values: workspace.projectionOutput,
                 valuesCount: hidden, dynamicInput: [],
@@ -2417,13 +2503,13 @@ nonisolated public final class Inkling2MetalForward {
         }
         // The MLP front rides the same buffer (slice 46), after the
         // convolution it reads and before the single commit.
-        if let mlpFront {
+        if let mlpFront, ablation != .mlpFront {
             try encodeMLPFront(
                 encoder: tailEncoder, layer: layer, inputs: mlpFront,
                 workspace: workspace, arena: tailArena
             )
             profile?.recordFoldedMLPFront()
-        } else if let mlpFrontDevice {
+        } else if let mlpFrontDevice, ablation != .mlpFront {
             try encodeMLPFront(
                 encoder: tailEncoder, layer: layer, deviceInputs: mlpFrontDevice,
                 workspace: workspace, arena: tailArena
@@ -2626,9 +2712,24 @@ nonisolated public final class Inkling2MetalForward {
             UInt32(config.dRel), UInt32(isFull ? config.relExtent : config.slidingWindowSize),
             UInt32(plan.chunk), UInt32(plan.splits)
         ]
+        // The grid and the threadgroup's staging, which the grouped form moves:
+        // one threadgroup per (KV head, split) instead of per (query head, split).
+        var gridHeads = heads
+        var threadgroupFloats = 32 + plan.chunk
         switch state.storage {
         case .float32:
-            encoder.setComputePipelineState(try pipeline("inkling_attention_split_f32"))
+            // The grouped form scores all three query heads that share a KV head
+            // from ONE pass over that head's key and value rows, so the visit
+            // reads 8.4 MB of window instead of 25.2. It is the published
+            // grouping only: a group it did not score would leave a stale
+            // partial, so any other ratio takes the per-head kernel.
+            let groups = heads / kvHeads
+            let grouped = groupsAttentionHeads && groups == 3
+            encoder.setComputePipelineState(
+                try pipeline(grouped
+                    ? "inkling_attention_split_group_f32"
+                    : "inkling_attention_split_f32")
+            )
             // A ring is bound where the host wrote it; a staged buffer is the
             // chronological copy and needs no mapping (capacity 0 means "row i
             // is row i", which is also what an un-updated caller gets).
@@ -2653,16 +2754,24 @@ nonisolated public final class Inkling2MetalForward {
             // from the softmax from the value fold. It has to outlive this call for
             // the caller to read it, so it cannot be the arena's. Each split writes
             // its own row range, so head 0's slots are filled exactly once.
-            encoder.setBuffer(workspace.scoreDump, offset: 0, index: 18)
-            arena.bind(dumpsScores, to: encoder, index: 19)
-            arena.bind(
-                UInt32(ring == nil ? 0 : (ringMapping?.slot ?? state.ringSlot)),
-                to: encoder, index: 20
-            )
-            arena.bind(
-                UInt32(ring == nil ? 0 : (ringMapping?.slots ?? state.ringSlots)),
-                to: encoder, index: 21
-            )
+            let ringSlot = UInt32(ring == nil ? 0 : (ringMapping?.slot ?? state.ringSlot))
+            let ringSlots = UInt32(ring == nil ? 0 : (ringMapping?.slots ?? state.ringSlots))
+            if grouped {
+                // The grouped kernel's tail bindings shift by one: its KV head
+                // count comes first, and the ring moves to 21/22.
+                arena.bind(UInt32(kvHeads), to: encoder, index: 18)
+                encoder.setBuffer(workspace.scoreDump, offset: 0, index: 19)
+                arena.bind(dumpsScores, to: encoder, index: 20)
+                arena.bind(ringSlot, to: encoder, index: 21)
+                arena.bind(ringSlots, to: encoder, index: 22)
+                gridHeads = kvHeads
+                threadgroupFloats = 32 + 3 * plan.chunk
+            } else {
+                encoder.setBuffer(workspace.scoreDump, offset: 0, index: 18)
+                arena.bind(dumpsScores, to: encoder, index: 19)
+                arena.bind(ringSlot, to: encoder, index: 20)
+                arena.bind(ringSlots, to: encoder, index: 21)
+            }
         case .int8:
             encoder.setComputePipelineState(try pipeline("inkling_attention_split_int8_f32"))
             encoder.setBuffer(workspace.query, offset: 0, index: 0)
@@ -2684,10 +2793,10 @@ nonisolated public final class Inkling2MetalForward {
         // arm instead of the whole row count -- which is what let the shipped
         // form's 8,160-row threadgroup-memory ceiling disappear.
         encoder.setThreadgroupMemoryLength(
-            (32 + plan.chunk) * MemoryLayout<Float>.stride, index: 0
+            threadgroupFloats * MemoryLayout<Float>.stride, index: 0
         )
         encoder.dispatchThreadgroups(
-            MTLSize(width: heads * plan.splits, height: 1, depth: 1),
+            MTLSize(width: gridHeads * plan.splits, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
         )
         // The combine runs in the same encoder: compute dispatches on one
