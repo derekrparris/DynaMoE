@@ -5054,19 +5054,65 @@ final class Inkling2AttentionSplitTests: XCTestCase {
     }
 
     /// The measured arms, pinned: moving the policy has to move these numbers
-    /// deliberately. Each chunk is the one the split was timed at.
-    func testThePublishedLengthsLandOnTheMeasuredChunks() {
-        let window = Inkling2AttentionSplit.plan(rowCount: 1_024)
-        XCTAssertEqual(window.splits, 16)
-        XCTAssertEqual(window.chunk, 64)
+    /// deliberately. Every length here was swept in slice 52
+    /// (`testWhereTheAttentionSplitShouldCutItsRows`), and each split count is
+    /// what that sweep measured as within 1.2x of the fastest arm.
+    func testThePublishedLengthsLandOnTheMeasuredSplitCounts() {
+        // 512 rows: the floor decides, and 32 splits measured 2.11x faster than
+        // the 8 the chunk rule alone would take.
+        let short = Inkling2AttentionSplit.plan(rowCount: 512)
+        XCTAssertEqual(short.splits, 32)
+        XCTAssertEqual(short.chunk, 16)
 
+        // The window: every sliding visit, and every full visit until the
+        // context passes it. 32 splits measured 1.49x faster than the 16 the
+        // chunk rule alone would take.
+        let window = Inkling2AttentionSplit.plan(rowCount: 1_024)
+        XCTAssertEqual(window.splits, 32)
+        XCTAssertEqual(window.chunk, 32)
+
+        // 2,048 rows: the floor and the chunk rule agree here, so the chunk is
+        // 64 and the split count is unchanged by the floor.
+        let quarter = Inkling2AttentionSplit.plan(rowCount: 2_048)
+        XCTAssertEqual(quarter.splits, 32)
+        XCTAssertEqual(quarter.chunk, 64)
+
+        // 4,096 rows: the chunk rule's own answer, and the sweep's best arm.
         let middle = Inkling2AttentionSplit.plan(rowCount: 4_096)
         XCTAssertEqual(middle.splits, 64)
         XCTAssertEqual(middle.chunk, 64)
 
+        // The log-scale floor: unchanged by the floor, 1.14x off the sweep's
+        // 96-split best.
         let floor = Inkling2AttentionSplit.plan(rowCount: 8_192)
         XCTAssertEqual(floor.splits, 128)
         XCTAssertEqual(floor.chunk, 64)
+    }
+
+    /// The floor of 32 splits is what fills the machine at a short row count,
+    /// and it is also what could leave the last split owning no row: at 465 rows
+    /// a even chunk of 15 gives 31 splits all the rows and a 32nd none.
+    ///
+    /// An empty split is not a crash. The kernel returns before writing, so the
+    /// slot keeps the PREVIOUS position's max, denominator and fold, and the
+    /// combine reads those as this position's -- a plausible number and a wrong
+    /// answer. So the floor has to give way to the chunk, and that is what this
+    /// pins.
+    func testTheMinimumSplitFloorGivesWayRatherThanLeavingAnEmptySplit() {
+        let awkward = Inkling2AttentionSplit.plan(rowCount: 465)
+        XCTAssertLessThan(awkward.splits, Inkling2AttentionSplit.minimumSplits)
+        XCTAssertEqual(awkward.splits, 31)
+        XCTAssertEqual(awkward.chunk, 15)
+        XCTAssertLessThan(
+            (awkward.splits - 1) * awkward.chunk, 465,
+            "the last split must own a row"
+        )
+        // The floor is only given up where it has to be: one row more than a
+        // multiple of it keeps the full parallelism.
+        XCTAssertEqual(Inkling2AttentionSplit.plan(rowCount: 480).splits, 32)
+        XCTAssertEqual(Inkling2AttentionSplit.plan(rowCount: 32).splits, 32)
+        XCTAssertEqual(Inkling2AttentionSplit.plan(rowCount: 31).splits, 31)
+        XCTAssertEqual(Inkling2AttentionSplit.plan(rowCount: 1).splits, 1)
     }
 
     /// The shipped single-threadgroup form stages EVERY row, so it is capped at

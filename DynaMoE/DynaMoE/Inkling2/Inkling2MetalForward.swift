@@ -232,19 +232,36 @@ nonisolated public final class Inkling2DeviceWeights {
 /// 1.00x -- the split, not the rewrite, is the win
 /// (`Inkling2DeviceKernelTests.testWhatSplittingALongVisitRowsCostsAndWhetherItAgrees`).
 ///
-/// The chunk target is 64 rows because 64 was the best chunk at every length
-/// measured (1,024 rows: 16 splits at 13.53x; 4,096: 64 splits at 15.17x;
-/// 8,192: 128 splits at 35.16x), and a finer chunk starts losing to the
-/// per-split partial traffic (8,192 rows: 128 splits 1.202 ms, chunk 32 would
-/// be 256 splits). `maximumSplits` bounds the partials buffer: past
-/// `maximumSplits * targetChunk` rows the chunk grows instead, which keeps the
-/// threadgroup staging request under `maximumChunk` at every length the
-/// checkpoint declares.
+/// Where the cut goes was swept over the whole surface in slice 52
+/// (`Inkling2DeviceKernelTests.testWhereTheAttentionSplitShouldCutItsRows`, 512
+/// to 32,768 rows against eleven split counts), and the curve is shallow: every
+/// count from 32 to 256 lands within 1.2x of the best at any one length, so a
+/// chunk of 64 is a fair cut and is exactly the best at 4,096 rows.
+///
+/// What the sweep did find is that a fixed CHUNK is the wrong rule at the SHORT
+/// end. This stage is latency-bound there, so the split count has to stay up
+/// while the chunk shrinks: the chunk rule gave the 1,024-row window -- every
+/// sliding visit, and every full visit until the context passes the window --
+/// only 16 splits where 32 measured 1.49x faster, and 512 rows only 8 where 32
+/// measured 2.11x faster. So the split count has a floor of 32, which changes
+/// nothing at 2,048 rows and above and is what fills the machine below it.
+///
+/// The sweep also prices the opposite move, and it is deliberately NOT taken: a
+/// ceiling of 96 would be 1.16x faster at 16,384 rows and 1.08x at 32,768, but
+/// 1.07x SLOWER at 4,096. That is a trade, while the floor is free.
 ///
 /// Every plan gives every split at least one row, which is what lets the kernel
-/// write its slot unconditionally.
+/// write its slot unconditionally. The floor can break that on its own -- at a
+/// row count just under a multiple of the floor, the even chunk leaves the last
+/// split empty, and an unwritten slot makes the combine read the PREVIOUS
+/// position's statistics as a plausible score -- so the plan re-derives the
+/// split count from the chunk when the floor would overrun.
 nonisolated public enum Inkling2AttentionSplit {
+    /// The partials buffer's bound, and the split count's hard cap.
     public static let maximumSplits = 256
+    /// The fewest splits a visit takes, so a short row count still fills the
+    /// machine: 24 heads x 32 splits is 768 threadgroups of 32 lanes.
+    public static let minimumSplits = 32
     public static let targetChunk = 64
     /// The device's 32,768 B of threadgroup memory, less the 32 reduction slots.
     public static let maximumChunk = 8_160
@@ -252,8 +269,16 @@ nonisolated public enum Inkling2AttentionSplit {
     public static func plan(rowCount: Int) -> (splits: Int, chunk: Int) {
         let rows = max(1, rowCount)
         let wanted = (rows + targetChunk - 1) / targetChunk
-        let splits = min(maximumSplits, max(1, wanted))
-        let chunk = (rows + splits - 1) / splits
+        var splits = min(maximumSplits, max(minimumSplits, wanted))
+        var chunk = (rows + splits - 1) / splits
+        // A floor of `minimumSplits` can leave the last split no row, and a
+        // split that publishes nothing leaves the previous position's partial
+        // where the combine reads it. Deriving the split count from the chunk
+        // cannot: the ceiling guarantees `splits * chunk >= rows` and
+        // `(splits - 1) * chunk < rows` together.
+        if (splits - 1) * chunk >= rows {
+            splits = (rows + chunk - 1) / chunk
+        }
         precondition(chunk <= maximumChunk, "a chunk of \(chunk) rows cannot be staged")
         return (splits, chunk)
     }
