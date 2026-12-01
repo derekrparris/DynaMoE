@@ -14631,6 +14631,48 @@ kernel void inkling_attention_split_pair_f32(
     }
 }
 
+/// One row's relative bias, with its `dRel`-term dot RE-ASSOCIATED across the
+/// warp (slice 60).
+///
+/// The shipped split kernels give EVERY lane the same sequential chain, so a
+/// 16-term dot is 16 dependent FMAs and 16 loads per lane and the warp computes
+/// the same value 32 times. Here lane `l` owns term `l` (and `l + 32`, ...),
+/// each lane multiplies one term, and a single `simd_sum` folds the warp -- one
+/// product a lane at the published `dRel` of 16, then a tree instead of a chain.
+/// The dot product is the same one summed in a different order, so the result is
+/// a rounding-class apart from the sequential form rather than its bits (the
+/// 2.5e-07-class difference slice 54 recorded when a re-association was last
+/// proposed).
+///
+/// `singleWarp` is uniform across the dispatch. A wider threadgroup falls back
+/// to the sequential chain because `simd_sum` only folds a warp, and a width
+/// that needed a cross-warp staging round would pay the barriers this exists to
+/// avoid -- the width is not the shipped form in any case (slice 54 measured it
+/// losing 0.86x / 0.61x / 0.38x at 64 / 128 / 256 lanes).
+inline float relative_bias_lanes(
+    device const float* rel,
+    device const float* bank,
+    int distance,
+    uint dRel,
+    uint extent,
+    uint tid,
+    bool singleWarp
+) {
+    if (distance < 0 || distance >= (int)extent) { return 0.0f; }
+    if (!singleWarp) {
+        float bias = 0.0f;
+        for (uint r = 0; r < dRel; r++) {
+            bias += rel[r] * bank[r * extent + (uint)distance];
+        }
+        return bias;
+    }
+    float partial = 0.0f;
+    for (uint r = tid; r < dRel; r += 32) {
+        partial += rel[r] * bank[r * extent + (uint)distance];
+    }
+    return simd_sum(partial);
+}
+
 // `inkling_attention_split_pair_f32` with FOUR rows in flight per pass.
 //
 // The pair measured 1.19x on identical work and a bit-identical answer, which
@@ -14769,6 +14811,187 @@ kernel void inkling_attention_split_quad_f32(
         if (distance >= 0 && distance < (int)extent) {
             for (uint r = 0; r < dRel; r++) { bias += rel[r] * bank[r * extent + (uint)distance]; }
         }
+        float score = dot * scaling + bias;
+        if (tid == 0) {
+            scores[row - firstRow] = score;
+            if (dumpsScores && head == 0) { scoreDump[row] = score; }
+        }
+        localMax = max(localMax, score);
+        slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
+    }
+    // One softmax weight per row, in the row's own slot: the same value the
+    // shipped kernel recomputes in every lane and every output dimension, and
+    // the same association -- the denominator still accumulates left to right
+    // over rows, and the fold still multiplies by the same float.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rowCount = lastRow - firstRow;
+    for (uint index = tid; index < rowCount; index += tgSize) {
+        scores[index] = exp(scores[index] - localMax);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float denominator = split == 0 ? exp(sinkLogits[head] - localMax) : 0.0f;
+    for (uint row = firstRow; row < lastRow; row++) {
+        denominator += scores[row - firstRow];
+    }
+
+    uint64_t column = (uint64_t)kvHead * headDim;
+    for (uint d = tid; d < headDim; d += tgSize) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint row = firstRow;
+        slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+            ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
+        for (; row + 4 <= lastRow; row += 4) {
+            uint s0 = slot;
+            slot = (ringSlots > 0 && s0 + 1 == ringSlots) ? 0 : s0 + 1;
+            uint s1 = slot;
+            slot = (ringSlots > 0 && s1 + 1 == ringSlots) ? 0 : s1 + 1;
+            uint s2 = slot;
+            slot = (ringSlots > 0 && s2 + 1 == ringSlots) ? 0 : s2 + 1;
+            uint s3 = slot;
+            slot = (ringSlots > 0 && s3 + 1 == ringSlots) ? 0 : s3 + 1;
+            a0 += scores[row - firstRow] * values[(uint64_t)s0 * kvWidth + column + d];
+            a1 += scores[row + 1 - firstRow] * values[(uint64_t)s1 * kvWidth + column + d];
+            a2 += scores[row + 2 - firstRow] * values[(uint64_t)s2 * kvWidth + column + d];
+            a3 += scores[row + 3 - firstRow] * values[(uint64_t)s3 * kvWidth + column + d];
+        }
+        for (; row < lastRow; row++) {
+            a0 += scores[row - firstRow] * values[(uint64_t)slot * kvWidth + column + d];
+            slot = (ringSlots > 0 && slot + 1 == ringSlots) ? 0 : slot + 1;
+        }
+        mine[2 + d] = (a0 + a1) + (a2 + a3);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        mine[0] = localMax;
+        mine[1] = denominator;
+    }
+}
+// `inkling_attention_split_quad_f32` with the relative bias RE-ASSOCIATED
+// across the warp (slice 60).
+//
+// Slice 54 shipped the four-row pass and recorded this as the row's longest
+// serial piece: every lane computed the same 16-term bias chain, four chains a
+// pass, which is 64 dependent FMAs and 64 loads a lane for four values the warp
+// only needs once. Lane `l` now owns term `l`, and one `simd_sum` per row folds
+// the warp -- the same dot product in a tree order, so the answer is a
+// rounding-class apart from the sequential form rather than identical to it.
+//
+// Everything else is the quad kernel unchanged, including the four-row pass,
+// the single-row tail (a split whose chunk is not a multiple of four still runs
+// it) and the value fold's association.
+kernel void inkling_attention_split_quad_lanes_f32(
+    device const float* query [[buffer(0)]],
+    device const float* keys [[buffer(1)]],
+    device const float* values [[buffer(2)]],
+    device const float* relative [[buffer(3)]],
+    device const float* bank [[buffer(4)]],
+    device const float* sinkLogits [[buffer(5)]],
+    device float* partials [[buffer(6)]],
+    constant uint32_t& heads [[buffer(7)]],
+    constant uint32_t& groups [[buffer(8)]],
+    constant uint32_t& headDim [[buffer(9)]],
+    constant uint32_t& kvWidth [[buffer(10)]],
+    constant uint32_t& keyRows [[buffer(11)]],
+    constant uint32_t& windowStart [[buffer(12)]],
+    constant uint32_t& position [[buffer(13)]],
+    constant uint32_t& dRel [[buffer(14)]],
+    constant uint32_t& extent [[buffer(15)]],
+    constant uint32_t& chunk [[buffer(16)]],
+    constant uint32_t& splits [[buffer(17)]],
+    device float* scoreDump [[buffer(18)]],
+    constant bool& dumpsScores [[buffer(19)]],
+    constant uint32_t& ringSlot [[buffer(20)]],
+    constant uint32_t& ringSlots [[buffer(21)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]
+) {
+    uint head = group % heads;
+    uint split = group / heads;
+    if (head >= heads || split >= splits) { return; }
+    uint firstRow = split * chunk;
+    if (firstRow >= keyRows) { return; }
+    uint lastRow = min(firstRow + chunk, keyRows);
+    uint kvHead = head / groups;
+    device const float* q = query + ((uint64_t)head * headDim);
+    device const float* rel = relative + ((uint64_t)head * dRel);
+    device float* mine = partials + ((uint64_t)split * heads + head) * (headDim + 2);
+    float scaling = rsqrt((float)headDim);
+    threadgroup float* scores = shared + 32;
+    bool singleWarp = tgSize == 32;
+
+    float localMax = split == 0 ? sinkLogits[head] : -INFINITY;
+    uint slot = (ringSlots > 0 && ringSlot + firstRow >= ringSlots)
+        ? (ringSlot + firstRow) % ringSlots : ringSlot + firstRow;
+    uint row = firstRow;
+    // Four rows a pass: the same argument as the pair, taken to four and
+    // checked against it so the knee is measured rather than assumed.
+    for (; row + 4 <= lastRow; row += 4) {
+        uint slot0 = slot;
+        uint slot1 = (ringSlots > 0 && slot0 + 1 == ringSlots) ? 0 : slot0 + 1;
+        uint slot2 = (ringSlots > 0 && slot1 + 1 == ringSlots) ? 0 : slot1 + 1;
+        uint slot3 = (ringSlots > 0 && slot2 + 1 == ringSlots) ? 0 : slot2 + 1;
+        slot = (ringSlots > 0 && slot3 + 1 == ringSlots) ? 0 : slot3 + 1;
+        device const float* key0 = keys + ((uint64_t)slot0 * kvWidth) + ((uint64_t)kvHead * headDim);
+        device const float* key1 = keys + ((uint64_t)slot1 * kvWidth) + ((uint64_t)kvHead * headDim);
+        device const float* key2 = keys + ((uint64_t)slot2 * kvWidth) + ((uint64_t)kvHead * headDim);
+        device const float* key3 = keys + ((uint64_t)slot3 * kvWidth) + ((uint64_t)kvHead * headDim);
+        float local0 = 0.0f, local1 = 0.0f, local2 = 0.0f, local3 = 0.0f;
+        for (uint d = tid; d < headDim; d += tgSize) {
+            local0 += q[d] * key0[d];
+            local1 += q[d] * key1[d];
+            local2 += q[d] * key2[d];
+            local3 += q[d] * key3[d];
+        }
+        float dot0, dot1, dot2, dot3;
+        if (singleWarp) {
+            dot0 = simd_sum(local0);
+            dot1 = simd_sum(local1);
+            dot2 = simd_sum(local2);
+            dot3 = simd_sum(local3);
+        } else {
+            dot0 = threadgroup_reduce_sum(local0, shared, tid, tgSize);
+            dot1 = threadgroup_reduce_sum(local1, shared, tid, tgSize);
+            dot2 = threadgroup_reduce_sum(local2, shared, tid, tgSize);
+            dot3 = threadgroup_reduce_sum(local3, shared, tid, tgSize);
+        }
+        int distance0 = (int)position - (int)(windowStart + row);
+        float bias0 = relative_bias_lanes(rel, bank, distance0, dRel, extent, tid, singleWarp);
+        float bias1 = relative_bias_lanes(rel, bank, distance0 - 1, dRel, extent, tid, singleWarp);
+        float bias2 = relative_bias_lanes(rel, bank, distance0 - 2, dRel, extent, tid, singleWarp);
+        float bias3 = relative_bias_lanes(rel, bank, distance0 - 3, dRel, extent, tid, singleWarp);
+        float score0 = dot0 * scaling + bias0;
+        float score1 = dot1 * scaling + bias1;
+        float score2 = dot2 * scaling + bias2;
+        float score3 = dot3 * scaling + bias3;
+        if (tid == 0) {
+            scores[row - firstRow] = score0;
+            scores[row + 1 - firstRow] = score1;
+            scores[row + 2 - firstRow] = score2;
+            scores[row + 3 - firstRow] = score3;
+            if (dumpsScores && head == 0) {
+                scoreDump[row] = score0;
+                scoreDump[row + 1] = score1;
+                scoreDump[row + 2] = score2;
+                scoreDump[row + 3] = score3;
+            }
+        }
+        localMax = max(max(localMax, max(score0, score1)), max(score2, score3));
+    }
+    // The rows a quad pass could not fill -- up to three, and ALL of them when
+    // a split stages fewer than four -- take the single-row path. Without it the
+    // tail slots keep whatever the buffer held, which reads as a finite wrong
+    // answer at a 5-row chunk and as NaN when the whole split is tail.
+    for (; row < lastRow; row++) {
+        device const float* key = keys + ((uint64_t)slot * kvWidth) + ((uint64_t)kvHead * headDim);
+        float localDot = 0.0f;
+        for (uint d = tid; d < headDim; d += tgSize) { localDot += q[d] * key[d]; }
+        float dot = singleWarp
+            ? simd_sum(localDot)
+            : threadgroup_reduce_sum(localDot, shared, tid, tgSize);
+        int distance = (int)position - (int)(windowStart + row);
+        float bias = relative_bias_lanes(rel, bank, distance, dRel, extent, tid, singleWarp);
         float score = dot * scaling + bias;
         if (tid == 0) {
             scores[row - firstRow] = score;

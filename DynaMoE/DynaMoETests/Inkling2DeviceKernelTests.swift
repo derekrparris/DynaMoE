@@ -1428,13 +1428,15 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     func testTheFourRowAttentionPassIsTheShippedFormAndTheSameArithmetic() throws {
         let (device, library, queue) = try environment()
         let names = [
-            Inkling2MetalForward.floatSplitKernelName(grouped: false, fourRow: true),
-            Inkling2MetalForward.floatSplitKernelName(grouped: false, fourRow: false),
-            Inkling2MetalForward.floatSplitKernelName(grouped: true, fourRow: true)
+            Inkling2MetalForward.floatSplitKernelName(grouped: false, fourRow: true, laneBias: true),
+            Inkling2MetalForward.floatSplitKernelName(grouped: false, fourRow: true, laneBias: false),
+            Inkling2MetalForward.floatSplitKernelName(grouped: false, fourRow: false, laneBias: true),
+            Inkling2MetalForward.floatSplitKernelName(grouped: true, fourRow: true, laneBias: true)
         ]
-        XCTAssertEqual(names[0], "inkling_attention_split_quad_f32")
-        XCTAssertEqual(names[1], "inkling_attention_split_f32")
-        XCTAssertEqual(names[2], "inkling_attention_split_group_f32")
+        XCTAssertEqual(names[0], "inkling_attention_split_quad_lanes_f32")
+        XCTAssertEqual(names[1], "inkling_attention_split_quad_f32")
+        XCTAssertEqual(names[2], "inkling_attention_split_f32")
+        XCTAssertEqual(names[3], "inkling_attention_split_group_f32")
         for name in names {
             XCTAssertTrue(
                 Inkling2MetalForward.kernelNames.contains(name),
@@ -1853,6 +1855,586 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 )
             }
         }
+    }
+
+    // MARK: The relative bias's dependent chain
+
+    /// Slice 60: the lane-distributed bias is the same dot product summed in a
+    /// tree rather than left to right.
+    ///
+    /// Slice 54 left the `dRel`-term chain as a row's longest serial piece and
+    /// said a re-associated form would need its own arm rather than a
+    /// bit-equality assertion, because it is NOT the sequential form's bits.
+    /// This pins the three things that would turn a wrong answer plausible
+    /// rather than loud:
+    ///
+    ///  * a full quad pass and its partial tail agree with the sequential form
+    ///    inside the split form's own 1e-5 bar, at the shipped 32 lanes;
+    ///  * a `dRel` wider than a warp walks the `r += 32` loop and still agrees;
+    ///  * a threadgroup wider than a warp takes the sequential fallback, and
+    ///    there the two kernels must be the BIT -- the fallback is the same
+    ///    arithmetic, so anything else is the lane path leaking into it (or a
+    ///    reduction that is not the warp the helper assumes).
+    ///
+    /// Finiteness is asserted first: a NaN slips past a `max`-built worst case,
+    /// which slice 54 learned from the missing quad tail.
+    func testTheLaneDistributedBiasKeepsTheSequentialChainsAnswer() throws {
+        let (device, library, queue) = try environment()
+        let quadPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_quad_f32"))))
+        let lanesPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_quad_lanes_f32"))))
+        let combinePipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_combine_f32"))))
+        let dumps = try flag(device, false)
+        let zero = try buffer(device, [UInt32(0)])
+
+        /// `values()` is a multiple of 1/16, so a re-association of an exact
+        /// sum would pass a comparison it cannot fail. A third keeps the
+        /// products inexact, which is the difference between this and slice
+        /// 54's first, useless bit-equality sweep.
+        func inexact(_ count: Int, seed: Int) -> [Float] {
+            values(count, seed: seed).map { $0 / 3 }
+        }
+
+        /// One dispatch of one form, reduced to the same per-head output.
+        func attend(
+            heads: Int, kvHeads: Int, headDim: Int, dRel: Int, extent: Int,
+            rows: Int, splits: Int, chunk: Int, width: Int,
+            pipeline: MTLComputePipelineState,
+            query: MTLBuffer, keys: MTLBuffer, vals: MTLBuffer,
+            relative: MTLBuffer, bank: MTLBuffer, sink: MTLBuffer
+        ) throws -> [Float] {
+            let kvWidth = kvHeads * headDim
+            let output = try buffer(device, [Float](repeating: 0, count: heads * headDim))
+            let partials = try buffer(
+                device, [Float](repeating: 0, count: splits * heads * (headDim + 2)))
+            let scoreDump = try buffer(device, [Float](repeating: 0, count: rows))
+            let core = try [
+                UInt32(heads), UInt32(heads / kvHeads), UInt32(headDim), UInt32(kvWidth),
+                UInt32(rows), UInt32(0), UInt32(rows - 1), UInt32(dRel),
+                UInt32(extent), UInt32(chunk), UInt32(splits)
+            ].map { try buffer(device, [$0]) }
+            let combine = try [UInt32(heads), UInt32(headDim), UInt32(splits)]
+                .map { try buffer(device, [$0]) }
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(query, offset: 0, index: 0)
+            encoder.setBuffer(keys, offset: 0, index: 1)
+            encoder.setBuffer(vals, offset: 0, index: 2)
+            encoder.setBuffer(relative, offset: 0, index: 3)
+            encoder.setBuffer(bank, offset: 0, index: 4)
+            encoder.setBuffer(sink, offset: 0, index: 5)
+            encoder.setBuffer(partials, offset: 0, index: 6)
+            for (index, constant) in core.enumerated() {
+                encoder.setBuffer(constant, offset: 0, index: 7 + index)
+            }
+            encoder.setBuffer(scoreDump, offset: 0, index: 18)
+            encoder.setBuffer(dumps, offset: 0, index: 19)
+            encoder.setBuffer(zero, offset: 0, index: 20)
+            encoder.setBuffer(zero, offset: 0, index: 21)
+            encoder.setThreadgroupMemoryLength(
+                (32 + chunk) * MemoryLayout<Float>.stride, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: heads * splits, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+            encoder.endEncoding()
+            let combiner = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            combiner.setComputePipelineState(combinePipeline)
+            combiner.setBuffer(partials, offset: 0, index: 0)
+            combiner.setBuffer(output, offset: 0, index: 1)
+            for (index, constant) in combine.enumerated() {
+                combiner.setBuffer(constant, offset: 0, index: 2 + index)
+            }
+            combiner.dispatchThreadgroups(
+                MTLSize(width: heads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            combiner.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            let count = heads * headDim
+            let pointer = output.contents().bindMemory(to: Float.self, capacity: count)
+            return Array(UnsafeBufferPointer(start: pointer, count: count))
+        }
+
+        func check(
+            label: String, heads: Int, kvHeads: Int, headDim: Int, dRel: Int, extent: Int,
+            rows: Int, splits: Int, chunk: Int, width: Int, bit: Bool
+        ) throws {
+            let kvWidth = kvHeads * headDim
+            let query = try buffer(device, inexact(heads * headDim, seed: 71))
+            let relative = try buffer(device, inexact(heads * dRel, seed: 72))
+            let bank = try buffer(device, inexact(dRel * extent, seed: 73))
+            let sink = try buffer(device, inexact(heads, seed: 74))
+            let keys = try buffer(device, inexact(rows * kvWidth, seed: 75))
+            let vals = try buffer(device, inexact(rows * kvWidth, seed: 76))
+            let reference = try attend(
+                heads: heads, kvHeads: kvHeads, headDim: headDim, dRel: dRel,
+                extent: extent, rows: rows, splits: splits, chunk: chunk, width: width,
+                pipeline: quadPipeline, query: query, keys: keys, vals: vals,
+                relative: relative, bank: bank, sink: sink
+            )
+            XCTAssertTrue(
+                reference.allSatisfy { $0.isFinite },
+                "\(label): the sequential form is not finite")
+            let mine = try attend(
+                heads: heads, kvHeads: kvHeads, headDim: headDim, dRel: dRel,
+                extent: extent, rows: rows, splits: splits, chunk: chunk, width: width,
+                pipeline: lanesPipeline, query: query, keys: keys, vals: vals,
+                relative: relative, bank: bank, sink: sink
+            )
+            XCTAssertTrue(
+                mine.allSatisfy { $0.isFinite },
+                "\(label): the lane form is not finite")
+            let scale = reference.reduce(Float(0)) { Swift.max($0, abs($1)) }
+            let worst = zip(mine, reference).reduce(Float(0)) { Swift.max($0, abs($1.0 - $1.1)) }
+            if bit {
+                XCTAssertEqual(
+                    worst, 0,
+                    "\(label): a wider threadgroup must take the sequential fallback bit for bit")
+            } else {
+                XCTAssertLessThanOrEqual(
+                    worst / Swift.max(scale, 1e-9), 1e-5,
+                    "\(label): the lane form left the sequential answer")
+            }
+        }
+
+        // One shape with a full quad pass and a partial tail, two more with a
+        // different pass/tail split, then the two cases the shipped geometry
+        // never takes.
+        for (rows, splits, chunk) in [(13, 3, 5), (16, 2, 8), (10, 2, 5)] {
+            XCTAssertLessThanOrEqual((splits - 1) * chunk, rows - 1)
+            XCTAssertGreaterThanOrEqual(splits * chunk, rows)
+            try check(
+                label: "\(rows) rows over \(splits) splits of \(chunk)",
+                heads: 3, kvHeads: 1, headDim: 8, dRel: 2, extent: 4,
+                rows: rows, splits: splits, chunk: chunk, width: 32, bit: false)
+        }
+        try check(
+            label: "a dRel wider than a warp", heads: 2, kvHeads: 1, headDim: 4,
+            dRel: 40, extent: 6, rows: 7, splits: 2, chunk: 4, width: 32, bit: false)
+        try check(
+            label: "a 64-lane threadgroup", heads: 3, kvHeads: 1, headDim: 8,
+            dRel: 2, extent: 4, rows: 13, splits: 3, chunk: 5, width: 64, bit: true)
+    }
+
+    // MARK: What the bias chain is worth
+
+    /// Slice 60: what the lane-distributed relative bias is worth to the kernel
+    /// at the published geometry.
+    ///
+    /// The shipped quad kernel gives every one of its 32 lanes the same 16-term
+    /// chain, four chains a pass, so a lane issues 64 dependent FMAs and 64 bank
+    /// loads for four values a warp only needs once. `..._quad_lanes_f32` gives
+    /// lane `l` term `l` and folds the warp with one `simd_sum` a row. This
+    /// prices the two forms on identical buffers, with the combine each needs,
+    /// at the two row counts the journal reads (the 1,024-row window and the
+    /// 4-row visit).
+    ///
+    /// Instrument rules are slices 52-54's: every buffer allocated once (fresh
+    /// pages read 3x), a discarded warm-up, arms rotated every round, medians.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_attention_bias_lanes`.
+    func testWhatTheLaneDistributedBiasIsWorthAtTheWindow() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_attention_bias_lanes"),
+            "opt-in: touch /tmp/dynamoe_inkling2_attention_bias_lanes (the bias-chain arm)"
+        )
+        let (device, library, queue) = try environment()
+        let heads = 24, kvHeads = 8, headDim = 128
+        let groups = heads / kvHeads
+        let kvWidth = kvHeads * headDim
+        let dRel = 16, extent = 1_024
+        let quadPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_quad_f32"))))
+        let lanesPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_quad_lanes_f32"))))
+        let combinePipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(library.makeFunction(name: "inkling_attention_split_combine_f32"))))
+        func inexact(_ count: Int, seed: Int) -> [Float] { values(count, seed: seed).map { $0 / 3 } }
+        let query = try buffer(device, inexact(heads * headDim, seed: 91))
+        let relative = try buffer(device, inexact(heads * dRel, seed: 92))
+        let bank = try buffer(device, inexact(dRel * extent, seed: 93))
+        let sink = try buffer(device, inexact(heads, seed: 94))
+        let dumps = try flag(device, false)
+        let zero = try buffer(device, [UInt32(0)])
+
+        func median(_ samples: [Double]) -> Double {
+            let sorted = samples.sorted()
+            guard !sorted.isEmpty else { return 0 }
+            return sorted.count % 2 == 1
+                ? sorted[sorted.count / 2]
+                : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+        }
+
+        let rounds = 12
+        print("inkling2 bias lanes: \(device.name), \(heads) heads over \(kvHeads) KV heads")
+        for rowCount in [4, 1_024] {
+            let plan = Inkling2AttentionSplit.plan(rowCount: rowCount)
+            let keys = try buffer(device, values(rowCount * kvWidth, seed: 21 + rowCount))
+            let vals = try buffer(device, values(rowCount * kvWidth, seed: 22 + rowCount))
+            let arms: [(label: String, pipeline: MTLComputePipelineState)] = [
+                ("quad", quadPipeline),
+                ("quad/biaslanes", lanesPipeline)
+            ]
+            var runs: [() throws -> Double] = []
+            var outputs: [MTLBuffer] = []
+            for arm in arms {
+                let splits = plan.splits
+                let armChunk = (rowCount + splits - 1) / splits
+                let output = try buffer(device, [Float](repeating: 0, count: heads * headDim))
+                let partials = try buffer(
+                    device, [Float](repeating: 0,
+                                    count: splits * heads * (headDim + 2)))
+                let scoreDump = try buffer(device, [Float](repeating: 0, count: rowCount))
+                let core = try [
+                    UInt32(heads), UInt32(groups), UInt32(headDim), UInt32(kvWidth),
+                    UInt32(rowCount), UInt32(0), UInt32(rowCount - 1), UInt32(dRel),
+                    UInt32(extent), UInt32(armChunk), UInt32(splits)
+                ].map { try buffer(device, [$0]) }
+                let combine = try [
+                    UInt32(heads), UInt32(headDim), UInt32(splits)
+                ].map { try buffer(device, [$0]) }
+                let pipeline = arm.pipeline
+                runs.append {
+                    let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                    let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                    encoder.setComputePipelineState(pipeline)
+                    encoder.setBuffer(query, offset: 0, index: 0)
+                    encoder.setBuffer(keys, offset: 0, index: 1)
+                    encoder.setBuffer(vals, offset: 0, index: 2)
+                    encoder.setBuffer(relative, offset: 0, index: 3)
+                    encoder.setBuffer(bank, offset: 0, index: 4)
+                    encoder.setBuffer(sink, offset: 0, index: 5)
+                    encoder.setBuffer(partials, offset: 0, index: 6)
+                    for (index, constant) in core.enumerated() {
+                        encoder.setBuffer(constant, offset: 0, index: 7 + index)
+                    }
+                    encoder.setBuffer(scoreDump, offset: 0, index: 18)
+                    encoder.setBuffer(dumps, offset: 0, index: 19)
+                    encoder.setBuffer(zero, offset: 0, index: 20)
+                    encoder.setBuffer(zero, offset: 0, index: 21)
+                    encoder.setThreadgroupMemoryLength(
+                        (32 + armChunk) * MemoryLayout<Float>.stride, index: 0)
+                    encoder.dispatchThreadgroups(
+                        MTLSize(width: heads * splits, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                    encoder.endEncoding()
+                    let combiner = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                    combiner.setComputePipelineState(combinePipeline)
+                    combiner.setBuffer(partials, offset: 0, index: 0)
+                    combiner.setBuffer(output, offset: 0, index: 1)
+                    for (index, constant) in combine.enumerated() {
+                        combiner.setBuffer(constant, offset: 0, index: 2 + index)
+                    }
+                    combiner.dispatchThreadgroups(
+                        MTLSize(width: heads, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                    combiner.endEncoding()
+                    let began = DispatchTime.now().uptimeNanoseconds
+                    commandBuffer.commit()
+                    commandBuffer.waitUntilCompleted()
+                    if let error = commandBuffer.error { throw error }
+                    let cpu = Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
+                    let gpu = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1_000
+                    return gpu > 0 ? gpu : cpu
+                }
+                outputs.append(output)
+            }
+            for index in 0..<40 { _ = try runs[index % runs.count]() }
+            var samples = [[Double]](repeating: [], count: runs.count)
+            for round in 0..<rounds {
+                for offset in 0..<runs.count {
+                    let index = (round + offset) % runs.count
+                    samples[index].append(try runs[index]())
+                }
+            }
+            print(
+                String(
+                    format: "inkling2 bias lanes: %5d rows, plan %d splits (chunk %d), "
+                        + "%d threadgroups",
+                    rowCount, plan.splits, plan.chunk, heads * plan.splits
+                )
+            )
+            let base = median(samples[0])
+            for (index, arm) in arms.enumerated() {
+                let mine = samples[index]
+                let deltas = zip(samples[0], mine).map { $0 - $1 }
+                print(
+                    String(
+                        format: "inkling2 bias lanes:   %-14@ %8.4f ms  %5.2fx  "
+                            + "paired %+7.4f ms",
+                        arm.label as NSString, median(mine),
+                        base / Swift.max(median(mine), 1e-9), median(deltas)
+                    )
+                )
+            }
+            func hostOutput(_ raw: MTLBuffer) -> [Float] {
+                let count = heads * headDim
+                let pointer = raw.contents().bindMemory(to: Float.self, capacity: count)
+                return Array(UnsafeBufferPointer(start: pointer, count: count))
+            }
+            let reference = hostOutput(outputs[0])
+            XCTAssertTrue(reference.allSatisfy { $0.isFinite })
+            let scale = reference.reduce(Float(0)) { Swift.max($0, abs($1)) }
+            let mine = hostOutput(outputs[1])
+            XCTAssertTrue(mine.allSatisfy { $0.isFinite })
+            let worst = zip(mine, reference).reduce(Float(0)) { Swift.max($0, abs($1.0 - $1.1)) }
+            print(
+                String(
+                    format: "inkling2 bias lanes:   the lane form leaves the sequential answer "
+                        + "by %.2e relative",
+                    worst / Swift.max(scale, 1e-9)
+                )
+            )
+            XCTAssertLessThanOrEqual(
+                worst / Swift.max(scale, 1e-9), 1e-5,
+                "the lane-distributed bias must stay inside the split form's own bar")
+        }
+    }
+
+    /// Slice 60: what the lane-distributed bias is worth to a decoded POSITION.
+    ///
+    /// The isolated table prices the kernel at the window; this measures the
+    /// shipped walk, where a local visit's row count grows from one to the
+    /// window and the eight full visits grow with the position, on the
+    /// checkpoint's own weights and through the shipped schedule. Each arm is a
+    /// whole 1,032-position walk, with a discarded warm-up per arm and the arms
+    /// rotated round by round, so the arm that runs first cannot own the clock.
+    ///
+    /// The gate is the greedy continuation, not a tolerance: the two arms are
+    /// the same dot product in a different order, so every position's token must
+    /// be the same, and the top-1/top-2 gap is printed beside the movement
+    /// because a fixed per-logit bar cannot name the right number here -- 4e-07
+    /// in one visit's attention leaves the 24-layer stack amplified by four
+    /// orders of magnitude, while the decision is still the same token.
+    /// `testTheLaneDistributedBiasKeepsTheSequentialChainsAnswer` pins the
+    /// kernel; this asks whether the walk can see it.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_attention_bias_position` (~260 s).
+    func testWhatTheLaneDistributedBiasIsWorthToAPosition() throws {
+        let marker = "/tmp/dynamoe_inkling2_attention_bias_position"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the bias-chain position A/B)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        let window = config.slidingWindowSize
+        XCTAssertEqual(window, 1_024)
+        let positions = window + 8
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+            executor.lanesAttentionBias = true
+        }
+        _ = try inkling2InstallExpertArenas(
+            executor: executor, weights: deviceWeights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        executor.quantizedProjections = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        let profiledPositions = 24
+        let profiledFrom = positions - profiledPositions
+
+        struct Row {
+            let token: Int
+            let maximum: Float
+            let runnerUp: Float
+            let squares: Double
+        }
+        func summarize(_ row: [Float]) -> Row {
+            var token = 0
+            var maximum = -Float.infinity
+            var runnerUp = -Float.infinity
+            var squares = 0.0
+            for (index, value) in row.enumerated() {
+                if value > maximum {
+                    runnerUp = maximum
+                    maximum = value
+                    token = index
+                } else if value > runnerUp {
+                    runnerUp = value
+                }
+                squares += Double(value) * Double(value)
+            }
+            return Row(token: token, maximum: maximum, runnerUp: runnerUp, squares: squares)
+        }
+
+        /// One walk with the bias seam at `lanes`. The schedule profile is
+        /// armed over the last 24 positions.
+        func walk(lanes: Bool) throws -> (ms: Double, rows: [Row], table: String, commits: Int) {
+            executor.lanesAttentionBias = lanes
+            forward.reset()
+            forward.visitRunner = nil
+            forward.positionRunner = { position, embedding in
+                try executor.runPosition(
+                    embedding, position: position, workspace: workspace,
+                    profile: position >= profiledFrom ? executor.visitProfile : nil
+                )
+            }
+            executor.visitProfile.reset()
+            var rows: [Row] = []
+            rows.reserveCapacity(positions)
+            let began = DispatchTime.now().uptimeNanoseconds
+            for (position, id) in ids.enumerated() {
+                rows.append(
+                    summarize(try forward.forwardToken(token: UInt32(id), position: position)))
+            }
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6 / Double(positions)
+            let schedule = executor.visitProfile.timing(.positionSchedule)
+            let count = Double(profiledPositions)
+            let table = String(
+                format: "schedule %.2f = encode %.2f + drain %.2f (device %.2f)",
+                Double(schedule.wallNanoseconds) / count / 1_000_000,
+                Double(schedule.encodeNanoseconds) / count / 1_000_000,
+                Double(schedule.drainNanoseconds) / count / 1_000_000,
+                Double(schedule.deviceNanoseconds) / count / 1_000_000
+            )
+            return (ms, rows, table, schedule.commits)
+        }
+
+        _ = try walk(lanes: true)
+        _ = try walk(lanes: false)
+
+        var pairs: [(off: Double, on: Double)] = []
+        for round in 0..<3 {
+            let offFirst = round % 2 == 0
+            let first = try walk(lanes: offFirst)
+            let second = try walk(lanes: !offFirst)
+            let off = offFirst ? second : first
+            let on = offFirst ? first : second
+            XCTAssertEqual(off.rows.count, on.rows.count)
+            var moved = 0
+            var firstMoved = ""
+            var notFinite = 0
+            var worstMaximum = 0.0
+            var worstGapDrift = 0.0
+            var worstSquares = 0.0
+            var smallestGap = Double.infinity
+            var negativeGap = 0
+            for (position, pair) in zip(off.rows, on.rows).enumerated() {
+                if pair.0.token != pair.1.token {
+                    moved += 1
+                    if firstMoved.isEmpty {
+                        firstMoved = "position \(position): \(pair.0.token) -> \(pair.1.token)"
+                    }
+                }
+                if !pair.0.maximum.isFinite || !pair.1.maximum.isFinite {
+                    notFinite += 1
+                    continue
+                }
+                // A per-logit bar is the wrong gate here: the walk is 24 layers of
+                // residual arithmetic, so a 4e-07 kernel difference reaches the
+                // final logits amplified into a class a fixed tolerance cannot
+                // name (measured 7.7e-02 absolute). What must hold is the
+                // DECISION -- the same token on top -- and the GAP it was
+                // decided by, so the movement and the margin are printed
+                // together and the gap's sign is asserted on both arms.
+                worstMaximum = Swift.max(
+                    worstMaximum, abs(Double(pair.0.maximum) - Double(pair.1.maximum)))
+                let gap = Double(pair.0.maximum - pair.0.runnerUp)
+                let laneGap = Double(pair.1.maximum - pair.1.runnerUp)
+                smallestGap = Swift.min(smallestGap, Swift.min(gap, laneGap))
+                if laneGap <= 0 { negativeGap += 1 }
+                worstGapDrift = Swift.max(worstGapDrift, abs(gap - laneGap))
+                let squares = Swift.max(pair.0.squares, 1e-9)
+                worstSquares = Swift.max(
+                    worstSquares, abs(pair.0.squares - pair.1.squares) / squares)
+            }
+            pairs.append((off: off.ms, on: on.ms))
+            print(String(
+                format: "inkling2 bias position: round %d: sequential %.2f ms, lane bias "
+                    + "%.2f ms, saving %.2f ms; tokens moved %d, worst top-1 drift "
+                    + "%.2e, worst gap drift %.2e, smallest gap %.2e, worst sumsq %.2e",
+                round, off.ms, on.ms, off.ms - on.ms, moved, worstMaximum,
+                worstGapDrift, smallestGap, worstSquares
+            ))
+            if round == 0 {
+                print("inkling2 bias position: sequential " + off.table)
+                print("inkling2 bias position: lane bias  " + on.table)
+                XCTAssertEqual(
+                    off.commits, profiledPositions * config.numPasses,
+                    "both arms run the shipped schedule: one segment a pass"
+                )
+                XCTAssertEqual(on.commits, profiledPositions * config.numPasses)
+            }
+            XCTAssertEqual(
+                moved, 0,
+                "the greedy continuation must not move: " + firstMoved
+            )
+            XCTAssertEqual(notFinite, 0, "every position's maximum must be finite on both arms")
+            XCTAssertEqual(
+                negativeGap, 0,
+                "a position's lane-arm top-1 must stay ahead of its runner-up"
+            )
+        }
+        let savings = pairs.map { $0.off - $0.on }.sorted()
+        let median = savings[savings.count / 2]
+        let meanOff = pairs.map { $0.off }.reduce(0, +) / Double(pairs.count)
+        let meanOn = pairs.map { $0.on }.reduce(0, +) / Double(pairs.count)
+        print(String(
+            format: "inkling2 bias position: the position: %.2f -> %.2f ms, saving %.2f ms "
+                + "(%.1f%%), paired spread %.2f...%.2f",
+            meanOff, meanOn, median, 100 * median / meanOff,
+            savings.first ?? 0, savings.last ?? 0
+        ))
+        XCTAssertGreaterThan(
+            median, 0,
+            "the lane-distributed bias must not cost a position: "
+                + String(format: "%.2f -> %.2f ms", meanOff, meanOn)
+        )
     }
 
     // MARK: The KV ring a device visit appends into
