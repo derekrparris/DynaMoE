@@ -3271,6 +3271,276 @@ final class Inkling2IdentityTests: XCTestCase {
     }
 }
 
+// MARK: - The catalog's packed table and the bank header
+
+/// The two lookups a position's encode leans on, pinned against the forms they
+/// replaced.
+///
+/// Slice 59's census put 2,086 string-keyed catalog lookups (0.26 ms) and 96
+/// per-call bank resolves (0.19 ms) inside a 1.8 ms encode. Slice 61 replaced
+/// them with a packed table and a header, and the two replacements are only
+/// worth having if they answer EXACTLY what the string index and the per-call
+/// resolve do -- the packed table silently misroutes a tensor when an ordinal
+/// collides, and a header silently binds the previous layer's bytes when the
+/// key is wrong, and neither failure throws.
+final class Inkling2TensorTableTests: XCTestCase {
+
+    /// A catalog wide enough to have a layerless slot, two text layers, a
+    /// vision block at a different index and a three-layer sidecar.
+    private func fixtureCatalog() -> Inkling2WeightCatalog {
+        func ref(_ name: String, _ shape: [Int], _ dtype: String = "BF16") -> Inkling2TensorRef {
+            Inkling2TensorRef(name: name, dtype: dtype, shape: shape, shardIndex: 0, byteOffset: 0)
+        }
+        let main: [Inkling2TensorRef] = [
+            ref("model.llm.embed.weight", [8, 8]),
+            ref("model.llm.norm.weight", [8]),
+            ref("model.llm.unembed.weight", [8, 8]),
+            ref("model.llm.layers.0.mlp_norm.weight", [8]),
+            ref("model.llm.layers.0.mlp.experts.w13_weight", [4, 8, 8], "U8"),
+            ref("model.llm.layers.0.attn.q_l2_clip.scale", [8], "F32"),
+            ref("model.llm.layers.3.attn_norm.weight", [8]),
+            ref("model.llm.layers.3.attn_sconv.weight", [4, 8]),
+            // A vision block past the text tower's last layer: the scopes share
+            // one table, so this is what catches a layer axis sized per scope.
+            ref("model.visual.backbone.layers.7.self_attn.q_proj.weight", [8, 8]),
+            ref("model.visual.backbone.embeddings.class_embedding", [8]),
+        ]
+        let sidecar: [Inkling2TensorRef] = [
+            ref("layers.0.self_attn.q_proj.weight", [8, 8]),
+            ref("layers.2.self_attn.v_proj.weight", [8, 8]),
+            ref("markov_head.markov_w1.weight", [8, 8]),
+        ]
+        return Inkling2WeightCatalog(mainFile: main, sidecar: sidecar, layerCount: 4)
+    }
+
+    /// The ordinal is a jump table, so nothing checks it for uniqueness at
+    /// compile time: a copy-pasted case would make two roles share a table row
+    /// and quietly answer one role's tensor for another. This is the check.
+    ///
+    /// It asserts EQUALITY with the case's index in `allCases`, not merely that
+    /// the ordinals are distinct: a case added to the enum without regenerating
+    /// the switch is exactly the mistake that gets through a uniqueness check
+    /// whenever the new case is appended (its index is the one value no other
+    /// case can already hold) and it would shift every later role's row.
+    func testEveryRoleHasItsOwnOrdinal() {
+        let count = Inkling2TensorRole.allCases.count
+        var seen = Set<Int>()
+        for (index, role) in Inkling2TensorRole.allCases.enumerated() {
+            let ordinal = role.ordinal
+            XCTAssertEqual(
+                ordinal, index,
+                "\(role.rawValue) sits at allCases index \(index) but its ordinal is \(ordinal): "
+                    + "regenerate the switch"
+            )
+            XCTAssertGreaterThanOrEqual(ordinal, 0, "\(role.rawValue)")
+            XCTAssertLessThan(ordinal, count, "\(role.rawValue)")
+            XCTAssertTrue(seen.insert(ordinal).inserted, "\(role.rawValue) shares ordinal \(ordinal)")
+        }
+        XCTAssertEqual(seen.count, count, "the ordinals are not a bijection onto 0..<count")
+        // The layer axis is packed as `layer + 1` into a `role.ordinal << 16`
+        // key, so an ordinal that overflowed 16 bits would alias a layer.
+        XCTAssertLessThan(count, 1 << 16)
+
+        var scopes = Set<Int>()
+        for scope in Inkling2TensorScope.allScopes {
+            XCTAssertTrue(scopes.insert(scope.ordinal).inserted, "\(scope.rawValue)")
+        }
+        XCTAssertEqual(scopes.count, Inkling2TensorScope.allScopes.count)
+        // `allScopes` is the table's scope axis, so its order IS the ordinal.
+        for (index, scope) in Inkling2TensorScope.allScopes.enumerated() {
+            XCTAssertEqual(scope.ordinal, index, "\(scope.rawValue)")
+        }
+    }
+
+    /// Every slot resolves to itself through both arms, and the two arms agree
+    /// on every MISS as well -- a role, scope and layer sweep that includes the
+    /// layerless code, an absent layer, a negative one and a layer past the
+    /// deepest slot.
+    func testThePackedCatalogAnswersEveryStringKeyTheSame() throws {
+        let catalog = fixtureCatalog()
+        XCTAssertEqual(catalog.slots.count, 13)
+        XCTAssertTrue(catalog.unconsumed.isEmpty, "unplaced: \(catalog.unconsumed)")
+        XCTAssertTrue(catalog.duplicateRoles.isEmpty)
+
+        func answers(
+            _ role: Inkling2TensorRole, _ scope: Inkling2TensorScope, _ layer: Int?
+        ) -> String? {
+            let packed = Inkling2WeightCatalog.usesSlotTable
+            Inkling2WeightCatalog.usesSlotTable = true
+            defer { Inkling2WeightCatalog.usesSlotTable = packed }
+            return catalog.tensor(role, scope: scope, layer: layer)?.name
+        }
+
+        func stringAnswer(
+            _ role: Inkling2TensorRole, _ scope: Inkling2TensorScope, _ layer: Int?
+        ) -> String? {
+            Inkling2WeightCatalog.usesSlotTable = false
+            defer { Inkling2WeightCatalog.usesSlotTable = true }
+            return catalog.tensor(role, scope: scope, layer: layer)?.name
+        }
+
+        var hits = 0
+        for slot in catalog.slots {
+            let packed = answers(slot.role, slot.scope, slot.layer)
+            XCTAssertEqual(packed, slot.ref.name, "\(slot.key)")
+            XCTAssertEqual(stringAnswer(slot.role, slot.scope, slot.layer), slot.ref.name, "\(slot.key)")
+            hits += 1
+        }
+        XCTAssertEqual(hits, 13)
+
+        // The full sweep, misses included: 104 roles x 3 scopes x 7 layer codes.
+        var misses = 0
+        for role in Inkling2TensorRole.allCases {
+            for scope in Inkling2TensorScope.allScopes {
+                for layer in [-2, -1, 0, 1, 3, 7, 4] as [Int?] {
+                    let packed = answers(role, scope, layer)
+                    let string = stringAnswer(role, scope, layer)
+                    XCTAssertEqual(packed, string, "\(role.rawValue) \(scope.rawValue) \(String(describing: layer))")
+                    if packed == nil { misses += 1 }
+                }
+            }
+        }
+        XCTAssertGreaterThan(misses, 2_000, "a sweep that mostly hits hides the miss path")
+    }
+
+    /// The header answers exactly what a per-call resolve does, field by field,
+    /// on a NVFP4 layer and an MXFP8 one, with a non-zero file origin so the
+    /// `pread` offsets are covered too.
+    ///
+    /// The fixture's two banks differ in expert COUNT (4 and 3), so an expert
+    /// stride read from the wrong layer is a wrong number rather than an
+    /// out-of-range index.
+    func testTheBankHeaderResolvesIdenticallyToAPerCallBank() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice(), "no Metal device")
+        struct Layout {
+            let layer: Int
+            let experts: Int
+            let valueDtype: String
+            let scaleDtype: String
+        }
+        let layers = [
+            Layout(layer: 0, experts: 4, valueDtype: "U8", scaleDtype: "F8_E4M3"),
+            Layout(layer: 1, experts: 3, valueDtype: "F8_E4M3", scaleDtype: "U8"),
+        ]
+        // One blob holding every tensor at its own offset, so a resolve reads
+        // the bytes its own role names.
+        var refs: [Inkling2TensorRef] = []
+        var blob: [UInt8] = []
+        func append(_ name: String, _ dtype: String, _ shape: [Int], fill: [Float]? = nil) {
+            let count = shape.reduce(1, *)
+            let width = dtype.contains("F32") ? 4 : (dtype == "U8" || dtype.contains("F8") ? 1 : 2)
+            let offset = blob.count
+            if let fill {
+                var bytes = [UInt8](repeating: 0, count: count * width)
+                for (index, value) in fill.enumerated() {
+                    withUnsafeBytes(of: value.bitPattern.littleEndian) { word in
+                        for (byte, value) in word.enumerated() {
+                            bytes[index * 4 + byte] = value
+                        }
+                    }
+                }
+                blob += bytes
+            } else {
+                // A distinct byte per element, so a wrong offset is a wrong
+                // number rather than a zero that reads as a valid one.
+                blob += (0..<(count * width)).map { UInt8(($0 &* 7 &+ 3) & 0xFF) }
+            }
+            refs.append(
+                Inkling2TensorRef(
+                    name: name, dtype: dtype, shape: shape, shardIndex: 0, byteOffset: UInt64(offset)
+                )
+            )
+        }
+        for layout in layers {
+            let prefix = "model.llm.layers.\(layout.layer).mlp.experts."
+            append(prefix + "w13_weight", layout.valueDtype, [layout.experts, 8, 16])
+            append(prefix + "w13_weight_scale", layout.scaleDtype, [layout.experts, 8, 2])
+            append(prefix + "w2_weight", layout.valueDtype, [layout.experts, 16, 8])
+            append(prefix + "w2_weight_scale", layout.scaleDtype, [layout.experts, 16, 1])
+            if layout.valueDtype == "U8" {
+                append(prefix + "w13_weight_amax", "F32", [layout.experts], fill: [1.5, 2.25, 3, 4.5])
+                append(prefix + "w13_weight_outer_scale_denominator", "F32", [1], fill: [0.5])
+                append(prefix + "w2_weight_amax", "F32", [layout.experts], fill: [6, 7.5, 8, 9.5])
+                append(prefix + "w2_weight_outer_scale_denominator", "F32", [1], fill: [2])
+            }
+        }
+        let buffer = try XCTUnwrap(
+            device.makeBuffer(bytes: blob, length: blob.count, options: .storageModeShared)
+        )
+        let catalog = Inkling2WeightCatalog(mainFile: refs, layerCount: 2)
+        XCTAssertTrue(catalog.unconsumed.isEmpty, "unplaced: \(catalog.unconsumed)")
+        // A segmented shard starts 4,096 bytes into its file: the header must
+        // carry that origin into every expert's pread offset.
+        let weights = Inkling2DeviceWeights(
+            config: try Inkling2Config.decode(
+                jsonData: Data(Inkling2ConfigTests.smallJSON.utf8)
+            ), catalog: catalog,
+            shardBuffers: [0: buffer], fileOrigins: [0: 4_096]
+        )
+
+        func resolve(cached: Bool, _ role: Inkling2TensorRole, _ layer: Int, _ expert: Int) throws
+            -> Inkling2DeviceWeights.ExpertBank {
+            let previous = Inkling2DeviceWeights.cachesBankHeaders
+            Inkling2DeviceWeights.cachesBankHeaders = cached
+            defer { Inkling2DeviceWeights.cachesBankHeaders = previous }
+            return try weights.expertBank(role, layer: layer, expert: expert)
+        }
+
+        XCTAssertEqual(try weights.expertLayout(.expertW13, layer: 0), .nvfp4)
+        XCTAssertEqual(try weights.expertLayout(.expertW13, layer: 1), .mxfp8)
+
+        for layout in layers {
+            for role in [Inkling2TensorRole.expertW13, .expertW2] {
+                for expert in 0..<layout.experts {
+                    let header = try resolve(cached: true, role, layout.layer, expert)
+                    let perCall = try resolve(cached: false, role, layout.layer, expert)
+                    XCTAssertTrue(header.buffer === perCall.buffer, "\(role.rawValue) \(expert)")
+                    XCTAssertEqual(header.baseOffset, perCall.baseOffset)
+                    XCTAssertEqual(header.expertOffset, perCall.expertOffset)
+                    XCTAssertEqual(header.rowStride, perCall.rowStride)
+                    XCTAssertTrue(header.scaleBuffer === perCall.scaleBuffer)
+                    XCTAssertEqual(header.scaleBaseOffset, perCall.scaleBaseOffset)
+                    XCTAssertEqual(header.scaleExpertOffset, perCall.scaleExpertOffset)
+                    XCTAssertEqual(header.scaleRowStride, perCall.scaleRowStride)
+                    XCTAssertEqual(header.layout, perCall.layout)
+                    XCTAssertEqual(header.amax, perCall.amax, accuracy: 1e-6)
+                    XCTAssertEqual(header.denominator, perCall.denominator, accuracy: 1e-6)
+                    XCTAssertEqual(header.fileWeightOffset, perCall.fileWeightOffset)
+                    XCTAssertEqual(header.fileScaleOffset, perCall.fileScaleOffset)
+                    // The per-expert slice must MOVE with the expert, or every
+                    // expert would read expert 0's bytes.
+                    if expert > 0 {
+                        XCTAssertGreaterThan(header.expertOffset, 0)
+                        XCTAssertGreaterThan(header.scaleExpertOffset, 0)
+                    }
+                    XCTAssertEqual(
+                        header.fileWeightOffset,
+                        4_096 + header.baseOffset + header.expertOffset
+                    )
+                }
+                // The NVFP4 layer's amax is the per-expert vector; the MXFP8
+                // layer has none and must fall back to 1/1.
+                let first = try resolve(cached: true, role, layout.layer, 0)
+                if layout.valueDtype == "U8" {
+                    XCTAssertEqual(first.amax, role == .expertW13 ? 1.5 : 6, accuracy: 1e-6)
+                    XCTAssertEqual(first.denominator, role == .expertW13 ? 0.5 : 2, accuracy: 1e-6)
+                } else {
+                    XCTAssertEqual(first.amax, 1)
+                    XCTAssertEqual(first.denominator, 1)
+                }
+                XCTAssertThrowsError(try resolve(cached: true, role, layout.layer, layout.experts)) { error in
+                    XCTAssertTrue("\(error)".contains("expert"), "\(error)")
+                }
+            }
+        }
+        // The layout accessor is the same answer as a resolved slice's.
+        XCTAssertEqual(
+            try weights.expertLayout(.expertW2, layer: 1),
+            try resolve(cached: true, .expertW2, 1, 0).layout
+        )
+    }
+}
+
 // MARK: - Packed expert arithmetic
 
 final class Inkling2PackedExpertTests: XCTestCase {

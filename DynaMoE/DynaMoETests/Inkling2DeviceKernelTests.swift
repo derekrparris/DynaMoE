@@ -2437,6 +2437,235 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         )
     }
 
+    // MARK: The encode's two lookups
+
+    /// What a packed catalog table and a resolved bank header are worth to a
+    /// position, in one process, with the two seams switched independently.
+    ///
+    /// Slice 59's census put the encode inside a position at 1.80 ms, of which
+    /// 0.26 was 2,086 string-keyed catalog lookups and 0.19 was 96 per-call bank
+    /// resolves. Both are pure host work between the segments, so the position
+    /// is where they have to be priced -- and a full-factorial arm split is the
+    /// only way to see whether the second one still pays once the first has cut
+    /// the lookup it was mostly made of.
+    ///
+    /// The walk is the journal's: 1,032 positions, `runPosition` for every one,
+    /// the whole-set arena, the FP8 store built by the app's own entry point.
+    /// One discarded warm-up fills the arena, then two rounds take the four arms
+    /// in ROTATED order, because the arm that runs first in a cold process reads
+    /// 20 ms/position slower for a reason that is not the arm (slice 60).
+    ///
+    /// The gate is the answer, not a tolerance: every arm's greedy token at
+    /// every position must be the same one the baseline picks. A table that
+    /// misroutes a tensor or a header that binds the previous layer's bytes does
+    /// not throw -- it answers differently -- and 1,032 positions over 24
+    /// residual layers is what makes a single wrong byte visible.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_catalog_table`, `-O` only; about
+    /// 275 s (nine walks of 1,032 positions).
+    func testWhatTheCatalogTableAndTheBankHeaderAreWorthToAPosition() throws {
+        let marker = "/tmp/dynamoe_inkling2_catalog_table"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the catalog table's position A/B)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        let window = config.slidingWindowSize
+        XCTAssertEqual(window, 1_024)
+        let positions = window + 8
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+            Inkling2WeightCatalog.usesSlotTable = true
+            Inkling2DeviceWeights.cachesBankHeaders = true
+        }
+        _ = try inkling2InstallExpertArenas(
+            executor: executor, weights: deviceWeights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        executor.quantizedProjections = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        let profiledPositions = 24
+        let profiledFrom = positions - profiledPositions
+
+        struct Arm {
+            let name: String
+            let table: Bool
+            let header: Bool
+        }
+        let arms = [
+            Arm(name: "baseline", table: false, header: false),
+            Arm(name: "table", table: true, header: false),
+            Arm(name: "header", table: false, header: true),
+            Arm(name: "both", table: true, header: true),
+        ]
+
+        /// One walk with both seams at the arm's setting. The schedule profile
+        /// is armed over the last 24 positions; the token is the greedy one.
+        func walk(_ arm: Arm) throws -> (ms: Double, tokens: [Int], table: String) {
+            Inkling2WeightCatalog.usesSlotTable = arm.table
+            Inkling2DeviceWeights.cachesBankHeaders = arm.header
+            forward.reset()
+            forward.visitRunner = nil
+            forward.positionRunner = { position, embedding in
+                try executor.runPosition(
+                    embedding, position: position, workspace: workspace,
+                    profile: position >= profiledFrom ? executor.visitProfile : nil
+                )
+            }
+            executor.visitProfile.reset()
+            var tokens: [Int] = []
+            tokens.reserveCapacity(positions)
+            let began = DispatchTime.now().uptimeNanoseconds
+            for (position, id) in ids.enumerated() {
+                let logits = try forward.forwardToken(token: UInt32(id), position: position)
+                var token = 0
+                var best = -Float.infinity
+                for (index, value) in logits.enumerated() where value > best {
+                    best = value
+                    token = index
+                }
+                tokens.append(token)
+            }
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6 / Double(positions)
+            let schedule = executor.visitProfile.timing(.positionSchedule)
+            let count = Double(profiledPositions)
+            let table = String(
+                format: "schedule %.2f = encode %.2f + drain %.2f (device %.2f)",
+                Double(schedule.wallNanoseconds) / count / 1_000_000,
+                Double(schedule.encodeNanoseconds) / count / 1_000_000,
+                Double(schedule.drainNanoseconds) / count / 1_000_000,
+                Double(schedule.deviceNanoseconds) / count / 1_000_000
+            )
+            return (ms, tokens, table)
+        }
+
+        _ = try walk(arms[3])
+        var measured: [String: [Double]] = [:]
+        var encodes: [String: [Double]] = [:]
+        // The baseline's answer is taken once, in round 0, and every later arm
+        // is held to it -- including round 1's arms, which run before round 1's
+        // baseline.
+        var baselineTokens: [Int] = []
+        for round in 0..<2 {
+            // Round 0 runs the arms in order, round 1 backwards: the first arm
+            // of a round is the one that can pay the previous round's cold fill.
+            let order = round == 0 ? Array(arms.indices) : Array(arms.indices.reversed())
+            for index in order {
+                let arm = arms[index]
+                let result = try walk(arm)
+                if arm.name == "baseline" {
+                    baselineTokens = result.tokens
+                } else {
+                    var moved = 0
+                    var firstMoved = ""
+                    for (position, pair) in zip(baselineTokens, result.tokens).enumerated()
+                    where pair.0 != pair.1 {
+                        moved += 1
+                        if firstMoved.isEmpty {
+                            firstMoved = "position \(position): \(pair.0) -> \(pair.1)"
+                        }
+                    }
+                    XCTAssertEqual(
+                        moved, 0,
+                        "\(arm.name) moved the greedy continuation: " + firstMoved
+                    )
+                }
+                measured[arm.name, default: []].append(result.ms)
+                // `encode` from the schedule string is parsed back out of the
+                // profile rather than re-derived, so the printed table and the
+                // asserted number are one measurement.
+                let encode = Inkling2DeviceKernelTests.encodeMilliseconds(result.table)
+                encodes[arm.name, default: []].append(encode)
+                print(String(
+                    format: "inkling2 catalog table: round %d %@: %.2f ms/position, %@",
+                    round, arm.name, result.ms, result.table
+                ))
+            }
+        }
+        let medians = arms.map { arm -> (String, Double, Double) in
+            let walls = (measured[arm.name] ?? []).sorted()
+            let encodings = (encodes[arm.name] ?? []).sorted()
+            return (arm.name, walls[walls.count / 2], encodings[encodings.count / 2])
+        }
+        for (name, wall, encode) in medians {
+            print(String(
+                format: "inkling2 catalog table: %@ median %.2f ms/position, encode %.3f ms",
+                name, wall, encode
+            ))
+        }
+        let baseline = try XCTUnwrap(medians.first { $0.0 == "baseline" })
+        let both = try XCTUnwrap(medians.first { $0.0 == "both" })
+        let table = try XCTUnwrap(medians.first { $0.0 == "table" })
+        let header = try XCTUnwrap(medians.first { $0.0 == "header" })
+        print(String(
+            format: "inkling2 catalog table: the position %.2f -> %.2f ms, saving %.2f ms "
+                + "(%.1f%%); encode %.3f -> %.3f ms (table %.3f, header %.3f)",
+            baseline.1, both.1, baseline.1 - both.1, 100 * (baseline.1 - both.1) / baseline.1,
+            baseline.2, both.2, table.2, header.2
+        ))
+        XCTAssertGreaterThan(
+            baseline.2 - both.2, 0.10,
+            "a packed table plus a header must cut at least 0.10 ms of the ~0.45 they name: "
+                + String(format: "%.3f -> %.3f ms", baseline.2, both.2)
+        )
+        XCTAssertGreaterThan(
+            baseline.1 - both.1, 0,
+            "the two lookups must not cost a position: "
+                + String(format: "%.2f -> %.2f ms", baseline.1, both.1)
+        )
+    }
+
     // MARK: The KV ring a device visit appends into
 
     /// Slice 44: a visit's FP32 rows are read where the host appended them.
@@ -9705,6 +9934,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// section table that cannot say how many dispatches the encode issued
     /// could not separate "fewer leaves" from "fewer launches".
     ///
+    /// Since slice 61 this table has TWO leaves: `catalogLookups` (1,510 calls,
+    /// down from 2,086 because the bank header absorbed the 96 resolves x 6
+    /// lookups) and `stagedArrays`. `expertBanks` and `hostMatrices` bill
+    /// nothing in the shipped form and are asserted so. Read the `catalogLookups`
+    /// figure with its own instrument in mind: the census costs two clock reads
+    /// a call, which at 1,510 calls is most of the 0.07 ms it reports.
+    ///
     /// Three controls, because a census that bills nothing looks like a census
     /// that found nothing: every section must have billed at least one call,
     /// the sections must sum to no more than the encode they lived inside (a
@@ -9837,6 +10073,19 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         ))
         var billed: UInt64 = 0
         for section in Inkling2EncodeSection.allCases {
+            // The two sections the shipped path no longer takes (slice 61): the
+            // bank resolve is a header lookup, and the amax/denominator
+            // matrices it read are read WITH the header, once per (role, layer)
+            // and not per position -- so neither bills a call in a walk. They
+            // are asserted ABSENT rather than skipped, so a header that stopped
+            // being consulted shows up here as a bill and not as a silence.
+            if section == .expertBanks || section == .hostMatrices {
+                XCTAssertNil(
+                    census.entries[section],
+                    "\(section.rawValue) bills again: the shipped path stopped taking it in slice 61"
+                )
+                continue
+            }
             XCTAssertNotNil(
                 census.entries[section],
                 "the census must bill \(section.rawValue), or it measured nothing"
@@ -9855,6 +10104,15 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             billedMs, encodeMs,
             "the sections cannot bill more than the encode they lived inside"
         )
+    }
+
+    /// The `encode` figure out of a `schedule %.2f = encode %.2f + drain %.2f`
+    /// row, so a probe asserts on the number it printed.
+    static func encodeMilliseconds(_ schedule: String) -> Double {
+        guard let range = schedule.range(of: "encode ") else { return 0 }
+        let rest = schedule[range.upperBound...]
+        guard let end = rest.range(of: " ") else { return 0 }
+        return Double(rest[rest.startIndex..<end.lowerBound]) ?? 0
     }
 
     // MARK: The encode's staging
