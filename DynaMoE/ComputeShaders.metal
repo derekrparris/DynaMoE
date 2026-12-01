@@ -16738,6 +16738,176 @@ kernel void inkling_fp8_block32_gemv_rows(
     }
 }
 
+/// MSL Kernel: the FP8 store's projection for a full block of eight positions.
+///
+/// `inkling_fp8_block32_gemv_rows` gives a threadgroup one (row, position)
+/// pair, so a block of eight positions re-reads the same weight row eight times
+/// AND builds its 256-entry decode table eight times. Here a threadgroup owns
+/// one output row, decodes the row once, and keeps one accumulator per
+/// position, so the weight bytes, the table and every table lookup in them are
+/// paid once.
+///
+/// It is `bf16_gemv_rows8`'s trade at the FP8 decode: that kernel measured
+/// 3.8-5.4x against eight of its own single-position dispatches on the three
+/// published shapes the store carries, while the per-position kernel's own
+/// `positions: 8` dispatch (`rows * 8` threadgroups) measured 0.68-1.61x -- it
+/// re-reads the weight per position and is a wash. What the slot form costs is
+/// the INPUT: a threadgroup reads every position's vector for the length of its
+/// row, so the eight-position activations are re-read once per output row.
+///
+/// Grid: (outDim, 1, 1), one threadgroup per output row; position `p` is read
+/// and written at `p * inStride` / `p * outStride`. The summation order is
+/// therefore NOT the single-position kernel's (one accumulator per position
+/// instead of two chains of sixteen), so its output is bounded against the host
+/// rule rather than bit-exact.
+kernel void inkling_fp8_block32_gemv_rows8(
+    device const uchar* rawWeightBuffer [[buffer(0)]],
+    device const uchar* rawScaleBuffer [[buffer(1)]],
+    device const float* inputVector [[buffer(2)]],
+    device float* outputVector [[buffer(3)]],
+    constant uint64_t& weightOffset [[buffer(4)]],
+    constant uint64_t& scaleOffset [[buffer(5)]],
+    constant uint32_t& inDim [[buffer(6)]],
+    constant uint32_t& outDim [[buffer(7)]],
+    constant uint32_t& inputRowStride [[buffer(8)]],
+    constant uint32_t& outputRowStride [[buffer(9)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (inDim == 0u || outDim == 0u || row >= outDim || (inDim % 32u) != 0u) return;
+
+    inkling_fp8_build_table(shared, lane, laneCount);
+    threadgroup float* table = shared;
+    // Eight positions, one float each per 32 lanes, laid out warp-major: the
+    // same 32-float tail the single-position kernel keeps for one position.
+    threadgroup float* partials = shared + 256;
+
+    uint32_t inStride = inputRowStride != 0u ? inputRowStride : inDim;
+    uint32_t outStride = outputRowStride != 0u ? outputRowStride : outDim;
+    uint32_t blockCount = inDim / 32u;
+    uint32_t scaleRowBase = (row / 32u) * blockCount;
+    device const uchar* wRow = rawWeightBuffer + weightOffset + ((uint64_t)row * inDim);
+    device const uchar* sRow = rawScaleBuffer + scaleOffset + scaleRowBase;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+    float acc4 = 0.0f;
+    float acc5 = 0.0f;
+    float acc6 = 0.0f;
+    float acc7 = 0.0f;
+    for (uint32_t block = lane; block < blockCount; block += laneCount) {
+        // E8M0 IS an exponent byte; byte 0 decodes to +0.0, which is the same
+        // contribution (see the single-position kernel).
+        float blockScale = as_type<float>(uint32_t(sRow[block]) << 23);
+        uint32_t base = block * 32u;
+        device const uchar* w = wRow + base;
+        device const float* x0 = inputVector + base;
+        device const float* x1 = x0 + inStride;
+        device const float* x2 = x0 + 2u * inStride;
+        device const float* x3 = x0 + 3u * inStride;
+        device const float* x4 = x0 + 4u * inStride;
+        device const float* x5 = x0 + 5u * inStride;
+        device const float* x6 = x0 + 6u * inStride;
+        device const float* x7 = x0 + 7u * inStride;
+        for (uint32_t group = 0u; group < 8u; ++group) {
+            uchar4 codes = *(device const uchar4*)(w + group * 4u);
+            float w0 = table[codes.x] * blockScale;
+            float w1 = table[codes.y] * blockScale;
+            float w2 = table[codes.z] * blockScale;
+            float w3 = table[codes.w] * blockScale;
+            uint32_t at = group * 4u;
+            float4 a0 = *(device const float4*)(x0 + at);
+            float4 a1 = *(device const float4*)(x1 + at);
+            float4 a2 = *(device const float4*)(x2 + at);
+            float4 a3 = *(device const float4*)(x3 + at);
+            float4 a4 = *(device const float4*)(x4 + at);
+            float4 a5 = *(device const float4*)(x5 + at);
+            float4 a6 = *(device const float4*)(x6 + at);
+            float4 a7 = *(device const float4*)(x7 + at);
+            acc0 += w0 * a0.x + w1 * a0.y + w2 * a0.z + w3 * a0.w;
+            acc1 += w0 * a1.x + w1 * a1.y + w2 * a1.z + w3 * a1.w;
+            acc2 += w0 * a2.x + w1 * a2.y + w2 * a2.z + w3 * a2.w;
+            acc3 += w0 * a3.x + w1 * a3.y + w2 * a3.z + w3 * a3.w;
+            acc4 += w0 * a4.x + w1 * a4.y + w2 * a4.z + w3 * a4.w;
+            acc5 += w0 * a5.x + w1 * a5.y + w2 * a5.z + w3 * a5.w;
+            acc6 += w0 * a6.x + w1 * a6.y + w2 * a6.z + w3 * a6.w;
+            acc7 += w0 * a7.x + w1 * a7.y + w2 * a7.z + w3 * a7.w;
+        }
+    }
+
+    float sum0 = simd_sum(acc0);
+    float sum1 = simd_sum(acc1);
+    float sum2 = simd_sum(acc2);
+    float sum3 = simd_sum(acc3);
+    float sum4 = simd_sum(acc4);
+    float sum5 = simd_sum(acc5);
+    float sum6 = simd_sum(acc6);
+    float sum7 = simd_sum(acc7);
+    if (laneCount <= 32u) {
+        if (lane == 0u) {
+            uint64_t blockOut = row;
+            outputVector[blockOut + 0u * outStride] = sum0;
+            outputVector[blockOut + 1u * outStride] = sum1;
+            outputVector[blockOut + 2u * outStride] = sum2;
+            outputVector[blockOut + 3u * outStride] = sum3;
+            outputVector[blockOut + 4u * outStride] = sum4;
+            outputVector[blockOut + 5u * outStride] = sum5;
+            outputVector[blockOut + 6u * outStride] = sum6;
+            outputVector[blockOut + 7u * outStride] = sum7;
+        }
+        return;
+    }
+    if (laneInSimd == 0u) {
+        uint32_t base = simdIdx * 8u;
+        partials[base + 0u] = sum0;
+        partials[base + 1u] = sum1;
+        partials[base + 2u] = sum2;
+        partials[base + 3u] = sum3;
+        partials[base + 4u] = sum4;
+        partials[base + 5u] = sum5;
+        partials[base + 6u] = sum6;
+        partials[base + 7u] = sum7;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float total0 = 0.0f;
+        float total1 = 0.0f;
+        float total2 = 0.0f;
+        float total3 = 0.0f;
+        float total4 = 0.0f;
+        float total5 = 0.0f;
+        float total6 = 0.0f;
+        float total7 = 0.0f;
+        for (uint32_t group = 0; group < simdCount; ++group) {
+            uint32_t base = group * 8u;
+            total0 += partials[base + 0u];
+            total1 += partials[base + 1u];
+            total2 += partials[base + 2u];
+            total3 += partials[base + 3u];
+            total4 += partials[base + 4u];
+            total5 += partials[base + 5u];
+            total6 += partials[base + 6u];
+            total7 += partials[base + 7u];
+        }
+        uint64_t blockOut = row;
+        outputVector[blockOut + 0u * outStride] = total0;
+        outputVector[blockOut + 1u * outStride] = total1;
+        outputVector[blockOut + 2u * outStride] = total2;
+        outputVector[blockOut + 3u * outStride] = total3;
+        outputVector[blockOut + 4u * outStride] = total4;
+        outputVector[blockOut + 5u * outStride] = total5;
+        outputVector[blockOut + 6u * outStride] = total6;
+        outputVector[blockOut + 7u * outStride] = total7;
+    }
+}
+
 // The weight-side half of `inkling_fp8_block32_gemv_rows`: one BF16 matrix
 // quantized to E4M3 with one E8M0 scale per 32x32 block.
 //

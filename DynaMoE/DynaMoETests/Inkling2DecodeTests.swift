@@ -561,7 +561,8 @@ final class Inkling2PublishedHeadTests: XCTestCase {
                 encoder, pipeline: pipeline, store: store,
                 weightOffset: entry.weightOffset, scaleOffset: entry.scaleOffset,
                 input: inputBuffer, inputOffset: 0, output: outputBuffer, outputOffset: 0,
-                rows: rows, columns: columns, positions: 1, lanes: lanes, arena: arena
+                rows: rows, columns: columns, positions: 1, slotPositions: 1,
+                lanes: lanes, arena: arena
             )
             encoder.endEncoding()
             commandBuffer.commit()

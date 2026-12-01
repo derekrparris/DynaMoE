@@ -1704,6 +1704,7 @@ nonisolated public final class Inkling2MetalForward {
         "bf16_gemv_rows",
         "bf16_gemv",
         Inkling2MetalForward.fp8ProjectionKernelName,
+        Inkling2MetalForward.fp8ProjectionSlotKernelName,
         "vector_add_f32"
     ]
 
@@ -1716,6 +1717,34 @@ nonisolated public final class Inkling2MetalForward {
     /// width, was within 1% of 32 across the shapes and ahead in the sum.
     public static let fp8ProjectionKernelName = "inkling_fp8_block32_gemv_rows"
     public static let fp8ProjectionLanes = 64
+
+    /// The slot form: one threadgroup per output row, eight positions inside.
+    ///
+    /// The per-position kernel derives the token from the group index, so a
+    /// block of eight positions is `rows * 8` threadgroups that each re-read
+    /// (and re-decode) the same weight row: measured at 0.68-1.61x the walk on
+    /// the three published shapes the store carries, i.e. a wash. The slot form
+    /// decodes the row once for all eight, which is `bf16_gemv_rows8`'s trade
+    /// and measured 3.8-5.4x on the same shapes. Nothing dispatches it in a
+    /// WALK -- a position is one position -- so it is the form a batched
+    /// prefill's block driver would call.
+    public static let fp8ProjectionSlotKernelName = "inkling_fp8_block32_gemv_rows8"
+
+    /// The kernel a call of `positions` takes.
+    ///
+    /// Eight or more positions take the slot form, which reads and writes
+    /// exactly eight rows; a shorter block keeps the per-position kernel,
+    /// because the slot kernel has no token axis to shorten. `gemvForm` is the
+    /// BF16 family's answer to the same question and its `blockEight` arm is
+    /// the same eight-position ceiling.
+    public static func fp8ProjectionKernelName(positions: Int) -> String {
+        positions >= 8 ? fp8ProjectionSlotKernelName : fp8ProjectionKernelName
+    }
+
+    /// How many positions one threadgroup carries in the kernel above.
+    public static func fp8ProjectionSlotPositions(positions: Int) -> Int {
+        positions >= 8 ? 8 : 1
+    }
 
     /// Whether the unembedding reads the FP8 store instead of the shard's BF16
     /// bytes (slice 62).
@@ -1896,12 +1925,14 @@ nonisolated public final class Inkling2MetalForward {
                 )
             }
             Inkling2MetalForward.encodeFP8Projection(
-                encoder, pipeline: try pipeline(Inkling2MetalForward.fp8ProjectionKernelName),
+                encoder,
+                pipeline: try pipeline(Inkling2MetalForward.fp8ProjectionKernelName(positions: positions)),
                 store: store, weightOffset: entry.weightOffset,
                 scaleOffset: entry.scaleOffset,
                 input: input, inputOffset: inputOffset,
                 output: output, outputOffset: outputOffset,
                 rows: rows, columns: columns, positions: positions,
+                slotPositions: Inkling2MetalForward.fp8ProjectionSlotPositions(positions: positions),
                 lanes: Inkling2MetalForward.fp8ProjectionLanes, arena: arena
             )
             return
@@ -1916,11 +1947,13 @@ nonisolated public final class Inkling2MetalForward {
 
     /// Binds and dispatches one quantized projection.
     ///
-    /// The buffers are `inkling_fp8_block32_gemv_rows`'s own: the store's codes
-    /// at 0 and scales at 1, the activation and the output, the two entry
-    /// offsets, the shape, and the two zero row strides (a batched call runs
-    /// `rows * positions` threadgroups and the kernel derives the token from the
-    /// group index). Extracted from `gemm` so a test dispatches exactly what the
+    /// The buffers are the FP8 projection kernels' own: the store's codes at 0
+    /// and scales at 1, the activation and the output, the two entry offsets,
+    /// the shape, and the two zero row strides. `slotPositions` is what a
+    /// threadgroup carries -- one for the per-position kernel, which derives the
+    /// token from the group index and therefore needs `rows * positions`
+    /// threadgroups, and eight for the slot kernel, which derives all eight
+    /// from its row. Extracted from `gemm` so a test dispatches exactly what the
     /// walk dispatches -- the bindings ARE what a parity case has to see.
     static func encodeFP8Projection(
         _ encoder: MTLComputeCommandEncoder,
@@ -1935,6 +1968,7 @@ nonisolated public final class Inkling2MetalForward {
         rows: Int,
         columns: Int,
         positions: Int,
+        slotPositions: Int,
         lanes: Int,
         arena: Inkling2ScalarArena
     ) {
@@ -1956,7 +1990,7 @@ nonisolated public final class Inkling2MetalForward {
         )
         Self.bumpDispatch()
         encoder.dispatchThreadgroups(
-            MTLSize(width: rows * positions, height: 1, depth: 1),
+            MTLSize(width: rows * (positions / Swift.max(1, slotPositions)), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1)
         )
     }
@@ -2223,7 +2257,7 @@ nonisolated public final class Inkling2MetalForward {
                 encoder, pipeline: try pipeline(Inkling2MetalForward.fp8ProjectionKernelName),
                 store: store, weightOffset: entry.weightOffset, scaleOffset: entry.scaleOffset,
                 input: input, inputOffset: 0, output: workspace.headLogits, outputOffset: 0,
-                rows: rows, columns: columns, positions: 1,
+                rows: rows, columns: columns, positions: 1, slotPositions: 1,
                 lanes: Self.headFP8Lanes, arena: arena
             )
             encoder.endEncoding()
