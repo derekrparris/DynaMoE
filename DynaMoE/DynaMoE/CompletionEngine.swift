@@ -842,13 +842,15 @@ public final class CompletionEngine: @unchecked Sendable {
                             device: device, config: inklingConfig,
                             stagedPositions: contextLength, storage: inklingStorage
                         )
-                        // The dense projections in weight-only FP8 (slice 57):
-                        // 2.02-2.09 ms of a position, 3.9-4.1% of the in-place
-                        // walk form and ~5.7% of the one-commit schedule. The
-                        // store is built only when the measurement seam is off
-                        // AND this machine can hold it beside the plan's own
-                        // claims: it is memory the model does not need in order
-                        // to run at all.
+                        // The dense projections in weight-only FP8 (slice 57,
+                        // re-cut in slice 58): 2.30-2.68 ms of the SHIPPED
+                        // one-commit schedule (6.4-7.5% of a 35.9 ms position,
+                        // measured on the journal's 1,032-position walk), and
+                        // 2.02-2.09 ms of the per-visit form. The store is
+                        // built only when the measurement seam is off AND this
+                        // machine can hold it beside the plan's own claims: it
+                        // is memory the model does not need in order to run at
+                        // all.
                         var fp8Status = "off (dynamoe_inkling2_projection_fp8_off)"
                         if !UserDefaults.standard.bool(
                             forKey: "dynamoe_inkling2_projection_fp8_off"
