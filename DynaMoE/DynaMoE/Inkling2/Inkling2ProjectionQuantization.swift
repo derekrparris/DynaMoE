@@ -145,6 +145,14 @@ nonisolated public final class Inkling2QuantizedProjections {
         .attnWqDu, .attnWkDv, .attnWvDv, .attnWoUd, .attnGate,
     ]
 
+    /// The key the head's entry is stored under.
+    ///
+    /// The unembedding has no layer, and the store's keys are
+    /// `role|layer` integers, so a sentinel keeps one map rather than a second
+    /// lookup path. It cannot collide with a real layer: those are `0 ..<` the
+    /// config's depth.
+    public static let headLayer = -1
+
     public let codes: MTLBuffer
     public let scales: MTLBuffer
     /// Bytes the store holds, codes and scales together.
@@ -209,39 +217,65 @@ nonisolated public final class Inkling2QuantizedProjections {
         }
     }
 
-    /// Every role and layer this checkpoint publishes, as a quantizable source.
+    /// Every role and layer this checkpoint publishes, as a quantizable source,
+    /// plus the unembedding when the head reads the store.
     ///
     /// Fail-closed on the dtype and the shape: the store reads BF16 and the
     /// scale grid is 32x32, so a matrix that is not a whole number of blocks
     /// cannot be represented (and a FP16 source would be widened by the BF16
     /// path's bit shift, which is `#103`'s defect).
+    ///
+    /// The head is the single largest BF16 read of a decoded position -- 921.9
+    /// MB of a table read in FULL once per token -- and slice 62 priced its
+    /// quantized form at half the bytes and 0.74 ms. It also REFUSED it: the
+    /// FP8 head moves one greedy token of 1,032 at a position decided by 0.004,
+    /// so `Inkling2MetalForward.quantizesHead` ships off and the store does not
+    /// carry 464 MB nothing reads. The parameter exists so a measurement can ask
+    /// for the entry anyway; production takes the seam's answer.
     public static func sources(
-        weights: Inkling2DeviceWeights, config: Inkling2Config
+        weights: Inkling2DeviceWeights, config: Inkling2Config,
+        includesHead: Bool = Inkling2MetalForward.quantizesHead
     ) throws -> [Source] {
         var sources: [Source] = []
         for role in roles {
             for layer in 0..<config.numHiddenLayers {
-                let dtype = try weights.dtype(role, layer: layer).uppercased()
-                guard dtype.contains("BF16") else {
-                    throw Inkling2ForwardError.unsupported(
-                        "\(role.rawValue) layer \(layer) is \(dtype), and the FP8 store quantizes BF16"
-                    )
-                }
-                let shape = try weights.shape(role, layer: layer)
-                guard shape.count == 2, shape[0] % 32 == 0, shape[1] % 32 == 0 else {
-                    throw Inkling2ForwardError.shapeMismatch(
-                        "\(role.rawValue) layer \(layer) is \(shape), which is not a whole "
-                            + "number of 32x32 blocks"
-                    )
-                }
-                let (buffer, offset) = try weights.tensor(role, layer: layer)
-                sources.append(Source(
-                    role: role, layer: layer, buffer: buffer, offset: offset,
-                    rows: shape[0], columns: shape[1]
+                sources.append(try source(
+                    role, layer: layer, key: layer, weights: weights
                 ))
             }
         }
+        if includesHead {
+            sources.append(try source(
+                .lmHead, layer: nil, key: headLayer, weights: weights
+            ))
+        }
         return sources
+    }
+
+    /// One source, with the store's two gates. `key` is the layer the entry is
+    /// filed under; `layer` is what the catalog is asked for, which is nil for
+    /// the head.
+    private static func source(
+        _ role: Inkling2TensorRole, layer: Int?, key: Int, weights: Inkling2DeviceWeights
+    ) throws -> Source {
+        let named = "\(role.rawValue) layer \(layer.map(String.init) ?? "-")"
+        let dtype = try weights.dtype(role, layer: layer).uppercased()
+        guard dtype.contains("BF16") else {
+            throw Inkling2ForwardError.unsupported(
+                "\(named) is \(dtype), and the FP8 store quantizes BF16"
+            )
+        }
+        let shape = try weights.shape(role, layer: layer)
+        guard shape.count == 2, shape[0] % 32 == 0, shape[1] % 32 == 0 else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(named) is \(shape), which is not a whole number of 32x32 blocks"
+            )
+        }
+        let (buffer, offset) = try weights.tensor(role, layer: layer)
+        return Source(
+            role: role, layer: key, buffer: buffer, offset: offset,
+            rows: shape[0], columns: shape[1]
+        )
     }
 
     /// The bytes `quantize` will allocate, without building anything: the
@@ -367,16 +401,19 @@ nonisolated public final class Inkling2QuantizedProjections {
         self.entries = entries
     }
 
-    /// The production entry point: every role this checkpoint publishes.
+    /// The production entry point: every role this checkpoint publishes, and the
+    /// head only when `Inkling2MetalForward.quantizesHead` says the dispatch
+    /// will read it.
     public static func build(
         device: MTLDevice,
         queue: MTLCommandQueue,
         library: MTLLibrary,
         weights: Inkling2DeviceWeights,
-        config: Inkling2Config
+        config: Inkling2Config,
+        includesHead: Bool = Inkling2MetalForward.quantizesHead
     ) throws -> Inkling2QuantizedProjections {
         try quantize(
-            try sources(weights: weights, config: config),
+            try sources(weights: weights, config: config, includesHead: includesHead),
             device: device, queue: queue, library: library
         )
     }

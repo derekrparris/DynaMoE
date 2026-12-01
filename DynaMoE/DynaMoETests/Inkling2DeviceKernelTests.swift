@@ -2666,6 +2666,327 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         )
     }
 
+    // MARK: The unembedding's precision
+
+    /// What a quantized unembedding is worth to a walk, and whether it changes
+    /// the answer.
+    ///
+    /// The head is 921.9 MB of BF16 read in full once per decoded position -- the
+    /// last item above 1.4 ms outside the schedule's device window, and the one
+    /// tensor the FP8 store deliberately left alone until this slice. Isolated,
+    /// the store's format takes the dispatch from 1.8 ms to 1.0-1.1 (the
+    /// published shape, every lane count from 32 to 256, batched windows and a
+    /// rotated arm order). This case is the part the isolated probe cannot be:
+    /// the head runs ONCE per position on a real 1,032-position walk, after a
+    /// 24 ms schedule, and its values are the logits the sampler decides from.
+    ///
+    /// So the gate is the DECISION, position by position, and the number beside
+    /// it is the margin it was decided by: the top-1's distance to the runner-up
+    /// on both arms, the smallest of those, and the drift of the top-1. A drift
+    /// below every margin is what makes the identical token a measurement rather
+    /// than a coincidence.
+    ///
+    /// **The gate FAILS, and that is the slice's result**: one greedy token of
+    /// 1,032 moves (position 14, 220 -> 149884) at a position whose BF16 lead is
+    /// **0.004**, against a worst top-1 drift of **0.466**. So the seam ships
+    /// OFF and this case is the baseline a future exact form has to beat: it
+    /// asserts that every moved token moved inside a margin the arm's own drift
+    /// can reach (a kernel defect that moved a wide-margin decision fails), that
+    /// the shipped seam is the refused one, and that the 0.74 ms the form is
+    /// worth is real.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_quantized_head`, `-O` only; about
+    /// 150 s (five walks of 1,032 positions).
+    func testWhatTheQuantizedHeadIsWorthToAWalk() throws {
+        let marker = "/tmp/dynamoe_inkling2_quantized_head"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the quantized head's walk A/B)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        let window = config.slidingWindowSize
+        XCTAssertEqual(window, 1_024)
+        let positions = window + 8
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let shippedSeam = Inkling2MetalForward.quantizesHead
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+            Inkling2MetalForward.quantizesHead = shippedSeam
+        }
+        _ = try inkling2InstallExpertArenas(
+            executor: executor, weights: deviceWeights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        let store = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config, includesHead: true
+        )
+        executor.quantizedProjections = store
+        let headEntry = try XCTUnwrap(
+            store.entry(.lmHead, layer: Inkling2QuantizedProjections.headLayer),
+            "the store must hold the head: it is in `sources`"
+        )
+        print(
+            "inkling2 quantized head: store \(store.bytes) B in "
+                + String(format: "%.0f", store.seconds * 1_000) + " ms, head entry "
+                + "\(headEntry.rows)x\(headEntry.columns)"
+        )
+
+        let profiledPositions = 24
+        let profiledFrom = positions - profiledPositions
+
+        struct Arm {
+            let name: String
+            let quantized: Bool
+        }
+        let arms = [
+            Arm(name: "bf16", quantized: false),
+            Arm(name: "fp8", quantized: true),
+        ]
+
+        struct Result {
+            let ms: Double
+            let headMS: Double
+            let tokens: [Int]
+            let margins: [(maximum: Float, runnerUp: Float)]
+            let table: String
+        }
+
+        /// One walk with the head bound the arm's way. Every position's head is
+        /// timed around its own dispatch, so the share is measured on the turn's
+        /// path and not from an isolated table.
+        func walk(_ arm: Arm) throws -> Result {
+            Inkling2MetalForward.quantizesHead = arm.quantized
+            forward.reset()
+            forward.visitRunner = nil
+            forward.positionRunner = { position, embedding in
+                try executor.runPosition(
+                    embedding, position: position, workspace: workspace,
+                    profile: position >= profiledFrom ? executor.visitProfile : nil
+                )
+            }
+            var headNanoseconds: UInt64 = 0
+            var margins: [(maximum: Float, runnerUp: Float)] = []
+            margins.reserveCapacity(positions)
+            forward.headRunner = { hidden in
+                let began = DispatchTime.now().uptimeNanoseconds
+                let logits = try executor.headLogits(hidden: hidden, workspace: workspace)
+                headNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- began
+                var maximum = -Float.infinity
+                var runnerUp = -Float.infinity
+                for value in logits {
+                    if value > maximum {
+                        runnerUp = maximum
+                        maximum = value
+                    } else if value > runnerUp {
+                        runnerUp = value
+                    }
+                }
+                margins.append((maximum, runnerUp))
+                return logits
+            }
+            executor.visitProfile.reset()
+            var tokens: [Int] = []
+            tokens.reserveCapacity(positions)
+            let began = DispatchTime.now().uptimeNanoseconds
+            for (position, id) in ids.enumerated() {
+                let logits = try forward.forwardToken(token: UInt32(id), position: position)
+                var token = 0
+                var best = -Float.infinity
+                for (index, value) in logits.enumerated() where value > best {
+                    best = value
+                    token = index
+                }
+                tokens.append(token)
+            }
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6 / Double(positions)
+            let schedule = executor.visitProfile.timing(.positionSchedule)
+            let count = Double(profiledPositions)
+            let table = String(
+                format: "schedule %.2f = encode %.2f + drain %.2f (device %.2f)",
+                Double(schedule.wallNanoseconds) / count / 1_000_000,
+                Double(schedule.encodeNanoseconds) / count / 1_000_000,
+                Double(schedule.drainNanoseconds) / count / 1_000_000,
+                Double(schedule.deviceNanoseconds) / count / 1_000_000
+            )
+            return Result(
+                ms: ms,
+                headMS: Double(headNanoseconds) / 1e6 / Double(positions),
+                tokens: tokens, margins: margins, table: table
+            )
+        }
+
+        _ = try walk(arms[1])
+        var measured: [String: [Double]] = [:]
+        var heads: [String: [Double]] = [:]
+        var baselineTokens: [Int] = []
+        var baselineMargins: [(maximum: Float, runnerUp: Float)] = []
+        for round in 0..<2 {
+            let order = round == 0 ? Array(arms.indices) : Array(arms.indices.reversed())
+            for index in order {
+                let arm = arms[index]
+                let result = try walk(arm)
+                var moved = 0
+                var firstMoved = ""
+                var smallestMargin: Float = .infinity
+                var worstMaximumDrift: Float = 0
+                var worstGapDrift: Float = 0
+                for margin in result.margins {
+                    smallestMargin = Swift.min(smallestMargin, margin.maximum - margin.runnerUp)
+                }
+                if arm.name == "bf16" {
+                    baselineTokens = result.tokens
+                    baselineMargins = result.margins
+                    var under05 = 0, under10 = 0, under25 = 0, under50 = 0
+                    for margin in result.margins {
+                        let gap = margin.maximum - margin.runnerUp
+                        if gap < 0.05 { under05 += 1 }
+                        if gap < 0.10 { under10 += 1 }
+                        if gap < 0.25 { under25 += 1 }
+                        if gap < 0.50 { under50 += 1 }
+                    }
+                    print(String(
+                        format: "inkling2 quantized head: round %d bf16: smallest margin %.3f; "
+                            + "positions under 0.05 / 0.10 / 0.25 / 0.50 of top-1 lead: "
+                            + "%d / %d / %d / %d of %d",
+                        round, smallestMargin, under05, under10, under25, under50, positions
+                    ))
+                } else {
+                    for (position, pair) in zip(baselineTokens, result.tokens).enumerated()
+                    where pair.0 != pair.1 {
+                        moved += 1
+                        if firstMoved.isEmpty {
+                            firstMoved = "position \(position): \(pair.0) -> \(pair.1)"
+                        }
+                    }
+                    for (position, pair) in result.margins.enumerated()
+                    where position < baselineMargins.count {
+                        let base = baselineMargins[position]
+                        smallestMargin = Swift.min(
+                            smallestMargin, Swift.min(base.maximum - base.runnerUp,
+                                                      pair.maximum - pair.runnerUp)
+                        )
+                        worstMaximumDrift = Swift.max(
+                            worstMaximumDrift, abs(pair.maximum - base.maximum)
+                        )
+                        worstGapDrift = Swift.max(
+                            worstGapDrift,
+                            abs((pair.maximum - pair.runnerUp) - (base.maximum - base.runnerUp))
+                        )
+                    }
+                    print(String(
+                        format: "inkling2 quantized head: round %d fp8: %d of %d greedy tokens "
+                            + "moved, smallest margin %.3f, worst top-1 drift %.2e, worst gap "
+                            + "drift %.2e%@",
+                        round, moved, positions, smallestMargin, worstMaximumDrift,
+                        worstGapDrift, firstMoved.isEmpty ? "" : "; first " + firstMoved
+                    ))
+                    // The gate FAILED (the plan's slice-62 record): one token of
+                    // 1,032 moves. What must hold is WHY it moved -- inside the
+                    // margin the arm's own error can reach, never a decision the
+                    // precision had nothing to do with. A kernel defect that moved
+                    // a token the drift could not explain fails here.
+                    for (position, pair) in zip(baselineTokens, result.tokens).enumerated()
+                    where pair.0 != pair.1 {
+                        let base = baselineMargins[position]
+                        let drift = abs(result.margins[position].maximum - base.maximum)
+                        XCTAssertLessThanOrEqual(
+                            base.maximum - base.runnerUp, drift,
+                            "position \(position) moved at a margin wider than the arm's drift"
+                        )
+                    }
+                }
+                measured[arm.name, default: []].append(result.ms)
+                heads[arm.name, default: []].append(result.headMS)
+                print(String(
+                    format: "inkling2 quantized head: round %d %@: %.2f ms/position, "
+                        + "head %.3f ms, %@",
+                    round, arm.name, result.ms, result.headMS, result.table
+                ))
+                XCTAssertEqual(result.margins.count, positions, "\(arm.name) margins")
+                var negative = 0
+                for margin in result.margins where margin.maximum < margin.runnerUp {
+                    negative += 1
+                }
+                XCTAssertEqual(negative, 0, "\(arm.name): top-1 must stay ahead of runner-up")
+            }
+        }
+        func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            return sorted[sorted.count / 2]
+        }
+        // The seam ships OFF because the gate above failed; a probe that ran
+        // with it on is a measurement of a form this port refuses to run.
+        XCTAssertFalse(
+            shippedSeam,
+            "the FP8 head's answer gate fails, so the shipped head is BF16"
+        )
+        let bf16Wall = median(measured["bf16"] ?? [])
+        let fp8Wall = median(measured["fp8"] ?? [])
+        let bf16Head = median(heads["bf16"] ?? [])
+        let fp8Head = median(heads["fp8"] ?? [])
+        print(String(
+            format: "inkling2 quantized head: the position %.2f -> %.2f ms, saving %.2f ms "
+                + "(%.1f%%); the head %.3f -> %.3f ms, saving %.3f ms",
+            bf16Wall, fp8Wall, bf16Wall - fp8Wall, 100 * (bf16Wall - fp8Wall) / bf16Wall,
+            bf16Head, fp8Head, bf16Head - fp8Head
+        ))
+        XCTAssertGreaterThan(
+            bf16Head - fp8Head, 0.4,
+            "the store's head halves the largest read of a position: "
+                + String(format: "%.3f -> %.3f ms", bf16Head, fp8Head)
+        )
+        XCTAssertGreaterThan(
+            bf16Wall - fp8Wall, 0,
+            "the quantized head must not cost a position: "
+                + String(format: "%.2f -> %.2f ms", bf16Wall, fp8Wall)
+        )
+    }
+
     // MARK: The KV ring a device visit appends into
 
     /// Slice 44: a visit's FP32 rows are read where the host appended them.
@@ -12409,6 +12730,156 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             }
         }
         withExtendedLifetime(fixtures) {}
+    }
+
+    /// The head's entry answers a SUB-RANGE of its own rows (slice 62).
+    ///
+    /// The unembedding is published as one 201,024-row matrix and the dispatch
+    /// reads its first `unpaddedVocabSize` rows, so the store's head entry is
+    /// built at the tensor's shape and a prefix of it is bound. That is only
+    /// correct if the quantizer lays the rows out row-major with the scale grid
+    /// following the same row order -- a transposed or re-blocked layout would
+    /// answer plausible numbers for a prefix squared off at a block boundary,
+    /// which is exactly the shape a smaller fixture has.
+    ///
+    /// So the matrix here is 96 rows by 64 columns (three scale rows of two
+    /// blocks) and it is dispatched THREE ways: all 96 rows, the first 64, and
+    /// the first 32 -- the last two with `outDim` smaller than the entry, which
+    /// is the head's own call. Every answer is checked against a host dot over
+    /// the store's OWN bytes, and against the tail rows too, so "the first N"
+    /// cannot pass by the whole table being right for the wrong reason.
+    func testTheHeadEntryAnswersASubRangeOfItsOwnRows() throws {
+        let (device, library, queue) = try environment()
+        let rows = 96, columns = 64
+        // Signed, wide-range values: E4M3's exponent range and the E8M0 block
+        // scale are the point, so a table of ones would pin nothing.
+        var matrix = [Float](repeating: 0, count: rows * columns)
+        for row in 0..<rows {
+            for column in 0..<columns {
+                let sign: Float = (row + column) % 3 == 0 ? -1 : 1
+                let magnitude = Float((row * 7 + column * 5) % 23) + 0.5
+                matrix[row * columns + column] = sign * magnitude / Float(1 << (row % 5))
+            }
+        }
+        var bits = [UInt16](repeating: 0, count: matrix.count)
+        for at in 0..<matrix.count { bits[at] = UInt16(matrix[at].bitPattern >> 16) }
+        let source = try XCTUnwrap(device.makeBuffer(
+            bytes: bits, length: bits.count * 2, options: .storageModeShared
+        ))
+        let store = try Inkling2QuantizedProjections.quantize(
+            [Inkling2QuantizedProjections.Source(
+                role: .lmHead, layer: Inkling2QuantizedProjections.headLayer,
+                buffer: source, offset: 0, rows: rows, columns: columns
+            )],
+            device: device, queue: queue, library: library
+        )
+        let entry = try XCTUnwrap(
+            store.entry(.lmHead, layer: Inkling2QuantizedProjections.headLayer),
+            "the head's entry is filed under its sentinel"
+        )
+        XCTAssertEqual(entry.rows, rows)
+        XCTAssertEqual(entry.columns, columns)
+        XCTAssertEqual(entry.weightOffset, 0)
+        XCTAssertEqual(entry.weightOffset % 16, 0)
+        XCTAssertEqual(entry.scaleOffset % 16, 0)
+        // The sentinel cannot be a real layer, or a projection's entry would be
+        // overwritten by the head's (or answered in its place).
+        XCTAssertNil(
+            store.entry(.lmHead, layer: 0),
+            "layer 0 must not answer the head's entry"
+        )
+        XCTAssertLessThan(
+            Inkling2QuantizedProjections.headLayer, 0,
+            "the sentinel is negative so it cannot collide with a layer"
+        )
+
+        let expected = Inkling2ProjectionQuantization.quantize(
+            matrix, rows: rows, columns: columns
+        )
+        let codes = Array(UnsafeBufferPointer(
+            start: store.codes.contents().bindMemory(to: UInt8.self, capacity: store.codes.length),
+            count: store.codes.length
+        ))
+        let scales = Array(UnsafeBufferPointer(
+            start: store.scales.contents().bindMemory(to: UInt8.self, capacity: store.scales.length),
+            count: store.scales.length
+        ))
+        var codeMismatches = 0
+        for at in 0..<(rows * columns)
+        where codes[Int(entry.weightOffset) + at] != expected.codes[at] {
+            codeMismatches += 1
+        }
+        XCTAssertEqual(codeMismatches, 0, "the head's codes are the host quantizer's")
+        let scaleCount = (rows / 32) * (columns / 32)
+        var scaleMismatches = 0
+        for at in 0..<scaleCount
+        where scales[Int(entry.scaleOffset) + at] != expected.scales[at] {
+            scaleMismatches += 1
+        }
+        XCTAssertEqual(scaleMismatches, 0, "the head's scales are the host quantizer's")
+
+        let activation = values(columns, seed: 91)
+        let input = try buffer(device, activation)
+        let output = try buffer(device, [Float](repeating: 0, count: rows))
+        let pipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(
+                library.makeFunction(name: Inkling2MetalForward.fp8ProjectionKernelName)
+            )
+        ))
+        let blockCount = columns / 32
+        var previous: [Float] = []
+        for dispatched in [rows, 64, 32] {
+            let arena = Inkling2ScalarArena(device: device)
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            Inkling2MetalForward.encodeFP8Projection(
+                encoder, pipeline: pipeline, store: store,
+                weightOffset: entry.weightOffset, scaleOffset: entry.scaleOffset,
+                input: input, inputOffset: 0, output: output, outputOffset: 0,
+                rows: dispatched, columns: columns, positions: 1,
+                lanes: Inkling2MetalForward.headFP8Lanes, arena: arena
+            )
+            encoder.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            let produced = read(output, rows)
+            for row in [0, dispatched / 2, dispatched - 1, dispatched] where row < rows {
+                var expectedDot = 0.0
+                for block in 0..<blockCount {
+                    let scale = Double(Inkling2Element.decode(
+                        scales[Int(entry.scaleOffset) + (row / 32) * blockCount + block],
+                        as: .e8m0
+                    ))
+                    var blockSum = 0.0
+                    for column in 0..<32 {
+                        let code = codes[
+                            Int(entry.weightOffset) + row * columns + block * 32 + column
+                        ]
+                        blockSum += Double(Inkling2Element.decode(code, as: .e4m3))
+                            * Double(activation[block * 32 + column])
+                    }
+                    expectedDot += blockSum * scale
+                }
+                if row < dispatched {
+                    let moved = abs(Double(produced[row]) - expectedDot)
+                    XCTAssertLessThanOrEqual(
+                        moved / Swift.max(abs(expectedDot), 1e-6), 1e-4,
+                        "\(dispatched) rows: row \(row) disagrees with the host dot"
+                    )
+                } else {
+                    // Past the dispatch the buffer must still hold what the
+                    // PREVIOUS dispatch wrote -- a kernel whose grid arithmetic
+                    // ran `row % outDim` would have wrapped instead.
+                    XCTAssertEqual(
+                        produced[row], previous[row],
+                        "\(dispatched) rows: the dispatch wrote past its own grid"
+                    )
+                }
+            }
+            previous = produced
+        }
+        withExtendedLifetime(matrix) {}
     }
 
     /// The fused route form computes the per-route form's bits (slice 56).

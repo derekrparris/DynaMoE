@@ -305,6 +305,7 @@ final class Inkling2PublishedHeadTests: XCTestCase {
         let oracle: Inkling2CPUForward
         let metal: Inkling2MetalForward
         let workspace: Inkling2DeviceWorkspace
+        let deviceWeights: Inkling2DeviceWeights
     }
 
     private func harness(stagedPositions: Int = 32) throws -> Harness {
@@ -339,7 +340,8 @@ final class Inkling2PublishedHeadTests: XCTestCase {
             device: device, config: config, stagedPositions: stagedPositions
         )
         return Harness(
-            config: config, source: source, oracle: oracle, metal: metal, workspace: workspace
+            config: config, source: source, oracle: oracle, metal: metal, workspace: workspace,
+            deviceWeights: deviceWeights
         )
     }
 
@@ -471,5 +473,191 @@ final class Inkling2PublishedHeadTests: XCTestCase {
         )
         XCTAssertEqual(hostLogits.count, harness.config.unpaddedVocabSize)
         XCTAssertGreaterThan(positionSeconds, 0)
+    }
+
+    /// What the unembedding's FORM and its PRECISION are each worth.
+    ///
+    /// The head is 921.9 MB of BF16 read in full once per decoded position, and
+    /// it is the only item above 1.4 ms outside the schedule's device window --
+    /// but the last time its shape was swept, a position was 296 ms and the head
+    /// was 0.9% of it (slice 1, on an idle GPU). Two levers are priced here,
+    /// separately, in one process, with the arm order rotated and round one
+    /// discarded:
+    ///
+    ///   * the FORM: `bf16_gemv_rows`'s lane count from 32 to 256. Every arm
+    ///     reads the same 921.9 MB, so the GB/s column is the whole comparison.
+    ///   * the PRECISION: the same FP8 store the five dense projections and the
+    ///     shared expert already ship through, applied to the unembedding (E4M3,
+    ///     one E8M0 scale per 32x32 block, 475.4 MB). Its bytes are half and its
+    ///     VALUES are not, so its logits are compared against the host rule and
+    ///     its drift is printed rather than asserted away -- the gate for a
+    ///     precision change is the greedy continuation over a real walk, which
+    ///     this probe cannot be.
+    ///
+    /// Opt-in: `/tmp/dynamoe_inkling2_head_price`, and run it from an `-O` build.
+    func testWhatTheUnembeddingsFormAndPrecisionAreWorthOnThePublishedCheckpoint() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_head_price"),
+            "opt-in price probe; touch /tmp/dynamoe_inkling2_head_price to run"
+        )
+        let harness = try harness()
+        let hidden = hiddenRow(harness.config.hiddenSize)
+        let columns = harness.config.hiddenSize
+        let rows = harness.config.unpaddedVocabSize
+        let shape = try harness.deviceWeights.shape(.lmHead, layer: nil)
+        let dtype = try harness.deviceWeights.dtype(.lmHead, layer: nil)
+        print("🔎 [inkling2 head price] published \(shape) \(dtype), dispatching \(rows) x \(columns)")
+        XCTAssertTrue(
+            dtype.uppercased().contains("BF16"),
+            "the store quantizes BF16 and this tensor is \(dtype)"
+        )
+        XCTAssertEqual(shape.count, 2)
+        XCTAssertEqual(shape[1], columns)
+        XCTAssertGreaterThanOrEqual(shape[0], rows)
+        XCTAssertEqual(shape[0] % 32, 0, "the 32x32 scale grid needs a whole number of rows")
+        XCTAssertEqual(shape[1] % 32, 0, "the 32x32 scale grid needs a whole number of columns")
+
+        // The store, over the head ALONE -- the same entry point the projections
+        // go through, so the quantizer's bytes and the dispatch's bindings are
+        // the shipping ones rather than a probe's copy of them.
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let library = try XCTUnwrap(device.makeDefaultLibrary())
+        let (weightBuffer, weightOffset) = try harness.deviceWeights.tensor(.lmHead, layer: nil)
+        let store = try Inkling2QuantizedProjections.quantize(
+            [Inkling2QuantizedProjections.Source(
+                role: .lmHead, layer: -1, buffer: weightBuffer, offset: weightOffset,
+                rows: shape[0], columns: shape[1]
+            )],
+            device: device, queue: queue, library: library
+        )
+        let entry = try XCTUnwrap(store.entry(.lmHead, layer: -1), "the head's store entry")
+        XCTAssertEqual(entry.rows, shape[0])
+        XCTAssertEqual(entry.columns, shape[1])
+        XCTAssertEqual(entry.weightOffset % 16, 0)
+        XCTAssertEqual(entry.scaleOffset % 16, 0)
+        print(
+            "🔎 [inkling2 head price] store \(store.bytes) B for the head in "
+                + "\(String(format: "%.3f", store.seconds)) s"
+        )
+
+        let pipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(
+                library.makeFunction(name: Inkling2MetalForward.fp8ProjectionKernelName)
+            )
+        ))
+        let inputBuffer = try XCTUnwrap(device.makeBuffer(
+            bytes: hidden, length: hidden.count * MemoryLayout<Float>.stride,
+            options: .storageModeShared
+        ))
+        let outputBuffer = try XCTUnwrap(device.makeBuffer(
+            length: rows * MemoryLayout<Float>.stride, options: .storageModeShared
+        ))
+        func fp8Head(lanes: Int) throws -> [Float] {
+            let arena = Inkling2ScalarArena(device: device)
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            Inkling2MetalForward.encodeFP8Projection(
+                encoder, pipeline: pipeline, store: store,
+                weightOffset: entry.weightOffset, scaleOffset: entry.scaleOffset,
+                input: inputBuffer, inputOffset: 0, output: outputBuffer, outputOffset: 0,
+                rows: rows, columns: columns, positions: 1, lanes: lanes, arena: arena
+            )
+            encoder.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            return Array(UnsafeBufferPointer(
+                start: outputBuffer.contents().bindMemory(to: Float.self, capacity: rows),
+                count: rows
+            ))
+        }
+
+        // The host rule, once: it is the reference every arm is compared to and
+        // it is the host graph's own number, not a second device pass.
+        let reference = try harness.oracle.rawLogits(hidden)
+        XCTAssertEqual(reference.count, rows)
+        let referenceScale = reference.reduce(Float(0)) { Swift.max($0, abs($1)) }
+
+        struct Arm {
+            let name: String
+            let bytes: Double
+            let run: () throws -> [Float]
+        }
+        let bf16Bytes = Double(rows) * Double(columns) * 2
+        let fp8Bytes = Double(rows) * Double(columns + columns / 32)
+        var arms: [Arm] = []
+        for lanes in [32, 64, 128, 256] {
+            arms.append(Arm(name: "bf16-l\(lanes)", bytes: bf16Bytes) {
+                try harness.metal.headLogits(
+                    hidden: hidden, workspace: harness.workspace, lanes: lanes
+                )
+            })
+        }
+        for lanes in [32, 64, 128] {
+            arms.append(Arm(name: "fp8-l\(lanes)", bytes: fp8Bytes) {
+                try fp8Head(lanes: lanes)
+            })
+        }
+
+        // Warm each arm once (the table, the clock and the pipeline), then time
+        // BATCHED dispatches in a rotated order and take the median.
+        //
+        // One dispatch per window is not measurable here: a head is 2-3 ms and
+        // the gap between arms is longer than the dispatch, so the GPU clock
+        // ramps down between windows and one 2 ms read lands anywhere from 1.0
+        // to 4.7 ms -- the arm that ran first on an idle GPU wins on ramp alone
+        // (the first cut of this probe read exactly that way). Sixteen
+        // back-to-back dispatches make a 30-40 ms window the clock can settle in.
+        for arm in arms { _ = try arm.run() }
+        let batch = 16
+        let rounds = 4
+        var samples: [String: [Double]] = [:]
+        var logits: [String: [Float]] = [:]
+        for round in 0..<rounds {
+            for offset in 0..<arms.count {
+                let arm = arms[(offset + round) % arms.count]
+                let began = CFAbsoluteTimeGetCurrent()
+                var produced: [Float] = []
+                for _ in 0..<batch { produced = try arm.run() }
+                let seconds = CFAbsoluteTimeGetCurrent() - began
+                samples[arm.name, default: []].append(seconds / Double(batch))
+                logits[arm.name] = produced
+                print(
+                    "🔎 [inkling2 head price] round \(round) \(arm.name): "
+                        + "\(String(format: "%.4f", 1_000 * seconds / Double(batch))) ms"
+                )
+            }
+        }
+        for arm in arms {
+            let measured = (samples[arm.name] ?? []).sorted()
+            guard !measured.isEmpty, let produced = logits[arm.name] else { continue }
+            let seconds = measured[measured.count / 2]
+            let worst = zip(produced, reference).reduce(Float(0)) { Swift.max($0, abs($1.0 - $1.1)) }
+            let producedArgmax = produced.indices.max { produced[$0] < produced[$1] }
+            let referenceArgmax = reference.indices.max { reference[$0] < reference[$1] }
+            let overlap8 = Set(topK(produced, 8)).intersection(topK(reference, 8)).count
+            let overlap32 = Set(topK(produced, 32)).intersection(topK(reference, 32)).count
+            print(
+                "🔎 [inkling2 head price] \(arm.name): "
+                    + "\(String(format: "%.4f", seconds)) s, "
+                    + "\(String(format: "%.0f", arm.bytes / 1e9 / seconds)) GB/s, "
+                    + "worst \(String(format: "%.5f", worst)) "
+                    + "(\(String(format: "%.2e", worst / referenceScale)) relative), "
+                    + "argmax \(producedArgmax == referenceArgmax ? "same" : "MOVED"), "
+                    + "top8 \(overlap8)/8, top32 \(overlap32)/32"
+            )
+            // A lane count cannot move the answer: the same bytes through the same
+            // dot product in a different reduction order. The precision arms are
+            // held only to the shape of the answer here -- their gate is the
+            // greedy continuation over a real walk, not a per-logit bar.
+            if arm.name.hasPrefix("bf16") {
+                XCTAssertEqual(producedArgmax, referenceArgmax, "\(arm.name) argmax")
+                XCTAssertEqual(overlap8, 8, "\(arm.name) top eight")
+            } else {
+                XCTAssertGreaterThanOrEqual(overlap8, 4, "\(arm.name) keeps half the top eight")
+            }
+        }
+        XCTAssertGreaterThan(store.bytes, 0)
     }
 }
