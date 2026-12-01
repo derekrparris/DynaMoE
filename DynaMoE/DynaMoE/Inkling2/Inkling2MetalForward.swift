@@ -1717,6 +1717,34 @@ nonisolated public final class Inkling2MetalForward {
     public static let fp8ProjectionKernelName = "inkling_fp8_block32_gemv_rows"
     public static let fp8ProjectionLanes = 64
 
+    /// Whether the unembedding reads the FP8 store instead of the shard's BF16
+    /// bytes (slice 62).
+    ///
+    /// The head is 921.9 MB of BF16 read in full once per decoded position, at
+    /// the machine's own streaming rate -- 511-518 GB/s at every lane count from
+    /// 32 to 256, which closes the form lever. The store's format halves those
+    /// bytes and reads them at 451-464 GB/s, so the dispatch goes **1.77 ->
+    /// 1.03 ms in place** (0.75 of the head, 0.42-0.82 of a position, 1.5-2.4%).
+    ///
+    /// **It is OFF, and the reason is the answer gate, not the arithmetic.** On
+    /// the journal's 1,032-position walk the FP8 head moves 1 greedy token
+    /// (position 14: 220 -> 149884) at a position whose BF16 top-1 leads its
+    /// runner-up by **0.004**, against a worst top-1 drift of **0.466**. E4M3's
+    /// three mantissa bits cannot be made to fit a 9e-4 relative tie, so no
+    /// half-byte form of this tensor is shippable; the store therefore does not
+    /// hold the head unless this seam says so, and a caller that turns it on is
+    /// asking for a different answer.
+    nonisolated(unsafe) public static var quantizesHead = false
+
+    /// The lanes the quantized head dispatches.
+    ///
+    /// The head's row is 72 blocks of 32, so 32 lanes (2.25 blocks a lane, one
+    /// SIMD group, no barrier between the two reductions) is the shape the
+    /// sweep priced best: 1.0 ms against 1.1 at 128 lanes and 0.001 ms ahead of
+    /// 64. It is NOT `fp8ProjectionLanes`: that width was chosen for a
+    /// 3,072-row projection's input traffic, which this dispatch does not have.
+    public static let headFP8Lanes = 32
+
     public init(
         device: MTLDevice,
         library: MTLLibrary,
@@ -2129,12 +2157,27 @@ nonisolated public final class Inkling2MetalForward {
     /// record for the numbers and the trap.
     public static let shippedHeadForm: HeadKernelForm = .coalesced
 
+    /// The lanes the shipped coalesced head dispatch asks for.
+    ///
+    /// A parameter rather than a literal because the head's row is 2,304 wide
+    /// and its grid is 200,058 threadgroups -- 1.5x the row count of the
+    /// largest dense projection and 20x the total bytes of all of them -- so
+    /// the lane count that won there was measured on a 14 MB matrix that sits
+    /// in cache, and the head reads 922 MB of DRAM. `headLogits(…, lanes:)`
+    /// exists so the sweep that answers it dispatches exactly what a caller
+    /// would: see the plan's slice-62 record.
+    public static let headLanes = 128
+
     /// The unembedding on the device: `logits = lmHead * hidden`, the raw
     /// pre-softcap values for the first `unpaddedVocabSize` rows.
     ///
     /// One commit and one wait: the caller samples from the result, so there is
     /// nothing to overlap it with. The 922 MB read is the cost and the GPU's
-    /// request rate is the point.
+    /// request rate is the point. The store's half-width form is priced beside
+    /// it (1.8 ms of BF16 read at 511-518 GB/s against 1.0-1.1 of FP8 at
+    /// 451-464, at the published shape with the arm order rotated) and is
+    /// available behind `quantizesHead`, which ships off because that form moves
+    /// one greedy token of 1,032.
     ///
     /// It stages the hidden row in `workspace.queryInput`, which is the right
     /// width and is not live here: the head runs after the last visit, and every
@@ -2142,7 +2185,8 @@ nonisolated public final class Inkling2MetalForward {
     public func headLogits(
         hidden: [Float],
         workspace: Inkling2DeviceWorkspace,
-        form: HeadKernelForm = Inkling2MetalForward.shippedHeadForm
+        form: HeadKernelForm = Inkling2MetalForward.shippedHeadForm,
+        lanes requestedLanes: Int = Inkling2MetalForward.headLanes
     ) throws -> [Float] {
         let rows = config.unpaddedVocabSize
         let columns = config.hiddenSize
@@ -2152,7 +2196,6 @@ nonisolated public final class Inkling2MetalForward {
             )
         }
         try guardDenseBinding("head", roles: [.lmHead], layer: nil)
-        let (weightBuffer, weightOffset) = try weights.tensor(.lmHead, layer: nil)
         let input = try staging(workspace.queryInput, hidden)
         let arena = scalarArena()
         var encoded = false
@@ -2161,6 +2204,36 @@ nonisolated public final class Inkling2MetalForward {
             if !encoded { encoder.endEncoding() }
             arena.clear()
         }
+        // The quantized head, when the store holds one (slice 62): the same dot
+        // product over the checkpoint's values rounded to E4M3 with a 32x32
+        // block scale, reading 475.4 MB instead of 921.9. A store without a
+        // head entry -- every fixture's, and the seam-off arm -- falls through
+        // to the shard's BF16 bytes, so a caller that never built one sees no
+        // change; a store that HAS an entry and cannot answer this shape is a
+        // defect and is refused rather than silently downgraded.
+        if Self.quantizesHead, let store = quantizedProjections,
+           let entry = store.entry(.lmHead, layer: Inkling2QuantizedProjections.headLayer) {
+            guard entry.columns == columns, entry.rows >= rows else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "the FP8 store's head is \(entry.rows)x\(entry.columns), "
+                        + "the head wants at least \(rows)x\(columns)"
+                )
+            }
+            Inkling2MetalForward.encodeFP8Projection(
+                encoder, pipeline: try pipeline(Inkling2MetalForward.fp8ProjectionKernelName),
+                store: store, weightOffset: entry.weightOffset, scaleOffset: entry.scaleOffset,
+                input: input, inputOffset: 0, output: workspace.headLogits, outputOffset: 0,
+                rows: rows, columns: columns, positions: 1,
+                lanes: Self.headFP8Lanes, arena: arena
+            )
+            encoder.endEncoding()
+            encoded = true
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+            return readBack(workspace.headLogits, count: rows)
+        }
+        let (weightBuffer, weightOffset) = try weights.tensor(.lmHead, layer: nil)
         encoder.setBuffer(weightBuffer, offset: 0, index: 0)
         encoder.setBuffer(input, offset: 0, index: 1)
         encoder.setBuffer(workspace.headLogits, offset: 0, index: 2)
@@ -2171,7 +2244,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(0), to: encoder, index: 7)
         switch form {
         case .coalesced:
-            let lanes = 128
+            let lanes = requestedLanes
             encoder.setComputePipelineState(try pipeline("bf16_gemv_rows"))
             // One float per 32 lanes, sized for the widest group a caller can
             // ask for rather than for this one.
