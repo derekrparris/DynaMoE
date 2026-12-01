@@ -9102,6 +9102,477 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         )
     }
 
+    // MARK: Where a position's host encode goes
+
+    /// The 4.29-4.65 ms of host encode slice 58 left in the shipped schedule,
+    /// cut into the leaves a change can move.
+    ///
+    /// The position loop bills ONE encode per segment, which is host time
+    /// between opening a command buffer and committing it. A dispatch is
+    /// 0.09-0.19 us of that (slice 55), so the 1,809 dispatches a position are
+    /// 0.16-0.34 ms and the rest is staging, lookups and encoding -- and which
+    /// of those it is decides the fix. So this case arms
+    /// `Inkling2EncodeCensus` over the last 24 positions of the journal's
+    /// 1,032-position walk and prints each section per position beside the
+    /// encode it was billed inside, with the remainder as the residue.
+    ///
+    /// The walk is the SHIPPED form: `runPosition` for every position, the FP8
+    /// store built by the app's own entry point, and the whole-set expert arena
+    /// installed, so the table is in the regime every number since slice 49 was
+    /// taken in. The dispatch census is armed for the same positions, because a
+    /// section table that cannot say how many dispatches the encode issued
+    /// could not separate "fewer leaves" from "fewer launches".
+    ///
+    /// Three controls, because a census that bills nothing looks like a census
+    /// that found nothing: every section must have billed at least one call,
+    /// the sections must sum to no more than the encode they lived inside (a
+    /// section that bills past it is timing something outside the segment), and
+    /// the encode itself must be positive.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_encode_census`, `-O` only; about
+    /// 40 s (one 1,032-position walk).
+    func testWhatAPositionEncodeIsMadeOf() throws {
+        let marker = "/tmp/dynamoe_inkling2_encode_census"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the host encode census)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        let window = config.slidingWindowSize
+        XCTAssertEqual(window, 1_024)
+        let positions = window + 8
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+            Inkling2EncodeCensus.isEnabled = false
+            executor.countsDispatches = false
+        }
+        let arenaLine = try inkling2InstallExpertArenas(
+            executor: executor, weights: deviceWeights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        XCTAssertFalse(arenaLine.contains("no arena"), arenaLine)
+        let store = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        executor.quantizedProjections = store
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        let profiledPositions = 24
+        let profiledFrom = positions - profiledPositions
+        forward.reset()
+        forward.visitRunner = nil
+        forward.positionRunner = { position, embedding in
+            try executor.runPosition(
+                embedding, position: position, workspace: workspace,
+                profile: position >= profiledFrom ? executor.visitProfile : nil
+            )
+        }
+        executor.visitProfile.reset()
+        executor.resetDispatchCensus()
+        let began = DispatchTime.now().uptimeNanoseconds
+        for (position, id) in ids.enumerated() {
+            // Arm both censuses for the measured positions and nowhere else: a
+            // section bill inside the walk's own setup would be divided by 24
+            // and read as per-position cost.
+            if position == profiledFrom {
+                Inkling2EncodeCensus.shared.reset()
+                Inkling2EncodeCensus.isEnabled = true
+                executor.countsDispatches = true
+                executor.resetDispatchCensus()
+            }
+            _ = try forward.forwardToken(token: UInt32(id), position: position)
+        }
+        Inkling2EncodeCensus.isEnabled = false
+        executor.countsDispatches = false
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6 / Double(positions)
+        let schedule = executor.visitProfile.timing(.positionSchedule)
+        let count = Double(profiledPositions)
+        let encodeMs = Double(schedule.encodeNanoseconds) / count / 1_000_000
+        let census = Inkling2EncodeCensus.shared
+        print(String(
+            format: "\u{1F50E} [inkling2 encode] %.2f ms/position over %d positions; "
+                + "schedule %.2f = encode %.2f + drain %.2f (device %.2f)",
+            ms, positions,
+            Double(schedule.wallNanoseconds) / count / 1_000_000,
+            encodeMs,
+            Double(schedule.drainNanoseconds) / count / 1_000_000,
+            Double(schedule.deviceNanoseconds) / count / 1_000_000
+        ))
+        print("\u{1F50E} [inkling2 encode] " + census.describe(label: "shipped", positions: profiledPositions))
+        print(String(
+            format: "\u{1F50E} [inkling2 encode] %d dispatches/position in the shipped form; "
+                + "staging pool %d reuse(s) and %d allocation(s) over the whole walk",
+            executor.dispatchCensus / profiledPositions,
+            executor.stagingPool.reuses, executor.stagingPool.allocations
+        ))
+        var billed: UInt64 = 0
+        for section in Inkling2EncodeSection.allCases {
+            XCTAssertNotNil(
+                census.entries[section],
+                "the census must bill \(section.rawValue), or it measured nothing"
+            )
+            billed += census.entries[section]?.nanoseconds ?? 0
+        }
+        let billedMs = Double(billed) / count / 1_000_000
+        print(String(
+            format: "\u{1F50E} [inkling2 encode] billed %.3f of the %.3f ms encode (%.0f%%), "
+                + "residue %.3f ms/position (binds, dispatches, blits, host loops)",
+            billedMs, encodeMs, encodeMs > 0 ? 100 * billedMs / encodeMs : 0,
+            encodeMs - billedMs
+        ))
+        XCTAssertGreaterThan(encodeMs, 0, "the schedule must have an encode to cut")
+        XCTAssertLessThanOrEqual(
+            billedMs, encodeMs,
+            "the sections cannot bill more than the encode they lived inside"
+        )
+    }
+
+    // MARK: The encode's staging
+
+    /// The staging pool's contract, on the device and with no weights: a buffer
+    /// is reused only after `clear()` (which every production path calls after
+    /// its wait), only at the SAME length, and always carrying the new bytes --
+    /// a stale-copy bug here would feed a kernel the previous tenant's values.
+    func testTheStagingPoolReusesOnlyAFinishedBufferOfTheSameLength() throws {
+        let (device, _, _) = try environment()
+        let pool = Inkling2StagingPool()
+        let arena = Inkling2ScalarArena(device: device)
+        arena.stagingPool = pool
+        let first: [Float] = [1, 2, 3, 4]
+        guard let one = arena.make(staging: first) else {
+            return XCTFail("could not stage the first array")
+        }
+        XCTAssertEqual(pool.allocations, 1)
+        XCTAssertEqual(pool.reuses, 0, "nothing is free to reuse before a clear")
+        let pointer = one.contents().bindMemory(to: Float.self, capacity: 4)
+        XCTAssertEqual((0..<4).map { pointer[$0] }, [1, 2, 3, 4])
+        arena.clear()
+
+        // The same length takes the finished buffer, and the new bytes land in
+        // it. A pool that handed back the old contents would pass a `reuses`
+        // count and fail here.
+        let second: [Float] = [5, 6, 7, 8]
+        guard let two = arena.make(staging: second) else {
+            return XCTFail("could not stage the second array")
+        }
+        XCTAssertEqual(pool.reuses, 1, "the cleared buffer must be taken again")
+        XCTAssertEqual(pool.allocations, 1, "a reuse must not allocate")
+        XCTAssertTrue(one === two, "the pool should hand back the same buffer")
+        let secondPointer = two.contents().bindMemory(to: Float.self, capacity: 4)
+        XCTAssertEqual(
+            (0..<4).map { secondPointer[$0] }, second,
+            "a reused staging buffer must carry the new bytes"
+        )
+
+        // A different length allocates rather than reusing a short buffer.
+        arena.clear()
+        guard arena.make(staging: [Float](repeating: 0.5, count: 8)) != nil else {
+            return XCTFail("could not stage the wider array")
+        }
+        XCTAssertEqual(pool.allocations, 2, "a different length is not a reuse")
+        XCTAssertEqual(pool.reuses, 1)
+
+        // An EMPTY staging never takes a pooled buffer: its bytes are the
+        // previous tenant's, and a reader that trusts "zeroed" would meet them.
+        arena.clear()
+        guard let empty = arena.make(staging: [Float]()) else {
+            return XCTFail("could not stage an empty array")
+        }
+        XCTAssertEqual(pool.reuses, 1, "an empty staging must not take a pooled buffer")
+        XCTAssertEqual(pool.allocations, 3)
+        XCTAssertEqual(
+            empty.contents().bindMemory(to: Float.self, capacity: 1)[0], 0,
+            "an empty staging is a zeroed element"
+        )
+
+        // An arena a caller constructs itself has no pool, which is what keeps
+        // every test and the A/B's other arm on the old alloc-per-call path.
+        let bare = Inkling2ScalarArena(device: device)
+        XCTAssertNil(bare.stagingPool, "a directly constructed arena has no pool")
+        _ = bare.make(staging: first)
+        bare.clear()
+        _ = bare.make(staging: first)
+    }
+
+    /// The staged-constant cache's contract: one `make` per (role, layer) no
+    /// matter how many visits ask, a different role or layer is a different
+    /// entry, and a THROW is not cached.
+    func testTheStagedConstantStoreStagesEachRoleAndLayerOnce() throws {
+        let (device, _, _) = try environment()
+        let store = Inkling2StagedConstantStore()
+        var built = 0
+        func make() throws -> MTLBuffer {
+            built += 1
+            guard let buffer = device.makeBuffer(
+                length: 64, options: .storageModeShared
+            ) else { throw Inkling2ForwardError.unsupported("no buffer") }
+            return buffer
+        }
+        let first = try store.buffer(.attnKSconvWeight, layer: 0, make: make)
+        let second = try store.buffer(.attnKSconvWeight, layer: 0, make: make)
+        XCTAssertTrue(first === second, "the same role and layer is the same buffer")
+        XCTAssertEqual(store.makes, 1)
+        XCTAssertEqual(built, 1, "a cached ask must not stage again")
+
+        _ = try store.buffer(.attnKSconvWeight, layer: 1, make: make)
+        XCTAssertEqual(store.makes, 2, "a different LAYER is a different entry")
+        _ = try store.buffer(.mlpSconv, layer: 0, make: make)
+        XCTAssertEqual(store.makes, 3, "a different ROLE is a different entry")
+
+        // A throw must leave nothing behind: the next ask stages again.
+        do {
+            _ = try store.buffer(.attnSconv, layer: 5) {
+                throw Inkling2ForwardError.unsupported("staging failed")
+            }
+            XCTFail("the throwing make should have thrown")
+        } catch {}
+        XCTAssertEqual(store.makes, 3, "a failed staging is not cached")
+        _ = try store.buffer(.attnSconv, layer: 5, make: make)
+        XCTAssertEqual(store.makes, 4, "a retry after a failure must stage")
+
+        store.reset()
+        _ = try store.buffer(.attnKSconvWeight, layer: 0, make: make)
+        XCTAssertEqual(store.makes, 1, "reset drops every entry")
+    }
+
+    // MARK: What caching the staged constants is worth
+
+    /// Slice 59's paired A/B: the shipped position with the staged-constant
+    /// cache and the staging pool, against the same position with both seams
+    /// OFF (which is exactly the pre-slice-59 path).
+    ///
+    /// The census that opened the slice measured the mechanism in one arm
+    /// (`stagedArrays` 2.174 of a 4.20 ms encode); this case measures what it is
+    /// worth to a POSITION, in one process, with the arm order rotated, because
+    /// a number from another process is not a comparison on this machine
+    /// (`Benchmarks/PERF_FINDINGS.md`, "DSV4.1 #53").
+    ///
+    /// The control is arithmetic rather than a count: both arms stage the same
+    /// bytes, so every walk's digest of all 1,032 positions' logits must be
+    /// identical, and a cache key that mixed two roles or a pool that handed
+    /// back stale bytes would move them.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_encode_shrink`, `-O` only; about
+    /// four minutes (eight 1,032-position walks).
+    func testWhatCachingTheStagedConstantsIsWorthToAPosition() throws {
+        let marker = "/tmp/dynamoe_inkling2_encode_shrink"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the staged-constant A/B)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        let window = config.slidingWindowSize
+        XCTAssertEqual(window, 1_024)
+        let positions = window + 8
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+            Inkling2EncodeCensus.isEnabled = false
+        }
+        _ = try inkling2InstallExpertArenas(
+            executor: executor, weights: deviceWeights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        executor.quantizedProjections = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        let profiledPositions = 24
+        let profiledFrom = positions - profiledPositions
+        func mix(_ row: [Float], into hash: inout UInt64) {
+            for value in row {
+                hash = (hash ^ UInt64(value.bitPattern)) &* 1_099_511_628_211
+            }
+        }
+
+        /// One walk with both seams at `cached`. The census and the schedule
+        /// profile are armed over the last 24 positions.
+        func walk(cached: Bool) throws -> (ms: Double, digest: UInt64, table: String, commits: Int) {
+            executor.cachesStagedConstants = cached
+            executor.reusesStagingBuffers = cached
+            forward.reset()
+            forward.visitRunner = nil
+            forward.positionRunner = { position, embedding in
+                try executor.runPosition(
+                    embedding, position: position, workspace: workspace,
+                    profile: position >= profiledFrom ? executor.visitProfile : nil
+                )
+            }
+            executor.visitProfile.reset()
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            let began = DispatchTime.now().uptimeNanoseconds
+            for (position, id) in ids.enumerated() {
+                if position == profiledFrom {
+                    Inkling2EncodeCensus.shared.reset()
+                    Inkling2EncodeCensus.isEnabled = true
+                }
+                mix(try forward.forwardToken(token: UInt32(id), position: position), into: &hash)
+            }
+            Inkling2EncodeCensus.isEnabled = false
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6 / Double(positions)
+            let schedule = executor.visitProfile.timing(.positionSchedule)
+            let count = Double(profiledPositions)
+            let staged = Inkling2EncodeCensus.shared.entries[.stagedArrays]
+            let table = String(
+                format: "schedule %.2f = encode %.2f + drain %.2f (device %.2f); "
+                    + "staged arrays %.3f ms (%.0f calls)",
+                Double(schedule.wallNanoseconds) / count / 1_000_000,
+                Double(schedule.encodeNanoseconds) / count / 1_000_000,
+                Double(schedule.drainNanoseconds) / count / 1_000_000,
+                Double(schedule.deviceNanoseconds) / count / 1_000_000,
+                Double(staged?.nanoseconds ?? 0) / count / 1_000_000,
+                Double(staged?.calls ?? 0) / count
+            )
+            return (ms, hash, table, schedule.commits)
+        }
+
+        // One discarded walk per arm: the first pass in a young process is
+        // faster for being first ("DSV4.1 #53").
+        _ = try walk(cached: true)
+        _ = try walk(cached: false)
+
+        var digests: Set<UInt64> = []
+        var pairs: [(off: Double, on: Double)] = []
+        for round in 0..<3 {
+            let offFirst = round % 2 == 0
+            let first = try walk(cached: offFirst)
+            let second = try walk(cached: !offFirst)
+            let off = offFirst ? second : first
+            let on = offFirst ? first : second
+            digests.insert(first.digest)
+            digests.insert(second.digest)
+            pairs.append((off: off.ms, on: on.ms))
+            print(String(
+                format: "\u{1F50E} [inkling2 encode shrink] round %d: uncached %.2f ms, "
+                    + "cached %.2f ms, saving %.2f ms",
+                round, off.ms, on.ms, off.ms - on.ms
+            ))
+            if round == 0 {
+                print("\u{1F50E} [inkling2 encode shrink] uncached " + off.table)
+                print("\u{1F50E} [inkling2 encode shrink] cached   " + on.table)
+                XCTAssertEqual(
+                    off.commits, profiledPositions * config.numPasses,
+                    "both arms run the shipped schedule: one segment a pass"
+                )
+                XCTAssertEqual(on.commits, profiledPositions * config.numPasses)
+            }
+        }
+        XCTAssertEqual(
+            digests.count, 1,
+            "both arms stage the same bytes, so every walk's logits must be identical"
+        )
+        let savings = pairs.map { $0.off - $0.on }.sorted()
+        let median = savings[savings.count / 2]
+        let meanOff = pairs.map { $0.off }.reduce(0, +) / Double(pairs.count)
+        let meanOn = pairs.map { $0.on }.reduce(0, +) / Double(pairs.count)
+        print(String(
+            format: "\u{1F50E} [inkling2 encode shrink] the position: %.2f -> %.2f ms, "
+                + "saving %.2f ms (%.1f%%), paired spread %.2f...%.2f",
+            meanOff, meanOn, median, 100 * median / meanOff, savings.first ?? 0, savings.last ?? 0
+        ))
+        XCTAssertGreaterThan(
+            median, 0,
+            "caching the staged constants must not cost a position: "
+                + String(format: "%.2f -> %.2f ms", meanOff, meanOn)
+        )
+    }
+
     // MARK: What the attention family is made of
 
     /// Slice 41 left the position at 109.2 ms and named the attention FAMILY the
