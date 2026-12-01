@@ -49,6 +49,50 @@ nonisolated public final class Inkling2DeviceWeights {
         fileWeightOffset: UInt64, fileScaleOffset: UInt64
     )
 
+    /// Everything `expertBank` derives that does not depend on the expert.
+    ///
+    /// The banks are uniform by construction -- a fused `[experts][rows][cols]`
+    /// bank with one scale companion -- so the expert only decides a stride. A
+    /// header is therefore the whole resolve minus two multiplies, and it is a
+    /// pure function of `(role, layer)`.
+    nonisolated public struct Inkling2BankHeader {
+        public let expertCount: Int
+        public let rows: Int
+        public let columns: Int
+        public let scaleRows: Int
+        public let scaleColumns: Int
+        public let weightWidth: Int
+        public let scaleWidth: Int
+        public let layout: Inkling2ExpertQuantLayout
+        public let buffer: MTLBuffer
+        public let baseOffset: UInt64
+        public let scaleBuffer: MTLBuffer
+        public let scaleBaseOffset: UInt64
+        public let fileWeightBase: UInt64
+        public let fileScaleBase: UInt64
+        /// NVFP4's per-expert amax, or nil for MXFP8 (which has none).
+        public let amax: [Float]?
+        /// NVFP4's one outer-scale denominator.
+        public let denominator: Float
+
+        /// Bytes one expert's weight bank occupies.
+        public var expertWeightStride: UInt64 {
+            UInt64(rows) &* UInt64(columns) &* UInt64(weightWidth)
+        }
+
+        /// Bytes one expert's scale companion occupies.
+        public var expertScaleStride: UInt64 {
+            UInt64(scaleRows) &* UInt64(scaleColumns) &* UInt64(scaleWidth)
+        }
+    }
+
+    /// Whether `expertBank` answers from a header.
+    ///
+    /// On since slice 61; off is the per-call resolve the header is measured
+    /// against (`testWhatTheCatalogTableAndTheBankHeaderAreWorthToAPosition`),
+    /// never a production setting.
+    nonisolated(unsafe) public static var cachesBankHeaders = true
+
     public let config: Inkling2Config
     public let catalog: Inkling2WeightCatalog
     private let shardBuffers: [UInt32: MTLBuffer]
@@ -68,6 +112,16 @@ nonisolated public final class Inkling2DeviceWeights {
     /// runs on a turn's own task while another turn can be preparing.
     private let cacheLock = NSLock()
     private var matrixCache: [String: [Float]] = [:]
+    /// Bank headers, keyed by role and layer, under the same lock.
+    ///
+    /// A bank's shape, dtypes, offsets, layout and outer scales depend on
+    /// `(role, layer)` and NOT on the expert, but `expertBank` re-derived all of
+    /// them per call: six string-keyed catalog lookups, four `uppercased()`
+    /// allocations in the layout inference and two locked matrix hits, 96 times a
+    /// position, which the encode census billed at 0.19 ms (2 us a call). The
+    /// header resolves that once; an expert slice is then its stride times the
+    /// index.
+    private var bankHeaders: [Int: Inkling2BankHeader] = [:]
 
 
     public init(
@@ -171,12 +225,139 @@ nonisolated public final class Inkling2DeviceWeights {
         _ role: Inkling2TensorRole, layer: Int, expert: Int
     ) throws -> ExpertBank {
         guard Inkling2EncodeCensus.isEnabled else {
-            return try resolvedBank(role, layer: layer, expert: expert)
+            return try expertBankShipped(role, layer: layer, expert: expert)
         }
         let began = Inkling2EncodeCensus.began()
-        let bank = try resolvedBank(role, layer: layer, expert: expert)
+        let bank = try expertBankShipped(role, layer: layer, expert: expert)
         Inkling2EncodeCensus.finished(.expertBanks, since: began)
         return bank
+    }
+
+    /// The shipped resolve: a cached header when the seam is on, the per-call
+    /// derivation below when it is not.
+    @inline(__always)
+    private func expertBankShipped(
+        _ role: Inkling2TensorRole, layer: Int, expert: Int
+    ) throws -> ExpertBank {
+        guard Self.cachesBankHeaders else {
+            return try resolvedBank(role, layer: layer, expert: expert)
+        }
+        let header = try bankHeader(role, layer: layer)
+        guard expert >= 0, expert < header.expertCount else {
+            throw Inkling2ForwardError.missingWeight(
+                "\(role.rawValue) layer \(layer) expert \(expert)"
+            )
+        }
+        let weightOffset = UInt64(expert) &* header.expertWeightStride
+        let scaleOffset = UInt64(expert) &* header.expertScaleStride
+        var amax: Float = 1
+        var denominator: Float = 1
+        if let values = header.amax {
+            amax = values[expert]
+            denominator = header.denominator
+        }
+        return (
+            header.buffer, header.baseOffset, weightOffset,
+            header.columns,
+            header.scaleBuffer, header.scaleBaseOffset,
+            scaleOffset,
+            header.scaleColumns, header.layout, amax, denominator,
+            header.fileWeightBase &+ weightOffset, header.fileScaleBase &+ scaleOffset
+        )
+    }
+
+    /// A bank's quantization layout without resolving an expert slice.
+    ///
+    /// What the mixture encode actually wants: it reads `layout` off expert 0
+    /// twice a visit only because that was the cheapest way to ask.
+    public func expertLayout(
+        _ role: Inkling2TensorRole, layer: Int
+    ) throws -> Inkling2ExpertQuantLayout {
+        guard Self.cachesBankHeaders else {
+            return try resolvedBank(role, layer: layer, expert: 0).layout
+        }
+        return try bankHeader(role, layer: layer).layout
+    }
+
+    /// The resolve `expertLayout` and the uncached arm bill: six catalog
+    /// lookups, the layout inference and (NVFP4) two locked matrices.
+    private func bankHeader(
+        _ role: Inkling2TensorRole, layer: Int
+    ) throws -> Inkling2BankHeader {
+        let key = role.ordinal << 16 | (layer + 1)
+        cacheLock.lock()
+        if let cached = bankHeaders[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        let header = try resolveBankHeader(role, layer: layer)
+        cacheLock.lock()
+        bankHeaders[key] = header
+        cacheLock.unlock()
+        return header
+    }
+
+    /// One `(role, layer)` bank derived from the catalog.
+    private func resolveBankHeader(
+        _ role: Inkling2TensorRole, layer: Int
+    ) throws -> Inkling2BankHeader {
+        let scaleRole: Inkling2TensorRole = role == .expertW13 ? .expertW13Scale : .expertW2Scale
+        let ref = catalog.tensor(role, layer: layer)
+        let scaleRef = catalog.tensor(scaleRole, layer: layer)
+        guard let bank = ref, let scale = scaleRef, bank.shape.count == 3, scale.shape.count == 3
+        else {
+            throw Inkling2ForwardError.missingWeight("\(role.rawValue) layer \(layer)")
+        }
+        guard let shard = bank.shardIndex, let buffer = shardBuffers[shard],
+              let baseOffset = bank.byteOffset else {
+            throw Inkling2ForwardError.missingWeight("\(bank.name): its shard is not mapped")
+        }
+        guard let scaleShard = scale.shardIndex, let scaleBuffer = shardBuffers[scaleShard],
+              let scaleBaseOffset = scale.byteOffset else {
+            throw Inkling2ForwardError.missingWeight("\(scale.name): its shard is not mapped")
+        }
+        let w13 = catalog.tensor(.expertW13, layer: layer)
+        let w13Scale = catalog.tensor(.expertW13Scale, layer: layer)
+        let w2 = catalog.tensor(.expertW2, layer: layer)
+        let w2Scale = catalog.tensor(.expertW2Scale, layer: layer)
+        guard let w13, let w13Scale, let w2, let w2Scale else {
+            throw Inkling2ForwardError.missingWeight("a bank or its scale is missing on layer \(layer)")
+        }
+        let layout: Inkling2ExpertQuantLayout
+        switch Inkling2ExpertQuantLayout.infer(
+            w13: w13, w13Scale: w13Scale, w2: w2, w2Scale: w2Scale, config: config
+        ) {
+        case .success(let inferred): layout = inferred
+        case .failure(let error): throw Inkling2ForwardError.unsupported(error.description)
+        }
+        var amax: [Float]?
+        var denominator: Float = 1
+        if layout == .nvfp4 {
+            let amaxRole: Inkling2TensorRole = role == .expertW13 ? .expertW13Amax : .expertW2Amax
+            let denominatorRole: Inkling2TensorRole =
+                role == .expertW13 ? .expertW13OuterScaleDenominator : .expertW2OuterScaleDenominator
+            amax = try hostMatrix(amaxRole, layer: layer)
+            denominator = try hostMatrix(denominatorRole, layer: layer)[0]
+        }
+        return Inkling2BankHeader(
+            expertCount: bank.shape[0],
+            rows: bank.shape[1],
+            columns: bank.shape[2],
+            scaleRows: scale.shape[1],
+            scaleColumns: scale.shape[2],
+            weightWidth: Inkling2SnapshotWeights.elementWidth(bank.dtype),
+            scaleWidth: Inkling2SnapshotWeights.elementWidth(scale.dtype),
+            layout: layout,
+            buffer: buffer,
+            baseOffset: baseOffset,
+            scaleBuffer: scaleBuffer,
+            scaleBaseOffset: scaleBaseOffset,
+            fileWeightBase: (fileOrigins[shard] ?? 0) + baseOffset,
+            fileScaleBase: (fileOrigins[scaleShard] ?? 0) + scaleBaseOffset,
+            amax: amax,
+            denominator: denominator
+        )
     }
 
     /// The resolve `expertBank` bills: four catalog lookups, the layout
@@ -4755,7 +4936,7 @@ nonisolated public final class Inkling2MetalForward {
         var entries = [Inkling2RouteEntry](
             repeating: .init(slot: 0, outerGateUp: 1, outerDown: 1), count: count
         )
-        let layout = try weights.expertBank(.expertW13, layer: layer, expert: 0).layout
+        let layout = try weights.expertLayout(.expertW13, layer: layer)
         var gateUpAmax: [Float] = []
         var gateUpDenominator: Float = 1
         var downAmax: [Float] = []
@@ -4839,8 +5020,10 @@ nonisolated public final class Inkling2MetalForward {
         let topK = config.numExpertsPerToken
         let slotStride = installed.geometry.slotBytes
         let address = installed.geometry.slotAddress
-        let gateUp = try weights.expertBank(.expertW13, layer: layer, expert: 0)
-        let down = try weights.expertBank(.expertW2, layer: layer, expert: 0)
+        // The layouts only: expert 0 was resolved twice a visit purely to read
+        // them, which the header answers without an expert slice (slice 61).
+        let gateUpLayout = try weights.expertLayout(.expertW13, layer: layer)
+        let downLayout = try weights.expertLayout(.expertW2, layer: layer)
         guard let slotBuffer = installed.arena.slotBuffer else {
             throw Inkling2ForwardError.unsupported(
                 "the arena for layer \(layer) has no slot buffer to address"
@@ -4868,7 +5051,7 @@ nonisolated public final class Inkling2MetalForward {
                 inputRouteStride: 0, outputRouteStride: 2 * intermediate,
                 routeCount: topK,
                 rows: 2 * intermediate, logicalColumns: hiddenWidth,
-                layout: gateUp.layout, arena: arena
+                layout: gateUpLayout, arena: arena
             )
             try softcappedSwiGLUInterleavedRoutes(
                 encoder: encoder, gateUp: workspace.expertGateUpRoutes,
@@ -4884,7 +5067,7 @@ nonisolated public final class Inkling2MetalForward {
                 inputRouteStride: intermediate, outputRouteStride: hiddenWidth,
                 routeCount: topK,
                 rows: hiddenWidth, logicalColumns: intermediate,
-                layout: down.layout, arena: arena
+                layout: downLayout, arena: arena
             )
             try weightedAccumulatePlannedRoutes(
                 encoder: encoder, accumulator: workspace.residualAccumulator,
@@ -4900,7 +5083,7 @@ nonisolated public final class Inkling2MetalForward {
                     slotStride: slotStride, address: address, isGateUp: true,
                     input: workspace.attentionInput, output: workspace.expertGateUp,
                     rows: 2 * intermediate, logicalColumns: hiddenWidth,
-                    layout: gateUp.layout, arena: arena
+                    layout: gateUpLayout, arena: arena
                 )
                 try softcappedSwiGLUInterleaved(
                     encoder: encoder, gateUp: workspace.expertGateUp,
@@ -4912,7 +5095,7 @@ nonisolated public final class Inkling2MetalForward {
                     slotStride: slotStride, address: address, isGateUp: false,
                     input: workspace.expertIntermediate, output: workspace.expertDown,
                     rows: hiddenWidth, logicalColumns: intermediate,
-                    layout: down.layout, arena: arena
+                    layout: downLayout, arena: arena
                 )
                 try weightedAccumulatePlanned(
                     encoder: encoder, accumulator: workspace.residualAccumulator,

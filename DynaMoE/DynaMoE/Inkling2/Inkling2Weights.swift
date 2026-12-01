@@ -50,6 +50,18 @@ nonisolated public enum Inkling2TensorScope: String, Sendable, Equatable {
     case sidecar
 
     public var isMainFile: Bool { self != .sidecar }
+
+    /// This scope's position in the catalog's flat table.
+    public var ordinal: Int {
+        switch self {
+        case .text: return 0
+        case .vision: return 1
+        case .sidecar: return 2
+        }
+    }
+
+    /// Every scope, in `ordinal` order.
+    public static let allScopes: [Inkling2TensorScope] = [.text, .vision, .sidecar]
 }
 
 // MARK: - Roles
@@ -172,6 +184,124 @@ nonisolated public enum Inkling2TensorRole: String, Sendable, Equatable, CaseIte
     case draftMarkovRnnProjBias
     case draftMaskEmbed
     case draftFinalNorm
+
+    /// This role's position in `allCases`, as a plain integer.
+    ///
+    /// The catalog's fast path indexes a flat table with it, so it has to be a
+    /// jump table rather than a search: a `firstIndex` over 104 cases would cost
+    /// more than the string key it replaces. Spelled out case by case for that
+    /// reason and pinned by `Inkling2TensorTableTests
+    /// .testEveryRoleHasItsOwnOrdinal`, which asserts it EQUALS the case's index
+    /// in `allCases` -- so adding a case without regenerating this switch fails
+    /// instead of shifting the table under a role that already has a row.
+    public var ordinal: Int {
+        switch self {
+        case .tokenEmbedding: return 0
+        case .embeddingNorm: return 1
+        case .finalNorm: return 2
+        case .lmHead: return 3
+        case .attnResAttnQuery: return 4
+        case .attnResMlpQuery: return 5
+        case .attnResOutputQuery: return 6
+        case .crossPassQuery: return 7
+        case .crossPassKVQuery: return 8
+        case .attnNorm: return 9
+        case .qInputNorm: return 10
+        case .kInputNorm: return 11
+        case .vInputNorm: return 12
+        case .attnWqDu: return 13
+        case .attnWkDv: return 14
+        case .attnWvDv: return 15
+        case .attnWrDu: return 16
+        case .attnWoUd: return 17
+        case .attnGate: return 18
+        case .attnSinkProj: return 19
+        case .attnRelLogitsProj: return 20
+        case .attnQL2ClipScale: return 21
+        case .attnRelL2ClipScale: return 22
+        case .attnKSconvWeight: return 23
+        case .attnKSconvStatic: return 24
+        case .attnKSconvProj: return 25
+        case .attnVSconvWeight: return 26
+        case .attnVSconvStatic: return 27
+        case .attnVSconvProj: return 28
+        case .attnSconv: return 29
+        case .mlpSconv: return 30
+        case .mlpNorm: return 31
+        case .routerWeight: return 32
+        case .routerBias: return 33
+        case .expertW13: return 34
+        case .expertW13Scale: return 35
+        case .expertW13Amax: return 36
+        case .expertW13OuterScaleDenominator: return 37
+        case .expertW2: return 38
+        case .expertW2Scale: return 39
+        case .expertW2Amax: return 40
+        case .expertW2OuterScaleDenominator: return 41
+        case .controllerAttnDown: return 42
+        case .controllerAttnForget: return 43
+        case .controllerAttnGain: return 44
+        case .controllerKDown: return 45
+        case .controllerKForget: return 46
+        case .controllerKGain: return 47
+        case .controllerVDown: return 48
+        case .controllerVForget: return 49
+        case .controllerVGain: return 50
+        case .controllerMlpDown: return 51
+        case .controllerMlpForget: return 52
+        case .controllerMlpGain: return 53
+        case .visionClassEmbedding: return 54
+        case .visionClsPositionEmbedding: return 55
+        case .visionPatchEmbedding: return 56
+        case .visionPositionEmbedding: return 57
+        case .visionNormPreWeight: return 58
+        case .visionNormPreBias: return 59
+        case .visionBlockLn1Weight: return 60
+        case .visionBlockLn1Bias: return 61
+        case .visionBlockLn2Weight: return 62
+        case .visionBlockLn2Bias: return 63
+        case .visionBlockScale1: return 64
+        case .visionBlockScale2: return 65
+        case .visionBlockQProjWeight: return 66
+        case .visionBlockQProjBias: return 67
+        case .visionBlockKProjWeight: return 68
+        case .visionBlockKProjBias: return 69
+        case .visionBlockVProjWeight: return 70
+        case .visionBlockVProjBias: return 71
+        case .visionBlockOutProjWeight: return 72
+        case .visionBlockOutProjBias: return 73
+        case .visionBlockFcWeight: return 74
+        case .visionBlockFcBias: return 75
+        case .visionBlockProjWeight: return 76
+        case .visionBlockProjBias: return 77
+        case .visionProjIn: return 78
+        case .visionProjOut: return 79
+        case .draftFuseWeight: return 80
+        case .draftInputNorm: return 81
+        case .draftPostAttentionNorm: return 82
+        case .draftDflareNorm: return 83
+        case .draftQProj: return 84
+        case .draftKProj: return 85
+        case .draftVProj: return 86
+        case .draftOProj: return 87
+        case .draftQNorm: return 88
+        case .draftKNorm: return 89
+        case .draftKProjContext: return 90
+        case .draftVProjContext: return 91
+        case .draftKNormContext: return 92
+        case .draftGateProj: return 93
+        case .draftUpProj: return 94
+        case .draftDownProj: return 95
+        case .draftMarkovDflareNorm: return 96
+        case .draftMarkovHiddenOutWeight: return 97
+        case .draftMarkovHiddenOutBias: return 98
+        case .draftMarkovW1: return 99
+        case .draftMarkovRnnProjWeight: return 100
+        case .draftMarkovRnnProjBias: return 101
+        case .draftMaskEmbed: return 102
+        case .draftFinalNorm: return 103
+        }
+    }
 
     public var isExpertBank: Bool {
         switch self {
@@ -347,6 +477,28 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
 
     private let index: [String: Inkling2TensorSlot]
 
+    /// The same index, packed: an `Int32` slot index per (scope, role, layer),
+    /// or -1.
+    ///
+    /// A position's encode looks a tensor up 2,086 times and the string key is
+    /// what it costs: measured at `-O` on this machine a
+    /// `"\(scope)|\(role)|\(layer)"` interpolated key hashes at 91.5 ns
+    /// against 0.9 ns for two jump-table ordinals and one array. The layers are
+    /// packed as `layer + 1` so a layerless tensor (the embedding, the head)
+    /// shares the table with layer 0 instead of needing a second one.
+    private let slotTable: [Int32]
+    /// `Inkling2TensorRole.allCases.count`, the role axis of the table.
+    private let roleCount: Int
+    /// The layer axis: the deepest layer any slot names, plus one for layerless.
+    private let layerStride: Int
+
+    /// Whether `lookup` takes the packed table.
+    ///
+    /// On since slice 61; off is the string-keyed arm the flat table is measured
+    /// against (`testWhatTheCatalogTableAndTheBankHeaderAreWorthToAPosition`),
+    /// never a production setting.
+    nonisolated(unsafe) public static var usesSlotTable = true
+
     /// Builds the catalog from every tensor in the main file and, when it is
     /// supplied, the DSpark sidecar. `layerCount` is the text tower's physical
     /// layer count; the vision block count is taken from the tensors themselves.
@@ -402,6 +554,32 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
         self.duplicateRoles = duplicates
         self.outOfRangeLayers = outOfRange
         self.index = byKey
+
+        let roles = Inkling2TensorRole.allCases.count
+        let scopes = Inkling2TensorScope.allScopes.count
+        // A layerless slot sits at code 0 and layer L at L + 1. The table is
+        // sized by the deepest layer any slot NAMES, so a lookup for a layer
+        // past the checkpoint's own is a miss rather than an out-of-bounds.
+        let deepest = collected.compactMap(\.layer).max() ?? -1
+        let layers = deepest + 2
+        var table = [Int32](repeating: -1, count: scopes * roles * layers)
+        // First occurrence wins, exactly as the string index above does: a
+        // duplicate slot is collected (so a diagnostic can name both) but is not
+        // what a lookup answers.
+        var firstIndex: [String: Int32] = [:]
+        for (index, slot) in collected.enumerated() where firstIndex[slot.key] == nil {
+            firstIndex[slot.key] = Int32(index)
+        }
+        for slot in collected {
+            guard let index = firstIndex[slot.key], index >= 0 else { continue }
+            let code = (slot.layer.map { $0 + 1 }) ?? 0
+            guard code >= 0, code < layers else { continue }
+            let packed = (slot.scope.ordinal * roles + slot.role.ordinal) * layers + code
+            if table[packed] < 0 { table[packed] = index }
+        }
+        self.slotTable = table
+        self.roleCount = roles
+        self.layerStride = layers
     }
 
     /// Reassembles the fused expert banks the Rust summary reports split.
@@ -505,13 +683,34 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
         return ref
     }
 
-    /// The string-keyed lookup itself. One call rather than a closure in
-    /// `tensor`, because the key it builds is what the census is pricing.
+    /// The lookup itself. One call rather than a closure in `tensor`, because
+    /// the key it builds is what the census is pricing.
+    ///
+    /// The packed path builds no string at all: two ordinals (both jump tables)
+    /// and one array read, which is what took this from 0.26 ms of a position's
+    /// 1.8 ms of encode to 0.002. The string arm stays for the packed table's own
+    /// A/B and as the definition the packed table is pinned against.
     @inline(__always)
     func lookup(
         _ role: Inkling2TensorRole, scope: Inkling2TensorScope?, layer: Int?
     ) -> Inkling2TensorRef? {
-        index[Self.key(role, scope: scope ?? Self.defaultScope(role), layer: layer)]?.ref
+        let resolved = scope ?? Self.defaultScope(role)
+        guard Self.usesSlotTable else {
+            return index[Self.key(role, scope: resolved, layer: layer)]?.ref
+        }
+        // `layer < 0` is a miss, not the layerless slot: the string path
+        // answered `"…|-1"` and nothing else, and a caller that computed a
+        // negative layer must not be handed the embedding.
+        let code: Int
+        if let layer {
+            guard layer >= 0 else { return nil }
+            code = layer + 1
+        } else {
+            code = 0
+        }
+        guard code < layerStride else { return nil }
+        let slot = slotTable[(resolved.ordinal * roleCount + role.ordinal) * layerStride + code]
+        return slot < 0 ? nil : slots[Int(slot)].ref
     }
 
     /// Which scope a role lives in when the caller does not say. Vision and
