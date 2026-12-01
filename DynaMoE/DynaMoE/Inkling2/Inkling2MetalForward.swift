@@ -1134,6 +1134,23 @@ nonisolated public final class Inkling2MetalForward {
     /// than only from a test fixture.
     public var fourRowAttentionPasses = true
 
+    /// Re-associates the relative bias's `dRel`-term dot across the warp
+    /// (slice 60), instead of every lane computing the same sequential chain.
+    ///
+    /// Slice 54 left this as a row's longest serial piece: the quad pass
+    /// interleaves four 16-term chains, so a lane issues 64 dependent FMAs and
+    /// 64 bank loads for four values a warp only needs once. The lane form gives
+    /// lane `l` term `l`, multiplies one term a lane, and folds the warp with a
+    /// single `simd_sum` per row -- the same dot product in a tree order, so the
+    /// answer is a rounding-class apart from the sequential form rather than its
+    /// bits, and the visit parity bar is what holds it (slice 54's own note: a
+    /// re-association needs its own arm, not a bit-equality assertion).
+    ///
+    /// On in production, and only on the quad kernel: the single-row split is
+    /// the arm the four-row pass is measured against, and a one-row kernel's
+    /// chain is not this slice's subject.
+    public var lanesAttentionBias = true
+
     /// Counts the compute dispatches this graph issues, and a seam that repeats
     /// one trivial dispatch inside a visit's own buffer (slice 55).
     ///
@@ -1221,11 +1238,16 @@ nonisolated public final class Inkling2MetalForward {
     public var fusesMixtureRoutes = true
 
     /// Which kernel a float32 visit's split pass runs. A pure function of the
-    /// two seams so that a test can name the shipped choice and check that every
-    /// name it can return is a pipeline this graph builds at load.
-    nonisolated public static func floatSplitKernelName(grouped: Bool, fourRow: Bool) -> String {
+    /// three seams so that a test can name the shipped choice and check that
+    /// every name it can return is a pipeline this graph builds at load.
+    nonisolated public static func floatSplitKernelName(
+        grouped: Bool, fourRow: Bool, laneBias: Bool
+    ) -> String {
         if grouped { return "inkling_attention_split_group_f32" }
-        return fourRow ? "inkling_attention_split_quad_f32" : "inkling_attention_split_f32"
+        guard fourRow else { return "inkling_attention_split_f32" }
+        return laneBias
+            ? "inkling_attention_split_quad_lanes_f32"
+            : "inkling_attention_split_quad_f32"
     }
 
     /// Rings a device visit appends its rows into: one pair of `.storageModeShared`
@@ -1485,6 +1507,7 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_attention_int8_f32",
         "inkling_attention_split_f32",
         "inkling_attention_split_quad_f32",
+        "inkling_attention_split_quad_lanes_f32",
         "inkling_attention_split_group_f32",
         "inkling_attention_split_int8_f32",
         "inkling_attention_split_combine_f32",
@@ -3177,7 +3200,8 @@ nonisolated public final class Inkling2MetalForward {
             encoder.setComputePipelineState(
                 try pipeline(
                     Inkling2MetalForward.floatSplitKernelName(
-                        grouped: grouped, fourRow: fourRowAttentionPasses
+                        grouped: grouped, fourRow: fourRowAttentionPasses,
+                        laneBias: lanesAttentionBias
                     )
                 )
             )
