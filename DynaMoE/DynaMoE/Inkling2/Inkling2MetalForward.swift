@@ -112,6 +112,18 @@ nonisolated public final class Inkling2DeviceWeights {
     /// scales), never for a stage the port exists to move -- those read the
     /// stored bytes directly.
     public func hostMatrix(_ role: Inkling2TensorRole, layer: Int? = nil) throws -> [Float] {
+        guard Inkling2EncodeCensus.isEnabled else { return try cachedMatrix(role, layer: layer) }
+        let began = Inkling2EncodeCensus.began()
+        let matrix = try cachedMatrix(role, layer: layer)
+        Inkling2EncodeCensus.finished(.hostMatrices, since: began)
+        return matrix
+    }
+
+    /// The locked cache `hostMatrix` bills. Split out so the census can time the
+    /// lock and the key it hashes without a closure in the measured path.
+    private func cachedMatrix(
+        _ role: Inkling2TensorRole, layer: Int?
+    ) throws -> [Float] {
         let key = "\(role.rawValue)|\(layer.map(String.init) ?? "-")"
         cacheLock.lock()
         if let cached = matrixCache[key] {
@@ -156,6 +168,20 @@ nonisolated public final class Inkling2DeviceWeights {
     /// published dtypes exactly as the host source infers it -- a bank read as
     /// the wrong layout dequantizes to plausible numbers, not to a crash.
     public func expertBank(
+        _ role: Inkling2TensorRole, layer: Int, expert: Int
+    ) throws -> ExpertBank {
+        guard Inkling2EncodeCensus.isEnabled else {
+            return try resolvedBank(role, layer: layer, expert: expert)
+        }
+        let began = Inkling2EncodeCensus.began()
+        let bank = try resolvedBank(role, layer: layer, expert: expert)
+        Inkling2EncodeCensus.finished(.expertBanks, since: began)
+        return bank
+    }
+
+    /// The resolve `expertBank` bills: four catalog lookups, the layout
+    /// inference and the cached amax/denominator pair, per call.
+    private func resolvedBank(
         _ role: Inkling2TensorRole, layer: Int, expert: Int
     ) throws -> ExpertBank {
         let scaleRole: Inkling2TensorRole = role == .expertW13 ? .expertW13Scale : .expertW2Scale
@@ -378,9 +404,11 @@ nonisolated public final class Inkling2DeviceWorkspace {
     /// reading one-byte rows as floats is a wrong number, not an error the GPU
     /// would report.
     public let stagedStorage: Inkling2KVStorage
-    /// The attention stage's remaining inputs, all small host-computed vectors
-    /// or weights staged once per visit: the three projection inputs, the
-    /// post-clip relative states, the sink logits and the relative bank.
+    /// The attention stage's remaining inputs, all small host-computed vectors:
+    /// the three projection inputs, the post-clip relative states and the sink
+    /// logits. `bank` keeps a buffer for the relative-bank staging a caller does
+    /// itself; the graph binds a per-layer cached copy instead (slice 59), so a
+    /// position stops re-copying the same checkpoint constants on every visit.
     public let queryInput: MTLBuffer
     public let keyInput: MTLBuffer
     public let valueInput: MTLBuffer
@@ -699,6 +727,37 @@ nonisolated public final class Inkling2ScalarArena {
     /// cleared. The same lifetime rule as `make`: a buffer the GPU reads must
     /// outlive the commit.
     public func make<Element>(staging values: [Element]) -> MTLBuffer? {
+        guard Inkling2EncodeCensus.isEnabled else { return staged(values) }
+        let began = Inkling2EncodeCensus.began()
+        let buffer = staged(values)
+        Inkling2EncodeCensus.finished(
+            .stagedArrays, since: began,
+            bytes: buffer == nil ? 0 : values.count * MemoryLayout<Element>.stride
+        )
+        return buffer
+    }
+
+    /// A buffer from the pool, rewritten with `values`, when one of that exact
+    /// length is free. An EMPTY staging never takes one: the pool's copy holds
+    /// the previous tenant's bytes, and a reader that trusts "zeroed" must not
+    /// meet them.
+    private func reuse<Element>(_ values: [Element]) -> MTLBuffer? {
+        guard let stagingPool, !values.isEmpty else { return nil }
+        let length = values.count * MemoryLayout<Element>.stride
+        guard let buffer = stagingPool.take(length: length) else { return nil }
+        values.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            buffer.contents().copyMemory(from: base, byteCount: raw.count)
+        }
+        buffers.append(buffer)
+        return buffer
+    }
+
+    /// The allocation and copy `make(staging:)` bills: the shape is one call so
+    /// the census can time it without a closure in the path it measures.
+    private func staged<Element>(_ values: [Element]) -> MTLBuffer? {
+        if let reused = reuse(values) { return reused }
+        if let stagingPool { stagingPool.allocations += 1 }
         // A zero-length `makeBuffer(bytes:)` is not allowed, and an empty
         // history reads no row, so one zeroed element is a safe stand-in. It is
         // allocated zeroed rather than `unsafeBitCast(0, to: Element.self)`,
@@ -750,8 +809,92 @@ nonisolated public final class Inkling2ScalarArena {
     /// instead would be comparing two builds.
     public var allocatesForScalars = false
 
-    /// Drops the retained buffers: call once the command buffer has completed.
-    public func clear() { buffers.removeAll() }
+    /// An executor-owned pool that `clear` hands finished staging buffers back
+    /// to and `make(staging:)` takes them from. Nil for an arena that was
+    /// constructed directly (every test, and the A/B's alloc-per-call arm).
+    var stagingPool: Inkling2StagingPool?
+
+    /// Releases the retained buffers: call once the command buffer has
+    /// completed. With a pool they become reusable instead of garbage, which is
+    /// the point -- a position stages hundreds of these a token.
+    public func clear() {
+        if let stagingPool {
+            for buffer in buffers { stagingPool.give(buffer) }
+        }
+        buffers.removeAll(keepingCapacity: true)
+    }
+}
+
+/// The weight-derived staging buffers one executor binds, one per role and
+/// layer.
+///
+/// The contract is the defect's opposite: `make` runs exactly once per
+/// (role, layer) however many visits ask, and a THROW is not cached, so a load
+/// that could not stage a layer retries rather than binding a buffer that was
+/// never built. Nothing invalidates the entries: only the checkpoint's weights
+/// decide them, and an executor is built per checkpoint.
+nonisolated final class Inkling2StagedConstantStore {
+    struct Key: Hashable {
+        let role: Inkling2TensorRole
+        let layer: Int
+    }
+
+    private var buffers: [Key: MTLBuffer] = [:]
+    /// Buffers built. Instrumentation, and the number a test asserts does not
+    /// move on a repeated ask.
+    private(set) var makes = 0
+
+    func buffer(
+        _ role: Inkling2TensorRole, layer: Int, make: () throws -> MTLBuffer
+    ) rethrows -> MTLBuffer {
+        let key = Key(role: role, layer: layer)
+        if let cached = buffers[key] { return cached }
+        let made = try make()
+        buffers[key] = made
+        makes += 1
+        return made
+    }
+
+    func reset() {
+        buffers.removeAll()
+        makes = 0
+    }
+}
+
+/// The staging buffers a position's encode has finished with, by length.
+///
+/// `Inkling2ScalarArena.make(staging:)` allocated a fresh `MTLBuffer` for every
+/// host array a dispatch reads, and the shipped schedule stages 336 of them a
+/// position (slice 59's census): 2.17 ms of a 4.20 ms encode, and most of that
+/// is the ALLOCATION rather than the copy. A buffer comes back here only from
+/// `Inkling2ScalarArena.clear()`, which every production path calls after the
+/// segment's `waitUntilCompleted`, so a handed-out buffer is one the GPU has
+/// finished with. An arena without a pool -- every test that builds its own,
+/// and the A/B arm -- allocates exactly as before.
+nonisolated final class Inkling2StagingPool {
+    private var free: [Int: [MTLBuffer]] = [:]
+
+    /// Buffers handed out again instead of allocated, and buffers allocated
+    /// because the pool had none of that length. Instrumentation only.
+    var reuses = 0
+    var allocations = 0
+
+    func take(length: Int) -> MTLBuffer? {
+        guard var available = free[length], let buffer = available.popLast() else { return nil }
+        free[length] = available
+        reuses += 1
+        return buffer
+    }
+
+    func give(_ buffer: MTLBuffer) {
+        free[buffer.length, default: []].append(buffer)
+    }
+
+    func reset() {
+        free.removeAll()
+        reuses = 0
+        allocations = 0
+    }
 }
 
 /// The Metal buffers one visit's FP32 KV ring lives in.
@@ -843,8 +986,21 @@ nonisolated public final class Inkling2MetalForward {
     func scalarArena() -> Inkling2ScalarArena {
         let arena = Inkling2ScalarArena(device: device)
         arena.allocatesForScalars = bindsScalarsThroughBuffers
+        arena.stagingPool = reusesStagingBuffers ? stagingPool : nil
         return arena
     }
+
+    /// The staging buffers this executor's arenas hand back and forth instead
+    /// of allocating (slice 59). A position stages 336 arrays a token, so the
+    /// pool is the difference between 336 allocations and the number of
+    /// distinct lengths one segment holds.
+    let stagingPool = Inkling2StagingPool()
+
+    /// Whether the executor's arenas recycle staging buffers (the shipped form)
+    /// or allocate one per call (the pre-slice-59 form, and the other arm of
+    /// the same paired probe). It is the factory that decides, so no arena a
+    /// caller builds itself ever changes behavior.
+    public var reusesStagingBuffers = true
 
     /// Copies each visit's FP32 KV ring into the workspace's staging buffers
     /// before the attention reads it, the way every visit did before slice 44.
@@ -1129,6 +1285,45 @@ nonisolated public final class Inkling2MetalForward {
     /// would alias two experts onto one slot, which is why
     /// `Inkling2ArenaCapacity` floors it there.
     public private(set) var expertArenas: [Inkling2InstalledExpertArena] = []
+
+    /// The weight-derived staging buffers (slice 59), one per role and layer.
+    let stagedConstants = Inkling2StagedConstantStore()
+
+    /// Whether a weight-derived array is staged once and bound from its own
+    /// buffer afterwards (slice 59, the shipped form) or re-staged into a fresh
+    /// arena buffer on every visit (the pre-slice-59 form, and the arm a paired
+    /// probe measures against it in one process).
+    public var cachesStagedConstants = true
+
+    /// One weight-derived array as a dispatch reads it.
+    ///
+    /// The relative bank and the four convolution taps are constants of the
+    /// checkpoint. Every visit used to copy them into a fresh `MTLBuffer` --
+    /// 240 allocations and 8.06 MB a position, 2.17 ms of the 4.20 ms encode --
+    /// because one shared workspace buffer would be overwritten by the next
+    /// visit before the GPU read it. The answer is one buffer per LAYER.
+    func stagedConstant(
+        _ role: Inkling2TensorRole, layer: Int, label: String, arena: Inkling2ScalarArena
+    ) throws -> MTLBuffer {
+        guard cachesStagedConstants else {
+            let values = try hostMatrix(role, layer: layer)
+            guard let buffer = arena.make(staging: values) else {
+                throw Inkling2ForwardError.unsupported("could not stage \(label)")
+            }
+            return buffer
+        }
+        return try stagedConstants.buffer(role, layer: layer) {
+            let values = try hostMatrix(role, layer: layer)
+            guard !values.isEmpty, let buffer = values.withUnsafeBytes({ raw in
+                device.makeBuffer(
+                    bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared
+                )
+            }) else {
+                throw Inkling2ForwardError.unsupported("could not stage \(label)")
+            }
+            return buffer
+        }
+    }
 
     /// Per-layer route tables (slice 48), keyed by layer and tagged with the
     /// arena capacity they were built against so a re-install rebuilds them: the
@@ -2097,7 +2292,11 @@ nonisolated public final class Inkling2MetalForward {
         case 2: tapsRole = .attnSconv
         default: tapsRole = .mlpSconv
         }
-        let taps = try hostMatrix(tapsRole, layer: layer)
+        // The static taps are constants of the checkpoint: staged once per
+        // (role, layer) and bound from the same buffer on every visit after.
+        let tapsBuffer = try stagedConstant(
+            tapsRole, layer: layer, label: "the convolution taps", arena: arena
+        )
         // The dynamic taps come from a projection of the SAME input the K/V
         // projection read, one `kernel`-wide vector per KV head.
         var dynamicTaps: [Float] = []
@@ -2125,13 +2324,6 @@ nonisolated public final class Inkling2MetalForward {
             )
             let projected = try host.linear(projection, dynamicInput, rows: (valuesCount / headDim) * kernelSize)
             dynamicTaps = projected
-        }
-        // Staged through the ARENA, which owns every buffer a dispatch reads
-        // until after the wait: a local buffer is freed when this function
-        // returns, and the GPU may not have run the dispatch yet -- a
-        // use-after-free it reports as an address fault.
-        guard let tapsBuffer = arena.make(staging: taps) else {
-            throw Inkling2ForwardError.unsupported("could not stage the convolution taps")
         }
         let historyRows: Int
         let historyBuffer: MTLBuffer
@@ -2579,8 +2771,9 @@ nonisolated public final class Inkling2MetalForward {
                     "the reserved KV row has no Metal ring to write it into"
                 )
             }
-            let bankValues = try hostMatrix(.attnRelLogitsProj, layer: layer)
-            bankBuffer = try stagedBank(bankValues, shared: sharedArena != nil, workspace: workspace, arena: arena)
+            bankBuffer = try stagedConstant(
+                .attnRelLogitsProj, layer: layer, label: "the relative bank", arena: arena
+            )
             bill(.stateStaging)
             let rowBytes = kvHeads * headDim * MemoryLayout<Float>.stride
             guard let blit = commandBuffer.makeBlitCommandEncoder() else {
@@ -2642,8 +2835,9 @@ nonisolated public final class Inkling2MetalForward {
                 skip()
                 sinkBuffer = try staging(workspace.sinkLogits, sink)
             }
-            let bankValues = try hostMatrix(.attnRelLogitsProj, layer: layer)
-            bankBuffer = try stagedBank(bankValues, shared: sharedArena != nil, workspace: workspace, arena: arena)
+            bankBuffer = try stagedConstant(
+                .attnRelLogitsProj, layer: layer, label: "the relative bank", arena: arena
+            )
             bill(.stateStaging)
 
             // The KV rows this position attends over. A device ring is already
@@ -3186,21 +3380,6 @@ nonisolated public final class Inkling2MetalForward {
         }
     }
 
-    /// The relative bank, staged where the caller's concurrency allows: the
-    /// workspace buffer in the per-visit path, an arena copy when a position
-    /// loop will encode 48 visits into one command buffer (the bank differs by
-    /// layer, so one buffer would overwrite the previous visit's).
-    func stagedBank(
-        _ values: [Float], shared: Bool,
-        workspace: Inkling2DeviceWorkspace, arena: Inkling2ScalarArena
-    ) throws -> MTLBuffer {
-        guard shared else { return try staging(workspace.bank, values) }
-        guard let copy = arena.make(staging: values) else {
-            throw Inkling2ForwardError.unsupported("could not stage the relative bank")
-        }
-        return copy
-    }
-
     /// Encodes one position's visits into ONE command buffer, with the
     /// cross-visit state on the device.
     ///
@@ -3546,9 +3725,18 @@ nonisolated public final class Inkling2MetalForward {
         }
 
         // 2. The block-attention read: the stack's rows plus the residual.
-        let mlpQueryBuffer = try staged(
-            hostMatrix(.attnResMlpQuery, layer: layer), workspace.mlpQuery
-        )
+        //
+        // The read's query is a constant of the checkpoint, so it takes the same
+        // cache the relative bank and the taps do: the position loop used to
+        // stage it into a fresh arena buffer on every visit (slice 59's census
+        // found it as the last per-visit staging of a WEIGHT, 48 a position).
+        // The per-visit path keeps its workspace buffer, which is one memcpy
+        // into a buffer the visit already owns and no allocation at all.
+        let mlpQueryBuffer = stagesPrivately
+            ? try stagedConstant(
+                .attnResMlpQuery, layer: layer, label: "the MLP read's query", arena: arena
+            )
+            : try staging(workspace.mlpQuery, hostMatrix(.attnResMlpQuery, layer: layer))
         if let deviceInputs {
             guard deviceInputs.stackRows <= workspace.mlpStackRows else {
                 throw Inkling2ForwardError.shapeMismatch(

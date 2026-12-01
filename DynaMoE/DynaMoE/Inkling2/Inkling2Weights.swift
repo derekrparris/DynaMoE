@@ -496,6 +496,21 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
         scope: Inkling2TensorScope? = nil,
         layer: Int? = nil
     ) -> Inkling2TensorRef? {
+        guard Inkling2EncodeCensus.isEnabled else {
+            return lookup(role, scope: scope, layer: layer)
+        }
+        let began = Inkling2EncodeCensus.began()
+        let ref = lookup(role, scope: scope, layer: layer)
+        Inkling2EncodeCensus.finished(.catalogLookups, since: began)
+        return ref
+    }
+
+    /// The string-keyed lookup itself. One call rather than a closure in
+    /// `tensor`, because the key it builds is what the census is pricing.
+    @inline(__always)
+    func lookup(
+        _ role: Inkling2TensorRole, scope: Inkling2TensorScope?, layer: Int?
+    ) -> Inkling2TensorRef? {
         index[Self.key(role, scope: scope ?? Self.defaultScope(role), layer: layer)]?.ref
     }
 

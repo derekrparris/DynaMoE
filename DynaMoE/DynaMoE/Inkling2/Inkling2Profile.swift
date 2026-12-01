@@ -495,3 +495,104 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         return line
     }
 }
+
+// MARK: - The host encode's own census
+
+/// The pieces a POSITION'S ENCODE is made of.
+///
+/// The position loop bills one `encode` per segment (slice 49), and that is the
+/// host time between opening a command buffer and committing it: 4.29-4.65 ms of
+/// a 33.15-33.64 ms position when slice 58 re-cut the budget. One number cannot
+/// say whether it is the staging copies, the catalog lookups, or the dispatch
+/// encoding itself, and each of the three is a different fix -- so this census
+/// times the leaves that can be named and leaves the remainder derivable.
+///
+/// Off in every production path: the leaves branch on `isEnabled`, so the cost
+/// when off is one bool.
+nonisolated public enum Inkling2EncodeSection: String, Sendable, CaseIterable {
+    /// Host arrays copied into a freshly allocated `MTLBuffer`
+    /// (`Inkling2ScalarArena.make(staging:)`): the relative bank, the four
+    /// convolution taps, the MLP read's query and the cross-pass messages.
+    case stagedArrays
+    /// `Inkling2WeightCatalog.tensor`: a string key interpolated and hashed on
+    /// every lookup.
+    case catalogLookups
+    /// `Inkling2DeviceWeights.hostMatrix`: a locked cache hit, or a decode on
+    /// the miss.
+    case hostMatrices
+    /// `Inkling2DeviceWeights.expertBank`: four catalog lookups, a layout
+    /// inference and, for NVFP4, two cached matrices per call.
+    case expertBanks
+}
+
+/// Accumulates `Inkling2EncodeSection` bills over one walk.
+///
+/// A shared instance rather than a threaded value, for the same reason
+/// `Inkling2VisitProfile` is a class: the leaves that bill are static helpers
+/// and a weight source with no path back to the caller's profile. This port is
+/// single-flight, so the unchecked conformance is the executor's own.
+nonisolated public final class Inkling2EncodeCensus: @unchecked Sendable {
+    public struct Entry: Sendable, Equatable {
+        public var calls = 0
+        public var nanoseconds: UInt64 = 0
+        public var bytes = 0
+    }
+
+    public static let shared = Inkling2EncodeCensus()
+
+    /// Whether the leaves bill. The probe arms it around the positions it
+    /// measures and disarms it afterwards.
+    nonisolated(unsafe) public static var isEnabled = false
+
+    public private(set) var entries: [Inkling2EncodeSection: Entry] = [:]
+
+    public init() {}
+
+    public func reset() { entries.removeAll(keepingCapacity: true) }
+
+    public func record(_ section: Inkling2EncodeSection, nanoseconds: UInt64, bytes: Int = 0) {
+        var entry = entries[section] ?? Entry()
+        entry.calls += 1
+        entry.nanoseconds += nanoseconds
+        entry.bytes += bytes
+        entries[section] = entry
+    }
+
+    /// Times one leaf into `section`. A leaf writes its own opening and closing
+    /// stamp rather than passing a closure, because these are the hottest host
+    /// paths in the encode and a closure would show up in the number it bills.
+    @inline(__always)
+    public static func began() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds
+    }
+
+    @inline(__always)
+    public static func finished(
+        _ section: Inkling2EncodeSection, since began: UInt64, bytes: Int = 0
+    ) {
+        shared.record(
+            section,
+            nanoseconds: DispatchTime.now().uptimeNanoseconds - began,
+            bytes: bytes
+        )
+    }
+
+    /// The table, per position: every section's share of the encode it was
+    /// billed inside. `positions` is the caller's, because the census counts
+    /// calls and the caller knows how many positions produced them.
+    public func describe(label: String, positions: Int) -> String {
+        let count = Double(max(1, positions))
+        var parts: [String] = []
+        for section in Inkling2EncodeSection.allCases {
+            guard let entry = entries[section] else { continue }
+            parts.append(String(
+                format: "%@ %.3f ms (%.1f calls, %.2f MB)",
+                section.rawValue,
+                Double(entry.nanoseconds) / count / 1_000_000,
+                Double(entry.calls) / count,
+                Double(entry.bytes) / count / 1_048_576
+            ))
+        }
+        return "inkling2 encode census [\(label)] per position: " + parts.joined(separator: " | ")
+    }
+}

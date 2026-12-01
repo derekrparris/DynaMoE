@@ -843,10 +843,10 @@ public final class CompletionEngine: @unchecked Sendable {
                             stagedPositions: contextLength, storage: inklingStorage
                         )
                         // The dense projections in weight-only FP8 (slice 57,
-                        // re-cut in slice 58): 2.30-2.68 ms of the SHIPPED
-                        // one-commit schedule (6.4-7.5% of a 35.9 ms position,
-                        // measured on the journal's 1,032-position walk), and
-                        // 2.02-2.09 ms of the per-visit form. The store is
+                        // re-cut in slice 58 and again in slice 59): 2.11 ms of
+                        // the SHIPPED one-commit schedule (6.7% of a 29.6 ms
+                        // position, measured on the journal's 1,032-position
+                        // walk), and 2.25 ms of the per-visit form. The store is
                         // built only when the measurement seam is off AND this
                         // machine can hold it beside the plan's own claims: it
                         // is memory the model does not need in order to run at
