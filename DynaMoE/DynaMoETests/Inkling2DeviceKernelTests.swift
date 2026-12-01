@@ -2987,6 +2987,486 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         )
     }
 
+    // MARK: A prefill, which is still a walk
+
+    /// Slice 64: what the FIRST token of a prompt costs, in the form a turn runs.
+    ///
+    /// The console budget is a DECODED position (28.28-28.38 ms) and a prefill
+    /// has never been measured in the shipped form. `forwardBlockPositions`
+    /// takes its `positionRunner` branch whenever a device half is installed, so
+    /// a chunk of eight is eight single-position schedules in a row: slice 50's
+    /// `wantsLogits` saves the seven unread heads and nothing else. This case
+    /// measures that claim rather than reading it -- the position runner is
+    /// COUNTED, so a prefill that ever batches fails here -- and prices the two
+    /// regimes a prompt spans: eight positions from a reset (attention over one
+    /// to eight rows) and eight past the published window (attention over
+    /// 1,024), which is what most of a real prompt costs.
+    func testWhereAPrefillsFirstTokenCostsOnThePublishedCheckpoint() throws {
+        let marker = "/tmp/dynamoe_inkling2_prefill_price"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the prefill's first token)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "A prefill is still a walk until a block of positions shares one weight read."
+        ).map { Int($0) }
+        let window = config.slidingWindowSize
+        XCTAssertEqual(window, 1_024)
+        let positions = window + 16
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+        }
+        _ = try inkling2InstallExpertArenas(
+            executor: executor, weights: deviceWeights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        let store = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        executor.quantizedProjections = store
+        // The shipped form: a whole-set arena is what lets one position run its
+        // whole schedule in ONE command buffer, and the turn only installs the
+        // position runner when this answers true.
+        XCTAssertTrue(
+            try executor.canRunPositionSchedule(),
+            "the shipped prefill form needs the whole-set arena"
+        )
+
+        var positionCalls = 0
+        var positionMilliseconds: [Double] = []
+        var profilePositions = false
+        forward.positionRunner = { position, embedding in
+            let began = DispatchTime.now().uptimeNanoseconds
+            let result = try executor.runPosition(
+                embedding, position: position, workspace: workspace,
+                profile: profilePositions ? executor.visitProfile : nil
+            )
+            positionMilliseconds.append(
+                Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6
+            )
+            positionCalls += 1
+            return result
+        }
+        var headCalls = 0
+        forward.headRunner = { hidden in
+            headCalls += 1
+            return try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        // One discarded position warms the clock and the caches: a first pass on
+        // an idle GPU reads several times slow (slice 62's trap).
+        _ = try forward.forwardToken(token: UInt32(ids[0]), position: 0)
+
+        // Arm one: eight positions from a reset.
+        forward.reset()
+        positionCalls = 0
+        headCalls = 0
+        positionMilliseconds.removeAll()
+        let shortLogits = try forward.forwardPrefillRecording(
+            tokenIds: Array(ids[0..<8]), startingAt: 0
+        )
+        let shortMilliseconds = positionMilliseconds
+        XCTAssertEqual(positionCalls, 8, "a prefill chunk is one schedule per position, not a block")
+        XCTAssertEqual(headCalls, 1, "the prefill form asks only the last position for logits")
+        XCTAssertEqual(shortLogits.count, config.unpaddedVocabSize)
+        XCTAssertTrue(shortLogits.allSatisfy { $0.isFinite })
+        let shortMean = shortMilliseconds.reduce(0, +) / Double(shortMilliseconds.count)
+        print(
+            "🔎 [inkling2 prefill] short: 8 positions in "
+                + String(format: "%.2f", shortMilliseconds.reduce(0, +)) + " ms = "
+                + String(format: "%.2f", shortMean) + " ms/position ("
+                + String(format: "%.2f", shortMilliseconds.first ?? 0) + " first, "
+                + String(format: "%.2f", shortMilliseconds.last ?? 0) + " eighth)"
+        )
+
+        // Arm two: the whole window in the turn's own chunk of eight. The chunk
+        // that LANDS on the window is profiled and the one after it is timed
+        // unprofiled -- the instrument's own records would otherwise be inside
+        // the wall it measures.
+        forward.reset()
+        positionCalls = 0
+        headCalls = 0
+        positionMilliseconds.removeAll()
+        let began = CFAbsoluteTimeGetCurrent()
+        var at = 0
+        while at < positions {
+            let end = min(at + 8, positions)
+            profilePositions = at == window
+            _ = try forward.forwardPrefillRecording(
+                tokenIds: Array(ids[at..<end]), startingAt: at
+            )
+            profilePositions = false
+            at = end
+        }
+        let seconds = CFAbsoluteTimeGetCurrent() - began
+        let atWindow = Array(positionMilliseconds.suffix(8))
+        XCTAssertEqual(positionCalls, positions, "every prompt position runs its own schedule")
+        XCTAssertEqual(headCalls, positions / 8)
+        XCTAssertTrue(atWindow.allSatisfy { $0 > 0 })
+        let mean = Double(seconds) * 1_000 / Double(positions)
+        let windowMean = atWindow.reduce(0, +) / Double(atWindow.count)
+        print(
+            "🔎 [inkling2 prefill] window: \(positions) positions in "
+                + String(format: "%.3f", seconds) + " s = "
+                + String(format: "%.2f", mean) + " ms/position; the eight at the "
+                + "window " + String(format: "%.2f", windowMean) + " ms/position"
+        )
+        print(
+            "🔎 [inkling2 prefill] the eight at the window: "
+                + atWindow.map { String(format: "%.2f", $0) }.joined(separator: " ")
+        )
+        let schedule = executor.visitProfile.timing(.positionSchedule)
+        let scheduleCount = Double(8)
+        print(
+            "🔎 [inkling2 prefill] schedule at the window: "
+                + String(format: "%.2f", Double(schedule.wallNanoseconds) / scheduleCount / 1e6)
+                + " ms/position = encode "
+                + String(format: "%.2f", Double(schedule.encodeNanoseconds) / scheduleCount / 1e6)
+                + " + drain "
+                + String(format: "%.2f", Double(schedule.drainNanoseconds) / scheduleCount / 1e6)
+                + " (device "
+                + String(format: "%.2f", Double(schedule.deviceNanoseconds) / scheduleCount / 1e6)
+                + ")"
+        )
+        print(
+            "🔎 [inkling2 prefill] the first token of a \(positions)-token prompt: "
+                + String(format: "%.2f", Double(seconds)) + " s, i.e. "
+                + String(format: "%.1f", Double(seconds) * 1_000 / Double(positions))
+                + " s per 1,000 prompt tokens"
+        )
+        // The head is one read per CHUNK and the chunk is eight, so a prefill of
+        // a thousand tokens pays the 922 MB table 130 times, not 1,040.
+        XCTAssertGreaterThan(seconds, 0)
+    }
+
+    // MARK: Sharing one projection's weight across a block
+
+    /// Slice 64: what sharing a projection's weight across eight positions is
+    /// worth, at the published shapes and in the precision the store ships.
+    ///
+    /// Slice 10 measured `bf16_gemv_rows8` against eight single-position
+    /// dispatches at 4.9-8.3x on this checkpoint's projection shapes, and the
+    /// walk has shipped the FP8 store since slice 57 -- whose kernel has a
+    /// positions axis but NO weight-stationary form: `positions: 8` dispatches
+    /// `rows * 8` threadgroups, one per (row, position), so it re-reads every
+    /// weight row eight times. This case prices the three forms that exist side
+    /// by side, each in ONE command buffer with a window long enough that the
+    /// clock is settled (slice 62's trap: a one-dispatch window measures the
+    /// clock, not the arm), and checks every batched output against the eight
+    /// single-position dispatches it replaces.
+    func testWhatSharingAProjectionsWeightWouldBeWorthToAPrefill() throws {
+        let marker = "/tmp/dynamoe_inkling2_projection_batch"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the projection's block forms)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: 8, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        executor.gemvFormOverride = nil
+        let store = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        print(
+            "🔎 [inkling2 batch] store: \(store.bytes / 1_048_576) MB in "
+                + String(format: "%.0f", store.seconds * 1_000) + " ms"
+        )
+
+        enum Arm: String, CaseIterable {
+            /// Eight dispatches of the store's per-position kernel: the walk.
+            case fp8Walk
+            /// The SAME kernel in one dispatch, one threadgroup per
+            /// (row, position) -- the form that re-reads the weight eight times.
+            case fp8Batched
+            /// The store's slot kernel: one threadgroup per row, eight
+            /// positions, the weight and its decode table paid once.
+            case fp8Slot
+            case bf16Walk
+            case bf16Slot
+            var fp8: Bool {
+                self == .fp8Walk || self == .fp8Batched || self == .fp8Slot
+            }
+            var batched: Bool { self == .fp8Slot || self == .bf16Slot }
+        }
+        struct Shape {
+            let role: Inkling2TensorRole
+            let rows: Int
+            let columns: Int
+        }
+        // The three largest of the six the store and the shard both carry.
+        let shapes = [
+            Shape(role: .attnWqDu, rows: 3_072, columns: 2_304),
+            Shape(role: .attnWoUd, rows: 2_304, columns: 3_072),
+            Shape(role: .attnWkDv, rows: 1_024, columns: 2_304),
+        ]
+        let blockPositions = 8
+
+        for shape in shapes {
+            let inputCount = blockPositions * shape.columns
+            let outputCount = blockPositions * shape.rows
+            let input = try XCTUnwrap(device.makeBuffer(
+                length: inputCount * MemoryLayout<Float>.stride,
+                options: .storageModeShared
+            ))
+            let output = try XCTUnwrap(device.makeBuffer(
+                length: outputCount * MemoryLayout<Float>.stride,
+                options: .storageModeShared
+            ))
+            // Both signs and a wide range, so a wrong row or a dropped block
+            // cannot cancel: the same fixture every kernel case in this class uses.
+            let inputPointer = input.contents().bindMemory(to: Float.self, capacity: inputCount)
+            for index in 0..<inputCount {
+                let mixed = (index &* 37 &+ 11) % 23
+                inputPointer[index] = Float(mixed - 11) / 7
+            }
+
+            /// One repeat of the arm's work over the SAME eight positions, and
+            /// the encode is inside the clock because a caller pays it.
+            func encode(_ arm: Arm, repeats: Int, into buffer: MTLBuffer) throws {
+                executor.quantizedProjections = arm.fp8 ? store : nil
+                guard let command = queue.makeCommandBuffer(),
+                      let encoder = command.makeComputeCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("no command buffer")
+                }
+                let arena = executor.scalarArena()
+                for _ in 0..<repeats {
+                    switch arm {
+                    case .fp8Batched:
+                        // The per-position kernel with the token axis, which is
+                        // what `positions: 8` meant before the slot form: a test
+                        // cannot reach it through `gemm` any more, and the A/B
+                        // needs both.
+                        guard let entry = store.entry(shape.role, layer: 0) else {
+                            throw Inkling2ForwardError.shapeMismatch(
+                                "the store has no \(shape.role.rawValue) entry"
+                            )
+                        }
+                        Inkling2MetalForward.encodeFP8Projection(
+                            encoder,
+                            pipeline: try executor.pipeline(Inkling2MetalForward.fp8ProjectionKernelName),
+                            store: store, weightOffset: entry.weightOffset,
+                            scaleOffset: entry.scaleOffset,
+                            input: input, inputOffset: 0,
+                            output: buffer, outputOffset: 0,
+                            rows: shape.rows, columns: shape.columns,
+                            positions: blockPositions, slotPositions: 1,
+                            lanes: Inkling2MetalForward.fp8ProjectionLanes, arena: arena
+                        )
+                    case .fp8Slot, .bf16Slot:
+                        try executor.gemm(
+                            encoder: encoder, role: shape.role, layer: 0,
+                            input: input, inputOffset: 0,
+                            output: buffer, outputOffset: 0,
+                            rows: shape.rows, columns: shape.columns,
+                            positions: blockPositions, arena: arena
+                        )
+                    case .fp8Walk, .bf16Walk:
+                        for position in 0..<blockPositions {
+                            try executor.gemm(
+                                encoder: encoder, role: shape.role, layer: 0,
+                                input: input,
+                                inputOffset: position * shape.columns * MemoryLayout<Float>.stride,
+                                output: buffer,
+                                outputOffset: position * shape.rows * MemoryLayout<Float>.stride,
+                                rows: shape.rows, columns: shape.columns,
+                                positions: 1, arena: arena
+                            )
+                        }
+                    }
+                }
+                encoder.endEncoding()
+                command.commit()
+                command.waitUntilCompleted()
+                if let error = command.error { throw error }
+                arena.clear()
+            }
+
+            func milliseconds(_ arm: Arm, repeats: Int) throws -> Double {
+                let began = DispatchTime.now().uptimeNanoseconds
+                try encode(arm, repeats: repeats, into: output)
+                return Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6
+            }
+
+            // A window long enough to settle the clock, and FIXED rather than
+            // calibrated: a calibration taken from one repeat measures the clock
+            // it is trying to avoid (two runs of this case asked for 27 and 78
+            // repeats off the same shapes and spread 26% against 9%). 256 sets is
+            // 2,048 dispatches in the walk arm and 256 in a batched one, i.e.
+            // 12-36 ms a window at these shapes.
+            let repeats = 256
+
+            // Round one is DISCARDED: a shape's first window is the one that
+            // catches the clock after the previous shape's arms, and two
+            // processes put the same shape 2.5x apart on it (slice 62's trap).
+            // Five measured rounds with the arm order rotated, and the median of
+            // them, is the number quoted.
+            var samples: [Arm: [Double]] = [:]
+            for round in 0..<6 {
+                let order: [Arm] = round % 2 == 0
+                    ? Arm.allCases : Array(Arm.allCases.reversed())
+                for arm in order {
+                    samples[arm, default: []].append(try milliseconds(arm, repeats: repeats))
+                }
+            }
+            func median(_ arm: Arm) -> Double {
+                let measured = Array((samples[arm] ?? []).dropFirst())
+                let sorted = measured.sorted()
+                return sorted.isEmpty ? 0 : sorted[sorted.count / 2] / Double(repeats)
+            }
+            let fp8WalkRounds = (samples[.fp8Walk] ?? []).map { $0 / Double(repeats) }
+            print(
+                "🔎 [inkling2 batch] \(shape.role.rawValue): the fp8 walk by round "
+                    + fp8WalkRounds.map { String(format: "%.3f", $0) }.joined(separator: " ")
+                    + " ms per eight-position set, \(repeats) repeats a window"
+            )
+
+            // Every batched form checked against the eight dispatches it
+            // replaces: the FP8 one must be the SAME kernel per (row, position)
+            // and therefore bit-identical, and the BF16 slot re-associates the
+            // four values of a block so it is held to a relative bar.
+            func runOnce(_ arm: Arm) throws -> [Float] {
+                try encode(arm, repeats: 1, into: output)
+                let count = outputCount
+                let pointer = output.contents().bindMemory(to: Float.self, capacity: count)
+                return Array(UnsafeBufferPointer(start: pointer, count: count))
+            }
+            let fp8Walk = try runOnce(.fp8Walk)
+            let fp8Batched = try runOnce(.fp8Batched)
+            let fp8Slot = try runOnce(.fp8Slot)
+            let bf16Walk = try runOnce(.bf16Walk)
+            let bf16Slot = try runOnce(.bf16Slot)
+            func worstRelative(_ lhs: [Float], _ rhs: [Float]) -> Double {
+                var worst = 0.0
+                var scale = 0.0
+                for index in lhs.indices {
+                    worst = Swift.max(worst, Double(abs(lhs[index] - rhs[index])))
+                    scale = Swift.max(scale, Double(abs(lhs[index])))
+                }
+                return scale > 0 ? worst / scale : worst
+            }
+            XCTAssertEqual(
+                fp8Batched, fp8Walk,
+                "the per-position kernel in one dispatch is the same arithmetic per position"
+            )
+            let fp8SlotDrift = worstRelative(fp8Slot, fp8Walk)
+            XCTAssertLessThan(
+                fp8SlotDrift, 1e-4,
+                "the FP8 slot form re-associates the block, so it is the walk's dot product "
+                    + "to rounding"
+            )
+            let slotDrift = worstRelative(bf16Slot, bf16Walk)
+            XCTAssertLessThan(slotDrift, 1e-4, "the BF16 slot form must be the walk's dot product")
+            let precisionDrift = worstRelative(fp8Walk, bf16Walk)
+            // 2.2-2.8e-2 on a fixture that spans +-11/7: an E4M3 row's block
+            // scale is chosen for the row's own amax, and slice 62 measured the
+            // same 2.83e-2 on the head's real values, so the bar is the form's
+            // rounding and not a claim about the model.
+            XCTAssertLessThan(precisionDrift, 5e-2, "the store's E4M3 rounding, at a 32x32 block")
+
+            let weightBytes = Double(shape.rows * shape.columns)
+            func rate(_ arm: Arm, bytes: Double) -> String {
+                let seconds = median(arm) / 1_000
+                let armBytes = arm.batched ? bytes : bytes * Double(blockPositions)
+                let gbs = seconds > 0 ? armBytes / seconds / 1e9 : 0
+                return String(format: "%.3f ms (%.0f GB/s)", median(arm), gbs)
+            }
+            print(
+                "🔎 [inkling2 batch] \(shape.role.rawValue) \(shape.rows)x\(shape.columns): "
+                    + "fp8 walk " + rate(.fp8Walk, bytes: weightBytes)
+                    + " | fp8 per-position:8 " + rate(.fp8Batched, bytes: weightBytes)
+                    + " | fp8 slot " + rate(.fp8Slot, bytes: weightBytes)
+                    + " | bf16 walk " + rate(.bf16Walk, bytes: weightBytes * 2)
+                    + " | bf16 slot " + rate(.bf16Slot, bytes: weightBytes * 2)
+            )
+            print(
+                "🔎 [inkling2 batch] \(shape.role.rawValue): the per-position batched dispatch "
+                    + String(format: "%.2fx", median(.fp8Walk) / Swift.max(1e-6, median(.fp8Batched)))
+                    + " the eight-position walk, the FP8 slot "
+                    + String(format: "%.2fx", median(.fp8Walk) / Swift.max(1e-6, median(.fp8Slot)))
+                    + ", the BF16 slot "
+                    + String(format: "%.2fx", median(.bf16Walk) / Swift.max(1e-6, median(.bf16Slot)))
+                    + "; fp8 slot drift " + String(format: "%.1e", fp8SlotDrift)
+                    + ", bf16 slot drift " + String(format: "%.1e", slotDrift)
+                    + ", fp8 rounding " + String(format: "%.1e", precisionDrift)
+            )
+            XCTAssertGreaterThan(median(.fp8Walk), 0)
+        }
+        XCTAssertTrue(store.bytes > 0)
+    }
+
     // MARK: The KV ring a device visit appends into
 
     /// Slice 44: a visit's FP32 rows are read where the host appended them.
@@ -12662,7 +13142,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 encoder, pipeline: pipeline, store: store,
                 weightOffset: entry.weightOffset, scaleOffset: entry.scaleOffset,
                 input: input, inputOffset: 0, output: output, outputOffset: 0,
-                rows: shape.rows, columns: shape.columns, positions: 1,
+                rows: shape.rows, columns: shape.columns, positions: 1, slotPositions: 1,
                 lanes: Inkling2MetalForward.fp8ProjectionLanes, arena: arena
             )
             encoder.endEncoding()
@@ -12836,7 +13316,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 encoder, pipeline: pipeline, store: store,
                 weightOffset: entry.weightOffset, scaleOffset: entry.scaleOffset,
                 input: input, inputOffset: 0, output: output, outputOffset: 0,
-                rows: dispatched, columns: columns, positions: 1,
+                rows: dispatched, columns: columns, positions: 1, slotPositions: 1,
                 lanes: Inkling2MetalForward.headFP8Lanes, arena: arena
             )
             encoder.endEncoding()
@@ -12880,6 +13360,173 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             previous = produced
         }
         withExtendedLifetime(matrix) {}
+    }
+
+    /// The slot form computes the per-position kernel's product, on the store's
+    /// own bytes, at eight positions (slice 64).
+    ///
+    /// It is a second kernel for the same dot product, so the reference is the
+    /// HOST rule over the store's bytes -- comparing it with the per-position
+    /// kernel would only prove two dispatches agree with each other. The
+    /// summation order deliberately differs (one accumulator per position
+    /// instead of two chains of sixteen), so the bar is relative.
+    ///
+    /// What makes it fail for a plausible bug rather than pass for a fixture:
+    /// the eight positions carry DIFFERENT activation rows (a kernel that read
+    /// position 0's row for every group passes a one-position case and fails
+    /// here), the weight rows differ one from the next, and one whole row block
+    /// is all zeros so the quantizer's zero scale byte is read as +0.0 rather
+    /// than as a huge exponent.
+    func testTheFP8SlotProjectionMatchesTheHostRuleAtEightPositions() throws {
+        let (device, library, queue) = try environment()
+        let shapes: [(name: String, rows: Int, columns: Int)] = [
+            ("blocks", 96, 96),
+            ("published", 1_024, 2_304),
+            ("oneblock", 32, 32),
+        ]
+
+        /// Values over 2^-7 ... 2^2 with both signs and a row-to-row pattern, so
+        /// no block's E8M0 scale is a rounded accident.
+        func fixture(_ count: Int, seed: Int) -> [Float] {
+            (0..<count).map { index in
+                let mixed = (index &* 53 &+ seed &* 17) % 89
+                let sign: Float = (index &+ seed) % 5 == 0 ? -1 : 1
+                let exponent = (index &* 3 &+ seed) % 10 - 7
+                return Inkling2Element.roundToBF16(
+                    sign * (0.25 + Float(mixed) / 89) * powf(2, Float(exponent))
+                )
+            }
+        }
+
+        var sources: [Inkling2QuantizedProjections.Source] = []
+        for (index, shape) in shapes.enumerated() {
+            var values = fixture(shape.rows * shape.columns, seed: 90 + index)
+            if index == 0 {
+                for column in 0..<shape.columns { values[column] = 0 }
+            }
+            var bits = [UInt16](repeating: 0, count: values.count)
+            for at in 0..<values.count { bits[at] = UInt16(values[at].bitPattern >> 16) }
+            let buffer = try XCTUnwrap(device.makeBuffer(
+                bytes: bits, length: bits.count * 2, options: .storageModeShared
+            ))
+            sources.append(Inkling2QuantizedProjections.Source(
+                role: .attnWkDv, layer: index, buffer: buffer, offset: 0,
+                rows: shape.rows, columns: shape.columns
+            ))
+        }
+        let store = try Inkling2QuantizedProjections.quantize(
+            sources, device: device, queue: queue, library: library
+        )
+        let codes = Array(UnsafeBufferPointer(
+            start: store.codes.contents().bindMemory(to: UInt8.self, capacity: store.codes.length),
+            count: store.codes.length
+        ))
+        let scales = Array(UnsafeBufferPointer(
+            start: store.scales.contents().bindMemory(to: UInt8.self, capacity: store.scales.length),
+            count: store.scales.length
+        ))
+        let slotPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(
+                library.makeFunction(name: Inkling2MetalForward.fp8ProjectionSlotKernelName)
+            )
+        ))
+        let perPositionPipeline = try XCTUnwrap(try device.makeComputePipelineState(
+            function: XCTUnwrap(
+                library.makeFunction(name: Inkling2MetalForward.fp8ProjectionKernelName)
+            )
+        ))
+
+        let positions = 8
+        for (index, shape) in shapes.enumerated() {
+            let entry = try XCTUnwrap(store.entry(.attnWkDv, layer: index))
+            let activation = fixture(positions * shape.columns, seed: 7 + index)
+            let input = try buffer(device, activation)
+            let slotOutput = try buffer(
+                device, [Float](repeating: 0, count: positions * shape.rows)
+            )
+            let walkOutput = try buffer(
+                device, [Float](repeating: 0, count: positions * shape.rows)
+            )
+
+            func dispatch(
+                into output: MTLBuffer, pipeline: MTLComputePipelineState, slotPositions: Int
+            ) throws {
+                let arena = Inkling2ScalarArena(device: device)
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                Inkling2MetalForward.encodeFP8Projection(
+                    encoder, pipeline: pipeline, store: store,
+                    weightOffset: entry.weightOffset, scaleOffset: entry.scaleOffset,
+                    input: input, inputOffset: 0, output: output, outputOffset: 0,
+                    rows: shape.rows, columns: shape.columns, positions: positions,
+                    slotPositions: slotPositions,
+                    lanes: Inkling2MetalForward.fp8ProjectionLanes, arena: arena
+                )
+                encoder.endEncoding()
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                if let error = commandBuffer.error { throw error }
+            }
+            try dispatch(into: slotOutput, pipeline: slotPipeline, slotPositions: 8)
+            try dispatch(into: walkOutput, pipeline: perPositionPipeline, slotPositions: 1)
+            let slot = read(slotOutput, positions * shape.rows)
+            let walk = read(walkOutput, positions * shape.rows)
+
+            // The host rule over the STORE's bytes, at every position's first
+            // row, its middle row and its last (a full sweep of every row would
+            // be 8 x 1,024 x 2,304 decodes for the published shape).
+            let blockCount = shape.columns / 32
+            let sampledRows = Set([0, shape.rows / 2, shape.rows - 1])
+            var worstHost = 0.0
+            var worstWalk = 0.0
+            var scale = 0.0
+            for position in 0..<positions {
+                for row in sampledRows {
+                    var expected = 0.0
+                    for block in 0..<blockCount {
+                        let blockScale = Double(Inkling2Element.decode(
+                            scales[Int(entry.scaleOffset) + (row / 32) * blockCount + block],
+                            as: .e8m0
+                        ))
+                        var blockSum = 0.0
+                        for column in 0..<32 {
+                            let code = codes[
+                                Int(entry.weightOffset) + row * shape.columns + block * 32 + column
+                            ]
+                            blockSum += Double(Inkling2Element.decode(code, as: .e4m3))
+                                * Double(activation[position * shape.columns + block * 32 + column])
+                        }
+                        expected += blockSum * blockScale
+                    }
+                    let produced = Double(slot[position * shape.rows + row])
+                    worstHost = Swift.max(worstHost, abs(produced - expected))
+                    worstWalk = Swift.max(
+                        worstWalk, abs(produced - Double(walk[position * shape.rows + row]))
+                    )
+                    scale = Swift.max(scale, abs(expected))
+                }
+            }
+            XCTAssertGreaterThan(scale, 0, "\(shape.name): the fixture produced no signal")
+            XCTAssertLessThan(
+                worstHost / scale, 1e-5,
+                "\(shape.name): the slot form disagrees with the host dot"
+            )
+            XCTAssertLessThan(
+                worstWalk / scale, 1e-5,
+                "\(shape.name): the slot form disagrees with the per-position kernel"
+            )
+            // Position 1's rows must not be position 0's: a kernel that read the
+            // first activation row for every group would pass both bars above
+            // only if this were zero.
+            var positionGap = 0.0
+            for row in sampledRows {
+                positionGap = Swift.max(
+                    positionGap,
+                    abs(Double(slot[row]) - Double(slot[shape.rows + row]))
+                )
+            }
+            XCTAssertGreaterThan(positionGap / scale, 1e-3, "\(shape.name): the position axis is flat")
+        }
     }
 
     /// The fused route form computes the per-route form's bits (slice 56).
