@@ -8809,6 +8809,299 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
     }
 
+    // MARK: The position budget after the weight-only FP8 projections
+
+    /// The position budget, re-cut at the slice-57 head, in the form a turn
+    /// runs.
+    ///
+    /// Slice 57 priced its store in the per-visit walk form at four positions
+    /// and WITHOUT the expert arenas (51.57 -> 49.50 ms), because that is the
+    /// form a paired probe can rotate cheaply. A turn does not run it: the app
+    /// installs `positionRunner`, so the visits after a pass boundary ride one
+    /// command buffer, and the 36.0 ms/position recorded at the slice-56 head
+    /// was that schedule. A saving measured in the other form is a saving in an
+    /// arm, not in the product.
+    ///
+    /// So this case re-cuts the budget with the store built:
+    ///
+    ///  1. the SHIPPED form over the journal's 1,032-position walk (past the
+    ///     window), store on and off, one discarded warm-up per arm and then
+    ///     three rotated pairs;
+    ///  2. the per-visit form (no `positionRunner`, so a commit and a wait a
+    ///     visit) over eight positions with the same arenas, so the form slice
+    ///     57's probe used is quoted beside the one that ships;
+    ///  3. the schedule's own clock, encode, drain, device and queue per
+    ///     POSITION, which is where a device saving has to appear.
+    ///
+    /// The schedule is `numPasses` segments a position, not one: each pass
+    /// restart reads the hidden back to compute the next pass's messages on the
+    /// host, and a restart closes the buffer. That is why the commit count is
+    /// asserted against the pass count rather than against one.
+    ///
+    /// Two controls, because a paired A/B on this machine needs both: a walk
+    /// repeated on the SAME arm must be bit-identical (a digest of every
+    /// position's logits), and the schedule's commit count must match the pass
+    /// count, because a silent fall-back to a commit a visit would make the two
+    /// arms incomparable and the count proves it did not happen.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_position_recut`, `-O` only; about
+    /// six minutes (eight 1,032-position walks).
+    func testWhatThePositionBudgetIsAfterTheQuantizedProjections() throws {
+        let marker = "/tmp/dynamoe_inkling2_position_recut"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the post-57 position budget)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        let window = config.slidingWindowSize
+        XCTAssertEqual(window, 1_024)
+        let positions = window + 8
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+        }
+        let arenaLine = try inkling2InstallExpertArenas(
+            executor: executor, weights: deviceWeights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        XCTAssertFalse(arenaLine.contains("no arena"), arenaLine)
+        print("\u{1F50E} [inkling2 recut] arena: " + arenaLine)
+
+        // The store the app builds, through the app's own entry point: a probe
+        // that quantized its own copy would not prove what a load pays.
+        let store = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        XCTAssertGreaterThan(store.bytes, 0)
+        for role in Inkling2QuantizedProjections.roles {
+            XCTAssertTrue(
+                store.entry(role, layer: 0) != nil, "\(role.rawValue) layer 0 is missing"
+            )
+        }
+        print(String(
+            format: "\u{1F50E} [inkling2 recut] store: %d MB in %.0f ms over %d role(s) x %d layer(s)",
+            store.bytes / 1_048_576, store.seconds * 1_000,
+            Inkling2QuantizedProjections.roles.count, config.numHiddenLayers
+        ))
+
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        // A digest of every position's logits: the repeat control cannot be a
+        // token count (both arms walk the same teacher-forced ids) and one
+        // position's row would miss a defect that moves only part of the walk.
+        func mix(_ row: [Float], into hash: inout UInt64) {
+            for value in row {
+                hash = (hash ^ UInt64(value.bitPattern)) &* 1_099_511_628_211
+            }
+        }
+
+        let profiledPositions = 24
+        let profiledFrom = positions - profiledPositions
+
+        /// One walk in the SHIPPED form: `runPosition` for every position, from
+        /// a fresh sequence. `profiled` bills the last 24 positions.
+        func longWalk(
+            store: Inkling2QuantizedProjections?, profiled: Bool
+        ) throws -> (ms: Double, digest: UInt64, scheduleMs: Double, table: String?, commits: Int) {
+            executor.quantizedProjections = store
+            forward.reset()
+            forward.visitRunner = nil
+            forward.positionRunner = { position, embedding in
+                try executor.runPosition(
+                    embedding, position: position, workspace: workspace,
+                    profile: profiled && position >= profiledFrom ? executor.visitProfile : nil
+                )
+            }
+            executor.visitProfile.reset()
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            let began = DispatchTime.now().uptimeNanoseconds
+            for (position, id) in ids.enumerated() {
+                mix(try forward.forwardToken(token: UInt32(id), position: position), into: &hash)
+            }
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6 / Double(positions)
+            let schedule = executor.visitProfile.timing(.positionSchedule)
+            let count = Double(profiledPositions)
+            let scheduleMs = profiled
+                ? Double(schedule.wallNanoseconds) / count / 1_000_000
+                : 0
+            let table: String? = profiled
+                ? String(
+                    format: "schedule %.2f ms/position = encode %.2f + drain %.2f "
+                        + "(device %.2f, queue %.2f) + %.2f between commit and wait",
+                    scheduleMs,
+                    Double(schedule.encodeNanoseconds) / count / 1_000_000,
+                    Double(schedule.drainNanoseconds) / count / 1_000_000,
+                    Double(schedule.deviceNanoseconds) / count / 1_000_000,
+                    Double(schedule.queueWaitNanoseconds) / count / 1_000_000,
+                    Double(schedule.hostNanoseconds) / count / 1_000_000
+                )
+                : nil
+            return (ms, hash, scheduleMs, table, schedule.commits)
+        }
+
+        /// One walk in the per-visit form: a commit and a wait a visit (slice
+        /// 49's pre-fold arm), from a fresh sequence.
+        func visitWalk(store: Inkling2QuantizedProjections?) throws -> (ms: Double, table: String) {
+            executor.quantizedProjections = store
+            forward.reset()
+            forward.positionRunner = nil
+            forward.visitRunner = { layer, pass, hidden, blockStates, messages, position in
+                try executor.runVisit(
+                    layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
+                    messages: messages, position: position, workspace: workspace
+                )
+            }
+            executor.recordsVisitTiming = true
+            executor.visitProfile.reset()
+            let count = 8
+            let began = DispatchTime.now().uptimeNanoseconds
+            for position in 0..<count {
+                _ = try forward.forwardToken(token: UInt32(ids[position]), position: position)
+            }
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6 / Double(count)
+            executor.recordsVisitTiming = false
+            XCTAssertGreaterThan(executor.visitProfile.visits, 0)
+            XCTAssertEqual(
+                executor.visitProfile.visits % count, 0,
+                "a per-visit walk closes a whole number of visits a position"
+            )
+            return (ms, executor.visitProfile.describeTiming(label: "per visit"))
+        }
+
+        // One discarded walk per arm: the first pass in a young process is
+        // faster for being first, which would hand the win to whichever arm ran
+        // first ("DSV4.1 #53"). Each arm's own first dispatch and first read
+        // are absorbed here rather than in a measured pair.
+        _ = try longWalk(store: nil, profiled: false)
+        _ = try longWalk(store: store, profiled: false)
+
+        var offDigests: Set<UInt64> = []
+        var onDigests: Set<UInt64> = []
+        var pairs: [(off: Double, on: Double)] = []
+        for round in 0..<3 {
+            let offFirst = round % 2 == 0
+            let first = try longWalk(store: offFirst ? nil : store, profiled: round == 0)
+            let second = try longWalk(store: offFirst ? store : nil, profiled: round == 0)
+            let off = offFirst ? first : second
+            let on = offFirst ? second : first
+            offDigests.insert(off.digest)
+            onDigests.insert(on.digest)
+            pairs.append((off: off.ms, on: on.ms))
+            print(String(
+                format: "\u{1F50E} [inkling2 recut] round %d: bf16 %.2f ms, fp8 %.2f ms, %.2f ms",
+                round, off.ms, on.ms, off.ms - on.ms
+            ))
+            if let table = off.table {
+                print("\u{1F50E} [inkling2 recut] bf16 " + table)
+                XCTAssertEqual(
+                    off.commits, profiledPositions * config.numPasses,
+                    "the shipped schedule must close one segment a pass, not one a visit"
+                )
+            }
+            if let table = on.table {
+                print("\u{1F50E} [inkling2 recut] fp8  " + table)
+                XCTAssertEqual(on.commits, profiledPositions * config.numPasses)
+            }
+        }
+        XCTAssertEqual(
+            offDigests.count, 1, "a repeated bf16 walk must be bit-identical"
+        )
+        XCTAssertEqual(
+            onDigests.count, 1, "a repeated fp8 walk must be bit-identical"
+        )
+
+        var visitPairs: [(off: Double, on: Double)] = []
+        var visitTable: String?
+        for round in 0..<3 {
+            let offFirst = round % 2 == 0
+            let first = try visitWalk(store: offFirst ? nil : store)
+            let second = try visitWalk(store: offFirst ? store : nil)
+            let off = offFirst ? first : second
+            let on = offFirst ? second : first
+            if round == 0 { visitTable = off.table }
+            visitPairs.append((off: off.ms, on: on.ms))
+            print(String(
+                format: "\u{1F50E} [inkling2 recut] per visit round %d: bf16 %.2f ms, fp8 %.2f ms, "
+                    + "%.2f ms",
+                round, off.ms, on.ms, off.ms - on.ms
+            ))
+        }
+        if let visitTable {
+            print("\u{1F50E} [inkling2 recut] per visit " + visitTable)
+        }
+
+        let savings = pairs.map { $0.off - $0.on }.sorted()
+        let median = savings[savings.count / 2]
+        let meanOff = pairs.map { $0.off }.reduce(0, +) / Double(pairs.count)
+        let meanOn = pairs.map { $0.on }.reduce(0, +) / Double(pairs.count)
+        print(String(
+            format: "\u{1F50E} [inkling2 recut] the shipped schedule: %.2f -> %.2f ms/position, "
+                + "saving %.2f ms (%.1f%%), paired spread %.2f...%.2f",
+            meanOff, meanOn, median, 100 * median / meanOff, savings.first ?? 0, savings.last ?? 0
+        ))
+        let visitSavings = visitPairs.map { $0.off - $0.on }.sorted()
+        let visitMedian = visitSavings[visitSavings.count / 2]
+        let visitOff = visitPairs.map { $0.off }.reduce(0, +) / Double(visitPairs.count)
+        let visitOn = visitPairs.map { $0.on }.reduce(0, +) / Double(visitPairs.count)
+        print(String(
+            format: "\u{1F50E} [inkling2 recut] the per-visit form: %.2f -> %.2f ms/position, "
+                + "saving %.2f ms (%.1f%%)",
+            visitOff, visitOn, visitMedian, 100 * visitMedian / visitOff
+        ))
+        XCTAssertGreaterThan(
+            median, 0,
+            "the store must not cost the shipped schedule a position: "
+                + String(format: "%.2f -> %.2f ms", meanOff, meanOn)
+        )
+    }
+
     // MARK: What the attention family is made of
 
     /// Slice 41 left the position at 109.2 ms and named the attention FAMILY the
