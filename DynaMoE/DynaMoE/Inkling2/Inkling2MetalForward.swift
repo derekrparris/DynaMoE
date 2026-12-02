@@ -1748,6 +1748,8 @@ nonisolated public final class Inkling2MetalForward {
         // threadgroup-resident table.
         Inkling2ExpertRowDispatch.foldedPlannedRoutesKernelName,
         Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName,
+        // Slice 73's: the same table in a REGISTER, read back with a shuffle.
+        Inkling2ExpertRowDispatch.regTablePlannedRoutesKernelName,
         "inkling_route_plan_f32",
         "inkling_weighted_accumulate_plan_f32",
         "inkling_weighted_accumulate_plan_routes_f32",

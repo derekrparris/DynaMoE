@@ -30,7 +30,15 @@ rather than its existence or its count -- the same sixteen values cost 0.412 of 
 device memory and 0.286 out of threadgroup memory, so a branch-free arithmetic form (1.073x), a
 device table (1.062-1.077x) and a pair table all land in the same place while the THREADGROUP table
 reaches **1.220-1.227x** on the leg, is BIT-identical (0 of 2,304 on all four cells) and ships for
-**0.61-0.69 ms of a decoded position (2.4-2.7%)**
+**1.31-1.39 ms of a decoded position (5.1-5.4%)** (re-measured in slice 73 against the same window's
+arithmetic baseline, which is 0.097 rather than the 0.107 that entry scaled from), and the residual
+that entry left has now been measured away on BOTH of its axes: the REGISTER table -- the third
+address space for the same sixteen values, one per lane read back through `simd_shuffle` -- is exact
+(0 of 2,304 on all four cells) and **1.75x SLOWER than the threadgroup load** (1.719 against 0.983,
+0.699x of the arithmetic), so a shuffle with a RUNTIME index is the most expensive of the four forms,
+and in the SAME window the shipped leg measures **0.068 ms against the DeepSeek twin's 0.085, i.e.
+0.79x -- the port is AHEAD of the sibling kernel it was said to be 1.24x behind**, so the plan's last
+named lever is retired rather than attacked
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
 **Local snapshot:** `~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195`  
@@ -2128,7 +2136,7 @@ The round is 0.065 ms of the 0.172 control -- **38%**, against slice 65's 35% --
 **Traps, and one discovery about the checkpoint.** (1) The published expert bank is NOT one quantization: the runtime logs an arena for MXFP8 while other layers are NVFP4, and the two formats respond differently to this change -- an MXFP8 value is E4M3 times an E8M0 power of two, which is exactly representable in BF16, so there the round was a numeric no-op and only cost cycles, while NVFP4's per-expert `amax/denominator` makes the product fall between BF16 grid points. That is why 4 of 1,032 positions move rather than more or fewer: only the NVFP4 layers can move anything. (2) `String(format:)` takes a Swift String through `%@`; `%s` on one is a CRASH, not a diagnostic, and it presented as "Executed 0 tests" after the runner restarted -- the same trap this plan already records for `%-14s`. (3) Four probes had to be pinned to ONE arithmetic: slice 37's width table, slice 51's row-vs-block table, slice 55's mixture-GPU table and the resident-slot binding all compare several kernels against each other, and with the shipped family now round-free a mixed table would have priced two changes at once. Each asks for the ROUNDED names explicitly, and its comment says why. (4) A stale registry entry was left alone deliberately: `inkling_expert_row_f32` is in `kernelNames` and nothing dispatches it; it is the legacy rounded row kernel, and removing it is a separate cleanup, not this slice's.
 
 - **The budget this sets.** 28.16 -> **25.65-25.66 ms a decoded position** on the gate's own harness (the same 1,032-position walk, the same arena, both arms in one process), so the fixed point for later slices is **25.6-25.7 ms** and a prefill position is the same minus the head. Slice 65's prediction of 2.5-3.8 ms is confirmed at 2.5.
-- **The next lever this leaves.** The mixture leg is now 0.107 ms a visit, 5.1 ms a position, and the twin's 0.086 is 1.24x away on 5.9% fewer bytes and a coarser block grid -- so the cross-port gap is no longer an arithmetic question. What remains is the prefill's amortization (slice 64's 13.9-17.9% ceiling) and the small named items.
+- **The next lever this leaves.** The mixture leg is now 0.107 ms a visit, 5.1 ms a position, and the twin's 0.086 is 1.24x away on 5.9% fewer bytes and a coarser block grid -- so the cross-port gap is no longer an arithmetic question. What remains is the prefill's amortization (slice 64's 13.9-17.9% ceiling) and the small named items. **SUPERSEDED by slice 73:** that 1.24x was taken before slice 66 removed the per-value round and slice 72 moved the decode into threadgroup memory; on today's shipped form the same window reads 0.068 against the twin's 0.085, i.e. the port is 0.79x, and the 5.9%-fewer-bytes advantage belongs to the twin's format.
 - **Verified:** the answer gate green in two rounds (169.3 s); the pinned reference opening green (65.0 s); the published visit parity green at **1.466e-06 / 2.618e-06** (43.8 s, against 1.505e-06 / 2.523e-06 on the rounded rule -- the change is the arithmetic itself, both numbers four orders inside the 1e-2 bar); the host rule cases green (6 in 0.003 s, the projection case rewritten around an off-grid value) and the device rule cases green (4 in 0.6 s, including the new off-grid pin that fails if either side reinstates the round); the model-free set green marker-free at **321 tests, 59 skipped, 0 failures** -- 2,166.0 s on the committed source, 2,076.7 s on the run before a comment-only edit -- which is slice 65's 319/58 plus exactly this slice's two new cases: the off-grid arithmetic pin (executed) and the answer gate (skipped without its marker). Markers removed afterwards, no `defaults` key written and no arm file.
 
 **Progress: slice 67, the batched prefill's driver built and its overlap measured, refused, and the graph put back (2026-12-01).**
@@ -2218,7 +2226,8 @@ and refused, and the BATCHING half -- the weight-stationary projection across ei
 the kernel already shipped), the eight-slot mixture (7.9%) and the batchable elementwise stages
 -- is unbuilt but unblocked: a block driver, its position mirrors and its workspace exist and are
 exact, so the next build is a slot axis on the stages rather than a driver. The mixture's
-cross-port residual is 1.24x, ~4% of a decode position.
+cross-port residual is 1.24x, ~4% of a decode position. **SUPERSEDED by slice 73** (0.79x, see its
+block).
 
 - **Verified:** the gate green on the final bundle (198.3 s) with both arms bit-identical in
   every round; the two walk-comparison cases re-run green after the revert (5.6 s and 5.4 s);
@@ -2513,7 +2522,8 @@ written and no arm file.
 
 **What it leaves.** The mixture leg's own decode (2.92 ms a position, above); the mixture's
 residual against the DeepSeek twin (1.24x, ~4% of a decode position, possibly shape rather than
-form); the chunk driver's two unbatched rails; and slice 69's own list.
+form -- **RETIRED by slice 73 at 0.79x**); the chunk driver's two unbatched rails; and slice 69's
+own list.
 
 ### Slice 71: the FP4 decode is a table, and a table is not where the 41% goes
 
@@ -2650,7 +2660,9 @@ cheapest form this shape admits.
 (`inkling_expert_row_lanetable_plan_routes_f32`); the device single table stays named as the
 control, the pair table and the folded form stay built and unshipped. Value: **0.107 -> ~0.0935 ms a
 visit, 0.61-0.69 ms of a decoded position (2.4-2.7%)** and the same on a chunked prefill position's
-16.8% mixture leg.
+16.8% mixture leg. **Slice 73 re-measured this in one window against today's arithmetic baseline
+(0.097, not the 0.107 this entry scaled from) and the win is larger: 0.097 -> 0.068 ms a visit,
+1.31-1.39 ms of a decoded position (5.1-5.4%).**
 
 **Traps.**
 - **An address space is a cost even when the bytes and the count are identical.** Slice 71 concluded
@@ -2682,6 +2694,108 @@ changes. A form that beats 0.286 needs the table in REGISTERS, which needs a loo
 not have. The mixture leg is now 0.0935 ms a visit -- 4.49 ms of a 25.65 ms decoded position -- and
 `mixture_residual` (1.24x against the DeepSeek twin, never diagnosed past "shape or store") is the
 next-largest named lever.
+
+### Slice 73: the mixture's residual was stale on both axes, and the third table form is the slowest
+
+**The route.** `mixture_residual` **0.9597 @ 0.9496** over `chunk_remaining_rails` 0.0264,
+`registry_cleanup` 0.0094, `phase9_docs` 0.0040, `phase7_tiled_prefill_attention` 0.0005 (1,542
+input tokens, `/tmp/slice73_route.json`); "is the 1.24x plausibly a real, findable mechanism" 0.9849,
+"is a 1.36 ms gap worth a slice" 0.9908, ambition **1.30** (2-5% of the leg 80.2%).
+
+**The inventory was wrong, and that was the diagnosis.** The plan carried "`mixture_residual`: 1.24x
+against the DeepSeek twin, never diagnosed past 'shape or store', the largest named lever left". That
+number was taken in slice 65, BEFORE slice 66 removed the per-value round (35% of this leg, 8.9% of a
+position) and before slice 72 moved the decode into threadgroup memory (1.22x on the leg), and no
+slice had re-measured it against its own baseline. Slice 73 put the shipped form and the twin in ONE
+window, in one round loop, each subtracting its own launch floor, with two readings of the shipped
+form sandwiching the twin: **shipped 0.068 / 0.068 ms a visit against the twin's 0.085 -- 0.79x, the
+port is AHEAD.** The twin's advantage is its FORMAT, not its kernel: NVFP4 spends one E4M3 scale per
+sixteen values where MXFP4 spends one E8M0 per thirty-two, i.e. 4.5 bits a value against 4.25, which
+is the 5.9% byte difference slice 65 recorded. Nothing in this port is 1.24x behind anything.
+
+**The candidate, and a refusal re-derived.** Slice 72 ended by naming the register form and refusing
+it BY ARITHMETIC: "a `simd_shuffle` table needs a uniform loop and this one is strided (`blockCount`
+72 over 32 lanes = 2.25 iterations a lane), so padding to three iterations costs 33% more issue --
+more than the 0.286 the load costs". **That arithmetic is wrong.** A warp's trip count is its
+SLOWEST lane's, so the warp already runs `ceil(blockCount / 32)` iterations and padding the bound to
+that count costs it nothing; a padded lane re-reads the last block with its scale zeroed, which adds
+exactly `+0.0`. The form was buildable exactly, and a wrong refusal on the last named mechanism is
+worth one slice to settle.
+
+**MODE 9, built.** `inkling_expert_row_regtable_plan_routes_f32`: lane `c` holds magnitude `c`, so
+`simd_shuffle(regEntry, code)` is the lookup -- the same sixteen values in a third address space. It
+carries the two safeguards a group collective needs, and both are new to this body: the block loop is
+padded to a uniform trip count, and the vector branch is gated on a full block
+(`logicalColumns % blockSize == 0`) because a ragged last block would split the warp across the two
+branches and a collective cannot run in a subset. Neither costs the shipped path anything (the block
+bound and the condition fold per template instantiation), and the published parity below is the proof.
+
+**The result is a clean negative and it is not close.** Two runs: **1.721 then 1.719 ms against the
+lane table's 0.983 / 0.981 -- 0.572x, i.e. 1.75x SLOWER.** Ranked against the same arithmetic
+baseline of 1.202:
+
+| form | address space | ms a visit | vs arithmetic | exact? |
+|---|---|---|---|---|
+| arithmetic (`inkling_e2m1_bits`) | ALU, 12-ish ops | 1.202 | 1.000x | by definition |
+| pair table | device memory | 1.128 | 1.066x | no (7.13e-07) |
+| single-value table | device memory | 1.124 | 1.070x | yes |
+| folded arithmetic | ALU, 7 ops | 1.114 | 1.079x | no (5.68e-07) |
+| **threadgroup table (shipped)** | **SRAM** | **0.983** | **1.224x** | **yes** |
+| **register table (mode 9)** | **SIMD crossbar** | **1.719** | **0.699x** | **yes** |
+| decode-free floor | -- | 0.705 | 0.586x | no (measurement only) |
+
+So the four address spaces are ORDERED and the register is the worst of them: a `simd_shuffle` with a
+RUNTIME index is a crossbar that moves a value between arbitrary lanes, and on this part it costs
+more than a trip to device memory. Slice 72's "a load's address space is its cost" stands for SRAM,
+and its implication that a register would be cheaper does not.
+
+**A defect this built, and the gate that caught it.** The first cut masked the padded lanes' scale in
+the NVFP4 vector branch only. The fusion gate then read **2304 of 2304 values wrong on BOTH MXFP8
+cells** (worst relative 2.42 and 0.94) while NVFP4 was exact, because MXFP8's vector branch and the
+shared fallback read their scales on different lines. All three paths are masked now and the gate
+reads 0 of 2,304 on all four cells. It is slice 72's lesson from the other side: exactness has to be
+asserted on a path the change was not written for, and a second layout is what that path is.
+
+**What shipped: nothing, and the inventory is the deliverable.** `plannedRoutesKernelName` stays the
+threadgroup table; the register form stays built, named and reachable through
+`plannedRoutesKernelOverride` as the measured negative (the port's convention for `pairTable`,
+`folded`, `rowsPerThreadgroup` and the matrix-tile attention). Value: **the plan's last named lever is
+gone**, and two of its numbers were corrected -- slice 72's shipped win is **1.31-1.39 ms of a decoded
+position (5.1-5.4%)**, not 0.61-0.69 ms, and the cross-port residual is **0.79x**, not 1.24x.
+
+**The leg, restated at today's numbers.** Pure, in this window: 0.068 ms a visit, 3.26 ms of a
+position. In production's own encoding (`encodePlannedMixture`, arenas installed, natural routing, one
+commit a visit): 0.983 of a 1.202 arithmetic visit, i.e. **0.123 ms a position-visit, 5.9 ms of a
+25.65 ms decoded position (23%)**, reading 1.72 GB a position at ~290 GB/s. The decode is 1.224x of
+the arithmetic and the rest is the weight load plus two multiplies and an accumulate a value, so no
+form of this leg is left that is not at a wall it has already been measured against.
+
+**Traps.**
+- **A residual can outlive two slices that each moved it, if no slice re-measures it against its own
+  baseline.** Quote a ratio only beside the arms it was taken on. `mixture_residual` was retired by a
+  measurement, not by an argument.
+- **A refusal by arithmetic has to be re-derived when its PREMISE changes** -- here the premise was a
+  "33% more issue" padding cost that does not exist, because a warp's trip count is its slowest lane's.
+- **A group collective constrains the LOOP, not just the instruction.** Pad the trip count and gate
+  the branch, or a subset calls it and another lane's value comes back.
+- **A stale print is a claim.** The ladder probe printed "6.7 ms of the position is the port's
+  per-value arithmetic" by subtracting the twin from the MMAP profile's 10.8 -- two different
+  quantities in one subtraction. It now prints only what the same window measured.
+
+**Verification.** The fusion gate green with FIVE arms and two bars -- lane table, single table and
+register table **exact** (0 of 2,304 on all four cells), folded and pair table **< 1e-6 relative** --
+with every arm finite and non-zero. Published visit parity **identical to the digit,
+2.2516988e-06 / 2.0398954e-06**, the same two figures slices 59-72 recorded, which is the graph's own
+proof that the padded bound, the clamped slot and the `vectors` condition are inert on the shipped
+path (51.8 s, both positions; re-run green on the rebuilt bundle, 2.0398954e-06 at position 1). Metal
+syntax clean apart from the long-standing `gateBase` warning. The 36-class model-free batch was
+STARTED and CRASHED this machine -- the session's own spread over 36 classes of checkpoint loads in
+one process -- and the reboot cleared `/tmp` (derived data and every log), so the tree was rebuilt and
+a FOCUSED set was run instead: the ten classes whose subject matter this change touches
+(`Inkling2DeviceKernelTests`, `PackedExpert`, `ExpertLayout`, `TensorTable`, `CanonicalSlot`,
+`MemoryPlan`, `ExpertFillShape`, `ArenaPolicy`, `FillDepth`, `ProjectionQuantization`) at **142 tests,
+43 skipped, 0 failures in 434.6 s**, with the parity marker present so its one opt-in case RAN. The
+full marker-free batch has NOT been re-run on this slice and a later slice should run it.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 

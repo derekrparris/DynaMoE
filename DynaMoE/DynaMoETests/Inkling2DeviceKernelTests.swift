@@ -9531,6 +9531,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         var singleTable: [Double] = []
         var folded: [Double] = []
         var laneTable: [Double] = []
+        var regTable: [Double] = []
 
         // The two ablations run on the same 64-distinct routing as the last
         // sweep arm, so they are comparable to it cell for cell. Their OUTPUT is
@@ -9574,7 +9575,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName,
                 Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName,
                 Inkling2ExpertRowDispatch.foldedPlannedRoutesKernelName,
-                Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName
+                Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName,
+                Inkling2ExpertRowDispatch.regTablePlannedRoutesKernelName
             ]
             var decodeTimes: [String: Double] = [:]
             for name in (round % 2 == 1 ? decodes.reversed() : decodes) {
@@ -9594,6 +9596,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 ] ?? 0)
                 laneTable.append(decodeTimes[
                     Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName
+                ] ?? 0)
+                regTable.append(decodeTimes[
+                    Inkling2ExpertRowDispatch.regTablePlannedRoutesKernelName
                 ] ?? 0)
             }
             write { ($0 * 17) % 64 }
@@ -9707,6 +9712,21 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         XCTAssertGreaterThan(
             min(foldedMs, laneMs), noDecodeMs,
             "the candidate arms have to be ABOVE the decode-free floor, or they did not run"
+        )
+        // Slice 73's third address space for the same sixteen values. It is
+        // anchored to the floor for the same reason and compared against BOTH
+        // the threadgroup table (what it would replace) and the arithmetic (the
+        // reference every arm on this probe is quoted against).
+        let regMs = perVisit(median(regTable))
+        print("\u{1F50E} [inkling2 union] slice 73's register table: arithmetic "
+            + String(format: "%.3f, lane table %.3f (%.3fx), register table %.3f "
+                + "(%.3fx of arithmetic, %.3fx of the lane table), floor %.3f",
+                naturalMs, laneMs, naturalMs / max(laneMs, 1e-9),
+                regMs, naturalMs / max(regMs, 1e-9),
+                laneMs / max(regMs, 1e-9), noDecodeMs))
+        XCTAssertGreaterThan(
+            regMs, noDecodeMs,
+            "the register table has to be ABOVE the decode-free floor, or it did not run"
         )
         XCTAssertLessThan(
             noDecodeMs, unsharedMs, "the floor arm itself has to be dispatched"
@@ -15189,11 +15209,16 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 // two MXFP8 cells read 0 for it because that path never calls
                 // the FP4 decode, which is what says the difference is the
                 // decode's tree and not the harness.
+                // Slice 73's REGISTER table joins the lane table at the strict
+                // bar: its sixteen values come back through a shuffle of the
+                // same arithmetic, so its expression tree is the lane table's,
+                // and a padded lane contributes exactly +0.0.
                 for name in [
                     Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName,
                     Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName,
                     Inkling2ExpertRowDispatch.foldedPlannedRoutesKernelName,
-                    Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName
+                    Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName,
+                    Inkling2ExpertRowDispatch.regTablePlannedRoutesKernelName
                 ] {
                     let lookup = try pipeline(name)
                     let decoded = try fused(routeCount, lookup)
@@ -15844,7 +15869,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             rows: Int,
             columns: Int,
             arena: Inkling2ScalarArena,
-            swigluOnly: Bool = false
+            swigluOnly: Bool = false,
+            decodeTable: MTLBuffer? = nil
         ) {
             Inkling2SlotProjection.encodePlannedRoutes(
                 pipeline: projection, encoder: encoder,
@@ -15855,7 +15881,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 routeCount: topK,
                 rows: swigluOnly ? rows : 2 * intermediate,
                 logicalColumns: swigluOnly ? columns : hidden,
-                layout: .nvfp4, arena: arena
+                layout: .nvfp4, decodeTable: decodeTable, arena: arena
             )
             encoder.setComputePipelineState(swigluPipeline)
             encoder.setBuffer(routeGateUp, offset: 0, index: 0)
@@ -15878,7 +15904,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 routeCount: topK,
                 rows: swigluOnly ? rows : hidden,
                 logicalColumns: swigluOnly ? columns : intermediate,
-                layout: .nvfp4, arena: arena
+                layout: .nvfp4, decodeTable: decodeTable, arena: arena
             )
             encoder.setComputePipelineState(accumulatePipeline)
             encoder.setBuffer(accumulator, offset: 0, index: 0)
@@ -15898,7 +15924,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         /// columns, so the same four launches carry almost no work and the window
         /// becomes the launch cost.
         func window(
-            projection: MTLComputePipelineState, calibration: Bool
+            projection: MTLComputePipelineState, calibration: Bool,
+            decodeTable: MTLBuffer? = nil
         ) throws -> Double {
             var best = Double.greatestFiniteMagnitude
             for round in 0..<rounds {
@@ -15908,7 +15935,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 for _ in 0..<passes {
                     encodeVisit(
                         encoder, projection: projection,
-                        rows: 32, columns: 32, arena: arena, swigluOnly: calibration
+                        rows: 32, columns: 32, arena: arena, swigluOnly: calibration,
+                        decodeTable: decodeTable
                     )
                 }
                 encoder.endEncoding()
@@ -16156,10 +16184,49 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             + "\(String(format: "%.0f", valuesPerVisit / (twinNet / 1_000) / 1e9)) G values/s, "
             + "\(String(format: "%.0f", twinBytes / (twinNet / 1_000) / 1e9)) GB/s of its bytes, "
             + "\(String(format: "%.2f", controlNet / max(twinNet, 1e-6)))x the shipped leg")
+        // The old line here subtracted the twin's visit x 48 from 10.8, the
+        // MMAP profile's mixture stage, and called the difference the port's
+        // per-value arithmetic. That was a comparison of two different
+        // quantities: slice 73 measures the shipped form in THIS window, so the
+        // residual is printed below and no bound is inferred from 10.8.
         print("\u{1F4CA} [inkling2 mixture leg] the twin's visit x 48 is "
-            + "\(String(format: "%.1f", 48 * twinNet)) ms a position, "
-            + "i.e. \(String(format: "%.1f", 10.8 - 48 * twinNet)) ms of the position "
-            + "is the port's per-value arithmetic if the twin is what a mixture could cost")
+            + "\(String(format: "%.1f", 48 * twinNet)) ms a position at this window's "
+            + "rate; the shipped form's own figure is below")
+
+        // SLICE 73: the residual against the twin on TODAY'S shipped form, in the
+        // SAME window. The plan has carried "1.24x" since slice 65, and that
+        // number was taken before slice 66 removed the per-value round (35% of
+        // this leg) and before slice 72 moved the decode into threadgroup memory,
+        // so it describes a kernel that no longer exists. `shipped` sandwiches
+        // the twin so a first-pass clock effect cannot decide the comparison.
+        let shippedTable = try XCTUnwrap(device.makeBuffer(
+            bytes: Inkling2ExpertRowDispatch.decodeTableValues(),
+            length: Inkling2ExpertRowDispatch.decodeTableValues().count
+                * MemoryLayout<Float>.stride,
+            options: .storageModeShared
+        ))
+        let shippedPipeline = try pipeline(Inkling2ExpertRowDispatch.plannedRoutesKernelName)
+        var shippedNets: [Double] = []
+        for _ in 0..<2 {
+            let raw = try window(
+                projection: shippedPipeline, calibration: false, decodeTable: shippedTable
+            )
+            let launch = try window(
+                projection: shippedPipeline, calibration: true, decodeTable: shippedTable
+            )
+            shippedNets.append(raw - launch)
+        }
+        let shippedNet = shippedNets.min() ?? 0
+        print("\u{1F4CA} [inkling2 mixture leg] slice 73's residual: shipped "
+            + "\(String(format: "%.3f", shippedNets[0]))/\(String(format: "%.3f", shippedNets[1])) ms, "
+            + "twin \(String(format: "%.3f", twinNet)) ms -- shipped is "
+            + "\(String(format: "%.3f", shippedNet / max(twinNet, 1e-6)))x the twin, "
+            + "\(String(format: "%.1f", 48 * shippedNet)) ms a position "
+            + "(the plan's stale 1.24x came from 0.107 against 0.086 before slices 66 and 72)")
+        XCTAssertGreaterThan(
+            shippedNet, 0,
+            "the shipped arm has to be above its own launch floor, or the ratio means nothing"
+        )
 
         // The ladder must not have moved a value by more than its own arithmetic
         // explains: a wrong row or a wrong route would show as O(1) here.
