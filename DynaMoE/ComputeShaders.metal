@@ -15797,7 +15797,20 @@ inline float inkling_maybe_round(bool round, float value) {
     return round ? inkling_round_bf16(value) : value;
 }
 
-template <uint ROWS, bool ROUND>
+// The decode ablation (slice 70's price): `inkling_expert_weight<ABLATE>` is the
+// shipped E2M1 decode at 0, a bit pattern that costs nothing to form at 1, and a
+// constant at 2. At 1 the nibble still reaches the arithmetic, so the weight load
+// and the shift are NOT dead code and the arm measures the DECODE alone; at 2 the
+// load itself is dead, which is that arm's whole point. Nothing in production
+// instantiates anything but 0.
+template <uint ABLATE>
+inline float inkling_expert_weight(uint code) {
+    if (ABLATE == 2u) { return 1.0f; }
+    if (ABLATE == 1u) { return as_type<float>((code << 23) | 0x3F800000u); }
+    return inkling_e2m1_bits(code);
+}
+
+template <uint ROWS, bool ROUND, uint ABLATE = 0u>
 inline void inkling_expert_row_group_body(
     device const uchar* weight,
     device const uchar* scales,
@@ -15866,37 +15879,37 @@ inline void inkling_expert_row_group_body(
                     * outerScale;
                 ulong packed = *((device const ulong*)(weight + weightBase + (first >> 1)));
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)(packed & 0xFu)) * scale) * act0.x;
+                    inkling_expert_weight<ABLATE>((uint)(packed & 0xFu)) * scale) * act0.x;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 4) & 0xFu)) * scale) * act0.y;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 4) & 0xFu)) * scale) * act0.y;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 8) & 0xFu)) * scale) * act0.z;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 8) & 0xFu)) * scale) * act0.z;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 12) & 0xFu)) * scale) * act0.w;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 12) & 0xFu)) * scale) * act0.w;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 16) & 0xFu)) * scale) * act1.x;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 16) & 0xFu)) * scale) * act1.x;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 20) & 0xFu)) * scale) * act1.y;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 20) & 0xFu)) * scale) * act1.y;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 24) & 0xFu)) * scale) * act1.z;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 24) & 0xFu)) * scale) * act1.z;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 28) & 0xFu)) * scale) * act1.w;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 28) & 0xFu)) * scale) * act1.w;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 32) & 0xFu)) * scale) * act2.x;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 32) & 0xFu)) * scale) * act2.x;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 36) & 0xFu)) * scale) * act2.y;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 36) & 0xFu)) * scale) * act2.y;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 40) & 0xFu)) * scale) * act2.z;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 40) & 0xFu)) * scale) * act2.z;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 44) & 0xFu)) * scale) * act2.w;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 44) & 0xFu)) * scale) * act2.w;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 48) & 0xFu)) * scale) * act3.x;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 48) & 0xFu)) * scale) * act3.x;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 52) & 0xFu)) * scale) * act3.y;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 52) & 0xFu)) * scale) * act3.y;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 56) & 0xFu)) * scale) * act3.z;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 56) & 0xFu)) * scale) * act3.z;
                 sums[row] += inkling_maybe_round(ROUND,
-                    inkling_e2m1_bits((uint)((packed >> 60) & 0xFu)) * scale) * act3.w;
+                    inkling_expert_weight<ABLATE>((uint)((packed >> 60) & 0xFu)) * scale) * act3.w;
             }
         } else if (!layoutIsNVFP4 && vectorLoads && blockSize == 32
                    && first + 32 <= logicalColumns) {
@@ -15956,7 +15969,7 @@ inline void inkling_expert_row_group_body(
                     for (uint k = 0; k < extent; k++) {
                         uchar byte = w[k >> 1];
                         uint nibble = (k & 1u) == 0 ? (byte & 0xF) : (byte >> 4);
-                        sums[row] += inkling_maybe_round(ROUND, inkling_e2m1_bits(nibble) * scale) * in[k];
+                        sums[row] += inkling_maybe_round(ROUND, inkling_expert_weight<ABLATE>(nibble) * scale) * in[k];
                     }
                 } else {
                     device const uchar* w = weight + weightBase + first;
@@ -16254,6 +16267,45 @@ INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(
     inkling_expert_row_noround_plan_routes_f32, 1, false
 )
 #undef INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL
+
+// Slice 70's price arms: the SAME fused route body with the E2M1 decode removed,
+// and with the weight load removed as well. Only the price probe dispatches
+// these; production instantiates ABLATE = 0 through the macro above.
+#define INKLING_EXPERT_ROW_ABLATION_KERNEL(NAME, ABLATE)                        \
+kernel void NAME(                                                             \
+    device const uchar* weight [[buffer(0)]],                                 \
+    device const uchar* scales [[buffer(1)]],                                 \
+    device const float* input [[buffer(2)]],                                  \
+    device float* outVector [[buffer(3)]],                                    \
+    constant uint32_t& logicalColumns [[buffer(4)]],                          \
+    constant uint32_t& weightRowStride [[buffer(5)]],                         \
+    constant uint32_t& scaleRowStride [[buffer(6)]],                          \
+    constant uint32_t& blockSize [[buffer(7)]],                               \
+    constant bool& layoutIsNVFP4 [[buffer(8)]],                               \
+    constant float& outerScale [[buffer(9)]],                                 \
+    constant uint64_t& weightOffset [[buffer(10)]],                           \
+    constant uint64_t& scaleOffset [[buffer(11)]],                            \
+    constant uint32_t& rows [[buffer(12)]],                                   \
+    device const InklingRouteEntry* plan [[buffer(13)]],                      \
+    constant uint64_t& slotStride [[buffer(15)]],                             \
+    constant bool& planUsesGateUp [[buffer(16)]],                             \
+    constant uint32_t& outputRouteStride [[buffer(17)]],                      \
+    constant uint32_t& inputRouteStride [[buffer(18)]],                       \
+    uint2 tid [[thread_position_in_threadgroup]],                             \
+    uint2 group [[threadgroup_position_in_grid]]                              \
+) {                                                                           \
+    if (tid.x >= 32u) { return; }                                             \
+    inkling_expert_row_group_body<1, false, ABLATE>(                          \
+        weight, scales,                                                       \
+        input + (uint64_t)group.y * inputRouteStride,                         \
+        outVector + (uint64_t)group.y * outputRouteStride,                    \
+        logicalColumns, weightRowStride, scaleRowStride, blockSize,           \
+        layoutIsNVFP4, outerScale, weightOffset, scaleOffset,                 \
+        plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows);     \
+}
+INKLING_EXPERT_ROW_ABLATION_KERNEL(inkling_expert_row_nodecode_plan_routes_f32, 1)
+INKLING_EXPERT_ROW_ABLATION_KERNEL(inkling_expert_row_noload_plan_routes_f32, 2)
+#undef INKLING_EXPERT_ROW_ABLATION_KERNEL
 
 // Inkling 2's router selection: sigmoid every expert score, add the bias ONLY
 // to steer which experts are chosen, then renormalize the SELECTED raw scores
