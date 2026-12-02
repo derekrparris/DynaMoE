@@ -16409,6 +16409,23 @@ kernel void inkling_gate_multiply_f32(
     output[gid] *= 1.0f / (1.0f + exp(-gate[gid]));
 }
 
+// One row of floats from one buffer to another at arbitrary bind offsets.
+//
+// A chunk prefill's convolution histories are pushed by a DISPATCH rather than
+// a blit (slice 69): the push of position `i` has to land between position
+// `i - 1`'s and position `i + 1`'s convolutions, and a blit cannot be encoded
+// inside the compute encoder those run in. The offsets ride the bindings, so a
+// slot row and a ring row are the same copy with different numbers.
+kernel void inkling_copy_row_f32(
+    device const float* source [[buffer(0)]],
+    device float* destination [[buffer(1)]],
+    constant uint32_t& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) { return; }
+    destination[gid] = source[gid];
+}
+
 // A per-head L2 clip with NO learned scale, which is Inkling 2's key path: the
 // reference multiplies only the queries by `q_l2_clip.scale` and clips the keys
 // plainly. Its own kernel rather than a flag, because the scale-free form binds

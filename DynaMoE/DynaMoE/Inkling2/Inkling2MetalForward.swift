@@ -1715,6 +1715,7 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_l2_clip_scale_f32",
         "inkling_l2_clip_f32",
         "inkling_gate_multiply_f32",
+        "inkling_copy_row_f32",
         "inkling_block_read_f32",
         "inkling_attention_f32",
         "inkling_attention_int8_f32",
@@ -2618,6 +2619,12 @@ nonisolated public final class Inkling2MetalForward {
         // push into its own buffer, so the convolution binds that buffer at the
         // row its oldest tap sits in instead of staging a copy.
         deviceHistory: Inkling2DeviceHistoryBinding? = nil,
+        // Where this position's row sits in a chunk driver's slot buffer, in
+        // bytes: the projections and the post-attention stream are the stages a
+        // chunk batches, so the row it consumed or produced is slot `p` of one
+        // buffer (slice 69).
+        valuesOffset: Int = 0,
+        dynamicInputOffset: Int = 0,
         arena: Inkling2ScalarArena
     ) throws {
         let kernelSize = config.convKernelSize
@@ -2655,7 +2662,7 @@ nonisolated public final class Inkling2MetalForward {
         if isDynamic, let dynamicInputBuffer, let tapBuffer = dynamicTapsBuffer {
             try gemm(
                 encoder: encoder, role: index == 0 ? .attnKSconvProj : .attnVSconvProj,
-                layer: layer, input: dynamicInputBuffer, inputOffset: 0,
+                layer: layer, input: dynamicInputBuffer, inputOffset: dynamicInputOffset,
                 output: tapBuffer, outputOffset: 0,
                 rows: (valuesCount / headDim) * kernelSize, columns: dynamicInputWidth,
                 arena: arena
@@ -2717,7 +2724,7 @@ nonisolated public final class Inkling2MetalForward {
                 throw Inkling2ForwardError.unsupported("could not stage the dynamic convolution taps")
             }
             encoder.setComputePipelineState(try pipeline("inkling_dynamic_conv_f32"))
-            encoder.setBuffer(values, offset: 0, index: 0)
+            encoder.setBuffer(values, offset: valuesOffset, index: 0)
             encoder.setBuffer(historyBuffer, offset: historyOffset, index: 1)
             encoder.setBuffer(tapsBuffer, offset: 0, index: 2)
             encoder.setBuffer(dynamicBuffer, offset: 0, index: 3)
@@ -2730,7 +2737,7 @@ nonisolated public final class Inkling2MetalForward {
             arena.bind(UInt32(historyDepth), to: encoder, index: 10)
         } else {
             encoder.setComputePipelineState(try pipeline("inkling_short_conv_f32"))
-            encoder.setBuffer(values, offset: 0, index: 0)
+            encoder.setBuffer(values, offset: valuesOffset, index: 0)
             encoder.setBuffer(historyBuffer, offset: historyOffset, index: 1)
             encoder.setBuffer(tapsBuffer, offset: 0, index: 2)
             encoder.setBuffer(output, offset: 0, index: 3)
@@ -2750,11 +2757,12 @@ nonisolated public final class Inkling2MetalForward {
     /// `output *= sigmoid(gate)`, elementwise.
     func gateMultiply(
         encoder: MTLComputeCommandEncoder, output: MTLBuffer, gate: MTLBuffer,
-        count: Int, arena: Inkling2ScalarArena
+        count: Int, arena: Inkling2ScalarArena,
+        outputOffset: Int = 0, gateOffset: Int = 0
     ) throws {
         encoder.setComputePipelineState(try pipeline("inkling_gate_multiply_f32"))
-        encoder.setBuffer(output, offset: 0, index: 0)
-        encoder.setBuffer(gate, offset: 0, index: 1)
+        encoder.setBuffer(output, offset: outputOffset, index: 0)
+        encoder.setBuffer(gate, offset: gateOffset, index: 1)
         arena.bind(UInt32(count), to: encoder, index: 2)
         Self.bumpDispatch()
         encoder.dispatchThreads(
@@ -3403,7 +3411,13 @@ nonisolated public final class Inkling2MetalForward {
         layer: Int, isFull: Bool,
         source: Inkling2AttentionInputDeviceSource,
         workspace: Inkling2DeviceWorkspace,
-        arena: Inkling2ScalarArena
+        arena: Inkling2ScalarArena,
+        // Where the three normed rows go, in bytes, and which buffers hold
+        // them. A chunk driver's slot `p` is row `p` of ONE buffer, so a whole
+        // visit addresses eight rows of one buffer instead of one row of eight
+        // (slice 69). Nil keeps the workspace's own three buffers.
+        slotBase: Int = 0,
+        slotOutputs: [MTLBuffer]? = nil
     ) throws {
         let hidden = config.hiddenSize
         let rowBytes = hidden * MemoryLayout<Float>.stride
@@ -3434,7 +3448,8 @@ nonisolated public final class Inkling2MetalForward {
             try encodeAttentionGates(
                 encoder: encoder, layer: layer, isFull: isFull,
                 messages: messages, workspace: workspace, arena: arena,
-                stagesPrivately: true
+                stagesPrivately: true, slotBase: slotBase,
+                slotOutputs: slotOutputs
             )
             return
         }
@@ -3443,14 +3458,15 @@ nonisolated public final class Inkling2MetalForward {
         let roles: [Inkling2TensorRole] = isFull
             ? [.qInputNorm, .kInputNorm, .vInputNorm]
             : [.attnNorm, .attnNorm, .attnNorm]
-        let outputs = [workspace.queryInput, workspace.keyInput, workspace.valueInput]
+        let outputs = slotOutputs
+            ?? [workspace.queryInput, workspace.keyInput, workspace.valueInput]
         for index in 0..<3 {
             let gain = try weights.tensor(roles[index], layer: layer)
             try rmsNorm(
                 encoder: encoder,
                 input: workspace.attnReads, inputOffset: index * rowBytes,
                 gain: gain.buffer, gainOffset: Int(gain.offset),
-                output: outputs[index], outputOffset: 0,
+                output: outputs[index], outputOffset: slotBase,
                 width: hidden, arena: arena
             )
         }
@@ -3483,7 +3499,15 @@ nonisolated public final class Inkling2MetalForward {
         sink: MTLBuffer,
         output: MTLBuffer,
         arena: Inkling2ScalarArena,
-        dumpsScores: Bool = false
+        dumpsScores: Bool = false,
+        // A chunk driver's slot `p`: the query is row `p` of one buffer and the
+        // output row it writes is the same slot. `windowStart` is per position
+        // there, because eight positions append to one ring inside one visit.
+        queryOffset: Int = 0,
+        outputOffset: Int = 0,
+        windowStartOverride: Int? = nil,
+        // A chunk driver's query slots. Nil keeps the workspace's own row.
+        queryBuffer: MTLBuffer? = nil
     ) throws {
         let isFull = state.isFullAttention
         let heads = isFull ? config.numAttentionHeads : config.swaNumAttentionHeads
@@ -3509,7 +3533,7 @@ nonisolated public final class Inkling2MetalForward {
         let plan = Inkling2AttentionSplit.plan(rowCount: rows)
         let values: [UInt32] = [
             UInt32(heads), UInt32(heads / kvHeads), UInt32(headDim), UInt32(kvWidth),
-            UInt32(rows), UInt32(state.windowStart), UInt32(position),
+            UInt32(rows), UInt32(windowStartOverride ?? state.windowStart), UInt32(position),
             UInt32(config.dRel), UInt32(isFull ? config.relExtent : config.slidingWindowSize),
             UInt32(plan.chunk), UInt32(plan.splits)
         ]
@@ -3543,7 +3567,7 @@ nonisolated public final class Inkling2MetalForward {
                     "this FP32 KV ring is not backed by Metal buffers, so the attention cannot bind it"
                 )
             }
-            encoder.setBuffer(workspace.query, offset: 0, index: 0)
+            encoder.setBuffer(queryBuffer ?? workspace.query, offset: queryOffset, index: 0)
             encoder.setBuffer(deviceRing?.keys ?? workspace.stagedKeys, offset: 0, index: 1)
             encoder.setBuffer(deviceRing?.values ?? workspace.stagedValues, offset: 0, index: 2)
             encoder.setBuffer(relative, offset: 0, index: 3)
@@ -3578,7 +3602,7 @@ nonisolated public final class Inkling2MetalForward {
             }
         case .int8:
             encoder.setComputePipelineState(try pipeline("inkling_attention_split_int8_f32"))
-            encoder.setBuffer(workspace.query, offset: 0, index: 0)
+            encoder.setBuffer(queryBuffer ?? workspace.query, offset: queryOffset, index: 0)
             encoder.setBuffer(workspace.stagedKeys, offset: 0, index: 1)
             encoder.setBuffer(workspace.stagedValues, offset: 0, index: 2)
             encoder.setBuffer(workspace.stagedKeyScales, offset: 0, index: 3)
@@ -3609,7 +3633,7 @@ nonisolated public final class Inkling2MetalForward {
         // wrote.
         encoder.setComputePipelineState(try pipeline("inkling_attention_split_combine_f32"))
         encoder.setBuffer(workspace.attentionPartials, offset: 0, index: 0)
-        encoder.setBuffer(output, offset: 0, index: 1)
+        encoder.setBuffer(output, offset: outputOffset, index: 1)
         arena.bind(UInt32(heads), to: encoder, index: 2)
         arena.bind(UInt32(headDim), to: encoder, index: 3)
         arena.bind(UInt32(plan.splits), to: encoder, index: 4)
@@ -3843,7 +3867,11 @@ nonisolated public final class Inkling2MetalForward {
         // keep their own copy until the segment's wait. The workspace buffer is
         // single: 48 visits would overwrite one another's before the GPU read
         // them. Off for the per-visit path, which waits between visits.
-        stagesPrivately: Bool = false
+        stagesPrivately: Bool = false,
+        // Where the three normed rows go, in bytes, and which buffers hold
+        // them: a chunk driver's slot `p` (slice 69).
+        slotBase: Int = 0,
+        slotOutputs: [MTLBuffer]? = nil
     ) throws {
         let hidden = config.hiddenSize
         guard messages.count == 3 else {
@@ -3864,7 +3892,8 @@ nonisolated public final class Inkling2MetalForward {
         let normRoles: [Inkling2TensorRole] = isFull
             ? [.qInputNorm, .kInputNorm, .vInputNorm]
             : [.attnNorm, .attnNorm, .attnNorm]
-        let outputs = [workspace.queryInput, workspace.keyInput, workspace.valueInput]
+        let outputs = slotOutputs
+            ?? [workspace.queryInput, workspace.keyInput, workspace.valueInput]
         let rowBytes = hidden * MemoryLayout<Float>.stride
         let messageBuffer: MTLBuffer
         let messageOffset = 0
@@ -3923,7 +3952,7 @@ nonisolated public final class Inkling2MetalForward {
                 encoder: encoder,
                 input: workspace.attnReads, inputOffset: index * rowBytes,
                 gain: normGain.buffer, gainOffset: Int(normGain.offset),
-                output: outputs[index], outputOffset: 0,
+                output: outputs[index], outputOffset: slotBase,
                 width: hidden, arena: arena
             )
         }
@@ -4008,7 +4037,15 @@ nonisolated public final class Inkling2MetalForward {
         inputs: Inkling2MLPFrontInputs? = nil,
         deviceInputs: Inkling2MLPFrontDeviceInputs? = nil,
         workspace: Inkling2DeviceWorkspace,
-        arena: Inkling2ScalarArena
+        arena: Inkling2ScalarArena,
+        // Where the router's normed input goes, in bytes, and whether the
+        // router's own projection runs here. A chunk driver puts eight
+        // positions' normed rows side by side and projects them once, then runs
+        // the sigmoid and the top-k per position (slice 69).
+        normOutputOffset: Int = 0,
+        defersRouter: Bool = false,
+        // A chunk driver's router-input slots. Nil keeps the workspace's row.
+        normOutput: MTLBuffer? = nil
     ) throws {
         let appendsSeed: Bool
         let frontMessage: [Float]?
@@ -4161,14 +4198,17 @@ nonisolated public final class Inkling2MetalForward {
         // 4. The norm, the router and the selection, exactly as the front ran
         //    them; `attentionInput` is also the mixture's expert input.
         let normGain = try weights.tensor(.mlpNorm, layer: layer)
+        let normed = normOutput ?? workspace.attentionInput
         try rmsNorm(
             encoder: encoder, input: workspace.mlpInput, inputOffset: 0,
             gain: normGain.buffer, gainOffset: Int(normGain.offset),
-            output: workspace.attentionInput, outputOffset: 0, width: hidden, arena: arena
+            output: normed, outputOffset: normOutputOffset,
+            width: hidden, arena: arena
         )
+        guard !defersRouter else { return }
         try gemm(
             encoder: encoder, role: .routerWeight, layer: layer,
-            input: workspace.attentionInput, inputOffset: 0,
+            input: normed, inputOffset: normOutputOffset,
             output: workspace.routerScores, outputOffset: 0,
             rows: experts, columns: hidden, arena: arena
         )
@@ -4509,10 +4549,11 @@ nonisolated public final class Inkling2MetalForward {
     }
 
     func sigmoidInPlace(
-        encoder: MTLComputeCommandEncoder, vector: MTLBuffer, count: Int, arena: Inkling2ScalarArena
+        encoder: MTLComputeCommandEncoder, vector: MTLBuffer, count: Int,
+        arena: Inkling2ScalarArena, offset: Int = 0
     ) throws {
         encoder.setComputePipelineState(try pipeline("inkling_sigmoid_inplace_f32"))
-        encoder.setBuffer(vector, offset: 0, index: 0)
+        encoder.setBuffer(vector, offset: offset, index: 0)
         arena.bind(UInt32(count), to: encoder, index: 1)
         Self.bumpDispatch()
         encoder.dispatchThreads(
@@ -4733,10 +4774,10 @@ nonisolated public final class Inkling2MetalForward {
     func routerTopK(
         encoder: MTLComputeCommandEncoder, scores: MTLBuffer, bias: MTLBuffer, biasOffset: Int,
         indices: MTLBuffer, weights: MTLBuffer, numExperts: Int, topK: Int,
-        routeScale: Float, arena: Inkling2ScalarArena
+        routeScale: Float, arena: Inkling2ScalarArena, scoresOffset: Int = 0
     ) throws {
         encoder.setComputePipelineState(try pipeline("inkling_router_topk_f32"))
-        encoder.setBuffer(scores, offset: 0, index: 0)
+        encoder.setBuffer(scores, offset: scoresOffset, index: 0)
         encoder.setBuffer(bias, offset: 0, index: 1)
         encoder.setBuffer(indices, offset: 0, index: 2)
         encoder.setBuffer(weights, offset: 0, index: 3)
@@ -4837,7 +4878,7 @@ nonisolated public final class Inkling2MetalForward {
         plan: MTLBuffer, planIndex: Int, slotStride: Int,
         address: Inkling2ExpertSlotGeometry.SlotAddress,
         isGateUp: Bool,
-        input: MTLBuffer, output: MTLBuffer,
+        input: MTLBuffer, output: MTLBuffer, inputOffset: Int = 0,
         rows: Int, logicalColumns: Int,
         layout: Inkling2ExpertQuantLayout,
         arena: Inkling2ScalarArena
@@ -4847,7 +4888,8 @@ nonisolated public final class Inkling2MetalForward {
             encoder: encoder, slot: slot, plan: plan, planIndex: planIndex,
             slotStride: slotStride,
             address: address, isGateUp: isGateUp,
-            input: input, output: output, rows: rows, logicalColumns: logicalColumns,
+            input: input, output: output, inputOffset: inputOffset,
+            rows: rows, logicalColumns: logicalColumns,
             layout: layout,
             rowsPerGroup: Inkling2ExpertRowDispatch.rowsPerThreadgroup,
             arena: arena
@@ -4868,7 +4910,7 @@ nonisolated public final class Inkling2MetalForward {
         plan: MTLBuffer, slotStride: Int,
         address: Inkling2ExpertSlotGeometry.SlotAddress,
         isGateUp: Bool,
-        input: MTLBuffer, output: MTLBuffer,
+        input: MTLBuffer, output: MTLBuffer, inputOffset: Int = 0,
         inputRouteStride: Int, outputRouteStride: Int, routeCount: Int,
         rows: Int, logicalColumns: Int,
         layout: Inkling2ExpertQuantLayout,
@@ -4879,7 +4921,7 @@ nonisolated public final class Inkling2MetalForward {
             encoder: encoder, slot: slot, plan: plan,
             slotStride: slotStride,
             address: address, isGateUp: isGateUp,
-            input: input, output: output,
+            input: input, output: output, inputOffset: inputOffset,
             inputRouteStride: inputRouteStride, outputRouteStride: outputRouteStride,
             routeCount: routeCount,
             rows: rows, logicalColumns: logicalColumns,
@@ -5162,11 +5204,17 @@ nonisolated public final class Inkling2MetalForward {
         addsFoldedResidual: Bool,
         workspace: Inkling2DeviceWorkspace,
         deviceHistory: Inkling2DeviceHistoryBinding? = nil,
-        arena: Inkling2ScalarArena
+        arena: Inkling2ScalarArena,
+        // Where the expert input sits, in bytes, and which buffer holds it: a
+        // chunk driver's slot `p`, which is that position's normed router row
+        // (slice 69). Nil keeps the workspace's `attentionInput`.
+        expertInputOffset: Int = 0,
+        expertInput: MTLBuffer? = nil
     ) throws -> UInt64 {
         let hiddenWidth = config.hiddenSize
         let intermediate = config.moeIntermediateSize
         let topK = config.numExpertsPerToken
+        let expertRow = expertInput ?? workspace.attentionInput
         let slotStride = installed.geometry.slotBytes
         let address = installed.geometry.slotAddress
         // The layouts only: expert 0 was resolved twice a visit purely to read
@@ -5196,7 +5244,8 @@ nonisolated public final class Inkling2MetalForward {
                 encoder: encoder, slot: slotBuffer,
                 plan: workspace.routePlan, slotStride: slotStride,
                 address: address, isGateUp: true,
-                input: workspace.attentionInput, output: workspace.expertGateUpRoutes,
+                input: expertRow, output: workspace.expertGateUpRoutes,
+                inputOffset: expertInputOffset,
                 inputRouteStride: 0, outputRouteStride: 2 * intermediate,
                 routeCount: topK,
                 rows: 2 * intermediate, logicalColumns: hiddenWidth,
@@ -5230,7 +5279,8 @@ nonisolated public final class Inkling2MetalForward {
                     encoder: encoder, slot: slotBuffer,
                     plan: workspace.routePlan, planIndex: route,
                     slotStride: slotStride, address: address, isGateUp: true,
-                    input: workspace.attentionInput, output: workspace.expertGateUp,
+                    input: expertRow, output: workspace.expertGateUp,
+                    inputOffset: expertInputOffset,
                     rows: 2 * intermediate, logicalColumns: hiddenWidth,
                     layout: gateUpLayout, arena: arena
                 )
@@ -5976,6 +6026,18 @@ nonisolated public final class Inkling2MetalForward {
     private var prefillPartners: (workspace: Inkling2DeviceWorkspace,
                                   mirror: Inkling2DevicePositionState)?
 
+    /// The slot-batched prefill's buffers, built on first use (slice 69): the
+    /// eight-row scratch the five shared dispatches address, and the seven
+    /// extra in-flight positions a chunk of eight needs.
+    var chunkScratchBuffer: Inkling2ChunkScratch?
+    var chunkPartnerCache: [(workspace: Inkling2DeviceWorkspace,
+                             mirror: Inkling2DevicePositionState)]?
+    /// A parity probe: read the running hidden back after every visit, which is
+    /// what `positionCommitEveryVisit` does for the per-position loop. Off in
+    /// production -- it costs a commit a visit.
+    public var recordsChunkVisitOutputs = false
+    public var chunkVisitOutputs: [Int: [Float]] = [:]
+
     /// A prefill's second workspace. Built without the KV staging mirror for
     /// the reason `Inkling2DeviceWorkspace.includesKVStaging` gives: a block
     /// binds each visit's own ring, so the mirror is RAM for rows nothing reads.
@@ -6037,6 +6099,30 @@ nonisolated public final class Inkling2MetalForward {
             )
         }
         guard !embeddings.isEmpty else { return [:] }
+        if Self.batchesPrefillProjections {
+            // Slice 69: the block is cut into chunks of up to eight positions
+            // and each chunk runs ONE schedule with five slot dispatches inside
+            // every visit. The arithmetic is the same dot product in a
+            // different reduction order, so the answer moves by the same kind
+            // of amount the FP8 store's does and the greedy continuation is
+            // what is gated.
+            var chunked: [Int: [Float]] = [:]
+            var start = 0
+            while start < positions.count {
+                let end = min(start + Inkling2ChunkScratch.slots, positions.count)
+                let slice = try runChunkPositions(
+                    embeddings: Array(embeddings[start..<end]),
+                    positions: Array(positions[start..<end]),
+                    workspace: workspace,
+                    storage: storage,
+                    wantsOutput: { wantsOutput(start + $0) },
+                    profile: profile
+                )
+                for (offset, values) in slice { chunked[start + offset] = values }
+                start = end
+            }
+            return chunked
+        }
         let shared = try positionDeviceState()
         let partner = try prefillPartner(storage: storage)
         let workspaces = [workspace, partner.workspace]
@@ -6069,13 +6155,15 @@ nonisolated public final class Inkling2MetalForward {
         dynamicInput: [Float], layer: Int,
         output: MTLBuffer,
         deviceHistory: Inkling2DeviceHistoryBinding? = nil,
-        arena: Inkling2ScalarArena
+        arena: Inkling2ScalarArena,
+        valuesOffset: Int = 0
     ) throws {
         try convolve(
             encoder: encoder, state: state, index: 2,
             values: values, valuesCount: valuesCount, dynamicInput: dynamicInput,
             layer: layer, isFull: false, headDim: config.headDim,
-            output: output, deviceHistory: deviceHistory, arena: arena
+            output: output, deviceHistory: deviceHistory,
+            valuesOffset: valuesOffset, arena: arena
         )
     }
 

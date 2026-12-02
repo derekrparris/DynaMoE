@@ -3290,6 +3290,10 @@ final class Inkling2DeviceKernelTests: XCTestCase {
 
             var installsBlockRunner: Bool { self == .block }
         }
+        // Slice 67's own driver, with slice 69's chunk seam pinned OFF: this case
+        // asserts bit-identity, and a chunk's slot kernels are a different
+        // reduction order (1.1e-06 over a whole prompt, `testAChunkOfEight…`).
+        Inkling2MetalForward.batchesPrefillProjections = false
         func install(_ arm: Arm) {
             if arm.installsBlockRunner {
                 forward.positionRunner = nil
@@ -8939,6 +8943,346 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 "visit \(worstVisit.index) at position \(position)"
             )
         }
+        withExtendedLifetime(engine) {}
+    }
+
+    /// A chunk of positions is the per-position walk.
+    ///
+    /// The slot kernels compute the same dot product as their per-position
+    /// siblings, so the two forms differ only in reduction order -- which is
+    /// exactly the difference that can flip a top-8 of 128 experts. The gate is
+    /// therefore threefold: a chunk of ONE against the walk (bit-identical, and
+    /// the case that isolates a visit's own encoding), every position of the
+    /// whole prompt against the walk, and the GREEDY token at every position,
+    /// because a routing flip moves the answer and a tolerance alone would not
+    /// notice.
+    ///
+    /// Both arms run the app's own entry (`forwardBlock`, which asks every
+    /// position for logits) so the seam under test is the one production uses.
+    func testAChunkOfEightIsThePerPositionWalk() throws {
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let prompt = try Inkling2Prompt().render(
+            turns: [
+                .system("You are a helpful assistant."),
+                .user([.text("Name the capital of France, then the capital of Japan.")])
+            ],
+            effort: 0, tools: []
+        )
+        let promptIds = try tokenizer.encode(text: prompt).map { Int($0) }
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let (device, library, queue) = try environment()
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+
+        func worst(_ actual: [Float], _ expected: [Float]) -> Float {
+            guard actual.count == expected.count, !actual.isEmpty else { return .infinity }
+            var scale: Float = 0
+            var maximum: Float = 0
+            for index in 0..<actual.count {
+                scale = max(scale, abs(expected[index]))
+                maximum = max(maximum, abs(actual[index] - expected[index]))
+            }
+            return scale > 0 ? maximum / scale : maximum
+        }
+
+        /// One arm: a fresh executor, a fresh sequence, a fresh arena.
+        func run(
+            chunked: Bool, count: Int,
+            onVisit: ((Int, [Float]) -> Void)? = nil
+        ) throws -> [[Float]] {
+            let forward = try Inkling2CPUForward(config: config, weights: source)
+            let weights = try Inkling2DeviceWeights(
+                config: config, catalog: catalog, shardBuffers: shardBuffers,
+                fileOrigins: InferenceEngine.shardFileOrigins(
+                    original: rawSummary, segmented: summary
+                )
+            )
+            let metal = try Inkling2MetalForward(
+                device: device, library: library, queue: queue,
+                weights: weights, host: forward
+            )
+            let workspace = try Inkling2DeviceWorkspace(
+                device: device, config: config, stagedPositions: 2_048
+            )
+            let line = try inkling2InstallExpertArenas(
+                executor: metal, weights: weights, summary: summary, snapshot: snapshot,
+                config: config, catalog: catalog, positions: 2_048
+            )
+            XCTAssertFalse(line.contains("no arena"), line)
+            defer { metal.removeExpertArena() }
+            forward.positionsRunner = { embeddings, blockPositions, wants in
+                try metal.runPositions(
+                    embeddings: embeddings, positions: blockPositions,
+                    workspace: workspace, storage: .float32, wantsOutput: wants
+                )
+            }
+            forward.headRunner = {
+                try metal.headLogits(hidden: $0, workspace: workspace)
+            }
+            let previous = Inkling2MetalForward.batchesPrefillProjections
+            Inkling2MetalForward.batchesPrefillProjections = chunked
+            defer { Inkling2MetalForward.batchesPrefillProjections = previous }
+            // Each arm's own per-visit read-back: the per-position loop's
+            // `positionCommitEveryVisit` and the chunk driver's equivalent. The
+            // `defer` is at FUNCTION scope on purpose -- inside the `if` below it
+            // would fire when that block exits, i.e. before the run.
+            if onVisit != nil {
+                if chunked {
+                    metal.recordsChunkVisitOutputs = true
+                } else {
+                    metal.positionCommitEveryVisit = true
+                }
+            }
+            defer {
+                let source = chunked ? metal.chunkVisitOutputs : metal.positionVisitOutputs
+                for index in 0..<source.count {
+                    if let row = source[index] { onVisit?(index, row) }
+                }
+            }
+            return try forward.forwardBlock(
+                tokenIds: Array(promptIds.prefix(count)), startingAt: 0
+            )
+        }
+
+        // A chunk of ONE: bit-identical, and it isolates the visit's own
+        // encoding from the cross-position logic.
+        let singleWalk = try run(chunked: false, count: 1)
+        let singleChunk = try run(chunked: true, count: 1)
+        XCTAssertEqual(singleChunk.count, 1, "the chunk answered its position")
+        if let expected = singleWalk.first, let actual = singleChunk.first {
+            print(String(
+                format: "\u{1F50E} [inkling2 chunk] count 1: logits rel %.3e",
+                worst(actual, expected)
+            ))
+            XCTAssertLessThanOrEqual(
+                worst(actual, expected), 1e-6,
+                "a chunk of one is the per-position loop"
+            )
+        }
+
+        // Visit by visit on that same position, which localizes a difference to
+        // the first visit that has one instead of to "the graph".
+        var walkVisits: [Int: [Float]] = [:]
+        _ = try run(chunked: false, count: 1) { index, row in walkVisits[index] = row }
+        var chunkVisits: [Int: [Float]] = [:]
+        _ = try run(chunked: true, count: 1) { index, row in chunkVisits[index] = row }
+        var worstVisit: (index: Int, relative: Float) = (-1, 0)
+        var movedVisits: [Int] = []
+        for index in 0..<walkVisits.count {
+            guard let expected = walkVisits[index], let actual = chunkVisits[index] else {
+                XCTFail("visit \(index) missing from one arm")
+                continue
+            }
+            let error = worst(actual, expected)
+            if error > 1e-4 { movedVisits.append(index) }
+            if error > worstVisit.relative { worstVisit = (index, error) }
+        }
+        print(String(
+            format: "\u{1F50E} [inkling2 chunk] visits: %d walked, %d chunked, "
+                + "worst %d at %.3e",
+            walkVisits.count, chunkVisits.count, worstVisit.index, worstVisit.relative
+        ))
+        XCTAssertEqual(movedVisits, [], "a visit's running hidden moved")
+
+        // The whole prompt, every position: the answer gate.
+        let positions = min(promptIds.count, 32)
+        let walk = try run(chunked: false, count: positions)
+        let chunk = try run(chunked: true, count: positions)
+        XCTAssertEqual(chunk.count, walk.count, "the chunk answered every position")
+        var worstOverall: Float = 0
+        var moved: [Int] = []
+        for position in 0..<min(walk.count, chunk.count) {
+            let expected = walk[position]
+            let actual = chunk[position]
+            worstOverall = max(worstOverall, worst(actual, expected))
+            let expectedTop = expected.indices.max { expected[$0] < expected[$1] }
+            let actualTop = actual.indices.max { actual[$0] < actual[$1] }
+            if expectedTop != actualTop { moved.append(position) }
+            print(String(
+                format: "\u{1F50E} [inkling2 chunk] position %2d: logits rel %.3e, top %d/%d",
+                position, worst(actual, expected), expectedTop ?? -1, actualTop ?? -1
+            ))
+        }
+        print(String(
+            format: "\u{1F50E} [inkling2 chunk] %d positions: worst logits rel %.3e, %d moved",
+            positions, worstOverall, moved.count
+        ))
+        XCTAssertLessThanOrEqual(
+            worstOverall, 1e-2,
+            "the chunk driver's logits against the per-position walk"
+        )
+        XCTAssertEqual(moved, [], "a greedy token moved between the chunk and the walk")
+        withExtendedLifetime(engine) {}
+    }
+
+    /// What a chunk driver is worth to a prefill, at a length a turn reaches.
+    ///
+    /// The two arms are the same shards, the same stream and the same whole-set
+    /// arena, each with its own executor and sequence, rotated over rounds with
+    /// the first discarded (`#53`'s rule): the per-position loop slice 67 left,
+    /// and the chunk of eight slice 69 builds. Both ask only the LAST position
+    /// for logits (`forwardPrefill`), which is what a turn does.
+    ///
+    /// Opt-in behind `/tmp/dynamoe_inkling2_prefill_chunk` (~5 min at `-O` for
+    /// the default 32 positions and four rounds).
+    func testWhatAChunkDriverIsWorthToAPrefill() throws {
+        guard FileManager.default.fileExists(
+            atPath: "/tmp/dynamoe_inkling2_prefill_chunk"
+        ) else {
+            throw XCTSkip("enable /tmp/dynamoe_inkling2_prefill_chunk")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let prompt = try Inkling2Prompt().render(
+            turns: [
+                .system("You are a helpful assistant."),
+                .user([.text("Name the capital of France, then the capital of Japan.")])
+            ],
+            effort: 0, tools: []
+        )
+        let promptIds = try tokenizer.encode(text: prompt).map { Int($0) }
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let (device, library, queue) = try environment()
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        // The stream repeats the prompt so a 32-position arm is long enough for
+        // the chunk's own amortization to show; the KV ring is what a longer one
+        // would grow.
+        var stream = promptIds
+        while stream.count < 64 { stream.append(contentsOf: promptIds) }
+        let positions = 32
+        let ids = Array(stream.prefix(positions))
+
+        func time(_ chunked: Bool) throws -> (seconds: Double, logits: [Float]) {
+            let forward = try Inkling2CPUForward(config: config, weights: source)
+            let weights = try Inkling2DeviceWeights(
+                config: config, catalog: catalog, shardBuffers: shardBuffers,
+                fileOrigins: InferenceEngine.shardFileOrigins(
+                    original: rawSummary, segmented: summary
+                )
+            )
+            let metal = try Inkling2MetalForward(
+                device: device, library: library, queue: queue,
+                weights: weights, host: forward
+            )
+            let workspace = try Inkling2DeviceWorkspace(
+                device: device, config: config, stagedPositions: 2_048
+            )
+            let line = try inkling2InstallExpertArenas(
+                executor: metal, weights: weights, summary: summary, snapshot: snapshot,
+                config: config, catalog: catalog, positions: 2_048
+            )
+            XCTAssertFalse(line.contains("no arena"), line)
+            defer { metal.removeExpertArena() }
+            forward.positionsRunner = { embeddings, blockPositions, wants in
+                try metal.runPositions(
+                    embeddings: embeddings, positions: blockPositions,
+                    workspace: workspace, storage: .float32, wantsOutput: wants
+                )
+            }
+            forward.headRunner = {
+                try metal.headLogits(hidden: $0, workspace: workspace)
+            }
+            let previous = Inkling2MetalForward.batchesPrefillProjections
+            Inkling2MetalForward.batchesPrefillProjections = chunked
+            defer { Inkling2MetalForward.batchesPrefillProjections = previous }
+            let began = DispatchTime.now().uptimeNanoseconds
+            let logits = try forward.forwardPrefill(tokenIds: ids, startingAt: 0)
+            let ended = DispatchTime.now().uptimeNanoseconds
+            return (Double(ended - began) / 1e9, logits)
+        }
+
+        let rounds = 4
+        var rows: [(walk: Double, chunk: Double)] = []
+        for round in 0..<rounds {
+            // The arm order rotates every round so neither one always pays the
+            // cold arena first.
+            let walk: Double
+            let chunk: Double
+            if round % 2 == 0 {
+                walk = try time(false).seconds
+                chunk = try time(true).seconds
+            } else {
+                chunk = try time(true).seconds
+                walk = try time(false).seconds
+            }
+            rows.append((walk: walk, chunk: chunk))
+            print(String(
+                format: "\u{1F50E} [inkling2 chunk] round %d: walk %.2f ms/position, "
+                    + "chunk %.2f ms/position, %.3fx",
+                round, walk * 1000 / Double(positions),
+                chunk * 1000 / Double(positions), walk / chunk
+            ))
+        }
+        // The MEDIAN of the measured rounds, not the mean: an arm here installs
+        // and drops a 14.59 GB expert arena, so a round late in a process meets a
+        // machine the earlier ones squeezed, and that round is an artefact of the
+        // harness rather than of the arm (slice 53/54's rule, and the same one).
+        // Round 0 pays the cold arena and is discarded (`#53`). A round whose
+        // walk is more than twice the fastest round's is the HARNESS's own
+        // pressure -- each arm installs and drops a 14.59 GB arena, so the last
+        // round of a process meets a machine the earlier ones squeezed -- and it
+        // is dropped by that rule rather than by picking a favourite.
+        let fresh = Array(rows.dropFirst())
+        let fastest = fresh.map(\.walk).min() ?? 0
+        let measured = fresh.filter { $0.walk <= 2 * fastest }
+        let dropped = fresh.count - measured.count
+        let ratios = measured.map { $0.walk / $0.chunk }.sorted()
+        let walkTimes = measured.map(\.walk).sorted()
+        let chunkTimes = measured.map(\.chunk).sorted()
+        let median = { (values: [Double]) -> Double in
+            values[values.count / 2]
+        }
+        let wins = ratios.filter { $0 > 1 }.count
+        print(String(
+            format: "\u{1F50E} [inkling2 chunk] %d positions, %d measured rounds: "
+                + "walk median %.2f, chunk median %.2f ms/position, ratio median %.3fx "
+                + "(range %.3f-%.3f), chunk faster in %d of %d (%d dropped as pressure)",
+            positions, measured.count,
+            median(walkTimes) * 1000 / Double(positions),
+            median(chunkTimes) * 1000 / Double(positions),
+            median(ratios), ratios.first ?? 0, ratios.last ?? 0,
+            wins, ratios.count, dropped
+        ))
+        XCTAssertGreaterThan(
+            median(ratios), 1,
+            "the chunk driver has to be the faster arm at the median round"
+        )
         withExtendedLifetime(engine) {}
     }
 

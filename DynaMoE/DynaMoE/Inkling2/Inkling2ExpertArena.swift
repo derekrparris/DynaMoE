@@ -657,7 +657,7 @@ nonisolated public enum Inkling2SlotProjection {
         slot: MTLBuffer, slotBaseOffset: Int,
         address: Inkling2ExpertSlotGeometry.SlotAddress,
         isGateUp: Bool,
-        input: MTLBuffer, output: MTLBuffer,
+        input: MTLBuffer, output: MTLBuffer, inputOffset: Int = 0,
         rows: Int, logicalColumns: Int,
         layout: Inkling2ExpertQuantLayout, outerScale: Float,
         threadgroup: Int = Inkling2ExpertRowDispatch.threadgroup,
@@ -668,7 +668,7 @@ nonisolated public enum Inkling2SlotProjection {
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(slot, offset: 0, index: 0)
         encoder.setBuffer(slot, offset: 0, index: 1)
-        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(input, offset: inputOffset, index: 2)
         encoder.setBuffer(output, offset: 0, index: 3)
         arena.bind(UInt32(logicalColumns), to: encoder, index: 4)
         arena.bind(UInt32(region.weightRowStride), to: encoder, index: 5)
@@ -707,7 +707,7 @@ nonisolated public enum Inkling2SlotProjection {
         slotStride: Int,
         address: Inkling2ExpertSlotGeometry.SlotAddress,
         isGateUp: Bool,
-        input: MTLBuffer, output: MTLBuffer,
+        input: MTLBuffer, output: MTLBuffer, inputOffset: Int = 0,
         inputRouteStride: Int, outputRouteStride: Int,
         routeCount: Int,
         rows: Int, logicalColumns: Int,
@@ -720,7 +720,7 @@ nonisolated public enum Inkling2SlotProjection {
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(slot, offset: 0, index: 0)
         encoder.setBuffer(slot, offset: 0, index: 1)
-        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(input, offset: inputOffset, index: 2)
         encoder.setBuffer(output, offset: 0, index: 3)
         arena.bind(UInt32(logicalColumns), to: encoder, index: 4)
         arena.bind(UInt32(region.weightRowStride), to: encoder, index: 5)
@@ -766,7 +766,7 @@ nonisolated public enum Inkling2SlotProjection {
         slotStride: Int,
         address: Inkling2ExpertSlotGeometry.SlotAddress,
         isGateUp: Bool,
-        input: MTLBuffer, output: MTLBuffer,
+        input: MTLBuffer, output: MTLBuffer, inputOffset: Int = 0,
         rows: Int, logicalColumns: Int,
         layout: Inkling2ExpertQuantLayout,
         threadgroup: Int = Inkling2ExpertRowDispatch.threadgroup,
@@ -777,7 +777,7 @@ nonisolated public enum Inkling2SlotProjection {
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(slot, offset: 0, index: 0)
         encoder.setBuffer(slot, offset: 0, index: 1)
-        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(input, offset: inputOffset, index: 2)
         encoder.setBuffer(output, offset: 0, index: 3)
         arena.bind(UInt32(logicalColumns), to: encoder, index: 4)
         arena.bind(UInt32(region.weightRowStride), to: encoder, index: 5)
