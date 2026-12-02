@@ -1491,20 +1491,45 @@ nonisolated public struct Inkling2PackedExpertMatrix: Sendable, Equatable {
         }
     }
 
-    /// One logical row, dequantized and rounded to BF16 -- the HF-reference
-    /// profile's view of the weight. Rounding is to the BF16 grid (eight
-    /// explicit mantissa bits) because Transformers dequantizes to BF16 before
-    /// an ordinary BF16 projection.
-    public func bf16Row(_ row: Int) -> [Float] {
-        (0..<logicalColumns).map { Inkling2Element.roundToBF16(value(row: row, column: $0)) }
+    /// One logical row, dequantized into FP32.
+    ///
+    /// The value is held at FP32 because that is what the released reference
+    /// holds: Transformers maps the checkpoint's packed `w13_weight` /
+    /// `w13_weight_scale` pair onto a dense `gate_up_proj` and dequantizes it in
+    /// the LOAD dtype, which is FP32, so only a few hundred of a sampled 4,096
+    /// values land on the BF16 grid (`Tools/inkling2_reference_profile.py` is
+    /// the measurement). This port used to round every dequantized weight to
+    /// BF16 so its device kernel and its host graph could not disagree; slice 37
+    /// priced that round at a quarter of the mixture leg, slice 65 attributed it
+    /// to 73-84% of the gap to a DeepSeek-layout twin of the same expert, and
+    /// slice 66 removed it from BOTH sides at once -- which is the only way the
+    /// two can stay equal AND move toward the reference.
+    public func fp32Row(_ row: Int) -> [Float] {
+        (0..<logicalColumns).map { value(row: row, column: $0) }
     }
 
-    /// `y = W @ x` for one output row, in the HF-reference profile.
+    /// `y = W @ x` for one output row, in the reference's own arithmetic: the
+    /// dequantized weight stays FP32 through the multiply.
     ///
     /// The block scale is decoded once per `blockSize` columns rather than per
     /// column: 32 consecutive values share one scale byte, and decoding it per
     /// column was the inner loop of every expert projection.
+    ///
+    /// `projectRoundedToBF16` is the rule this used to be; it is kept as the
+    /// control the slice-66 answer gate walks beside this one.
     public func project(row: Int, input: [Float]) -> Float {
+        project(row: row, input: input, roundsToBF16: false)
+    }
+
+    /// The pre-slice-66 rule: every dequantized weight rounded to the BF16 grid
+    /// before the multiply. Not dispatched by the graph; it is the other arm of
+    /// the answer gate, and the rule `Inkling2Element.roundToBF16`'s own test
+    /// pins the rounding grid of.
+    public func projectRoundedToBF16(row: Int, input: [Float]) -> Float {
+        project(row: row, input: input, roundsToBF16: true)
+    }
+
+    private func project(row: Int, input: [Float], roundsToBF16: Bool) -> Float {
         guard row >= 0, row < rows else { return 0 }
         let count = min(input.count, logicalColumns)
         var total: Float = 0
@@ -1525,18 +1550,23 @@ nonisolated public struct Inkling2PackedExpertMatrix: Sendable, Equatable {
                 while column < end {
                     let byte = weight[weightBase + column / 2]
                     let nibble = column % 2 == 0 ? byte & 0xF : byte >> 4
-                    total += Inkling2Element.roundToBF16(Inkling2Element.decodeE2M1(nibble) * scale) * input[column]
+                    total += Self.held(Inkling2Element.decodeE2M1(nibble) * scale, roundsToBF16)
+                        * input[column]
                     column += 1
                 }
             case .mxfp8:
                 while column < end {
                     let value = Inkling2Element.decodeE4M3(weight[weightBase + column])
-                    total += Inkling2Element.roundToBF16(value * scale) * input[column]
+                    total += Self.held(value * scale, roundsToBF16) * input[column]
                     column += 1
                 }
             }
         }
         return total
+    }
+
+    private static func held(_ value: Float, _ roundsToBF16: Bool) -> Float {
+        roundsToBF16 ? Inkling2Element.roundToBF16(value) : value
     }
 
     /// The fused `w13` bank interleaves gate and up along its output dimension:

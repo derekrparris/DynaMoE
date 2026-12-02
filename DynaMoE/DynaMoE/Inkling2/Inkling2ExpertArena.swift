@@ -561,28 +561,73 @@ nonisolated private final class Inkling2ReadFailure: @unchecked Sendable {
 /// sums with the same lane map and reduces with a bare `simd_sum` instead of
 /// `threadgroup_reduce_sum`'s three barriers, measured 0.967 ms against the
 /// block kernel's 1.005 -- 4% for a bit-identical output (worst relative
-/// 0.00e+00 over the mixture's 2,304 outputs). That is what ships.
+/// 0.00e+00 over the mixture's 2,304 outputs). That is the shape that ships.
+///
+/// Slice 66 changed the ARITHMETIC, not the shape: every production form now
+/// holds the dequantized weight at FP32 instead of rounding it to BF16 first.
+/// Slice 37's control is why (0.728 ms against 1.005), slice 65 attributed it
+/// (35% of the leg, 73-84% of the gap to an MXFP4 twin of the same expert), and
+/// the rule is the REFERENCE's: Transformers dequantizes the packed pair in the
+/// load dtype, i.e. FP32 (`Tools/inkling2_reference_profile.py`). The rounded
+/// forms stay in the shader library as the gate's other arm, reachable through
+/// `variant`, because the pre-slice-66 walk is what the answer gate compares
+/// the new rule against (4 of 1,032 positions move, every one of them decided
+/// by a margin inside the walk's own near-tie tail).
 nonisolated public enum Inkling2ExpertRowDispatch {
-    public static let kernelName = "inkling_expert_row_group1_f32"
+    /// The production constant form: the mmap path's kernel, round-free.
+    public static let kernelName = "inkling_expert_row_noround_f32"
     /// The same width-1 body addressed by a route plan (slice 48), for a mixture
     /// whose slots a device resolves. A second KERNEL rather than an optional
     /// binding on the first: the mmap path keeps the argument list it was
     /// measured with, and the two bodies cannot drift because they are one
     /// `inkling_expert_row_group_body`.
-    public static let planKernelName = "inkling_expert_row_group1_plan_f32"
+    public static let planKernelName = "inkling_expert_row_group1_plan_noround_f32"
     /// The same width-1 body with the ROUTE on the grid's y axis (slice 56).
     /// One dispatch covers every route, which is thirty-one fewer launches a
     /// visit than the per-route loop; a threadgroup's own work is identical, so
     /// the fused form is checked against the per-route form to the bit.
-    public static let plannedRoutesKernelName = "inkling_expert_row_group1_plan_routes_f32"
+    public static let plannedRoutesKernelName = "inkling_expert_row_noround_plan_routes_f32"
+    /// The pre-slice-66 family: the same three bodies with `inkling_round_bf16`
+    /// kept. Nothing in the graph dispatches these; they are built (so the
+    /// pipeline registry can hand one out) because the answer gate walks the old
+    /// arithmetic beside the new one, and because a reinstated round has to be a
+    /// `variant` rather than an edit to a name.
+    public static let roundedKernelName = "inkling_expert_row_group1_f32"
+    public static let roundedPlanKernelName = "inkling_expert_row_group1_plan_f32"
+    public static let roundedPlannedRoutesKernelName = "inkling_expert_row_group1_plan_routes_f32"
     public static let threadgroup = 32
     /// Output rows one threadgroup projects. More than 1 is the priced shape
     /// that lost; it stays available so the table can be re-measured.
     public static let rowsPerThreadgroup = 1
-    /// The group-family kernel of a given width.
+    /// Which arithmetic the projection dispatches. `production` is the shipped
+    /// rule; `rounded` is the control the slice-66 gate walks, and it exists so
+    /// that a walk can be told which of the two it ran.
+    public enum Variant: String, Sendable {
+        case production
+        case rounded
+    }
+    /// Test-only: the graph reads this on every mixture dispatch, so a gate can
+    /// switch arithmetic between two walks of the same process. Production
+    /// leaves it alone.
+    nonisolated(unsafe) public static var variant: Variant = .production
+    /// The three names the graph resolves through `variant`. They are read at
+    /// DISPATCH time rather than captured, which is what lets the gate change
+    /// arithmetic and rebuild nothing.
+    public static var resolvedKernelName: String {
+        variant == .rounded ? roundedKernelName : kernelName
+    }
+    public static var resolvedPlanKernelName: String {
+        variant == .rounded ? roundedPlanKernelName : planKernelName
+    }
+    public static var resolvedPlannedRoutesKernelName: String {
+        variant == .rounded ? roundedPlannedRoutesKernelName : plannedRoutesKernelName
+    }
+    /// The group-family kernel of a given width. Width 1 is production; the
+    /// wider forms are slice 37's measured losers and keep the rounded rule they
+    /// were measured under, so the table stays comparable to its record.
     public static func groupKernelName(rowsPerGroup: Int) -> String? {
         switch rowsPerGroup {
-        case 1: return "inkling_expert_row_group1_f32"
+        case 1: return kernelName
         case 2: return "inkling_expert_row_group2_f32"
         case 4: return "inkling_expert_row_group4_f32"
         case 8: return "inkling_expert_row_group8_f32"

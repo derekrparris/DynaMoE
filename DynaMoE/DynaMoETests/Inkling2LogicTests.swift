@@ -3604,16 +3604,36 @@ final class Inkling2PackedExpertTests: XCTestCase {
         XCTAssertEqual(matrix.value(row: 0, column: 1), -1.0)
     }
 
-    /// The HF-reference profile rounds each dequantized weight to BF16 before
-    /// projecting, which is what Transformers' dense fallback does.
-    func testTheReferenceProfileProjectsInBf16() {
+    /// The projection holds each dequantized weight at FP32, which is what the
+    /// released reference holds: Transformers dequantizes the packed pair in the
+    /// load dtype, i.e. FP32, so only a few hundred of a sampled 4,096 values
+    /// are even on the BF16 grid (`Tools/inkling2_reference_profile.py`).
+    ///
+    /// This test used to assert the opposite -- that the rule rounds to BF16 --
+    /// on the belief that the reference dequantized to BF16. That belief was
+    /// wrong, and slice 66 dropped the round from the host rule AND the device
+    /// kernels together. The fixture below is the witness: `3 * (1025/1024)` is
+    /// `3.0029296875`, whose BF16 neighbour is exactly `3.0`, so a reinstated
+    /// round is a different number rather than a rounding-sized one.
+    func testTheProjectionHoldsTheDequantizedValueAtFp32() {
         let matrix = nvfp4Matrix()
-        let row = matrix.bf16Row(0)
+        let row = matrix.fp32Row(0)
         XCTAssertEqual(row, [1.0, -2.0, 3.0, 0.0])
         XCTAssertEqual(matrix.project(row: 0, input: [1, 1, 1, 1]), 2.0)
         XCTAssertEqual(matrix.project(row: 0, input: [0.5, 0, 0, 0]), 0.5)
         // A short input is read as far as it goes, never past its end.
         XCTAssertEqual(matrix.project(row: 0, input: [1]), 1.0)
+
+        let offGrid = Inkling2PackedExpertMatrix(
+            layout: matrix.layout, weight: matrix.weight, weightRowStride: matrix.weightRowStride,
+            scales: matrix.scales, scaleRowStride: matrix.scaleRowStride,
+            rows: matrix.rows, logicalColumns: matrix.logicalColumns,
+            expertAmax: 1025, outerScaleDenominator: 1024
+        )
+        XCTAssertEqual(offGrid.value(row: 0, column: 2), 3.0029296875)
+        XCTAssertEqual(offGrid.project(row: 0, input: [0, 0, 1, 0]), 3.0029296875)
+        // The control, unchanged: the rule the port shipped before slice 66.
+        XCTAssertEqual(offGrid.projectRoundedToBF16(row: 0, input: [0, 0, 1, 0]), 3.0)
     }
 
     func testBF16RoundingUsesSevenExplicitMantissaBits() {

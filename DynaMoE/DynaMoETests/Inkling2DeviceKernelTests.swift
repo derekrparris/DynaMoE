@@ -4112,10 +4112,16 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     ///
     /// The NVFP4 case is the one that matters: nothing on the device reads that
     /// packing yet, and its quirks (two values per byte, low nibble first, 16
-    /// blocks, an outer amax scale, a BF16 rounding of each product) are each a
-    /// way to be quietly wrong. The column count is odd-block aware (a partial
-    /// last block) and the row stride is wider than the logical row, so a
-    /// stride bug cannot hide.
+    /// blocks, an outer amax scale, and -- until slice 66 -- a BF16 rounding of
+    /// each product) are each a way to be quietly wrong. The column count is
+    /// odd-block aware (a partial last block) and the row stride is wider than
+    /// the logical row, so a stride bug cannot hide.
+    ///
+    /// `roundsToBF16` selects the RULE, because the library now holds both: the
+    /// three production forms hold the dequantized weight at FP32 (the
+    /// reference's arithmetic) and the pre-slice-66 forms round it. Comparing a
+    /// kernel against the other arithmetic is the failure this parameter exists
+    /// to make impossible.
     func testTheExpertRowMatchesTheHostRule() throws {
         let (device, _, _) = try environment()
 
@@ -4126,6 +4132,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         /// production), and the odd stride is the one that catches a stride bug.
         func check(
             _ name: String, _ layout: Inkling2ExpertQuantLayout, aligned: Bool,
+            roundsToBF16: Bool,
             rows: Int = 2, rowsPerGroup: Int = 1
         ) throws {
             let logicalColumns = 40
@@ -4169,7 +4176,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 rows: rows, logicalColumns: logicalColumns,
                 expertAmax: amax, outerScaleDenominator: denominator
             )
-            let expected = (0..<rows).map { matrix.project(row: $0, input: input) }
+            let expected = (0..<rows).map {
+                roundsToBF16
+                    ? matrix.projectRoundedToBF16(row: $0, input: input)
+                    : matrix.project(row: $0, input: input)
+            }
 
             let weightBuffer = try XCTUnwrap(device.makeBuffer(
                 bytes: weight, length: weight.count, options: .storageModeShared))
@@ -4223,22 +4234,33 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // runs at 2 rows as well, which is a PARTIAL group for every width
         // above it, and at 5 rows, which is a full group plus a partial one --
         // the tail is where a group kernel indexes past its row count.
-        for (name, rowsPerGroup) in [
-            ("inkling_expert_row_f32", 1), ("inkling_expert_row_bits_f32", 1),
-            ("inkling_expert_row_block_f32", 1), ("inkling_expert_row_group1_f32", 1),
-            ("inkling_expert_row_group2_f32", 2), ("inkling_expert_row_group4_f32", 4),
-            ("inkling_expert_row_group8_f32", 8)
+        for (name, rowsPerGroup, roundsToBF16) in [
+            // The rounded family: the three legacy row kernels, the width-1 group
+            // form that shipped before slice 66, and the wider group widths
+            // slice 37 measured and rejected (they keep the rule they were
+            // measured under).
+            ("inkling_expert_row_f32", 1, true),
+            ("inkling_expert_row_bits_f32", 1, true),
+            ("inkling_expert_row_block_f32", 1, true),
+            (Inkling2ExpertRowDispatch.roundedKernelName, 1, true),
+            ("inkling_expert_row_group2_f32", 2, true),
+            ("inkling_expert_row_group4_f32", 4, true),
+            ("inkling_expert_row_group8_f32", 8, true),
+            // And the production form, against the FP32 rule.
+            (Inkling2ExpertRowDispatch.kernelName, 1, false)
         ] {
             for layout in [Inkling2ExpertQuantLayout.nvfp4, .mxfp8] {
                 for aligned in [true, false] {
                     try check(
-                        name, layout, aligned: aligned, rows: 2, rowsPerGroup: rowsPerGroup
+                        name, layout, aligned: aligned, roundsToBF16: roundsToBF16,
+                        rows: 2, rowsPerGroup: rowsPerGroup
                     )
                 }
                 if rowsPerGroup > 1 {
                     for aligned in [true, false] {
                         try check(
-                            name, layout, aligned: aligned, rows: 5, rowsPerGroup: rowsPerGroup
+                            name, layout, aligned: aligned, roundsToBF16: roundsToBF16,
+                            rows: 5, rowsPerGroup: rowsPerGroup
                         )
                     }
                 }
@@ -4260,15 +4282,19 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// wrong value rather than a plausible one.
     func testAResidentSlotProjectsAsTheHostRuleSays() throws {
         let (device, library, queue) = try environment()
-        // The shipped row kernel and the one the mixture dispatches: a slot
-        // binding that agreed for one and not the other would be a production
-        // read of the wrong bytes, not a test-shaped curiosity.
-        let pipelines = try ["inkling_expert_row_f32", Inkling2ExpertRowDispatch.kernelName].map {
-            try XCTUnwrap(try device.makeComputePipelineState(
-                function: XCTUnwrap(library.makeFunction(name: $0))
-            ))
+        // The legacy row kernel and the group-1 body the mixture dispatches, and
+        // since slice 66 they are two ARITHMETICS as well as two bodies: the row
+        // kernel keeps the per-value BF16 round the library still builds, and the
+        // group-1 body holds the dequantized value at FP32. The slot binding has
+        // to be right in both, so each pipeline is checked against its own rule.
+        let pipelines: [(MTLComputePipelineState, Bool)] = try [
+            ("inkling_expert_row_f32", true), (Inkling2ExpertRowDispatch.kernelName, false)
+        ].map { name, roundsToBF16 in
+            (try XCTUnwrap(try device.makeComputePipelineState(
+                function: XCTUnwrap(library.makeFunction(name: name))
+            )), roundsToBF16)
         }
-        for pipeline in pipelines {
+        for (pipeline, roundsToBF16) in pipelines {
         for layout in [Inkling2ExpertQuantLayout.nvfp4, .mxfp8] {
             let valuesPerByte = layout.valuesPerByte
             // Gate/up: 4 rows of 40 logical columns; down: 3 rows of 24, so the
@@ -4365,7 +4391,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 )
                 let actual = read(outputBuffer, rows)
                 for row in 0..<rows {
-                    let expected = matrix.project(row: row, input: input)
+                    let expected = roundsToBF16
+                        ? matrix.projectRoundedToBF16(row: row, input: input)
+                        : matrix.project(row: row, input: input)
                     XCTAssertEqual(
                         actual[row], expected,
                         accuracy: max(1e-4, abs(expected) * 1e-3),
@@ -4386,7 +4414,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// 1 and the constant form slot 1's base, so a plan that ignored its entry
     /// would land on slot 0's bytes -- and the two bytes differ in every region.
     /// Bit equality is required: the same lane map, the same sums, the same
-    /// rounding.
+    /// arithmetic.
     func testThePlannedSlotProjectionIsTheHostAddressedForm() throws {
         let (device, library, queue) = try environment()
         let constant = try XCTUnwrap(try device.makeComputePipelineState(
@@ -12579,9 +12607,12 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // read 4-5x apart from that ratio, so the shipped form is measured here
         // rather than quoted -- a table that prices two kernels nobody ships
         // cannot say what a mixture costs.
+        // The ROUNDED group-1 body: this table's other arms are the rounded row,
+        // bit-pattern and block kernels, so production's round-free form (slice
+        // 66) would be a different arithmetic in the middle of a comparison.
         let groupPipeline = try XCTUnwrap(try device.makeComputePipelineState(
             function: XCTUnwrap(
-                library.makeFunction(name: Inkling2ExpertRowDispatch.kernelName)
+                library.makeFunction(name: Inkling2ExpertRowDispatch.roundedKernelName)
             )
         ))
         // ONE width: the group body reduces with a bare `simd_sum`, so a
@@ -13891,7 +13922,10 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 function: XCTUnwrap(library.makeFunction(name: name))
             ))
         }
-        let shippedPipeline = try pipeline(Inkling2ExpertRowDispatch.kernelName)
+        // Both bodies are the ROUNDED family this comparison was measured in:
+        // slice 66 made the round-free group-1 form production, and comparing it
+        // with a rounded block body would price two changes at once.
+        let shippedPipeline = try pipeline(Inkling2ExpertRowDispatch.roundedKernelName)
         let blockPipeline = try pipeline("inkling_expert_row_block_f32")
         let swigluPipeline = try pipeline("inkling_softcapped_swiglu_interleaved_f32")
         let accumulatePipeline = try pipeline("inkling_weighted_accumulate_f32")
@@ -14246,19 +14280,23 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         var specs: [(String, String, Int)] = [
             ("block", "inkling_expert_row_block_f32", 1)
         ]
+        // Every width arm holds arithmetic FIXED at the rounded rule this table
+        // was measured under: slice 66 made the round-free form production, so
+        // the width-1 family name is no longer this probe's control and asking
+        // for it would mix two rules into one comparison.
         for rowsPerGroup in [1, 2, 4, 8] {
             specs.append((
                 "group \(rowsPerGroup)",
-                try XCTUnwrap(
-                    Inkling2ExpertRowDispatch.groupKernelName(rowsPerGroup: rowsPerGroup)
-                ),
+                try XCTUnwrap(rowsPerGroup == 1
+                    ? Inkling2ExpertRowDispatch.roundedKernelName
+                    : Inkling2ExpertRowDispatch.groupKernelName(rowsPerGroup: rowsPerGroup)),
                 rowsPerGroup
             ))
         }
-        // Dropping `inkling_round_bf16` from the shipped shape: the control
-        // that says what the mixture's GPU leg is bound by NOW that the loads
-        // are cheap. Not a candidate -- it computes a different number.
-        specs.append(("no round", "inkling_expert_row_noround_f32", 1))
+        // The round dropped: the arm that prices the per-value step. It was a
+        // control when this table was taken and it is what SHIPS as of slice 66,
+        // which is why the arm now asks production for its name.
+        specs.append(("no round", Inkling2ExpertRowDispatch.kernelName, 1))
 
         // INTERLEAVED on purpose. Three runs of the arms in card order landed
         // the same kernel at 1.32, 1.96 and 2.18 ms, and the arms that ran
@@ -14332,10 +14370,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// 1.005 to 0.728 ms on its own harness) and left the rest open in as many
     /// words. Two tables answer two different questions.
     ///
-    /// TABLE 1 is an ablation ladder on the SHIPPED dispatch: the plan-routes
+    /// TABLE 1 is an ablation ladder on the port's dispatch: the plan-routes
     /// kernel, four launches a visit, every arm reading the same slot bytes with
     /// the same lane map and the same `simd_sum`. One per-value step comes out
-    /// at a time -- the shipped body (per-value scale and round), the round gone,
+    /// at a time -- the rounded control (per-value scale and round, which is what
+    /// shipped until slice 66), the round gone (which is what ships now),
     /// the round AND the per-value multiply gone (the scale hoisted to the
     /// block's dot, which is the shape the DeepSeek port uses), and two blocks
     /// sharing one scale byte (the scale LOAD density, which is what a per-16
@@ -14517,9 +14556,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             return best
         }
 
+        // Slice 66 promoted the second arm: it is what the graph dispatches now,
+        // and the first is the rounded control the answer gate walks beside it.
         let ladder: [(String, String)] = [
-            ("shipped (scale+round)", "inkling_expert_row_group1_plan_routes_f32"),
-            ("round dropped", "inkling_expert_row_noround_plan_routes_f32"),
+            ("rounded control", "inkling_expert_row_group1_plan_routes_f32"),
+            ("production (no round)", "inkling_expert_row_noround_plan_routes_f32"),
             ("scale hoisted", "inkling_expert_row_hoist_routes_f32"),
             ("scale per 32", "inkling_expert_row_hoist_routes_p32_f32"),
         ]
@@ -14759,5 +14800,315 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             XCTAssertTrue(references[label]?.contains { $0.isFinite } == true, label)
         }
     }
-}
 
+    /// The arithmetic itself, at a value the two rules DISAGREE about.
+    ///
+    /// `testTheExpertRowMatchesTheHostRule` proves each kernel computes its host
+    /// rule; this proves WHICH rule the production kernel implements, because a
+    /// round reinstated in the kernel (or left in the host) is otherwise a
+    /// number nothing looks at. One E2M1 code is scaled by `1025/1024`, so the
+    /// dequantized value is `1.0009765625` and its BF16 neighbour is exactly
+    /// `1.0`: the difference is a different number, not a rounding-sized one.
+    func testTheShippedExpertRowHoldsTheDequantizedValueAtFp32() throws {
+        let (device, _, _) = try environment()
+        let columns = 16, blockSize = 16
+        let packed = [Inkling2Element.packE2M1Pair(low: 1.0, high: 0.0)]
+            + [UInt8](repeating: 0, count: columns / 2 - 1)
+        let scales = [Inkling2Element.encodeE4M3(1.0)]
+        let amax: Float = 1025, denominator: Float = 1024
+        let outerScale = amax / denominator
+        let matrix = Inkling2PackedExpertMatrix(
+            layout: .nvfp4, weight: packed, weightRowStride: columns / 2,
+            scales: scales, scaleRowStride: 1,
+            rows: 1, logicalColumns: columns,
+            expertAmax: amax, outerScaleDenominator: denominator
+        )
+        var input = [Float](repeating: 0, count: columns)
+        input[0] = 1
+        XCTAssertEqual(matrix.value(row: 0, column: 0), 1.0009765625)
+        let fp32Rule = matrix.project(row: 0, input: input)
+        let roundedRule = matrix.projectRoundedToBF16(row: 0, input: input)
+        XCTAssertEqual(fp32Rule, 1.0009765625)
+        XCTAssertEqual(roundedRule, 1.0)
+        XCTAssertGreaterThan(
+            abs(fp32Rule - roundedRule), 1e-4, "the two rules must disagree")
+
+        func project(_ name: String) throws -> Float {
+            let weightBuffer = try XCTUnwrap(device.makeBuffer(
+                bytes: packed, length: packed.count, options: .storageModeShared))
+            let scaleBuffer = try XCTUnwrap(device.makeBuffer(
+                bytes: scales, length: scales.count, options: .storageModeShared))
+            let inputBuffer = try buffer(device, input)
+            let output = try buffer(device, [Float(0)])
+            let scalars = [UInt32(columns), UInt32(columns / 2), UInt32(1), UInt32(blockSize)]
+            let scalarBuffers = try scalars.map { try buffer(device, [$0]) }
+            let layoutBuffer = try XCTUnwrap(device.makeBuffer(
+                bytes: [true], length: 1, options: .storageModeShared))
+            let outer = try buffer(device, [outerScale])
+            let weightOffset = try buffer(device, [UInt64(0)])
+            let scaleOffset = try buffer(device, [UInt64(0)])
+            let rows = try buffer(device, [UInt32(1)])
+            try run(
+                name, threads: (1, 1, 1),
+                threadgroup: (Inkling2ExpertRowDispatch.threadgroup, 1, 1),
+                threadgroupMemory: 32 * MemoryLayout<Float>.stride,
+                byThreadgroup: true
+            ) { encoder in
+                encoder.setBuffer(weightBuffer, offset: 0, index: 0)
+                encoder.setBuffer(scaleBuffer, offset: 0, index: 1)
+                encoder.setBuffer(inputBuffer, offset: 0, index: 2)
+                encoder.setBuffer(output, offset: 0, index: 3)
+                for (index, b) in scalarBuffers.enumerated() {
+                    encoder.setBuffer(b, offset: 0, index: 4 + index)
+                }
+                encoder.setBuffer(layoutBuffer, offset: 0, index: 8)
+                encoder.setBuffer(outer, offset: 0, index: 9)
+                encoder.setBuffer(weightOffset, offset: 0, index: 10)
+                encoder.setBuffer(scaleOffset, offset: 0, index: 11)
+                encoder.setBuffer(rows, offset: 0, index: 12)
+            }
+            return read(output, 1)[0]
+        }
+
+        let production = try project(Inkling2ExpertRowDispatch.kernelName)
+        XCTAssertEqual(production, fp32Rule, accuracy: 1e-7)
+        let control = try project(Inkling2ExpertRowDispatch.roundedKernelName)
+        XCTAssertEqual(control, roundedRule, accuracy: 1e-7)
+    }
+
+    /// Slice 66's answer gate: the pre-slice-66 arithmetic and the shipped one,
+    /// walked over the same 1,032 positions of one token stream.
+    ///
+    /// Dropping the per-value BF16 round is a NUMERICS change. It moves the port
+    /// toward the reference -- Transformers dequantizes the packed pair at FP32,
+    /// and this port's host graph reproduces the reference's own FP32 opening --
+    /// but "toward" is an argument until the answer is walked. Both arms run the
+    /// shipped schedule and the shipped kernels; `Inkling2ExpertRowDispatch
+    /// .variant` switches the mixture's three kernels and NOTHING else, so every
+    /// other stage is bit-identical between the arms and the only thing under
+    /// test is the rule.
+    ///
+    /// The bar is the continuation and the margin, never a per-logit tolerance.
+    /// The change perturbs every dequantized weight by up to half a BF16 ulp,
+    /// which 24 layers of residual arithmetic amplify into a width a fixed bar
+    /// cannot name. MEASURED: four of the walk's 1,032 positions pick a
+    /// different greedy token, identically in both rounds -- so the arms are
+    /// deterministically different and a "no token may move" bar is false, not
+    /// strict. What the case asserts instead is the property that makes four
+    /// moves acceptable: every moved position was decided by the walk's own
+    /// near-tie margin (its smaller top-1/top-2 gap lies in the bottom 5% of the
+    /// arm's gaps), which is what a perturbation of this size can flip. A
+    /// structural mistake -- a dropped scale, a wrong stride, a reinstated round
+    /// on one side only -- moves tokens wherever it likes, so it fails that
+    /// assertion rather than passing it. The reference's own eight-token opening
+    /// still matches (`testATurnAnswersAfterAToolResultOnThePublishedCheckpoint`),
+    /// and it is the reference, not this test, that decides which arithmetic is
+    /// right: the reference's own BF16 run flips at index 4 of that opening where
+    /// its FP32 run does not.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_round_position` (~4 min at `-O`).
+    func testTheRoundFreeMixtureKeepsTheContinuation() throws {
+        let marker = "/tmp/dynamoe_inkling2_round_position"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the round-free answer gate)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        let window = config.slidingWindowSize
+        XCTAssertEqual(window, 1_024)
+        let positions = window + 8
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+            Inkling2ExpertRowDispatch.variant = .production
+        }
+        _ = try inkling2InstallExpertArenas(
+            executor: executor, weights: deviceWeights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        executor.quantizedProjections = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        struct Row {
+            let token: Int
+            let maximum: Float
+            let runnerUp: Float
+        }
+        func summarize(_ row: [Float]) -> Row {
+            var token = 0
+            var maximum = -Float.infinity
+            var runnerUp = -Float.infinity
+            for (index, value) in row.enumerated() {
+                if value > maximum {
+                    runnerUp = maximum
+                    maximum = value
+                    token = index
+                } else if value > runnerUp {
+                    runnerUp = value
+                }
+            }
+            return Row(token: token, maximum: maximum, runnerUp: runnerUp)
+        }
+
+        /// One whole walk, timed. The two arms differ in one dispatch's kernel, so
+        /// the wall times are directly comparable and the saving is measured on
+        /// the SAME positions the answer gate is.
+        func walk(
+            _ variant: Inkling2ExpertRowDispatch.Variant
+        ) throws -> (rows: [Row], milliseconds: Double) {
+            Inkling2ExpertRowDispatch.variant = variant
+            forward.reset()
+            forward.visitRunner = nil
+            forward.positionRunner = { position, embedding in
+                try executor.runPosition(embedding, position: position, workspace: workspace)
+            }
+            var rows: [Row] = []
+            rows.reserveCapacity(positions)
+            let began = DispatchTime.now().uptimeNanoseconds
+            for (position, id) in ids.enumerated() {
+                rows.append(
+                    summarize(try forward.forwardToken(token: UInt32(id), position: position)))
+            }
+            let milliseconds = Double(DispatchTime.now().uptimeNanoseconds - began)
+                / 1e6 / Double(positions)
+            return (rows, milliseconds)
+        }
+
+        _ = try walk(.production)
+        _ = try walk(.rounded)
+
+        for round in 0..<2 {
+            let productionFirst = round % 2 == 0
+            let first = try walk(productionFirst ? .production : .rounded)
+            let second = try walk(productionFirst ? .rounded : .production)
+            let production = (productionFirst ? first : second).rows
+            let rounded = (productionFirst ? second : first).rows
+            let productionMilliseconds = (productionFirst ? first : second).milliseconds
+            let roundedMilliseconds = (productionFirst ? second : first).milliseconds
+            // Two formats rather than one: `String(format:)` takes a Swift String
+            // through `%@`, and `%s` on one is a crash rather than a diagnostic.
+            let times = String(
+                format: "%.2f ms/position against %.2f rounded",
+                productionMilliseconds, roundedMilliseconds)
+            let saving = String(
+                format: "-%.2f ms (-%.1f%%)",
+                roundedMilliseconds - productionMilliseconds,
+                (roundedMilliseconds - productionMilliseconds) / roundedMilliseconds * 100)
+            print("🔎 [inkling2 round position] round \(round): " + times + ", " + saving)
+            XCTAssertEqual(production.count, rounded.count)
+            var moved: [(position: Int, from: Int, to: Int, gap: Double)] = []
+            var notFinite = 0
+            var negativeGap = 0
+            var worstMaximum = 0.0
+            var totalMaximum = 0.0
+            var smallestGap = Double.infinity
+            var gaps: [Double] = []
+            gaps.reserveCapacity(positions)
+            for (position, pair) in zip(production, rounded).enumerated() {
+                let gap = Double(pair.0.maximum - pair.0.runnerUp)
+                let roundedGap = Double(pair.1.maximum - pair.1.runnerUp)
+                if pair.0.token != pair.1.token {
+                    moved.append((
+                        position: position, from: pair.0.token, to: pair.1.token,
+                        gap: Swift.min(gap, roundedGap)
+                    ))
+                }
+                if !pair.0.maximum.isFinite || !pair.1.maximum.isFinite {
+                    notFinite += 1
+                    continue
+                }
+                let drift = abs(Double(pair.0.maximum) - Double(pair.1.maximum))
+                worstMaximum = Swift.max(worstMaximum, drift)
+                totalMaximum += drift
+                gaps.append(Swift.min(gap, roundedGap))
+                smallestGap = Swift.min(smallestGap, Swift.min(gap, roundedGap))
+                if gap <= 0 || roundedGap <= 0 { negativeGap += 1 }
+            }
+            // The walk's own near-tie tail: the bottom 5% of the margins it
+            // decided on. A flip is explained by this perturbation only if the
+            // position was one of those.
+            let sorted = gaps.sorted()
+            let tailIndex = Swift.max(0, Swift.min(sorted.count - 1, sorted.count / 20))
+            let tail = sorted.isEmpty ? 0 : sorted[tailIndex]
+            let drift = String(format: "%.2e", worstMaximum)
+            let mean = String(format: "%.2e", totalMaximum / Double(Swift.max(1, gaps.count)))
+            let gap = String(format: "%.2e", smallestGap)
+            let tailText = String(format: "%.2e", tail)
+            print(
+                "🔎 [inkling2 round position] round \(round): tokens moved \(moved.count) of "
+                    + "\(positions), worst top-1 drift " + drift + ", mean drift " + mean
+                    + ", smallest gap " + gap + ", near-tie tail " + tailText
+                    + ", non-finite \(notFinite)"
+            )
+            for move in moved {
+                let text = String(format: "margin %.2e", move.gap)
+                print(
+                    "🔎 [inkling2 round position]   position \(move.position): "
+                        + "\(move.from) -> \(move.to), " + text
+                )
+            }
+            XCTAssertGreaterThan(
+                worstMaximum, 0,
+                "the two arms must be different arithmetic: no position's top-1 moved at all"
+            )
+            XCTAssertEqual(notFinite, 0, "every position's maximum must be finite on both arms")
+            XCTAssertEqual(negativeGap, 0, "a position's top-1 must stay ahead of its runner-up")
+            for move in moved {
+                XCTAssertLessThanOrEqual(
+                    move.gap, tail,
+                    "position \(move.position) flipped a token it had decided by more than the "
+                        + "walk's near-tie margin"
+                )
+            }
+        }
+    }
+}

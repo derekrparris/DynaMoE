@@ -23,10 +23,12 @@
 //
 //  Everything numeric is FP32, because that is what the reference keeps in
 //  FP32: the convolutions, the block reads, the message gates, the router, the
-//  mixture accumulation, the L2 clips and the final logits. The HF-reference
-//  numerical profile rounds each dequantized expert weight to BF16, exactly
-//  what Transformers does when it loads this checkpoint without a quantization
-//  backend (see `Inkling2PackedExpertMatrix.bf16Row`).
+//  mixture accumulation, the L2 clips and the final logits -- and, since slice
+//  66, the dequantized expert weights too. Transformers dequantizes the packed
+//  pair in the load dtype (FP32), so `Inkling2PackedExpertMatrix.project` holds
+//  each value there; the port's earlier per-value BF16 round was its own
+//  arithmetic, and `Tools/inkling2_reference_profile.py` is the measurement
+//  that says so.
 //
 //  This file is not wired to Metal. A later phase runs the same per-visit graph
 //  on the device and is checked against this one; a CPU reference that is only
