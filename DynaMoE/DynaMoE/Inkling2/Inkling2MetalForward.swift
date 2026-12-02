@@ -4123,6 +4123,71 @@ nonisolated public final class Inkling2MetalForward {
                 width: hidden, arena: arena
             )
         }
+        // A price probe's repetitions (slice 75). The nine dispatches above ride
+        // the attention half's own front buffer, so `attentionFront` books no
+        // device window on the shipped path and only a slope can price them.
+        // Every repetition writes SCRATCH, so the graph's answer is untouched --
+        // `attnReads`, `workspace.attnGate` and the three normed rows the
+        // projections read are what the unarmed call left. The rows the repeats
+        // gate are the POST-gate ones (the apply writes `attnReads` in place),
+        // which is the same buffer and the same volume: a probe cannot change
+        // what a kernel costs by changing its values.
+        let gateRepeats = repeatsVisitGateRegion
+        let repeatsVector = repeatsVisitGateRegionMask & 1 != 0 ? gateRepeats : 0
+        let repeatsApply = repeatsVisitGateRegionMask & 2 != 0 ? gateRepeats : 0
+        let floorRepeats = repeatsVisitGateRegionMask & 4 != 0 ? gateRepeats : 0
+        if repeatsVector > 0 || repeatsApply > 0 || floorRepeats > 0 {
+            let scratch = try visitGateRepeatBuffers()
+            // Both pieces set walks the production order -- projection, then
+            // apply, then norm, gate by gate -- so the whole-set arm is the
+            // sum its two halves have to explain rather than a rearrangement.
+            for _ in 0..<max(repeatsVector, repeatsApply) {
+                for (index, roles) in roles.enumerated() {
+                    let down = try weights.tensor(roles.down, layer: layer)
+                    let forget = try weights.tensor(roles.forget, layer: layer)
+                    let gain = try weights.tensor(roles.gain, layer: layer)
+                    if repeatsVector > 0 {
+                        try gateVector(
+                            encoder: encoder,
+                            current: workspace.attnReads, currentOffset: index * rowBytes,
+                            message: messageBuffer, messageOffset: messageOffset + index * rowBytes,
+                            down: down, output: scratch.gate,
+                            width: hidden, rank: rank, arena: arena
+                        )
+                    }
+                    if repeatsApply > 0 {
+                        try gateApply(
+                            encoder: encoder,
+                            current: workspace.attnReads, currentOffset: index * rowBytes,
+                            message: messageBuffer, messageOffset: index * rowBytes,
+                            gate: scratch.gate,
+                            forget: forget, gain: gain,
+                            output: scratch.applied, outputOffset: 0,
+                            width: hidden, rank: rank, arena: arena
+                        )
+                        let normGain = try weights.tensor(normRoles[index], layer: layer)
+                        try rmsNorm(
+                            encoder: encoder,
+                            input: scratch.applied, inputOffset: 0,
+                            gain: normGain.buffer, gainOffset: Int(normGain.offset),
+                            output: scratch.normed, outputOffset: 0,
+                            width: hidden, arena: arena
+                        )
+                    }
+                }
+            }
+            // Twelve dispatches a visit, the same unit slice 74's chunk price
+            // used, so the two floors are the same measurement taken twice.
+            for _ in 0..<floorRepeats {
+                for _ in 0..<12 {
+                    try vectorAdd(
+                        encoder: encoder,
+                        a: scratch.normed, b: scratch.normed, output: scratch.normed,
+                        count: hidden, arena: arena
+                    )
+                }
+            }
+        }
     }
 
     // MARK: The MLP front, on the device
@@ -6258,6 +6323,63 @@ nonisolated public final class Inkling2MetalForward {
     public var repeatsChunkRails = 0
     public var repeatsChunkRailMask = 0
     public var chunkRouting: [Int: [[Int]]] = [:]
+
+    /// A price probe: how many EXTRA times a WALK visit re-encodes its three
+    /// controller gates (slice 75), so the slope over the repetitions is the
+    /// gate set's cost at a real visit's cache state.
+    ///
+    /// This is the same instrument as `repeatsChunkRails`, for a different
+    /// reason it has to exist: a walk's gates ride the attention half's own
+    /// front command buffer, so no stage window can be booked for them -- the
+    /// profile's `attentionFront` bills NO device time on this path at all
+    /// (slice 45 folds the half into the tail's buffer) and `attentionTail`'s
+    /// window holds the projections, the convolutions, the attention kernel and
+    /// the gates together. Slice 74 priced the same nine dispatches at a
+    /// chunked position; a decoded position has never had them measured, and
+    /// "3.5 ms of a 25.65 ms position" was an inference from the chunk.
+    ///
+    /// The repetitions write SCRATCH buffers, so `attnReads`, `workspace.attnGate`
+    /// and the three normed rows the Q/K/V projections read are exactly what the
+    /// unarmed graph leaves: the answer cannot move, and the probe asserts that
+    /// against the control's logits rather than assuming it.
+    ///
+    /// `repeatsVisitGateRegionMask` selects which PIECE is repeated: bit 0 the
+    /// rank-wide projection (`gateVector`, three dispatches a visit), bit 1 the
+    /// apply and its input norm (`gateApply` + `rmsNorm`, six a visit), bit 2 a
+    /// launch-floor calibration of twelve trivial dispatches a visit. Both of
+    /// the first two set is the whole gate set in its production order, so the
+    /// pieces can be priced against the sum they have to explain. Off in
+    /// production.
+    public var repeatsVisitGateRegion = 0
+    public var repeatsVisitGateRegionMask = 0
+
+    /// The three buffers the repeat probe writes into: one rank-wide vector and
+    /// two width-wide rows, so a repetition can run the identical dispatches
+    /// with the identical shapes and move no answer. Zeroed when it is made,
+    /// because the floor arm doubles one of them and a buffer of whatever Metal
+    /// left behind could double denormals.
+    private var visitGateRepeatScratch: (gate: MTLBuffer, applied: MTLBuffer, normed: MTLBuffer)?
+
+    func visitGateRepeatBuffers() throws -> (gate: MTLBuffer, applied: MTLBuffer, normed: MTLBuffer) {
+        if let existing = visitGateRepeatScratch { return existing }
+        func make(_ floats: Int) throws -> MTLBuffer {
+            guard let buffer = device.makeBuffer(
+                length: floats * MemoryLayout<Float>.stride, options: .storageModeShared
+            ) else {
+                throw Inkling2ForwardError.unsupported(
+                    "could not make the \(floats)-wide gate-repeat scratch"
+                )
+            }
+            buffer.contents().initializeMemory(
+                as: Float.self, repeating: 0, count: floats
+            )
+            return buffer
+        }
+        let hidden = config.hiddenSize
+        let made = (gate: try make(hidden), applied: try make(hidden), normed: try make(hidden))
+        visitGateRepeatScratch = made
+        return made
+    }
 
     /// A prefill's second workspace. Built without the KV staging mirror for
     /// the reason `Inkling2DeviceWorkspace.includesKVStaging` gives: a block
