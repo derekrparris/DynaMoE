@@ -38,7 +38,13 @@ address space for the same sixteen values, one per lane read back through `simd_
 0.699x of the arithmetic), so a shuffle with a RUNTIME index is the most expensive of the four forms,
 and in the SAME window the shipped leg measures **0.068 ms against the DeepSeek twin's 0.085, i.e.
 0.79x -- the port is AHEAD of the sibling kernel it was said to be 1.24x behind**, so the plan's last
-named lever is retired rather than attacked
+named lever is retired rather than attacked, and the chunk driver's two remaining per-position rails
+have now been PRICED IN PLACE and then batched rather than assumed: the relative/sink pair costs
+**0.366 ms of a 17.3 ms chunked position (2.1%)** and the three controller gates **3.550 ms (20.5%)**
+-- the opposite of what slice 69's judgement claimed -- so both now run as block-level projections and
+a prefill position goes **15.31 -> 14.29 ms (1.072x, TTFT 15.3 -> 14.3 s per 1,000 prompt tokens,
+6.7%)**, with the answer gate at **1.370e-06 over 32 positions and 0 greedy tokens moved** and the
+published visit parity unchanged to the digit at 2.2516988e-06 / 2.0398954e-06
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
 **Local snapshot:** `~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195`  
@@ -2427,7 +2433,10 @@ deterministically, because the history pushes are ordered inside the buffer.
   is the E2M1 decode.** The five dense projections' slot
   dispatches are one dispatch each for eight positions; the two remaining per-position rails
   (the relative/sink projections and the controller gates' own three projections) are small
-  enough that batching them would cost more in offsets than it saves.
+  enough that batching them would cost more in offsets than it saves. **REFUTED by slice 74,
+  which priced it in place rather than assuming it: the rails are 0.366 ms and 3.550 ms of a
+  17.3 ms chunked position (2.1% and 20.5%), and batching them is 1.072x -- 6.7% of TTFT. "Small"
+  was about the matrices, and the cost was never in the matrices.**
 
 ### Slice 70: the mixture's expert union is priced and REFUTED
 
@@ -2796,6 +2805,120 @@ a FOCUSED set was run instead: the ten classes whose subject matter this change 
 `MemoryPlan`, `ExpertFillShape`, `ArenaPolicy`, `FillDepth`, `ProjectionQuantization`) at **142 tests,
 43 skipped, 0 failures in 434.6 s**, with the parity marker present so its one opt-in case RAN. The
 full marker-free batch has NOT been re-run on this slice and a later slice should run it.
+
+### Slice 74: the chunk's remaining rails, priced IN PLACE and then batched (1.072x of a prefill)
+
+**The route.** `chunk_remaining_rails` **0.9086 @ 0.8857** over `phase9_docs` 0.0329,
+`registry_cleanup` 0.0291, `phase7_tiled_prefill_attention` 0.0234, `phase6_activation_quant` 0.0061;
+"is there a lever left" 0.8794, "should the next slice be a measurement" **0.4354 (a coin flip)**,
+ambition 0.956. Slice 69's driver batches five phases and leaves two rails per position on the
+judgement that batching them "would cost more in offsets than it saves" -- and nothing had ever priced
+that judgement. The route asked for exactly that, and it is the reason this slice exists.
+
+**The instrument had to be built first, and the obvious one lies.** An ISOLATED window cannot price a
+small dispatch: slice 47 measured 7-9 us of device window for one alone against slice 53's 1.0-1.4 us
+inside a visit. The first cut did it anyway -- the rails encoded into their own command buffer, per
+position form against batched form -- and returned **rail A 11.7 ms and rail B 45.8 ms a position**,
+i.e. 68% and 265% of a 17.3 ms chunked position, because 24 trivial dispatches alone already cost
+0.158 ms there (6.6 us each). Every number of that shape is a launch floor, not a rail, so it was
+thrown away rather than quoted.
+
+**The price, taken where the rails run** (`testWhatTheChunksRemainingRailsCostInPlace`, opt-in behind
+`/tmp/dynamoe_inkling2_chunk_rails`, ~28 s). `repeatsChunkRails` + `repeatsChunkRailMask` re-encode a
+rail K extra times inside every chunk visit of a real 32-position prefill, one runtime, one arena, five
+rounds with the arm order rotated, and the slope over K is the rail's cost per position -- no visit
+arithmetic, no arena install between arms. It is sound because both rails are arithmetically
+IDEMPOTENT: `encodeAttentionInputs` refills `attnReads` from the residual stack before the gates read
+it, and the relative/sink pair re-derive both projections from the normed input. The case ASSERTS that
+instead of trusting it -- **every arm reproduced the control's 200,058 logits exactly** -- and a
+control arm that repeats NOTHING costs −0.028 ms, so the knob is inert.
+
+| rail | in place | share of 17.3 ms | dispatches a position | BF16 read a position |
+|---|---|---|---|---|
+| relative/sink (`attn.wr_du` 384x2304, the clip, `attn.attn_sink_proj` 24x2304), 48 visits | **0.366 ms** | 2.1% | 144 | 90 MB |
+| three controller gates (`down` 64x4608, `forget`/`gain` 2304x64, three input norms), 39 visits | **3.550 ms** | **20.5%** | 351 | 138 MB |
+| launch floor (12 trivial dispatches a visit) | 0.684 ms | -- | 576 | 16 MB |
+
+Two processes agree to 1% (0.366/3.550 and 0.362/3.538). The floor prices a launch at **1.19 us**,
+which is slice 53's 1.0-1.4 us measured a third way and the cross-check that says the slopes are real
+rather than residues of the harness. **So the judgement was wrong about the gates by an order of
+magnitude**: nine dispatches a position, each on a grid of 4-36 threadgroups (4,096 threads for a
+rank-64 `gateVector`, 2,304 for an apply that reads its two BF16 matrices at a 128-byte stride), is
+138 MB a position at 39 GB/s -- latency-bound, not launch- or bandwidth-bound, and a fifth of a
+prefill position.
+
+**What shipped.** `encodeAttentionReads` splits the block read out of `encodeAttentionInputs` (a read
+is per position whatever the driver does). `encodeBlockGates` runs a block's three gates as: the six
+joined norms a position (unweighted, into `[gate][position][current | message]` -- the row
+`controllers.<gate>.down_weight` was trained against, and the place the per-position kernel's 64-fold
+redundant recomputation goes), then ONE weight-stationary `bf16_gemv_rows8` each for down, forget and
+gain, then the elementwise apply and the input norm per position. The relative/sink pair becomes two
+slot dispatches in phase 2b, with the clip still per position because `tau` is each position's own.
+`attention(relativeOffset:sinkOffset:)` and
+`messageGate(currentOffset:forgetOffset:gainOffset:outputOffset:)` are the offsets that needed;
+`noGainNorm` is the kernel the joined input already had (its own doc names this use). The block's
+messages are staged ONCE a visit (one 221 KB arena copy) instead of eight private stagings with eight
+scalar fill loops. Two statics, `batchesChunkRelativeSink` and `batchesChunkGates`, both ON; off is
+slice 69's driver.
+
+**What it is worth, in place** (`testWhatBatchingTheChunksRailsIsWorthInPlace`, same marker, ~14 s):
+one runtime, 32 positions, only the two seams toggled, five rounds with the order rotated.
+
+| arm | ms/position | worst logit drift vs the all-off control |
+|---|---|---|
+| both off | 15.31-15.33 | -- |
+| relative only | 15.03-15.06 | 5.10e-07 |
+| gates only | 14.53-14.55 | 6.80e-07 |
+| **both on** | **14.28-14.29** | **5.10e-07** |
+
+**1.072-1.075x, 1.02-1.06 ms a position, TTFT 15.3 -> 14.3 s per 1,000 prompt tokens (6.7%)**,
+four processes agreeing to 0.3% (the fourth read 15.32 -> 14.26). The gates alone are 1.05-1.06x and
+the relative/sink pair 1.02x, so the win is
+neither rail's alone: batching removes 7/8 of a rail's bytes AND its per-call host work, and the
+dispatch count going UP (105 against 72 for eight positions) does not decide it -- which is the part
+the judgement had backwards. Two short prompts (30 and 31 positions, i.e. a last chunk of 6 and of 7)
+answer the per-position path to **6.11e-07 and 6.76e-07**: a short chunk takes `bf16_gemv_rows8`'s
+per-token sibling, a different kernel with a different grid, so "the two address a slot as
+`p * inDim`, so they agree" is checked rather than assumed. Slice 69's own driver price, re-run on the
+changed driver, reads **1.762x median (1.548-1.762, 2 of 4 rounds measured)** against the 1.295-1.383x
+it shipped at -- on that probe's rotating fresh arenas, so quote the 1.073x and not this.
+
+**The gate that caught a defect, and the defect was in the DRIVER.** The A/B first read **0.645**
+relative drift with the gates on, while `encodeBlockGates` on its own matched `encodeAttentionGates`
+to **6.4e-07** on BOTH of the gate's branches -- a sliding layer 6 and a full layer 11, pinned by
+`testTheBatchedControllerGateIsThePerPositionGate` (0.22 s, three gates each, at the published
+shapes). The mechanism test was right and the driver was wrong: the staged block-message buffer and
+the per-position loop's own host array were BOTH named `gateMessages`, so `if gateMessages != nil` --
+the branch that decides whether the block's gates run at all -- tested the shadowed host array and
+took the reads-only branch even with the seam OFF. The control arm therefore ran no gates at all,
+which is also why its wall looked 0.87x of a complete graph. Renamed to `blockMessages`; nothing else
+changed. Carry it: **a seam whose two arms are selected by a name a local shadows measures the wrong
+graph, and the symptom is the CONTROL being wrong, where no assert on the new path can see it.**
+
+**Two harness bugs of the same family, both worth carrying.** The mechanism test's first cut ran the
+per-position reference first, whose apply writes `attnReads` IN PLACE, and then compared the batch
+against that -- a correct batch reported wrong at 0.58 until the fixture was put back between arms.
+And the price probe's launch-floor arm doubled `scratch.valueInput`, which the projections read, so an
+"idempotent" calibration silently changed the answer: it doubles `scratch.attention` now, which phase 3
+overwrites before anything reads it.
+
+**Verified.** The chunk answer gate is unchanged at **1.370e-06 worst over 32 positions with 0 greedy
+tokens moved** (slice 69 shipped 1.120e-06 / 0), and `count 1` still reads 4.755e-07. The published
+visit parity is **2.2516988e-06 / 2.0398954e-06** -- identical to the digit across slices 59-73,
+because `runPosition` never sees either seam; the walk is untouched by construction and by
+measurement. Metal syntax untouched (no shader changed). The focused ten-class set is green at
+**145 tests, 43 skipped, 0 failures in 399.2 s** -- slice 73's 142 plus exactly this slice's three
+cases, with the parity and rails markers both present so every opt-in case ran and the skip SET
+unchanged. Markers removed afterwards, no `defaults` key written, no arm file.
+
+**What it leaves.** The chunk driver now batches everything it can: the five projections, both rails,
+and (since slice 70) nothing else is left per position but the stages that are genuinely per position
+(the two convolutions, the clips, the attention, the apply-and-norm, the top-k, the mixture). The
+NEXT question is the one this slice's own price table raises and cannot answer: **the same nine gate
+dispatches run once per position in a WALK**, where nothing can be batched, and a decoded position was
+never attributed at that granularity -- if they cost what they cost here, ~3.5 ms of a 25.65 ms decode
+position is sitting in a stage no table has ever named. That is a decode slice, and it needs
+`recordsWalkTiming` to grow a gate bucket before it needs a kernel.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 

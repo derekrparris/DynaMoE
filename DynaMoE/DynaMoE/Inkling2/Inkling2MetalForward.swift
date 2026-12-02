@@ -3434,29 +3434,9 @@ nonisolated public final class Inkling2MetalForward {
     ) throws {
         let hidden = config.hiddenSize
         let rowBytes = hidden * MemoryLayout<Float>.stride
-        if source.queryCount >= 3 {
-            try blockRead(
-                encoder: encoder, stack: source.stack, stackRows: source.stackRows,
-                partial: source.partial, partialOffset: 0,
-                queries: source.queries, queryCount: source.queryCount,
-                output: workspace.attnReads, outputOffset: 0, arena: arena
-            )
-        } else if source.queryCount == 1 {
-            // A sliding layer runs ONE read and the host gives the same vector
-            // to all three inputs (`qRead = kRead = vRead = hidden`), so the
-            // gates and the norms read three rows that are the same read. One
-            // query in the packed table is one row, so the dispatch runs three
-            // times into the three rows -- a copy would have to be a blit, and
-            // a compute encoder cannot hold one.
-            for index in 0..<3 {
-                try blockRead(
-                    encoder: encoder, stack: source.stack, stackRows: source.stackRows,
-                    partial: source.partial, partialOffset: 0,
-                    queries: source.queries, queryCount: 1,
-                    output: workspace.attnReads, outputOffset: index * rowBytes, arena: arena
-                )
-            }
-        }
+        try encodeAttentionReads(
+            encoder: encoder, source: source, workspace: workspace, arena: arena
+        )
         if let messages = source.messages {
             try encodeAttentionGates(
                 encoder: encoder, layer: layer, isFull: isFull,
@@ -3513,6 +3493,11 @@ nonisolated public final class Inkling2MetalForward {
         output: MTLBuffer,
         arena: Inkling2ScalarArena,
         dumpsScores: Bool = false,
+        // A chunk driver's slot `p` for the two rails it batches (slice 74):
+        // the relative states and the sink logits become rows of block-sized
+        // buffers instead of each position's own.
+        relativeOffset: Int = 0,
+        sinkOffset: Int = 0,
         // A chunk driver's slot `p`: the query is row `p` of one buffer and the
         // output row it writes is the same slot. `windowStart` is per position
         // there, because eight positions append to one ring inside one visit.
@@ -3583,9 +3568,9 @@ nonisolated public final class Inkling2MetalForward {
             encoder.setBuffer(queryBuffer ?? workspace.query, offset: queryOffset, index: 0)
             encoder.setBuffer(deviceRing?.keys ?? workspace.stagedKeys, offset: 0, index: 1)
             encoder.setBuffer(deviceRing?.values ?? workspace.stagedValues, offset: 0, index: 2)
-            encoder.setBuffer(relative, offset: 0, index: 3)
+            encoder.setBuffer(relative, offset: relativeOffset, index: 3)
             encoder.setBuffer(bank, offset: 0, index: 4)
-            encoder.setBuffer(sink, offset: 0, index: 5)
+            encoder.setBuffer(sink, offset: sinkOffset, index: 5)
             encoder.setBuffer(workspace.attentionPartials, offset: 0, index: 6)
             for (index, value) in values.enumerated() {
                 arena.bind(value, to: encoder, index: 7 + index)
@@ -3620,9 +3605,9 @@ nonisolated public final class Inkling2MetalForward {
             encoder.setBuffer(workspace.stagedValues, offset: 0, index: 2)
             encoder.setBuffer(workspace.stagedKeyScales, offset: 0, index: 3)
             encoder.setBuffer(workspace.stagedValueScales, offset: 0, index: 4)
-            encoder.setBuffer(relative, offset: 0, index: 5)
+            encoder.setBuffer(relative, offset: relativeOffset, index: 5)
             encoder.setBuffer(bank, offset: 0, index: 6)
-            encoder.setBuffer(sink, offset: 0, index: 7)
+            encoder.setBuffer(sink, offset: sinkOffset, index: 7)
             encoder.setBuffer(workspace.attentionPartials, offset: 0, index: 8)
             for (index, value) in values.enumerated() {
                 arena.bind(value, to: encoder, index: 9 + index)
@@ -3858,6 +3843,175 @@ nonisolated public final class Inkling2MetalForward {
         _ = try staging(buffer, values)
         outputQueryTable = buffer
         return buffer
+    }
+
+    /// The three block reads, which fill `workspace.attnReads` with the rows the
+    /// gates and the norms consume.
+    ///
+    /// Split out of `encodeAttentionInputs` (slice 74) so a chunk driver can run
+    /// the reads per position and the gates for the whole block: the reads are
+    /// per position whatever the driver does (each position's read is its own
+    /// residual stack), while the gates are three projections of a block-sized
+    /// joined input.
+    func encodeAttentionReads(
+        encoder: MTLComputeCommandEncoder,
+        source: Inkling2AttentionInputDeviceSource,
+        workspace: Inkling2DeviceWorkspace,
+        arena: Inkling2ScalarArena
+    ) throws {
+        let rowBytes = config.hiddenSize * MemoryLayout<Float>.stride
+        if source.queryCount >= 3 {
+            try blockRead(
+                encoder: encoder, stack: source.stack, stackRows: source.stackRows,
+                partial: source.partial, partialOffset: 0,
+                queries: source.queries, queryCount: source.queryCount,
+                output: workspace.attnReads, outputOffset: 0, arena: arena
+            )
+        } else if source.queryCount == 1 {
+            // A sliding layer runs ONE read and the host gives the same vector
+            // to all three inputs (`qRead = kRead = vRead = hidden`), so the
+            // gates and the norms read three rows that are the same read. One
+            // query in the packed table is one row, so the dispatch runs three
+            // times into the three rows -- a copy would have to be a blit, and
+            // a compute encoder cannot hold one.
+            for index in 0..<3 {
+                try blockRead(
+                    encoder: encoder, stack: source.stack, stackRows: source.stackRows,
+                    partial: source.partial, partialOffset: 0,
+                    queries: source.queries, queryCount: 1,
+                    output: workspace.attnReads, outputOffset: index * rowBytes, arena: arena
+                )
+            }
+        }
+    }
+
+    /// The three controller gates for a whole BLOCK of positions: the shape
+    /// slice 74 measured a chunk position spending 20.5% of its time in.
+    ///
+    /// The per-position form is nine dispatches a position and they are all
+    /// small: `gateVector` runs `rank` threadgroups of 64 lanes (4,096 threads
+    /// on a part that wants a hundred times that), the apply runs 2,304 threads
+    /// and reads its two BF16 matrices with a 128-byte stride, and both re-read
+    /// the same weights once per position. Given a block, each of those becomes
+    /// one dispatch over a slot axis:
+    ///
+    ///   1. two UNWEIGHTED norms a gate a position (`noGainNorm`) into
+    ///      `joined[gate][position] = [norm(current) | norm(message)]`, which is
+    ///      the row `controllers.<gate>.down_weight` was trained against -- the
+    ///      per-position kernel recomputes both inside every one of its
+    ///      threadgroups, so this step is also where that redundancy goes;
+    ///   2. one weight-stationary dispatch each for down, forget and gain
+    ///      (`bf16_gemv_rows8`), so a block reads the weights ONCE;
+    ///   3. per position the elementwise apply and the input norm, which are
+    ///      per position because each reads its own row.
+    ///
+    /// The dispatch count goes UP (105 against 72 for eight positions) and the
+    /// bytes go down by 7/8; which way that lands is what the A/B in
+    /// `testWhatBatchingTheChunksRailsIsWorthInPlace` measures, not an
+    /// argument.
+    ///
+    /// `messages` is the block's own message buffer: `positions` rows of three,
+    /// `[position][gate][width]`.
+    func encodeBlockGates(
+        encoder: MTLComputeCommandEncoder,
+        layer: Int, isFull: Bool,
+        messages: MTLBuffer,
+        workspaces: [Inkling2DeviceWorkspace],
+        joined: MTLBuffer,
+        vectors: MTLBuffer,
+        forget: MTLBuffer,
+        gain: MTLBuffer,
+        applied: MTLBuffer,
+        outputs: [MTLBuffer],
+        slotBase: Int,
+        arena: Inkling2ScalarArena
+    ) throws {
+        let hidden = config.hiddenSize
+        let rank = config.gateRank
+        let rowBytes = hidden * MemoryLayout<Float>.stride
+        let joinedBytes = 2 * rowBytes
+        let count = workspaces.count
+        guard outputs.count == 3 else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "the batched gate writes three normed rows, got \(outputs.count)"
+            )
+        }
+        let gateRoles: [(down: Inkling2TensorRole, forget: Inkling2TensorRole, gain: Inkling2TensorRole)] = [
+            (.controllerAttnDown, .controllerAttnForget, .controllerAttnGain),
+            (.controllerKDown, .controllerKForget, .controllerKGain),
+            (.controllerVDown, .controllerVForget, .controllerVGain),
+        ]
+        let normRoles: [Inkling2TensorRole] = isFull
+            ? [.qInputNorm, .kInputNorm, .vInputNorm]
+            : [.attnNorm, .attnNorm, .attnNorm]
+        for (index, gate) in gateRoles.enumerated() {
+            // 1. The joined norms for this gate, one row a position. The
+            //    destination is interleaved (`[position][current|message]`)
+            //    because that is the row `down` projects, so the two norms write
+            //    halves of one slot.
+            for position in 0..<count {
+                let base = (index * count + position) * joinedBytes
+                try noGainNorm(
+                    encoder: encoder,
+                    input: workspaces[position].attnReads,
+                    inputOffset: index * rowBytes,
+                    output: joined, outputOffset: base,
+                    rowWidth: hidden, rows: 1, arena: arena
+                )
+                try noGainNorm(
+                    encoder: encoder,
+                    input: messages,
+                    inputOffset: (position * 3 + index) * rowBytes,
+                    output: joined, outputOffset: base + rowBytes,
+                    rowWidth: hidden, rows: 1, arena: arena
+                )
+            }
+            // 2. The three weight-stationary projections, each reading its
+            //    weight row once for the whole block.
+            try gemm(
+                encoder: encoder, role: gate.down, layer: layer,
+                input: joined,
+                inputOffset: index * count * joinedBytes,
+                output: vectors, outputOffset: 0,
+                rows: rank, columns: 2 * hidden, positions: count, arena: arena
+            )
+            try gemm(
+                encoder: encoder, role: gate.forget, layer: layer,
+                input: vectors, inputOffset: 0,
+                output: forget, outputOffset: 0,
+                rows: hidden, columns: rank, positions: count, arena: arena
+            )
+            try gemm(
+                encoder: encoder, role: gate.gain, layer: layer,
+                input: vectors, inputOffset: 0,
+                output: gain, outputOffset: 0,
+                rows: hidden, columns: rank, positions: count, arena: arena
+            )
+            // 3. The rule and the input norm, per position.
+            let normGain = try weights.tensor(normRoles[index], layer: layer)
+            for position in 0..<count {
+                try messageGate(
+                    encoder: encoder,
+                    current: workspaces[position].attnReads,
+                    message: messages,
+                    messageOffset: (position * 3 + index) * rowBytes,
+                    forget: forget, gain: gain,
+                    output: applied,
+                    width: hidden, arena: arena,
+                    currentOffset: index * rowBytes,
+                    forgetOffset: position * rowBytes,
+                    gainOffset: position * rowBytes,
+                    outputOffset: position * rowBytes
+                )
+                try rmsNorm(
+                    encoder: encoder,
+                    input: applied, inputOffset: position * rowBytes,
+                    gain: normGain.buffer, gainOffset: Int(normGain.offset),
+                    output: outputs[index], outputOffset: slotBase + position * rowBytes,
+                    width: hidden, arena: arena
+                )
+            }
+        }
     }
 
     /// The attention half's input rule, encoded into a caller's buffer: the
@@ -4702,14 +4856,21 @@ nonisolated public final class Inkling2MetalForward {
         encoder: MTLComputeCommandEncoder,
         current: MTLBuffer, message: MTLBuffer, messageOffset: Int = 0,
         forget: MTLBuffer, gain: MTLBuffer, output: MTLBuffer,
-        width: Int, arena: Inkling2ScalarArena
+        width: Int, arena: Inkling2ScalarArena,
+        // A chunk driver's slot `p` (slice 74): the gate's apply is the only
+        // per-position stage left in a batched rail, and every one of its five
+        // buffers is a row of a block-sized one.
+        currentOffset: Int = 0,
+        forgetOffset: Int = 0,
+        gainOffset: Int = 0,
+        outputOffset: Int = 0
     ) throws {
         encoder.setComputePipelineState(try pipeline("inkling_message_gate_f32"))
-        encoder.setBuffer(current, offset: 0, index: 0)
+        encoder.setBuffer(current, offset: currentOffset, index: 0)
         encoder.setBuffer(message, offset: messageOffset, index: 1)
-        encoder.setBuffer(forget, offset: 0, index: 2)
-        encoder.setBuffer(gain, offset: 0, index: 3)
-        encoder.setBuffer(output, offset: 0, index: 4)
+        encoder.setBuffer(forget, offset: forgetOffset, index: 2)
+        encoder.setBuffer(gain, offset: gainOffset, index: 3)
+        encoder.setBuffer(output, offset: outputOffset, index: 4)
         arena.bind(UInt32(width), to: encoder, index: 5)
         Self.bumpDispatch()
         encoder.dispatchThreads(
@@ -6077,6 +6238,25 @@ nonisolated public final class Inkling2MetalForward {
     /// needs no selection to address a slot). Off in production -- it costs a
     /// commit a visit.
     public var recordsChunkRouting = false
+
+    /// A price probe: how many EXTRA times a chunk visit re-encodes each of the
+    /// two rails the driver still runs per position, so the slope over the
+    /// repetitions is that rail's cost at a real visit's cache state instead of
+    /// in an isolated window -- where a small dispatch costs several times what
+    /// it costs here (slice 47's 7-9 us against slice 53's 1.0-1.4).
+    ///
+    /// Both rails are arithmetically IDEMPOTENT, which is what makes the slope
+    /// sound without gating a numeric change: `encodeAttentionInputs` re-fills
+    /// `attnReads` from the residual stack before the gates read it, and the
+    /// relative/sink pair recomputes both projections from the normed input. A
+    /// repetition writes exactly what the one before it wrote, so the graph's
+    /// answer cannot move -- and the probe asserts that rather than assuming it.
+    ///
+    /// `repeatsChunkRailMask` selects which rail: bit 0 the relative/sink pair,
+    /// bit 1 the three controller gates, bit 2 a launch-floor calibration of
+    /// twelve trivial dispatches a position. Off in production.
+    public var repeatsChunkRails = 0
+    public var repeatsChunkRailMask = 0
     public var chunkRouting: [Int: [[Int]]] = [:]
 
     /// A prefill's second workspace. Built without the KV staging mirror for

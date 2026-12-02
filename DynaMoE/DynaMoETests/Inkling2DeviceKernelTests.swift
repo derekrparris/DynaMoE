@@ -15787,6 +15787,679 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// 1.005 ms came out 4.5x the live per-visit cost. Each arm also pays a
     /// calibration arm of the same dispatch count at 32 rows so the launch cost
     /// can be taken off.
+    /// What the two rails a chunk driver still runs PER POSITION cost IN PLACE.
+    ///
+    /// Slice 69's driver batches five phases and leaves two rails per position on
+    /// the judgement that batching them "would cost more in offsets than it
+    /// saves". Nothing had ever priced that judgement, and an isolated window
+    /// cannot: a small dispatch alone costs 7-9 us of device window (slice 47)
+    /// against 1.0-1.4 us inside a visit (slice 53), so the same rail measured
+    /// outside the graph comes out 5-16x larger than it is.
+    ///
+    /// This case measures it where it runs. `repeatsChunkRails` re-encodes a rail
+    /// K extra times inside every chunk visit, and the slope of the prefill's
+    /// wall over K IS the rail's cost per position -- no visit arithmetic, no
+    /// arena install between arms, one runtime throughout. It works because both
+    /// rails are arithmetically idempotent (the gates refill `attnReads` from the
+    /// stack before reading it; the relative/sink pair re-derives both from the
+    /// normed input), and the case ASSERTS that rather than trusting it: every
+    /// arm must produce the control's logits value for value.
+    ///
+    /// Three masks, so the shape of the answer is not confounded:
+    ///
+    ///   * bit 0 -- the relative/sink projections (`attn.wr_du` 384x2304, the l2
+    ///     clip, `attn.attn_sink_proj` 24x2304), three dispatches a position and
+    ///     1.88 MB of BF16 at all 48 visits;
+    ///   * bit 1 -- the three controller gates and the three input norms, nine
+    ///     dispatches a position and 3.54 MB, at the 39 visits the loop core
+    ///     carries;
+    ///   * bit 2 -- the launch floor, twelve trivial dispatches, so a dispatch
+    ///     count has a measured price at this cache state too.
+    ///
+    /// A fourth arm repeats NOTHING (mask 0, K = 1): it is the control that says
+    /// the knob itself costs nothing, so a slope is the rail and not the harness.
+    ///
+    /// Opt-in behind `/tmp/dynamoe_inkling2_chunk_rails` (~2 min at `-O`).
+    func testWhatTheChunksRemainingRailsCostInPlace() throws {
+        let marker = "/tmp/dynamoe_inkling2_chunk_rails"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the chunk's remaining rails)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let prompt = try Inkling2Prompt().render(
+            turns: [
+                .system("You are a helpful assistant."),
+                .user([.text("Name the capital of France, then the capital of Japan.")])
+            ],
+            effort: 0, tools: []
+        )
+        let promptIds = try tokenizer.encode(text: prompt).map { Int($0) }
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let (device, library, queue) = try environment()
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        var stream = promptIds
+        while stream.count < 64 { stream.append(contentsOf: promptIds) }
+        let positions = 32
+        let ids = Array(stream.prefix(positions))
+
+        // ONE runtime and ONE arena for every arm: the slope is a delta inside a
+        // process at a fixed cache state, which is the opposite of the chunk
+        // price's design (that one rotates fresh arenas because it compares two
+        // LAYOUTS). Nothing here installs an arena twice.
+        let forward = try Inkling2CPUForward(config: config, weights: source)
+        let weights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let metal = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: weights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: 2_048
+        )
+        let line = try inkling2InstallExpertArenas(
+            executor: metal, weights: weights, summary: summary, snapshot: snapshot,
+            config: config, catalog: catalog, positions: 2_048
+        )
+        XCTAssertFalse(line.contains("no arena"), line)
+        defer { metal.removeExpertArena() }
+        forward.positionsRunner = { embeddings, blockPositions, wants in
+            try metal.runPositions(
+                embeddings: embeddings, positions: blockPositions,
+                workspace: workspace, storage: .float32, wantsOutput: wants
+            )
+        }
+        forward.headRunner = {
+            try metal.headLogits(hidden: $0, workspace: workspace)
+        }
+        let previous = Inkling2MetalForward.batchesPrefillProjections
+        // The rails are BATCHED as of this slice, and this case prices what they
+        // cost per position, so it runs the per-position form on purpose: a
+        // repeated `encodeAttentionGates` is only idempotent when the reads it
+        // gates are refilled first, which is what `encodeAttentionInputs` does
+        // and what the seam off keeps.
+        let previousRelative = Inkling2MetalForward.batchesChunkRelativeSink
+        let previousGates = Inkling2MetalForward.batchesChunkGates
+        Inkling2MetalForward.batchesPrefillProjections = true
+        Inkling2MetalForward.batchesChunkRelativeSink = false
+        Inkling2MetalForward.batchesChunkGates = false
+        defer {
+            Inkling2MetalForward.batchesPrefillProjections = previous
+            Inkling2MetalForward.batchesChunkRelativeSink = previousRelative
+            Inkling2MetalForward.batchesChunkGates = previousGates
+            metal.repeatsChunkRails = 0
+            metal.repeatsChunkRailMask = 0
+        }
+
+        struct Arm: Hashable {
+            let mask: Int
+            let repeats: Int
+            var name: String {
+                switch (mask, repeats) {
+                case (0, 0): return "control"
+                case (0, _): return "control x\(repeats)"
+                case (1, _): return "relative x\(repeats)"
+                case (2, _): return "gates x\(repeats)"
+                default: return "floor x\(repeats)"
+                }
+            }
+        }
+        let arms: [Arm] = [
+            Arm(mask: 0, repeats: 0),
+            Arm(mask: 0, repeats: 1),
+            Arm(mask: 1, repeats: 1), Arm(mask: 1, repeats: 2), Arm(mask: 1, repeats: 3),
+            Arm(mask: 2, repeats: 1), Arm(mask: 2, repeats: 2), Arm(mask: 2, repeats: 3),
+            Arm(mask: 4, repeats: 1), Arm(mask: 4, repeats: 2), Arm(mask: 4, repeats: 3),
+        ]
+
+        func time(_ arm: Arm) throws -> (milliseconds: Double, logits: [Float]) {
+            // Every arm starts from an EMPTY sequence: a prefill appends 32 rows
+            // to every visit's ring, so a second run without this reads 64 rows
+            // where the first read 32 and the arms would differ by the ring's
+            // depth rather than by the knob.
+            forward.reset()
+            metal.repeatsChunkRails = arm.repeats
+            metal.repeatsChunkRailMask = arm.mask
+            let began = DispatchTime.now().uptimeNanoseconds
+            let logits = try forward.forwardPrefill(tokenIds: ids, startingAt: 0)
+            let ended = DispatchTime.now().uptimeNanoseconds
+            return (Double(ended - began) / 1e6, logits)
+        }
+
+        // The idempotence gate: every arm must answer exactly what the control
+        // does, or the slope is measuring a different graph.
+        let control = try time(arms[0])
+        var walls: [Arm: Double] = [arms[0]: control.milliseconds]
+        for arm in arms.dropFirst() {
+            let measured = try time(arm)
+            var moved = 0
+            var worst: Float = 0
+            var firstDivergence = -1
+            for index in 0..<min(control.logits.count, measured.logits.count) {
+                let delta = abs(control.logits[index] - measured.logits[index])
+                if delta != 0 {
+                    moved += 1
+                    if firstDivergence < 0 { firstDivergence = index }
+                    worst = max(worst, delta)
+                }
+            }
+            XCTAssertEqual(
+                moved, 0,
+                "\(arm.name) moved \(moved) of \(control.logits.count) logits "
+                    + "(worst \(worst) at \(firstDivergence)): the repetition is not idempotent"
+            )
+            walls[arm] = measured.milliseconds
+        }
+        print("\u{1F50E} [inkling2 rails] every arm reproduced the control's logits exactly")
+
+        let rounds = 3
+        var samples: [Arm: [Double]] = [:]
+        for arm in arms { samples[arm] = [walls[arm]!] }
+        for round in 0..<rounds {
+            for offset in 0..<arms.count {
+                let arm = arms[(offset + round) % arms.count]
+                samples[arm, default: []].append(try time(arm).milliseconds)
+            }
+        }
+        // The median of the rounds, so a round that met a squeezed machine is
+        // dropped by the statistic rather than by picking a favourite.
+        func median(_ arm: Arm) -> Double {
+            let sorted = samples[arm]!.sorted()
+            return sorted[sorted.count / 2] / Double(positions)
+        }
+
+        // The least-squares slope over K, which is the rail's cost a position.
+        func slope(mask: Int, count: Int) -> Double {
+            let points = [(0.0, median(arms[0]))]
+                + (1...count).map { (Double($0), median(Arm(mask: mask, repeats: $0))) }
+            let meanX = points.map(\.0).reduce(0, +) / Double(points.count)
+            let meanY = points.map(\.1).reduce(0, +) / Double(points.count)
+            let numerator = points.map { ($0.0 - meanX) * ($0.1 - meanY) }.reduce(0, +)
+            let denominator = points.map { ($0.0 - meanX) * ($0.0 - meanX) }.reduce(0, +)
+            return denominator > 0 ? numerator / denominator : 0
+        }
+
+        for arm in arms {
+            print(String(
+                format: "\u{1F50E} [inkling2 rails] %@: %.2f ms a position (median of %d)",
+                arm.name, median(arm), rounds + 1
+            ))
+        }
+        let controlRepeat = median(arms[1]) - median(arms[0])
+        let floorSlope = slope(mask: 4, count: 3)
+        let relativeSlope = slope(mask: 1, count: 3)
+        let gateSlope = slope(mask: 2, count: 3)
+        // What each rail runs at, and against what: a chunked prefill position is
+        // 17.3 ms (23.45-23.63 ms walked, 1.30-1.38x shipped).
+        let chunkedPosition = 17.3
+        print(String(
+            format: "\u{1F50E} [inkling2 rails] the control repeat costs %+.3f ms (the knob "
+                + "itself, and it must be ~0), the launch floor is %.4f ms a position for "
+                + "twelve dispatches a visit -- %.2f us a dispatch",
+            controlRepeat, floorSlope, floorSlope / (48 * 12) * 1_000
+        ))
+        print(String(
+            format: "\u{1F50E} [inkling2 rails] IN PLACE: the relative/sink rail is %.3f ms a "
+                + "position (%.1f%% of a chunked one, 144 dispatches, 90 MB), the controller "
+                + "gates %.3f ms (%.1f%%, 351 dispatches, 138 MB), together %.3f ms (%.1f%%)",
+            relativeSlope, relativeSlope / chunkedPosition * 100,
+            gateSlope, gateSlope / chunkedPosition * 100,
+            relativeSlope + gateSlope, (relativeSlope + gateSlope) / chunkedPosition * 100
+        ))
+        // The batched forms remove weight re-reads, not work: rail A drops 14 of
+        // its 24 dispatches per eight positions and reads 7/8 fewer bytes, rail B
+        // keeps its dispatch count and reads 7/8 fewer. So the rail's own cost is
+        // the ceiling on what batching can return, and the printed share is the
+        // number a build has to be worth.
+        XCTAssertGreaterThan(
+            relativeSlope + gateSlope, 0,
+            "the rails have to cost something for a build to be worth pricing"
+        )
+        XCTAssertLessThan(
+            abs(controlRepeat), max(0.2, abs(relativeSlope + gateSlope)),
+            "the knob itself must be cheaper than the rails it repeats"
+        )
+        withExtendedLifetime(engine) {}
+    }
+
+    /// What batching the two chunk rails is worth IN PLACE.
+    ///
+    /// The price case above says what the rails COST per position; this one
+    /// says what the batch returns. Same runtime, same 32-token prompt, same
+    /// arena: only `batchesChunkRelativeSink` and `batchesChunkGates` move, so
+    /// the difference is the rails and nothing else -- no arena install, no
+    /// second workspace, no rotation of anything but the arm ORDER.
+    ///
+    /// Every arm's logits are checked against the all-off control before the
+    /// wall is quoted, so a form that reads the wrong slot is not a number:
+    /// the batched gate normalizes into a joined slot with an unweighted norm
+    /// and projects it with `bf16_gemv_rows8`, which is a different reduction
+    /// order and must still land inside the port's 1e-5 bar.
+    ///
+    /// Opt-in behind `/tmp/dynamoe_inkling2_chunk_rails` (~1 min at `-O`).
+    func testWhatBatchingTheChunksRailsIsWorthInPlace() throws {
+        let marker = "/tmp/dynamoe_inkling2_chunk_rails"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the chunk's remaining rails)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let prompt = try Inkling2Prompt().render(
+            turns: [
+                .system("You are a helpful assistant."),
+                .user([.text("Name the capital of France, then the capital of Japan.")])
+            ],
+            effort: 0, tools: []
+        )
+        let promptIds = try tokenizer.encode(text: prompt).map { Int($0) }
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let (device, library, queue) = try environment()
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        var stream = promptIds
+        while stream.count < 64 { stream.append(contentsOf: promptIds) }
+        let positions = 32
+        let ids = Array(stream.prefix(positions))
+
+        let forward = try Inkling2CPUForward(config: config, weights: source)
+        let weights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let metal = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: weights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: 2_048
+        )
+        let line = try inkling2InstallExpertArenas(
+            executor: metal, weights: weights, summary: summary, snapshot: snapshot,
+            config: config, catalog: catalog, positions: 2_048
+        )
+        XCTAssertFalse(line.contains("no arena"), line)
+        defer { metal.removeExpertArena() }
+        forward.positionsRunner = { embeddings, blockPositions, wants in
+            try metal.runPositions(
+                embeddings: embeddings, positions: blockPositions,
+                workspace: workspace, storage: .float32, wantsOutput: wants
+            )
+        }
+        forward.headRunner = {
+            try metal.headLogits(hidden: $0, workspace: workspace)
+        }
+        let previousChunk = Inkling2MetalForward.batchesPrefillProjections
+        let previousRelative = Inkling2MetalForward.batchesChunkRelativeSink
+        let previousGates = Inkling2MetalForward.batchesChunkGates
+        Inkling2MetalForward.batchesPrefillProjections = true
+        defer {
+            Inkling2MetalForward.batchesPrefillProjections = previousChunk
+            Inkling2MetalForward.batchesChunkRelativeSink = previousRelative
+            Inkling2MetalForward.batchesChunkGates = previousGates
+        }
+
+        struct Arm: Hashable {
+            let relative: Bool
+            let gates: Bool
+            var name: String {
+                switch (relative, gates) {
+                case (false, false): return "both off"
+                case (true, false): return "relative only"
+                case (false, true): return "gates only"
+                default: return "both on"
+                }
+            }
+        }
+        let arms = [
+            Arm(relative: false, gates: false), Arm(relative: true, gates: false),
+            Arm(relative: false, gates: true), Arm(relative: true, gates: true),
+        ]
+
+        func time(_ arm: Arm) throws -> (milliseconds: Double, logits: [Float]) {
+            forward.reset()
+            Inkling2MetalForward.batchesChunkRelativeSink = arm.relative
+            Inkling2MetalForward.batchesChunkGates = arm.gates
+            let began = DispatchTime.now().uptimeNanoseconds
+            let logits = try forward.forwardPrefill(tokenIds: ids, startingAt: 0)
+            let ended = DispatchTime.now().uptimeNanoseconds
+            return (Double(ended - began) / 1e6, logits)
+        }
+
+        let control = try time(arms[0])
+        let repeatControl = try time(arms[0])
+        var repeatWorst: Float = 0
+        for index in 0..<min(control.logits.count, repeatControl.logits.count) {
+            repeatWorst = max(repeatWorst, abs(control.logits[index] - repeatControl.logits[index]))
+        }
+        print(String(
+            format: "\u{1F50E} [inkling2 rails] a repeated control drifts %.2e absolute "
+                + "(the harness itself)",
+            repeatWorst
+        ))
+        XCTAssertEqual(repeatWorst, 0, "two identical arms have to answer identically")
+        var walls: [Arm: Double] = [arms[0]: control.milliseconds]
+        for arm in arms.dropFirst() {
+            let measured = try time(arm)
+            var worst: Float = 0
+            for index in 0..<min(control.logits.count, measured.logits.count) {
+                worst = max(worst, abs(control.logits[index] - measured.logits[index]))
+            }
+            let scale = control.logits.map { abs($0) }.max() ?? 1
+            let relative = scale > 0 ? Double(worst / scale) : Double(worst)
+            print(String(
+                format: "\u{1F50E} [inkling2 rails] %@: worst logit drift %.2e relative",
+                arm.name, relative
+            ))
+            XCTAssertLessThan(
+                relative, 1e-5,
+                "\(arm.name) has to answer the control's logits: the batched gate is a "
+                    + "different reduction order, not a different rule"
+            )
+            walls[arm] = measured.milliseconds
+        }
+
+        let rounds = 4
+        var samples: [Arm: [Double]] = [:]
+        for arm in arms { samples[arm] = [walls[arm]!] }
+        for round in 0..<rounds {
+            for offset in 0..<arms.count {
+                let arm = arms[(offset + round) % arms.count]
+                samples[arm, default: []].append(try time(arm).milliseconds)
+            }
+        }
+        func median(_ arm: Arm) -> Double {
+            let sorted = samples[arm]!.sorted()
+            return sorted[sorted.count / 2] / Double(positions)
+        }
+        for arm in arms {
+            print(String(
+                format: "\u{1F50E} [inkling2 rails] %@: %.2f ms a position (median of %d)",
+                arm.name, median(arm), rounds + 1
+            ))
+        }
+        let off = median(arms[0])
+        let bothOn = median(arms[3])
+        // The price case measured these rails at 0.366 and 3.550 ms of a 17.3 ms
+        // position. What the batch RETURNS is the ratio below, and the TTFT it
+        // implies.
+        print(String(
+            format: "\u{1F50E} [inkling2 rails] the batch returns: %.2f -> %.2f ms a position "
+                + "(%.3fx, %.2f ms), TTFT %.1f -> %.1f s per 1,000 tokens; relative alone "
+                + "%.2fx, gates alone %.2fx",
+            off, bothOn, off / bothOn, off - bothOn,
+            off, bothOn, off / median(arms[1]), off / median(arms[2])
+        ))
+        // A prompt whose length is not a multiple of eight leaves a SHORT last
+        // chunk, and a short chunk takes `bf16_gemv_rows8`'s per-token sibling --
+        // a different kernel with a different grid. Both forms address a slot as
+        // `p * inDim`, so the two agree by construction, which is precisely the
+        // kind of claim this port checks instead of trusting.
+        for length in [positions - 2, positions - 1] {
+            let shortIds = Array(ids.prefix(length))
+            func shortArm(_ arm: Arm) throws -> [Float] {
+                forward.reset()
+                Inkling2MetalForward.batchesChunkRelativeSink = arm.relative
+                Inkling2MetalForward.batchesChunkGates = arm.gates
+                return try forward.forwardPrefill(tokenIds: shortIds, startingAt: 0)
+            }
+            let offLogits = try shortArm(arms[0])
+            let onLogits = try shortArm(arms[3])
+            var worst: Float = 0
+            for index in 0..<min(offLogits.count, onLogits.count) {
+                worst = max(worst, abs(offLogits[index] - onLogits[index]))
+            }
+            let scale = offLogits.map { abs($0) }.max() ?? 1
+            let relative = scale > 0 ? Double(worst / scale) : Double(worst)
+            print(String(
+                format: "\u{1F50E} [inkling2 rails] %d positions (a short last chunk): "
+                    + "worst logit drift %.2e relative",
+                length, relative
+            ))
+            XCTAssertLessThan(
+                relative, 1e-5,
+                "a short last chunk takes the per-token projection, and it has to "
+                    + "answer the per-position path"
+            )
+        }
+        XCTAssertGreaterThan(
+            off / bothOn, 1,
+            "a batch that does not win in place has to be turned off, not shipped"
+        )
+        withExtendedLifetime(engine) {}
+    }
+
+    /// The batched controller gate against the per-position one, at the
+    /// published shapes on the checkpoint's own weights (slice 74).
+    ///
+    /// This is the gate a second LAYOUT needs, not the gate the change was
+    /// written for: `encodeBlockGates` normalizes into a joined slot with an
+    /// unweighted norm and projects it with `bf16_gemv_rows8`, while
+    /// `encodeAttentionGates` fuses the two norms into the rank dispatch. Same
+    /// rule, different reduction order -- and one of the two writes rows at
+    /// offsets the other never names, which is exactly the class of bug a
+    /// driver-level A/B reports as a mystery.
+    func testTheBatchedControllerGateIsThePerPositionGate() throws {
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let weights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: 8, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: weights, host: forward
+        )
+        let slots = Inkling2ChunkScratch.slots
+        let hidden = config.hiddenSize
+        let rowBytes = hidden * MemoryLayout<Float>.stride
+        // Two layers, because the gate's two branches are not the same shape: the
+        // loop core's floor is a SLIDING layer (three reads that are one read,
+        // `.attnNorm` for all three inputs) and the full layer is the one
+        // `q_input_norm` exists on.
+        let fullLayer = try XCTUnwrap((config.loopCoreStart..<config.loopCoreEnd).first { candidate in
+            (try? weights.tensor(.qInputNorm, layer: candidate)) != nil
+                && (try? weights.tensor(.controllerAttnDown, layer: candidate)) != nil
+        })
+        let layers = [config.loopCoreStart, fullLayer]
+
+        var workspaces: [Inkling2DeviceWorkspace] = []
+        for _ in 0..<slots {
+            workspaces.append(try Inkling2DeviceWorkspace(
+                device: device, config: config, stagedPositions: 1
+            ))
+        }
+        // Every position's three reads and three messages, all different, so a
+        // row written at the wrong offset cannot cancel.
+        var messages: [[[Float]]] = []
+        // The per-position form's apply writes `attnReads` IN PLACE, so the
+        // fixture has to be put back before the second arm reads it -- a test
+        // that skipped this would compare the batch against the reference's own
+        // output and call a correct batch wrong.
+        func fillReads() {
+            for position in 0..<slots {
+                let reads = workspaces[position].attnReads
+                    .contents().bindMemory(to: Float.self, capacity: 3 * hidden)
+                for index in 0..<(3 * hidden) {
+                    reads[index] = Float(((position * 5 + index) &* 29 &+ 7) % 31 - 15) * 0.0625
+                }
+            }
+        }
+        for position in 0..<slots {
+            var rows: [[Float]] = []
+            for gate in 0..<3 {
+                rows.append((0..<hidden).map { index in
+                    Float(((position * 7 + gate * 3 + index) &* 37 &+ 11) % 23 - 11) * 0.03125
+                })
+            }
+            messages.append(rows)
+        }
+        fillReads()
+        let flatMessages = messages.flatMap { $0.flatMap { $0 } }
+        let messageBuffer = try XCTUnwrap(device.makeBuffer(
+            bytes: flatMessages,
+            length: flatMessages.count * MemoryLayout<Float>.stride,
+            options: .storageModeShared
+        ))
+        let scratch = try Inkling2ChunkScratch(device: device, config: config)
+        let referenceOutputs = try (0..<3).map { _ in
+            try XCTUnwrap(device.makeBuffer(
+                length: slots * rowBytes, options: .storageModeShared
+            ))
+        }
+        let batchedOutputs = try (0..<3).map { _ in
+            try XCTUnwrap(device.makeBuffer(
+                length: slots * rowBytes, options: .storageModeShared
+            ))
+        }
+
+        func run(_ encode: (MTLComputeCommandEncoder, Inkling2ScalarArena) throws -> Void) throws {
+            guard let command = queue.makeCommandBuffer(),
+                  let encoder = command.makeComputeCommandEncoder() else {
+                throw Inkling2ForwardError.unsupported("could not make a command buffer")
+            }
+            let arena = executor.scalarArena()
+            do {
+                try encode(encoder, arena)
+            } catch {
+                encoder.endEncoding()
+                arena.clear()
+                throw error
+            }
+            encoder.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            if let error = command.error { throw error }
+            arena.clear()
+        }
+
+        var failures = 0
+        for layer in layers {
+            let isFull = !config.isLocalLayer(layer)
+            // The per-position form: one `encodeAttentionGates` a position, its
+            // own workspace, its output at that position's slot.
+            fillReads()
+            try run { encoder, arena in
+                for position in 0..<slots {
+                    try executor.encodeAttentionGates(
+                        encoder: encoder, layer: layer, isFull: isFull,
+                        messages: messages[position], workspace: workspaces[position],
+                        arena: arena, stagesPrivately: true,
+                        slotBase: position * rowBytes,
+                        slotOutputs: referenceOutputs
+                    )
+                }
+            }
+            // The batched form: one `encodeBlockGates` for the block.
+            fillReads()
+            try run { encoder, arena in
+                try executor.encodeBlockGates(
+                    encoder: encoder, layer: layer, isFull: isFull,
+                    messages: messageBuffer, workspaces: workspaces,
+                    joined: scratch.gateJoined, vectors: scratch.gateVectors,
+                    forget: scratch.gateForget, gain: scratch.gateGain,
+                    applied: scratch.gateApplied,
+                    outputs: batchedOutputs, slotBase: 0, arena: arena
+                )
+            }
+            var worstRelative: Double = 0
+            for gate in 0..<3 {
+                let expected = Array(UnsafeBufferPointer(
+                    start: referenceOutputs[gate].contents()
+                        .bindMemory(to: Float.self, capacity: slots * hidden),
+                    count: slots * hidden
+                ))
+                let actual = Array(UnsafeBufferPointer(
+                    start: batchedOutputs[gate].contents()
+                        .bindMemory(to: Float.self, capacity: slots * hidden),
+                    count: slots * hidden
+                ))
+                var scale: Float = 0
+                var worst: Float = 0
+                var firstDivergence = -1
+                for index in 0..<(slots * hidden) {
+                    scale = max(scale, abs(expected[index]))
+                    let delta = abs(expected[index] - actual[index])
+                    if delta > worst { worst = delta; firstDivergence = index }
+                }
+                let relative = scale > 0 ? Double(worst / scale) : Double(worst)
+                worstRelative = max(worstRelative, relative)
+                print(String(
+                    format: "\u{1F50E} [inkling2 gate] layer %d (%@) gate %d: worst relative "
+                        + "%.2e (at row %d, column %d)",
+                    layer, isFull ? "full" : "sliding", gate, relative,
+                    firstDivergence < 0 ? -1 : firstDivergence / hidden,
+                    firstDivergence < 0 ? -1 : firstDivergence % hidden
+                ))
+            }
+            if worstRelative >= 1e-5 { failures += 1 }
+        }
+        XCTAssertEqual(
+            failures, 0,
+            "the batched gate has to compute the per-position gate's own rule, on BOTH "
+                + "of the gate's branches"
+        )
+        withExtendedLifetime(engine) {}
+    }
+
     func testWhatTheMixtureLegIsBoundByOnThePublishedSlotShape() throws {
         let marker = "/tmp/dynamoe_inkling2_mixture_leg"
         guard FileManager.default.fileExists(atPath: marker) else {

@@ -90,6 +90,19 @@ nonisolated public final class Inkling2ChunkScratch {
     public let routerInput: MTLBuffer
     /// Phase 5's router scores per position.
     public let routerScores: MTLBuffer
+    /// The two rails a chunk batches (slice 74): the relative states and the
+    /// sink logits, one row a position, and the controller gates' own scratch.
+    ///
+    /// `gateJoined` is `[gate][position][current | message]`, which is the row
+    /// `controllers.<gate>.down_weight` projects, so three gates share one
+    /// buffer at three byte offsets.
+    public let relativeStates: MTLBuffer
+    public let sinkLogits: MTLBuffer
+    public let gateJoined: MTLBuffer
+    public let gateVectors: MTLBuffer
+    public let gateForget: MTLBuffer
+    public let gateGain: MTLBuffer
+    public let gateApplied: MTLBuffer
 
     public let hiddenBytes: Int
     public let attentionBytes: Int
@@ -134,10 +147,50 @@ nonisolated public final class Inkling2ChunkScratch {
             slots * config.numRoutedExperts * MemoryLayout<Float>.stride,
             "router score slots"
         )
+        // The batched rails (slice 74). The relative rows are sized for the
+        // WIDER head geometry for the reason `attentionBytes` is.
+        let relativeRows = max(
+            config.numAttentionHeads * config.dRel,
+            config.swaNumAttentionHeads * config.dRel
+        )
+        let sinkRows = max(config.numAttentionHeads, config.swaNumAttentionHeads)
+        relativeStates = try make(
+            slots * relativeRows * MemoryLayout<Float>.stride, "relative state slots"
+        )
+        sinkLogits = try make(
+            slots * sinkRows * MemoryLayout<Float>.stride, "sink logit slots"
+        )
+        gateJoined = try make(
+            3 * slots * 2 * hiddenBytes, "gate joined slots"
+        )
+        gateVectors = try make(
+            slots * config.gateRank * MemoryLayout<Float>.stride, "gate vector slots"
+        )
+        gateForget = try make(slots * hiddenBytes, "gate forget slots")
+        gateGain = try make(slots * hiddenBytes, "gate gain slots")
+        gateApplied = try make(slots * hiddenBytes, "gate applied slots")
     }
 }
 
 extension Inkling2MetalForward {
+    /// Whether a prefill chunk batches the two rails slice 69 left per position
+    /// (slice 74): the relative/sink projections and the three controller gates.
+    ///
+    /// Priced before it was built, in place, by repeating each rail inside the
+    /// chunk it runs in (`testWhatTheChunksRemainingRailsCostInPlace`): the
+    /// relative/sink rail is **0.366 ms of a 17.3 ms chunked position (2.1%)**
+    /// and the controller gates **3.550 ms (20.5%)**, against a measured launch
+    /// floor of 1.19 us a dispatch. The gates are the surprise: nine dispatches
+    /// a position, each on a grid of 4-36 threadgroups, reading 138 MB a
+    /// position at 39 GB/s -- latency-bound rather than launch- or
+    /// bandwidth-bound, which is why the count going UP (105 against 72 for
+    /// eight positions) does not decide it. `testWhatBatchingTheChunksRailsIsWorthInPlace`
+    /// measures what the batch is worth -- **1.072x on a prefill position,
+    /// 15.31 -> 14.29 ms, 6.7% of TTFT** -- and this flag is what it ships
+    /// behind; off runs slice 69's driver byte for byte.
+    public static var batchesChunkRelativeSink = true
+    public static var batchesChunkGates = true
+
     /// Whether a prefill block batches its visits' projections (slice 69).
     ///
     /// Off, `runPositions` runs the per-position loop exactly as slice 67 left
@@ -529,6 +582,9 @@ extension Inkling2MetalForward {
                 let headDim = isFull ? config.headDim : config.swaHeadDim
                 layerAttentionBytes = heads * headDim * MemoryLayout<Float>.stride
                 layerKvBytes = kvHeads * headDim * MemoryLayout<Float>.stride
+                let relativeRowBytes =
+                    heads * config.dRel * MemoryLayout<Float>.stride
+                let sinkRowBytes = heads * MemoryLayout<Float>.stride
                 let qScale = try weights.tensor(.attnQL2ClipScale, layer: layer)
                 let rScale = try weights.tensor(.attnRelL2ClipScale, layer: layer)
                 let queries = layer == 0
@@ -563,6 +619,42 @@ extension Inkling2MetalForward {
                 )
                 guard let blit = command.makeBlitCommandEncoder() else {
                     throw Inkling2ForwardError.unsupported("could not make a blit encoder")
+                }
+                // The block's controller messages, staged ONCE for the visit
+                // when the gate rail is batched: the arena's own staging keeps
+                // them alive until this segment's wait, and one copy of
+                // `slots x 3` rows replaces eight private stagings and eight
+                // scalar fill loops.
+                var blockMessages: MTLBuffer?
+                if Self.batchesChunkGates, step.buildsMessages, count > 0,
+                   let first = messages.first, let firstVisit = first[safe: layer - coreStart],
+                   firstVisit?.count ?? 0 >= 3 {
+                    var flat = [Float](repeating: 0, count: count * 3 * hiddenWidth)
+                    for position in 0..<count {
+                        guard let rows = messages[position][safe: layer - coreStart] ?? nil,
+                              rows.count >= 3 else {
+                            throw Inkling2ForwardError.shapeMismatch(
+                                "position \(position) has no controller messages at layer \(layer)"
+                            )
+                        }
+                        for gate in 0..<3 {
+                            guard rows[gate].count >= hiddenWidth else {
+                                throw Inkling2ForwardError.shapeMismatch(
+                                    "a controller message is \(rows[gate].count) wide, not \(hiddenWidth)"
+                                )
+                            }
+                            let base = (position * 3 + gate) * hiddenWidth
+                            flat.replaceSubrange(
+                                base..<(base + hiddenWidth), with: rows[gate][0..<hiddenWidth]
+                            )
+                        }
+                    }
+                    guard let staged = arena.make(staging: flat) else {
+                        throw Inkling2ForwardError.unsupported(
+                            "could not stage the block's controller messages"
+                        )
+                    }
+                    blockMessages = staged
                 }
                 for index in 0..<count {
                     pendingSeed[index] = !step.appendsBoundary
@@ -602,15 +694,83 @@ extension Inkling2MetalForward {
                             queryCount: layer == 0 ? 0 : 3,
                             messages: gateMessages
                         )
-                        try encodeAttentionInputs(
+                        // A price probe's repetitions (slice 74). The call
+                        // refills `attnReads` from the stack before the gates
+                        // read it, so this group is idempotent and the slope
+                        // over it is what the rail costs here.
+                        let gateRepeats = (repeatsChunkRailMask & 2) != 0
+                            ? repeatsChunkRails : 0
+                        if blockMessages != nil {
+                            // The batched rail: every position's reads here, and
+                            // the block's gates once, after the loop.
+                            try encodeAttentionReads(
+                                encoder: encoder, source: source,
+                                workspace: workspaces[index], arena: arena
+                            )
+                            for _ in 0..<gateRepeats {
+                                try encodeAttentionGates(
+                                    encoder: encoder, layer: layer, isFull: isFull,
+                                    messages: source.messages ?? [],
+                                    workspace: workspaces[index], arena: arena,
+                                    stagesPrivately: true, slotBase: index * hiddenBytes,
+                                    slotOutputs: [
+                                        scratch.queryInput, scratch.keyInput, scratch.valueInput
+                                    ]
+                                )
+                            }
+                        } else {
+                            for _ in 0...gateRepeats {
+                                try encodeAttentionInputs(
+                                    encoder: encoder, layer: layer, isFull: isFull,
+                                    source: source, workspace: workspaces[index], arena: arena,
+                                    slotBase: index * hiddenBytes,
+                                    slotOutputs: [
+                                        scratch.queryInput, scratch.keyInput, scratch.valueInput
+                                    ]
+                                )
+                            }
+                        }
+                        let floorRepeats = (repeatsChunkRailMask & 4) != 0
+                            ? repeatsChunkRails : 0
+                        for _ in 0..<floorRepeats {
+                            for _ in 0..<12 {
+                                // `scratch.attention` is written by phase 3 before
+                                // anything reads it, so doubling it here moves no
+                                // answer -- which is what lets the floor arm be a
+                                // calibration instead of a different graph.
+                                try vectorAdd(
+                                    encoder: encoder,
+                                    a: scratch.attention, b: scratch.attention,
+                                    output: scratch.attention,
+                                    count: hiddenWidth, arena: arena
+                                )
+                            }
+                        }
+                    }
+
+                    // 1b. The block's three controller gates, in nine
+                    //     weight-stationary dispatches instead of nine a
+                    //     position (slice 74).
+                    if let blockMessages {
+                        try encodeBlockGates(
                             encoder: encoder, layer: layer, isFull: isFull,
-                            source: source, workspace: workspaces[index], arena: arena,
-                            slotBase: index * hiddenBytes,
-                            slotOutputs: [
+                            messages: blockMessages, workspaces: workspaces,
+                            joined: scratch.gateJoined, vectors: scratch.gateVectors,
+                            forget: scratch.gateForget, gain: scratch.gateGain,
+                            applied: scratch.gateApplied,
+                            outputs: [
                                 scratch.queryInput, scratch.keyInput, scratch.valueInput
-                            ]
+                            ],
+                            slotBase: 0, arena: arena
                         )
                     }
+                    // `blockMessages` is nil when the seam is off or the visit
+                    // carries no controller messages, and either way the
+                    // per-position loop above already wrote the three normed
+                    // rows. The two must NOT be spelled with one name: this
+                    // branch was once `if gateMessages != nil`, which the loop's
+                    // own host array shadowed, so the seam off skipped the gates
+                    // entirely and the A/B compared a graph against itself.
 
                     // 2. q, k, v and the output gate, one dispatch each for the
                     //    whole chunk.
@@ -642,6 +802,27 @@ extension Inkling2MetalForward {
                         rows: heads * headDim, columns: hiddenWidth,
                         positions: count, arena: arena
                     )
+                    // 2b. The relative/sink rail, once for the chunk (slice 74):
+                    //     two weight-stationary dispatches where eight positions
+                    //     issued sixteen. Both project the NORMED input phase 1
+                    //     wrote, and the clip between them stays per position
+                    //     below because `tau` is each position's own.
+                    if Self.batchesChunkRelativeSink {
+                        try gemm(
+                            encoder: encoder, role: .attnWrDu, layer: layer,
+                            input: scratch.queryInput, inputOffset: 0,
+                            output: scratch.relativeStates, outputOffset: 0,
+                            rows: heads * config.dRel, columns: hiddenWidth,
+                            positions: count, arena: arena
+                        )
+                        try gemm(
+                            encoder: encoder, role: .attnSinkProj, layer: layer,
+                            input: scratch.queryInput, inputOffset: 0,
+                            output: scratch.sinkLogits, outputOffset: 0,
+                            rows: heads, columns: hiddenWidth,
+                            positions: count, arena: arena
+                        )
+                    }
 
                     // 3a. Everything the projections feed up to the KV row, per
                     //     position, with each position's history push between it
@@ -712,25 +893,59 @@ extension Inkling2MetalForward {
                         )
                         // The relative states and the sink logits are projections
                         // of the NORMED input, which the slot dispatch produced.
-                        try gemm(
-                            encoder: encoder, role: .attnWrDu, layer: layer,
-                            input: scratch.queryInput, inputOffset: inputOffset,
-                            output: workspace.relativeStates, outputOffset: 0,
-                            rows: heads * config.dRel, columns: hiddenWidth, arena: arena
-                        )
-                        try l2Clip(
-                            encoder: encoder, vector: workspace.relativeStates,
-                            vectorOffset: 0,
-                            scale: rScale.buffer, scaleOffset: Int(rScale.offset),
-                            headDim: config.dRel, heads: heads,
-                            threshold: config.relL2ClipThreshold, tau: tau, arena: arena
-                        )
-                        try gemm(
-                            encoder: encoder, role: .attnSinkProj, layer: layer,
-                            input: scratch.queryInput, inputOffset: inputOffset,
-                            output: workspace.sinkLogits, outputOffset: 0,
-                            rows: heads, columns: hiddenWidth, arena: arena
-                        )
+                        // A price probe's repetitions re-derive both from that
+                        // input, so the group is idempotent (slice 74).
+                        let relativeRepeats = (repeatsChunkRailMask & 1) != 0
+                            ? repeatsChunkRails : 0
+                        if Self.batchesChunkRelativeSink {
+                            // Phase 2b issued the block's two projections; what is
+                            // per position here is the clip, because `tau` is
+                            // this position's own. A probe repeat re-derives both
+                            // projections first, so the group stays idempotent.
+                            for _ in 0..<relativeRepeats {
+                                try gemm(
+                                    encoder: encoder, role: .attnWrDu, layer: layer,
+                                    input: scratch.queryInput, inputOffset: inputOffset,
+                                    output: workspace.relativeStates, outputOffset: 0,
+                                    rows: heads * config.dRel, columns: hiddenWidth, arena: arena
+                                )
+                                try gemm(
+                                    encoder: encoder, role: .attnSinkProj, layer: layer,
+                                    input: scratch.queryInput, inputOffset: inputOffset,
+                                    output: workspace.sinkLogits, outputOffset: 0,
+                                    rows: heads, columns: hiddenWidth, arena: arena
+                                )
+                            }
+                            try l2Clip(
+                                encoder: encoder, vector: scratch.relativeStates,
+                                vectorOffset: index * relativeRowBytes,
+                                scale: rScale.buffer, scaleOffset: Int(rScale.offset),
+                                headDim: config.dRel, heads: heads,
+                                threshold: config.relL2ClipThreshold, tau: tau, arena: arena
+                            )
+                        } else {
+                            for _ in 0...relativeRepeats {
+                                try gemm(
+                                    encoder: encoder, role: .attnWrDu, layer: layer,
+                                    input: scratch.queryInput, inputOffset: inputOffset,
+                                    output: workspace.relativeStates, outputOffset: 0,
+                                    rows: heads * config.dRel, columns: hiddenWidth, arena: arena
+                                )
+                                try l2Clip(
+                                    encoder: encoder, vector: workspace.relativeStates,
+                                    vectorOffset: 0,
+                                    scale: rScale.buffer, scaleOffset: Int(rScale.offset),
+                                    headDim: config.dRel, heads: heads,
+                                    threshold: config.relL2ClipThreshold, tau: tau, arena: arena
+                                )
+                                try gemm(
+                                    encoder: encoder, role: .attnSinkProj, layer: layer,
+                                    input: scratch.queryInput, inputOffset: inputOffset,
+                                    output: workspace.sinkLogits, outputOffset: 0,
+                                    rows: heads, columns: hiddenWidth, arena: arena
+                                )
+                            }
+                        }
                         // This position's row in every visit's ring: a chunk
                         // appends one row per position inside one visit, so the
                         // row count and the window start are per position.
@@ -816,10 +1031,16 @@ extension Inkling2MetalForward {
                                 slot: reservations[index].base, slots: state.ringSlots
                             ),
                             position: positions[index],
-                            relative: workspace.relativeStates,
+                            relative: Self.batchesChunkRelativeSink
+                                ? scratch.relativeStates : workspace.relativeStates,
                             bank: bank,
-                            sink: workspace.sinkLogits,
+                            sink: Self.batchesChunkRelativeSink
+                                ? scratch.sinkLogits : workspace.sinkLogits,
                             output: scratch.attention, arena: arena,
+                            relativeOffset: Self.batchesChunkRelativeSink
+                                ? index * relativeRowBytes : 0,
+                            sinkOffset: Self.batchesChunkRelativeSink
+                                ? index * sinkRowBytes : 0,
                             queryOffset: queryOffset, outputOffset: queryOffset,
                             windowStartOverride: reservations[index].windowStart,
                             queryBuffer: scratch.query
