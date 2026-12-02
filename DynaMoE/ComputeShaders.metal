@@ -16045,6 +16045,137 @@ INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group8_f32, 8, true)
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group1_f32, 1, true)
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_noround_f32, 1, false)
 #undef INKLING_EXPERT_ROW_GROUP_KERNEL
+
+// The width-1 body with the block SCALE hoisted out of its sixteen values, and,
+// in the `_p32` form, read once for TWO blocks.
+//
+// Neither is a candidate: a per-16 scale multiplied into each VALUE and a scale
+// multiplied into the block's accumulated dot are different numbers, and the
+// `_p32` arm is worse than that -- it gives four blocks two scales. They exist
+// as the arms that separate the per-value steps slice 37 priced TOGETHER:
+// `inkling_expert_row_noround_f32` drops the round and takes the leg from 1.005
+// to 0.728 ms, and nothing has priced the per-value scale multiply on its own,
+// which is the step the DeepSeek port applies once per thirty-two values
+// instead of once per value.
+//
+// Every load, the lane map and the reduction are
+// `inkling_expert_row_group1_f32`'s, and the route handling is the plan-routes
+// kernel's, so an arm differs from the shipped one in the value loop only. The
+// one departure there is that a block's dot accumulates into its own float and
+// meets the scale once -- which is what a per-block accumulator buys, and what
+// the round makes impossible to keep exactly.
+template <bool SCALE_PER_32>
+inline void inkling_expert_row_hoist_body(
+    device const uchar* weight,
+    device const uchar* scales,
+    device const float* input,
+    device float* outVector,
+    uint logicalColumns,
+    uint weightRowStride,
+    uint scaleRowStride,
+    uint blockSize,
+    float outerScale,
+    uint64_t weightOffset,
+    uint64_t scaleOffset,
+    device const InklingRouteEntry* plan,
+    uint planIndex,
+    uint64_t slotStride,
+    bool planUsesGateUp,
+    uint tid,
+    uint row
+) {
+    if (plan != nullptr) {
+        InklingRouteEntry entry = plan[planIndex];
+        uint64_t base = (uint64_t)entry.slot * slotStride;
+        weightOffset += base;
+        scaleOffset += base;
+        outerScale = planUsesGateUp ? entry.outerGateUp : entry.outerDown;
+    }
+    uint64_t weightBase = weightOffset + (uint64_t)row * weightRowStride;
+    uint64_t scaleBase = scaleOffset + (uint64_t)row * scaleRowStride;
+    uint blockCount = (logicalColumns + blockSize - 1) / blockSize;
+    bool vectorLoads = (weightBase & 7u) == 0;
+    float sum = 0.0f;
+    for (uint block = tid; block < blockCount; block += 32) {
+        uint first = block * blockSize;
+        device const float* in = input + first;
+        float scale = inkling_e4m3_bits(
+            scales[scaleBase + (SCALE_PER_32 ? (block >> 1) : block)]) * outerScale;
+        float acc = 0.0f;
+        if (vectorLoads && blockSize == 16 && first + 16 <= logicalColumns) {
+            float4 act0 = *((device const float4*)(in));
+            float4 act1 = *((device const float4*)(in + 4));
+            float4 act2 = *((device const float4*)(in + 8));
+            float4 act3 = *((device const float4*)(in + 12));
+            ulong packed = *((device const ulong*)(weight + weightBase + (first >> 1)));
+            acc += inkling_e2m1_bits((uint)(packed & 0xFu)) * act0.x;
+            acc += inkling_e2m1_bits((uint)((packed >> 4) & 0xFu)) * act0.y;
+            acc += inkling_e2m1_bits((uint)((packed >> 8) & 0xFu)) * act0.z;
+            acc += inkling_e2m1_bits((uint)((packed >> 12) & 0xFu)) * act0.w;
+            acc += inkling_e2m1_bits((uint)((packed >> 16) & 0xFu)) * act1.x;
+            acc += inkling_e2m1_bits((uint)((packed >> 20) & 0xFu)) * act1.y;
+            acc += inkling_e2m1_bits((uint)((packed >> 24) & 0xFu)) * act1.z;
+            acc += inkling_e2m1_bits((uint)((packed >> 28) & 0xFu)) * act1.w;
+            acc += inkling_e2m1_bits((uint)((packed >> 32) & 0xFu)) * act2.x;
+            acc += inkling_e2m1_bits((uint)((packed >> 36) & 0xFu)) * act2.y;
+            acc += inkling_e2m1_bits((uint)((packed >> 40) & 0xFu)) * act2.z;
+            acc += inkling_e2m1_bits((uint)((packed >> 44) & 0xFu)) * act2.w;
+            acc += inkling_e2m1_bits((uint)((packed >> 48) & 0xFu)) * act3.x;
+            acc += inkling_e2m1_bits((uint)((packed >> 52) & 0xFu)) * act3.y;
+            acc += inkling_e2m1_bits((uint)((packed >> 56) & 0xFu)) * act3.z;
+            acc += inkling_e2m1_bits((uint)((packed >> 60) & 0xFu)) * act3.w;
+        } else {
+            uint extent = min(blockSize, logicalColumns - first);
+            device const uchar* w = weight + weightBase + (first >> 1);
+            for (uint k = 0; k < extent; k++) {
+                uchar byte = w[k >> 1];
+                uint nibble = (k & 1u) == 0 ? (byte & 0xF) : (byte >> 4);
+                acc += inkling_e2m1_bits(nibble) * in[k];
+            }
+        }
+        sum += acc * scale;
+    }
+    float total = simd_sum(sum);
+    if (tid == 0) { outVector[row] = total; }
+}
+
+// The plan-routes argument list, so `Inkling2SlotProjection.encodePlannedRoutes`
+// drives these unchanged and an arm differs from the shipped kernel in its value
+// loop and nowhere else. Buffer 8 is deliberately absent (this body is the
+// NVFP4 path only) and so is 12 (`rows`: the grid's x axis is the last row).
+#define INKLING_EXPERT_HOIST_ROUTES_KERNEL(NAME, PER32)                        \
+kernel void NAME(                                                             \
+    device const uchar* weight [[buffer(0)]],                                 \
+    device const uchar* scales [[buffer(1)]],                                 \
+    device const float* input [[buffer(2)]],                                  \
+    device float* outVector [[buffer(3)]],                                    \
+    constant uint32_t& logicalColumns [[buffer(4)]],                          \
+    constant uint32_t& weightRowStride [[buffer(5)]],                         \
+    constant uint32_t& scaleRowStride [[buffer(6)]],                          \
+    constant uint32_t& blockSize [[buffer(7)]],                               \
+    constant float& outerScale [[buffer(9)]],                                 \
+    constant uint64_t& weightOffset [[buffer(10)]],                           \
+    constant uint64_t& scaleOffset [[buffer(11)]],                            \
+    device const InklingRouteEntry* plan [[buffer(13)]],                      \
+    constant uint64_t& slotStride [[buffer(15)]],                             \
+    constant bool& planUsesGateUp [[buffer(16)]],                             \
+    constant uint32_t& outputRouteStride [[buffer(17)]],                      \
+    constant uint32_t& inputRouteStride [[buffer(18)]],                       \
+    uint2 tid [[thread_position_in_threadgroup]],                             \
+    uint2 group [[threadgroup_position_in_grid]]                              \
+) {                                                                           \
+    if (tid.x >= 32u) { return; }                                             \
+    inkling_expert_row_hoist_body<PER32>(                                     \
+        weight, scales,                                                       \
+        input + (uint64_t)group.y * inputRouteStride,                         \
+        outVector + (uint64_t)group.y * outputRouteStride,                    \
+        logicalColumns, weightRowStride, scaleRowStride, blockSize,           \
+        outerScale, weightOffset, scaleOffset,                                \
+        plan, group.y, slotStride, planUsesGateUp, tid.x, group.x);           \
+}
+INKLING_EXPERT_HOIST_ROUTES_KERNEL(inkling_expert_row_hoist_routes_f32, false)
+INKLING_EXPERT_HOIST_ROUTES_KERNEL(inkling_expert_row_hoist_routes_p32_f32, true)
+#undef INKLING_EXPERT_HOIST_ROUTES_KERNEL
 // The width-1 body again, addressed by a route plan (slice 48). `group1` is
 // what ships, so this is the shape the folded mixture dispatches.
 INKLING_EXPERT_ROW_GROUP_PLAN_KERNEL(inkling_expert_row_group1_plan_f32, 1, true)
@@ -16100,6 +16231,13 @@ kernel void NAME(                                                             \
         plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows);     \
 }
 INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(inkling_expert_row_group1_plan_routes_f32, 1, true)
+// The same fused route body with `inkling_round_bf16` dropped: the arm that
+// prices the round ALONE now that the loads and the route axis are production's
+// (the constant-form `inkling_expert_row_noround_f32` cannot say that, because
+// its dispatch is thirty-two launches a visit).
+INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(
+    inkling_expert_row_noround_plan_routes_f32, 1, false
+)
 #undef INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL
 
 // Inkling 2's router selection: sigmoid every expert score, add the bias ONLY

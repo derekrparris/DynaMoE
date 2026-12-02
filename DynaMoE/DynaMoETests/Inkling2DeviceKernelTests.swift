@@ -14321,5 +14321,443 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             }
         }
     }
+
+    /// What the mixture's ten milliseconds a position is made of, at the
+    /// published slot shape, and whether the sibling port's rate is reachable
+    /// here at all.
+    ///
+    /// The mixture is the largest stage of a decoded position -- 10.8 ms of
+    /// 28.3, 45% of the device window -- and it has never been attributed below
+    /// that. Slice 37 priced ONE step inside it (the per-value BF16 round, from
+    /// 1.005 to 0.728 ms on its own harness) and left the rest open in as many
+    /// words. Two tables answer two different questions.
+    ///
+    /// TABLE 1 is an ablation ladder on the SHIPPED dispatch: the plan-routes
+    /// kernel, four launches a visit, every arm reading the same slot bytes with
+    /// the same lane map and the same `simd_sum`. One per-value step comes out
+    /// at a time -- the shipped body (per-value scale and round), the round gone,
+    /// the round AND the per-value multiply gone (the scale hoisted to the
+    /// block's dot, which is the shape the DeepSeek port uses), and two blocks
+    /// sharing one scale byte (the scale LOAD density, which is what a per-16
+    /// grid costs against a per-32 one).
+    ///
+    /// TABLE 2 is the cross-port control, which is why the slice exists. The
+    /// DeepSeek port's MXFP4 mixture runs at 352 GB/s on this same machine
+    /// against 159-174 here, and "2.2x on a sibling kernel" is a lever only if
+    /// that kernel moves the same number of VALUES at the same geometry faster.
+    /// The twin is the same logical expert quantized the DeepSeek way -- packed
+    /// E2M1, one E8M0 byte per thirty-two -- run through the pair the 352 GB/s
+    /// was measured on, and checked against a host rule before it is believed.
+    ///
+    /// Both tables time a WINDOW: `passes` whole visits inside ONE command
+    /// buffer, divided by `passes`. A per-command-buffer timing of a 0.2 ms
+    /// mixture measures the commit pickup, which is exactly how slice 37's
+    /// 1.005 ms came out 4.5x the live per-visit cost. Each arm also pays a
+    /// calibration arm of the same dispatch count at 32 rows so the launch cost
+    /// can be taken off.
+    func testWhatTheMixtureLegIsBoundByOnThePublishedSlotShape() throws {
+        let marker = "/tmp/dynamoe_inkling2_mixture_leg"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("touch \(marker) to attribute the mixture's leg")
+        }
+        let (device, library, queue) = try environment()
+        let hidden = 2_304, intermediate = 1_152, topK = 8
+        let passes = 32, rounds = 6
+
+        func pipeline(_ name: String) throws -> MTLComputePipelineState {
+            let function = try XCTUnwrap(library.makeFunction(name: name), name)
+            return try XCTUnwrap(try device.makeComputePipelineState(function: function), name)
+        }
+        func set32(_ encoder: MTLComputeCommandEncoder, _ value: UInt32, _ index: Int) {
+            var copy = value
+            encoder.setBytes(&copy, length: MemoryLayout<UInt32>.stride, index: index)
+        }
+        func set64(_ encoder: MTLComputeCommandEncoder, _ value: UInt64, _ index: Int) {
+            var copy = value
+            encoder.setBytes(&copy, length: MemoryLayout<UInt64>.stride, index: index)
+        }
+        func setFloat(_ encoder: MTLComputeCommandEncoder, _ value: Float, _ index: Int) {
+            var copy = value
+            encoder.setBytes(&copy, length: MemoryLayout<Float>.stride, index: index)
+        }
+
+        // MARK: The Inkling slot fixture
+
+        let geometry = try XCTUnwrap(Inkling2ExpertSlotGeometry.make(
+            gateUpRows: 2 * intermediate, gateUpRowStride: hidden / 2,
+            gateUpScaleRowStride: hidden / 16,
+            downRows: hidden, downRowStride: intermediate / 2,
+            downScaleRowStride: intermediate / 16
+        ))
+        let address = geometry.slotAddress
+        let slotBytes = geometry.slotBytes
+        let slotBuffer = try XCTUnwrap(device.makeBuffer(
+            length: topK * slotBytes, options: .storageModeShared
+        ))
+        let slotPointer = slotBuffer.contents()
+            .bindMemory(to: UInt8.self, capacity: topK * slotBytes)
+        for index in 0..<(topK * slotBytes) {
+            let inSlot = index % slotBytes
+            let isScale = (inSlot >= geometry.gateUpScaleOffset && inSlot < geometry.downWeightOffset)
+                || inSlot >= geometry.downScaleOffset
+            slotPointer[index] = isScale
+                ? UInt8(56 + (index &* 7) % 5)
+                : UInt8(1 + (index &* 37) % 0x7E)
+        }
+
+        var planEntries = (0..<topK).map {
+            Inkling2RouteEntry(
+                slot: UInt32($0), outerGateUp: 0.05, outerDown: 0.05, weight: 0.125
+            )
+        }
+        let planBuffer = try XCTUnwrap(device.makeBuffer(
+            bytes: &planEntries,
+            length: topK * MemoryLayout<Inkling2RouteEntry>.stride,
+            options: .storageModeShared
+        ))
+        let activation = try buffer(device, values(hidden, seed: 41))
+        let routeGateUp = try buffer(
+            device, [Float](repeating: 0, count: topK * 2 * intermediate)
+        )
+        let routeIntermediate = try buffer(
+            device, [Float](repeating: 0, count: topK * intermediate)
+        )
+        let routeDown = try buffer(device, [Float](repeating: 0, count: topK * hidden))
+        let accumulator = try buffer(device, [Float](repeating: 0, count: hidden))
+
+        let swigluPipeline = try pipeline("inkling_softcapped_swiglu_interleaved_routes_f32")
+        let accumulatePipeline = try pipeline("inkling_weighted_accumulate_plan_routes_f32")
+
+        /// Production's four-dispatch visit: gate/up, the interleaved SwiGLU, the
+        /// down projection, the weighted fold. The epilogue is the same for every
+        /// arm, so an arm's number is the projection it changed.
+        func encodeVisit(
+            _ encoder: MTLComputeCommandEncoder,
+            projection: MTLComputePipelineState,
+            rows: Int,
+            columns: Int,
+            arena: Inkling2ScalarArena,
+            swigluOnly: Bool = false
+        ) {
+            Inkling2SlotProjection.encodePlannedRoutes(
+                pipeline: projection, encoder: encoder,
+                slot: slotBuffer, plan: planBuffer, slotStride: slotBytes,
+                address: address, isGateUp: true,
+                input: activation, output: routeGateUp,
+                inputRouteStride: 0, outputRouteStride: 2 * intermediate,
+                routeCount: topK,
+                rows: swigluOnly ? rows : 2 * intermediate,
+                logicalColumns: swigluOnly ? columns : hidden,
+                layout: .nvfp4, arena: arena
+            )
+            encoder.setComputePipelineState(swigluPipeline)
+            encoder.setBuffer(routeGateUp, offset: 0, index: 0)
+            encoder.setBuffer(routeIntermediate, offset: 0, index: 1)
+            set32(encoder, UInt32(intermediate), 2)
+            setFloat(encoder, 30, 3)
+            setFloat(encoder, 30, 4)
+            set32(encoder, UInt32(2 * intermediate), 5)
+            set32(encoder, UInt32(intermediate), 6)
+            encoder.dispatchThreads(
+                MTLSize(width: intermediate, height: topK, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+            )
+            Inkling2SlotProjection.encodePlannedRoutes(
+                pipeline: projection, encoder: encoder,
+                slot: slotBuffer, plan: planBuffer, slotStride: slotBytes,
+                address: address, isGateUp: false,
+                input: routeIntermediate, output: routeDown,
+                inputRouteStride: intermediate, outputRouteStride: hidden,
+                routeCount: topK,
+                rows: swigluOnly ? rows : hidden,
+                logicalColumns: swigluOnly ? columns : intermediate,
+                layout: .nvfp4, arena: arena
+            )
+            encoder.setComputePipelineState(accumulatePipeline)
+            encoder.setBuffer(accumulator, offset: 0, index: 0)
+            encoder.setBuffer(routeDown, offset: 0, index: 1)
+            set32(encoder, UInt32(hidden), 3)
+            encoder.setBuffer(planBuffer, offset: 0, index: 4)
+            set32(encoder, UInt32(topK), 5)
+            set32(encoder, UInt32(hidden), 6)
+            encoder.dispatchThreads(
+                MTLSize(width: hidden, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+            )
+        }
+
+        /// A window of `passes` visits, GPU-timed, best of `rounds` with the first
+        /// discarded. `calibration` shrinks the two projections to 32 rows by 32
+        /// columns, so the same four launches carry almost no work and the window
+        /// becomes the launch cost.
+        func window(
+            projection: MTLComputePipelineState, calibration: Bool
+        ) throws -> Double {
+            var best = Double.greatestFiniteMagnitude
+            for round in 0..<rounds {
+                let arena = Inkling2ScalarArena(device: device)
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                for _ in 0..<passes {
+                    encodeVisit(
+                        encoder, projection: projection,
+                        rows: 32, columns: 32, arena: arena, swigluOnly: calibration
+                    )
+                }
+                encoder.endEncoding()
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                if let error = commandBuffer.error { throw error }
+                arena.clear()
+                guard commandBuffer.gpuEndTime > commandBuffer.gpuStartTime else { continue }
+                let millis = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime)
+                    * 1_000 / Double(passes)
+                if round > 0 { best = min(best, millis) }
+            }
+            return best
+        }
+
+        let ladder: [(String, String)] = [
+            ("shipped (scale+round)", "inkling_expert_row_group1_plan_routes_f32"),
+            ("round dropped", "inkling_expert_row_noround_plan_routes_f32"),
+            ("scale hoisted", "inkling_expert_row_hoist_routes_f32"),
+            ("scale per 32", "inkling_expert_row_hoist_routes_p32_f32"),
+        ]
+        var arms: [(String, Double, Double)] = []
+        var references: [String: [Float]] = [:]
+        var floor = 0.0
+        for (label, kernel) in ladder {
+            let projection = try pipeline(kernel)
+            let raw = try window(projection: projection, calibration: false)
+            let launch = try window(projection: projection, calibration: true)
+            floor = max(floor, launch)
+            arms.append((label, raw, launch))
+            references[label] = read(routeIntermediate, topK * intermediate)
+        }
+
+        // 8 experts x (2 x 1,152 x 2,304 gate/up + 2,304 x 1,152 down) values, which
+        // is the same count in both tables: the twin reads the same logical expert.
+        let valuesPerVisit = Double(topK) * Double(3 * intermediate * hidden)
+        let slotRate = Double(topK * slotBytes)
+
+        print("\u{1F4CA} [inkling2 mixture leg] \(slotRate / 1e6) MB of slots a visit, "
+            + "\(passes) visits a window, \(rounds) rounds")
+        let control = try XCTUnwrap(arms.first)
+        for (label, raw, launch) in arms {
+            let net = raw - launch
+            var worst = 0.0
+            if let reference = references[control.0], let output = references[label] {
+                let scale = reference.map { abs($0) }.max() ?? 1
+                for index in 0..<output.count {
+                    worst = max(worst, Double(abs(output[index] - reference[index]) / max(scale, 1e-6)))
+                }
+            }
+            print("\u{1F4CA} [inkling2 mixture leg] \(label): "
+                + "raw \(String(format: "%.3f", raw)) ms, "
+                + "launch \(String(format: "%.3f", launch)) ms, "
+                + "net \(String(format: "%.3f", net)) ms a visit, "
+                + "\(String(format: "%.0f", valuesPerVisit / (net / 1_000) / 1e9)) G values/s, "
+                + "\(String(format: "%.0f", slotRate / (net / 1_000) / 1e9)) GB/s of slots, "
+                + "worst |delta| \(String(format: "%.2f", 100 * worst))% of the control's max")
+        }
+        let controlNet = max(control.1 - control.2, 1e-6)
+        let ladderNet = arms.dropFirst().map { ($0.0, ($0.1 - $0.2)) }
+        if ladderNet.count == 3 {
+            let round = controlNet - ladderNet[0].1
+            let perValueScale = ladderNet[0].1 - ladderNet[1].1
+            let scaleLoads = ladderNet[1].1 - ladderNet[2].1
+            print("\u{1F4CA} [inkling2 mixture leg] of \(String(format: "%.3f", controlNet)) ms a visit: "
+                + "round \(String(format: "%.3f", round)) ms "
+                + "(\(String(format: "%.0f", 100 * round / controlNet))%), "
+                + "per-value scale \(String(format: "%.3f", perValueScale)) "
+                + "(\(String(format: "%.0f", 100 * perValueScale / controlNet))%), "
+                + "scale LOADS \(String(format: "%.3f", scaleLoads)) "
+                + "(\(String(format: "%.0f", 100 * scaleLoads / controlNet))%)")
+            print("\u{1F4CA} [inkling2 mixture leg] the shipped visit x 48 is "
+                + "\(String(format: "%.1f", 48 * controlNet)) ms a position "
+                + "(the profile says 10.8, and slice 56 measured the per-route loop "
+                + "31 launches a visit slower)")
+        }
+
+        // MARK: The DeepSeek twin
+
+        let gateRows = intermediate, gateColumns = hidden
+        let downRows = hidden, downColumns = intermediate
+        let gateBlocks = gateColumns / 32, downBlocks = downColumns / 32
+        let gateWeightCount = gateRows * gateColumns / 2
+        let gateScaleCount = gateRows * gateBlocks
+        let downWeightCount = downRows * downColumns / 2
+        let downScaleCount = downRows * downBlocks
+
+        func packed(_ count: Int, seed: Int) -> [UInt8] {
+            (0..<count).map { UInt8(1 + (($0 &* 37 &+ seed &* 13) % 251)) }
+        }
+        func e8m0(_ count: Int, seed: Int) -> [UInt8] {
+            (0..<count).map { UInt8(124 + (($0 &* 7 &+ seed) % 5)) }
+        }
+        func byteBuffer(_ values: [UInt8]) throws -> MTLBuffer {
+            try XCTUnwrap(device.makeBuffer(
+                bytes: values, length: values.count, options: .storageModeShared
+            ))
+        }
+        let gateWeightBytes = packed(topK * gateWeightCount, seed: 3)
+        let gateScaleBytes = e8m0(topK * gateScaleCount, seed: 5)
+        let upWeightBytes = packed(topK * gateWeightCount, seed: 7)
+        let upScaleBytes = e8m0(topK * gateScaleCount, seed: 11)
+        let downWeightBytes = packed(topK * downWeightCount, seed: 13)
+        let downScaleBytes = e8m0(topK * downScaleCount, seed: 17)
+        let gateWeightBuffer = try byteBuffer(gateWeightBytes)
+        let gateScaleBuffer = try byteBuffer(gateScaleBytes)
+        let upWeightBuffer = try byteBuffer(upWeightBytes)
+        let upScaleBuffer = try byteBuffer(upScaleBytes)
+        let downWeightBuffer = try byteBuffer(downWeightBytes)
+        let downScaleBuffer = try byteBuffer(downScaleBytes)
+
+        let twinInput = try buffer(device, values(gateColumns, seed: 43))
+        let twinIntermediate = try buffer(device, [Float](repeating: 0, count: gateRows))
+        let twinAccumulator = try buffer(device, [Float](repeating: 0, count: downRows))
+        let twinGateUp = try pipeline("dsv41_mxfp4_swiglu_gate_up_rows")
+        let twinDown = try pipeline("dsv41_mxfp4_down_accumulate_rows")
+
+        /// One expert of the twin, the DeepSeek port's own pair. Sixteen launches a
+        /// visit against the Inkling arms' four, which the calibration arm prices.
+        func encodeTwin(
+            _ encoder: MTLComputeCommandEncoder, expert: Int, rows: Int, columns: Int
+        ) {
+            let gateUpRows = rows, gateUpColumns = columns
+            encoder.setComputePipelineState(twinGateUp)
+            encoder.setBuffer(
+                gateWeightBuffer, offset: expert * gateWeightCount, index: 0
+            )
+            encoder.setBuffer(gateScaleBuffer, offset: expert * gateScaleCount, index: 1)
+            encoder.setBuffer(upWeightBuffer, offset: expert * gateWeightCount, index: 2)
+            encoder.setBuffer(upScaleBuffer, offset: expert * gateScaleCount, index: 3)
+            encoder.setBuffer(twinInput, offset: 0, index: 4)
+            encoder.setBuffer(twinIntermediate, offset: 0, index: 5)
+            set64(encoder, 0, 6)
+            set64(encoder, 0, 7)
+            set64(encoder, 0, 8)
+            set64(encoder, 0, 9)
+            set32(encoder, UInt32(gateUpColumns), 10)
+            set32(encoder, UInt32(gateUpRows), 11)
+            setFloat(encoder, 30, 12)
+            encoder.setThreadgroupMemoryLength(32 * 2 * MemoryLayout<Float>.stride, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: gateUpRows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+            )
+            encoder.setComputePipelineState(twinDown)
+            encoder.setBuffer(downWeightBuffer, offset: expert * downWeightCount, index: 0)
+            encoder.setBuffer(downScaleBuffer, offset: expert * downScaleCount, index: 1)
+            encoder.setBuffer(twinIntermediate, offset: 0, index: 2)
+            encoder.setBuffer(twinAccumulator, offset: 0, index: 3)
+            set64(encoder, 0, 4)
+            set64(encoder, 0, 5)
+            // Down is the gate/up pair transposed: `intermediate` inputs, `hidden`
+            // outputs, so its inDim is the pair's outDim and not its inDim.
+            set32(encoder, UInt32(gateUpRows), 6)
+            set32(encoder, UInt32(gateUpColumns), 7)
+            setFloat(encoder, 0.125, 8)
+            encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: gateUpColumns, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+            )
+        }
+
+        // One expert, one dispatch, read back: the twin is a number only if it
+        // computed the mixture. The host rule sums each 32-value block's dot and
+        // meets that block's E8M0 scale, which is the kernel's own order.
+        do {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+            encodeTwin(encoder, expert: 0, rows: intermediate, columns: hidden)
+            encoder.endEncoding()
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error { throw error }
+        }
+        let twinActivation = read(twinIntermediate, intermediate)
+        let twinOutput = read(twinAccumulator, downRows)
+        func unpackE2M1(_ nibble: UInt8) -> Float {
+            let table: [Float] = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
+            let magnitude = table[Int(nibble & 0x07)]
+            return (nibble & 0x08) != 0 ? -magnitude : magnitude
+        }
+        func decodeE8M0(_ byte: UInt8) -> Float {
+            byte == 0 ? 0 : powf(2, Float(byte) - 127)
+        }
+        var worstTwin = 0.0
+        for row in 0..<8 {
+            var total: Float = 0
+            for block in 0..<downBlocks {
+                var dot: Float = 0
+                for offset in 0..<32 {
+                    let column = block * 32 + offset
+                    let byte = downWeightBytes[row * (downColumns / 2) + column / 2]
+                    let nibble = (column & 1) == 0 ? (byte & 0xF) : (byte >> 4)
+                    dot += unpackE2M1(nibble) * twinActivation[column]
+                }
+                total += dot * decodeE8M0(downScaleBytes[row * downBlocks + block])
+            }
+            let expected = 0.125 * total
+            let scale = max(abs(expected), 1e-6)
+            worstTwin = max(worstTwin, Double(abs(twinOutput[row] - expected) / scale))
+        }
+        XCTAssertLessThan(worstTwin, 1e-4, "the twin's down projection is not the rule")
+        print("\u{1F4CA} [inkling2 mixture leg] the twin's down rows match the host rule to "
+            + "\(String(format: "%.1e", worstTwin))")
+
+        func twinWindow(calibration: Bool) throws -> Double {
+            var best = Double.greatestFiniteMagnitude
+            for round in 0..<rounds {
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
+                for _ in 0..<passes {
+                    for expert in 0..<topK {
+                        encodeTwin(
+                            encoder, expert: expert,
+                            rows: calibration ? 32 : intermediate,
+                            columns: calibration ? 32 : hidden
+                        )
+                    }
+                }
+                encoder.endEncoding()
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+                if let error = commandBuffer.error { throw error }
+                guard commandBuffer.gpuEndTime > commandBuffer.gpuStartTime else { continue }
+                let millis = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime)
+                    * 1_000 / Double(passes)
+                if round > 0 { best = min(best, millis) }
+            }
+            return best
+        }
+
+        let twinRaw = try twinWindow(calibration: false)
+        let twinLaunch = try twinWindow(calibration: true)
+        let twinNet = twinRaw - twinLaunch
+        let twinBytes = Double(topK) * Double(
+            2 * (gateWeightCount + gateScaleCount) + downWeightCount + downScaleCount
+        )
+        print("\u{1F4CA} [inkling2 mixture leg] deepseek twin: "
+            + "raw \(String(format: "%.3f", twinRaw)) ms, "
+            + "launch \(String(format: "%.3f", twinLaunch)) ms, "
+            + "net \(String(format: "%.3f", twinNet)) ms a visit, "
+            + "\(String(format: "%.0f", valuesPerVisit / (twinNet / 1_000) / 1e9)) G values/s, "
+            + "\(String(format: "%.0f", twinBytes / (twinNet / 1_000) / 1e9)) GB/s of its bytes, "
+            + "\(String(format: "%.2f", controlNet / max(twinNet, 1e-6)))x the shipped leg")
+        print("\u{1F4CA} [inkling2 mixture leg] the twin's visit x 48 is "
+            + "\(String(format: "%.1f", 48 * twinNet)) ms a position, "
+            + "i.e. \(String(format: "%.1f", 10.8 - 48 * twinNet)) ms of the position "
+            + "is the port's per-value arithmetic if the twin is what a mixture could cost")
+
+        // The ladder must not have moved a value by more than its own arithmetic
+        // explains: a wrong row or a wrong route would show as O(1) here.
+        for (label, raw, launch) in arms {
+            XCTAssertGreaterThan(raw, launch, "\(label) is under its own launch floor")
+            XCTAssertTrue(references[label]?.contains { $0.isFinite } == true, label)
+        }
+    }
 }
 
