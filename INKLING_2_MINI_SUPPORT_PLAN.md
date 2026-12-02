@@ -44,7 +44,7 @@ have now been PRICED IN PLACE and then batched rather than assumed: the relative
 -- the opposite of what slice 69's judgement claimed -- so both now run as block-level projections and
 a prefill position goes **15.31 -> 14.29 ms (1.072x, TTFT 15.3 -> 14.3 s per 1,000 prompt tokens,
 6.7%)**, with the answer gate at **1.370e-06 over 32 positions and 0 greedy tokens moved** and the
-published visit parity unchanged to the digit at 2.2516988e-06 / 2.0398954e-06
+published visit parity unchanged to the digit at 2.2516988e-06 / 2.0398954e-06, and the decode side of that same rail has now been PRICED rather than inferred: the controller gates ride the attention half's own front buffer, so `attentionFront` books no device window on the shipped path and no bucket can hold them -- the slope over a repetition had to price them, and it says **1.512-1.525 ms of a 25.65 ms decoded position (5.9% of it, 6.2% of the 12-position walk it was measured on)**, not the fifth the chunk's 20.5% implied, with the rank-wide projection **0.722-0.764 ms (2.8-3.0%, 10.03-10.61 us a dispatch)** and the apply-plus-norm **0.757-0.783 (3.0-3.1%, 5.26-5.43)** summing to the whole within 1.4% and 0.240 ms of it the dependent launch floor at 1.11 us a dispatch, and the gate's 81 MB a position reading at **56 GB/s** against the 300-400 a coalesced GEMV measures -- so a perfect gate would still be ~0.44 ms, i.e. the whole lever is bounded above at 4.2% and it is NOT the next slice; the gates run on only 24 of the position's 48 visits (the message-building passes), the walk issues **1,938 dispatches a position** of which they are 216 (11.1%), and every arm reproduced the control's 201,024 logits exactly
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
 **Local snapshot:** `~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195`  
@@ -2918,7 +2918,117 @@ NEXT question is the one this slice's own price table raises and cannot answer: 
 dispatches run once per position in a WALK**, where nothing can be batched, and a decoded position was
 never attributed at that granularity -- if they cost what they cost here, ~3.5 ms of a 25.65 ms decode
 position is sitting in a stage no table has ever named. That is a decode slice, and it needs
-`recordsWalkTiming` to grow a gate bucket before it needs a kernel.
+`recordsWalkTiming` to grow a gate bucket before it needs a kernel. *(REFUTED by slice 75: the
+walk's own slope reads **1.512-1.525 ms, 5.9%** -- not a fifth -- and a window cannot hold a
+region inside a folded buffer, so the bucket had to be a repetition rather than a stage. The
+whole lever is bounded at 4.0-4.2% even for a perfect gate.)*
+
+### Slice 75: the controller gates in a walk, priced and BOUNDED (5.9%, ceiling 4.2%)
+
+**The judgement this slice priced.** Slice 74 closed with an inference and said so: the same nine gate
+dispatches run once per position in a WALK, so at the 3.550 ms it measured on a chunk they would be a
+fifth of a 25.65 ms decoded position. No table had ever shown it. This slice measures it, and the
+inference was wrong by a factor of about three.
+
+**Why it could not simply be bucketed.** The walk folds the attention half into ONE command buffer
+(slice 45), so `attentionFront` bills NO device window on the shipped path at all and
+`attentionTail`'s window holds the Q/K/V projections, the two K/V convolutions, the attention kernel,
+the output gate, the grouped output projection and the gates together. A window cannot be booked for a
+region inside a buffer. So the reading had to be a SLOPE, the same instrument slice 74 used in place:
+`repeatsVisitGateRegion` re-encodes the gate set K extra times a visit, the least-squares slope over K
+is what it costs, and the repetitions write SCRATCH (`visitGateRepeatBuffers`) so `attnReads`,
+`workspace.attnGate` and the three normed rows the projections read are exactly what the unarmed call
+leaves. The probe asserts that: **every arm reproduced the control's 201,024 logits exactly.**
+
+The mask splits the set, so the next slice has a named target rather than a guessed one: bit 0 the
+rank-wide projection (`gateVector`, three dispatches a visit), bit 1 the apply and its input norm
+(`gateApply` + `rmsNorm`, six a visit), bit 2 a launch-floor calibration of twelve DEPENDENT trivial
+dispatches (each doubles the row the previous one wrote -- a gate dispatch reads the one before it, so
+slice 56's 3.7 us dependent launch is the right floor and slice 53's 1.0-1.4 us injected one is not).
+
+**The reading**, two processes, 12 positions a walk, one runtime and one arena, four rotated rounds
+after the first pass, medians, `-O`:
+
+| arm | process 1 | process 2 |
+|---|---|---|
+| control | 24.57 ms | 24.69 ms |
+| control x1 (the knob, must be ~0) | +0.126 | -0.010 |
+| projection x1 / x2 / x3 | 25.38 / 26.12 / 26.87 | — |
+| apply + norm x1 / x2 / x3 | 25.37 / 26.14 / 26.92 | — |
+| whole set x1 / x2 / x3 | 26.18 / 27.67 / 29.16 | — |
+| floor x1 / x2 / x3 | 24.91 / 25.26 / 25.52 | — |
+| **the rank-wide projection** | **0.764 ms (3.0%, 10.61 us a dispatch)** | **0.722 (2.8%, 10.03)** |
+| **the apply and its norm** | **0.783 ms (3.1%, 5.43 us a dispatch)** | **0.757 (3.0%, 5.26)** |
+| **the whole set** | **1.525 ms = 5.9% of 25.65** | **1.512 = 5.9%** |
+| the launch floor | 0.3202 ms = 1.11 us a dispatch | 0.3196 = 1.11 |
+
+Four things fall out of it.
+
+- **The gates are 5.9% of a decoded position, not 20.5%.** 1.512-1.525 ms against the fixed point
+  25.65 ms (6.1-6.2% of the 24.6 ms short-context walk they were measured on -- a gate does not read
+  the KV cache, so the fixed point is the right denominator and the walk's own control is the wrong
+  one). The route's own risk score put this at "large, 15-30%" (2.94 of 4, 0.93 confidence), which is
+  the third time this port's intuition about a small-dispatch stage has been high rather than low.
+- **The two halves are additive and neither dominates.** 0.722-0.764 + 0.757-0.783 = 1.480-1.546
+  against the whole set's 1.512-1.525, i.e. within 1.4% of the sum. The projection is the worse of the
+  two per dispatch (10.0-10.6 us against 5.3-5.4) on three dispatches against six.
+- **15.7% of it is launch and the rest is WORK.** 216 dispatches a position (24 gate visits x 9) at
+  1.11 us is 0.240 ms of the 1.525.
+- **What the work is, in the units a build would attack.** The gate set reads **3.38 MB of BF16
+  controller weights a visit -- 81.0 MB a position in 1.512-1.525 ms, 56 GB/s** -- against the
+  300-400 GB/s this port's coalesced GEMVs measure. `gateVector` runs `rank` = 64 threadgroups and
+  `gateApply` 2,304 threads, which is the same shape of defect slices 61 and 63 fixed for the shared
+  expert and the router.
+
+**So the lever is bounded, and the bound is the finding.** A PERFECT gate would still pay the launch
+floor (0.240 ms for 216 dispatches) and the bytes (81 MB at 300-400 GB/s = 0.203-0.270 ms), i.e.
+0.44-0.51 ms. Against 1.512-1.525 that is **1.0-1.08 ms, 4.0-4.2% of a decoded position** -- the whole
+of what any rewrite of this stage can return. The gates are therefore a bounded, optional optimisation
+and not the next slice, which is the useful thing to have established before building a fused kernel
+for them.
+
+**Two corrections this slice had to make to itself, both worth carrying.**
+
+- **The gate does not run on every visit.** The first cut of the probe hardcoded the schedule's 48
+  visits and the dispatch census refused it: the increment is 216 dispatches a position, i.e. **24**
+  gate sets, because the schedule gives a visit its cross-pass messages only when `pass > 0`
+  (`Inkling2Forward.schedule()`) -- 12 core layers x 2 passes. Slice 74's chunk arm prices the same
+  216 dispatches; nothing about it was wrong, only the arithmetic I first wrapped around it. The case
+  now derives `gateVisits` from the config and asserts the census against it, so the seam and that
+  schedule claim are pinned together.
+- **The 2.3x gap to slice 74's 3.550 ms is the repeated GROUP, not the gates.** That arm repeated
+  `encodeAttentionInputs`, which is `encodeAttentionReads` (the three `attn_res` block reads) PLUS the
+  gates, so its slope is reads + gates. The walk's own reading is the one that applies to a decoded
+  position; reconciling the difference exactly needs its own probe and is NOT claimed here.
+
+**Built.** `repeatsVisitGateRegion` / `repeatsVisitGateRegionMask` and `visitGateRepeatBuffers` on
+`Inkling2MetalForward`, and the repeat loops at the end of `encodeAttentionGates` -- one site, so both
+paths that reach a gate (the position loop's `encodeAttentionInputs` and the per-visit walk's direct
+call) are priced by the same code. Both seams are 0 in every production path, so the shipped graph is
+byte for byte what slice 74 left; the scratch is allocated lazily, only when an arm is armed, and
+zeroed because the floor arm doubles one of its rows. Metal untouched -- no shader changed.
+
+**The instrument is `testWhatTheControllerGatesCostInAWalk`** (opt-in behind
+`/tmp/dynamoe_inkling2_walk_gates`, ~24 s at `-O`). It walks the SHIPPED path as `CompletionEngine`
+wires it --- `runPosition` rather than `runVisit`, asserted with `canRunPositionSchedule()` -- resets
+the sequence between arms (a walk appends a KV row to every visit's ring a position, so a second run
+without it reads twelve rows where the first read one), and takes the dispatch census per arm, which
+is what caught the 24-vs-48 error.
+
+**Verified.** The chunk answer gate is unchanged at **1.370e-06 worst over 32 positions with 0 greedy
+tokens moved**; the published visit parity is **2.2516988e-06 / 2.0398954e-06**, identical to the digit
+across slices 59-74. The focused ten-class set is green at **146 tests, 46 skipped, 0 failures in
+369.2 s** -- slice 74's 145 plus exactly this slice's one case, and three more skips than slice 74's
+43 because that run carried the `chunk_rails` marker (two cases) and this one carries none, with the
+new opt-in case the third. Markers removed afterwards, no `defaults` key written, no arm file.
+
+**What it leaves.** The decode side now has an attributed gate bucket and it is small and bounded, so
+the honest next question is not the gate at all: everything above 3% of a decoded position is either
+at a measured ceiling or was closed by a previous slice, and the walk's own `attentionFront`/`attentionTail`
+split has never been taken at the published geometry with the gates REMOVED from the sum. That is what
+the 1.525 ms now makes possible: subtract it and the attention half's remaining composition -- the
+three projections, the two convolutions, the attention kernel, the output gate, the grouped output
+projection -- is the last unnamed object in a decoded position.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 

@@ -16460,6 +16460,362 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         withExtendedLifetime(engine) {}
     }
 
+    /// What the three controller gates cost in a DECODE walk.
+    ///
+    /// Slice 74 priced the same nine dispatches a visit at a chunked PREFILL
+    /// position -- **3.550 ms, 20.5% of a 17.3 ms position** -- and left the
+    /// decode side as an inference. A walk runs them once a visit too, so at
+    /// that price they would be a fifth of a 25.65 ms decoded position, which
+    /// would make them the largest single term in a token nobody had ever
+    /// bucketed.
+    ///
+    /// It cannot be bucketed, either. The walk folds the attention half into
+    /// ONE command buffer (slice 45), so `attentionFront` bills no device window
+    /// at all and `attentionTail`'s window holds the Q/K/V projections, the two
+    /// K/V convolutions, the attention kernel and the gates together. A window
+    /// cannot be booked for a region inside a buffer, so the reading has to be a
+    /// SLOPE: `repeatsVisitGateRegion` re-encodes the gate set K extra times a
+    /// visit into scratch, which moves no answer, and the least-squares slope
+    /// over K is what the set costs at a real visit's cache state.
+    ///
+    /// The floor arm repeats twelve DEPENDENT trivial dispatches the same way
+    /// (each doubles the row the previous one wrote), because a gate dispatch
+    /// reads the one before it and slice 56 measured a dependent launch at ~3.7
+    /// us against an injected one at ~1. So the floor here is the right floor
+    /// and the chunk price's 1.19 us is not.
+    ///
+    /// Every arm's logits are checked against the control's before any wall is
+    /// quoted: a repetition that moved the graph would be a different number,
+    /// and the whole point of writing scratch is that it cannot.
+    ///
+    /// Opt-in behind `/tmp/dynamoe_inkling2_walk_gates` (~1 min at `-O`).
+    func testWhatTheControllerGatesCostInAWalk() throws {
+        let marker = "/tmp/dynamoe_inkling2_walk_gates"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the walk's controller gates)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let prompt = try Inkling2Prompt().render(
+            turns: [
+                .system("You are a helpful assistant."),
+                .user([.text("Name the capital of France, then the capital of Japan.")])
+            ],
+            effort: 0, tools: []
+        )
+        let promptIds = try tokenizer.encode(text: prompt).map { Int($0) }
+        var stream = promptIds
+        while stream.count < 64 { stream.append(contentsOf: promptIds) }
+        let positions = 12
+        let ids = Array(stream.prefix(positions))
+
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let (device, library, queue) = try environment()
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: 64, kvStorage: .float32)
+        )
+        let weights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: weights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: 2_048
+        )
+        let arenaLine = try inkling2InstallExpertArenas(
+            executor: executor, weights: weights, summary: summary, snapshot: snapshot,
+            config: config, catalog: catalog, positions: 2_048
+        )
+        XCTAssertFalse(arenaLine.contains("no arena"), arenaLine)
+        defer { executor.removeExpertArena() }
+
+        // The SHIPPED walk, wired the way `CompletionEngine` wires it: the
+        // position loop replaces the visit loop whenever it can run, so a probe
+        // that installed only `visitRunner` would price the path production does
+        // not take.
+        XCTAssertTrue(
+            (try? executor.canRunPositionSchedule()) == true,
+            "the position loop is the shipped decode path and this probe needs it"
+        )
+        forward.visitRunner = { layer, pass, hidden, blockStates, messages, position in
+            try executor.runVisit(
+                layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
+                messages: messages, position: position, workspace: workspace
+            )
+        }
+        forward.positionRunner = { position, embedding in
+            try executor.runPosition(embedding, position: position, workspace: workspace)
+        }
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        enum Rail: Int {
+            case control = 0
+            /// The rank-wide projection alone: three dispatches a gate visit.
+            case vector = 1
+            /// The apply and its input norm: six dispatches a gate visit.
+            case apply = 2
+            /// Both, in production order: the whole gate set, nine a visit.
+            case whole = 3
+            case floor = 4
+        }
+        struct Arm: Hashable {
+            let rail: Rail
+            let repeats: Int
+            var name: String {
+                switch (rail, repeats) {
+                case (.control, 0): return "control"
+                case (.control, _): return "control x\(repeats)"
+                case (.vector, _): return "vector x\(repeats)"
+                case (.apply, _): return "apply x\(repeats)"
+                case (.whole, _): return "whole x\(repeats)"
+                default: return "floor x\(repeats)"
+                }
+            }
+        }
+        let arms: [Arm] = [
+            Arm(rail: .control, repeats: 0),
+            Arm(rail: .control, repeats: 1),
+            Arm(rail: .vector, repeats: 1), Arm(rail: .vector, repeats: 2), Arm(rail: .vector, repeats: 3),
+            Arm(rail: .apply, repeats: 1), Arm(rail: .apply, repeats: 2), Arm(rail: .apply, repeats: 3),
+            Arm(rail: .whole, repeats: 1), Arm(rail: .whole, repeats: 2), Arm(rail: .whole, repeats: 3),
+            Arm(rail: .floor, repeats: 1), Arm(rail: .floor, repeats: 2), Arm(rail: .floor, repeats: 3),
+        ]
+        defer {
+            executor.repeatsVisitGateRegion = 0
+            executor.repeatsVisitGateRegionMask = 0
+        }
+
+        func time(_ arm: Arm) throws -> (milliseconds: Double, logits: [Float], dispatches: Int) {
+            // Every arm starts from an EMPTY sequence: a walk appends a KV row to
+            // every visit's ring a position, so a second run without this reads
+            // twelve rows where the first read one and the arms would differ by
+            // the ring's depth rather than by the knob.
+            forward.reset()
+            executor.repeatsVisitGateRegion = arm.repeats
+            executor.repeatsVisitGateRegionMask = arm.rail.rawValue
+            executor.resetDispatchCensus()
+            executor.countsDispatches = true
+            let began = DispatchTime.now().uptimeNanoseconds
+            var logits: [Float] = []
+            for (position, id) in ids.enumerated() {
+                logits = try forward.forwardToken(token: UInt32(id), position: position)
+            }
+            let ended = DispatchTime.now().uptimeNanoseconds
+            executor.countsDispatches = false
+            return (
+                Double(ended - began) / 1e6, logits, executor.dispatchCensus
+            )
+        }
+
+        // The idempotence gate first: no wall is worth quoting from an arm that
+        // answered a different graph.
+        let control = try time(arms[0])
+        var census: [Arm: Int] = [arms[0]: control.dispatches]
+        for arm in arms.dropFirst() {
+            let measured = try time(arm)
+            var moved = 0
+            var worst: Float = 0
+            var firstDivergence = -1
+            for index in 0..<min(control.logits.count, measured.logits.count) {
+                let delta = abs(control.logits[index] - measured.logits[index])
+                if delta != 0 {
+                    moved += 1
+                    if firstDivergence < 0 { firstDivergence = index }
+                    worst = max(worst, delta)
+                }
+            }
+            XCTAssertEqual(
+                moved, 0,
+                "\(arm.name) moved \(moved) of \(control.logits.count) logits "
+                    + "(worst \(worst) at \(firstDivergence)): the repetition is not idempotent"
+            )
+            census[arm] = measured.dispatches
+            print(String(
+                format: "\u{1F50E} [inkling2 walk gates] %@: %d dispatch(es) over %d positions "
+                    + "(control %d)",
+                arm.name, measured.dispatches, positions, control.dispatches
+            ))
+        }
+        print("\u{1F50E} [inkling2 walk gates] every arm reproduced the control's logits exactly")
+
+        // The dispatch census is what proves the seam is ARMED and repeats the
+        // set it claims: nine a visit for the gates, twelve for the floor. The
+        // number of visits that run a gate is NOT the visit count -- the
+        // schedule gives a visit its cross-pass messages only when `pass > 0`,
+        // so a position runs the set on the core layers times the passes after
+        // the first, 24 of its 48 visits here. That is derived, not assumed:
+        // the first cut of this case hardcoded 48 and the census caught it.
+        let gateVisits = (config.loopCoreEnd - config.loopCoreStart) * (config.numPasses - 1)
+        let perRepeat = Double(control.dispatches) / Double(positions)
+        XCTAssertEqual(
+            Double(census[Arm(rail: .vector, repeats: 1)]! - control.dispatches)
+                / Double(positions),
+            Double(gateVisits * 3), accuracy: 0.5,
+            "one extra rank-wide projection has to be three dispatches on each message-building visit"
+        )
+        XCTAssertEqual(
+            Double(census[Arm(rail: .apply, repeats: 1)]! - control.dispatches)
+                / Double(positions),
+            Double(gateVisits * 6), accuracy: 0.5,
+            "one extra apply-and-norm has to be six dispatches on each message-building visit"
+        )
+        XCTAssertEqual(
+            Double(census[Arm(rail: .whole, repeats: 1)]! - control.dispatches)
+                / Double(positions),
+            Double(gateVisits * 9), accuracy: 0.5,
+            "the two halves have to add up to the gate set's nine dispatches a visit"
+        )
+        XCTAssertEqual(
+            Double(census[Arm(rail: .floor, repeats: 1)]! - control.dispatches)
+                / Double(positions),
+            Double(gateVisits * 12), accuracy: 0.5,
+            "one extra floor unit has to be twelve dispatches on each message-building visit"
+        )
+        print(String(
+            format: "\u{1F50E} [inkling2 walk gates] the shipped walk issues %.1f dispatches a "
+                + "position, and the gates run on %d of its visits, so a gate set is %d "
+                + "dispatches (%.1f%% of the total)",
+            perRepeat, gateVisits, gateVisits * 9,
+            Double(gateVisits * 9) / perRepeat * 100
+        ))
+
+        let rounds = 4
+        var samples: [Arm: [Double]] = [:]
+        for arm in arms { samples[arm] = [] }
+        samples[arms[0]] = [control.milliseconds]
+        for round in 0..<rounds {
+            for offset in 0..<arms.count {
+                let arm = arms[(offset + round) % arms.count]
+                samples[arm, default: []].append(try time(arm).milliseconds)
+            }
+        }
+        // The median of the rounds, so a round that met a squeezed machine is
+        // dropped by the statistic rather than by picking a favourite.
+        func median(_ arm: Arm) -> Double {
+            let sorted = samples[arm]!.sorted()
+            return sorted[sorted.count / 2] / Double(positions)
+        }
+        // The least-squares slope over K: the rail's cost a position.
+        func slope(_ rail: Rail, count: Int) -> Double {
+            let points = [(0.0, median(arms[0]))]
+                + (1...count).map { (Double($0), median(Arm(rail: rail, repeats: $0))) }
+            let meanX = points.map(\.0).reduce(0, +) / Double(points.count)
+            let meanY = points.map(\.1).reduce(0, +) / Double(points.count)
+            let numerator = points.map { ($0.0 - meanX) * ($0.1 - meanY) }.reduce(0, +)
+            let denominator = points.map { ($0.0 - meanX) * ($0.0 - meanX) }.reduce(0, +)
+            return denominator > 0 ? numerator / denominator : 0
+        }
+
+        for arm in arms {
+            let all = samples[arm]!
+            print(String(
+                format: "\u{1F50E} [inkling2 walk gates] %@: %.2f ms a position "
+                    + "(median of %d, spread %.2f-%.2f)",
+                arm.name, median(arm), all.count, all.min()! / Double(positions),
+                all.max()! / Double(positions)
+            ))
+        }
+        let controlRepeat = median(arms[1]) - median(arms[0])
+        let floorSlope = slope(.floor, count: 3)
+        let vectorSlope = slope(.vector, count: 3)
+        let applySlope = slope(.apply, count: 3)
+        let gateSlope = slope(.whole, count: 3)
+        // A decoded position is 25.65-25.66 ms on the round-free expert rule at
+        // a real cache state. This walk is 12 positions deep, so its own control
+        // is a SHORT-context position (~24.5 ms); the gate set does not read the
+        // cache, so it is priced against the fixed point and the control both.
+        let decodedPosition = 25.65
+        print(String(
+            format: "\u{1F50E} [inkling2 walk gates] the control repeat costs %+.3f ms (the knob "
+                + "itself, and it must be ~0), the DEPENDENT launch floor is %.4f ms a position "
+                + "for twelve dispatches on each of %d visits -- %.2f us a dispatch",
+            controlRepeat, floorSlope, gateVisits,
+            floorSlope / (Double(gateVisits) * 12) * 1_000
+        ))
+        let launchPerDispatch = floorSlope / (Double(gateVisits) * 12)
+        print(String(
+            format: "\u{1F50E} [inkling2 walk gates] IN PLACE, split: the rank-wide projection "
+                + "%.3f ms (%.1f%%, 3 dispatches a gate, %.2f us a dispatch), the apply and its "
+                + "norm %.3f ms (%.1f%%, 6 a gate, %.2f us a dispatch), the whole set %.3f ms "
+                + "(%.1f%% of %.2f ms, %.1f%% of this walk's own %.2f ms) -- the two halves "
+                + "sum to %.3f, and %.3f of that is the launch floor for 216 dispatches",
+            vectorSlope, vectorSlope / decodedPosition * 100,
+            vectorSlope / (Double(gateVisits) * 3) * 1_000,
+            applySlope, applySlope / decodedPosition * 100,
+            applySlope / (Double(gateVisits) * 6) * 1_000,
+            gateSlope, gateSlope / decodedPosition * 100, decodedPosition,
+            gateSlope / median(arms[0]) * 100, median(arms[0]),
+            vectorSlope + applySlope, launchPerDispatch * Double(gateVisits) * 9
+        ))
+        // What the gate is bound by, in the units a build would attack: the
+        // three BF16 controllers a gate set reads, and the rate that read runs at.
+        let controllerRoles: [(down: Inkling2TensorRole, forget: Inkling2TensorRole, gain: Inkling2TensorRole)] = [
+            (.controllerAttnDown, .controllerAttnForget, .controllerAttnGain),
+            (.controllerKDown, .controllerKForget, .controllerKGain),
+            (.controllerVDown, .controllerVForget, .controllerVGain),
+        ]
+        var controllerBytes = 0
+        for entry in controllerRoles {
+            for role in [entry.down, entry.forget, entry.gain] {
+                let shape = try weights.shape(role, layer: config.loopCoreStart)
+                let dtype = try weights.dtype(role, layer: config.loopCoreStart)
+                let wide = dtype.uppercased().contains("BF16")
+                    || dtype.uppercased().contains("BFLOAT16")
+                controllerBytes += shape.reduce(1, *) * (wide ? 2 : 4)
+            }
+        }
+        print(String(
+            format: "\u{1F50E} [inkling2 walk gates] the gate set reads %.2f MB of BF16 controller "
+                + "weights a visit, so %.2f MB a position in %.3f ms = %.0f GB/s -- against the "
+                + "300-400 GB/s this machine's coalesced GEMVs measure",
+            Double(controllerBytes) / 1_048_576,
+            Double(controllerBytes * gateVisits) / 1_048_576,
+            gateSlope, Double(controllerBytes * gateVisits) / (gateSlope / 1_000) / 1e9
+        ))
+        XCTAssertGreaterThan(
+            vectorSlope, 0,
+            "the projection has to cost something for the split to be worth quoting"
+        )
+        XCTAssertGreaterThan(
+            applySlope, 0,
+            "the apply has to cost something for the split to be worth quoting"
+        )
+        XCTAssertGreaterThan(
+            gateSlope, 0,
+            "the gates have to cost something for a bucket to be worth quoting"
+        )
+        XCTAssertLessThan(
+            abs(controlRepeat), max(0.3, abs(gateSlope)),
+            "the knob itself must be cheaper than the rail it repeats"
+        )
+        withExtendedLifetime(engine) {}
+    }
+
     func testWhatTheMixtureLegIsBoundByOnThePublishedSlotShape() throws {
         let marker = "/tmp/dynamoe_inkling2_mixture_leg"
         guard FileManager.default.fileExists(atPath: marker) else {
