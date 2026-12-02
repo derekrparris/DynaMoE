@@ -3691,6 +3691,288 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         XCTAssertTrue(store.bytes > 0)
     }
 
+    // MARK: What a chunk would share, at the cache state a real visit leaves
+
+    /// Slice 68: the six dense projections at a REAL prefill visit's cache
+    /// state, which is the one thing slice 64's table could not measure.
+    ///
+    /// Slice 64 ranked the forms in a fixed 256-set window with the arm order
+    /// rotated, and that is the right way to rank two kernels: every arm meets
+    /// the same weight warm. It is the wrong way to price a CHUNK, because a
+    /// real visit does not leave the weight warm. Each position's six
+    /// projections are separated from the next position's by that position's
+    /// whole mixture -- 35.8 MB of expert slots -- so the eight re-reads of a
+    /// 14.2 MB matrix are spread over 286 MB of expert traffic a visit.
+    ///
+    /// This probe keeps the form comparison and adds the interleave. Every arm
+    /// runs 48 visits of a chunk of eight positions; inside a visit:
+    ///
+    ///   * `walkPressure` -- per position, the six projections as six
+    ///     per-position dispatches, then that position's 35.8 MB of expert
+    ///     bytes. This is the shipped shape.
+    ///   * `slotPressure` -- the six projections as one eight-slot dispatch
+    ///     each, then the eight positions' expert bytes. This is the shape a
+    ///     chunk form would have.
+    ///   * `walkBare` / `slotBare` -- the same two with no expert traffic,
+    ///     i.e. slice 64's cache-warm case, so what the interleave costs each
+    ///     form is separable.
+    ///
+    /// The expert traffic is a READ of 35.8 MB -- the published slot's
+    /// 4,478,976 bytes times the eight a visit -- through the shipped
+    /// wide-grid projection, over a 2 GB buffer cycled by offset so
+    /// consecutive visits meet different pages. The bytes and the eviction are
+    /// what a cache-state probe needs; a zeroed weight's arithmetic is not part
+    /// of the question.
+    ///
+    /// Opt-in on `/tmp/dynamoe_inkling2_prefill_slots` (~1-3 min at `-O`).
+    func testWhatTheSlotFormIsWorthAtARealPrefillsCacheState() throws {
+        let marker = "/tmp/dynamoe_inkling2_prefill_slots"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the slot form at a visit's cache state)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: 8, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        executor.gemvFormOverride = nil
+        let store = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        executor.quantizedProjections = store
+        defer { executor.quantizedProjections = nil }
+        print(
+            "\u{1F50E} [inkling2 slots] store: \(store.bytes / 1_048_576) MB in "
+                + String(format: "%.0f", store.seconds * 1_000) + " ms"
+        )
+
+        struct Shape {
+            let role: Inkling2TensorRole
+            let rows: Int
+            let columns: Int
+        }
+        // The six the walk dispatches a visit, at the published widths.
+        let shapes = [
+            Shape(role: .attnWqDu, rows: 3_072, columns: 2_304),
+            Shape(role: .attnWkDv, rows: 1_024, columns: 2_304),
+            Shape(role: .attnWvDv, rows: 1_024, columns: 2_304),
+            Shape(role: .attnGate, rows: 3_072, columns: 2_304),
+            Shape(role: .attnWoUd, rows: 2_304, columns: 3_072),
+            Shape(role: .routerWeight, rows: 128, columns: 2_304),
+        ]
+        let slots = 8
+        let visits = 48
+        let stride = MemoryLayout<Float>.stride
+        var plan: [(
+            role: Inkling2TensorRole, rows: Int, columns: Int,
+            input: MTLBuffer, output: MTLBuffer
+        )] = []
+        for shape in shapes {
+            // Eight DISTINCT rows, so a form that read slot 0 eight times fails
+            // the equality check below rather than passing on a coincidence.
+            let input = try buffer(
+                device,
+                (0..<slots).flatMap { slot in values(shape.columns, seed: 40 + slot) }
+            )
+            let output = try XCTUnwrap(device.makeBuffer(
+                length: slots * shape.rows * stride, options: .storageModeShared
+            ))
+            plan.append((
+                role: shape.role, rows: shape.rows, columns: shape.columns,
+                input: input, output: output
+            ))
+        }
+
+        // One visit's expert bytes: the published slot times the eight a visit.
+        let mixtureBytes = 8 * 4_478_976
+        let mixtureWindow = 2 * 1_024 * 1_024 * 1_024
+        let mixtureWeight = try XCTUnwrap(device.makeBuffer(
+            length: mixtureWindow, options: .storageModeShared
+        ))
+        let mixtureColumns = config.hiddenSize
+        let mixtureRows = mixtureBytes / (mixtureColumns * 2)
+        let mixtureInput = try buffer(device, values(mixtureColumns, seed: 7))
+        let mixtureOutput = try XCTUnwrap(device.makeBuffer(
+            length: mixtureRows * stride, options: .storageModeShared
+        ))
+
+        enum Arm: String, CaseIterable {
+            case walkPressure, slotPressure, walkBare, slotBare
+            var slotForm: Bool { self == .slotPressure || self == .slotBare }
+            var hasMixture: Bool { self == .walkPressure || self == .slotPressure }
+        }
+
+        func encode(
+            _ arm: Arm, encoder: MTLComputeCommandEncoder, arena: Inkling2ScalarArena
+        ) throws {
+            var mixtureCursor = 0
+            func expertBytes() throws {
+                let offset = (mixtureCursor * mixtureBytes) % (mixtureWindow - mixtureBytes)
+                mixtureCursor += 1
+                try executor.gemv(
+                    encoder: encoder, weight: mixtureWeight, weightOffset: UInt64(offset),
+                    input: mixtureInput, inputOffset: 0,
+                    output: mixtureOutput, outputOffset: 0,
+                    rows: mixtureRows, columns: mixtureColumns,
+                    positions: 1, arena: arena
+                )
+            }
+            for _ in 0..<visits {
+                if arm.slotForm {
+                    for entry in plan {
+                        try executor.gemm(
+                            encoder: encoder, role: entry.role, layer: 0,
+                            input: entry.input, inputOffset: 0,
+                            output: entry.output, outputOffset: 0,
+                            rows: entry.rows, columns: entry.columns,
+                            positions: slots, arena: arena
+                        )
+                    }
+                    if arm.hasMixture {
+                        for _ in 0..<slots { try expertBytes() }
+                    }
+                } else {
+                    for position in 0..<slots {
+                        for entry in plan {
+                            try executor.gemm(
+                                encoder: encoder, role: entry.role, layer: 0,
+                                input: entry.input, inputOffset: position * entry.columns * stride,
+                                output: entry.output, outputOffset: position * entry.rows * stride,
+                                rows: entry.rows, columns: entry.columns,
+                                positions: 1, arena: arena
+                            )
+                        }
+                        if arm.hasMixture { try expertBytes() }
+                    }
+                }
+            }
+        }
+
+        /// One arm, one command buffer, encode and drain inside the clock: a
+        /// caller pays both.
+        func milliseconds(_ arm: Arm) throws -> Double {
+            guard let command = queue.makeCommandBuffer(),
+                  let encoder = command.makeComputeCommandEncoder() else {
+                throw Inkling2ForwardError.unsupported("no command buffer")
+            }
+            let arena = executor.scalarArena()
+            let began = DispatchTime.now().uptimeNanoseconds
+            try encode(arm, encoder: encoder, arena: arena)
+            encoder.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            let ended = DispatchTime.now().uptimeNanoseconds
+            if let error = command.error { throw error }
+            arena.clear()
+            return Double(ended - began) / 1e6
+        }
+
+        // The forms must be the same arithmetic before any time is quoted.
+        func capture(_ arm: Arm) throws -> [Inkling2TensorRole: [Float]] {
+            _ = try milliseconds(arm)
+            var captured: [Inkling2TensorRole: [Float]] = [:]
+            for entry in plan {
+                captured[entry.role] = read(entry.output, slots * entry.rows)
+            }
+            return captured
+        }
+        let walked = try capture(.walkBare)
+        let slotted = try capture(.slotBare)
+        for entry in plan {
+            let lhs = try XCTUnwrap(walked[entry.role])
+            let rhs = try XCTUnwrap(slotted[entry.role])
+            var worst = 0.0
+            var scale = 0.0
+            for index in lhs.indices {
+                worst = Swift.max(worst, Double(abs(lhs[index] - rhs[index])))
+                scale = Swift.max(scale, Double(abs(lhs[index])))
+            }
+            let drift = scale > 0 ? worst / scale : worst
+            print(
+                "\u{1F50E} [inkling2 slots] " + entry.role.rawValue + " slot drift "
+                    + String(format: "%.1e", drift)
+            )
+            XCTAssertLessThan(
+                drift, 1e-4,
+                entry.role.rawValue + ": the slot form re-associates a block, so it is the "
+                    + "walk's dot product to rounding"
+            )
+        }
+
+        // Round one is DISCARDED and the arm order is rotated every round: the
+        // first window of a process catches the clock, which is the trap slice
+        // 62 recorded and slice 64 repeated.
+        var samples: [Arm: [Double]] = [:]
+        for round in 0..<6 {
+            let order: [Arm] = round % 2 == 0
+                ? Arm.allCases : Array(Arm.allCases.reversed())
+            for arm in order {
+                samples[arm, default: []].append(try milliseconds(arm))
+            }
+        }
+        func median(_ arm: Arm) -> Double {
+            let measured = Array((samples[arm] ?? []).dropFirst())
+            let sorted = measured.sorted()
+            return sorted.isEmpty ? 0 : sorted[sorted.count / 2]
+        }
+
+        func perPosition(_ milliseconds: Double) -> Double { milliseconds / Double(slots) }
+        let walkPressure = median(.walkPressure)
+        let slotPressure = median(.slotPressure)
+        let walkBare = median(.walkBare)
+        let slotBare = median(.slotBare)
+        print(
+            "\u{1F50E} [inkling2 slots] ms a position (48 visits, 8 positions): "
+                + "walk+experts " + String(format: "%.3f", perPosition(walkPressure))
+                + " | slot+experts " + String(format: "%.3f", perPosition(slotPressure))
+                + " | walk bare " + String(format: "%.3f", perPosition(walkBare))
+                + " | slot bare " + String(format: "%.3f", perPosition(slotBare))
+        )
+        let saving = perPosition(walkPressure) - perPosition(slotPressure)
+        print(
+            "\u{1F50E} [inkling2 slots] at a real visit's cache state the slot form is "
+                + String(format: "%.2fx", walkPressure / Swift.max(1e-6, slotPressure))
+                + ", " + String(format: "%.3f", saving) + " ms a position ("
+                + String(format: "%.1f", 100 * saving / 23.5) + "% of a 23.5 ms prefill "
+                + "position); bare it is "
+                + String(format: "%.2fx", walkBare / Swift.max(1e-6, slotBare))
+                + ", and the interleave costs the walk "
+                + String(format: "%.3f", perPosition(walkPressure - walkBare))
+                + " ms against the slot's "
+                + String(format: "%.3f", perPosition(slotPressure - slotBare))
+        )
+        XCTAssertGreaterThan(walkPressure, 0)
+        XCTAssertTrue(store.bytes > 0)
+    }
+
     // MARK: The KV ring a device visit appends into
 
     /// Slice 44: a visit's FP32 rows are read where the host appended them.
