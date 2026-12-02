@@ -663,6 +663,24 @@ nonisolated public enum Inkling2ExpertRowDispatch {
     public static let laneTablePlannedRoutesKernelName
         = "inkling_expert_row_lanetable_plan_routes_f32"
 
+    /// Slice 73's candidate: the SAME sixteen values in the third address space,
+    /// one per LANE, read back with a `simd_shuffle`.
+    ///
+    /// It separates what slice 72 could not: a threadgroup load is SRAM, but it is
+    /// still a load -- it queues on the memory unit beside the weight rows, and
+    /// sixteen random nibbles across thirty-two lanes conflict in its banks. A
+    /// shuffle is a register crossbar, so it has neither cost, and it is a
+    /// group COLLECTIVE: the block loop is padded to a uniform trip count and the
+    /// vector branch is gated on a full block, which the warp pays nothing for
+    /// (its slowest lane already decided the trip count) and which keeps a partial
+    /// warp from running the collective in a subset.
+    ///
+    /// Exact by construction: a padded lane re-reads the last block with its
+    /// SCALE zeroed, so it adds `+0.0` to the same accumulator in the same order,
+    /// and every real lane does the identical arithmetic.
+    public static let regTablePlannedRoutesKernelName
+        = "inkling_expert_row_regtable_plan_routes_f32"
+
     /// The decode table the two lookups read: 256 `float2` pairs -- entry `b`
     /// is byte `b`'s two nibbles, low one first -- then the sixteen single
     /// values. Built from the SAME rule `inkling_e2m1_bits` computes, so a
