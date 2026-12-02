@@ -24,7 +24,13 @@ mostly refused -- the FP4 decode reads out of a table instead of computing, and 
 **1.04-1.07x on the mixture leg** rather than the 41% the ablation promised, because a table load
 costs 84% of the arithmetic it replaces, so the SINGLE-value table (BIT-identical, 0 of 2,304
 values on both published layouts) ships for **0.26-0.44 ms of a position** and the pair form
-(1,053 values differing by at most 7.13e-07 relative) does not
+(1,053 values differing by at most 7.13e-07 relative) does not; and the decode's remaining 36
+points were then priced three more ways, which found that the load's cost is its ADDRESS SPACE
+rather than its existence or its count -- the same sixteen values cost 0.412 of the leg out of
+device memory and 0.286 out of threadgroup memory, so a branch-free arithmetic form (1.073x), a
+device table (1.062-1.077x) and a pair table all land in the same place while the THREADGROUP table
+reaches **1.220-1.227x** on the leg, is BIT-identical (0 of 2,304 on all four cells) and ships for
+**0.61-0.69 ms of a decoded position (2.4-2.7%)**
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
 **Local snapshot:** `~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195`  
@@ -2567,11 +2573,115 @@ digit, because this slice added no case and extended an existing one.
 - **A small win still has to be measured twice.** The two forms' ranking flipped between processes
   while the direction held; one process would have shipped the wrong one.
 
-**What it leaves.** The decode's other 36 points need a cheaper ARITHMETIC and not a table: the
-E2M1 grid's subnormal block sits one binade below the pattern its exponents follow, so no affine
-form covers it and the two selects are the price of that. Slice 70's 3-op stand-in is the shape of
-the target, and an arithmetic that gets from twelve operations to about five without a load has not
-been found.
+**What it leaves.** The decode's other 36 points were read here as "a cheaper ARITHMETIC, not a
+load", and slice 72 measured that framing to be wrong on both halves: a branch-free arithmetic form
+that removes four of the twelve operations buys 1.073x (0.081 of the leg), which is exactly what a
+device load buys (0.074), while the SAME table staged into threadgroup memory buys 0.215. So the
+load was never the cost; the address space was. That entry stands as the reason the next slice
+existed, not as the answer.
+
+### Slice 72: the FP4 decode's load was in the wrong ADDRESS SPACE
+
+**Route.** `fp4_decode_arithmetic` **0.8841 @ 0.8552** over `mixture_residual` 0.0422,
+`chunk_remaining_rails` 0.0710, `prefill_elementwise` 0.0008, `registry_cleanup` 0.0018; "is a
+branch-free arithmetic form actually reachable" a MID-BAND **0.6168** (so the forms were priced
+before any of them shipped), "is the residual gap a defect" 0.3553, "a prefill-only target now"
+0.2489, ambition **1.50** (2-5% 35.5%, 5-10% 56.6%).
+
+**What it asked.** Slice 71 left the decode's other 36 points (0.412 of the 1.180 leg) as "a
+cheaper arithmetic, not a load", on the argument that twelve vectorized integer ops are not a
+transcendental and a table is still a load. Three mechanisms were built on the same
+`inkling_expert_row_group_body` behind one more `MODE`, so one probe could price all of them on the
+natural routing:
+
+- **MODE 6, a folded arithmetic form.** The normal case is an integer ADD, not a shift-or:
+  `0x3F800000 + ((t - 2) << 22)` lays `1, 1.5, 2, 3, 4, 6` on consecutive bit patterns ACROSS the
+  exponent boundary, and for `t` of 0 and 1 the add wraps into `0.5` and `0.75` by itself. The
+  subnormal correction for `t < 2` is exactly `2m - 1` (exact in FP32 for both cases), keyed on
+  `(int)(t - 2) >> 31` -- an arithmetic shift of a value already computed, not a compare -- and the
+  sign rides in the result's bit pattern, where `-0.0` falls out as it does from `-magnitude`.
+- **MODE 5, the same sixteen values staged into THREADGROUP memory** once per dispatch by the
+  kernel, before the row loop, and read one SRAM value per code.
+- MODE 3 and 4 (slice 71's device pair and single tables) kept as controls, MODE 0 and 1 (the
+  arithmetic and the decode-free floor) as the baseline.
+
+**The result, two processes** (ms a visit on the natural routing):
+
+| form | process 1 | process 2 |
+|---|---|---|
+| arithmetic (MODE 0) | 1.194 | 1.203 |
+| folded arithmetic (MODE 6) | 1.113 (**1.073x**) | 1.119 (**1.075x**) |
+| pair table, device (MODE 3) | 1.108 (1.077x) | 1.124 (1.070x) |
+| single table, device (MODE 4) | 1.111 (1.075x) | 1.133 (1.062x) |
+| **lane table, threadgroup (MODE 5)** | **0.979 (1.220x)** | **0.980 (1.227x)** |
+| decode-free floor (MODE 1) | 0.693 | 0.698 |
+
+**Finding 1: the device load was not the decode's cost -- its address space was.** The identical
+sixty-four bytes, the identical sixteen values, one load a value: 0.412 of a 1.180 leg out of DEVICE
+memory and 0.286 out of THREADGROUP memory, i.e. 84% of the arithmetic replaced against 57%. The
+shipped form therefore moves from 1.042-1.077x to **1.220-1.227x** on the leg, and against the form
+slice 71 shipped it is **1.135-1.156x**. Nothing about the table changed; where it lives did.
+
+**Finding 2: "twelve operations to five" was the wrong target, and it is now measured.** Removing
+four of the twelve integer operations buys 0.081 of the leg; a device load buys 0.074. So an
+arithmetic form and a cached load are the SAME price at this shape, and only removing the load from
+the memory hierarchy moves the number. The 3-op stand-in that slice 70 used to bound the decode is
+not reachable by any exact form: it is 0.693 because it does no work at all.
+
+**Finding 3: only two of the four forms are bit-exact, and the folded one is not.** The threadgroup
+table is **0 of 2,304 values** on all four published cells (nvfp4 and mxfp8, at eight routes and
+three) and the device single table was already; the folded form differs on **131 of 2,304 (worst
+5.68e-07 relative)** at eight routes and **132 (6.06e-08)** at three, and reads **0 on both MXFP8
+cells** -- which never call the FP4 decode at all, and are therefore the control saying the
+difference is that decode's expression tree rather than the harness. Its sixteen decoded VALUES are
+bit-identical (a separate case pins every code, both signs and the zero); its FMA changes how the
+compiler contracts `weight * scale * act`, which is slice 71's lesson restated for ARITHMETIC
+rather than for loads.
+
+**Two mechanisms refused by arithmetic, not by measurement.** A threadgroup PAIR table (eight
+`float2` loads a word instead of sixteen) would need 528 floats staged per dispatch against 1,152
+values of work, because `ROWS` is 1 and a dispatch is one output row: the fill alone would be 46% of
+the row. A register-resident table via `simd_shuffle` needs a UNIFORM loop and this one is strided
+(`blockCount` 72 over 32 lanes is 2.25 iterations a lane), so padding to three iterations costs 33%
+more issue across the whole loop -- more than the 0.286 the load costs. The threadgroup table is the
+cheapest form this shape admits.
+
+**What shipped.** `plannedRoutesKernelName` is the threadgroup table
+(`inkling_expert_row_lanetable_plan_routes_f32`); the device single table stays named as the
+control, the pair table and the folded form stay built and unshipped. Value: **0.107 -> ~0.0935 ms a
+visit, 0.61-0.69 ms of a decoded position (2.4-2.7%)** and the same on a chunked prefill position's
+16.8% mixture leg.
+
+**Traps.**
+- **An address space is a cost even when the bytes and the count are identical.** Slice 71 concluded
+  "a table load costs 84% of the arithmetic it replaces" from a 64-byte table; 64 bytes are in every
+  cache, so what it measured was the trip, and a different address space shows the difference.
+- **"Bit-identical" applies to arithmetic too, not only to loads.** The folded form's values are
+  exact and its accumulation is not; a form that removes a select can change contraction just as
+  surely as one that changes a load pattern.
+- **Never assert the direction the hypothesis wants.** Slice 70 crashed on
+  `XCTAssertGreaterThan(slope, 0)`; this probe pins its arms ABOVE the decode-free floor (proof the
+  arm ran) and prints the ratio, so a negative reading is a record rather than a failure.
+- **A fill has to be amortised against the work it serves.** One staged value per lane against the
+  thirty-six an average lane projects is free; 528 against 1,152 is not, and that is a property of
+  `ROWS` rather than of the table.
+- **A control can be an unrelated code path.** The two MXFP8 cells reading 0 is what turned "the
+  folded form differs" into "the folded form's FP4 tree differs".
+
+**Verification.** Fusion gate green with four arms and two bars: lane table and single table
+**exact**, folded and pair form **< 1e-6 relative**, all four finite and non-zero. Published visit
+parity **identical to the digit** -- 2.2516988e-06 / 2.0398954e-06, the same two figures slices
+59-71 recorded -- which is the graph's own proof that the shipped SRAM lookup is the arithmetic's
+bits. Model-free batch: **326 tests, 63 skipped, 0 failures in 2,029.108 s** -- the marker-free
+baseline to the test and the skip, because this slice extended two existing cases and added none --
+and the shipped form was the one in the bundle, so the parity run above is the SRAM lookup's.
+
+**What it leaves.** The decode now costs 0.286 of the leg against a 0.693 floor, and every remaining
+FLOP in that floor is the two multiplies and the accumulate the dequantize has to do whatever else
+changes. A form that beats 0.286 needs the table in REGISTERS, which needs a loop this kernel does
+not have. The mixture leg is now 0.0935 ms a visit -- 4.49 ms of a 25.65 ms decoded position -- and
+`mixture_residual` (1.24x against the DeepSeek twin, never diagnosed past "shape or store") is the
+next-largest named lever.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 

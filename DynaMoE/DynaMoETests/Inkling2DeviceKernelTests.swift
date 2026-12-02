@@ -9529,6 +9529,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         var noLoad: [Double] = []
         var pairTable: [Double] = []
         var singleTable: [Double] = []
+        var folded: [Double] = []
+        var laneTable: [Double] = []
 
         // The two ablations run on the same 64-distinct routing as the last
         // sweep arm, so they are comparable to it cell for cell. Their OUTPUT is
@@ -9562,17 +9564,37 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             }
             let seconds = try timeNatural()
             if round > 0 { natural.append(seconds) }
-            // Slice 71's two lookups, on the natural routing -- the price that
-            // matters, since they compute the model's own answer.
-            let pairs = try timeNatural(
+            // Slice 71's two lookups and slice 72's two candidates, on the
+            // natural routing -- the price that matters, since they compute the
+            // model's own answer. The ORDER reverses with the round for the same
+            // reason the sweep's does: slice 71's two forms swapped places
+            // between processes while both were cheaper than the arithmetic, so
+            // a rank inside one round is not a result.
+            let decodes: [String] = [
+                Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName,
+                Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName,
+                Inkling2ExpertRowDispatch.foldedPlannedRoutesKernelName,
+                Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName
+            ]
+            var decodeTimes: [String: Double] = [:]
+            for name in (round % 2 == 1 ? decodes.reversed() : decodes) {
+                decodeTimes[name] = try timeNatural(name)
+            }
+            let pairs = decodeTimes[
                 Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName
-            )
-            let singles = try timeNatural(
+            ] ?? 0
+            let singles = decodeTimes[
                 Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName
-            )
+            ] ?? 0
             if round > 0 {
                 pairTable.append(pairs)
                 singleTable.append(singles)
+                folded.append(decodeTimes[
+                    Inkling2ExpertRowDispatch.foldedPlannedRoutesKernelName
+                ] ?? 0)
+                laneTable.append(decodeTimes[
+                    Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName
+                ] ?? 0)
             }
             write { ($0 * 17) % 64 }
             let withoutDecode = try timeAblation(
@@ -9668,6 +9690,26 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         XCTAssertLessThan(
             min(pairMs, singleMs), naturalMs,
             "a lookup has to be cheaper than the arithmetic decode, or the table is not read"
+        )
+        // Slice 72's two candidates against the same arithmetic baseline.
+        let foldedMs = perVisit(median(folded))
+        let laneMs = perVisit(median(laneTable))
+        print("\u{1F50E} [inkling2 union] slice 72's decodes: arithmetic "
+            + String(format: "%.3f, folded %.3f (%.3fx), lane table %.3f (%.3fx), "
+                + "single table %.3f (%.3fx), floor %.3f",
+                naturalMs, foldedMs, naturalMs / max(foldedMs, 1e-9),
+                laneMs, naturalMs / max(laneMs, 1e-9),
+                singleMs, naturalMs / max(singleMs, 1e-9), noDecodeMs))
+        // Both arms are pinned to the FLOOR rather than to the direction the
+        // hypothesis wants: a decode that is more than the decode-free arm
+        // proves the arm ran, and a decode that is slower than the arithmetic
+        // is a reading the record has to carry, not a crash (`#70`'s lesson).
+        XCTAssertGreaterThan(
+            min(foldedMs, laneMs), noDecodeMs,
+            "the candidate arms have to be ABOVE the decode-free floor, or they did not run"
+        )
+        XCTAssertLessThan(
+            noDecodeMs, unsharedMs, "the floor arm itself has to be dispatched"
         )
         withExtendedLifetime(engine) {}
     }
@@ -15130,9 +15172,28 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 // is a last-bit difference and nothing more. Both bars are stated
                 // rather than shared, because "close" would hide a wrong table
                 // entry and "equal" would fail on arithmetic that is right.
+                //
+                // Slice 72's two candidates join them with bars of their own.
+                // The LANE TABLE gets the strict bar and meets it with zero of
+                // 2,304 on all four cells -- it reads the same sixteen values
+                // out of threadgroup memory, so the expression tree the compiler
+                // sees is the single-value table's.
+                //
+                // The FOLDED form does NOT, and the reason is slice 71's lesson
+                // restated: it produces the same sixteen VALUES (a separate case
+                // pins every code, sign and the zero) but it is a different
+                // EXPRESSION TREE, and the explicit FMA in it changes how the
+                // compiler contracts `weight * scale * act`. So it lands in the
+                // pair table's class -- a last-bit difference -- and gets the
+                // pair table's bar rather than the one its values deserve. The
+                // two MXFP8 cells read 0 for it because that path never calls
+                // the FP4 decode, which is what says the difference is the
+                // decode's tree and not the harness.
                 for name in [
                     Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName,
-                    Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName
+                    Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName,
+                    Inkling2ExpertRowDispatch.foldedPlannedRoutesKernelName,
+                    Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName
                 ] {
                     let lookup = try pipeline(name)
                     let decoded = try fused(routeCount, lookup)
@@ -15154,7 +15215,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                             + "\(name): \(moved) of \(other.count) values differ, "
                             + "worst \(widest), worst relative \(widestRelative)"
                     )
-                    if name == Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName {
+                    let exact = name != Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName
+                        && name != Inkling2ExpertRowDispatch.foldedPlannedRoutesKernelName
+                    if exact {
                         XCTAssertEqual(
                             moved, 0,
                             "\(entry.name) \(routeCount) \(name): \(moved) of "

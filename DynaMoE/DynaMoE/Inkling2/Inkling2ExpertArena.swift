@@ -587,13 +587,26 @@ nonisolated public enum Inkling2ExpertRowDispatch {
     /// visit than the per-route loop; a threadgroup's own work is identical, so
     /// the fused form is checked against the per-route form to the bit.
     ///
-    /// As of slice 71 this is the LOOKUP form: the FP4 decode reads the same
-    /// eight magnitudes out of a 64-byte table instead of computing them, which
-    /// is 1.04-1.07x on the mixture leg and BIT-identical to the arithmetic --
-    /// one 4-byte load per value leaves the expression tree the compiler sees
-    /// unchanged, so it contracts the same multiplies the same way.
-    public static let plannedRoutesKernelName
-        = "inkling_expert_row_singletable_plan_routes_f32"
+    /// As of slice 72 this is the THREADGROUP-TABLE form: the sixteen FP4
+    /// magnitudes are staged into threadgroup memory once per dispatch, before
+    /// the row loop, and the inner loop reads one SRAM value per code.
+    ///
+    /// Slice 71 shipped a table in DEVICE memory here and measured only
+    /// 1.04-1.07x, because a 64-byte table is in every cache and what a device
+    /// lookup actually pays for is the trip through the cache hierarchy: 0.412
+    /// of the leg's 1.180 against the arithmetic's 0.484, i.e. a load costs 84%
+    /// of the twelve-odd integer ops it replaces. A threadgroup load is an SRAM
+    /// access inside the core and costs 0.286, so the shipped form is 1.220-1.227x
+    /// on the leg against the arithmetic and 1.135-1.156x against the device
+    /// table that shipped through slice 71.
+    ///
+    /// It is BIT-identical (0 of 2,304 values on both published layouts, at
+    /// eight routes and three) because the staged values ARE the arithmetic's:
+    /// one 4-byte SRAM load leaves the expression tree the compiler sees
+    /// unchanged, so it contracts the same multiplies the same way. The fill is
+    /// one `inkling_e2m1_bits` per lane in a 32-lane threadgroup, i.e. one
+    /// value's work against the thirty-six an average lane projects.
+    public static let plannedRoutesKernelName = laneTablePlannedRoutesKernelName
     /// Slice 71's control: the same body computing the decode, which is what
     /// shipped through slice 70. The gate walks it beside the lookup.
     public static let arithmeticPlannedRoutesKernelName
@@ -614,13 +627,41 @@ nonisolated public enum Inkling2ExpertRowDispatch {
     public static let noLoadPlannedRoutesKernelName
         = "inkling_expert_row_noload_plan_routes_f32"
     /// Slice 71's two lookups: the same body with the FP4 decode read out of a
-    /// table in device memory, two values per 8-byte load and one per 4-byte
+    /// table in DEVICE memory, two values per 8-byte load and one per 4-byte
     /// load. The pair form is the candidate; the single form is the arm that
     /// says whether the LOAD COUNT is what the pair table buys.
+    ///
+    /// As of slice 72 the single form is the CONTROL the mixture price and the
+    /// fusion gate walk against the threadgroup table, which is the shipped
+    /// form: it is the last measured step of the same idea, and keeping it named
+    /// is what lets a later slice say "a device load, not a lookup, was the
+    /// 84%". The pair form stays built and unshipped -- neither faster nor
+    /// exact.
     public static let pairTablePlannedRoutesKernelName
         = "inkling_expert_row_pairtable_plan_routes_f32"
     public static let singleTablePlannedRoutesKernelName
         = "inkling_expert_row_singletable_plan_routes_f32"
+    /// Slice 72's two candidates, both the SAME body, both 1.07x on the mixture
+    /// leg and neither the cheapest form (see `plannedRoutesKernelName`):
+    ///
+    /// - `folded` drops the compare-and-select structure: the normal case is an
+    ///   integer ADD that wraps into the subnormal block by itself, the
+    ///   subnormal correction is an FMA keyed on an arithmetic shift, and the
+    ///   sign rides in the result's bit pattern. Its sixteen VALUES are exact
+    ///   and its ACCUMULATION is not -- 131 of 2,304 differ at 5.68e-07
+    ///   relative, because the explicit FMA changes how the compiler contracts
+    ///   `weight * scale * act` -- so it is measured with the pair table's
+    ///   tolerance and does not ship.
+    /// - `laneTable` stages the sixteen values into THREADGROUP memory once per
+    ///   dispatch, which is the cheapest load a core has. Slice 71's device
+    ///   table cost 84% of the arithmetic it replaced -- which slice 72 showed
+    ///   to be its address space rather than its lookup, since 64 bytes are in every
+    ///   cache, so what that table paid for was the trip through the cache
+    ///   hierarchy rather than its bytes.
+    public static let foldedPlannedRoutesKernelName
+        = "inkling_expert_row_folded_plan_routes_f32"
+    public static let laneTablePlannedRoutesKernelName
+        = "inkling_expert_row_lanetable_plan_routes_f32"
 
     /// The decode table the two lookups read: 256 `float2` pairs -- entry `b`
     /// is byte `b`'s two nibbles, low one first -- then the sixteen single

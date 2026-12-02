@@ -15601,6 +15601,37 @@ inline float inkling_e2m1_bits(uint nibble) {
     return (code & 0x8u) != 0 ? -magnitude : magnitude;
 }
 
+// Slice 72's branch-free form of the SAME sixteen values, and a candidate for
+// the shipped decode.
+//
+// `inkling_e2m1_bits` above is fifteen-odd instructions because it takes two
+// compares (the subnormal block, the sign) and three selects. Both are
+// avoidable:
+//
+// - The normal construction is an INTEGER ADD, not a shift-or: `0x3F800000 +
+//   ((t - 2) << 22)` lays `1, 1.5, 2, 3, 4, 6` on the consecutive bit patterns
+//   0x3F800000..0x40C00000 across the exponent boundary, and for `t` of 0 and 1
+//   the add WRAPS into `0.5` and `0.75` on its own, so the two block starts need
+//   no separate encoding.
+// - The subnormal correction for `t < 2` is exactly `2m - 1` (0.5 -> 0, 0.75 ->
+//   0.5), and both cases are exact in FP32. `(int)(t - 2) >> 31` is the mask
+//   that says which block it is -- an arithmetic shift of a value already
+//   computed, not a compare -- and `mask & 0x3F800000` turns it into the 1.0
+//   that scales the FMA.
+// - The sign is the top bit of a float's bit pattern, so it is ORed into the
+//   magnitude's bits. `-0.0` falls out, which is what `-magnitude` gives too.
+//
+// Sixteen values over all 16 codes are BIT-identical to `inkling_e2m1_bits`
+// (`Inkling2DeviceKernelTests` pins every code, sign and the zero).
+inline float inkling_e2m1_folded(uint code) {
+    uint t = code & 0x7u;
+    int d = (int)t - 2;
+    float m = as_type<float>(0x3F800000u + (((uint)d << 22) & 0xFFC00000u));
+    float g = as_type<float>(((uint)(d >> 31)) & 0x3F800000u);
+    float v = fma(g, m - 1.0f, m);
+    return as_type<float>(as_type<uint>(v) | ((code & 0x8u) << 28));
+}
+
 // An E8M0 block scale, which is already an exponent: `exp2(byte - 127)` is the
 // bit pattern of that exponent. Zero is the one byte the trick gets wrong (a
 // zero field reads as 0.0, while `exp2(-127)` is the smallest subnormal).
@@ -15807,7 +15838,20 @@ template <uint MODE>
 inline float inkling_expert_weight(uint code) {
     if (MODE == 2u) { return 1.0f; }
     if (MODE == 1u) { return as_type<float>((code << 23) | 0x3F800000u); }
+    if (MODE == 6u) { return inkling_e2m1_folded(code); }
     return inkling_e2m1_bits(code);
+}
+
+/// Mode 5 reads the same sixteen values out of THREADGROUP memory, which the
+/// dispatch fills once from the arithmetic above before its row loop. A
+/// threadgroup load is an SRAM access inside the core, so it is the arm that
+/// separates "a lookup costs a load's issue slot" from "a lookup costs a trip
+/// through the device cache hierarchy" -- which is all slice 71's device table
+/// could have been measuring, since its 64 bytes fit in any cache.
+template <uint MODE>
+inline float inkling_expert_weight_in(uint code, threadgroup float* laneTable) {
+    if (MODE == 5u) { return laneTable[code]; }
+    return inkling_expert_weight<MODE>(code);
 }
 
 /// The pair table's layout, shared with the host that fills it: 256 `float2`
@@ -15843,7 +15887,9 @@ inline void inkling_expert_row_group_body(
     uint rows,
     // The decode table, for the lookup modes: 256 `float2` pairs then the
     // sixteen single values, at `INKLING_E2M1_PAIR_TABLE_FLOATS` floats in.
-    device const uchar* decodeTable
+    device const uchar* decodeTable,
+    // Slice 72's threadgroup copy of the same sixteen values, for mode 5.
+    threadgroup float* laneTable
 ) {
     if (plan != nullptr) {
         InklingRouteEntry entry = plan[planIndex];
@@ -15915,6 +15961,42 @@ inline void inkling_expert_row_group_body(
                     sums[row] += inkling_maybe_round(ROUND, d6.y * scale) * act3.y;
                     sums[row] += inkling_maybe_round(ROUND, d7.x * scale) * act3.z;
                     sums[row] += inkling_maybe_round(ROUND, d7.y * scale) * act3.w;
+                } else if (MODE == 5u) {
+                    // The threadgroup table: one SRAM load a value and no
+                    // integer arithmetic, so the same sixteen values cost the
+                    // issue slot a load needs and nothing else.
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)(packed & 0xFu)] * scale) * act0.x;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 4) & 0xFu)] * scale) * act0.y;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 8) & 0xFu)] * scale) * act0.z;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 12) & 0xFu)] * scale) * act0.w;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 16) & 0xFu)] * scale) * act1.x;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 20) & 0xFu)] * scale) * act1.y;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 24) & 0xFu)] * scale) * act1.z;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 28) & 0xFu)] * scale) * act1.w;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 32) & 0xFu)] * scale) * act2.x;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 36) & 0xFu)] * scale) * act2.y;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 40) & 0xFu)] * scale) * act2.z;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 44) & 0xFu)] * scale) * act2.w;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 48) & 0xFu)] * scale) * act3.x;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 52) & 0xFu)] * scale) * act3.y;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 56) & 0xFu)] * scale) * act3.z;
+                    sums[row] += inkling_maybe_round(ROUND,
+                        laneTable[(uint)((packed >> 60) & 0xFu)] * scale) * act3.w;
                 } else if (MODE == 4u) {
                     // The same table's sixteen single values: one 4-byte load a
                     // value, which is the arm that says whether the load COUNT
@@ -16047,7 +16129,7 @@ inline void inkling_expert_row_group_body(
                     for (uint k = 0; k < extent; k++) {
                         uchar byte = w[k >> 1];
                         uint nibble = (k & 1u) == 0 ? (byte & 0xF) : (byte >> 4);
-                        sums[row] += inkling_maybe_round(ROUND, inkling_expert_weight<MODE>(nibble) * scale) * in[k];
+                        sums[row] += inkling_maybe_round(ROUND, inkling_expert_weight_in<MODE>(nibble, laneTable) * scale) * in[k];
                     }
                 } else {
                     device const uchar* w = weight + weightBase + first;
@@ -16088,7 +16170,8 @@ kernel void NAME(                                                             \
     inkling_expert_row_group_body<ROWS, ROUND>(                               \
         weight, scales, input, outVector, logicalColumns, weightRowStride,    \
         scaleRowStride, blockSize, layoutIsNVFP4, outerScale, weightOffset,   \
-        scaleOffset, nullptr, 0u, 0u, true, tid, group, rows, nullptr);       \
+        scaleOffset, nullptr, 0u, 0u, true, tid, group, rows, nullptr,        \
+        nullptr);                                                             \
 }
 
 // The same body with a device-resolved route. It binds four arguments the
@@ -16122,7 +16205,7 @@ kernel void NAME(                                                             \
         weight, scales, input, outVector, logicalColumns, weightRowStride,    \
         scaleRowStride, blockSize, layoutIsNVFP4, outerScale, weightOffset,   \
         scaleOffset, plan, planIndex, slotStride, planUsesGateUp, tid, group, \
-        rows, nullptr);                                                       \
+        rows, nullptr, nullptr);                                              \
 }
 
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group2_f32, 2, true)
@@ -16333,7 +16416,7 @@ kernel void NAME(                                                             \
         logicalColumns, weightRowStride, scaleRowStride, blockSize,           \
         layoutIsNVFP4, outerScale, weightOffset, scaleOffset,                 \
         plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows,      \
-        nullptr);                                                             \
+        nullptr, nullptr);                                                    \
 }
 INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(inkling_expert_row_group1_plan_routes_f32, 1, true)
 // The same fused route body with `inkling_round_bf16` dropped. Slice 65 priced
@@ -16383,13 +16466,60 @@ kernel void NAME(                                                             \
         logicalColumns, weightRowStride, scaleRowStride, blockSize,           \
         layoutIsNVFP4, outerScale, weightOffset, scaleOffset,                 \
         plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows,      \
-        decodeTable);                                                         \
+        decodeTable, nullptr);                                                \
 }
 INKLING_EXPERT_ROW_ABLATION_KERNEL(inkling_expert_row_nodecode_plan_routes_f32, 1)
 INKLING_EXPERT_ROW_ABLATION_KERNEL(inkling_expert_row_noload_plan_routes_f32, 2)
 INKLING_EXPERT_ROW_ABLATION_KERNEL(inkling_expert_row_pairtable_plan_routes_f32, 3)
 INKLING_EXPERT_ROW_ABLATION_KERNEL(inkling_expert_row_singletable_plan_routes_f32, 4)
+INKLING_EXPERT_ROW_ABLATION_KERNEL(inkling_expert_row_folded_plan_routes_f32, 6)
 #undef INKLING_EXPERT_ROW_ABLATION_KERNEL
+
+// Slice 72's threadgroup-table form (mode 5): the same body, with the sixteen
+// magnitudes staged into threadgroup memory once per dispatch. The fill is one
+// `inkling_e2m1_bits` a lane before the row loop, i.e. amortised to nothing over
+// a 1,152-column row, and the TABLE is what the inner loop reads.
+#define INKLING_EXPERT_ROW_LANE_TABLE_KERNEL(NAME)                              \
+kernel void NAME(                                                             \
+    device const uchar* weight [[buffer(0)]],                                 \
+    device const uchar* scales [[buffer(1)]],                                 \
+    device const float* input [[buffer(2)]],                                  \
+    device float* outVector [[buffer(3)]],                                    \
+    constant uint32_t& logicalColumns [[buffer(4)]],                          \
+    constant uint32_t& weightRowStride [[buffer(5)]],                         \
+    constant uint32_t& scaleRowStride [[buffer(6)]],                          \
+    constant uint32_t& blockSize [[buffer(7)]],                               \
+    constant bool& layoutIsNVFP4 [[buffer(8)]],                               \
+    constant float& outerScale [[buffer(9)]],                                 \
+    constant uint64_t& weightOffset [[buffer(10)]],                           \
+    constant uint64_t& scaleOffset [[buffer(11)]],                            \
+    constant uint32_t& rows [[buffer(12)]],                                   \
+    device const InklingRouteEntry* plan [[buffer(13)]],                      \
+    constant uint64_t& slotStride [[buffer(15)]],                             \
+    constant bool& planUsesGateUp [[buffer(16)]],                             \
+    constant uint32_t& outputRouteStride [[buffer(17)]],                      \
+    constant uint32_t& inputRouteStride [[buffer(18)]],                       \
+    device const uchar* decodeTable [[buffer(19)]],                           \
+    uint2 tid [[thread_position_in_threadgroup]],                             \
+    uint2 group [[threadgroup_position_in_grid]]                              \
+) {                                                                           \
+    threadgroup float laneTable[INKLING_E2M1_SINGLE_TABLE_FLOATS];            \
+    if (tid.x < INKLING_E2M1_SINGLE_TABLE_FLOATS) {                           \
+        laneTable[tid.x] = inkling_e2m1_bits(tid.x);                          \
+    }                                                                         \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                          \
+    if (tid.x >= 32u) { return; }                                             \
+    inkling_expert_row_group_body<1, false, 5u>(                              \
+        weight, scales,                                                       \
+        input + (uint64_t)group.y * inputRouteStride,                         \
+        outVector + (uint64_t)group.y * outputRouteStride,                     \
+        logicalColumns, weightRowStride, scaleRowStride, blockSize,            \
+        layoutIsNVFP4, outerScale, weightOffset, scaleOffset,                  \
+        plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows,       \
+        decodeTable, laneTable);                                               \
+}
+INKLING_EXPERT_ROW_LANE_TABLE_KERNEL(inkling_expert_row_lanetable_plan_routes_f32)
+#undef INKLING_EXPERT_ROW_LANE_TABLE_KERNEL
 
 // Inkling 2's router selection: sigmoid every expert score, add the bias ONLY
 // to steer which experts are chosen, then renormalize the SELECTED raw scores

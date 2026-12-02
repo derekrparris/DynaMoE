@@ -39,8 +39,11 @@
 //  the distinct count (a 0.0002 ms slope from 8 to 64) because 41% of it is the
 //  E2M1 decode and 0% is the expert weight load, so reading each distinct expert
 //  once is worth 0.8%. The decode was the lever, and slice 71 then measured how
-//  much of it a table can take: 1.04-1.07x on the mixture leg, because a lookup
-//  load costs 84% of the arithmetic it replaces. The rest is ALU.
+//  much of it a table can take: 1.04-1.07x on the mixture leg, because a load
+//  from DEVICE memory costs 84% of the arithmetic it replaces. Slice 72 then
+//  moved the same table into threadgroup memory and got 1.22x, which is what
+//  says the cost was the address space and not the lookup: the eight magnitudes
+//  are staged into SRAM once a dispatch and read one load a value.
 //
 //  ## The history push is the reason this is a dispatch and not a blit
 //

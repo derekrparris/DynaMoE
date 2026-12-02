@@ -1744,6 +1744,10 @@ nonisolated public final class Inkling2MetalForward {
         // Slice 71's two FP4 decode lookups.
         Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName,
         Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName,
+        // Slice 72's decode candidates: the branch-free arithmetic and the
+        // threadgroup-resident table.
+        Inkling2ExpertRowDispatch.foldedPlannedRoutesKernelName,
+        Inkling2ExpertRowDispatch.laneTablePlannedRoutesKernelName,
         "inkling_route_plan_f32",
         "inkling_weighted_accumulate_plan_f32",
         "inkling_weighted_accumulate_plan_routes_f32",
