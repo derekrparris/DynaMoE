@@ -1148,13 +1148,28 @@ public final class CompletionEngine: @unchecked Sendable {
                     )
                 }
             }
-            // A BLOCK prefill driver exists (`positionsRunner`, slice 67) and is
-            // NOT installed: with `pipelinesPrefillPositions` off -- its shipped
-            // value, because the overlap it buys is not deterministic -- the block
-            // driver is exactly the per-position loop below, so installing it
-            // would add a hop per chunk and no behavior. The seam stays on the
-            // forward for the slot-batched prefill that needs it.
-            let inklingPositionsRunner: Inkling2CPUForward.PositionsRunner? = nil
+            // A BLOCK prefill driver exists (`positionsRunner`, slice 67), and
+            // behind it a slot-batched CHUNK driver (slice 69): one schedule per
+            // eight positions with the five dispatches a chunk can share, worth
+            // a measured 8.0-8.1% of time-to-first-token. It is installed only
+            // while `batchesPrefillProjections` is on; with the seam off the
+            // block driver is exactly the per-position loop below, so installing
+            // it would add a hop per chunk and no behavior.
+            // The chunk driver binds each visit's own FP32 ring and refuses an
+            // int8 one by name, so an int8 cache keeps the per-position loop.
+            let inklingPositionsRunner: Inkling2CPUForward.PositionsRunner? = {
+                guard Inkling2MetalForward.batchesPrefillProjections,
+                      inklingStorage == .float32,
+                      let half = deviceHalfForTurn,
+                      (try? half.executor.canRunPositionSchedule()) == true else { return nil }
+                return { embeddings, positions, wantsLogits in
+                    try half.executor.runPositions(
+                        embeddings: embeddings, positions: positions,
+                        workspace: half.workspace, storage: inklingStorage,
+                        wantsOutput: wantsLogits
+                    )
+                }
+            }()
             // A host turn that follows a device one writes the device-owned
             // convolution histories back first: the loop keeps its own rotation
             // while it runs and the host's rows are a mirror it has moved past.
