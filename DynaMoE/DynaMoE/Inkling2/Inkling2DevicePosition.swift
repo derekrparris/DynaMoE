@@ -21,43 +21,38 @@
 //  rather than read rows the device has moved past (see
 //  `Inkling2CPUForward.runVisit`).
 //
+//  The state is split in two because a prefill runs two positions at once
+//  (slice 67). A position's own buffers -- hidden, seed, stack, snapshot -- are
+//  PER POSITION, and so is the object that counts them. The four convolution
+//  histories are the SEQUENCE's: they are one ring per visit that every position
+//  of the sequence pushes into, so two in-flight positions must share them, and
+//  `Inkling2DeviceSequenceMirrors` is what they share. Each position's push goes
+//  at the row its own encode time assigned, and the queue runs the buffers in
+//  commit order, so the second position reads the first one's rows.
+//
 
 import Foundation
 import Metal
 
-/// One position's cross-visit state, in Metal buffers the loop's dispatches and
-/// blits read and write directly.
+/// A sequence's four convolution histories per visit, in Metal buffers.
 ///
-/// Everything here is sized by the config, not by the context: the stack is
-/// `mlpStackRows` rows of `hiddenSize`, the snapshot the same, and one history
-/// mirror per visit state at three rows each. At the published widths the whole
-/// object is under 1 MB.
-nonisolated public final class Inkling2DevicePositionState {
-    public let hiddenSize: Int
-    /// Rows the attention-residual stack and its snapshot can hold.
-    public let stackRows: Int
+/// One ring of `convKernelSize - 1` rows per (visit, index), addressed by a
+/// counter that only ever advances: the write row is `next % depth` (the oldest,
+/// overwritten in place) and the read base is `next - count`, so the rows are the
+/// host's `removeFirst` written as an index -- a push is one blit instead of a
+/// shift-down.
+///
+/// The counters are HOST integers on purpose: every dispatch that reads them
+/// takes them as a scalar argument, and the loop knows each step of the schedule
+/// before it encodes it. Only the ROWS have to be device memory. That is also
+/// what makes two positions in flight safe: the counters advance at encode time,
+/// in encode order, so a position's push lands where the next one expects it.
+nonisolated public final class Inkling2DeviceSequenceMirrors {
     /// Rows a convolution history keeps: `convKernelSize - 1`.
     public let historyDepth: Int
     /// Floats per history row, in the visit state's own order
     /// (`[kvWidth, kvWidth, hidden, hidden]`).
     public let historyWidths: [Int]
-
-    /// The attention-residual stack: one convex-combination row per block
-    /// boundary, oldest first, indexed exactly as the host's `blockStates`.
-    public let blocks: MTLBuffer
-    /// The stack as it stood at the snapshot step, restored at every pass
-    /// restart.
-    public let snapshotBlocks: MTLBuffer
-    /// The hidden state as it stood at the snapshot step.
-    public let snapshotHidden: MTLBuffer
-    /// The visit's INPUT vector. The post-attention convolution overwrites the
-    /// position's running hidden before the MLP front reads its seed, so a
-    /// non-boundary visit needs the input copied aside first -- one blit a
-    /// visit, and none at a boundary (there the seed is the stack's last row).
-    public let seed: MTLBuffer
-
-    public private(set) var blocksCount = 0
-    public private(set) var snapshotCount = 0
 
     /// One mirror per visit: four histories of `historyDepth` rows.
     public let historyMirrors: [[MTLBuffer]]
@@ -75,8 +70,6 @@ nonisolated public final class Inkling2DevicePositionState {
         config: Inkling2Config,
         visitCount: Int
     ) throws {
-        hiddenSize = config.hiddenSize
-        stackRows = Inkling2DeviceWorkspace.mlpStackRows(config: config)
         historyDepth = max(1, config.convKernelSize - 1)
         historyWidths = [
             config.numKeyValueHeads * config.headDim,
@@ -89,17 +82,11 @@ nonisolated public final class Inkling2DevicePositionState {
                 length: max(bytes, 16), options: .storageModeShared
             ) else {
                 throw Inkling2ForwardError.unsupported(
-                    "could not allocate the position state's \(label)"
+                    "could not allocate the sequence mirror's \(label)"
                 )
             }
             return buffer
         }
-        let rowBytes = config.hiddenSize * MemoryLayout<Float>.stride
-        let stackBytes = stackRows * rowBytes
-        blocks = try make(stackBytes, "residual stack")
-        snapshotBlocks = try make(stackBytes, "residual snapshot")
-        snapshotHidden = try make(rowBytes, "hidden snapshot")
-        seed = try make(rowBytes, "visit seed")
         var mirrors: [[MTLBuffer]] = []
         mirrors.reserveCapacity(visitCount)
         for visit in 0..<visitCount {
@@ -118,26 +105,6 @@ nonisolated public final class Inkling2DevicePositionState {
         historyNext = Array(repeating: Array(repeating: 0, count: historyWidths.count), count: visitCount)
         mirrored = Array(repeating: false, count: visitCount)
     }
-
-    // MARK: Stack bookkeeping
-    //
-    // Counts are host integers on purpose: every dispatch that reads them takes
-    // them as a scalar argument, and the loop knows each step of the schedule
-    // before it encodes it. Only the ROWS have to be device memory.
-
-    public func beginPosition() {
-        blocksCount = 0
-        snapshotCount = 0
-    }
-
-    public func noteAppend() { blocksCount += 1 }
-
-    public func noteSnapshot() { snapshotCount = blocksCount }
-
-    /// Restores the stack's count after the snapshot has been blitted back.
-    public func restoreSnapshot() { blocksCount = snapshotCount }
-
-    // MARK: Histories
 
     /// The rows a convolution of this history may read: the host's
     /// `history.count`, capped at the depth.
@@ -175,7 +142,7 @@ nonisolated public final class Inkling2DevicePositionState {
     /// (a push, a reset, a rollback) moved them.
     public func invalidate(visit: Int) { mirrored[visit] = false }
 
-    /// Copies one mirror back into the host state's arrays, oldest row first, so
+    /// Copies the mirror back into the host state's arrays, oldest row first, so
     /// a host turn that follows a device turn reads what the device wrote.
     public func syncHistoryToHost(visit: Int, state: Inkling2VisitState) {
         for index in historyWidths.indices {
@@ -198,6 +165,134 @@ nonisolated public final class Inkling2DevicePositionState {
             }
             state.replaceConvolutionHistory(index, with: out)
         }
+    }
+}
+
+/// One position's cross-visit state, in Metal buffers the loop's dispatches and
+/// blits read and write directly.
+///
+/// Everything here is sized by the config, not by the context: the stack is
+/// `mlpStackRows` rows of `hiddenSize`, the snapshot the same, and the histories
+/// live in the sequence's own mirror. At the published widths the whole object is
+/// under 1 MB, which is what lets a prefill keep two of them in flight.
+nonisolated public final class Inkling2DevicePositionState {
+    public let hiddenSize: Int
+    /// Rows the attention-residual stack and its snapshot can hold.
+    public let stackRows: Int
+
+    /// The attention-residual stack: one convex-combination row per block
+    /// boundary, oldest first, indexed exactly as the host's `blockStates`.
+    public let blocks: MTLBuffer
+    /// The stack as it stood at the snapshot step, restored at every pass
+    /// restart.
+    public let snapshotBlocks: MTLBuffer
+    /// The hidden state as it stood at the snapshot step.
+    public let snapshotHidden: MTLBuffer
+    /// The visit's INPUT vector. The post-attention convolution overwrites the
+    /// position's running hidden before the MLP front reads its seed, so a
+    /// non-boundary visit needs the input copied aside first -- one blit a
+    /// visit, and none at a boundary (there the seed is the stack's last row).
+    public let seed: MTLBuffer
+
+    public private(set) var blocksCount = 0
+    public private(set) var snapshotCount = 0
+
+    /// The four convolution histories per visit, shared with every other
+    /// position the sequence has in flight.
+    public let sequence: Inkling2DeviceSequenceMirrors
+
+    /// A state that owns its own mirror: the walk's form, and every test's.
+    public convenience init(
+        device: MTLDevice,
+        config: Inkling2Config,
+        visitCount: Int
+    ) throws {
+        try self.init(
+            device: device, config: config,
+            sequence: Inkling2DeviceSequenceMirrors(
+                device: device, config: config, visitCount: visitCount
+            )
+        )
+    }
+
+    /// A state that shares a sequence's mirror, which is what a prefill with two
+    /// positions in flight needs.
+    public init(
+        device: MTLDevice,
+        config: Inkling2Config,
+        sequence: Inkling2DeviceSequenceMirrors
+    ) throws {
+        hiddenSize = config.hiddenSize
+        stackRows = Inkling2DeviceWorkspace.mlpStackRows(config: config)
+        self.sequence = sequence
+        func make(_ bytes: Int, _ label: String) throws -> MTLBuffer {
+            guard let buffer = device.makeBuffer(
+                length: max(bytes, 16), options: .storageModeShared
+            ) else {
+                throw Inkling2ForwardError.unsupported(
+                    "could not allocate the position state's \(label)"
+                )
+            }
+            return buffer
+        }
+        let rowBytes = config.hiddenSize * MemoryLayout<Float>.stride
+        let stackBytes = stackRows * rowBytes
+        blocks = try make(stackBytes, "residual stack")
+        snapshotBlocks = try make(stackBytes, "residual snapshot")
+        snapshotHidden = try make(rowBytes, "hidden snapshot")
+        seed = try make(rowBytes, "visit seed")
+    }
+
+    // MARK: Stack bookkeeping
+    //
+    // Counts are host integers on purpose: every dispatch that reads them takes
+    // them as a scalar argument, and the loop knows each step of the schedule
+    // before it encodes it. Only the ROWS have to be device memory.
+
+    public func beginPosition() {
+        blocksCount = 0
+        snapshotCount = 0
+    }
+
+    public func noteAppend() { blocksCount += 1 }
+
+    public func noteSnapshot() { snapshotCount = blocksCount }
+
+    /// Restores the stack's count after the snapshot has been blitted back.
+    public func restoreSnapshot() { blocksCount = snapshotCount }
+
+    // MARK: Histories, through the sequence's mirror
+
+    public var historyDepth: Int { sequence.historyDepth }
+    public var historyWidths: [Int] { sequence.historyWidths }
+    public var historyMirrors: [[MTLBuffer]] { sequence.historyMirrors }
+
+    public func historyRows(visit: Int, index: Int) -> Int {
+        sequence.historyRows(visit: visit, index: index)
+    }
+
+    public func historyBase(visit: Int, index: Int) -> Int {
+        sequence.historyBase(visit: visit, index: index)
+    }
+
+    public func historyWriteRow(visit: Int, index: Int) -> Int {
+        sequence.historyWriteRow(visit: visit, index: index)
+    }
+
+    public func noteDevicePush(visit: Int, index: Int) {
+        sequence.noteDevicePush(visit: visit, index: index)
+    }
+
+    public func isMirrored(visit: Int) -> Bool { sequence.isMirrored(visit: visit) }
+
+    public func noteUploaded(visit: Int, state: Inkling2VisitState) {
+        sequence.noteUploaded(visit: visit, state: state)
+    }
+
+    public func invalidate(visit: Int) { sequence.invalidate(visit: visit) }
+
+    public func syncHistoryToHost(visit: Int, state: Inkling2VisitState) {
+        sequence.syncHistoryToHost(visit: visit, state: state)
     }
 
     public var describedBytes: Int {

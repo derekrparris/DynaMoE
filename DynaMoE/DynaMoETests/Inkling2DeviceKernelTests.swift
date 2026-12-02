@@ -2991,8 +2991,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
 
     /// Slice 64: what the FIRST token of a prompt costs, in the form a turn runs.
     ///
-    /// The console budget is a DECODED position (28.28-28.38 ms) and a prefill
-    /// has never been measured in the shipped form. `forwardBlockPositions`
+    /// The console budget is a DECODED position (25.65-25.66 ms on the
+    /// round-free expert rule slice 66 shipped) and a prefill's own figure was
+    /// never taken in the shipped form before slice 64 -- it reads
+    /// **23.53-23.63 ms a position, i.e. 23.5-23.6 s per 1,000 prompt tokens**,
+    /// which is the decoded budget minus the head. `forwardBlockPositions`
     /// takes its `positionRunner` branch whenever a device half is installed, so
     /// a chunk of eight is eight single-position schedules in a row: slice 50's
     /// `wantsLogits` saves the seven unread heads and nothing else. This case
@@ -3181,6 +3184,227 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // The head is one read per CHUNK and the chunk is eight, so a prefill of
         // a thousand tokens pays the 922 MB table 130 times, not 1,040.
         XCTAssertGreaterThan(seconds, 0)
+    }
+
+    // MARK: A block of positions, two in flight
+
+    /// Slice 67: does a prefill that keeps two positions in flight answer the
+    /// serial walk's numbers?
+    ///
+    /// The pipeline changes WHEN the host encodes, not what the GPU runs: the
+    /// same schedule, the same dispatches, the same one queue. That makes the
+    /// gate a bit comparison rather than a tolerance -- a second buffer in
+    /// flight that aliased a workspace, a position mirror or a convolution
+    /// history would move this -- and the timing is printed beside it because
+    /// the whole point is that one of the two arms pays 1.42 ms of host encode
+    /// per position that the other does not.
+    ///
+    /// Every round resets the sequence, so both arms walk the same prompt from
+    /// position 0, and the arm order alternates because a fresh process's first
+    /// pass is 1.3-1.6x fast in whichever direction it runs first (slice 53).
+    ///
+    /// The DEFERRED arm this case was written for is gone from the build: it was
+    /// 2.77-4.09 ms of a 23.6-25.2 ms position and it diverged from the walk in
+    /// five of nine rounds, so `runPositions` waits every position now. What is
+    /// left asserts the arm that ships.
+    func testAPipelinedPrefillIsTheSerialWalk() throws {
+        let marker = "/tmp/dynamoe_inkling2_prefill_pipeline"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (the pipelined prefill)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "A prefill keeps two positions in flight so its host encode rides the GPU."
+        ).map { Int($0) }
+        let positions = config.slidingWindowSize + 16
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: deviceWeights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: positions, storage: .float32
+        )
+        defer {
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.positionsRunner = nil
+            forward.headRunner = nil
+            executor.removeExpertArena()
+        }
+        _ = try inkling2InstallExpertArenas(
+            executor: executor, weights: deviceWeights, summary: summary,
+            snapshot: snapshot, config: config, catalog: catalog,
+            positions: positions, kvElementBytes: Inkling2KVStorage.float32.bytesPerElement
+        )
+        executor.quantizedProjections = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: deviceWeights, config: config
+        )
+        XCTAssertTrue(
+            try executor.canRunPositionSchedule(),
+            "the block prefill needs the whole-set arena the serial one needs"
+        )
+
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        enum Arm: String, CaseIterable {
+            /// One position at a time, each its own schedule: slice 64's form.
+            case serial
+            /// The same schedule driven by the block form, TWO workspaces
+            /// alternating, every position waited.
+            case block
+
+            var installsBlockRunner: Bool { self == .block }
+        }
+        func install(_ arm: Arm) {
+            if arm.installsBlockRunner {
+                forward.positionRunner = nil
+                forward.positionsRunner = { embeddings, offsets, wantsLogits in
+                    try executor.runPositions(
+                        embeddings: embeddings, positions: offsets,
+                        workspace: workspace, storage: .float32,
+                        wantsOutput: wantsLogits
+                    )
+                }
+            } else {
+                forward.positionsRunner = nil
+                forward.positionRunner = { position, embedding in
+                    try executor.runPosition(
+                        embedding, position: position, workspace: workspace
+                    )
+                }
+            }
+        }
+        /// One whole prompt in the turn's own chunk of eight, returning every
+        /// chunk's last-position logits in order.
+        func walk(_ arm: Arm) throws -> (logits: [Float], seconds: Double) {
+            install(arm)
+            forward.reset()
+            var collected: [Float] = []
+            let began = CFAbsoluteTimeGetCurrent()
+            var at = 0
+            while at < positions {
+                let end = min(at + 8, positions)
+                let chunk = try forward.forwardPrefillRecording(
+                    tokenIds: Array(ids[at..<end]), startingAt: at
+                )
+                collected.append(contentsOf: chunk)
+                at = end
+            }
+            return (collected, CFAbsoluteTimeGetCurrent() - began)
+        }
+
+        // One discarded prompt per arm: the first pass in a process is 1.3-1.6x
+        // fast, and the pipelined arm's partner workspace is allocated inside
+        // it.
+        for arm in Arm.allCases { _ = try walk(arm) }
+
+        var walls: [Arm: [Double]] = [.serial: [], .block: []]
+        var digests: [Arm: [Float]] = [:]
+        for round in 0..<3 {
+            let order: [Arm] = round % 2 == 0 ? [.serial, .block] : [.block, .serial]
+            for arm in order {
+                let result = try walk(arm)
+                walls[arm, default: []].append(result.seconds)
+                if round == 0 { digests[arm] = result.logits }
+                // The identity is per ROUND, not per arm: a replay that
+                // diverged in round 2 is as wrong as one that diverged in round 0.
+                let reference = digests[.serial] ?? result.logits
+                var worst: Float = 0
+                var worstAt = -1
+                var moved = 0
+                var firstAt = -1
+                for index in result.logits.indices where index < reference.count {
+                    let delta = abs(result.logits[index] - reference[index])
+                    if delta > worst { worst = delta; worstAt = index }
+                    if delta != 0 {
+                        moved += 1
+                        if firstAt < 0 { firstAt = index }
+                    }
+                }
+                print(
+                    "🔎 [inkling2 prefill pipeline] round \(round) \(arm.rawValue): "
+                        + "\(moved) of \(result.logits.count) values differ, worst "
+                        + String(format: "%.3e", worst) + " at \(worstAt), first at \(firstAt)"
+                )
+                XCTAssertLessThan(
+                    worst, 1e-6,
+                    "the \(arm.rawValue) arm must answer the serial walk's logits, "
+                        + "round \(round)"
+                )
+            }
+        }
+        for (index, counters) in executor.arenaStatistics.enumerated()
+        where counters.misses > 0 || counters.evictions > 0 {
+            print(
+                "🔎 [inkling2 prefill pipeline] arena \(index): hits \(counters.hits), "
+                    + "misses \(counters.misses), evictions \(counters.evictions), "
+                    + "capacity \(executor.expertArenas[index].arena.capacity)"
+            )
+        }
+        func mean(_ arm: Arm) -> Double {
+            let rounds = walls[arm] ?? []
+            guard !rounds.isEmpty else { return 0 }
+            return rounds.reduce(0, +) / Double(rounds.count) * 1_000 / Double(positions)
+        }
+        let serial = mean(.serial)
+        let block = mean(.block)
+        for (label, value) in [("serial", serial), ("block", block)] {
+            print(
+                "🔎 [inkling2 prefill pipeline] \(label) "
+                    + String(format: "%.2f", value) + " ms/position; saving against "
+                    + "serial " + String(format: "%.2f", serial - value) + " ms ("
+                    + String(format: "%.1f", 100 * (serial - value) / serial) + "%), TTFT "
+                    + String(format: "%.2f", serial * Double(positions) / 1_000) + " -> "
+                    + String(format: "%.2f", value * Double(positions) / 1_000)
+                    + " s per \(positions)"
+            )
+        }
+        print(
+            "🔎 [inkling2 prefill pipeline] the rounds: serial "
+                + (walls[.serial] ?? []).map { String(format: "%.3f", $0) }.joined(separator: " ")
+                + " | block "
+                + (walls[.block] ?? []).map { String(format: "%.3f", $0) }.joined(separator: " ")
+        )
+        XCTAssertEqual(
+            digests[.block]?.count ?? 0, digests[.serial]?.count ?? -1,
+            "both arms must answer every chunk"
+        )
+        XCTAssertGreaterThan(block, 0, "the block driver still runs every visit")
     }
 
     // MARK: Sharing one projection's weight across a block

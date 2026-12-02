@@ -639,6 +639,16 @@ nonisolated public final class Inkling2DeviceWorkspace {
     /// stages them itself -- so it is one small buffer for both geometries.
     public let convTaps: MTLBuffer
 
+    /// Whether this workspace carries the chronological KV staging mirror.
+    ///
+    /// Every walk binds the visit's own ring (slice 44), so the mirror is read
+    /// only by the A/B copy arm, the INT8 path and a test that dispatches the
+    /// attention kernel directly. A PREFILL's second in-flight workspace
+    /// (slice 67) takes none of those, and a staging mirror of a long prompt is
+    /// RAM for rows nothing reads -- so it is built without one, and `stage`
+    /// refuses by name rather than answering zero rows.
+    public let includesKVStaging: Bool
+
     /// The most stack rows one visit's MLP read can be handed.
     ///
     /// The walk appends a block state at every boundary layer, resets the stack
@@ -672,8 +682,10 @@ nonisolated public final class Inkling2DeviceWorkspace {
         device: MTLDevice,
         config: Inkling2Config,
         stagedPositions: Int? = nil,
-        storage: Inkling2KVStorage = .float32
+        storage: Inkling2KVStorage = .float32,
+        includesKVStaging: Bool = true
     ) throws {
+        self.includesKVStaging = includesKVStaging
         let hiddenBytes = config.hiddenSize * MemoryLayout<Float>.stride
         let attentionWidth = config.numAttentionHeads * config.headDim
         func make(_ length: Int, _ label: String) throws -> MTLBuffer {
@@ -720,7 +732,9 @@ nonisolated public final class Inkling2DeviceWorkspace {
         // FP32, which is the same order as the host's own rows.
         let kvWidth = config.numKeyValueHeads * config.headDim
         stagedStorage = storage
-        stagedCapacity = max(1, stagedPositions ?? config.maxPositionEmbeddings)
+        stagedCapacity = includesKVStaging
+            ? max(1, stagedPositions ?? config.maxPositionEmbeddings)
+            : 1
         let stagedBytes = stagedCapacity * kvWidth * storage.bytesPerElement
         stagedKeys = try make(stagedBytes, "staged keys")
         stagedValues = try make(stagedBytes, "staged values")
@@ -796,6 +810,12 @@ nonisolated public final class Inkling2DeviceWorkspace {
     public func stage(
         _ state: Inkling2VisitState, profile: Inkling2VisitProfile? = nil
     ) throws -> Int {
+        guard includesKVStaging else {
+            throw Inkling2ForwardError.unsupported(
+                "this workspace was built without the KV staging mirror; the visit it "
+                    + "serves must bind its own ring"
+            )
+        }
         guard state.storage == stagedStorage else {
             throw Inkling2ForwardError.unsupported(
                 "this workspace stages \(stagedStorage.rawValue) KV rows but the visit holds "
@@ -998,8 +1018,20 @@ nonisolated public final class Inkling2ScalarArena {
     /// Releases the retained buffers: call once the command buffer has
     /// completed. With a pool they become reusable instead of garbage, which is
     /// the point -- a position stages hundreds of these a token.
-    public func clear() {
-        if let stagingPool {
+    ///
+    /// `recycles` is false for an arena whose wait was DEFERRED (slice 67). The
+    /// pool's contract is that a buffer comes back only once the GPU has
+    /// finished with it, and a pipeline cannot keep that contract by
+    /// construction: two positions' arenas are alive at once and the sibling's
+    /// buffers are handed to a LATER position while an earlier commit is still
+    /// un-waited. Measured, that is not hypothetical -- a pipelined prefill with
+    /// the pool on diverged from the serial walk by up to 1.2 on some rounds and
+    /// not others, and the same run with `reusesStagingBuffers` off was
+    /// bit-identical in every round and cost 0.2 ms of the pipeline's 4.06. So a
+    /// deferred arena drops its buffers: a prefill stages its rows once each
+    /// anyway, and a walk (which still defers nothing) keeps the pool.
+    public func clear(recycles: Bool = true) {
+        if recycles, let stagingPool {
             for buffer in buffers { stagingPool.give(buffer) }
         }
         buffers.removeAll(keepingCapacity: true)
@@ -2317,6 +2349,7 @@ nonisolated public final class Inkling2MetalForward {
     func blockRead(
         encoder: MTLComputeCommandEncoder,
         stack: MTLBuffer,
+        stackOffset: Int = 0,
         stackRows: Int,
         partial: MTLBuffer,
         partialOffset: Int,
@@ -2328,7 +2361,7 @@ nonisolated public final class Inkling2MetalForward {
     ) throws {
         let width = config.hiddenSize
         encoder.setComputePipelineState(try pipeline("inkling_block_read_f32"))
-        encoder.setBuffer(stack, offset: 0, index: 0)
+        encoder.setBuffer(stack, offset: stackOffset, index: 0)
         encoder.setBuffer(partial, offset: partialOffset, index: 1)
         encoder.setBuffer(queries, offset: 0, index: 2)
         encoder.setBuffer(output, offset: outputOffset, index: 3)
@@ -3631,10 +3664,8 @@ nonisolated public final class Inkling2MetalForward {
         /// **0** for the identity case (layer 0), where the caller has already
         /// written the three read rows -- the host's `hidden` used three times.
         public let queryCount: Int
-        /// The three controller messages, when this visit carries them. They
-        /// are host arrays because the loop reads the previous pass back once
-        /// per pass and builds all four per core layer there; the gates that
-        /// consume them already ran on the device since slice 47.
+        /// The three controller messages, when this visit carries them as HOST
+        /// arrays: the per-visit path's form, where the caller built them.
         public let messages: [[Float]]?
 
         public init(
@@ -3836,6 +3867,7 @@ nonisolated public final class Inkling2MetalForward {
         let outputs = [workspace.queryInput, workspace.keyInput, workspace.valueInput]
         let rowBytes = hidden * MemoryLayout<Float>.stride
         let messageBuffer: MTLBuffer
+        let messageOffset = 0
         if stagesPrivately {
             var flat = [Float](repeating: 0, count: 3 * hidden)
             for (row, values) in messages.enumerated() {
@@ -3873,7 +3905,7 @@ nonisolated public final class Inkling2MetalForward {
             try gateVector(
                 encoder: encoder,
                 current: workspace.attnReads, currentOffset: index * rowBytes,
-                message: messageBuffer, messageOffset: index * rowBytes,
+                message: messageBuffer, messageOffset: messageOffset + index * rowBytes,
                 down: down, output: workspace.attnGate,
                 width: hidden, rank: rank, arena: arena
             )
@@ -4089,13 +4121,14 @@ nonisolated public final class Inkling2MetalForward {
         // 3. The controller's gate, when this pass builds a message.
         if let message = frontMessage {
             let messageBuffer = try staged(message, workspace.mlpMessage)
+            let messageOffset = 0
             try noGainNorm(
                 encoder: encoder, input: workspace.mlpInput, inputOffset: 0,
                 output: workspace.mlpJoined, outputOffset: 0,
                 rowWidth: hidden, rows: 1, arena: arena
             )
             try noGainNorm(
-                encoder: encoder, input: messageBuffer, inputOffset: 0,
+                encoder: encoder, input: messageBuffer, inputOffset: messageOffset,
                 output: workspace.mlpJoined, outputOffset: hidden * MemoryLayout<Float>.stride,
                 rowWidth: hidden, rows: 1, arena: arena
             )
@@ -4118,7 +4151,8 @@ nonisolated public final class Inkling2MetalForward {
                 rows: hidden, columns: config.gateRank, arena: arena
             )
             try messageGate(
-                encoder: encoder, current: workspace.mlpInput, message: messageBuffer,
+                encoder: encoder, current: workspace.mlpInput,
+                message: messageBuffer, messageOffset: messageOffset,
                 forget: workspace.mlpForget, gain: workspace.mlpGain, output: workspace.mlpInput,
                 width: hidden, arena: arena
             )
@@ -4612,13 +4646,13 @@ nonisolated public final class Inkling2MetalForward {
     /// `current` and `output` may be one buffer (the elementwise rule above).
     func messageGate(
         encoder: MTLComputeCommandEncoder,
-        current: MTLBuffer, message: MTLBuffer,
+        current: MTLBuffer, message: MTLBuffer, messageOffset: Int = 0,
         forget: MTLBuffer, gain: MTLBuffer, output: MTLBuffer,
         width: Int, arena: Inkling2ScalarArena
     ) throws {
         encoder.setComputePipelineState(try pipeline("inkling_message_gate_f32"))
         encoder.setBuffer(current, offset: 0, index: 0)
-        encoder.setBuffer(message, offset: 0, index: 1)
+        encoder.setBuffer(message, offset: messageOffset, index: 1)
         encoder.setBuffer(forget, offset: 0, index: 2)
         encoder.setBuffer(gain, offset: 0, index: 3)
         encoder.setBuffer(output, offset: 0, index: 4)
@@ -5454,8 +5488,11 @@ nonisolated public final class Inkling2MetalForward {
     /// history reads; from there the mirror's own rotation takes over. A host
     /// push, a reset or a rollback clears the state's ownership flag, so this
     /// runs again rather than trusting a rotation the other side invalidated.
-    func uploadHistories(visit: Int, state: Inkling2VisitState) throws {
-        let positionState = try positionDeviceState()
+    func uploadHistories(
+        visit: Int, state: Inkling2VisitState,
+        mirror: Inkling2DevicePositionState? = nil
+    ) throws {
+        let positionState = try mirror ?? positionDeviceState()
         for index in positionState.historyWidths.indices {
             let width = positionState.historyWidths[index]
             let depth = positionState.historyDepth
@@ -5518,6 +5555,15 @@ nonisolated public final class Inkling2MetalForward {
         _ embedding: [Float],
         position: Int,
         workspace: Inkling2DeviceWorkspace,
+        state: Inkling2DevicePositionState? = nil,
+        // A prefill hands every position but its last one this `false`: the
+        // caller samples from the final position alone, so a position that will
+        // never be read must not wait for a read-back nobody makes.
+        wantsOutput: Bool = true,
+        // Further positions this call should leave room in every KV ring for,
+        // so a block grows its rings once instead of reallocating under a
+        // buffer that is in flight.
+        reserveAhead: Int = 0,
         profile: Inkling2VisitProfile? = nil
     ) throws -> [Float] {
         guard foldsAttentionCommits, computesAttentionStateOnDevice, foldsMLPFront,
@@ -5535,7 +5581,7 @@ nonisolated public final class Inkling2MetalForward {
             )
         }
         let steps = try host.schedule()
-        let positionState = try positionDeviceState()
+        let positionState = try state ?? positionDeviceState()
         let hiddenWidth = config.hiddenSize
         let hiddenBytes = hiddenWidth * MemoryLayout<Float>.stride
         let kvWidth = config.numKeyValueHeads * config.headDim
@@ -5570,7 +5616,11 @@ nonisolated public final class Inkling2MetalForward {
             // never did (it asked for `ringCount + 1`, and `ringCount` is
             // capped), and a 32K-position walk would otherwise reserve
             // thousands of rows a windowed state will never hold.
-            let needed = state.committedPositions + appends
+            //
+            // `reserveAhead` is a prefill's: a pipelined block must grow every
+            // ring BEFORE it encodes its first position, because a growth is a
+            // reallocation and the in-flight buffer is bound to the old one.
+            let needed = state.committedPositions + appends * (1 + reserveAhead)
             let capped = state.isFullAttention
                 ? needed
                 : min(needed, state.window + appends)
@@ -5578,6 +5628,13 @@ nonisolated public final class Inkling2MetalForward {
         }
 
         // The four messages of each message-building pass, by core layer.
+        // They are HOST arrays: a pass's messages are a block read over the
+        // previous pass's stack and running hidden, and the position loop reads
+        // both back at each restart to build them. `messageInput` is that read
+        // and nothing else, which is why a device-side form was tried (slice 67)
+        // -- it took a position from three segments to one and made the graph
+        // disagree with the per-visit walk by 5e-2, so the read-back stays until
+        // a form that answers the walk's numbers exists.
         var messages: [[[Float]]?] = Array(repeating: nil, count: max(0, coreEnd - coreStart))
         var passForMessages = 0
 
@@ -5601,6 +5658,9 @@ nonisolated public final class Inkling2MetalForward {
             guard let closing = command else { return }
             let commit = DispatchTime.now().uptimeNanoseconds
             closing.commit()
+            let finishedArena = arena
+            arena = nil
+            command = nil
             let waitBegan = DispatchTime.now().uptimeNanoseconds
             closing.waitUntilCompleted()
             let waitEnded = DispatchTime.now().uptimeNanoseconds
@@ -5617,9 +5677,7 @@ nonisolated public final class Inkling2MetalForward {
                     buffers: billed
                 )
             }
-            arena?.clear()
-            arena = nil
-            command = nil
+            finishedArena?.clear()
         }
         func withBlit(_ body: (MTLBlitCommandEncoder) throws -> Void) throws {
             guard let command else { return }
@@ -5766,7 +5824,9 @@ nonisolated public final class Inkling2MetalForward {
                 let visitIndex = try host.visitIndex(layer: layer, pass: pass)
                 let state = host.states[visitIndex]
                 if !state.historiesAreDeviceOwned || !positionState.isMirrored(visit: visitIndex) {
-                    try uploadHistories(visit: visitIndex, state: state)
+                    try uploadHistories(
+                        visit: visitIndex, state: state, mirror: positionState
+                    )
                 }
                 let isFull = !config.isLocalLayer(layer)
                 let visitMessages: [[Float]]? = step.buildsMessages
@@ -5776,6 +5836,7 @@ nonisolated public final class Inkling2MetalForward {
                 // front takes the fourth.
                 let gateMessages = visitMessages.map { Array($0.prefix(3)) }
                 let mlpMessage = visitMessages.flatMap { $0.count == 4 ? $0[3] : nil }
+                let carriesMessages = gateMessages != nil
                 pendingSeed = !step.appendsBoundary
                 pendingAppend = step.appendsBoundary
                 pendingReads = layer == 0
@@ -5852,7 +5913,7 @@ nonisolated public final class Inkling2MetalForward {
                     profile.recordFoldedAttentionHalf()
                     profile.recordFoldedMLPFront()
                     profile.recordFoldedMixture()
-                    if gateMessages != nil { profile.recordFoldedMessageGates() }
+                    if carriesMessages { profile.recordFoldedMessageGates() }
                     profile.closeVisit(
                         wallNanoseconds: 0,
                         attentionQueries: layer == 0 ? 0 : (isFull ? 3 : 1)
@@ -5898,7 +5959,102 @@ nonisolated public final class Inkling2MetalForward {
         )
         encoder.endEncoding()
         try closeSegment()
+        guard wantsOutput else { return [] }
         return readBack(workspace.projectionOutput, count: hiddenWidth)
+    }
+
+    // MARK: A block of positions, two in flight
+
+    /// The other half of a block prefill: a workspace and a position mirror
+    /// whose only job is to be the position that is NOT currently encoding.
+    ///
+    /// A prefill's positions are independent -- each has its own hidden vector,
+    /// its own residual stack and its own snapshot -- so two of them can share
+    /// one schedule only if they share no buffer. The one thing they DO share is
+    /// the sequence: the KV rings and the four convolution histories per visit,
+    /// and `Inkling2DeviceSequenceMirrors` is what carries those for both.
+    private var prefillPartners: (workspace: Inkling2DeviceWorkspace,
+                                  mirror: Inkling2DevicePositionState)?
+
+    /// A prefill's second workspace. Built without the KV staging mirror for
+    /// the reason `Inkling2DeviceWorkspace.includesKVStaging` gives: a block
+    /// binds each visit's own ring, so the mirror is RAM for rows nothing reads.
+    func prefillPartner(
+        storage: Inkling2KVStorage
+    ) throws -> (workspace: Inkling2DeviceWorkspace,
+                 mirror: Inkling2DevicePositionState) {
+        if let prefillPartners { return prefillPartners }
+        let sequence = try positionDeviceState().sequence
+        let partner = try (
+            workspace: Inkling2DeviceWorkspace(
+                device: device, config: config, stagedPositions: 1,
+                storage: storage, includesKVStaging: false
+            ),
+            mirror: Inkling2DevicePositionState(
+                device: device, config: config, sequence: sequence
+            )
+        )
+        prefillPartners = partner
+        return partner
+    }
+
+    /// Runs a block of positions through the position loop, alternating two
+    /// workspaces and two position mirrors.
+    ///
+    /// The alternation is what a prefill needs to run blocks at all: a block's
+    /// positions are independent, so the buffers a position writes must not be
+    /// the ones its predecessor wrote, and the two mirrors share the sequence's
+    /// history rings because those ARE the sequence's. It is EXACT -- three arms
+    /// over 130 chunks of a 1,040-position prompt, bit-identical in every round
+    /// (`testAPipelinedPrefillIsTheSerialWalk`) -- and worth nothing on its own
+    /// (23.62 against the walk's 23.72 ms/position, 0.4%).
+    ///
+    /// What it is FOR is the next step: with two workspaces a position's buffer
+    /// can be committed and left un-waited while the next one encodes. That
+    /// overlap is **2.77-4.09 ms of a 23.6-25.2 ms position (11.7-16.3%, TTFT
+    /// 24.7-25.5 -> 21.8-22.0 s per 1,040)** and it is NOT DETERMINISTIC --
+    /// over nine alternating rounds it answered the walk bit for bit in four and
+    /// diverged in five, by up to 1.2e+01, one chunk at a time, with no arena
+    /// evictions, the staging pool fixed and a single command queue. It also
+    /// needed a one-segment position, which took the graph 5e-2 away from the
+    /// per-visit walk. Both are recorded rather than shipped, so this driver
+    /// waits every position.
+    ///
+    /// `wantsOutput` selects which offsets come back: the caller samples from
+    /// the last position of a chunk, and a position nothing reads must not wait
+    /// for a read-back nobody makes.
+    public func runPositions(
+        embeddings: [[Float]],
+        positions: [Int],
+        workspace: Inkling2DeviceWorkspace,
+        storage: Inkling2KVStorage,
+        wantsOutput: (Int) -> Bool,
+        profile: Inkling2VisitProfile? = nil
+    ) throws -> [Int: [Float]] {
+        guard embeddings.count == positions.count else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "a block of \(embeddings.count) embeddings names \(positions.count) positions"
+            )
+        }
+        guard !embeddings.isEmpty else { return [:] }
+        let shared = try positionDeviceState()
+        let partner = try prefillPartner(storage: storage)
+        let workspaces = [workspace, partner.workspace]
+        let mirrors = [shared, partner.mirror]
+        var results: [Int: [Float]] = [:]
+        for (offset, position) in positions.enumerated() {
+            let wants = wantsOutput(offset)
+            let normed = try runPosition(
+                embeddings[offset], position: position,
+                workspace: workspaces[offset % 2],
+                state: mirrors[offset % 2],
+                wantsOutput: wants,
+                reserveAhead: positions.count - offset - 1,
+                profile: profile
+            )
+            if wants { results[offset] = normed }
+        }
+        return results
     }
 
     /// The post-attention convolution, encoded into a caller's buffer.
