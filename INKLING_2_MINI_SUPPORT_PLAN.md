@@ -19,7 +19,12 @@ far more than the record assumed (**27.0 distinct of 64 reads**, not the birthda
 distinct, slope 0.0002) and a decode/load ablation puts **41% of the leg in the E2M1 decode and 0%
 in the expert weight load**, so perfect sharing is worth **0.8%, 0.43 ms a position**, and the
 three-kernel route-slot build is refused on its own measurement -- with a cheaper decode left as
-the mixture's largest named lever at **2.92 ms of a position**
+the mixture's largest named lever at **2.92 ms of a position**; that lever is now measured and
+mostly refused -- the FP4 decode reads out of a table instead of computing, and the table buys
+**1.04-1.07x on the mixture leg** rather than the 41% the ablation promised, because a table load
+costs 84% of the arithmetic it replaces, so the SINGLE-value table (BIT-identical, 0 of 2,304
+values on both published layouts) ships for **0.26-0.44 ms of a position** and the pair form
+(1,053 values differing by at most 7.13e-07 relative) does not
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
 **Local snapshot:** `~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195`  
@@ -2470,7 +2475,9 @@ chunked prefill position**. That is the upper bound a cheaper decode could retur
 that removes it leaves the load, the activation loads and the fold standing at 0.694 ms a visit. It
 is now the mixture's largest named lever, it applies to EVERY read rather than to the 58% that
 repeat, and it is bit-identical-able -- an E2M1 decode is a table, and `inkling_e2m1_bits` spends
-about a dozen integer operations per value to compute one.
+about a dozen integer operations per value to compute one. **Slice 71 then built that table and
+found the bound is not reachable: a lookup buys 1.04-1.07x of the leg and not 41%, because a table
+load costs 84% of the arithmetic it replaces.**
 
 **The seams this slice leaves.** `Inkling2ExpertRowDispatch.plannedRoutesKernelOverride` (nil in
 production) names the fused route form's kernel so a probe can time the two ablations, and
@@ -2501,6 +2508,70 @@ written and no arm file.
 **What it leaves.** The mixture leg's own decode (2.92 ms a position, above); the mixture's
 residual against the DeepSeek twin (1.24x, ~4% of a decode position, possibly shape rather than
 form); the chunk driver's two unbatched rails; and slice 69's own list.
+
+### Slice 71: the FP4 decode is a table, and a table is not where the 41% goes
+
+**The route.** `fp4_decode_lut` **0.9966 @ 0.9957** (1,173 input tokens, `/tmp/slice71_route.json`);
+"is the FP4 decode the right target" YES 0.9993, "measure both lookup forms rather than picking one"
+YES 0.9959, ambition 2.13 at a LOW confidence 0.25 (10-20% band 43%, 2-5% 32%, 5-10% 23%) -- the
+route itself could not say how big this was. Slice 70 had priced the decode at 41% of the mixture
+leg (2.92 ms of a position) and the port's FP8 projection had replaced a `pow` per value with a
+table for 1.65-1.77x, so the bet was that `inkling_e2m1_bits`'s dozen integer operations per value
+were a table's to take.
+
+**The build.** Two lookups, both the same `inkling_expert_row_group_body` behind a `MODE`:
+`inkling_expert_row_pairtable_plan_routes_f32` reads a 256-entry `float2` table (entry `b` is byte
+`b`'s two nibbles, low one first), so sixteen values cost eight 8-byte loads and no integer
+arithmetic at all, and `inkling_expert_row_singletable_plan_routes_f32` reads the same eight
+magnitudes as sixteen floats. One 2,112-byte device buffer holds both, bound at index 19, and it is
+filled from the SAME rule `inkling_e2m1_bits` computes -- so a lookup's value IS the arithmetic's
+value, and the gate could ask for equality rather than a tolerance.
+
+**The gate caught a real difference, and the difference is the finding.** The single-value form is
+**BIT-identical**: 0 of 2,304 values on both published layouts, at eight routes and at three. The
+PAIR form is not -- 1,053 of 2,304 values differ, worst **0.046875** on a 61,690-70,688 scale, i.e.
+**7.13e-07 relative**. That is not a wrong table entry: two values per load changes register
+allocation and the compiler contracts a multiply-add the other way. The two bars are asserted
+SEPARATELY and the record says which is which, because a shared tolerance would hide a wrong entry
+and a shared equality would fail arithmetic that is right.
+
+**The price, in two processes: a table buys 5.4%, not 41%.** On the natural routing, ms a visit:
+arithmetic **1.180 / 1.177**, pair table **1.111 / 1.118**, single table **1.106 / 1.133** --
+**1.04-1.07x** on the leg, with the two forms inside the noise of each other (the first process
+ranks the single form higher and the second the pair). The same probe's ablations re-read **41%**
+for the decode and **1%** for the weight load, so the attribution is not in doubt: **a table load
+costs about 84% of what the arithmetic costs**, and the remaining 36 points are ALU a lookup cannot
+reach. The port's FP8 precedent does not transfer -- there the alternative was a `pow`
+transcendental, and here it is twelve integer operations the compiler already vectorizes (which is
+why the ablation's 3-op stand-in bought the whole 41%).
+
+**What shipped.** The SINGLE-value table, as `plannedRoutesKernelName`; the arithmetic keeps its own
+name as `arithmeticPlannedRoutesKernelName` and is the gate's control. It is bit-identical, so it
+cannot move an answer, and it is worth **0.26-0.44 ms of a position -- 1.0-1.7% of a decode
+position and 1.5-2.6% of a chunked prefill position**. The pair form is left built and unshipped: it
+is neither faster nor exact.
+
+**Verified.** The published visit parity **identical to the digit** -- **2.2516988e-06** at position
+0 and **2.0398954e-06** at position 1, the figures slices 59-70 recorded, which is the graph's own
+proof that the shipped lookup is the arithmetic's bits. The fusion gate green with the lookup
+bit-identical on both layouts and the pair form inside 7.13e-07. The model-free set green at
+**326 tests, 63 skipped, 0 failures in 2,073.542 s** -- slice 70's marker-free baseline to the
+digit, because this slice added no case and extended an existing one.
+
+**Three traps worth keeping.**
+
+- **A table is a load, and a load is not free because it is small.** 2 KB in device memory is
+  L1-resident and still costs 84% of the arithmetic it replaces.
+- **"Bit-identical" is a property of the expression tree, not of the values.** The same floats,
+  loaded two at a time instead of one, changed the contraction.
+- **A small win still has to be measured twice.** The two forms' ranking flipped between processes
+  while the direction held; one process would have shipped the wrong one.
+
+**What it leaves.** The decode's other 36 points need a cheaper ARITHMETIC and not a table: the
+E2M1 grid's subnormal block sits one binade below the pattern its exponents follow, so no affine
+form covers it and the two selects are the price of that. Slice 70's 3-op stand-in is the shape of
+the target, and an arithmetic that gets from twelve operations to about five without a load has not
+been found.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 

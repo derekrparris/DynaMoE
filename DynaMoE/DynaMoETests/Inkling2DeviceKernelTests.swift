@@ -9482,8 +9482,14 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         /// The natural arm's routing is a different selection per visit, so its
         /// write has to sit inside the visit loop -- which `timeArm` cannot do
         /// because its write happens once. The commit granularity is identical,
-        /// so the two are comparable.
-        func timeNatural() throws -> Double {
+        /// so the two are comparable. `kernel` swaps the decode for one of
+        /// slice 71's lookups, which return the model's own answer.
+        func timeNatural(_ kernel: String? = nil) throws -> Double {
+            let previous = Inkling2ExpertRowDispatch.plannedRoutesKernelOverride
+            if let kernel {
+                Inkling2ExpertRowDispatch.plannedRoutesKernelOverride = kernel
+            }
+            defer { Inkling2ExpertRowDispatch.plannedRoutesKernelOverride = previous }
             let began = DispatchTime.now().uptimeNanoseconds
             for visit in visits {
                 guard let selection = captured[visit.cacheSlot],
@@ -9521,6 +9527,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         var natural: [Double] = []
         var noDecode: [Double] = []
         var noLoad: [Double] = []
+        var pairTable: [Double] = []
+        var singleTable: [Double] = []
 
         // The two ablations run on the same 64-distinct routing as the last
         // sweep arm, so they are comparable to it cell for cell. Their OUTPUT is
@@ -9528,10 +9536,17 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // the other does not read the weight at all -- so only a timing arm may
         // use them.
         func timeAblation(_ name: String) throws -> Double {
+            let previous = Inkling2ExpertRowDispatch.plannedRoutesKernelOverride
             Inkling2ExpertRowDispatch.plannedRoutesKernelOverride = name
-            defer { Inkling2ExpertRowDispatch.plannedRoutesKernelOverride = nil }
+            defer { Inkling2ExpertRowDispatch.plannedRoutesKernelOverride = previous }
             return try timeArm()
         }
+        // Every baseline arm is the ARITHMETIC decode, which is what slices 64-70
+        // measured; slice 71 shipped the lookup, so the production name is no
+        // longer the reference this probe's labels mean.
+        let arithmetic = Inkling2ExpertRowDispatch.arithmeticPlannedRoutesKernelName
+        Inkling2ExpertRowDispatch.plannedRoutesKernelOverride = arithmetic
+        defer { Inkling2ExpertRowDispatch.plannedRoutesKernelOverride = nil }
 
         // One discarded warm-up round, then three measured rounds with the arm
         // order reversed on alternate rounds, so neither end of the sweep always
@@ -9547,6 +9562,18 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             }
             let seconds = try timeNatural()
             if round > 0 { natural.append(seconds) }
+            // Slice 71's two lookups, on the natural routing -- the price that
+            // matters, since they compute the model's own answer.
+            let pairs = try timeNatural(
+                Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName
+            )
+            let singles = try timeNatural(
+                Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName
+            )
+            if round > 0 {
+                pairTable.append(pairs)
+                singleTable.append(singles)
+            }
             write { ($0 * 17) % 64 }
             let withoutDecode = try timeAblation(
                 Inkling2ExpertRowDispatch.noDecodePlannedRoutesKernelName
@@ -9630,6 +9657,17 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         XCTAssertLessThan(
             noLoadMs, unsharedMs,
             "the ablations have to be dispatched, or the override seam did not take"
+        )
+        // Slice 71's lookups, against the arithmetic on the same natural routing.
+        let pairMs = perVisit(median(pairTable))
+        let singleMs = perVisit(median(singleTable))
+        print("\u{1F50E} [inkling2 union] the lookups: arithmetic "
+            + String(format: "%.3f, pair table %.3f (%.3fx), single table %.3f (%.3fx)",
+                naturalMs, pairMs, naturalMs / max(pairMs, 1e-9),
+                singleMs, naturalMs / max(singleMs, 1e-9)))
+        XCTAssertLessThan(
+            min(pairMs, singleMs), naturalMs,
+            "a lookup has to be cheaper than the arithmetic decode, or the table is not read"
         )
         withExtendedLifetime(engine) {}
     }
@@ -14789,11 +14827,27 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             ))
         }
         let planned = try pipeline(Inkling2ExpertRowDispatch.planKernelName)
-        let plannedRoutes = try pipeline(Inkling2ExpertRowDispatch.plannedRoutesKernelName)
+        // The ARITHMETIC form is this gate's reference: slice 71 shipped the
+        // lookup, so `plannedRoutesKernelName` is now the table and the control
+        // is the name that computes it.
+        let plannedRoutes = try pipeline(
+            Inkling2ExpertRowDispatch.arithmeticPlannedRoutesKernelName
+        )
         let swiglu = try pipeline("inkling_softcapped_swiglu_interleaved_f32")
         let swigluRoutes = try pipeline("inkling_softcapped_swiglu_interleaved_routes_f32")
         let accumulate = try pipeline("inkling_weighted_accumulate_plan_f32")
         let accumulateRoutes = try pipeline("inkling_weighted_accumulate_plan_routes_f32")
+        // Slice 71's decode table, built from the rule the arithmetic computes.
+        let decodeValues = Inkling2ExpertRowDispatch.decodeTableValues()
+        let decodeTable = try XCTUnwrap(device.makeBuffer(
+            length: decodeValues.count * MemoryLayout<Float>.stride,
+            options: .storageModeShared
+        ))
+        decodeValues.withUnsafeBytes { source in
+            if let base = source.baseAddress {
+                decodeTable.contents().copyMemory(from: base, byteCount: source.count)
+            }
+        }
 
         // The two published layouts, at the published widths. The gate/up and
         // down regions have different strides in BOTH, so a kernel that used one
@@ -14951,7 +15005,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 if let error = command.error { throw error }
                 return read(accumulatorSingle, hidden)
             }
-            func fused(_ routeCount: Int) throws -> [Float] {
+            func fused(
+                _ routeCount: Int, _ routes: MTLComputePipelineState
+            ) throws -> [Float] {
                 clear(accumulatorRoutes, hidden)
                 let arena = Inkling2ScalarArena(device: device)
                 defer { arena.clear() }
@@ -14961,14 +15017,14 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 }
                 do {
                     Inkling2SlotProjection.encodePlannedRoutes(
-                        pipeline: plannedRoutes, encoder: encoder, slot: slotBuffer,
+                        pipeline: routes, encoder: encoder, slot: slotBuffer,
                         plan: plan, slotStride: slotBytes,
                         address: address, isGateUp: true,
                         input: input, output: gateUpRoutesBuffer,
                         inputRouteStride: 0, outputRouteStride: 2 * intermediate,
                         routeCount: routeCount,
                         rows: 2 * intermediate, logicalColumns: hidden,
-                        layout: layout, arena: arena
+                        layout: layout, decodeTable: decodeTable, arena: arena
                     )
                     encoder.setComputePipelineState(swigluRoutes)
                     encoder.setBuffer(gateUpRoutesBuffer, offset: 0, index: 0)
@@ -14983,14 +15039,14 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
                     )
                     Inkling2SlotProjection.encodePlannedRoutes(
-                        pipeline: plannedRoutes, encoder: encoder, slot: slotBuffer,
+                        pipeline: routes, encoder: encoder, slot: slotBuffer,
                         plan: plan, slotStride: slotBytes,
                         address: address, isGateUp: false,
                         input: intermediateRoutesBuffer, output: downRoutesBuffer,
                         inputRouteStride: intermediate, outputRouteStride: hidden,
                         routeCount: routeCount,
                         rows: hidden, logicalColumns: intermediate,
-                        layout: layout, arena: arena
+                        layout: layout, decodeTable: decodeTable, arena: arena
                     )
                     encoder.setComputePipelineState(accumulateRoutes)
                     encoder.setBuffer(accumulatorRoutes, offset: 0, index: 0)
@@ -15035,7 +15091,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                         + "downStride \(address.downWeightRowStride)/"
                         + "\(address.downScaleRowStride)"
                 )
-                let other = try fused(routeCount)
+                let other = try fused(routeCount, plannedRoutes)
                 XCTAssertTrue(
                     one.allSatisfy { $0.isFinite },
                     "\(entry.name) \(routeCount): the PER-ROUTE arm went degenerate"
@@ -15065,6 +15121,57 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                     worst, 0,
                     "\(entry.name) \(routeCount): the fused form is not the per-route form's bits"
                 )
+                // Slice 71: the two lookups decode the SAME eight magnitudes out
+                // of a table, so their answer has to be the arithmetic's. The
+                // single-value form is BIT-identical -- one 4-byte load per value
+                // leaves the expression tree the compiler sees unchanged -- while
+                // the pair form's two-values-per-load shifts register allocation
+                // and the compiler contracts a multiply-add the other way, which
+                // is a last-bit difference and nothing more. Both bars are stated
+                // rather than shared, because "close" would hide a wrong table
+                // entry and "equal" would fail on arithmetic that is right.
+                for name in [
+                    Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName,
+                    Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName
+                ] {
+                    let lookup = try pipeline(name)
+                    let decoded = try fused(routeCount, lookup)
+                    XCTAssertEqual(decoded.count, other.count)
+                    var moved = 0
+                    var widest = 0.0
+                    var widestRelative = 0.0
+                    for column in 0..<other.count where decoded[column] != other[column] {
+                        moved += 1
+                        let delta = Double(abs(decoded[column] - other[column]))
+                        widest = max(widest, delta)
+                        widestRelative = max(
+                            widestRelative,
+                            delta / max(Double(abs(other[column])), 1e-6)
+                        )
+                    }
+                    print(
+                        "\u{1F50E} [inkling2 fusion pin] \(entry.name) \(routeCount) "
+                            + "\(name): \(moved) of \(other.count) values differ, "
+                            + "worst \(widest), worst relative \(widestRelative)"
+                    )
+                    if name == Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName {
+                        XCTAssertEqual(
+                            moved, 0,
+                            "\(entry.name) \(routeCount) \(name): \(moved) of "
+                                + "\(other.count) values differ, worst \(widest)"
+                        )
+                    } else {
+                        XCTAssertLessThan(
+                            widestRelative, 1e-6,
+                            "\(entry.name) \(routeCount) \(name): worst relative "
+                                + "\(widestRelative) is more than a last bit"
+                        )
+                    }
+                    XCTAssertGreaterThan(
+                        decoded.map { abs($0) }.max() ?? 0, 0,
+                        "\(entry.name) \(routeCount) \(name): the lookup arm is identically zero"
+                    )
+                }
             }
         }
     }
