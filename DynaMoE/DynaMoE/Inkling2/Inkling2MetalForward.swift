@@ -1734,12 +1734,16 @@ nonisolated public final class Inkling2MetalForward {
         Inkling2ExpertRowDispatch.kernelName,
         Inkling2ExpertRowDispatch.planKernelName,
         Inkling2ExpertRowDispatch.plannedRoutesKernelName,
+        Inkling2ExpertRowDispatch.arithmeticPlannedRoutesKernelName,
         Inkling2ExpertRowDispatch.roundedKernelName,
         Inkling2ExpertRowDispatch.roundedPlanKernelName,
         Inkling2ExpertRowDispatch.roundedPlannedRoutesKernelName,
         // Slice 70's decode ablations, for the mixture-union price probe only.
         Inkling2ExpertRowDispatch.noDecodePlannedRoutesKernelName,
         Inkling2ExpertRowDispatch.noLoadPlannedRoutesKernelName,
+        // Slice 71's two FP4 decode lookups.
+        Inkling2ExpertRowDispatch.pairTablePlannedRoutesKernelName,
+        Inkling2ExpertRowDispatch.singleTablePlannedRoutesKernelName,
         "inkling_route_plan_f32",
         "inkling_weighted_accumulate_plan_f32",
         "inkling_weighted_accumulate_plan_routes_f32",
@@ -4929,10 +4933,32 @@ nonisolated public final class Inkling2MetalForward {
             routeCount: routeCount,
             rows: rows, logicalColumns: logicalColumns,
             layout: layout,
+            decodeTable: try expertDecodeTable(),
             rowsPerGroup: Inkling2ExpertRowDispatch.rowsPerThreadgroup,
             arena: arena
         )
     }
+
+    /// The FP4 decode table slice 71's lookups read, built once: 2,112 bytes of
+    /// the same eight magnitudes `inkling_e2m1_bits` computes. Built eagerly on
+    /// first use rather than at load, because only a lookup mode reads it and a
+    /// build that never dispatches one should not pay for it.
+    func expertDecodeTable() throws -> MTLBuffer {
+        if let mixtureDecodeTable { return mixtureDecodeTable }
+        let values = Inkling2ExpertRowDispatch.decodeTableValues()
+        let bytes = values.count * MemoryLayout<Float>.stride
+        guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+            throw Inkling2ForwardError.unsupported("could not allocate the FP4 decode table")
+        }
+        values.withUnsafeBytes { source in
+            if let base = source.baseAddress {
+                buffer.contents().copyMemory(from: base, byteCount: bytes)
+            }
+        }
+        mixtureDecodeTable = buffer
+        return buffer
+    }
+    var mixtureDecodeTable: MTLBuffer?
 
     /// The slots holding every routed expert of one mixture, filling the misses
     /// in ONE fan-out.

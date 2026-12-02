@@ -586,7 +586,18 @@ nonisolated public enum Inkling2ExpertRowDispatch {
     /// One dispatch covers every route, which is thirty-one fewer launches a
     /// visit than the per-route loop; a threadgroup's own work is identical, so
     /// the fused form is checked against the per-route form to the bit.
-    public static let plannedRoutesKernelName = "inkling_expert_row_noround_plan_routes_f32"
+    ///
+    /// As of slice 71 this is the LOOKUP form: the FP4 decode reads the same
+    /// eight magnitudes out of a 64-byte table instead of computing them, which
+    /// is 1.04-1.07x on the mixture leg and BIT-identical to the arithmetic --
+    /// one 4-byte load per value leaves the expression tree the compiler sees
+    /// unchanged, so it contracts the same multiplies the same way.
+    public static let plannedRoutesKernelName
+        = "inkling_expert_row_singletable_plan_routes_f32"
+    /// Slice 71's control: the same body computing the decode, which is what
+    /// shipped through slice 70. The gate walks it beside the lookup.
+    public static let arithmeticPlannedRoutesKernelName
+        = "inkling_expert_row_noround_plan_routes_f32"
     /// The pre-slice-66 family: the same three bodies with `inkling_round_bf16`
     /// kept. Nothing in the graph dispatches these; they are built (so the
     /// pipeline registry can hand one out) because the answer gate walks the old
@@ -602,6 +613,43 @@ nonisolated public enum Inkling2ExpertRowDispatch {
         = "inkling_expert_row_nodecode_plan_routes_f32"
     public static let noLoadPlannedRoutesKernelName
         = "inkling_expert_row_noload_plan_routes_f32"
+    /// Slice 71's two lookups: the same body with the FP4 decode read out of a
+    /// table in device memory, two values per 8-byte load and one per 4-byte
+    /// load. The pair form is the candidate; the single form is the arm that
+    /// says whether the LOAD COUNT is what the pair table buys.
+    public static let pairTablePlannedRoutesKernelName
+        = "inkling_expert_row_pairtable_plan_routes_f32"
+    public static let singleTablePlannedRoutesKernelName
+        = "inkling_expert_row_singletable_plan_routes_f32"
+
+    /// The decode table the two lookups read: 256 `float2` pairs -- entry `b`
+    /// is byte `b`'s two nibbles, low one first -- then the sixteen single
+    /// values. Built from the SAME rule `inkling_e2m1_bits` computes, so a
+    /// lookup's result is bit-identical to the arithmetic's and the gate can
+    /// assert equality rather than a tolerance.
+    public static func decodeTableValues() -> [Float] {
+        func magnitude(_ code: UInt32) -> Float {
+            let exponent = (code >> 1) & 0x3
+            let mantissa = code & 0x1
+            let bits: UInt32 = exponent == 0
+                ? (mantissa == 0 ? 0 : 0x3F00_0000)
+                : (((126 + exponent) << 23) | (mantissa << 22))
+            return Float(bitPattern: bits)
+        }
+        func decode(_ code: UInt32) -> Float {
+            let value = magnitude(code & 0x7)
+            return (code & 0x8) != 0 ? -value : value
+        }
+        var values = [Float](repeating: 0, count: 512 + 16)
+        for byte in 0..<256 {
+            values[2 * byte] = decode(UInt32(byte & 0xF))
+            values[2 * byte + 1] = decode(UInt32(byte >> 4))
+        }
+        for code in 0..<16 {
+            values[512 + code] = decode(UInt32(code))
+        }
+        return values
+    }
     public static let threadgroup = 32
     /// Output rows one threadgroup projects. More than 1 is the priced shape
     /// that lost; it stays available so the table can be re-measured.
@@ -726,6 +774,10 @@ nonisolated public enum Inkling2SlotProjection {
         routeCount: Int,
         rows: Int, logicalColumns: Int,
         layout: Inkling2ExpertQuantLayout,
+        // The FP4 decode table (slice 71). Nil for every arithmetic kernel,
+        // which never reads index 19 -- the slot buffer is bound there instead
+        // so no index is left unbound for the validation layer.
+        decodeTable: MTLBuffer? = nil,
         threadgroup: Int = Inkling2ExpertRowDispatch.threadgroup,
         rowsPerGroup: Int = 1,
         arena: Inkling2ScalarArena
@@ -755,6 +807,7 @@ nonisolated public enum Inkling2SlotProjection {
         arena.bind(isGateUp, to: encoder, index: 16)
         arena.bind(UInt32(outputRouteStride), to: encoder, index: 17)
         arena.bind(UInt32(inputRouteStride), to: encoder, index: 18)
+        encoder.setBuffer(decodeTable ?? slot, offset: 0, index: 19)
         Inkling2MetalForward.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(

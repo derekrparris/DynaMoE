@@ -38,7 +38,9 @@
 //  assumed (27.0 distinct of 64 reads, not 51.6), but the mixture leg is flat in
 //  the distinct count (a 0.0002 ms slope from 8 to 64) because 41% of it is the
 //  E2M1 decode and 0% is the expert weight load, so reading each distinct expert
-//  once is worth 0.8%. The decode is the lever, not the union.
+//  once is worth 0.8%. The decode was the lever, and slice 71 then measured how
+//  much of it a table can take: 1.04-1.07x on the mixture leg, because a lookup
+//  load costs 84% of the arithmetic it replaces. The rest is ALU.
 //
 //  ## The history push is the reason this is a dispatch and not a blit
 //
