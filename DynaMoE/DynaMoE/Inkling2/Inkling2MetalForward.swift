@@ -1693,9 +1693,17 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_attention_split_int8_f32",
         "inkling_attention_split_combine_f32",
         "inkling_expert_row_f32",
+        // Both arithmetic families are BUILT: the graph dispatches the round-free
+        // three, and the rounded three are the control the slice-66 answer gate
+        // walks. Building a pipeline is a load-time cost of milliseconds, and a
+        // control that had to be compiled in a test would not be the production
+        // pipeline.
         Inkling2ExpertRowDispatch.kernelName,
         Inkling2ExpertRowDispatch.planKernelName,
         Inkling2ExpertRowDispatch.plannedRoutesKernelName,
+        Inkling2ExpertRowDispatch.roundedKernelName,
+        Inkling2ExpertRowDispatch.roundedPlanKernelName,
+        Inkling2ExpertRowDispatch.roundedPlannedRoutesKernelName,
         "inkling_route_plan_f32",
         "inkling_weighted_accumulate_plan_f32",
         "inkling_weighted_accumulate_plan_routes_f32",
@@ -4729,7 +4737,7 @@ nonisolated public final class Inkling2MetalForward {
         rowsPerGroup: Int = Inkling2ExpertRowDispatch.rowsPerThreadgroup,
         arena: Inkling2ScalarArena
     ) throws {
-        encoder.setComputePipelineState(try pipeline(Inkling2ExpertRowDispatch.kernelName))
+        encoder.setComputePipelineState(try pipeline(Inkling2ExpertRowDispatch.resolvedKernelName))
         encoder.setBuffer(weight, offset: 0, index: 0)
         encoder.setBuffer(scales, offset: 0, index: 1)
         encoder.setBuffer(input, offset: 0, index: 2)
@@ -4774,7 +4782,7 @@ nonisolated public final class Inkling2MetalForward {
         arena: Inkling2ScalarArena
     ) throws {
         Inkling2SlotProjection.encode(
-            pipeline: try pipeline(Inkling2ExpertRowDispatch.kernelName),
+            pipeline: try pipeline(Inkling2ExpertRowDispatch.resolvedKernelName),
             encoder: encoder, slot: slot, slotBaseOffset: slotBaseOffset,
             address: address, isGateUp: isGateUp,
             input: input, output: output, rows: rows, logicalColumns: logicalColumns,
@@ -4801,7 +4809,7 @@ nonisolated public final class Inkling2MetalForward {
         arena: Inkling2ScalarArena
     ) throws {
         Inkling2SlotProjection.encodePlanned(
-            pipeline: try pipeline(Inkling2ExpertRowDispatch.planKernelName),
+            pipeline: try pipeline(Inkling2ExpertRowDispatch.resolvedPlanKernelName),
             encoder: encoder, slot: slot, plan: plan, planIndex: planIndex,
             slotStride: slotStride,
             address: address, isGateUp: isGateUp,
@@ -4833,7 +4841,7 @@ nonisolated public final class Inkling2MetalForward {
         arena: Inkling2ScalarArena
     ) throws {
         Inkling2SlotProjection.encodePlannedRoutes(
-            pipeline: try pipeline(Inkling2ExpertRowDispatch.plannedRoutesKernelName),
+            pipeline: try pipeline(Inkling2ExpertRowDispatch.resolvedPlannedRoutesKernelName),
             encoder: encoder, slot: slot, plan: plan,
             slotStride: slotStride,
             address: address, isGateUp: isGateUp,

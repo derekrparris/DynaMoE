@@ -16037,11 +16037,21 @@ kernel void NAME(                                                             \
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group2_f32, 2, true)
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group4_f32, 4, true)
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group8_f32, 8, true)
-// Two more instantiations of the same body. `group1` is the width-1 shape the
-// shipped kernel is, so it is the arm that says the instrument is fair, and
-// `noround` is that shape with `inkling_round_bf16` dropped -- the CONTROL that
-// says what the rounding costs now that the loads are cheap. Neither is a
-// dispatch: `noround` computes a different number on purpose.
+// Two more instantiations of the same body, and as of slice 66 they have
+// SWAPPED ROLES: `noround` is the production constant form (the mmap path's
+// kernel) and `group1` is the CONTROL that keeps the per-value BF16 round.
+//
+// Slice 37 priced `noround` as the arm that says what `inkling_round_bf16`
+// costs now that the loads are cheap; slice 65 then attributed the mixture leg
+// and found that round to be 73-84% of the gap to a DeepSeek-layout twin of the
+// same logical expert, at 35% of the leg in two processes. The round was never
+// the reference's arithmetic: Transformers dequantizes the packed pair in the
+// load dtype, which is FP32, so only a few hundred of a sampled 4,096 values
+// are on the BF16 grid (`Tools/inkling2_reference_profile.py` records that
+// measurement). Holding the dequantized weight at FP32 is therefore both the
+// cheaper and the more faithful rule, and slice 66 made it the ONLY one the
+// graph dispatches. `group1` stays in the library so the pre-slice-66 walk can
+// be run as the other arm of the answer gate.
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_group1_f32, 1, true)
 INKLING_EXPERT_ROW_GROUP_KERNEL(inkling_expert_row_noround_f32, 1, false)
 #undef INKLING_EXPERT_ROW_GROUP_KERNEL
@@ -16176,9 +16186,12 @@ kernel void NAME(                                                             \
 INKLING_EXPERT_HOIST_ROUTES_KERNEL(inkling_expert_row_hoist_routes_f32, false)
 INKLING_EXPERT_HOIST_ROUTES_KERNEL(inkling_expert_row_hoist_routes_p32_f32, true)
 #undef INKLING_EXPERT_HOIST_ROUTES_KERNEL
-// The width-1 body again, addressed by a route plan (slice 48). `group1` is
-// what ships, so this is the shape the folded mixture dispatches.
+// The width-1 body again, addressed by a route plan (slice 48). `group1_plan`
+// is the ROUNDED control -- the shape the per-route mixture dispatched before
+// slice 66 -- and `noround` is the production form, so the two plan kernels
+// differ in the value loop only and a gate can walk either.
 INKLING_EXPERT_ROW_GROUP_PLAN_KERNEL(inkling_expert_row_group1_plan_f32, 1, true)
+INKLING_EXPERT_ROW_GROUP_PLAN_KERNEL(inkling_expert_row_group1_plan_noround_f32, 1, false)
 #undef INKLING_EXPERT_ROW_GROUP_PLAN_KERNEL
 
 // SLICE 56: the same width-1 body with the ROUTE on the grid's y axis.
@@ -16231,10 +16244,12 @@ kernel void NAME(                                                             \
         plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows);     \
 }
 INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(inkling_expert_row_group1_plan_routes_f32, 1, true)
-// The same fused route body with `inkling_round_bf16` dropped: the arm that
-// prices the round ALONE now that the loads and the route axis are production's
-// (the constant-form `inkling_expert_row_noround_f32` cannot say that, because
-// its dispatch is thirty-two launches a visit).
+// The same fused route body with `inkling_round_bf16` dropped. Slice 65 priced
+// the round with it (the arm that separates the round from the loads and the
+// route axis, which the constant form cannot because its dispatch is thirty-two
+// launches a visit) and slice 66 made it the PRODUCTION fused kernel: it is what
+// `Inkling2ExpertRowDispatch.plannedRoutesKernelName` names. The rounded twin
+// above stays as the gate's other arm.
 INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(
     inkling_expert_row_noround_plan_routes_f32, 1, false
 )
