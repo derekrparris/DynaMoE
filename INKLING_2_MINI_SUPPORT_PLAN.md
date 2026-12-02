@@ -12,7 +12,14 @@ overlaps the host's encode across eight positions, with the answer gate **bit-id
 chunk of one at every one of the 48 visits**, **1.120e-06 worst over 32 positions and 0 of 32
 greedy tokens moved**, the published visit parity still 2.2517e-06 / 2.0399e-06, slice 67's block
 driver still bit-identical over 26,007,540 values, and the driver shipping ON behind an FP32-only
-guard (an int8 cache keeps the per-position loop by name)
+guard (an int8 cache keeps the per-position loop by name), and the mixture's expert union is now
+PRICED AND REFUTED rather than a carried bound: at a real eight-position chunk the routing shares
+far more than the record assumed (**27.0 distinct of 64 reads**, not the birthday expectation's
+51.6), but the mixture leg is **FLAT in the distinct count** (1.165-1.190 ms a visit from 8 to 64
+distinct, slope 0.0002) and a decode/load ablation puts **41% of the leg in the E2M1 decode and 0%
+in the expert weight load**, so perfect sharing is worth **0.8%, 0.43 ms a position**, and the
+three-kernel route-slot build is refused on its own measurement -- with a cheaper decode left as
+the mixture's largest named lever at **2.92 ms of a position**
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
 **Local snapshot:** `~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195`  
@@ -2395,10 +2402,105 @@ deterministically, because the history pushes are ordered inside the buffer.
   cases, one of which is opt-in and therefore one of the 62. Markers removed afterwards, no
   `defaults` key written and no arm file.
 - **What it leaves.** The mixture's union is still slice 64's 7.9% bound (a route-slot axis on
-  three fused kernels), and it now has a chunk to serve. The five dense projections' slot
+  three fused kernels), and it now has a chunk to serve -- **slice 70 then measured it and
+  refused it: the bound is void, the leg is flat in the distinct count, and what the leg pays for
+  is the E2M1 decode.** The five dense projections' slot
   dispatches are one dispatch each for eight positions; the two remaining per-position rails
   (the relative/sink projections and the controller gates' own three projections) are small
   enough that batching them would cost more in offsets than it saves.
+
+### Slice 70: the mixture's expert union is priced and REFUTED
+
+**The route.** `prefill_mixture_slots` **0.9755 @ 0.9720** over `chunk_remaining_rails` 0.0136,
+`mixture_residual` 0.0043 and the rest under 0.003 (1,701 input tokens, `/tmp/slice70_route.json`);
+"is a prefill-only win the right target" YES 0.9975, "is a 7.9% bound worth a three-kernel build"
+YES 0.9947, "must it be priced at a real chunk's cache state first" YES 0.9917, ambition 1.91
+(5-10% band 89.0%). The premise: a chunk of eight reads 64 experts of which ~51.6 are distinct, so
+19.4% of the mixture's reads are duplicates and a route-slot axis on the three fused mixture kernels
+could read each distinct expert once. That is slice 64's bound, carried by slices 67 and 69 as the
+largest unbuilt prefill lever.
+
+**The probe.** `testWhatTheMixturesExpertUnionIsWorthAtARealChunk` (opt-in,
+`/tmp/dynamoe_inkling2_mixture_union`, ~50 s) answers the two things the bound never measured.
+
+1. **The REAL routing.** One eight-position chunk through the shipped driver with a new
+   `recordsChunkRouting` capture (a commit a visit, off in production, the same shape as
+   `recordsChunkVisitOutputs`) reads every position's selection back -- a whole-set arena never
+   needs the host to see it, which is why no slice had it.
+2. **What one distinct expert read costs at a real chunk's cache state.** Eight synthetic arms
+   sweep the number of DISTINCT experts the 64 reads address (`(i * 17) % distinct` over
+   `i = position * 8 + route`; 17 is coprime with every arm, so each arm addresses exactly that
+   many, and the mapping spreads a duplicate across positions), with the READ COUNT HELD AT 64,
+   plus the natural arm. Every arm runs the shipped per-position mixture
+   (`encodePlannedMixture`, four dispatches, whole-set arena) at per-visit commit granularity, so
+   the commit overhead is identical in every arm and cancels out of the slope.
+
+**Two findings, both decisive.**
+
+1. **The routing is three times more concentrated than the bound assumed: 27.0 distinct of 64
+   reads** (min 17, max 41 across the 48 visits). **58% of the mixture's reads are an expert
+   another position of the block already read**, not 19.4%. The birthday expectation for top-8 of
+   128 over eight positions is 51.6 under UNIFORM routing; trained routing over eight positions of
+   one prompt is nothing like uniform.
+2. **The leg is FLAT in the distinct count, so it is not bound by expert bytes at all.** 1.165 /
+   1.177 / 1.183 / 1.171 / 1.184 / 1.177 / 1.190 / 1.180 ms a visit at 8 / 16 / 24 / 32 / 40 / 48 /
+   56 / 64 distinct -- a 2.1% spread and a least-squares slope of **0.0002 ms a distinct expert** --
+   and the natural arm (27.0 distinct) reads 1.169, the same as 64. Reading eight distinct experts
+   costs what reading sixty-four costs.
+
+**The ablation says why.** Two more arms time the same four dispatches with the E2M1 decode removed
+(`as_type<float>((code << 23) | 0x3F800000u)` in place of the decoded value, so the nibble still
+reaches the arithmetic and neither the load nor the shift becomes dead code) and with the weight
+load removed as well (a constant, which is what makes that load dead). At the same 64-distinct
+routing: shipped **1.180**, decode removed **0.694**, load removed **0.694** ms a visit -- the
+decode is **41% of the leg as the probe times it**, the expert weight LOAD is **0%**, and the
+remaining 59% is the activation loads, the scale and the fold. The load costs nothing because it is
+hidden behind the decode, and the decode is per value and unavoidable per read.
+
+**The price, and the refusal.** Perfect expert sharing is worth **0.009 ms of a 1.169 ms visit
+(0.8%), 0.43 ms a position**. The arithmetic on the 58% duplicate rate is real, but what grouping
+would save is weight bytes, and weight bytes are not what the leg pays for. The three-kernel
+route-slot build is therefore **refused on its own measurement**, and slice 64's 7.9% -- which had
+already fallen to 3.9% when slice 66 halved the leg and was never re-derived -- is withdrawn
+outright.
+
+**What the ablation leaves, priced.** The decode is 0.486 ms a visit = **2.92 ms of a decoded
+position's 5.16 ms mixture leg**: **11.4% of a 25.65 ms decode position and 16.8% of a 17.4 ms
+chunked prefill position**. That is the upper bound a cheaper decode could return, because the arm
+that removes it leaves the load, the activation loads and the fold standing at 0.694 ms a visit. It
+is now the mixture's largest named lever, it applies to EVERY read rather than to the 58% that
+repeat, and it is bit-identical-able -- an E2M1 decode is a table, and `inkling_e2m1_bits` spends
+about a dozen integer operations per value to compute one.
+
+**The seams this slice leaves.** `Inkling2ExpertRowDispatch.plannedRoutesKernelOverride` (nil in
+production) names the fused route form's kernel so a probe can time the two ablations, and
+`inkling_expert_row_nodecode_plan_routes_f32` / `..._noload_plan_routes_f32` are the same body with
+`ABLATE` 1 and 2 -- built at load so the probe can dispatch them, and dispatched by nothing else.
+Their OUTPUT is not the model's, so only a timing arm may use them.
+
+**Four traps worth keeping.**
+
+- **A bound that is a SHARE of a leg has to be re-derived whenever the leg moves.** 7.9% was 19.4%
+  of a 40.7% share, computed when the mixture leg was 0.172 ms a position; slice 66 halved the leg
+  and the bound was never touched.
+- **A birthday-problem expectation is not a routing measurement.** 51.6 assumed uniform routing;
+  the checkpoint gives 27.0.
+- **Bytes are not a cost just because a kernel reads them.** The expert weight load measured 0% of
+  the leg, and 286 MB of requests a visit cost what 35.8 MB of distinct bytes cost.
+- **An ablation has to keep its input live.** Removing the decode by deleting the load would have
+  measured the compiler, not the decode.
+
+**Verified.** The published visit parity green at **2.2516988e-06** (position 0) and
+**2.0398954e-06** (position 1), the same two figures slices 59-69 recorded -- the shipped path is
+untouched when the override is nil. The model-free set green at **326 tests, 62 skipped, 0 failures
+in 2,010.959 s**; that run still had this slice's marker present, so its one new case RAN, which is
+exactly the accounting: slice 69's marker-free **325 / 62** plus this slice's one opt-in case, i.e.
+a marker-free baseline of **326 tests / 63 skips**. Markers removed afterwards, no `defaults` key
+written and no arm file.
+
+**What it leaves.** The mixture leg's own decode (2.92 ms a position, above); the mixture's
+residual against the DeepSeek twin (1.24x, ~4% of a decode position, possibly shape rather than
+form); the chunk driver's two unbatched rails; and slice 69's own list.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 

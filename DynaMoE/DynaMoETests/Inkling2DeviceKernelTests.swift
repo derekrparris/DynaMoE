@@ -9286,6 +9286,354 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         withExtendedLifetime(engine) {}
     }
 
+    /// What a route-slot mixture would actually share, priced at a real chunk.
+    ///
+    /// The bound slice 64 recorded -- 19.4% of a chunk's expert reads land on an
+    /// expert another position of the block already read -- was arithmetic on a
+    /// birthday-problem expectation (top-8 of 128, eight positions, uniform
+    /// routing), and slice 66 then halved the leg it was a share of, so the 7.9%
+    /// it wrote down is stale in both directions. Two facts decide whether a
+    /// build can take it:
+    ///
+    ///   1. how many DISTINCT experts a real chunk's routing addresses, which is
+    ///      the checkpoint's own routing and not an expectation; and
+    ///   2. what one expert read costs once the surrounding traffic has emptied
+    ///      the caches, which is the slope of a sweep over the number of distinct
+    ///      experts with the read count HELD AT 64.
+    ///
+    /// The price of perfect sharing is then `(64 - distinct) x slope`, and the
+    /// natural arm is what tests the sweep's model: if routing to ~51.6 distinct
+    /// experts costs what routing to 64 costs, the duplicate reads are paid in
+    /// full and grouping can take them; if it costs what a 51.6-distinct
+    /// synthetic routing costs, the duplicates were already served by cache and
+    /// the build is worth nothing.
+    ///
+    /// The synthetic mapping is `(i * 17) % distinct` over the chunk's 64 reads
+    /// (`i = position * 8 + route`). 17 is coprime with every distinct count
+    /// here, so each arm addresses EXACTLY that many experts, and the mapping
+    /// spreads a duplicate across positions rather than stacking it inside one.
+    ///
+    /// Every arm runs the shipped per-position mixture (`encodePlannedMixture`,
+    /// four dispatches, whole-set arena) at per-VISIT commit granularity, so the
+    /// commit overhead is identical in every arm and cancels out of the slope.
+    /// The absolute is therefore the serialized mixture leg and not a production
+    /// position -- production overlaps it with the next visit's dense work.
+    ///
+    /// Opt-in behind `/tmp/dynamoe_inkling2_mixture_union` (~1 min at `-O`).
+    func testWhatTheMixturesExpertUnionIsWorthAtARealChunk() throws {
+        guard FileManager.default.fileExists(
+            atPath: "/tmp/dynamoe_inkling2_mixture_union"
+        ) else {
+            throw XCTSkip("enable /tmp/dynamoe_inkling2_mixture_union")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let prompt = try Inkling2Prompt().render(
+            turns: [
+                .system("You are a helpful assistant."),
+                .user([.text("Name the capital of France, then the capital of Japan.")])
+            ],
+            effort: 0, tools: []
+        )
+        let promptIds = try tokenizer.encode(text: prompt).map { Int($0) }
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let (device, library, queue) = try environment()
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let forward = try Inkling2CPUForward(config: config, weights: source)
+        let weights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(
+                original: rawSummary, segmented: summary
+            )
+        )
+        let metal = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: weights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: 2_048
+        )
+        let line = try inkling2InstallExpertArenas(
+            executor: metal, weights: weights, summary: summary, snapshot: snapshot,
+            config: config, catalog: catalog, positions: 2_048
+        )
+        XCTAssertFalse(line.contains("no arena"), line)
+        defer { metal.removeExpertArena() }
+        forward.positionsRunner = { embeddings, blockPositions, wants in
+            try metal.runPositions(
+                embeddings: embeddings, positions: blockPositions,
+                workspace: workspace, storage: .float32, wantsOutput: wants
+            )
+        }
+        forward.headRunner = {
+            try metal.headLogits(hidden: $0, workspace: workspace)
+        }
+        let topK = config.numExpertsPerToken
+        let hiddenWidth = config.hiddenSize
+        let positions = Inkling2ChunkScratch.slots
+        let reads = positions * topK
+
+        // 1. One eight-position chunk through the SHIPPED driver, capturing the
+        //    routing that path never shows the host.
+        var stream = promptIds
+        while stream.count < positions * 2 { stream.append(contentsOf: promptIds) }
+        let ids = Array(stream.prefix(positions))
+        let previous = Inkling2MetalForward.batchesPrefillProjections
+        Inkling2MetalForward.batchesPrefillProjections = true
+        metal.recordsChunkRouting = true
+        defer {
+            Inkling2MetalForward.batchesPrefillProjections = previous
+            metal.recordsChunkRouting = false
+        }
+        _ = try forward.forwardPrefill(tokenIds: ids, startingAt: 0)
+        let captured = metal.chunkRouting
+        let visits = forward.plan.sorted { $0.cacheSlot < $1.cacheSlot }
+        XCTAssertEqual(
+            captured.count, visits.count,
+            "every visit's routing has to be captured, or the natural arm is partial"
+        )
+        var distinctPerVisit: [Int] = []
+        for visit in visits {
+            guard let selection = captured[visit.cacheSlot] else { continue }
+            XCTAssertEqual(selection.count, positions, "one selection per position")
+            XCTAssertEqual(selection[0].count, topK, "one selection per route")
+            distinctPerVisit.append(Set(selection.flatMap { $0 }).count)
+        }
+        XCTAssertEqual(distinctPerVisit.count, visits.count)
+        let distinctMean = Double(distinctPerVisit.reduce(0, +))
+            / Double(distinctPerVisit.count)
+
+        // 2. The arms: eight synthetic distinct counts and the real routing, all
+        //    with the same 64 reads per visit.
+        let workspaces = [workspace]
+            + (try metal.chunkPartners(count: positions - 1, storage: .float32))
+                .map(\.workspace)
+        XCTAssertEqual(workspaces.count, positions)
+        for (slot, row) in workspaces.enumerated() {
+            let values = row.attentionInput.contents()
+                .bindMemory(to: Float.self, capacity: hiddenWidth)
+            for index in 0..<hiddenWidth {
+                values[index] = Float((index + slot) % 7) * 0.01
+            }
+        }
+
+        func write(_ selection: (Int) -> Int) {
+            for (slot, row) in workspaces.enumerated() {
+                let indices = row.routeIndices.contents()
+                    .bindMemory(to: UInt32.self, capacity: topK)
+                let routeWeights = row.routeWeights.contents()
+                    .bindMemory(to: Float.self, capacity: topK)
+                for route in 0..<topK {
+                    indices[route] = UInt32(selection(slot * topK + route))
+                    routeWeights[route] = 1 / Float(topK)
+                }
+            }
+        }
+
+        func timeArm() throws -> Double {
+            let began = DispatchTime.now().uptimeNanoseconds
+            for visit in visits {
+                guard let resolved = try metal.mixtureTable(layer: visit.physicalLayer) else {
+                    throw Inkling2ForwardError.unsupported(
+                        "no whole-set arena for layer \(visit.physicalLayer)"
+                    )
+                }
+                guard let command = queue.makeCommandBuffer(),
+                      let encoder = command.makeComputeCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("could not make a command buffer")
+                }
+                let arena = metal.scalarArena()
+                let state = forward.states[visit.cacheSlot]
+                for row in workspaces {
+                    _ = try metal.encodePlannedMixture(
+                        encoder: encoder, layer: visit.physicalLayer, state: state,
+                        installed: resolved.installed, table: resolved.buffer,
+                        addsFoldedResidual: true, workspace: row, arena: arena
+                    )
+                }
+                encoder.endEncoding()
+                command.commit()
+                command.waitUntilCompleted()
+                if let error = command.error { throw error }
+                arena.clear()
+            }
+            let ended = DispatchTime.now().uptimeNanoseconds
+            return Double(ended - began) / 1e9
+        }
+
+        /// The natural arm's routing is a different selection per visit, so its
+        /// write has to sit inside the visit loop -- which `timeArm` cannot do
+        /// because its write happens once. The commit granularity is identical,
+        /// so the two are comparable.
+        func timeNatural() throws -> Double {
+            let began = DispatchTime.now().uptimeNanoseconds
+            for visit in visits {
+                guard let selection = captured[visit.cacheSlot],
+                      let resolved = try metal.mixtureTable(layer: visit.physicalLayer) else {
+                    throw Inkling2ForwardError.unsupported(
+                        "no whole-set arena for layer \(visit.physicalLayer)"
+                    )
+                }
+                write { selection[$0 / topK][$0 % topK] }
+                guard let command = queue.makeCommandBuffer(),
+                      let encoder = command.makeComputeCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("could not make a command buffer")
+                }
+                let arena = metal.scalarArena()
+                let state = forward.states[visit.cacheSlot]
+                for row in workspaces {
+                    _ = try metal.encodePlannedMixture(
+                        encoder: encoder, layer: visit.physicalLayer, state: state,
+                        installed: resolved.installed, table: resolved.buffer,
+                        addsFoldedResidual: true, workspace: row, arena: arena
+                    )
+                }
+                encoder.endEncoding()
+                command.commit()
+                command.waitUntilCompleted()
+                if let error = command.error { throw error }
+                arena.clear()
+            }
+            let ended = DispatchTime.now().uptimeNanoseconds
+            return Double(ended - began) / 1e9
+        }
+
+        let distinctValues = [8, 16, 24, 32, 40, 48, 56, 64]
+        var sweep: [Int: [Double]] = [:]
+        var natural: [Double] = []
+        var noDecode: [Double] = []
+        var noLoad: [Double] = []
+
+        // The two ablations run on the same 64-distinct routing as the last
+        // sweep arm, so they are comparable to it cell for cell. Their OUTPUT is
+        // not the model's -- one reads a bit pattern where the E2M1 value was,
+        // the other does not read the weight at all -- so only a timing arm may
+        // use them.
+        func timeAblation(_ name: String) throws -> Double {
+            Inkling2ExpertRowDispatch.plannedRoutesKernelOverride = name
+            defer { Inkling2ExpertRowDispatch.plannedRoutesKernelOverride = nil }
+            return try timeArm()
+        }
+
+        // One discarded warm-up round, then three measured rounds with the arm
+        // order reversed on alternate rounds, so neither end of the sweep always
+        // pays the cold page cache (`#53`'s rule, the same one).
+        for round in 0...3 {
+            var order = Array(0..<distinctValues.count)
+            if round % 2 == 1 { order.reverse() }
+            for arm in order {
+                let distinct = distinctValues[arm]
+                write { ($0 * 17) % distinct }
+                let seconds = try timeArm()
+                if round > 0 { sweep[distinct, default: []].append(seconds) }
+            }
+            let seconds = try timeNatural()
+            if round > 0 { natural.append(seconds) }
+            write { ($0 * 17) % 64 }
+            let withoutDecode = try timeAblation(
+                Inkling2ExpertRowDispatch.noDecodePlannedRoutesKernelName
+            )
+            let withoutLoad = try timeAblation(
+                Inkling2ExpertRowDispatch.noLoadPlannedRoutesKernelName
+            )
+            if round > 0 {
+                noDecode.append(withoutDecode)
+                noLoad.append(withoutLoad)
+            }
+        }
+
+        func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            return sorted[sorted.count / 2]
+        }
+        let perVisit = { (seconds: Double) -> Double in
+            seconds * 1000 / Double(visits.count)
+        }
+        var points: [(distinct: Double, ms: Double)] = []
+        print("\u{1F50E} [inkling2 union] \(positions) positions, \(reads) reads a visit, "
+            + "\(visits.count) visits; natural routing is "
+            + String(format: "%.1f", distinctMean)
+            + " distinct (min \(distinctPerVisit.min() ?? 0), max \(distinctPerVisit.max() ?? 0))")
+        for distinct in distinctValues {
+            let ms = perVisit(median(sweep[distinct] ?? [0]))
+            points.append((Double(distinct), ms))
+            print("\u{1F50E} [inkling2 union] distinct \(distinct): "
+                + String(format: "%.3f ms a visit", ms))
+        }
+        let naturalMs = perVisit(median(natural))
+        let unsharedMs = perVisit(median(sweep[64] ?? [0]))
+        print("\u{1F50E} [inkling2 union] natural: "
+            + String(format: "%.3f ms a visit", naturalMs))
+
+        // The least-squares slope IS the marginal cost of one distinct expert
+        // read at this cache state.
+        let meanDistinct = points.map(\.distinct).reduce(0, +) / Double(points.count)
+        let meanMs = points.map(\.ms).reduce(0, +) / Double(points.count)
+        var covariance = 0.0
+        var variance = 0.0
+        for point in points {
+            covariance += (point.distinct - meanDistinct) * (point.ms - meanMs)
+            variance += (point.distinct - meanDistinct) * (point.distinct - meanDistinct)
+        }
+        let slope = covariance / variance
+        let intercept = meanMs - slope * meanDistinct
+        let saving = (Double(reads) - distinctMean) * slope
+        let modelled = intercept + slope * distinctMean
+        print("\u{1F50E} [inkling2 union] slope "
+            + String(format: "%.4f ms a distinct expert, intercept %.3f ms", slope, intercept))
+        print("\u{1F50E} [inkling2 union] perfect sharing is worth "
+            + String(format: "%.3f ms of a %.3f ms visit (%.1f%%), %.2f ms a position",
+                     saving, naturalMs, 100 * saving / max(naturalMs, 1e-9),
+                     saving * 48))
+        // The model the price rests on: a duplicate read has to cost what a
+        // distinct one does. If the natural arm sits near what the sweep
+        // predicts at its OWN distinct count instead of near the unshared arm,
+        // the duplicates were cache hits and the build is worth nothing.
+        print("\u{1F50E} [inkling2 union] the model: natural "
+            + String(format: "%.3f, modelled at its own count %.3f, unshared %.3f -- "
+                + "%.0f%% of the duplicate cost is real",
+                naturalMs, modelled, unsharedMs,
+                100 * (naturalMs - modelled) / max(unsharedMs - modelled, 1e-9)))
+        // What the leg IS bound by, from the two ablations at the same 64-distinct
+        // routing: the E2M1 decode, the weight load, and the rest.
+        let noDecodeMs = perVisit(median(noDecode))
+        let noLoadMs = perVisit(median(noLoad))
+        print("\u{1F50E} [inkling2 union] the ablations: shipped "
+            + String(format: "%.3f, decode removed %.3f, weight load removed %.3f "
+                + "-- decode %.0f%%, weight load %.0f%%, the rest %.0f%% of the leg",
+                unsharedMs, noDecodeMs, noLoadMs,
+                100 * (unsharedMs - noDecodeMs) / max(unsharedMs, 1e-9),
+                100 * (noDecodeMs - noLoadMs) / max(unsharedMs, 1e-9),
+                100 * noLoadMs / max(unsharedMs, 1e-9)))
+        XCTAssertLessThan(
+            abs(slope), 0.01,
+            "the leg has to be FLAT in the distinct count for the union to be void"
+        )
+        XCTAssertLessThan(
+            noLoadMs, unsharedMs,
+            "the ablations have to be dispatched, or the override seam did not take"
+        )
+        withExtendedLifetime(engine) {}
+    }
+
     /// What a prefill chunk pays for the logits it does not return, and which
     /// visit order is cheaper at a chunk.
     ///

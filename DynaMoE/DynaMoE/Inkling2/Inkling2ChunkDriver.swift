@@ -33,8 +33,12 @@
 //     mixture.
 //
 //  The per-position stages between them stay per position, which is why the
-//  mixture's own union (slice 64's 7.9% bound, needing a route-slot axis on
-//  three fused kernels) is a separate build.
+//  mixture's own union was left as a separate build -- and slice 70 then priced
+//  it and REFUSED it: at a real chunk the routing shares far more than slice 64
+//  assumed (27.0 distinct of 64 reads, not 51.6), but the mixture leg is flat in
+//  the distinct count (a 0.0002 ms slope from 8 to 64) because 41% of it is the
+//  E2M1 decode and 0% is the expert weight load, so reading each distinct expert
+//  once is worth 0.8%. The decode is the lever, not the union.
 //
 //  ## The history push is the reason this is a dispatch and not a blit
 //
@@ -925,6 +929,13 @@ extension Inkling2MetalForward {
                     try closeSegment()
                     chunkVisitOutputs[visitIndex] =
                         readBack(workspaces[0].hidden, count: hiddenWidth)
+                    try openSegment()
+                }
+                if recordsChunkRouting {
+                    try closeSegment()
+                    chunkRouting[visitIndex] = (0..<count).map {
+                        readBackIndices(workspaces[$0].routeIndices, count: topK)
+                    }
                     try openSegment()
                 }
             }

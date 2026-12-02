@@ -1737,6 +1737,9 @@ nonisolated public final class Inkling2MetalForward {
         Inkling2ExpertRowDispatch.roundedKernelName,
         Inkling2ExpertRowDispatch.roundedPlanKernelName,
         Inkling2ExpertRowDispatch.roundedPlannedRoutesKernelName,
+        // Slice 70's decode ablations, for the mixture-union price probe only.
+        Inkling2ExpertRowDispatch.noDecodePlannedRoutesKernelName,
+        Inkling2ExpertRowDispatch.noLoadPlannedRoutesKernelName,
         "inkling_route_plan_f32",
         "inkling_weighted_accumulate_plan_f32",
         "inkling_weighted_accumulate_plan_routes_f32",
@@ -6037,6 +6040,12 @@ nonisolated public final class Inkling2MetalForward {
     /// production -- it costs a commit a visit.
     public var recordsChunkVisitOutputs = false
     public var chunkVisitOutputs: [Int: [Float]] = [:]
+    /// A price probe: read every position's routing back after each visit, which
+    /// is the one fact the host never holds on this path (a whole-set arena
+    /// needs no selection to address a slot). Off in production -- it costs a
+    /// commit a visit.
+    public var recordsChunkRouting = false
+    public var chunkRouting: [Int: [[Int]]] = [:]
 
     /// A prefill's second workspace. Built without the KV staging mirror for
     /// the reason `Inkling2DeviceWorkspace.includesKVStaging` gives: a block

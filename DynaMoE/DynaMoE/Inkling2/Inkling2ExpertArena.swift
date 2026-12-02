@@ -595,6 +595,13 @@ nonisolated public enum Inkling2ExpertRowDispatch {
     public static let roundedKernelName = "inkling_expert_row_group1_f32"
     public static let roundedPlanKernelName = "inkling_expert_row_group1_plan_f32"
     public static let roundedPlannedRoutesKernelName = "inkling_expert_row_group1_plan_routes_f32"
+    /// Slice 70's price arms: the same body with the E2M1 decode removed, and
+    /// with the weight load removed as well. Built so the probe can time them;
+    /// nothing in the graph dispatches either.
+    public static let noDecodePlannedRoutesKernelName
+        = "inkling_expert_row_nodecode_plan_routes_f32"
+    public static let noLoadPlannedRoutesKernelName
+        = "inkling_expert_row_noload_plan_routes_f32"
     public static let threadgroup = 32
     /// Output rows one threadgroup projects. More than 1 is the priced shape
     /// that lost; it stays available so the table can be re-measured.
@@ -619,8 +626,15 @@ nonisolated public enum Inkling2ExpertRowDispatch {
     public static var resolvedPlanKernelName: String {
         variant == .rounded ? roundedPlanKernelName : planKernelName
     }
+    /// Slice 70's price seam: the fused route form's kernel, overridden so a
+    /// probe can time the SAME four dispatches with the E2M1 decode removed
+    /// (`inkling_expert_row_nodecode_plan_routes_f32`) and with the weight load
+    /// removed as well (`..._noload_...`). Nil in production, and the two
+    /// ablations' OUTPUT is not the model's, so only a timing arm may use them.
+    nonisolated(unsafe) public static var plannedRoutesKernelOverride: String?
     public static var resolvedPlannedRoutesKernelName: String {
-        variant == .rounded ? roundedPlannedRoutesKernelName : plannedRoutesKernelName
+        if let plannedRoutesKernelOverride { return plannedRoutesKernelOverride }
+        return variant == .rounded ? roundedPlannedRoutesKernelName : plannedRoutesKernelName
     }
     /// The group-family kernel of a given width. Width 1 is production; the
     /// wider forms are slice 37's measured losers and keep the rounded rule they
