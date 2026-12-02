@@ -3347,6 +3347,171 @@ nonisolated public final class Inkling2MetalForward {
             }
         }
 
+        // Slice 76's price probe for the attention HALF. The fold puts the
+        // three Q/K/V projections, both input convolutions, the two
+        // attention-state projections, the attention kernel, the gate multiply
+        // and the grouped output in ONE command buffer, so `attentionFront`
+        // books no device window on the shipped path and `attentionTail`'s
+        // window holds all of them at once -- no stage cut can see a piece
+        // inside it. A SLOPE can: each repetition re-runs the identical
+        // dispatches on the values the graph has already consumed, so nothing
+        // downstream reads a repeated result, and the probe asserts bit-identical
+        // logits rather than assuming them.
+        //
+        // Every piece except the gate multiply writes a buffer nothing reads
+        // again (the projections' `query`/`key`/`value` are re-written with the
+        // same bytes; `convolvedKey`, `relativeStates`, `sinkLogits`,
+        // `attentionOutput` and `projectionOutput` likewise, all of them already
+        // consumed inside this buffer). The gate multiply is the one in-place
+        // row, so its repetition writes scratch.
+        //
+        // This runs AFTER the folded mixture, so the visit's own output
+        // (`workspace.hidden`) is never touched -- which is why the
+        // post-attention convolution is NOT in the mask: it writes `hidden`, and
+        // repeating it would overwrite the answer the mixture just folded in.
+        let halfRepeats = repeatsVisitHalfRegion
+        if halfRepeats > 0 {
+            let mask = repeatsVisitHalfRegionMask
+            let repeatsProjections = mask & 1 != 0
+            let repeatsConvolutions = mask & 2 != 0
+            let repeatsNorms = mask & 4 != 0
+            let repeatsState = mask & 8 != 0
+            let repeatsAttention = mask & 16 != 0
+            let repeatsOutput = mask & 32 != 0
+            let repeatsFloor = mask & 64 != 0
+            let scratch = try visitHalfRepeatBuffers()
+            let kvWidth = kvHeads * headDim
+            let projectionRows = heads * headDim
+            // The convolution's dynamic taps are the same expression the real
+            // call used: a folded visit projects them from the device's copy of
+            // the normed input rather than from a host array it does not have.
+            let hasDeviceInput = deviceSource != nil || messageGates != nil
+            for _ in 0..<halfRepeats {
+                if repeatsProjections {
+                    try gemm(
+                        encoder: tailEncoder, role: .attnWqDu, layer: layer,
+                        input: queryInputBuffer, inputOffset: 0,
+                        output: workspace.query, outputOffset: 0,
+                        rows: projectionRows, columns: hidden, arena: tailArena
+                    )
+                    try gemm(
+                        encoder: tailEncoder, role: .attnWkDv, layer: layer,
+                        input: keyInputBuffer, inputOffset: 0,
+                        output: workspace.key, outputOffset: 0,
+                        rows: kvWidth, columns: hidden, arena: tailArena
+                    )
+                    try gemm(
+                        encoder: tailEncoder, role: .attnWvDv, layer: layer,
+                        input: valueInputBuffer, inputOffset: 0,
+                        output: workspace.value, outputOffset: 0,
+                        rows: kvWidth, columns: hidden, arena: tailArena
+                    )
+                }
+                if repeatsConvolutions {
+                    try convolve(
+                        encoder: tailEncoder, state: state, index: 0,
+                        values: workspace.key, valuesCount: kvWidth,
+                        dynamicInput: hasDeviceInput ? [] : keyInput,
+                        layer: layer, isFull: isFull, headDim: headDim,
+                        output: workspace.convolvedKey,
+                        dynamicInputBuffer: hasDeviceInput ? keyInputBuffer : nil,
+                        dynamicTapsBuffer: hasDeviceInput ? workspace.convTaps : nil,
+                        dynamicInputWidth: hidden,
+                        deviceHistory: deviceHistories?[safe: 0],
+                        arena: tailArena
+                    )
+                    try convolve(
+                        encoder: tailEncoder, state: state, index: 1,
+                        values: workspace.value, valuesCount: kvWidth,
+                        dynamicInput: hasDeviceInput ? [] : valueInput,
+                        layer: layer, isFull: isFull, headDim: headDim,
+                        output: workspace.convolvedValue,
+                        dynamicInputBuffer: hasDeviceInput ? valueInputBuffer : nil,
+                        dynamicTapsBuffer: hasDeviceInput ? workspace.convTaps : nil,
+                        dynamicInputWidth: hidden,
+                        deviceHistory: deviceHistories?[safe: 1],
+                        arena: tailArena
+                    )
+                }
+                if repeatsNorms {
+                    try l2Clip(
+                        encoder: tailEncoder, vector: workspace.query, vectorOffset: 0,
+                        scale: qScale.buffer, scaleOffset: Int(qScale.offset),
+                        headDim: headDim, heads: heads,
+                        threshold: config.qkL2ClipThreshold, tau: tau, arena: tailArena
+                    )
+                    try l2ClipPlain(
+                        encoder: tailEncoder, vector: workspace.convolvedKey,
+                        headDim: headDim, heads: kvHeads,
+                        threshold: config.qkL2ClipThreshold, arena: tailArena
+                    )
+                    try headNorm(
+                        encoder: tailEncoder, vector: workspace.convolvedValue,
+                        headDim: headDim, heads: kvHeads, arena: tailArena
+                    )
+                }
+                if repeatsState {
+                    try gemm(
+                        encoder: tailEncoder, role: .attnWrDu, layer: layer,
+                        input: queryInputBuffer, inputOffset: 0,
+                        output: workspace.relativeStates, outputOffset: 0,
+                        rows: heads * config.dRel, columns: hidden, arena: tailArena
+                    )
+                    let rScale = try weights.tensor(.attnRelL2ClipScale, layer: layer)
+                    try l2Clip(
+                        encoder: tailEncoder, vector: workspace.relativeStates, vectorOffset: 0,
+                        scale: rScale.buffer, scaleOffset: Int(rScale.offset),
+                        headDim: config.dRel, heads: heads,
+                        threshold: config.relL2ClipThreshold, tau: tau, arena: tailArena
+                    )
+                    try gemm(
+                        encoder: tailEncoder, role: .attnSinkProj, layer: layer,
+                        input: queryInputBuffer, inputOffset: 0,
+                        output: workspace.sinkLogits, outputOffset: 0,
+                        rows: heads, columns: hidden, arena: tailArena
+                    )
+                }
+                if repeatsAttention {
+                    try attention(
+                        encoder: tailEncoder, workspace: workspace, state: state,
+                        rows: rows, ring: attentionRing, ringMapping: ringMapping,
+                        position: position, relative: relativeBuffer,
+                        bank: bankBuffer, sink: sinkBuffer,
+                        output: workspace.attentionOutput, arena: tailArena
+                    )
+                }
+                if repeatsOutput {
+                    try gemm(
+                        encoder: tailEncoder, role: .attnGate, layer: layer,
+                        input: queryInputBuffer, inputOffset: 0,
+                        output: workspace.gate, outputOffset: 0,
+                        rows: projectionRows, columns: hidden, arena: tailArena
+                    )
+                    try gateMultiply(
+                        encoder: tailEncoder, output: scratch, gate: workspace.gate,
+                        count: projectionRows, arena: tailArena
+                    )
+                    try gemm(
+                        encoder: tailEncoder, role: .attnWoUd, layer: layer,
+                        input: workspace.attentionOutput, inputOffset: 0,
+                        output: workspace.projectionOutput, outputOffset: 0,
+                        rows: hidden, columns: projectionRows, arena: tailArena
+                    )
+                }
+                if repeatsFloor {
+                    // Twelve DEPENDENT trivial dispatches, the same unit slice
+                    // 74's chunk price and slice 75's gate floor both used, so
+                    // the three floors are one measurement taken three times.
+                    for _ in 0..<12 {
+                        try vectorAdd(
+                            encoder: tailEncoder, a: scratch, b: scratch,
+                            output: scratch, count: hidden, arena: tailArena
+                        )
+                    }
+                }
+            }
+        }
+
         // Slice 55's measurement seam: K trivial dispatches in this visit's own
         // buffer, between the last real dispatch and the close. `gate` is
         // scratch the gate multiply already consumed, so writing four of its
@@ -6352,6 +6517,57 @@ nonisolated public final class Inkling2MetalForward {
     /// production.
     public var repeatsVisitGateRegion = 0
     public var repeatsVisitGateRegionMask = 0
+
+    /// The attention half's own repetition probe (slice 76): `K` extra copies of
+    /// a PIECE of `attentionHalf`, re-encoded at the end of the visit's single
+    /// command buffer.
+    ///
+    /// Same instrument as `repeatsVisitGateRegion`, for the rest of the half.
+    /// The fold that makes the gates unbucketable puts every other piece of the
+    /// attention half in the same position: `attentionFront` bills NO device time
+    /// and `attentionTail`'s window holds the three Q/K/V projections, both input
+    /// convolutions, the relative-states and sink projections, the attention
+    /// kernel, the gate multiply and the grouped output together. A window cannot
+    /// be booked for a region inside a buffer, so the reading is a slope.
+    ///
+    /// `repeatsVisitHalfRegionMask` selects the piece: bit 0 the three Q/K/V
+    /// projections (three dispatches a visit), bit 1 the two input convolutions
+    /// (two, plus one dynamic-tap projection each on a full layer), bit 2 the
+    /// three elementwise norms (`l2Clip` on the query, `l2ClipPlain` on the
+    /// convolved key, `headNorm` on the convolved value), bit 3 the
+    /// relative-states projection, its clip and the sink projection, bit 4 the
+    /// attention kernel's split and combine, bit 5 the output gate's projection,
+    /// the gate multiply (into scratch) and the grouped output projection, bit 6
+    /// a launch-floor calibration of twelve dependent trivial dispatches. The
+    /// post-attention convolution is deliberately absent: it writes
+    /// `workspace.hidden`, and a repetition after the folded mixture would
+    /// overwrite the visit's own answer. Off in production.
+    public var repeatsVisitHalfRegion = 0
+    public var repeatsVisitHalfRegionMask = 0
+
+    /// The one buffer the half probe writes into: wide enough for the widest
+    /// gate multiply the checkpoint runs. Zeroed when it is made, because the
+    /// floor arm doubles `hidden` values of it and a buffer of whatever Metal
+    /// left behind could double denormals.
+    private var visitHalfRepeatScratch: MTLBuffer?
+
+    func visitHalfRepeatBuffers() throws -> MTLBuffer {
+        if let existing = visitHalfRepeatScratch { return existing }
+        let widest = max(
+            config.numAttentionHeads * config.headDim,
+            config.swaNumAttentionHeads * config.swaHeadDim
+        )
+        guard let buffer = device.makeBuffer(
+            length: widest * MemoryLayout<Float>.stride, options: .storageModeShared
+        ) else {
+            throw Inkling2ForwardError.unsupported(
+                "could not make the \(widest)-wide attention-half repeat scratch"
+            )
+        }
+        buffer.contents().initializeMemory(as: Float.self, repeating: 0, count: widest)
+        visitHalfRepeatScratch = buffer
+        return buffer
+    }
 
     /// The three buffers the repeat probe writes into: one rank-wide vector and
     /// two width-wide rows, so a repetition can run the identical dispatches

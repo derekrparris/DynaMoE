@@ -44,7 +44,7 @@ have now been PRICED IN PLACE and then batched rather than assumed: the relative
 -- the opposite of what slice 69's judgement claimed -- so both now run as block-level projections and
 a prefill position goes **15.31 -> 14.29 ms (1.072x, TTFT 15.3 -> 14.3 s per 1,000 prompt tokens,
 6.7%)**, with the answer gate at **1.370e-06 over 32 positions and 0 greedy tokens moved** and the
-published visit parity unchanged to the digit at 2.2516988e-06 / 2.0398954e-06, and the decode side of that same rail has now been PRICED rather than inferred: the controller gates ride the attention half's own front buffer, so `attentionFront` books no device window on the shipped path and no bucket can hold them -- the slope over a repetition had to price them, and it says **1.512-1.525 ms of a 25.65 ms decoded position (5.9% of it, 6.2% of the 12-position walk it was measured on)**, not the fifth the chunk's 20.5% implied, with the rank-wide projection **0.722-0.764 ms (2.8-3.0%, 10.03-10.61 us a dispatch)** and the apply-plus-norm **0.757-0.783 (3.0-3.1%, 5.26-5.43)** summing to the whole within 1.4% and 0.240 ms of it the dependent launch floor at 1.11 us a dispatch, and the gate's 81 MB a position reading at **56 GB/s** against the 300-400 a coalesced GEMV measures -- so a perfect gate would still be ~0.44 ms, i.e. the whole lever is bounded above at 4.2% and it is NOT the next slice; the gates run on only 24 of the position's 48 visits (the message-building passes), the walk issues **1,938 dispatches a position** of which they are 216 (11.1%), and every arm reproduced the control's 201,024 logits exactly
+published visit parity unchanged to the digit at 2.2516988e-06 / 2.0398954e-06, and the decode side of that same rail has now been PRICED rather than inferred: the controller gates ride the attention half's own front buffer, so `attentionFront` books no device window on the shipped path and no bucket can hold them -- the slope over a repetition had to price them, and it says **1.512-1.525 ms of a 25.65 ms decoded position (5.9% of it, 6.2% of the 12-position walk it was measured on)**, not the fifth the chunk's 20.5% implied, with the rank-wide projection **0.722-0.764 ms (2.8-3.0%, 10.03-10.61 us a dispatch)** and the apply-plus-norm **0.757-0.783 (3.0-3.1%, 5.26-5.43)** summing to the whole within 1.4% and 0.240 ms of it the dependent launch floor at 1.11 us a dispatch, and the gate's 81 MB a position reading at **56 GB/s** against the 300-400 a coalesced GEMV measures -- so a perfect gate would still be ~0.44 ms, i.e. the whole lever is bounded above at 4.2% and it is NOT the next slice; the gates run on only 24 of the position's 48 visits (the message-building passes), the walk issues **1,938 dispatches a position** of which they are 216 (11.1%), and every arm reproduced the control's 201,024 logits exactly, and the REST of that half has now been priced the same way: six pieces on a repeat-slope mask say **5.204-5.269 ms warm and 6.793-7.039 ms cold of a 25.65 ms decoded position (20.3-20.5% / 26.5-27.4%)**, and **6.72-6.79 ms warm / 8.31-8.56 cold (26.2-33.4%)** with the gates -- the three Q/K/V projections **1.815-1.828 / 2.534-2.541 ms** and the output gate plus grouped output **1.950-1.965 / 2.640-2.655**, i.e. 3.77-5.20 ms of the 6.72-8.56 is TWO weight reads of **1080 and 1296 MB a position at 429-471 GB/s cold (624-697 warm)**, at or above the 300-400 this machine's coalesced GEMVs measure and above the DeepSeek sibling's 352, so the only lever there is fewer BYTES and the projections are already FP8 where `affords` allows; the other four -- the attention kernel, the relative/sink pair, the two input convolutions and the three elementwise norms -- are **1.41-1.86 ms (5.5-7.3%) over 496 dispatches, of which 0.64-0.68 is the dependent launch floor at 1.10-1.17 us a dispatch**; and the kernel is the one piece that GROWS, so it was priced again on a seeded 1,024-row ring: **0.0496-0.0497 ms a visit against 0.0103-0.0106 at twelve rows (4.7-4.8x, 2.38 vs 0.50 ms a position)**, reproducible to 0.2% across two processes on the visit's DEVICE window after a wall-clock first cut read 0.036-0.126 (a 3.5x spread, withdrawn), which lifts the attention half to **7.08-8.79 ms (27.6-34.3%)** before the gates and **8.59-10.31 (33.5-40.2%)** with them -- and 8.59-10.31 plus the mixture's 10.8 already spends 75-82% of the 25.65 ms budget before the MLP front (2.8), the head (1.77) and the final norm, which is how this slice found that the 25.65 ms fixed point is a SHALLOW-context figure and a real decode at a full ring has to be re-budgeted before any percentage against it is trusted; every arm reproduced the control's 201,024 logits exactly
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
 **Local snapshot:** `~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195`  
@@ -3029,6 +3029,114 @@ split has never been taken at the published geometry with the gates REMOVED from
 the 1.525 ms now makes possible: subtract it and the attention half's remaining composition -- the
 three projections, the two convolutions, the attention kernel, the output gate, the grouped output
 projection -- is the last unnamed object in a decoded position.
+
+### Slice 76: the rest of a decoded position's attention half, priced and CLOSED (26-33%, every piece at a ceiling)
+
+**The route, and the premise it was asked to check.** `decide.py`, asked on slice 75's shape, chose
+`walk_attention_half_bucket` **0.9881 @ 0.9857** against `batched_gate_apply` 0.0004,
+`phase7_tiled_prefill_attention` 0.0079, `registry_cleanup` 0.0020, `phase6_activation_quant` 0.0011 and
+`phase9_docs` 0.0004, with "should the next slice be a MEASUREMENT rather than a build" **YES at 0.9966**
+and "is a region inside the walk's folded attention buffer priceable by a repeat-slope instrument at
+all" **YES at 0.9994**. Two answers were honest mid-bands and were treated as such: "is a decode lever
+left" **0.5624** (not decisive either way), and "how large is the remaining attention half" scored
+**1.398 @ 0.479** -- the 5-15% band, at a confidence low enough that the slice existed to replace the
+guess. It did: the half is 26-33%.
+
+The premise it inherited was slice 75's own closing sentence ("the walk's attentionFront/attentionTail
+split has never been taken at the published geometry with the gates removed"), and the first job was to
+check it rather than trust it. It was PART right. Slice 53's ablation table had priced six tail pieces at
+a fabricated 1,024-row state, and slice 63's cut had priced the whole window at four positions, and
+slice 53's Q/K/V projections were an ISOLATED cold measurement over eight layers -- so nothing was
+missing, but nothing had been priced IN PLACE at a real visit's cache state either, and four things had
+never been priced at all: the two INPUT convolutions, the three elementwise norms, and the
+relative-states and sink projections.
+
+**The instrument.** `repeatsVisitHalfRegion` / `repeatsVisitHalfRegionMask` extend slice 75's slope to
+the rest of the half: bit 0 the three Q/K/V projections (three dispatches a visit), bit 1 the two input
+convolutions (two, plus one dynamic-tap projection each on a full layer), bit 2 the query clip, the
+convolved key's clip and the value head norm, bit 3 the relative projection, its clip and the sink
+projection, bit 4 the attention kernel's split and combine, bit 5 the output gate, its multiply and the
+grouped output, bit 6 twelve DEPENDENT trivial dispatches as the launch floor. The repetitions run at the
+END of the visit's single command buffer, so every piece re-writes a buffer the graph has already
+consumed -- the projections re-write `query`/`key`/`value` with the same bytes, and the one in-place row
+(the gate multiply) writes scratch instead. The post-attention convolution is deliberately NOT in the
+mask, and the reason is a defect it would have been: it writes `workspace.hidden`, and a repetition after
+the folded mixture would overwrite the visit's own answer.
+
+That the repeats are inert is asserted, not assumed: **every arm reproduced the control's 201,024 logits
+exactly**. The census is the other half of the proof, and it is derived from `config.makeVisitPlan()`
+rather than from memory (slice 75's first cut hardcoded 48 visits and the census refused it): the shipped
+walk issues **1,938 dispatches a position over 48 visits, 8 of them full-attention**, and one extra unit
+is exactly 144 projections, 112 convolutions (2 x 48 + 2 x 8 full), 144 norms, 144 attention-state, 96
+attention (2 a visit), 144 output and 576 floor dispatches.
+
+**The price, two processes.** Warm slope / cold first-pass, ms a position of a 25.65 ms decode:
+
+| piece | warm | cold | of 25.65 (cold) | dispatches | us a dispatch (warm) |
+|---|---|---|---|---|---|
+| the three Q/K/V projections | 1.815-1.828 | 2.534-2.541 | 9.9% | 144 | 12.61-12.70 |
+| output gate + multiply + grouped output | 1.950-1.965 | 2.640-2.655 | 10.3-10.4% | 144 | 13.54-13.65 |
+| the attention kernel (12 rows) | 0.506-0.508 | 0.578-0.614 | 2.3-2.4% | 96 | 5.27-5.29 |
+| relative + clip + sink projection | 0.414-0.435 | 0.511-0.544 | 2.0-2.1% | 144 | 2.88-3.02 |
+| the two input convolutions | 0.282-0.310 | 0.354-0.367 | 1.4% | 112 | 2.52-2.77 |
+| the three elementwise norms | 0.239-0.253 | 0.250-0.333 | 1.0-1.3% | 144 | 1.66-1.76 |
+| **six pieces** | **5.204-5.269** | **6.793-7.039** | **26.5-27.4%** | 784 | |
+| **with the gates** | **6.72-6.79** | **8.31-8.56** | **32.4-33.4%** | 1,000 | |
+| floor (twelve a visit) | 0.636-0.648 | | 2.5% | 576 | 1.10-1.12 |
+
+The warm/cold pair is not a hedge: a repetition runs at the end of the visit's buffer, AFTER the
+mixture's ~36 MB of expert traffic, so the first extra copy re-reads weights the real pass evicted and
+the second and third hit. The shipped graph pays the COLD form -- a visit reads its weights once with an
+entire visit's traffic since the last read -- so both are quoted and the cold one is the price. The gap
+is 39% on the projections and 41% on the output pair, which is large enough that quoting only the slope
+would have understated the half by 4.7 percentage points.
+
+**What closes it.** The two large pieces are 3.77-5.20 ms and they are WEIGHT traffic, and the rates say
+so: the projections read **22.50 MB a visit (1080 MB a position)** at 624 GB/s warm and **429 GB/s cold**,
+the output pair **27.00 MB (1296 MB)** at 697 and **471**. Both are at or above the 300-400 GB/s this
+port's coalesced GEMVs measure and above the DeepSeek sibling's 352 on the same machine, so there is no
+shape lever left in them -- the only lever is fewer BYTES, and `affords` already puts the projections in
+FP8 where the store carries them. The other four pieces are **1.41-1.86 ms over 496 dispatches**, of
+which **0.64-0.68 ms is the dependent launch floor** at 1.10-1.17 us a dispatch, so a perfect fusion of
+all four returns at most 0.55-0.58 ms and the rest is the arithmetic.
+
+**The one piece that grows, priced where the ring is full.** Twelve positions attend over at most twelve
+rows; the sliding ring this checkpoint reaches is 1,024, and slice 53's 0.095 ms a visit there was an
+isolated dispatch rather than an in-place marginal. The ring is SEEDED (slice 53's shape, and for its
+reason: a 1,040-position walk is minutes and thrashes the arena) and the same seam is armed on it, on the
+visit's own DEVICE window. The first cut took a difference of two single-visit WALL clocks and read
+0.036-0.126 ms a visit across four runs -- a 3.5x spread, because a 0.32 ms call is dominated by the
+commit pickup slice 48 measured at ~0.1 ms jittering -- and it was withdrawn rather than quoted. On the
+device window the same arm is **0.0496 and 0.0497 ms a visit in two processes (0.2% apart)** against
+**0.0103-0.0106 at twelve rows: 4.7-4.8x, 2.380 vs 0.50 ms a position**, with the visit's window reading
+0.1721 / 0.2291 / 0.2740 / 0.3224 ms at K = 0..3, i.e. a straight line whose intercept is the half at
+that depth. At that depth the attention half is **7.08-8.79 ms (27.6-34.3%)** before the gates and
+**8.59-10.31 (33.5-40.2%)** with them.
+
+**The finding that redirects.** 8.59-10.31 ms of attention half plus the mixture's 10.8 spends
+**75-82% of the 25.65 ms budget before the MLP front (2.8 ms), the head (1.77) and the final norm** --
+so **the 25.65 ms fixed point is a SHALLOW-context figure** (the 12-position form every probe in this
+port uses), and a real decode at a full sliding ring is a more expensive position than the budget says.
+That is arithmetic, not a measurement, and it is the thing to measure next: every stage of a decoded
+position has now been priced, so the budget itself is the only number left that is known to be wrong.
+
+**What it leaves.** (1) The position budget at a real context, which is now the largest unknown and is
+cheap to take from the seeded-ring visit this slice built: 0.175-0.180 ms of attention half a visit at
+1,024 rows is already in hand, and the mixture's rate does not depend on the context, so a deep position
+is a sum of measured terms rather than a walk. (2) The two levers this slice did NOT touch because they
+belong to other stages and were priced by slice 53: the post-attention convolution (0.021 ms a visit) and
+the MLP front (0.058). (3) Everything else is a declared non-lever: the projection and output weight
+reads are at 429-471 GB/s cold, the four small pieces are 0.64-0.68 ms of launch floor, and the gates'
+4.0-4.2% ceiling stands from slice 75.
+
+**Verified.** The chunk answer gate is unchanged at **1.370e-06 worst over 32 positions with 0 greedy
+tokens moved**; the published visit parity is **2.2516988e-06 (position 0, worst visit 42) and
+2.0398954e-06 (position 1, worst visit 45)**, identical to the digit across slices 59-75. The focused
+ten-class set is green at **147 tests, 47 skipped, 0 failures in 361.3 s** -- slice 75's 146 plus exactly
+this slice's one case, and one more skip because the new case is opt-in and its marker was removed
+before the run. Metal untouched (no shader changed). Both seams are 0 in every production path, so the
+shipped graph is byte for byte what slice 75 left; the repeat scratch allocates lazily and is zeroed.
+Markers removed afterwards, no `defaults` key written, no arm file.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
