@@ -1148,6 +1148,13 @@ public final class CompletionEngine: @unchecked Sendable {
                     )
                 }
             }
+            // A BLOCK prefill driver exists (`positionsRunner`, slice 67) and is
+            // NOT installed: with `pipelinesPrefillPositions` off -- its shipped
+            // value, because the overlap it buys is not deterministic -- the block
+            // driver is exactly the per-position loop below, so installing it
+            // would add a hop per chunk and no behavior. The seam stays on the
+            // forward for the slot-batched prefill that needs it.
+            let inklingPositionsRunner: Inkling2CPUForward.PositionsRunner? = nil
             // A host turn that follows a device one writes the device-owned
             // convolution histories back first: the loop keeps its own rotation
             // while it runs and the host's rows are a mirror it has moved past.
@@ -1223,11 +1230,13 @@ public final class CompletionEngine: @unchecked Sendable {
                 engineSelf.turnDidBegin(myGenerationId)
                 forward.visitRunner = inklingVisitRunner
                 forward.positionRunner = inklingPositionRunner
+                forward.positionsRunner = inklingPositionsRunner
                 forward.headRunner = inklingHeadRunner
                 if let executor = deviceHalfForTurn?.executor { executor.visitProfile.reset() }
                 defer {
                     forward.visitRunner = nil
                     forward.positionRunner = nil
+                    forward.positionsRunner = nil
                     forward.headRunner = nil
                     if inklingProfileRequested, let executor = deviceHalfForTurn?.executor,
                        executor.visitProfile.visits > 0 {

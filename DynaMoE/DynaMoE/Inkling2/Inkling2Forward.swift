@@ -222,6 +222,19 @@ nonisolated public final class Inkling2CPUForward {
     public typealias PositionRunner = (_ position: Int, _ embedding: [Float]) throws -> [Float]
     public var positionRunner: PositionRunner?
 
+    /// Runs a BLOCK of positions through the position loop and returns the final
+    /// NORMED hidden row of every offset `wantsLogits` accepts, keyed by BLOCK
+    /// OFFSET.
+    ///
+    /// Installed instead of `positionRunner` when the executor can keep two
+    /// positions in flight: the visit-major loop in `forwardBlockPositions` is
+    /// the seam this fills, and the order it runs is the order that loop would
+    /// run, so the two answer the same numbers.
+    public typealias PositionsRunner =
+        (_ embeddings: [[Float]], _ positions: [Int], _ wantsLogits: (Int) -> Bool)
+            throws -> [Int: [Float]]
+    public var positionsRunner: PositionsRunner?
+
     /// The unembedding's raw logits for one hidden row. The device head
     /// replaces `weights.logits` and nothing else.
     public func rawLogits(_ hidden: [Float]) throws -> [Float] {
@@ -562,6 +575,25 @@ nonisolated public final class Inkling2CPUForward {
             block.append(
                 Inkling2BlockPosition(hidden: hidden, blockStates: [], position: position)
             )
+        }
+        if let positionsRunner {
+            // A BLOCK of positions through the device position loop, two in
+            // flight: the same schedule the serial loop below runs, with its
+            // host encode overlapped instead of paid in front of every
+            // position (slice 67).
+            let embeddings = block.map(\.hidden)
+            let positions = block.map(\.position)
+            let normed = try positionsRunner(embeddings, positions, wantsLogits)
+            var output: [Int: [Float]] = [:]
+            for (offset, values) in normed {
+                let logits = try rawLogits(values)
+                let softcapped = Inkling2Math.finalLogitSoftcap(
+                    logits, softcap: config.finalLogitSoftcapping
+                )
+                onPosition?(positions[offset], softcapped)
+                output[offset] = softcapped
+            }
+            return output
         }
         if let positionRunner {
             // One position at a time, each its own schedule: the runner holds
