@@ -52,10 +52,18 @@ carries its own measured cost in place of a marker path, and the default run rep
 13 failed / 199 skipped of 3,042 with the SAME thirteen failures slice 85 named -- the delta from
 slice 85's log is exactly +7 passes and -7 skips. The eighth gate stays and is the only one that
 should: it compares the forced-HOST arm against the device arm, and that comparison costs 373.2 s
-against 1.4 s on the same two-token turn (267x). What remains of item 2 is named rather than
-implied: nothing yet cancels a real turn through the engine's single-flight slot, queues a second
-request behind one, switches models mid-preparation, rides a long session through the server, or
-gets refused with `context_length_exceeded` over the wire.
+against 1.4 s on the same two-token turn (267x). What remained of item 2 was named rather than
+implied: nothing yet cancelled a real turn through the engine's single-flight slot, queued a second
+request behind one, switched models mid-preparation, rode a long session through the server, or got
+refused with `context_length_exceeded` over the wire. Slice 87 took the first and the last, and the
+last was already broken: "this prompt does not fit" had three answers, and this family's own guard
+threw `engineNotReady`, i.e. a 503 that invites an SDK to retry a prompt the caller can only shorten.
+That guard now throws `promptTooLong` like the generic path, the server's own token ceiling carries
+the `context_length_exceeded` code it was missing, and three default-run cases pin the result in
+4.99 s: a real turn stopped on its first frame (1 of 128 tokens, slot returned), the engine's
+refusal measured at the declaration plus one position, and the ceiling over a real listening server
+on BOTH protocols. Queueing behind a real turn, model switching mid-preparation, a long session
+through the server and the low-memory envelope remain unwitnessed, and are named below.
 **Slice-level detail carried below the status line** (the long form of the loaded-port
 records; it was displaced out of the status paragraph by later edits and is kept here
 because the facts in it are the slice records' evidence):
@@ -4349,6 +4357,115 @@ engine seam. The five dimensions above remain, as do `/v1/models` vision pricing
 activation quantizers and the positions-0-3 fidelity step (the last three reference-bound). Nothing
 here re-opens Phase 7's tiled prefill half or Phase 8.
 
+### Slice 87: One condition with three answers, and a real turn that nothing had ever cancelled (Phase 9 item 2)
+
+**Route.** SubQ's decisions API, re-taken on slice 86's shape: `next_slice` ->
+`unwitnessed_dogfood` **0.9938** (confidence 0.9908, decisive) against `stale_assertion_cleanup`
+0.0054 and `models_vision_pricing` 0.0008; `is_exit_gate_work` **0.9973** and
+`needs_absent_machine` **0.0016**. A second route bounded the scope once the survey was in:
+`two_with_a_fix` **0.9265** (confidence 0.9020) over `over_budget_only` 0.0681, with
+`misclassification_is_a_defect` **0.9986**. That second question is the one that turned a witness
+into a fix: the survey found the refusal already wrong, so writing a case that pinned the existing
+behaviour would have pinned the defect.
+
+**The finding: one condition, three answers.** "This prompt does not fit" was classified three
+different ways depending on which gate caught it.
+
+| Gate | Threw | Reached the wire as |
+| --- | --- | --- |
+| server ceiling (`dynamoe_server_max_prompt_tokens`) | `ServerAPIError.badRequest` | 400 `invalid_request_error`, **no `code`** |
+| generic KV provisioning | `CompletionLaunchError.promptTooLong` | 400 `invalid_request_error` + `context_length_exceeded` |
+| this family's own budget guard (`CompletionEngine.swift:776`) | `CompletionLaunchError.engineNotReady` | **503 `api_error`** |
+
+The third is a defect and not a taste question. `engineNotReady.isClientError` is false, so a client
+was told the SERVER was busy — the class of answer that carries a Retry-After and invites an SDK to
+send the same prompt again — for a request whose own message says "shorten the prompt or the
+attachments", i.e. the one thing the caller can actually do. The invariant this port had already
+written down (AGENTS.md: the rejection reaches clients as 400 plus `context_length_exceeded`, on API
+turns exactly as on in-app ones) held on the generic path and had never been checked on this one.
+The first row had the status right and the code missing, which a client cannot see: an OpenAI SDK
+classifies a too-long request by `error.code`, and a bare `invalid_request_error` reads as "the
+request was malformed" rather than "this conversation is too long for this machine".
+
+**The fix is four lines and no new behaviour.** The family's guard throws `promptTooLong` (the same
+enum case the generic path uses, so `isClientError` and the server's `wireLaunchError` mapping need
+no change at all), and the server ceiling throws `contextLengthExceeded` (same 400, same
+`invalid_request_error`, plus the code). Nothing else about either path moved: the messages, the
+thresholds and the order of the checks are untouched.
+
+**Three new cases, all default-run** (`DynaMoETests/Inkling2DogfoodTests.swift`, a new file, so the
+file-system-synchronized target picks it up with no project edit; the app-order loader moved into
+`Inkling2TestSupport.swift` so a second suite can use it):
+
+| Case | What it witnesses | Measured |
+| --- | --- | --- |
+| `testCancellingARealTurnStopsItAndGivesTheSlotBack` | a real turn stopped through `launchTurn`'s own task | **2.8 s** (1.3 s of turn) |
+| `testAPromptPastTheProvisionedCacheIsRefusedAsAClientError` | the guard, its classification and the wire mapping | **1.1 s** |
+| `testThePromptCeilingRefusesWithTheContextLengthCodeOnBothProtocols` | the ceiling over a real listening server, both protocols | **1.1 s** |
+
+**Cancellation, measured end to end.** The turn is cancelled on its first frame and the three
+assertions are deliberately separate, because each half of a cancellation fails differently: the
+terminal EVENT proves the visit loop noticed (`.failedTurn` with kind `.cancelled`, and no
+`.finished`, so finalization never runs); the TOKEN COUNT proves the stop was cooperative rather than
+the model happening to finish (1 of a 128-token budget, in 1.3 s); and `awaitIdle(boundedBy: 15)`
+proves the detached task released the single-flight slot, which is the half a UI never sees and the
+next turn cannot do without. A watchdog cancels at 30 s regardless, including during prefill, because
+the runner checks between prefill chunks too and a case that hung on a frame that never came would
+be worse than a case that proves slightly less. Before this, cancellation was covered only against a
+SCRIPTED executor (`testCancellationStopsAtAPositionBoundary`,
+`testACancelBetweenChunksResumesExactlyThere`), so nothing connected `Task.isCancelled` to the
+closure the Inkling runner consults.
+
+**The refusal, measured at the engine and over the wire.** The engine case sends the checkpoint's
+own declared ceiling plus one position (1,048,577) rather than a budget-derived length, because
+`affordableContextLength` is `min(maxPositionEmbeddings, budget / per-position)` and on this machine
+the min is the DECLARATION: the turn plan logs `provisioned 1048576 position(s) at float32 KV
+(64.32 GB)`, so a length computed from the memory budget would have been inside the cache and the
+case would have proved nothing. One position past the declaration is past every possible provision.
+It refuses with `⚠️ Inkling 2 needs 1048577 positions for this prompt but its cache was provisioned
+for 1048576`, and `ServerController.wireLaunchError` maps that to `400 invalid_request_error`
+`code=context_length_exceeded` — asserted, not read. The wire case lowers the server's own ceiling to
+8 tokens through its setting and sends one request to each protocol: the OpenAI route answers
+`400 {"error":{...,"type":"invalid_request_error","code":"context_length_exceeded"}}` for a
+**182-token** prompt and the Anthropic route answers
+`400 {"type":"error","error":{"type":"invalid_request_error",...}}` for a **180-token** one (the
+protocol has no `code` field, so that half asserts the status and the type). The two counts differ by
+two tokens for a byte-identical question, which is the same cross-protocol prompt difference slice 79
+recorded for DeepSeek: the app's system block renders per protocol, so a prompt length is not
+portable between them.
+
+**The default run after the change** (`-O`, fresh derived data, `-parallel-testing-enabled NO`,
+`ServerControllerSmokeTests` excluded and run alone as usual, per-case `Test Case` lines counted the
+same way slice 86's log was): **3,045 started, 2,833 passed, 13 failed, 199 skipped, 2,245 s** (the
+suite's own summary reads 3,041 executed / 199 skipped; the four-case gap is the same duplicate-line
+artifact slice 86's count carried). That is slice 86's 3,042 / 2,830 / 13 / 199 / 2,240 with **+3
+passed, +5 s and 0 new skips or failures** -- the three new cases measure 4.7 s between them -- and
+the same thirteen failures slice 85 traced, in the same classes, with 0 Metal assertions and 0
+process restarts. `ServerControllerSmokeTests` alone: 30 cases, 1 skip, 0 failures in 2.3 s.
+
+**What this does not do.** Four of the five dimensions stay unwitnessed, and they are named rather
+than implied: a second request QUEUED behind a real Inkling turn (the `408`-versus-`503` wait is
+still only exercised through the injectable probe), a model switch landing mid-preparation (it needs
+a turn to be caught between its slot claim and its task registration, which the engine exposes no
+hook for, so an honest case is a design question and not a test), a long resumed session through the
+server (session key plus turn memory; the evidence is still within one turn pair at the host
+runtime), and low-memory refusal (the plan's smallest envelope is not this machine's). The engine's
+own refusal is asserted through `wireLaunchError` and not through a socket, for the reason above: a
+request past the KV cache but inside the 262,144-token server ceiling cannot be built here, where
+the affordable context IS the declaration. On a 16 GB machine it can, and that is the case this
+mapping exists for. One neighbour is deliberately left as it was: the same block's image/placeholder
+mismatch guard still throws `engineNotReady`, because that condition is unreachable over the wire
+(the planner refuses a sentinel/image disagreement first, `ServerImageParts`) and is a defence for
+in-app callers only -- changing it would have widened a slice that is one classification.
+
+**What this leaves.** Phase 9 item 2 now has live, default-run witnesses for text, images, tools,
+both protocols, the engine seam, cancellation and the over-budget refusal. What remains of the
+dimension list is queueing behind a real turn, model switching mid-preparation, a long session
+through the server, and the low-memory envelope; then `/v1/models` vision pricing and the
+reference-bound items (the two activation quantizers, the positions-0-3 fidelity step,
+`testTheTowerMatchesTheReferenceStageByStage`). Nothing here re-opens Phase 7's tiled prefill half or
+Phase 8.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -4418,7 +4535,7 @@ The workspace is what spends the storage choice on memory. `Inkling2DeviceWorksp
 **Work**
 
 1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements. *(Slice 85 RAN it: the whole `DynaMoETests` target at `-O` on fresh derived data -- 289 classes, 2,819 passed, 13 failed, 206 skipped and 0 failures inside this port -- plus the Rust core (22) and the server smoke class in isolation (29). The Metal debug layer needed four test-harness fixes before it could answer (three unrounded or oversized threadgroup stagings and one missing buffer binding), and it is now clean: 108 passed, 0 violations, 0 restarts. The 13 failures are named with their causes in slice 85's table; none is reachable from this port's turn path.)*
-2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)*
+2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)* *(Slice 87 took the first and the last of those five, and the last was ALREADY WRONG rather than merely unwitnessed: "this prompt does not fit" had three answers -- the server's token ceiling threw a 400 with no code, the generic KV gate threw `promptTooLong` (400 + `context_length_exceeded`), and this family's own guard threw `engineNotReady`, i.e. a 503 that tells an SDK to retry a prompt only the caller can shorten. The guard now throws `promptTooLong` and the ceiling carries the code, and three default-run cases pin it in 4.99 s: a real turn cancelled on its first frame (1 of 128 tokens, slot returned, `.failedTurn` kind `.cancelled`), the engine's refusal measured at the checkpoint's declared ceiling plus one position (1,048,577 vs a provisioned 1,048,576), and the ceiling over a real listening server on BOTH protocols with the code asserted on the OpenAI envelope. Still unwitnessed: a request queued behind a real turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)*
 3. Update the README/project docs, settings/help, architecture labels, quantization display, conformance ledger, and `Benchmarks/PERF_FINDINGS.md` with final findings and rejected optimizations. *(Slice 81 did this family's half: README, the settings guide's KV card, the availability and load comments, the conformance ledger's log line, and a new `Benchmarks/PERF_FINDINGS.md` section carrying the shipped ladder, the measured negatives and the open items. The ARCHITECTURE label and the quantization display were already correct and are pinned by `testDiscoveryNamesTheFamilyAndItsQuantization`. Item 4 -- the validated-revision contract -- is still open.)*
 4. Record which reference revision and checkpoint hash was validated, and make new checkpoint/config rev changes fail closed until revalidated. *(Slice 82 CLOSED this for the family: `Inkling2CheckpointIdentity` records the decoded config's structure, the catalog's slot mapping and the digests of `config.json` / `tokenizer.json` / `chat_template.jinja` / `hf_quant_config.json`, refuses a checkpoint whose graph or prompts moved (by name, with the way past it), reports a re-saved file without refusing it, and is computed and logged once per forward build in `CompletionEngine`. It keys on CONTENT rather than the revision id because this machine holds two revisions of this model with identical blobs for every file the port reads -- the test proving that is `testEverySnapshotOfTheSameModelIsTheSameIdentity`, and it is why a revision-keyed gate would have refused `refs/main`. What it cannot see: the weights' values, which no rule here depends on.)*
 

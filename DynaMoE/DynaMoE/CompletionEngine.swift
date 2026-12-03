@@ -773,8 +773,16 @@ public final class CompletionEngine: @unchecked Sendable {
             } else {
                 pricedPromptTokens = request.promptTokenIds.count
             }
+            // A prompt past the provisioned cache is a REQUEST-SHAPE problem, not
+            // engine state: the caller can shorten the prompt or drop an
+            // attachment, and nothing it retries will change the answer. It was
+            // thrown as `engineNotReady`, which the server maps to 503, so an
+            // SDK was told to retry a request that could never succeed, while
+            // the same condition on the generic path has always been
+            // `promptTooLong` and reaches clients as 400 plus
+            // `context_length_exceeded`. Classified once, in `isClientError`.
             guard pricedPromptTokens <= contextLength else {
-                throw CompletionLaunchError.engineNotReady(
+                throw CompletionLaunchError.promptTooLong(
                     "⚠️ Inkling 2 needs \(pricedPromptTokens) positions for this prompt but its "
                         + "cache was provisioned for \(contextLength); shorten the prompt or "
                         + "the attachments."

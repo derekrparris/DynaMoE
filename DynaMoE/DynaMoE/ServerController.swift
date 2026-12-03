@@ -1979,9 +1979,16 @@ final class ServerController: ObservableObject {
                 }
             }
         }
+        // The same condition the engine's KV-budget rejection reports, so it
+        // carries the same code: a client that has learned to read
+        // `context_length_exceeded` (OpenAI clients do) must not have to tell two
+        // ceilings apart by prose. The status and wire type are unchanged, so
+        // nothing that read this as a plain 400 breaks.
         let promptTokenCap = Self.resolvedMaxPromptTokens
         if promptTokenCount > promptTokenCap {
-            throw ServerAPIError.badRequest("Prompt is too long: \(promptTokenCount) tokens exceeds the server's \(promptTokenCap)-token limit (dynamoe_server_max_prompt_tokens).")
+            throw ServerAPIError.contextLengthExceeded(
+                "Prompt is too long: \(promptTokenCount) tokens exceeds the server's \(promptTokenCap)-token limit (dynamoe_server_max_prompt_tokens)."
+            )
         }
 
         let defaults = UserDefaults.standard
