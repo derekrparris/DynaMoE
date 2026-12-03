@@ -543,12 +543,9 @@ final class Inkling2VisionTests: XCTestCase {
     /// A turn must actually use the Metal visit runner: a silent host fallback
     /// is correct but turns a fraction of a second per visit into seconds, and
     /// nothing in the stream says so. The status `launchTurn` records is
-    /// assertable, and this is what pins it.
+    /// assertable, and this is what pins it. Not opt-in: 1.3 s measured (slice
+    /// 86).
     func testTheEngineInstallsTheMetalVisitRunner() async throws {
-        try XCTSkipUnless(
-            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_image_turn"),
-            "opt-in; touch /tmp/dynamoe_inkling2_image_turn to run"
-        )
         let (directory, tokenizer, _) = try configureAppOrderEngine()
         defer {
             CompletionEngine.shared.configure(
@@ -588,12 +585,11 @@ final class Inkling2VisionTests: XCTestCase {
     /// parameters (`stagedPositions` = the provisioned context). The direct
     /// kernel tests build the executor with a DEFAULT workspace, so this is
     /// the one place the production widths are exercised before a turn: a
-    /// failure here is why a turn would silently run the host graph.
+    /// failure here is why a turn would silently run the host graph. Not
+    /// opt-in: it builds the half at the checkpoint's full 1M-position ceiling,
+    /// which is the width a turn provisions, and that measured 0.1 s (slice
+    /// 86).
     func testTheEnginesDeviceHalfBuildsAtTheProvisionedWidth() throws {
-        try XCTSkipUnless(
-            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_image_turn"),
-            "opt-in; touch /tmp/dynamoe_inkling2_image_turn to run"
-        )
         let directory = try snapshot()
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal GPU device") }
         guard let library = device.makeDefaultLibrary() else { throw XCTSkip("no default library") }
@@ -646,12 +642,10 @@ final class Inkling2VisionTests: XCTestCase {
     /// The engine seam end to end on real weights: a red rectangle pads to two
     /// 40-pixel cells, the tower emits one residual row per cell, the single
     /// template placeholder expands to two markers, and the turn answers about
-    /// the colour. Opt-in because the host tower is scalar Swift.
+    /// the colour. Not opt-in: 6.1 s measured (slice 86) -- the tower's encode
+    /// runs on the device now, so "the host tower is scalar Swift" no longer
+    /// describes this path.
     func testARealImageTurnAnswersAboutThePicture() async throws {
-        try XCTSkipUnless(
-            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_image_turn"),
-            "opt-in image turn; touch /tmp/dynamoe_inkling2_image_turn to run"
-        )
         let (_, tokenizer, config) = try configureAppOrderEngine()
         defer {
             CompletionEngine.shared.configure(
@@ -1102,11 +1096,8 @@ extension Inkling2VisionTests {
     /// plain: the block is three tokens (`<|content_image|>`, the placeholder
     /// and `<|end_message|>`) and the placeholder then expands to one marker per
     /// cell, so the difference is `2 + cells` with no renderer detail assumed.
+    /// Not opt-in: 26.5 s measured (slice 86), both turns included.
     func testAnAPIRequestWithAnImageAnswersOnThePublishedCheckpoint() async throws {
-        try XCTSkipUnless(
-            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_image_turn"),
-            "opt-in image turn; touch /tmp/dynamoe_inkling2_image_turn to run"
-        )
         let (directory, _, _) = try configureAppOrderEngine()
         defer {
             CompletionEngine.shared.configure(

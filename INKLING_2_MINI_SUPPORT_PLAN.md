@@ -40,7 +40,22 @@ ZERO test failures because XCTest restarts the process after a crash: three disp
 test harness itself staged threadgroup memory that was not a 16-byte multiple or was past the
 device's 32 KiB ceiling, and one called `inkling_attention_f32` without its score-dump bindings.
 Production was already correct on all four counts; the instrument was not, which is why the gate
-now exists.
+now exists. Slice 86 then took Phase 9 item 2 and found its evidence ALREADY WRITTEN AND SWITCHED
+OFF: all seven live dogfood cases -- both protocols over a real server, an image turn, an image
+request over HTTP, two pictures in one turn, the agent's own call plus its continuation, the
+device half at the production width -- were opt-in behind marker files under `/tmp`, and none of
+the port's 33 opt-in markers existed, so the exit gate was neither passing nor failing but simply
+absent from every run. Their gates claimed "a host turn is minutes per position" and "four turns is
+most of an hour", which stopped being true when the device visit runner shipped: measured on an M5
+Max they cost 0.1-64.6 s each, so the seven total 119.8 s. Seven gates are retired, each case now
+carries its own measured cost in place of a marker path, and the default run reports 2,830 passed /
+13 failed / 199 skipped of 3,042 with the SAME thirteen failures slice 85 named -- the delta from
+slice 85's log is exactly +7 passes and -7 skips. The eighth gate stays and is the only one that
+should: it compares the forced-HOST arm against the device arm, and that comparison costs 373.2 s
+against 1.4 s on the same two-token turn (267x). What remains of item 2 is named rather than
+implied: nothing yet cancels a real turn through the engine's single-flight slot, queues a second
+request behind one, switches models mid-preparation, rides a long session through the server, or
+gets refused with `context_length_exceeded` over the wire.
 **Slice-level detail carried below the status line** (the long form of the loaded-port
 records; it was displaced out of the status paragraph by later edits and is kept here
 because the facts in it are the slice records' evidence):
@@ -4235,6 +4250,105 @@ dogfooding) remains, as do `/v1/models` vision pricing, the two activation quant
 positions-0-3 fidelity step -- the last three all reference-bound. Nothing here re-opens Phase 7's
 tiled prefill half or Phase 8.
 
+### Slice 86: Phase 9 item 2's live evidence already existed and was behind seven marker files whose cost had stopped being true (Phase 9 item 2)
+
+**Route.** SubQ's decisions API, re-taken on slice 85's shape: `phase9_item2` **0.9132**
+(confidence 0.8916, decisive), `docs_exit_gate` 0.0399, `recorded_failures_cleanup` 0.0178,
+`models_vision_pricing` 0.0163, `unclassified_scraper` 0.0128. `is_exit_gate` **0.9512** and
+`needs_absent_machine` **0.0244** (everything it needs is on this machine). A second route bounded
+the scope once the survey was in: `run_all_five` **0.9320** (confidence 0.8980) over
+`run_and_add_missing` 0.0549 and `run_only` 0.0131, and `retiring_a_gate_is_safe` **0.9774** on the
+plan's own rule that a test which skips is not a test that passes.
+
+**The premise, and it is the finding.** Item 2 is this port's only remaining non-reference exit
+gate, and the suite ALREADY contained every case it needs: text through both protocols, an image
+turn, an image request over real HTTP, two pictures in one turn, the agent's call-plus-continuation,
+the engine's device half at the production width, and host-vs-device equality at the engine seam.
+All seven were opt-in behind marker files under `/tmp`, and **not one of the port's 33 opt-in
+markers existed on this machine**. So the default run measured 287 Inkling cases passing and 78
+skipping, and the exit gate was DARK -- neither failing nor passing, simply absent from every run.
+Two of the seven documented their price with the HOST GRAPH's cost ("a host turn is minutes per
+position", "four turns is most of an hour", "the host tower is scalar Swift"), which stopped
+describing these paths when the device visit runner and the device tower shipped; the other five
+carried no number at all.
+
+**Measured, run as written (gates ON), then run again with the gates retired:**
+
+| Case | Class | Measured | The gate's stated price |
+| --- | --- | --- | --- |
+| `testATurnAnswersAfterAToolResultOnThePublishedCheckpoint` | DeviceKernel | **63.8-64.6 s** | "a host turn is minutes per position" |
+| `testAnAPIRequestWithAnImageAnswersOnThePublishedCheckpoint` | Vision | **26.0-26.5 s** | "opt-in image turn" (no number) |
+| `testBothProtocolsAnswerTextTurnsOverTheLocalServer` | DeviceKernel | **15.8-16.0 s** | "four turns is most of an hour" |
+| `testTwoPicturesInOneTurnKeepTheirOwnRows` | PhaseFive | **6.4-6.5 s** | "a turn is minutes" |
+| `testARealImageTurnAnswersAboutThePicture` | Vision | **6.1-6.2 s** | "the host tower is scalar Swift" |
+| `testTheEngineInstallsTheMetalVisitRunner` | Vision | **1.3 s** | "opt-in" (no number) |
+| `testTheEnginesDeviceHalfBuildsAtTheProvisionedWidth` | Vision | **0.1 s** | "opt-in" (no number) |
+| `testTheEngineAnswersTheSameOnTheHostAndOnTheDevice` | DeviceKernel | **375.8 s** (host 373.2 / device 1.4) | "a host turn is minutes per token" -- **TRUE** |
+
+Seven of the eight claims were wrong by one to two orders of magnitude, so the seven gates are
+retired and each case carries its measured cost in its own comment instead of a marker path. The
+eighth is the one that has to stay: it exists to compare the forced-HOST arm against the shipped
+device arm, and the same two-token turn costs **373.2 s of host against 1.4 s of device (267x)**.
+Its comment now says exactly that, because "a host turn is minutes per token" was a statement about
+the arm, not about the turn, and reading it as the latter is what the other six gates did.
+
+**The default run after the change** (`-O`, fresh derived data, `-parallel-testing-enabled NO`,
+`ServerControllerSmokeTests` excluded and run alone as usual): **3,042 cases started, 2,830 passed,
+13 failed, 199 skipped, 2,240 s**. Slice 85's own log, re-counted the same way, is 3,042 / 2,823 /
+13 / 206 / 2,117 s, so the delta is **exactly the seven cases: +7 passed, -7 skipped, +123 s** (the
+seven measure 119.8 s between them) and nothing else moved -- the same thirteen failures slice 85
+named, no new ones, 0 Metal assertions and 0 process restarts. `ServerControllerSmokeTests` alone:
+30 cases, 1 skip, 0 failures in 2.3 s. (Slice 85's prose says "2,819 passed"; re-reading its log
+gives 2,823. This slice's numbers are taken from the log with one counting method applied to both.)
+
+**What the run proves, per dimension item 2 names.** Four of the ten now have a live witness in a
+default run, and the witness is the model's own output rather than a shape check:
+
+- **text / API compatibility.** Four turns through a real listening server: a non-streaming OpenAI
+  request answered `chat.completion` with `finish_reason: length`, 182 prompt and 2 completion
+  tokens; a streaming Anthropic request answered `text/event-stream` and reached `message_stop`
+  through `message_start`/`content_block_*` with 25 `ping`s and no `error` frame; both requests
+  left one log row each, with `wasStreaming` correct on the one that streamed.
+- **images.** A solid red rectangle pads to two 40-pixel cells, the device tower emits one residual
+  row per cell, one template placeholder expands to two markers, and the turn answers `Red`. Over
+  the wire the same picture moves the prompt from **188 to 192 tokens (+4 = 2 + 2 cells)**, and two
+  interleaved pictures come back described in order (red, then blue).
+- **tools / local agent dogfooding.** The checkpoint writes its OWN call -- frozen as `toolFreeze`
+  on `read_file` with `args.path == "/tmp/notes.txt"` -- and its opening eight ids equal the pinned
+  reference's eight exactly. The continuation is spliced from ids and equals its own re-encode at
+  241 ids, resumes **210 of 241**, and answers **"It says: \"the answer is 42\""**, which is the
+  result the harness rendered.
+- **the engine seam.** The device half builds at the checkpoint's full 1,048,576-position ceiling
+  (no arena, which is that case's own point), the turn runs on the Metal visit runner rather than
+  falling back to the host, and the host and device arms agree token for token.
+
+**What still has NO live witness, named rather than implied.** Cancellation is covered only at the
+turn-loop level with a scripted executor (`testCancellationStopsAtAPositionBoundary`,
+`testACancelBetweenChunksResumesExactlyThere`); nothing cancels a real turn through the engine's
+single-flight slot. Queueing is covered only by the injectable-probe logic suite; no second request
+has waited behind a real Inkling turn, so the `408`-vs-`503` behaviour is unwitnessed for this
+family. Model switching while a turn is being prepared has no case at all. A long resumed session
+through the server (session key plus turn memory) has none either -- the resumption evidence is
+within one turn pair (210 of 241) or at the host runtime
+(`testAFollowUpTurnResumesItsPrefixAndMatchesAFreshPrefill`). And the over-budget refusal is weaker
+than the plan read: `testTheEngineChecksTheBudgetAgainstTheExpandedPrompt` asserts the ORDER of
+three statements in `CompletionEngine.swift` and runs in 0.002 s, so no request has ever been
+refused with `context_length_exceeded` on this family. Those five are the next slice's candidates,
+and they are new cases rather than gates to open.
+
+**What this deliberately does not do.** It does not add those five cases (the route put that at
+0.0549 against 0.9320, and a run that has not happened yet cannot say which of them is real). It
+does not touch the thirteen failures slice 85 recorded, the three unclassified scraper cases, or
+`/v1/models` vision pricing. It changes no production code: every edit is a test's opt-in gate and
+the comment that justified it, which is why the answer-bearing assertions are untouched and the
+same seven cases pass with gates on and off.
+
+**What this leaves.** Phase 9 item 2 is now MEASURED for four of its ten dimensions in a default
+run, and its exit gate has the evidence it asks for on text, images, tools, both protocols and the
+engine seam. The five dimensions above remain, as do `/v1/models` vision pricing, the two
+activation quantizers and the positions-0-3 fidelity step (the last three reference-bound). Nothing
+here re-opens Phase 7's tiled prefill half or Phase 8.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -4304,7 +4418,7 @@ The workspace is what spends the storage choice on memory. `Inkling2DeviceWorksp
 **Work**
 
 1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements. *(Slice 85 RAN it: the whole `DynaMoETests` target at `-O` on fresh derived data -- 289 classes, 2,819 passed, 13 failed, 206 skipped and 0 failures inside this port -- plus the Rust core (22) and the server smoke class in isolation (29). The Metal debug layer needed four test-harness fixes before it could answer (three unrounded or oversized threadgroup stagings and one missing buffer binding), and it is now clean: 108 passed, 0 violations, 0 restarts. The 13 failures are named with their causes in slice 85's table; none is reachable from this port's turn path.)*
-2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding.
+2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)*
 3. Update the README/project docs, settings/help, architecture labels, quantization display, conformance ledger, and `Benchmarks/PERF_FINDINGS.md` with final findings and rejected optimizations. *(Slice 81 did this family's half: README, the settings guide's KV card, the availability and load comments, the conformance ledger's log line, and a new `Benchmarks/PERF_FINDINGS.md` section carrying the shipped ladder, the measured negatives and the open items. The ARCHITECTURE label and the quantization display were already correct and are pinned by `testDiscoveryNamesTheFamilyAndItsQuantization`. Item 4 -- the validated-revision contract -- is still open.)*
 4. Record which reference revision and checkpoint hash was validated, and make new checkpoint/config rev changes fail closed until revalidated. *(Slice 82 CLOSED this for the family: `Inkling2CheckpointIdentity` records the decoded config's structure, the catalog's slot mapping and the digests of `config.json` / `tokenizer.json` / `chat_template.jinja` / `hf_quant_config.json`, refuses a checkpoint whose graph or prompts moved (by name, with the way past it), reports a re-saved file without refusing it, and is computed and logged once per forward build in `CompletionEngine`. It keys on CONTENT rather than the revision id because this machine holds two revisions of this model with identical blobs for every file the port reads -- the test proving that is `testEverySnapshotOfTheSameModelIsTheSameIdentity`, and it is why a revision-keyed gate would have refused `refs/main`. What it cannot see: the weights' values, which no rule here depends on.)*
 
