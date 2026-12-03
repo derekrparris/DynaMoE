@@ -4846,17 +4846,19 @@ final class Inkling2HostForwardTests: XCTestCase {
     /// graph's DECISIONS agree.
     ///
     /// The reference is the pinned Transformers implementation in BF16, run by
-    /// `/tmp/inkling_greedy_ref.py` (its output is `/tmp/inkling2_greedy_ref.json`),
-    /// with the prompt rendered exactly as the app renders it -- the same
-    /// `Inkling2Prompt` call and effort 0 -- so the ids being compared start
-    /// from the same place.
+    /// `Tools/inkling2_logits_ref.py greedy` (its output is
+    /// `/tmp/inkling2_greedy_ref.json`), with the prompt rendered exactly as the
+    /// app renders it -- the same `Inkling2Prompt` call and effort 0 -- so the
+    /// ids being compared start from the same place.
     func testGreedyContinuationsMatchTheReference() throws {
         let path = "/tmp/inkling2_greedy_ref.json"
         guard FileManager.default.fileExists(atPath: path),
               let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let cases = root["cases"] as? [[String: Any]] else {
-            throw XCTSkip("no reference continuations at \(path): run /tmp/inkling_greedy_ref.py")
+            throw XCTSkip(
+                "no reference continuations at \(path): run Tools/inkling2_logits_ref.py greedy"
+            )
         }
         let forward = try makeForward()
         let tokenizer = try DynaMoeTokenizer(

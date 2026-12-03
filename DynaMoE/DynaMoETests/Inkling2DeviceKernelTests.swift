@@ -8196,10 +8196,12 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         )
         let promptIds = try tokenizer.encode(text: prompt).map { Int($0) }
         print("🔎 [inkling2 agent] prompt \(promptIds.count) token(s): \(prompt.debugDescription)")
-        // The reference prompt producer: `/tmp/inkling_tool_logits_ref.py` runs
-        // the pinned Transformers implementation over EXACTLY this text, and
-        // the per-position comparison is only meaningful while the two are the
-        // same bytes. Opt-in, because it returns before the model runs.
+        // The reference prompt producer: `Tools/inkling2_logits_ref.py prompt`
+        // runs the pinned Transformers implementation over EXACTLY this text
+        // (`--prompt-file` / `--ids-file` feed these two files through
+        // unchanged), and the per-position comparison is only meaningful while
+        // the two are the same bytes. Opt-in, because it returns before the
+        // model runs.
         if FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_prompt_only") {
             try prompt.write(toFile: "/tmp/inkling2_port_prompt.txt", atomically: true, encoding: .utf8)
             try promptIds.map(String.init).joined(separator: ",")
@@ -8339,7 +8341,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// disagree, and that is the length a bisect needs.
     ///
     /// Opt-in with `/tmp/dynamoe_inkling2_agent_turn` (the dump) and the
-    /// reference JSON from `INKLING_REF_DTYPE=float32 /tmp/inkling_tool_logits_ref.py`.
+    /// reference JSON from `Tools/inkling2_logits_ref.py prompt --dtype float32`.
     ///
     /// FP32 is preferred and BF16 is the fallback: the reference disagrees with
     /// itself between the two (its BF16 run flips an argmax at two positions
@@ -8366,7 +8368,10 @@ final class Inkling2DeviceKernelTests: XCTestCase {
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let promptIds = root["promptIds"] as? [Int],
               let positions = root["positions"] as? [[String: Any]] else {
-            throw XCTSkip("no reference logits at \(referencePath): run /tmp/inkling_tool_logits_ref.py")
+            throw XCTSkip(
+                "no reference logits at \(referencePath): "
+                    + "run Tools/inkling2_logits_ref.py prompt --dtype float32"
+            )
         }
         let snapshot = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
@@ -8428,7 +8433,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// only the same input tells them apart.
     ///
     /// The reference is teacher-forced over exactly these ids
-    /// (`/tmp/inkling2_ref_tail.py`, which reproduces its own greedy run), so
+    /// (`Tools/inkling2_logits_ref.py tail`, which reproduces its own greedy
+    /// run), so
     /// every step up to the divergence is the reference's own path and only the
     /// suffix after it is forced.
     ///
@@ -8448,7 +8454,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
               let promptIds = tailRoot["promptIds"] as? [Int],
               let continuation = tailRoot["continuation"] as? [Int],
               let tailPositions = tailRoot["positions"] as? [[String: Any]] else {
-            throw XCTSkip("no reference tail at \(tailPath): run /tmp/inkling2_ref_tail.py")
+            throw XCTSkip(
+                "no reference tail at \(tailPath): run Tools/inkling2_logits_ref.py tail"
+            )
         }
         // The prompt's own table comes from the full-range dump when it exists:
         // the tail file only carries the positions the continuation needs.
