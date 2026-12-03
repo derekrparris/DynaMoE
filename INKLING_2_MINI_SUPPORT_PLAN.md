@@ -7,7 +7,12 @@ whose bytes change what the model says (the tokenizer and the template) plus two
 publication files -- and a checkpoint whose graph moved is REFUSED by name
 instead of running plausible text out of an unchecked one, with the same test proving that the
 two hub revisions this machine holds are ONE model (identical identities), which is why the gate
-is keyed on bytes rather than on a revision id
+is keyed on bytes rather than on a revision id, and the goldens producer the three reference
+gates name is now IN the repository as of slice 83 (`Tools/inkling2_goldens.py`, which no commit
+had ever carried while `Inkling2HostForwardTests` and three gate comments all named it), with a
+torch-free `--selftest` that pins its output against the Swift reader's own source in both
+directions and structurally rejects a wrong binding instead of emitting an empty list; what still
+needs the reference environment this machine no longer has is the run that writes the dump.
 **Slice-level detail carried below the status line** (the long form of the loaded-port
 records; it was displaced out of the status paragraph by later edits and is kept here
 because the facts in it are the slice records' evidence):
@@ -461,7 +466,7 @@ Six defects the stage-by-stage comparison found and no end-to-end number would h
   (2) `Inkling2ToolDialect.callBlocks` searched for the invoke marker ACROSS message blocks, so the reasoning turn's opener became the call's name, no block parsed, `shouldFreeze` never fired, and the turn narrated past a call it had already completed (it ended `.eos` at 80 tokens instead of freezing at 33). The scan now takes one `<|message_model|> ... <|end_message|>` block at a time; `testACallAfterAReasoningBlockFreezes` pins the exact shape this model emits.
 - **The app's own engine drives the same call** (`testAnAgentTurnFreezesACompleteCallThroughTheEngine`, default): `CompletionEngine.launchTurn` with agent tools enabled, the checkpoint loaded as the app loads it, returns `toolFreeze` with exactly one actionable `read_file` call carrying `/tmp/notes.txt` after 79 tokens. That covers the engine's half -- the device runner installed inside the turn task, the freeze hook keyed on this family's block, canonicalization into the shared parser and the parsed call in `TurnResult` -- while tool execution and the result turn remain the harness's shared path, asserted on the runner above.
 - **What made the gate findable was a gate that compares the whole stack.** `testEveryVisitMatchesTheHostAtThePublishedWidths` (default, ~22 s) runs one position on both graphs and compares all 48 visits at a 1e-3 bar; `/tmp/dynamoe_inkling2_visit_parity` adds position 1, the only one that attends over a row of history. Before it, the published checkpoint was compared at ONE visit on a synthetic input, and the one-visit case covered layer 0 -- a local layer -- so the full-attention branch had never been compared at all.
-- **OPEN: the text path's own goldens dump cannot be regenerated from this repo.** `Inkling2HostForwardTests` skips every case unless `/tmp/inkling2_host_goldens.json` exists, and the message says to run `Tools/inkling2_goldens.py` -- which is not in `Tools/` and never was committed. The three gates that rest on that dump (`blockResidual`, `middleCycle`, `relativeBias`) are therefore not re-checkable on a fresh machine, which is the same class of loss as the logit dump `#78` diagnosed. A replacement tool has to emit exactly what the test reads: `ids`, `logits` (200058), 48 `visits` entries (`physicalLayer` + the last position's `output`), the pass-major `messages` channels, `finalRead`, and a separate `/tmp/inkling2_bias_ref.json` with each visit's head-0 last-query bias row.
+- **The text path's own goldens dump could not be regenerated from this repo, and now can** (the tool was missing until slice 83). `Inkling2HostForwardTests` skips every case unless `/tmp/inkling2_host_goldens.json` exists, and the message told the reader to run `Tools/inkling2_goldens.py` -- which was not in `Tools/` and never was committed, while the class doc and three gate comments (`blockResidual`, `middleCycle`, `relativeBias`) all named it as their producer. The gates accordingly rested on values no fresh machine could re-derive, the same class of loss as the logit dump `#78` diagnosed. `Tools/inkling2_goldens.py` now exists and emits exactly what the test reads (`ids`, `logits`, 48 `visits`, the pass-major `messages`, `finalRead`, and `/tmp/inkling2_bias_ref.json`), with a torch-free `--selftest` that pins the contract against the Swift reader's own source. What it still cannot do HERE is RUN: the reference environment is gone from this machine (see slice 83). The other three reference scripts the logit cases read -- `/tmp/inkling_tool_logits_ref.py`, `/tmp/inkling2_ref_tail.py`, `/tmp/inkling_greedy_ref.py` -- were never committed either and remain open.
 - **The reference comparison is reproducible on this machine**: `/tmp/inkling_venv` (transformers 5.24.0 carries `inkling2_loop`), `/tmp/inkling_tool_logits_ref.py` (a prompt's per-position top-8 and full logits, BF16 or FP32), `/tmp/inkling2_ref_tail.py` (teacher-forces the greedy continuation, so the divergence step has a reference), and `Tools/inkling2_compare_logits.py` (reads the device dump's raw rows, prints magnitude, cosine by range and the first position that leaves the reference's own band). Every A/B needs the FP32 reference as the yardstick: the BF16 reference disagrees with its own FP32 run by 0.28 mean / 3.7 max and flips argmaxes, so a bar taken from BF16 faults the port for the reference's rounding.
 - **The widest single-logit difference in the device prompt run is the port's own BF16 expert profile, not a defect** (2026-11-23). The 131-position run's worst element is **9.576 at position 105, id 13 (`.`)** -- the reference's own TOP-1 there at 18.33, the port's 5th at 8.75, where the reference's 4th-5th margin is 0.004, i.e. its row is already at the plan's near-tie case. That row is ALSO one of the port's wider ones (mean 1.16 against the run's 0.36), so the spike is the row's own noise landing on one token, not an isolated element. The next largest (7.39 at 66, 5.85 at 69, 5.24 at 79, 5.23 at 81, 4.91 at 82) are the same shape. Three measurements settle where it comes from. (1) It is not the device: the host dump matches the device's first 16 rows to **1e-5**, so the difference is the port's side of the comparison everywhere. (2) It is not reference noise: the FP32 reference is **bit-identical across processes** for the same input, and changing the batch length (131 vs 132 vs 147 tokens) moves it by at most **1e-4**. (3) It is the expert rounding: the port rounds every dequantized expert weight to BF16 (host `bf16Row`/`project`, device `inkling_expert_row_f32`'s `inkling_round_bf16`), which matches a **BF16 load**, while the FP32 reference holds the same bank at full dequantized resolution -- Transformers' `gate_up_proj` after `dtype=float32` is FP32 and only **295 of 4,096 sampled values** lie on the BF16 grid (max delta 1.2e-4), because the loader dequantizes the U8/E4M3 bank itself (`conversion_mapping.py`'s `w13_weight` -> `gate_up_proj` rename plus `Interleave`) rather than reading a BF16 copy. So the port is a THIRD profile (dense FP32, expert weights BF16) whose ~0.3 band against the FP32 dump is that rounding, occasionally amplified to O(1) when a rounding-level residual difference flips a later layer's expert selection -- which is why the same rounding still agrees on **17/17** argmax over the dump's overlap and 127/131 over the prompt. Read the "0.28 the reference disagrees with itself" figure the same way: it is BF16-load-versus-FP32-load, not noise inside one run. The profile is deliberate and must stay: the device kernel rounds identically, so dropping the rounding on the host alone would break host/device parity. `Tools/inkling2_reference_profile.py` re-prints the bank fingerprint in one load.
 - **One deviation is still OPEN, and it is not the 9.576: positions 0-3 agree with the FP32 reference 30x better than every row after them.** The port's mean difference is 0.011-0.019 over positions 0-3 and 0.10-1.62 from position 4 on, i.e. a step at exactly the four-tap convolution's full-receptive-field position rather than a drift. Normalised by each row's own RMS the run sits at 3.7% on average but 22.5% at position 4, the worst row in the prompt. Row magnitude does not explain it (correlation between the mean difference and the row's RMS is only 0.10), so it is either one of the 1-3% intermediate rules the conformance ledger already accepts (`blockResidual` 2.8e-2, `middleCycle` 1.6e-2, `relativeBias` 4.8e-2) or an early-position rule that only these rows exercise. It does not gate the turn -- the greedy continuation agrees for 8 steps and the agent freeze is exact -- so it is recorded as the next fidelity item rather than a blocking defect: the cheap next probe is a host-vs-reference comparison at position 5 of a single visit's inputs, where the reference can be hooked.
@@ -3814,10 +3819,136 @@ not of how they are laid out -- and the evidence is now a measured run rather th
 **What this leaves.** Phase 9 item 4 is CLOSED for this family. Item 1 (full suites plus the
 Metal debug layer as one evidence pass) and item 2 (live dogfooding) remain and are mostly
 wall-clock. The two ACTIVATION quantizers are still the ledger's only unverified gates and need
-a reference environment rather than a build; `Tools/inkling2_goldens.py` was never committed, so
-the `blockResidual` / `middleCycle` / `relativeBias` gates cannot be re-checked on a fresh
-machine; and the positions-0-3 fidelity step is unchanged. Nothing here re-opens Phase 7's
-tiled prefill half or Phase 8.
+a reference environment rather than a build. `Tools/inkling2_goldens.py` was not committed when
+this was written, so the `blockResidual` / `middleCycle` / `relativeBias` gates could not be
+re-checked on a fresh machine -- **slice 83 committed the tool and its torch-free self-test**,
+so the producer now exists; what still needs the environment this machine no longer has is the
+reference RUN that writes the dump. The positions-0-3 fidelity step is unchanged. Nothing here
+re-opens Phase 7's tiled prefill half or Phase 8.
+
+### Slice 83: the goldens producer the gates name now exists, and its contract is checked against the Swift reader (the missing tool)
+
+**Route.** SubQ's decisions API, re-taken on slice 82's shape: `goldens_tool` **0.8752**
+(confidence 0.844, decisive), `phase9_suites` 0.1029, `activation_quantizers` 0.0183,
+`vision_cost` 0.0022, `small_open_items` 0.0014. `is_a_defect` **0.9780** (a verification hole a
+reader can see, not capability nobody asked for), `reproducible_now` 0.8814 -- and that second
+reading was optimistic in a way this slice records rather than hides: the tool is reproducible
+here, the DUMP is not.
+
+**The defect, stated plainly.** Three conformance gates (`blockResidual`, `middleCycle`,
+`relativeBias`) were `.verifiedAgainstReference`, and their own doc comments name
+`Inkling2HostForwardTests` as the check. That test's class doc, its skip message and all three
+gate comments name `Tools/inkling2_goldens.py` as the producer of the dump it reads. The file
+was never in `Tools/` and never in any commit, so on a fresh machine the entire host-forward gate
+skips, and three gates that claim a reference match rest on numbers nobody can re-derive. That
+is the same class of loss `#78` diagnosed for the logit dump, with one difference that makes it
+worse: here the repository itself asserted the producer existed.
+
+**What the machine says, and it bounds what this slice can claim.** The reference environment is
+gone: `/tmp/inkling_venv` does not exist, `transformers` is not importable from the system
+Python, and `Inkling2LoopForConditionalGeneration` is not in the public package -- it is the
+pinned build the 16 GB M1 Pro record describes. So this slice can write the producer and can
+verify its contract, and it cannot produce a dump. Everything below separates those two.
+
+**What shipped: `Tools/inkling2_goldens.py` (~1,130 lines, two halves).**
+
+- **The reference half** hooks the real checkpoint and writes `/tmp/inkling2_host_goldens.json`
+  (`ids`, `logits`, `visits`, `messages`, `finalRead`, plus a `provenance` block) and
+  `/tmp/inkling2_bias_ref.json` (`visits[].bias`), which is exactly the set the Swift reads.
+- **`visits` is captured on the binding this repo has already proven**: a forward hook on each
+  decoder layer, the same mechanic `Tools/inkling2_synthetic_golden.py` uses. A hook fires in
+  call order, which IS execution order, and a core layer's successive calls through the loop are
+  what number its passes -- so the gate's `(physicalLayer, occurrence)` regrouping reads the list
+  directly, and the list's overall order does not matter.
+- **The other three captures are located by a CANDIDATE POOL plus structural selection, not by a
+  guessed attribute path.** Which container the reference hangs a name off is not something this
+  repo can assert; what it CAN assert is the shape of the value. Candidates are pooled by the
+  names the checkpoint and the ledger publish (`relativepositionbias` / `rel_pos_bias` /
+  `rel_logits_proj`, `middle_cycle` / `cross_pass`, `attn_res` / `output_query`), and then
+  selected by what the forward actually did: the bias module fires once per call of ITS OWN
+  layer with a rank-3 `[heads][query][key]` output; the message module fires
+  `coreLayers x (passes - 1)` times with four channels each and is model-level; the final-read
+  module fires once, AFTER the last visit, at the model's hidden width. Every candidate and the
+  reason each was accepted or rejected is printed, and `--inventory` dumps the module tree for a
+  case the patterns miss.
+- **It refuses to guess rather than emitting a plausible empty list.** A capture that cannot be
+  located is omitted WITH a warning naming the gate it leaves unchecked, and that is safe by
+  construction because the Swift side already treats `messages`, `finalRead` and the bias file as
+  optional (`if !referenceMessages.isEmpty` and friends) -- so a partial run degrades to
+  visits-plus-logits and says so.
+- **The schedule it counts is the port's own.** `loop_config.num_passes` then `loop_num_passes`,
+  `core_start`/`core_end` then `loop_layer_index_start`/`_end`, resolved out of `text_config`
+  first -- mirroring `Inkling2Config.decode`'s precedence line for line. Verified against the
+  published `config.json` on this machine: 24 layers, 2304 hidden, 3 passes, core 6..18, and
+  therefore **48 visits**; the flat `inference/config.json` shape resolves the same numbers.
+- **The torch-free half is `--selftest`, and it is why a script that cannot run here is still a
+  verified script.** It builds a fake module tree carrying the checkpoint's own class and
+  parameter names, runs the SAME discovery, selection, emission and contract check, and asserts:
+  the payload satisfies every rule the Swift reader enforces; 51 decoy candidates are rejected by
+  structure -- a module at each anchor carrying the right name and the wrong fire count, the
+  wrong rank, or the wrong squareness, plus a second SQUARE bias candidate at layer 0 that only
+  the one-per-layer rule can retire; and six deliberately broken payloads are rejected -- a
+  missing visit, the wrong vocabulary, a three-channel message, a head-less bias visit, empty
+  ids, and a core layer that lost a loop pass. A contract check that accepted those would be
+  testing nothing.
+- **The producer/consumer pair is now self-checking.** `--selftest` also reads
+  `DynaMoE/DynaMoETests/Inkling2LogicTests.swift`, slices `Inkling2HostForwardTests`'s body, and
+  extracts every `dumped["KEY"]` and `biasRoot["KEY"]` it indexes. The tool must emit exactly
+  that set, in both directions: a reader that starts indexing a key the tool does not write fails
+  the self-test, and so does a tool key the reader stopped reading. A transcription of someone
+  else's expectations drifts; this makes the drift fail where it is introduced.
+
+**The three traps the self-test itself found, all worth carrying.**
+
+- **The bias capture fires once per call of its own LAYER, not once per visit.** The first
+  selection rule asked for one fire per visit overall and therefore rejected every honest
+  candidate (a non-core layer fires once; a core layer three times). The expected count has to
+  come from the layer calls the forward actually made, which the visit records already hold.
+- **A module tree that stores its children's names when they are attached reports the wrong
+  paths.** The fake stack was built before it was attached, so every layer was called `0.attn...`
+  while the real tree calls it `model.language_model.layers.0.attn...`, and a discovery rule keyed
+  on `layers.<i>` found nothing while the tree looked right. Torch derives the path at query
+  time; the fake now does too. The same defect would be invisible on the reference model and
+  fatal on the fixture, which is the reverse of the usual direction.
+- **The bias anchor collides with the projection the same layer publishes, and only SQUARENESS
+  separates them.** The checkpoint stores `attn.rel_logits_proj.proj` beside the bias module's
+  own weights, so a pattern pool on the anchor's last segment catches both, and the projection
+  fires exactly as often as the bias does (once per call of its layer). What distinguishes them
+  is the shape: a relative bias is square in query and key by construction, while the projection
+  emits `d_rel` logits against the prompt's query rows. A count-and-rank rule alone would have
+  appended two bias rows per visit, and the gate -- which regroups the bias dump by
+  `(layer, occurrence)` exactly as it does the visits -- would have compared half of them against
+  the wrong visit with no error anywhere. The contract also now asserts the bias dump's entry
+  count equals the visits', so a double-append cannot reach a reader in silence.
+
+**Gates.** `python3 Tools/inkling2_goldens.py --selftest` **passes** and prints 48 visits, 24
+message entries, 48 bias rows at 8-wide captures; layers bound at `model.language_model`, bias at
+one module per layer, messages at the model-level reader, final read at the post-visit module;
+51 candidates rejected by structure; and the reader cross-check agreeing on
+`['finalRead', 'ids', 'logits', 'messages', 'visits']` plus the bias dump's `['visits']`.
+`python3 -m py_compile` is clean, and the reference half fails with a sentence naming the missing
+environment rather than a bare `ModuleNotFoundError`. **No Swift or Metal file changed**, so no
+build was run and no existing suite's result moved; the file is new and unreferenced by the
+target.
+
+**What it deliberately cannot do.**
+
+- It cannot RUN the reference here, so the dump still does not exist on this machine and the
+  three gates still skip. What this slice buys is that the skip now names a tool that exists and
+  whose output contract is machine-checked, instead of naming nothing.
+- The three optional captures are located structurally, not by a path this repo has seen work.
+  The first real run should be read from its printed bindings: a wrong binding shows up as a
+  rejection line and an unchecked gate, never as a plausible number.
+- It does not produce the other three references the logit cases read
+  (`/tmp/inkling_tool_logits_ref.py`, `/tmp/inkling2_ref_tail.py`, `/tmp/inkling_greedy_ref.py`),
+  which were also never committed and are the same class of loss. A next slice can fold them in
+  on a machine where the environment still exists, and the reader cross-check pattern above
+  extends to them.
+
+**What this leaves.** The missing producer is closed; the missing REFERENCE RUN is not, and it is
+environment-bound rather than code-bound. Phase 9 item 1 (one consolidated evidence pass) and
+item 2 (live dogfooding) remain, as do the two activation quantizers and the positions-0-3
+fidelity step. Nothing here re-opens Phase 7's tiled prefill half or Phase 8.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
