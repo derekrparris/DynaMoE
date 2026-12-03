@@ -57,6 +57,21 @@
 //  blit would be the same copy but cannot be encoded inside the compute
 //  encoder the convolutions run in.
 //
+//  ## A quantized slot is the one fill this file cannot blit (slice 80)
+//
+//  Every other storage fills its KV slot with a blit of the position's FP32 row,
+//  which is why the driver refused `int8` until slice 79 gave it a device ring:
+//  a byte row has to be quantized per (row, KV head) on the device, so its fill
+//  is the same store dispatch the walk encodes (`inkling_kv_store_int8_f32`),
+//  one position at a time, into a compute encoder between the convolutions and
+//  the attention. The ordering is the blit's and for the blit's reason -- a row
+//  staged before the write would be the previous position's -- and quantizing on
+//  the host instead would read the row back and re-upload it, i.e. the copy the
+//  ring exists to remove. Measured in place: 1.935x at the median round against
+//  the INT8 walk, against FP32's 1.710x on the same machine, with its chunk arm
+//  12.4% cheaper than FP32's; parity 4.2e-07 on a chunk of one and no greedy
+//  token moved over 32 positions.
+//
 
 import Foundation
 import Metal
@@ -211,11 +226,17 @@ extension Inkling2MetalForward {
 
     /// Seven more in-flight positions, so a chunk of eight has a workspace and
     /// a position mirror per position. Slot 0 is always the caller's.
+    ///
+    /// A workspace stages ONE storage form and `attention` refuses a mismatch by
+    /// name, so the cache is keyed on the form it was built for: a forward whose
+    /// storage changed would otherwise be served a partner that reads its KV
+    /// rows as the other width.
     func chunkPartners(
         count: Int, storage: Inkling2KVStorage
     ) throws -> [(workspace: Inkling2DeviceWorkspace,
                   mirror: Inkling2DevicePositionState)] {
-        if let chunkPartnerCache, chunkPartnerCache.count >= count {
+        if let chunkPartnerCache, chunkPartnerCache.count >= count,
+           chunkPartnerCache.first?.workspace.stagedStorage == storage {
             return Array(chunkPartnerCache.prefix(count))
         }
         let sequence = try positionDeviceState().sequence
@@ -319,11 +340,16 @@ extension Inkling2MetalForward {
                     + "`positionCommitEveryVisit` takes is not available"
             )
         }
-        guard !host.states.contains(where: { $0.storage != .float32 }) else {
+        // A sequence is built for ONE storage form, and the scratch and partner
+        // workspaces below are built for it, so a mixed set is a caller's bug
+        // rather than something to patch per visit. Both forms fill their slot
+        // here (slice 80): FP32 with a blit, `int8` with the store dispatch
+        // slice 79 gave the walk -- a quantized ring cannot be blitted, and
+        // quantizing on the host would cost the copy the ring exists to remove.
+        guard host.states.allSatisfy({ $0.storage == storage }) else {
             throw Inkling2ForwardError.unsupported(
-                "the chunk driver fills every visit's slot with a blit of its FP32 row; an "
-                    + "int8 ring needs a quantize dispatch per position, so a prompt on that "
-                    + "storage walks the position loop instead"
+                "a chunk drives one KV storage form and these visits do not all hold "
+                    + storage.rawValue
             )
         }
         let hiddenWidth = config.hiddenSize
@@ -372,10 +398,11 @@ extension Inkling2MetalForward {
             appendsByVisit[try host.visitIndex(layer: layer, pass: pass), default: 0] += 1
         }
         for (visitIndex, state) in host.states.enumerated() {
-            guard let appends = appendsByVisit[visitIndex], state.storage == .float32 else {
-                continue
+            guard let appends = appendsByVisit[visitIndex] else { continue }
+            switch state.storage {
+            case .float32: state.attachRingFactory(fp32RingFactory)
+            case .int8: state.attachInt8RingFactory(int8RingFactory)
             }
-            state.attachRingFactory(fp32RingFactory)
             let width = state.isFullAttention
                 ? config.numKeyValueHeads * config.headDim
                 : config.swaNumKeyValueHeads * config.swaHeadDim
@@ -670,12 +697,13 @@ extension Inkling2MetalForward {
                 }
                 defer { open?.endEncoding() }
                 // This position's row in every visit's ring. The append is a
-                // BLIT (the per-position loop's own form) and it has to land
-                // between the convolutions that produce the row and the
-                // attention that reads it, so the visit runs as
-                // front / append / tail.
+                // BLIT for FP32 and a STORE DISPATCH for `int8` (slice 80), and
+                // either way it has to land between the convolutions that
+                // produce the row and the attention that reads it, so the visit
+                // runs as front / append / tail.
                 var reservations: [(slot: Int, base: Int, rows: Int, windowStart: Int)] = []
                 var attentionRings: [Inkling2FP32Ring?] = []
+                var attentionInt8Rings: [Inkling2INT8Ring?] = []
                 do {
                     let encoder = open!
                     // 1. The gates and the input norms, per position.
@@ -955,17 +983,30 @@ extension Inkling2MetalForward {
                                 "the reserved KV row has no Metal ring to write it into"
                             )
                         }
-                        guard let ring = state.fp32Ring,
-                              ring.owner is Inkling2DeviceRingOwner else {
-                            throw Inkling2ForwardError.unsupported(
-                                "the reserved KV row has no Metal ring to write it into"
-                            )
+                        switch state.storage {
+                        case .float32:
+                            guard let ring = state.fp32Ring,
+                                  ring.owner is Inkling2DeviceRingOwner else {
+                                throw Inkling2ForwardError.unsupported(
+                                    "the reserved KV row has no Metal ring to write it into"
+                                )
+                            }
+                            attentionRings.append(ring)
+                            attentionInt8Rings.append(nil)
+                        case .int8:
+                            guard let ring = state.int8Ring,
+                                  ring.owner is Inkling2DeviceINT8RingOwner else {
+                                throw Inkling2ForwardError.unsupported(
+                                    "the reserved INT8 KV row has no Metal ring to store it into"
+                                )
+                            }
+                            attentionRings.append(nil)
+                            attentionInt8Rings.append(ring)
                         }
                         reservations.append((
                             slot: reservation.slot, base: reservation.base,
                             rows: reservation.rows, windowStart: state.windowStart
                         ))
-                        attentionRings.append(ring)
                         // The push the NEXT position's convolution reads.
                         try pushHistory(
                             encoder: encoder, mirror: mirror, visit: visitIndex, index: 0,
@@ -981,12 +1022,22 @@ extension Inkling2MetalForward {
                 }
                 open?.endEncoding()
 
-                // 3b. The new KV rows. The per-position loop blits them into the
-                //     slot the reservation named and so does this, for the same
-                //     reason: a row staged before the write would be the previous
-                //     position's, and the attention below reads the ring.
+                // 3b. The new KV rows, into the slot the reservation named. A row
+                //     staged before the write would be the previous position's,
+                //     because the attention below reads the ring -- so the fill
+                //     has to land here, between the convolutions and the
+                //     attention.
+                //
+                //     FP32 is a blit (the per-position loop's own form). `int8`
+                //     CANNOT be: the row has to be quantized per (row, head) on
+                //     the device, so it is the same store dispatch slice 79 gave
+                //     the walk, one position at a time, ordered before the
+                //     attention by the encoder that carries it. Quantizing on
+                //     the host instead would read the row back and re-upload it,
+                //     which is the copy the ring exists to remove.
                 let kvRowBytes = layerKvBytes
-                do {
+                switch storage {
+                case .float32:
                     guard let blit = command.makeBlitCommandEncoder() else {
                         throw Inkling2ForwardError.unsupported("could not make a blit encoder")
                     }
@@ -1011,6 +1062,26 @@ extension Inkling2MetalForward {
                         )
                     }
                     blit.endEncoding()
+                case .int8:
+                    guard let store = command.makeComputeCommandEncoder() else {
+                        throw Inkling2ForwardError.unsupported(
+                            "could not make a compute encoder"
+                        )
+                    }
+                    for index in 0..<count {
+                        guard let ring = attentionInt8Rings[index] else {
+                            throw Inkling2ForwardError.unsupported(
+                                "the reserved INT8 KV row has no Metal ring to store it into"
+                            )
+                        }
+                        try encodeInt8KVStore(
+                            encoder: store,
+                            convolvedKey: workspaces[index].convolvedKey,
+                            convolvedValue: workspaces[index].convolvedValue,
+                            ring: ring, slot: reservations[index].slot, arena: arena
+                        )
+                    }
+                    store.endEncoding()
                 }
 
                 open = command.makeComputeCommandEncoder()
@@ -1028,6 +1099,7 @@ extension Inkling2MetalForward {
                             encoder: encoder, workspace: workspace, state: state,
                             rows: reservations[index].rows,
                             ring: attentionRings[index],
+                            int8Ring: attentionInt8Rings[index],
                             ringMapping: (
                                 slot: reservations[index].base, slots: state.ringSlots
                             ),

@@ -4003,9 +4003,17 @@ nonisolated public final class Inkling2MetalForward {
         // A split stages only its own chunk, so this is 1.2 KB at the widest
         // arm instead of the whole row count -- which is what let the shipped
         // form's 8,160-row threadgroup-memory ceiling disappear.
-        encoder.setThreadgroupMemoryLength(
-            threadgroupFloats * MemoryLayout<Float>.stride, index: 0
-        )
+        //
+        // Rounded up to a 16-byte multiple, which is what the device requires.
+        // The staging is `32 + chunk` floats (or `32 + 3 * chunk` grouped), so it
+        // is only a multiple of four floats at some chunk sizes: a one-row visit
+        // stages 33 floats = 132 B, which the driver runs and `MTL_DEBUG_LAYER`
+        // rejects by name. The kernel addresses its arrays from the front and
+        // leaves the tail unused, so the rounding costs nothing but the padding
+        // (slice 80 found this; it is the same class as the Engram gate's
+        // partials being sized at `lanes / 32` floats).
+        let stagedBytes = threadgroupFloats * MemoryLayout<Float>.stride
+        encoder.setThreadgroupMemoryLength((stagedBytes + 15) / 16 * 16, index: 0)
         Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: gridHeads * plan.splits, height: 1, depth: 1),
@@ -6827,7 +6835,9 @@ nonisolated public final class Inkling2MetalForward {
         storage: Inkling2KVStorage
     ) throws -> (workspace: Inkling2DeviceWorkspace,
                  mirror: Inkling2DevicePositionState) {
-        if let prefillPartners { return prefillPartners }
+        if let prefillPartners, prefillPartners.workspace.stagedStorage == storage {
+            return prefillPartners
+        }
         let sequence = try positionDeviceState().sequence
         let partner = try (
             workspace: Inkling2DeviceWorkspace(
@@ -6881,13 +6891,12 @@ nonisolated public final class Inkling2MetalForward {
             )
         }
         guard !embeddings.isEmpty else { return [:] }
-        // The chunk driver binds each visit's own FP32 ring and fills it with a
-        // blit, so an INT8 visit has no slot in it. An INT8 prompt walks the
-        // position loop instead, which is the same folded schedule with a
-        // quantize dispatch where the blit was (slice 79) -- a chunk's batching
-        // is a projection saving, and refusing the storage entirely would trade
-        // that saving for the staging copy the ring removes.
-        if Self.batchesPrefillProjections, storage == .float32 {
+        // Both storages take the chunk driver (slice 80): an INT8 visit's slot is
+        // filled by the same store dispatch the walk encodes, where FP32's is a
+        // blit. A chunk's batching is a projection saving and the two forms share
+        // every projected rail, so the only thing the storage changes is how the
+        // KV row reaches its ring.
+        if Self.batchesPrefillProjections {
             // Slice 69: the block is cut into chunks of up to eight positions
             // and each chunk runs ONE schedule with five slot dispatches inside
             // every visit. The arithmetic is the same dot product in a
