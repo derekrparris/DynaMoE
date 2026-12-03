@@ -321,8 +321,9 @@ extension Inkling2MetalForward {
         }
         guard !host.states.contains(where: { $0.storage != .float32 }) else {
             throw Inkling2ForwardError.unsupported(
-                "the chunk driver binds each visit's own FP32 ring; a chunk cannot "
-                    + "stage an int8 visit"
+                "the chunk driver fills every visit's slot with a blit of its FP32 row; an "
+                    + "int8 ring needs a quantize dispatch per position, so a prompt on that "
+                    + "storage walks the position loop instead"
             )
         }
         let hiddenWidth = config.hiddenSize

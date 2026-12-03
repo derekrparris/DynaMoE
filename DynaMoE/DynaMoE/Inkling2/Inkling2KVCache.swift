@@ -179,6 +179,128 @@ nonisolated final class Inkling2HostRingOwner {
 /// the attention reads the rows rather than a copy of them.
 public typealias Inkling2FP32RingFactory = (_ capacity: Int, _ width: Int) -> Inkling2FP32Ring?
 
+// MARK: - The INT8 ring's memory
+
+/// One INT8 ring's memory: two regions of `capacity * width` signed bytes,
+/// keys and values, plus two of `capacity * heads` FP16 scale words.
+///
+/// The FP32 ring's sibling, and it exists for the reason slice 78 measured:
+/// an `int8` visit kept `[[Int8]]` rows because "its staging is a quarter of
+/// the bytes, so there is nothing for a flat ring to win". That is true of a
+/// COPY and false of a BIND: with no ring a device walk has to stage the window
+/// into the workspace before it can attend, which at the published window is
+/// 13.03-13.15 ms of a 45.2 ms position (a 40% surcharge) and 6.17x the rows at
+/// 32,768, projected at 121.2-121.9 ms a position. A ring whose owner is a set
+/// of Metal buffers removes that copy for `int8` exactly as it did for FP32
+/// (slice 44), and the kernel maps a chronological row to a slot instead of
+/// reading a chronological copy.
+///
+/// The scale regions are per SLOT, not per retained row: a windowed visit drops
+/// rows from the front by advancing `ringHead`, so the slot a row lives in is
+/// the only stable address it has. A kernel therefore reads
+/// `keyScales[slot * heads + kvHead]` -- the same per-(token, KV head) contract
+/// `Inkling2KVQuantization` writes, which is `row * heads + kvHead` in the
+/// STAGED form because staging is chronological.
+nonisolated public final class Inkling2INT8Ring {
+    public let capacity: Int
+    public let width: Int
+    /// KV heads one row carries a scale for. The host rule and the device store
+    /// kernel both quantize per head, so a ring built under one count cannot be
+    /// read under another.
+    public let heads: Int
+    public let keys: UnsafeMutablePointer<Int8>
+    public let values: UnsafeMutablePointer<Int8>
+    public let keyScales: UnsafeMutablePointer<UInt16>
+    public let valueScales: UnsafeMutablePointer<UInt16>
+    /// The allocation behind the four regions, kept for the same reason the
+    /// FP32 ring keeps its own: a device ring's owner is the Metal buffer set
+    /// the kernel is handed.
+    public let owner: AnyObject?
+
+    public init(
+        capacity: Int,
+        width: Int,
+        heads: Int,
+        keys: UnsafeMutablePointer<Int8>,
+        values: UnsafeMutablePointer<Int8>,
+        keyScales: UnsafeMutablePointer<UInt16>,
+        valueScales: UnsafeMutablePointer<UInt16>,
+        owner: AnyObject?
+    ) {
+        self.capacity = capacity
+        self.width = width
+        self.heads = heads
+        self.keys = keys
+        self.values = values
+        self.keyScales = keyScales
+        self.valueScales = valueScales
+        self.owner = owner
+    }
+
+    /// The default ring: memory this object owns and frees with the ring.
+    public static func host(capacity: Int, width: Int, heads: Int) -> Inkling2INT8Ring? {
+        guard capacity > 0, width > 0, heads > 0 else { return nil }
+        let count = capacity * width
+        let scaleCount = capacity * heads
+        let keys = UnsafeMutablePointer<Int8>.allocate(capacity: count)
+        let values = UnsafeMutablePointer<Int8>.allocate(capacity: count)
+        let keyScales = UnsafeMutablePointer<UInt16>.allocate(capacity: scaleCount)
+        let valueScales = UnsafeMutablePointer<UInt16>.allocate(capacity: scaleCount)
+        keys.initialize(repeating: 0, count: count)
+        values.initialize(repeating: 0, count: count)
+        keyScales.initialize(repeating: 0, count: scaleCount)
+        valueScales.initialize(repeating: 0, count: scaleCount)
+        return Inkling2INT8Ring(
+            capacity: capacity, width: width, heads: heads,
+            keys: keys, values: values,
+            keyScales: keyScales, valueScales: valueScales,
+            owner: Inkling2HostINT8RingOwner(
+                keys: keys, values: values, keyScales: keyScales,
+                valueScales: valueScales, count: count, scaleCount: scaleCount
+            )
+        )
+    }
+}
+
+/// Frees a host INT8 ring's four regions when the ring goes away.
+nonisolated final class Inkling2HostINT8RingOwner {
+    private let keys: UnsafeMutablePointer<Int8>
+    private let values: UnsafeMutablePointer<Int8>
+    private let keyScales: UnsafeMutablePointer<UInt16>
+    private let valueScales: UnsafeMutablePointer<UInt16>
+    private let count: Int
+    private let scaleCount: Int
+
+    init(
+        keys: UnsafeMutablePointer<Int8>, values: UnsafeMutablePointer<Int8>,
+        keyScales: UnsafeMutablePointer<UInt16>, valueScales: UnsafeMutablePointer<UInt16>,
+        count: Int, scaleCount: Int
+    ) {
+        self.keys = keys
+        self.values = values
+        self.keyScales = keyScales
+        self.valueScales = valueScales
+        self.count = count
+        self.scaleCount = scaleCount
+    }
+
+    deinit {
+        keys.deinitialize(count: count)
+        keys.deallocate()
+        values.deinitialize(count: count)
+        values.deallocate()
+        keyScales.deinitialize(count: scaleCount)
+        keyScales.deallocate()
+        valueScales.deinitialize(count: scaleCount)
+        valueScales.deallocate()
+    }
+}
+
+/// Makes an INT8 ring of a given shape, or refuses it (nil). `heads` is part of
+/// the shape because the scale regions are sized by it.
+public typealias Inkling2INT8RingFactory =
+    (_ capacity: Int, _ width: Int, _ heads: Int) -> Inkling2INT8Ring?
+
 /// Marks a ring whose memory a device can both read and WRITE.
 ///
 /// The cache deliberately does not know what owns a ring's memory: a host ring
@@ -229,16 +351,6 @@ nonisolated public final class Inkling2VisitState {
     /// Keys and values, one row per retained position, chronologically.
     /// How these rows are held. FP32 unless the sequence asked otherwise.
     public let storage: Inkling2KVStorage
-    /// The stored rows in `storage`'s own form: one row per retained position,
-    /// chronologically, exactly as `keys`/`values` were handed in.
-    ///
-    /// Only `int8` uses these: an FP32 visit keeps its rows in the flat ring
-    /// below instead.
-    private var storedKeys: [[Int8]] = []
-    private var storedValues: [[Int8]] = []
-    /// Per (row, KV head) FP16 scales, K and V separately. Empty in FP32.
-    private var keyScales: [[UInt16]] = []
-    private var valueScales: [[UInt16]] = []
     /// The FP32 rows, in `float32` storage, as ONE flat ring: `ringSlots` rows
     /// of `ringWidth` floats, row 0 of the window at `ringSlot`, row `i` at
     /// `(ringSlot + i) % ringSlots`.
@@ -253,14 +365,19 @@ nonisolated public final class Inkling2VisitState {
     /// chronological row to a slot, which is what removes that 0.11 ms
     /// altogether (slice 44).
     ///
-    /// `int8` keeps its `[[Int8]]` rows: its staging is a quarter of the bytes
-    /// and the kernel reads a scale per (row, head), so there is nothing here
-    /// for a flat ring to win.
+    /// `int8` holds its rows in `int8Ring` for the same reason and on the same
+    /// terms (slice 79): a ring whose owner is a Metal buffer set is what lets
+    /// a device walk BIND the rows instead of staging them, and without one the
+    /// staging copy was 13.03-13.15 ms of a 45.2 ms position at the window.
     ///
-    /// The ring a device walk binds, once it has attached a factory. Nil while
-    /// an `int8` visit, or before the first append of an FP32 one.
+    /// The ring a device walk binds, once it has attached a factory. Nil before
+    /// the first append of either storage.
     public private(set) var fp32Ring: Inkling2FP32Ring?
-    /// Floats per row in the ring. Zero until the first append.
+    /// The same ring for `int8` storage: one signed byte per element plus one
+    /// FP16 scale per (row, KV head). Nil in `float32`, and in `int8` until the
+    /// first append.
+    public private(set) var int8Ring: Inkling2INT8Ring?
+    /// Elements per row in the ring. Zero until the first append.
     private var ringWidth = 0
     /// Ring slot holding the oldest retained row, and the rows currently held.
     private var ringHead = 0
@@ -270,6 +387,12 @@ nonisolated public final class Inkling2VisitState {
     private var ringFactory: Inkling2FP32RingFactory = { capacity, width in
         Inkling2FP32Ring.host(capacity: capacity, width: width)
     }
+    /// The `int8` twin, selected by `storage`. Attached by a device walk the same
+    /// way, and defaulted to a host ring so the host graph keeps working with no
+    /// factory at all.
+    private var int8Factory: Inkling2INT8RingFactory = { capacity, width, heads in
+        Inkling2INT8Ring.host(capacity: capacity, width: width, heads: heads)
+    }
 
     /// Slot the oldest held row occupies, and the slots the ring has. A reader
     /// that binds the ring maps row `i` to `(ringSlot + i) % ringSlots`.
@@ -278,9 +401,9 @@ nonisolated public final class Inkling2VisitState {
     /// Rows the ring has room for. Reserved, not compacted: a windowed visit
     /// ends up at its window, a full visit grows as its positions arrive.
     /// `residentBytes` reports the rows HELD, which is what a KV budget prices.
-    private var ringCapacity: Int { fp32Ring?.capacity ?? 0 }
+    private var ringCapacity: Int { fp32Ring?.capacity ?? int8Ring?.capacity ?? 0 }
 
-    /// Grows the FP32 ring so a batch of appends cannot have to grow it in the
+    /// Grows the ring so a batch of appends cannot have to grow it in the
     /// middle of one command buffer.
     ///
     /// A device position encodes every visit's append into ONE buffer, and a
@@ -289,11 +412,20 @@ nonisolated public final class Inkling2VisitState {
     /// is what keeps the growth where the previous segment has already been
     /// waited for.
     public func reserveRing(width: Int, rows: Int) throws {
-        guard storage == .float32, width > 0, rows > 0 else { return }
-        if fp32Ring == nil {
-            try resizeRing(toWidth: width, capacity: rows, rows: 0)
-        } else {
-            try ensureRingCapacity(rows)
+        guard width > 0, rows > 0 else { return }
+        switch storage {
+        case .float32:
+            if fp32Ring == nil {
+                try resizeRing(toWidth: width, capacity: rows, rows: 0)
+            } else {
+                try ensureRingCapacity(rows)
+            }
+        case .int8:
+            if int8Ring == nil {
+                try resizeRing(toWidth: width, capacity: rows, rows: 0)
+            } else {
+                try ensureRingCapacity(rows)
+            }
         }
     }
 
@@ -301,8 +433,16 @@ nonisolated public final class Inkling2VisitState {
     /// already exist refuses it: moving live rows between allocations is the
     /// caller's bug, not something a cache should do behind a reader's back.
     public func attachRingFactory(_ factory: @escaping Inkling2FP32RingFactory) {
-        guard ringCount == 0, fp32Ring == nil else { return }
+        guard storage == .float32, ringCount == 0, fp32Ring == nil else { return }
         ringFactory = factory
+    }
+
+    /// The `int8` twin of `attachRingFactory`. Kept a separate name rather than
+    /// an overload so a call site cannot attach the wrong storage's factory by
+    /// resolving the wrong closure type.
+    public func attachInt8RingFactory(_ factory: @escaping Inkling2INT8RingFactory) {
+        guard storage == .int8, ringCount == 0, int8Ring == nil else { return }
+        int8Factory = factory
     }
 
     /// Keys and values as FP32, one row per retained position, chronologically.
@@ -316,12 +456,12 @@ nonisolated public final class Inkling2VisitState {
     /// read, and it is the price of the cache actually being a quarter of the
     /// size.
     public var keys: [[Float]] {
-        storage == .float32 ? ringRows(fp32Ring?.keys)
-            : zip(storedKeys, keyScales).map { Self.dequantize($0, $1, headWidth: headWidth) }
+        if storage == .float32 { return ringRows(fp32Ring?.keys) }
+        return int8RingRows(int8Ring?.keys)
     }
     public var values: [[Float]] {
-        storage == .float32 ? ringRows(fp32Ring?.values)
-            : zip(storedValues, valueScales).map { Self.dequantize($0, $1, headWidth: headWidth) }
+        if storage == .float32 { return ringRows(fp32Ring?.values) }
+        return int8RingRows(int8Ring?.values)
     }
 
     /// Moves every retained key row into `destination`, in position order, and
@@ -343,31 +483,44 @@ nonisolated public final class Inkling2VisitState {
     /// wants the compact form (a device staging copy can hand these straight to
     /// a dequantizing kernel). Nil in `float32` storage.
     public func quantizedKey(_ row: Int) -> (stored: [Int8], scales: [UInt16])? {
-        guard storage == .int8, row >= 0, row < storedKeys.count else { return nil }
-        return (storedKeys[row], keyScales[row])
+        guard storage == .int8, row >= 0, row < rowCount,
+              let ring = int8Ring, ring.capacity > 0, ring.width > 0 else { return nil }
+        let slot = (ringHead + row) % ring.capacity
+        let stored = Array(UnsafeBufferPointer(
+            start: ring.keys + slot * ring.width, count: ring.width
+        ))
+        let scales = Array(UnsafeBufferPointer(
+            start: ring.keyScales + slot * ring.heads, count: ring.heads
+        ))
+        return (stored, scales)
     }
 
     public func quantizedValue(_ row: Int) -> (stored: [Int8], scales: [UInt16])? {
-        guard storage == .int8, row >= 0, row < storedValues.count else { return nil }
-        return (storedValues[row], valueScales[row])
+        guard storage == .int8, row >= 0, row < rowCount,
+              let ring = int8Ring, ring.capacity > 0, ring.width > 0 else { return nil }
+        let slot = (ringHead + row) % ring.capacity
+        let stored = Array(UnsafeBufferPointer(
+            start: ring.values + slot * ring.width, count: ring.width
+        ))
+        let scales = Array(UnsafeBufferPointer(
+            start: ring.valueScales + slot * ring.heads, count: ring.heads
+        ))
+        return (stored, scales)
     }
 
     /// Bytes the rows this cache HOLDS occupy, which is the number an INT8
     /// setting exists to move: the stored rows plus their FP16 scales.
     ///
-    /// Held rows, not reserved: the FP32 flat ring reserves up to twice the
-    /// rows it holds while a full-attention visit is growing, but a KV budget
-    /// prices the positions it can answer for, not the allocator's slack.
+    /// Held rows, not reserved: the flat ring reserves up to twice the rows it
+    /// holds while a full-attention visit is growing, but a KV budget prices the
+    /// positions it can answer for, not the allocator's slack.
     public var residentBytes: Int {
         if storage == .float32 {
             return ringCount * ringWidth * 2 * MemoryLayout<Float>.stride
         }
-        let rows = storedKeys.count
-        let keyWidth = storedKeys.first?.count ?? 0
-        let valueWidth = storedValues.first?.count ?? 0
-        let scales = (keyScales.first?.count ?? 0) + (valueScales.first?.count ?? 0)
-        return rows * (keyWidth + valueWidth) * MemoryLayout<Int8>.stride
-            + rows * scales * MemoryLayout<UInt16>.stride
+        guard let ring = int8Ring, ring.width > 0 else { return 0 }
+        return ringCount * ring.width * 2 * MemoryLayout<Int8>.stride
+            + ringCount * ring.heads * 2 * MemoryLayout<UInt16>.stride
     }
     /// Absolute position of the next row to be appended.
     public private(set) var committedPositions = 0
@@ -435,32 +588,26 @@ nonisolated public final class Inkling2VisitState {
             writeRingRow(value, into: fp32Ring?.values, at: ringCount)
             ringCount += 1
         case .int8:
-            // Per KV head, both directions, as the device kernel does it: one
-            // scale per (token, head), the row read back as stored * scale.
+            // Per KV head, both directions, as the device store kernel does it:
+            // one factor per (token, head), the row read back as stored * scale.
             //
-            // The head width is taken BEFORE the closure: it reads the stored
-            // rows, and reading them while `&storedKeys` is in flight is an
-            // overlapping access (measured: Swift traps it as "Fatal access
-            // conflict", not as a wrong number).
-            let headWidth = max(1, key.count / max(1, heads))
-            func quantize(_ row: [Float], into stored: inout [[Int8]], scales: inout [[UInt16]]) {
-                var bytes = [Int8](repeating: 0, count: row.count)
-                var rowScales = [UInt16](repeating: 0, count: heads)
-                for head in 0..<heads {
-                    let range = (head * headWidth)..<min(row.count, (head + 1) * headWidth)
-                    guard !range.isEmpty else { continue }
-                    let factor = Inkling2KVQuantization.scale(row[range])
-                    let inverse = 1 / factor
-                    for index in range {
-                        bytes[index] = Inkling2KVQuantization.store(row[index], inverseScale: inverse)
-                    }
-                    rowScales[head] = Float16(factor).bitPattern
-                }
-                stored.append(bytes)
-                scales.append(rowScales)
+            // A host append quantizes on the host and writes the ring; a device
+            // one reserves the slot and fills it with a dispatch (slice 79).
+            // Both use `Inkling2KVQuantization`, so the bytes do not depend on
+            // which side produced them -- a resumed prefix dequantizes the same
+            // way whichever path wrote it.
+            if key.count != ringWidth { try resizeRing(toWidth: key.count) }
+            guard ringWidth > 0 else {
+                return windowStart..<(windowStart + rowCount)
             }
-            quantize(key, into: &storedKeys, scales: &keyScales)
-            quantize(value, into: &storedValues, scales: &valueScales)
+            try ensureRingCapacity(ringCount + 1)
+            writeInt8RingRow(
+                key, into: int8Ring?.keys, scales: int8Ring?.keyScales, at: ringCount
+            )
+            writeInt8RingRow(
+                value, into: int8Ring?.values, scales: int8Ring?.valueScales, at: ringCount
+            )
+            ringCount += 1
         }
         return finishAppend()
     }
@@ -468,27 +615,45 @@ nonisolated public final class Inkling2VisitState {
     /// Reserves the slot a DEVICE-written row goes into, growing the ring (and
     /// learning its width) first.
     ///
-    /// The counts advance here rather than after the blit, because everything a
+    /// The counts advance here rather than after the write, because everything a
     /// reader derives from them -- the ring's base slot, the rows it holds, the
     /// window that starts at this position, the kernel's own `windowStart` --
     /// has to describe the post-append window while the reader is being
     /// ENCODED, and the buffer that fills the slot may not have run yet. A blit
-    /// encoded into that same buffer is ordered before the dispatch that reads
-    /// the row, which is the whole reason the append can leave the host.
+    /// or a quantize dispatch encoded into that same buffer is ordered before
+    /// the dispatch that reads the row, which is the whole reason the append can
+    /// leave the host.
     ///
-    /// Nil when the rows are not in memory a device can write: an `int8` visit,
-    /// a host ring, a zero-width row. The caller then takes `append`, which is
-    /// the copy path.
+    /// Nil when the rows are not in memory a device can write: a host ring, a
+    /// zero-width row. The caller then takes `append`, which is the copy path.
     ///
     /// Throws only when a growth's factory refuses the allocation, exactly as
     /// `append` does.
     public func reserveRingAppend(width: Int) throws -> Inkling2RingReservation? {
-        guard storage == .float32, width > 0 else { return nil }
+        guard width > 0 else { return nil }
+        let hadRing = ringCapacity > 0
         if width != ringWidth { try resizeRing(toWidth: width) }
         try ensureRingCapacity(ringCount + 1)
-        guard let ring = fp32Ring, ring.owner is Inkling2DeviceWritableRing,
-              ring.capacity > 0 else { return nil }
-        let slot = (ringHead + ringCount) % ring.capacity
+        let owner: AnyObject?
+        switch storage {
+        case .float32: owner = fp32Ring?.owner
+        case .int8: owner = int8Ring?.owner
+        }
+        guard let owner, owner is Inkling2DeviceWritableRing, ringCapacity > 0 else {
+            // A reservation that this call CREATED a ring for, and then could not
+            // use, must not leave the visit holding a host ring it never asked
+            // for: the host graph's rows are the `[[Float]]`/`[[Int8]]` form and
+            // a caller that stages its own rows depends on that. Only a ring this
+            // call made, and never wrote, is undone.
+            if !hadRing, ringCount == 0 {
+                fp32Ring = nil
+                int8Ring = nil
+                ringWidth = 0
+                ringHead = 0
+            }
+            return nil
+        }
+        let slot = (ringHead + ringCount) % ringCapacity
         ringCount += 1
         _ = finishAppend()
         return Inkling2RingReservation(slot: slot, base: ringSlot, rows: rowCount)
@@ -511,15 +676,11 @@ nonisolated public final class Inkling2VisitState {
     }
 
     /// Rows the cache holds, in either storage.
-    public var rowCount: Int {
-        storage == .int8 ? storedKeys.count : ringCount
-    }
+    public var rowCount: Int { ringCount }
 
     /// The width of one row (K and V have the same width here: both are
     /// `kvHeads * headDim`), without dequantizing anything.
-    public var rowWidth: Int {
-        storage == .int8 ? (storedKeys.first?.count ?? 0) : ringWidth
-    }
+    public var rowWidth: Int { ringWidth }
 
     /// KV heads, so a scale is per head and not per row.
     public var heads: Int = 1
@@ -538,26 +699,10 @@ nonisolated public final class Inkling2VisitState {
     }
 
     private func dropFirst(_ count: Int) {
-        if storage == .int8 {
-            storedKeys.removeFirst(count)
-            storedValues.removeFirst(count)
-            keyScales.removeFirst(count)
-            valueScales.removeFirst(count)
-        } else {
-            let drop = min(count, ringCount)
-            guard drop > 0 else { return }
-            ringHead = (ringHead + drop) % max(1, ringCapacity)
-            ringCount -= drop
-        }
-    }
-
-    /// `stored * scale`, per head, as attention reads it.
-    static func dequantize(_ stored: [Int8], _ scales: [UInt16], headWidth: Int) -> [Float] {
-        guard !scales.isEmpty, headWidth > 0 else { return stored.map(Float.init) }
-        return stored.enumerated().map { index, byte in
-            let head = min(index / headWidth, scales.count - 1)
-            return Inkling2KVQuantization.load(byte, scale: scales[head])
-        }
+        let drop = min(count, ringCount)
+        guard drop > 0 else { return }
+        ringHead = (ringHead + drop) % max(1, ringCapacity)
+        ringCount -= drop
     }
 
     /// Drops every row at or after `positions`: the rollback a rejected
@@ -567,15 +712,7 @@ nonisolated public final class Inkling2VisitState {
         let removed = max(0, committedPositions - positions)
         committedPositions = positions
         if removed > 0 {
-            if storage == .int8 {
-                let drop = min(removed, storedKeys.count)
-                storedKeys.removeLast(drop)
-                storedValues.removeLast(drop)
-                keyScales.removeLast(min(drop, keyScales.count))
-                valueScales.removeLast(min(drop, valueScales.count))
-            } else {
-                ringCount -= min(removed, ringCount)
-            }
+            ringCount -= min(removed, ringCount)
         }
         return removed
     }
@@ -615,13 +752,10 @@ nonisolated public final class Inkling2VisitState {
 
     public func reset() {
         fp32Ring = nil
+        int8Ring = nil
         ringWidth = 0
         ringHead = 0
         ringCount = 0
-        storedKeys.removeAll()
-        storedValues.removeAll()
-        keyScales.removeAll()
-        valueScales.removeAll()
         committedPositions = 0
         windowStart = 0
         convolutionHistory = convolutionHistory.map { _ in [] }
@@ -640,6 +774,65 @@ nonisolated public final class Inkling2VisitState {
             rows.append(Array(UnsafeBufferPointer(start: base + start, count: ringWidth)))
         }
         return rows
+    }
+
+    /// One `int8` row as `[[Float]]`, chronologically: the reader's form, and
+    /// `stored * scale` per head exactly as the kernel dequantizes.
+    private func int8RingRows(_ base: UnsafeMutablePointer<Int8>?) -> [[Float]] {
+        guard let base, let ring = int8Ring, ringWidth > 0, ringCount > 0, ringCapacity > 0
+        else { return [] }
+        let scales = base == ring.keys ? ring.keyScales : ring.valueScales
+        let factor = max(1, ring.heads)
+        let headWidth = max(1, ringWidth / factor)
+        var rows = [[Float]]()
+        rows.reserveCapacity(ringCount)
+        for row in 0..<ringCount {
+            let slot = (ringHead + row) % ringCapacity
+            var dequantized = [Float](repeating: 0, count: ringWidth)
+            for index in 0..<ringWidth {
+                let head = min(index / headWidth, factor - 1)
+                dequantized[index] = Inkling2KVQuantization.load(
+                    base[slot * ringWidth + index],
+                    scale: scales[slot * factor + head]
+                )
+            }
+            rows.append(dequantized)
+        }
+        return rows
+    }
+
+    /// Writes one `int8` row (quantized on the host, by the same rule the
+    /// device store kernel applies) at ring position `index`.
+    private func writeInt8RingRow(
+        _ row: [Float],
+        into base: UnsafeMutablePointer<Int8>?,
+        scales: UnsafeMutablePointer<UInt16>?,
+        at index: Int
+    ) {
+        guard let base, let scales, ringWidth > 0, ringCapacity > 0 else { return }
+        let slot = (ringHead + index) % ringCapacity
+        // The RING's own head count, which `resizeRing` built from this visit's:
+        // the scale region is addressed by (slot, head) and sized by it, so a
+        // count taken from anywhere else could write past the end.
+        let headCount = max(1, int8Ring?.heads ?? heads)
+        let headWidth = max(1, ringWidth / headCount)
+        for head in 0..<headCount {
+            let range = (head * headWidth)..<min(ringWidth, (head + 1) * headWidth)
+            guard !range.isEmpty else { continue }
+            var factor: Float = 0
+            for element in range {
+                factor = max(factor, abs(element < row.count ? row[element] : 0))
+            }
+            factor = max(factor, 1e-7) / 127
+            let inverse = 1 / factor
+            for element in range {
+                let value = element < row.count ? row[element] : 0
+                base[slot * ringWidth + element] = Inkling2KVQuantization.store(
+                    value, inverseScale: inverse
+                )
+            }
+            scales[slot * headCount + head] = Float16(factor).bitPattern
+        }
     }
 
     /// Every retained row into `destination`, in position order: one `memcpy`
@@ -704,35 +897,80 @@ nonisolated public final class Inkling2VisitState {
     /// Rebuilds the ring with a new row width and/or capacity, keeping the
     /// held rows in position order from slot 0.
     ///
-    /// The allocation comes from `ringFactory`, so a device walk's growth is
-    /// another pair of shared Metal buffers and the old pair is released with
-    /// the old ring once its rows have been copied out.
+    /// The allocation comes from the storage's own factory, so a device walk's
+    /// growth is another set of shared Metal buffers and the old set is
+    /// released with the old ring once its rows have been copied out.
     private func resizeRing(
         toWidth width: Int, capacity: Int? = nil, rows: Int? = nil
     ) throws {
         guard width > 0 else { return }
         let held = rows ?? ringCount
         let target = capacity ?? max(held, 16)
-        guard let next = ringFactory(target, width) else {
-            throw Inkling2ForwardError.unsupported(
-                "could not allocate an FP32 KV ring of \(target) rows x \(width) floats"
-            )
-        }
-        if let old = fp32Ring, old.width > 0, old.capacity > 0, held > 0 {
-            let copyWidth = min(old.width, width)
-            for row in 0..<held {
-                let from = ((ringHead + row) % old.capacity) * old.width
-                memcpy(
-                    next.keys + row * width, old.keys + from,
-                    copyWidth * MemoryLayout<Float>.stride
-                )
-                memcpy(
-                    next.values + row * width, old.values + from,
-                    copyWidth * MemoryLayout<Float>.stride
+        switch storage {
+        case .float32:
+            guard let next = ringFactory(target, width) else {
+                throw Inkling2ForwardError.unsupported(
+                    "could not allocate an FP32 KV ring of \(target) rows x \(width) floats"
                 )
             }
+            if let old = fp32Ring, old.width > 0, old.capacity > 0, held > 0 {
+                let copyWidth = min(old.width, width)
+                for row in 0..<held {
+                    let from = ((ringHead + row) % old.capacity) * old.width
+                    memcpy(
+                        next.keys + row * width, old.keys + from,
+                        copyWidth * MemoryLayout<Float>.stride
+                    )
+                    memcpy(
+                        next.values + row * width, old.values + from,
+                        copyWidth * MemoryLayout<Float>.stride
+                    )
+                }
+            }
+            fp32Ring = next
+        case .int8:
+            let headCount = max(1, heads)
+            guard let next = int8Factory(target, width, headCount) else {
+                throw Inkling2ForwardError.unsupported(
+                    "could not allocate an INT8 KV ring of \(target) rows x \(width) bytes"
+                )
+            }
+            if let old = int8Ring, old.width > 0, old.capacity > 0, held > 0 {
+                let copyWidth = min(old.width, width)
+                // The scale regions are addressed by (slot, head), so a ring
+                // grown under a different head count would move every scale to
+                // the wrong column. The count is the sequence's own and does
+                // not change under a ring, which is why this is a refusal and
+                // not a conversion.
+                guard old.heads == headCount else {
+                    throw Inkling2ForwardError.unsupported(
+                        "an INT8 KV ring of \(old.heads) heads cannot be re-laid out "
+                            + "under \(headCount)"
+                    )
+                }
+                for row in 0..<held {
+                    let from = ((ringHead + row) % old.capacity) * old.width
+                    memcpy(
+                        next.keys + row * width, old.keys + from,
+                        copyWidth * MemoryLayout<Int8>.stride
+                    )
+                    memcpy(
+                        next.values + row * width, old.values + from,
+                        copyWidth * MemoryLayout<Int8>.stride
+                    )
+                    let fromScale = ((ringHead + row) % old.capacity) * headCount
+                    memcpy(
+                        next.keyScales + row * headCount, old.keyScales + fromScale,
+                        headCount * MemoryLayout<UInt16>.stride
+                    )
+                    memcpy(
+                        next.valueScales + row * headCount, old.valueScales + fromScale,
+                        headCount * MemoryLayout<UInt16>.stride
+                    )
+                }
+            }
+            int8Ring = next
         }
-        fp32Ring = next
         ringWidth = width
         ringHead = 0
         ringCount = held

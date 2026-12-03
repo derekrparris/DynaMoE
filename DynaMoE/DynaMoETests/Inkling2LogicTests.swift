@@ -507,6 +507,41 @@ final class Inkling2KVStorageTests: XCTestCase {
         }
     }
 
+    /// The INT8 twin of `WritableRingOwner`: four regions, and the same claim
+    /// that a device may write them.
+    private final class WritableInt8RingOwner: Inkling2DeviceWritableRing {
+        let keys: UnsafeMutablePointer<Int8>
+        let values: UnsafeMutablePointer<Int8>
+        let keyScales: UnsafeMutablePointer<UInt16>
+        let valueScales: UnsafeMutablePointer<UInt16>
+        let count: Int
+        let scaleCount: Int
+
+        init(count: Int, scaleCount: Int) {
+            self.count = count
+            self.scaleCount = scaleCount
+            keys = .allocate(capacity: count)
+            keys.initialize(repeating: 0, count: count)
+            values = .allocate(capacity: count)
+            values.initialize(repeating: 0, count: count)
+            keyScales = .allocate(capacity: scaleCount)
+            keyScales.initialize(repeating: 0, count: scaleCount)
+            valueScales = .allocate(capacity: scaleCount)
+            valueScales.initialize(repeating: 0, count: scaleCount)
+        }
+
+        deinit {
+            keys.deinitialize(count: count)
+            keys.deallocate()
+            values.deinitialize(count: count)
+            values.deallocate()
+            keyScales.deinitialize(count: scaleCount)
+            keyScales.deallocate()
+            valueScales.deinitialize(count: scaleCount)
+            valueScales.deallocate()
+        }
+    }
+
     private func visit(
         storage: Inkling2KVStorage, heads: Int = 1, window: Int = 4, full: Bool = true, width: Int = 4
     ) -> Inkling2VisitState {
@@ -776,8 +811,166 @@ final class Inkling2KVStorageTests: XCTestCase {
         )
         XCTAssertNil(
             try visit(storage: .int8).reserveRingAppend(width: width),
-            "an int8 visit has no FP32 ring"
+            "an int8 visit with a host ring is not device-writable"
         )
+    }
+
+    /// The INT8 ring holds the bytes and factors the RULE defines, and costs the
+    /// resident memory the KV budget prices.
+    ///
+    /// Slice 79 gives `int8` a flat ring so a device walk can bind it instead of
+    /// staging it, and the store rule now has two producers of the same bytes:
+    /// this ring writer on the host and `inkling_kv_store_int8_f32` on the
+    /// device. A resumed prefix dequantizes whatever wrote it, so the host side
+    /// is pinned to the rule element by element rather than to a fixture, and
+    /// `residentBytes` to the byte model.
+    func testAnInt8RingHoldsTheRuleStoredBytes() throws {
+        let rows = 9, width = 6, heads = 2, window = 4
+        let state = visit(storage: .int8, heads: heads, window: window, full: false, width: width)
+        var keys: [[Float]] = []
+        var values: [[Float]] = []
+        for index in 0..<rows {
+            let key = (0..<width).map { Float(index * 10 + $0) / 7 }
+            // The second head is 100x the first's magnitude, so a factor taken
+            // over the whole row instead of the head is a different set of bytes.
+            let value = (0..<width).map { dimension in
+                dimension < width / heads ? Float(index) * 0.01 : -Float(index + 1)
+            }
+            keys.append(key)
+            values.append(value)
+            _ = try state.append(key: key, value: value)
+        }
+        let ring = try XCTUnwrap(state.int8Ring, "an int8 visit holds a ring")
+        XCTAssertEqual(ring.heads, heads)
+        XCTAssertEqual(ring.width, width)
+        XCTAssertEqual(state.rowCount, window)
+
+        /// The rule, applied the way `Inkling2KVQuantization.stored` applies it
+        /// except that it spans one head instead of the whole row.
+        func rule(_ row: [Float]) -> ([Int8], [UInt16]) {
+            var stored = [Int8](repeating: 0, count: width)
+            var scales = [UInt16](repeating: 0, count: heads)
+            let headWidth = width / heads
+            for head in 0..<heads {
+                let range = (head * headWidth)..<((head + 1) * headWidth)
+                let factor = Inkling2KVQuantization.scale(row[range])
+                let inverse = 1 / factor
+                for index in range {
+                    stored[index] = Inkling2KVQuantization.store(row[index], inverseScale: inverse)
+                }
+                scales[head] = Float16(factor).bitPattern
+            }
+            return (stored, scales)
+        }
+
+        // The held rows are the LAST `window` of the nine; the ring's head has
+        // advanced past the three it dropped.
+        XCTAssertEqual(state.windowStart, rows - window)
+        for row in 0..<state.rowCount {
+            let source = rows - window + row
+            let key = try XCTUnwrap(state.quantizedKey(row))
+            let value = try XCTUnwrap(state.quantizedValue(row))
+            XCTAssertEqual(key.stored, rule(keys[source]).0, "key row \(row)")
+            XCTAssertEqual(key.scales, rule(keys[source]).1, "key row \(row) factors")
+            XCTAssertEqual(value.stored, rule(values[source]).0, "value row \(row)")
+            XCTAssertEqual(value.scales, rule(values[source]).1, "value row \(row) factors")
+        }
+        // The reader's form is `stored * scale`, per head, which is what the
+        // host graph and the dequantizing kernels both see.
+        let headWidth = width / heads
+        for row in 0..<state.rowCount {
+            let source = rows - window + row
+            let (stored, scales) = rule(keys[source])
+            for dimension in 0..<width {
+                let head = min(dimension / headWidth, heads - 1)
+                XCTAssertEqual(
+                    state.keys[row][dimension],
+                    Inkling2KVQuantization.load(stored[dimension], scale: scales[head]),
+                    accuracy: 0, "key row \(row) element \(dimension)"
+                )
+            }
+        }
+        // The bytes the budget prices: one byte per element plus one FP16 a
+        // (row, KV head), K and V separately.
+        XCTAssertEqual(
+            state.residentBytes,
+            window * width * 2 + window * heads * 2 * 2
+        )
+    }
+
+    /// A reserved INT8 append names the slot a host append would have used, so
+    /// the attention can be encoded against the window before the store runs.
+    ///
+    /// The INT8 twin of slice 45's FP32 reservation case: two visits fed the
+    /// same rows, one through `append` and one through the reservation plus a
+    /// write of the quantized bytes into the slot it named. A reservation that
+    /// named the wrong slot, or advanced the head twice, fails on the rows the
+    /// reader dequantizes -- including across a window wrap, where the newest
+    /// row overwrites the oldest slot and the mapping stops being the identity.
+    func testAnInt8ReservedAppendNamesTheSlotAnAppendWouldHaveUsed() throws {
+        let width = 6, heads = 2, window = 3, positions = 9
+        let appended = visit(storage: .int8, heads: heads, window: window, full: false, width: width)
+        let reserved = visit(storage: .int8, heads: heads, window: window, full: false, width: width)
+        reserved.attachInt8RingFactory { capacity, ringWidth, ringHeads in
+            let owner = WritableInt8RingOwner(
+                count: capacity * ringWidth, scaleCount: capacity * ringHeads
+            )
+            return Inkling2INT8Ring(
+                capacity: capacity, width: ringWidth, heads: ringHeads,
+                keys: owner.keys, values: owner.values,
+                keyScales: owner.keyScales, valueScales: owner.valueScales,
+                owner: owner
+            )
+        }
+        let headWidth = width / heads
+
+        /// What the device store writes into a slot: the host rule, per head.
+        func store(_ row: [Float], into base: UnsafeMutablePointer<Int8>,
+                   scales: UnsafeMutablePointer<UInt16>, slot: Int) {
+            for head in 0..<heads {
+                let range = (head * headWidth)..<min(width, (head + 1) * headWidth)
+                let factor = Inkling2KVQuantization.scale(row[range])
+                let inverse = 1 / factor
+                for index in range {
+                    base[slot * width + index] = Inkling2KVQuantization.store(
+                        row[index], inverseScale: inverse
+                    )
+                }
+                scales[slot * heads + head] = Float16(factor).bitPattern
+            }
+        }
+
+        var slotCounts = Set<Int>()
+        for position in 0..<positions {
+            let key = (0..<width).map { Float(position * 10 + $0) }
+            let value = key.map { -$0 }
+            let range = try appended.append(key: key, value: value)
+            let reservation = try XCTUnwrap(reserved.reserveRingAppend(width: width))
+            let ring = try XCTUnwrap(reserved.int8Ring)
+            store(key, into: ring.keys, scales: ring.keyScales, slot: reservation.slot)
+            store(value, into: ring.values, scales: ring.valueScales, slot: reservation.slot)
+            slotCounts.insert(reservation.slot)
+
+            XCTAssertEqual(reservation.base, reserved.ringSlot, "position \(position)")
+            XCTAssertEqual(reservation.rows, reserved.rowCount, "position \(position)")
+            XCTAssertEqual(
+                range, reserved.windowStart..<(reserved.windowStart + reserved.rowCount),
+                "position \(position)"
+            )
+            XCTAssertEqual(reserved.committedPositions, appended.committedPositions)
+            XCTAssertEqual(reserved.windowStart, appended.windowStart, "position \(position)")
+            XCTAssertEqual(reserved.ringSlots, appended.ringSlots, "position \(position)")
+            XCTAssertEqual(reserved.keys, appended.keys, "position \(position)")
+            XCTAssertEqual(reserved.values, appended.values, "position \(position)")
+        }
+        // Nine appends over a three-row window: the head advances by the three
+        // the window dropped, so the mapping really is `(slot + row) % slots`
+        // and not the identity. The ring's capacity is larger than the window,
+        // so the slots themselves do not wrap here -- the head does.
+        XCTAssertEqual(slotCounts.count, positions, "every append took a fresh slot")
+        XCTAssertEqual(appended.ringSlot, positions - window)
+        XCTAssertEqual(appended.rowCount, window)
+        XCTAssertEqual(appended.windowStart, positions - window)
     }
 
     /// The scale is per KV HEAD: one head's large values must not coarsen
