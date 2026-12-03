@@ -138,4 +138,45 @@ public nonisolated enum PromptMarkers {
         }
         return sanitized
     }
+
+    // MARK: - Binary payloads
+
+    /// Matches inline `data:...;base64,...` payloads of 256+ base64 characters.
+    private static let inlineBase64Regex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: "data:[a-zA-Z0-9.+/-]{1,64};base64,([A-Za-z0-9+/=]{256,})", options: [])
+    }()
+
+    /// Matches standalone base64 runs of 768+ characters (embedded binary blobs that
+    /// no model can read and that otherwise flood the truncation tail with gibberish).
+    private static let longBase64Regex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: "[A-Za-z0-9+/=]{768,}", options: [])
+    }()
+
+    /// Replaces inline and standalone base64 runs with compact placeholders.
+    ///
+    /// The second half of what a tool result has to survive before it is pasted
+    /// into a prompt. It lives beside the marker table because every caller that
+    /// renders untrusted text applies the two together: the live tool loop
+    /// (`AgentHarness.sanitizeText`) and, since the history rebuild has to
+    /// reproduce that loop byte for byte, `ChatPromptFormatter` as well. A
+    /// second copy of these patterns is exactly how the two paths would drift.
+    public static func scrubBinaryPayloads(_ text: String) -> String {
+        var s = text
+        if let re = inlineBase64Regex {
+            let ns = NSMutableString(string: s)
+            for m in re.matches(in: s as String, options: [], range: NSRange(location: 0, length: ns.length)).reversed() {
+                let b64Len = m.range(at: 1).length
+                ns.replaceCharacters(in: m.range, with: "[inline base64 data omitted (\(b64Len) chars)]")
+            }
+            s = ns as String
+        }
+        if let re2 = longBase64Regex {
+            let ns2 = NSMutableString(string: s)
+            for m2 in re2.matches(in: s as String, options: [], range: NSRange(location: 0, length: ns2.length)).reversed() {
+                ns2.replaceCharacters(in: m2.range, with: "[long base64 run omitted (\(m2.range.length) chars)]")
+            }
+            s = ns2 as String
+        }
+        return s
+    }
 }

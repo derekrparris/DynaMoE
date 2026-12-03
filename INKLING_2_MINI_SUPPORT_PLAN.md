@@ -23,7 +23,24 @@ sources instead of one, and the same slice found and fixed a defect in slice 83'
 an untrimmed row is the checkpoint's PADDED unembedding (201,024) rather than the port's
 `unpadded_vocab_size` (200,058), which no value comparison could see because the check was
 handed the dump's own width, and which the gate's FIRST assertion would have reported as a
-conformance failure rather than as padding.
+conformance failure rather than as padding. Slice 85 then turned Phase 9 item 1 from an untried
+gate into a measured one, and the answer is that the suite was NOT green: the whole `DynaMoETests`
+target at `-O` ran 289 classes with 2,816 cases passing, 208 skipping (opt-in measurement tables
+and absent-model cases) and **14 failing, every one of them reproducing alone**. Every Inkling
+suite is clean (38 classes, 287 passed, 0 failed) and the server/MCP/skills/adapters half is clean
+(57 classes, 700 passed); the failures sit in the legacy `DynaMoETests` class (4), the
+web-research dogfood class (9) and one DeepSeek formatter gate. That gate was a REAL defect and is
+fixed -- the live tool-continuation and the history rebuild neutralized a role marker differently,
+so a post-tool chat turn for DeepSeek V4.1 could not extend its pinned prefix -- while the other
+thirteen are pre-existing collisions with deliberate redesigns (progressive tool disclosure, a
+reshaped `tools_load` payload, conversation-scoped subagent registries, a deleted prompt block)
+and one model-bound diagnostic, each recorded with its cause rather than papered over. The Metal
+debug layer, run here for the first time, found FOUR validation violations and reported them as
+ZERO test failures because XCTest restarts the process after a crash: three dispatch sites in the
+test harness itself staged threadgroup memory that was not a 16-byte multiple or was past the
+device's 32 KiB ceiling, and one called `inkling_attention_f32` without its score-dump bindings.
+Production was already correct on all four counts; the instrument was not, which is why the gate
+now exists.
 **Slice-level detail carried below the status line** (the long form of the loaded-port
 records; it was displaced out of the status paragraph by later edits and is kept here
 because the facts in it are the slice records' evidence):
@@ -4089,6 +4106,135 @@ the reference RUN (environment-bound), Phase 9 item 1 (one consolidated evidence
 (reference-bound), and the recorded positions-0-3 fidelity step, whose own next probe needs the
 reference hooked at position 5. Nothing here re-opens Phase 7's tiled prefill half or Phase 8.
 
+### Slice 85: the suite ran for the first time and it was not green -- one in-port defect fixed, thirteen pre-existing failures named, and the Metal debug layer found four violations in the tests themselves (Phase 9 item 1)
+
+**Route.** SubQ's decisions API, re-taken on slice 84's shape: `phase9_evidence_pass` **0.9094**
+(confidence 0.8868, decisive), `phase9_dogfood` 0.0545, `vision_cost` 0.0343,
+`activation_quantizers` 0.0010, `positions_0_3_fidelity` 0.0009, and `is_verifiable_here`
+**0.9952** (it needs a build and local runs, not the reference environment). A second route
+decided the SCOPE once the pass had found 14 failures: `fix_scope` = **`port_defect_only` 0.9738**
+(confidence 0.9651) over `record_only` 0.0202, `port_and_stale_assertions` 0.0057 and
+`all_fourteen` 0.0004, with `stale_is_safe` 0.9989 -- i.e. the seven assertions whose demanded
+behaviour was deliberately removed ARE safe to rewrite, but not in this slice.
+
+**What was run, and what "the suite" means here.** Phase 9 item 1 asks for "full model-independent
+Swift and Rust suites, all Inkling suites, [and] relevant server suites" with evidence of executed
+cases. That is not the same as running one class: the target is 91 files and 343 classes, and the
+last time anything recorded a full run was the 16 GB machine's partial pass. So:
+
+| Run | Command shape | Result |
+| --- | --- | --- |
+| Rust core | `cargo test` | 22 passed, 0 failed |
+| Whole `DynaMoETests` target, `-O` | `build-for-testing` + `test-without-building`, `-parallel-testing-enabled NO`, smoke class excluded | **289 classes, 2819 passed, 13 failed, 206 skipped**, 2094 s of case time |
+| Server smoke, isolation | `-only-testing:DynaMoETests/ServerControllerSmokeTests` | 29 passed, 1 skipped |
+| Metal debug layer | a copy of the built `.xctestrun` with `MTL_DEBUG_LAYER=1` in the test target's `EnvironmentVariables`, passed as `-xctestrun` | **108 passed, 0 failed, 48 skipped, 0 validation violations, 0 process restarts** |
+
+Aggregates from the same run: **Inkling 38 classes / 287 passed / 78 skipped / 0 failed**,
+DeepSeek 100 / 625 / 109 / 0 (once the gate below was fixed), server + MCP + skills + subagents +
+adapters 57 / 700 / 0 / 0. The 78 Inkling skips are opt-in measurement tables (the `dynamoe_inkling2_*`
+markers), absent-model cases, and the three reference-dump consumers slice 83/84 gave producers to.
+The 206 total skips are the same pattern across every family plus the absent Spark/Ornith/Gemma
+snapshots.
+
+- **Two of those skips were the harness's, not the reference's, and they now RUN.**
+  `Inkling2SyntheticForwardTests` skipped because `/tmp/inkling2_synth` did not exist, and the
+  generator (`Tools/inkling2_synthetic.py`) is numpy-only, so this machine can write it:
+  `python3 Tools/inkling2_synthetic.py /tmp/inkling2_synth` produces 448 tensors in 1.2 MB and
+  `testTheFixtureCatalogIsExhaustiveAndStrict` and `testAFailedPositionCommitsNothing` go from
+  skipped to PASSED. The other two cases in that class need the reference's goldens
+  (`Tools/inkling2_synthetic_golden.py`, torch) and stay skipped by name.
+- **The generator takes its output directory POSITIONALLY.** `--out /tmp/...` writes a directory
+  literally named `--out` in the working tree (which is what the first run did, and it had to be
+  deleted). Worth knowing before a future slice runs it.
+
+**The one defect this slice fixed, and it was a real one.** `testTheLiveContinuationSuffixMatches
+TheHistoryRender` (the `#39` gate) failed on both of its thinking arms: "the rebuilt history must
+end the way the live loop's continuation does". The two paths did not agree, and the reason is a
+race between two redesigns that landed in different slices:
+
+- the LIVE path renders a tool result as `dialect.escaped(AgentHarness.sanitizeText(text))`;
+- the HISTORY rebuild (`ChatPromptFormatter.formatConversation`, DeepSeek branch) rendered it as
+  `dialect.escaped(text)` and nothing else;
+- `DeepSeekV41PromptDialect.escaped` neutralizes a role marker by inserting U+FEFF after its first
+  character (`<|User|>` becomes `<FEFF|User|>`), while `PromptMarkers.sanitizeControlMarkers`
+  rewrites the whole marker (`[User]`). Before the Skills hardening added every family's markers
+  to the sanitizer table the two happened to coincide because the sanitizer never touched
+  DeepSeek's fullwidth pair; after it, they do not.
+
+So a post-tool chat turn for this family rebuilt a prompt whose tool-output body differed from the
+one the pin was recorded from -- which is exactly the case the gate exists for, and the follow-up
+turn's whole prefix was lost. The fix puts ONE owner on each half: `PromptMarkers.scrubBinaryPayloads`
+(the base64 scrub, moved out of `AgentHarness` where it was private, with its two regexes) and
+`PromptMarkers.sanitizeControlMarkers`, applied in that order by BOTH
+`AgentHarness.sanitizeText` and the formatter's DeepSeek tool-result branch. `AgentHarness.sanitize`
+is now one line delegating to them, so a second copy of those patterns cannot drift. The change is
+idempotent on the text that is actually stored (`ContentView` stores
+`AgentHarness.renderToolResultForModel(...)`, i.e. already-sanitized), so no pinned prompt moved;
+it only closes the divergence for text that reached a transcript raw. Verified: that gate 11/11,
+plus `DeepSeekV41PromptRenderTests` 11, `DeepSeekV41ToolDialectTests` 28,
+`ReasoningRoundTripTests` 18 and `ServerImagePartsTests` 30 in the same run.
+
+**The Metal debug layer answered "0 failures" while the process was dying.** With
+`MTL_DEBUG_LAYER=1` the first run reported **101 passed, 0 failed** and FOUR assertions:
+`length(148) must be a multiple of 16 bytes`, `length(332)` the same,
+`length(32896) must be <= 32768`, and
+`Compute Function(inkling_attention_f32): missing Buffer binding at index 16 for scoreDump[0]`.
+XCTest RESTARTS the process after a crash, so a validation trap arrives as
+`Restarting after unexpected exit, crash, or test timeout` rather than as a failed case -- the
+same "a test that skips is not a test that passes" class, one layer down. All four were in this
+port's TEST HARNESS, not in the shipping path, and production was already right on all four
+counts:
+
+- `Inkling2MetalForward.attention` rounds its staging to a 16-byte multiple (slice 80 found
+  exactly this) and refuses a staging past `maxThreadgroupMemoryLength`; the shipped split kernels
+  also bind their score dump (18/19) and ring (20/21). The single-threadgroup
+  `inkling_attention_f32` "stays in the shader as the reference this path is checked against", so
+  every dispatch of it is a test's -- and one test predated its two extra bindings.
+- The test-side sizes were `(32 + chunk) * 4` and `(32 + 3 * chunk) * 4` (148 B and 332 B at the
+  fixture's chunk counts), and the 8,192-row arm of the attention-split sweep stages 32,896 B on a
+  32,768 B device -- which is not a bug but the very finding slice 32 recorded when it made the
+  split chunked.
+
+What shipped is one file-level `inkling2StagedBytes(_:)`, every staging site in the file routed
+through it (nine dispatches), the missing score-dump bindings added, and the sweep's arms guarded:
+an arm past the staging ceiling is PRINTED as skipped and the 8,192-row arm compares against the
+narrowest split that fits instead of against a dispatch the device cannot form. Re-run: **0
+assertions, 0 restarts, 108 passed**.
+
+**The thirteen that were recorded rather than fixed**, each reproduced ALONE before being called
+pre-existing:
+
+| Case (line) | Cause, traced |
+| --- | --- |
+| `DynaMoETests.testToolDiscoverLoadUnloadLifecycle` (1003, 1019) | asserts `grep_search` is core-loaded; 7642668 "streamline initial tools and tool use" (2026-09-12) removed it in favour of disclosure. `tools_load`'s `registration` flag also lives per-tool inside `result.tools[]` now (AgentHarness:2191), not at `result.registration` |
+| `DynaMoETests.testInterAgentMessagingAndListTool` (12420-12422) | `SendSubagentMessageTool` refuses a subagent from another conversation (`parentSessionId == AgentHarness.executingSessionId`, 1fa9862, 2026-11-19); the test spawns with no session context, so the tool answers "not found" and records nothing |
+| `DynaMoETests.testTruncatedAndMalformedToolCallRecovery` (11312) | `hasTruncatedToolCall` (rewritten 51be468, 2026-09-22) short-circuits on `after.contains("</function>")`, so `<function=shell_run\n</function>` reads as NOT truncated. Either the rule or the assertion is wrong and this case is the only witness |
+| `DynaMoETests.testQwen38FlashNextForward` (1822) | "Output is all zeros!" -- a hand-built 48-layer diagnostic on the Qwen3.8-Flash-Next-FP8 snapshot. Model- and hardware-bound, outside this port |
+| `ModelDogfoodAndPrefixCacheTests.testAgentHarnessWebResearchPromptGuardrails` (13149-13154), `...TemporalGroundingAndVendorDomainValidation` (13234-13236), `...StructuredSectionsAndReleaseCyclePromptGuardrails` (13318-13322) | all three assert a `Web Research & Grounding Guidelines` block that was DELETED on 2026-09-09 (d69dc7d "harness updates") in favour of machine-readable payload fields (`ground_truth_notice`, `search_engine`, `sections`) |
+| `ModelDogfoodAndPrefixCacheTests.testAgentHarnessBuildSystemPromptIncludesDateTime` (12975, 12977) | asserts `grep_search` is advertised and `web_search` is not; disclosure dropped the first, and `tools_load`'s own description names `web_search` as an example, so the word is present without a schema |
+| `ModelDogfoodAndPrefixCacheTests.testPressReleaseNoiseStrippingAndGroundTruthNotices` (13380) | its fixture puts `is_official_domain` at the top level while the notice needs `result.results[].is_official_domain`, so no notice is injected |
+| `ModelDogfoodAndPrefixCacheTests.testWebFetchNoiseAndTemplateStripping` (13100) | the HTML cleaner strips BRACED template tokens (`\{[A-Za-z0-9_$.]+\}`) but the fixture asserts a BARE `$price.display.smart` is stripped. Unclassified: stale fixture or a missing rule |
+| `ModelDogfoodAndPrefixCacheTests.testWebFetchStructuredSectionsAndAriaGridExtraction` (13289, 13303, 13305), `...HeadlessChromeWebSearchToolExecution` (12891-12898), `...HeadlessChromeDOMExtractionFallback` (12916) | the web-fetch / headless-Chrome extraction assertions. Unclassified: stale fixture or a real regression in the scraper, which needs its own slice and its own fixtures |
+
+None of the thirteen is reachable from this port's turn path, and none was caused by it: the
+Inkling suites are green in the same run, and each failure's cause is a commit outside `Inkling2/`.
+
+**What this deliberately does not do.** It does not rewrite the thirteen tests. The route's
+`stale_is_safe` reading says seven of them are safe to rewrite (the redesign that removed the
+demanded behaviour is in git history and the replacement is covered elsewhere), but rewriting an
+assertion to match behaviour is a decision that belongs with the subsystem's owner and needs the
+replacement's own coverage read first -- a blanket "make the suite green" pass would have buried
+the one real defect this slice found among thirteen cosmetic edits. It also does not touch the
+three unclassified scraper cases, the Qwen diagnostic, or Phase 9 item 2.
+
+**What this leaves.** Phase 9 item 1 is now MEASURED rather than assumed, and its exit gate
+("all required suites pass", "Metal validation finds no binding/threadgroup violations") is
+half-met: the Inkling suites and every server/adapter/agent suite pass, the validation layer is
+clean, and thirteen failures outside this port are named with their causes. Item 2 (live
+dogfooding) remains, as do `/v1/models` vision pricing, the two activation quantizers and the
+positions-0-3 fidelity step -- the last three all reference-bound. Nothing here re-opens Phase 7's
+tiled prefill half or Phase 8.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -4157,7 +4303,7 @@ The workspace is what spends the storage choice on memory. `Inkling2DeviceWorksp
 
 **Work**
 
-1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements.
+1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements. *(Slice 85 RAN it: the whole `DynaMoETests` target at `-O` on fresh derived data -- 289 classes, 2,819 passed, 13 failed, 206 skipped and 0 failures inside this port -- plus the Rust core (22) and the server smoke class in isolation (29). The Metal debug layer needed four test-harness fixes before it could answer (three unrounded or oversized threadgroup stagings and one missing buffer binding), and it is now clean: 108 passed, 0 violations, 0 restarts. The 13 failures are named with their causes in slice 85's table; none is reachable from this port's turn path.)*
 2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding.
 3. Update the README/project docs, settings/help, architecture labels, quantization display, conformance ledger, and `Benchmarks/PERF_FINDINGS.md` with final findings and rejected optimizations. *(Slice 81 did this family's half: README, the settings guide's KV card, the availability and load comments, the conformance ledger's log line, and a new `Benchmarks/PERF_FINDINGS.md` section carrying the shipped ladder, the measured negatives and the open items. The ARCHITECTURE label and the quantization display were already correct and are pinned by `testDiscoveryNamesTheFamilyAndItsQuantization`. Item 4 -- the validated-revision contract -- is still open.)*
 4. Record which reference revision and checkpoint hash was validated, and make new checkpoint/config rev changes fail closed until revalidated. *(Slice 82 CLOSED this for the family: `Inkling2CheckpointIdentity` records the decoded config's structure, the catalog's slot mapping and the digests of `config.json` / `tokenizer.json` / `chat_template.jinja` / `hf_quant_config.json`, refuses a checkpoint whose graph or prompts moved (by name, with the way past it), reports a re-saved file without refusing it, and is computed and logged once per forward build in `CompletionEngine`. It keys on CONTENT rather than the revision id because this machine holds two revisions of this model with identical blobs for every file the port reads -- the test proving that is `testEverySnapshotOfTheSameModelIsTheSameIdentity`, and it is why a revision-keyed gate would have refused `refs/main`. What it cannot see: the weights' values, which no rule here depends on.)*
