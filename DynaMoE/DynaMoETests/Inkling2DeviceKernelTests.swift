@@ -5957,6 +5957,319 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         XCTAssertGreaterThan(abs(actual[0]), 1e-4)
     }
 
+    /// The ring-addressed INT8 form of the shipped quad-lanes kernel, against the
+    /// host rule's own `stored * scale` dequantization.
+    ///
+    /// This is slice 79's kernel: the FP32 shipped form's arithmetic line for
+    /// line, with each row read as a signed byte times its per-(SLOT, KV head)
+    /// factor. The fixture is the one the staged INT8 case uses -- a head width
+    /// narrower than the 32-lane threadgroup, more query heads than KV heads,
+    /// per-head scales of different magnitudes, and a row at a negative distance
+    /// -- plus the two things only a ring can get wrong:
+    ///
+    ///   * the cache is WINDOWED, so `ringHead` has advanced and the scale block
+    ///     is addressed by slot rather than by chronological row;
+    ///   * the four-row pass walks a slot rotation that WRAPS mid-pass, so a
+    ///     `slot3` computed without the wrap reads the wrong row in the middle
+    ///     of an otherwise correct pass.
+    ///
+    /// A scale read at `row * kvHeads` instead of `slot * kvHeads` is exact on
+    /// the first rows and wrong once the head has advanced, which is why the
+    /// window is smaller than the rows appended.
+    func testTheRingAddressedInt8AttentionMatchesTheHostRule() throws {
+        let (device, _, _) = try environment()
+        let heads = 4, kvHeads = 2, headDim = 8
+        let kvWidth = kvHeads * headDim
+        let window = 5, dRel = 3, extent = 6
+
+        // Ten appends over a five-row window: the head advances, so the slot a
+        // kept row lives in disagrees with its chronological index.
+        let state = Inkling2VisitState(
+            isFullAttention: false, window: window,
+            stateWidths: [kvWidth, kvWidth, 64, 64],
+            historyDepth: 3, storage: .int8, heads: kvHeads
+        )
+        state.attachInt8RingFactory { capacity, width, heads in
+            Inkling2INT8Ring.host(capacity: capacity, width: width, heads: heads)
+        }
+        let rowsGiven = 10
+        for index in 0..<rowsGiven {
+            let key = values(kvWidth, seed: 200 + index)
+            let value = values(kvWidth, seed: 300 + index).map { $0 * 6 }
+            _ = try state.append(key: key, value: value)
+        }
+        let ring = try XCTUnwrap(state.int8Ring)
+        XCTAssertGreaterThanOrEqual(ring.capacity, window)
+        XCTAssertEqual(state.rowCount, window, "the window caps what is kept")
+        // The ring's slots are the cache's own, so the kernel is handed exactly
+        // what `ringSlot`/`ringSlots` report.
+        let ringSlot = state.ringSlot
+        let ringSlots = state.ringSlots
+
+        let query = values(heads * headDim, seed: 71)
+        let relative = values(heads * dRel, seed: 92)
+        let bank = values(dRel * extent, seed: 93)
+        let sink = values(heads, seed: 94)
+        let position = state.windowStart + state.rowCount - 1
+
+        let queryBuffer = try buffer(device, query)
+        let keyBuffer = try bytes(device, Array(UnsafeBufferPointer(
+            start: ring.keys, count: ringSlots * kvWidth
+        )))
+        let valueBuffer = try bytes(device, Array(UnsafeBufferPointer(
+            start: ring.values, count: ringSlots * kvWidth
+        )))
+        let keyScaleBuffer = try bits(device, Array(UnsafeBufferPointer(
+            start: ring.keyScales, count: ringSlots * kvHeads
+        )))
+        let valueScaleBuffer = try bits(device, Array(UnsafeBufferPointer(
+            start: ring.valueScales, count: ringSlots * kvHeads
+        )))
+        let relativeBuffer = try buffer(device, relative)
+        let bankBuffer = try buffer(device, bank)
+        let sinkBuffer = try buffer(device, sink)
+        let outputBuffer = try buffer(device, [Float](repeating: 0, count: heads * headDim))
+        let partialsBuffer = try buffer(
+            device, [Float](repeating: 0, count: heads * (headDim + 2))
+        )
+        let dumpBuffer = try buffer(device, [Float](repeating: 0, count: window))
+        let dumps = try flag(device, false)
+        let core = try [
+            UInt32(heads), UInt32(heads / kvHeads), UInt32(headDim), UInt32(kvWidth),
+            UInt32(state.rowCount), UInt32(state.windowStart), UInt32(position),
+            UInt32(dRel), UInt32(extent), UInt32(window), UInt32(1)
+        ].map { try buffer(device, [$0]) }
+        let ringConstants = try [UInt32(ringSlot), UInt32(ringSlots)]
+            .map { try buffer(device, [$0]) }
+        let combine = try [
+            UInt32(heads), UInt32(headDim), UInt32(1)
+        ].map { try buffer(device, [$0]) }
+        try run(
+            "inkling_attention_split_quad_lanes_int8_f32",
+            threads: (heads, 1, 1), threadgroup: (32, 1, 1),
+            threadgroupMemory: (32 + window) * MemoryLayout<Float>.stride,
+            byThreadgroup: true
+        ) { encoder in
+            encoder.setBuffer(queryBuffer, offset: 0, index: 0)
+            encoder.setBuffer(keyBuffer, offset: 0, index: 1)
+            encoder.setBuffer(valueBuffer, offset: 0, index: 2)
+            encoder.setBuffer(keyScaleBuffer, offset: 0, index: 3)
+            encoder.setBuffer(valueScaleBuffer, offset: 0, index: 4)
+            encoder.setBuffer(relativeBuffer, offset: 0, index: 5)
+            encoder.setBuffer(bankBuffer, offset: 0, index: 6)
+            encoder.setBuffer(sinkBuffer, offset: 0, index: 7)
+            encoder.setBuffer(partialsBuffer, offset: 0, index: 8)
+            for (index, constant) in core.enumerated() {
+                encoder.setBuffer(constant, offset: 0, index: 9 + index)
+            }
+            // The INT8 twin keeps the staged kernel's score-dump tail (20/21),
+            // so the ring parameters are 22/23 rather than the FP32 form's
+            // 20/21. Binding them one slot early overwrites `dumpsScores` with a
+            // slot index and leaves `ringSlots` unbound.
+            encoder.setBuffer(dumpBuffer, offset: 0, index: 20)
+            encoder.setBuffer(dumps, offset: 0, index: 21)
+            for (index, constant) in ringConstants.enumerated() {
+                encoder.setBuffer(constant, offset: 0, index: 22 + index)
+            }
+        }
+        try run(
+            "inkling_attention_split_combine_f32",
+            threads: (heads, 1, 1), threadgroup: (32, 1, 1), byThreadgroup: true
+        ) { encoder in
+            encoder.setBuffer(partialsBuffer, offset: 0, index: 0)
+            encoder.setBuffer(outputBuffer, offset: 0, index: 1)
+            for (index, constant) in combine.enumerated() {
+                encoder.setBuffer(constant, offset: 0, index: 2 + index)
+            }
+        }
+        let actual = read(outputBuffer, heads * headDim)
+
+        // The host rule over the SAME ring: chronological row `i` is slot
+        // `(ringSlot + i) % ringSlots`, and its factor is that slot's own.
+        let keyBytes = Array(UnsafeBufferPointer(start: ring.keys, count: ringSlots * kvWidth))
+        let valueBytes = Array(UnsafeBufferPointer(start: ring.values, count: ringSlots * kvWidth))
+        let keyScaleBits = Array(UnsafeBufferPointer(
+            start: ring.keyScales, count: ringSlots * kvHeads
+        ))
+        let valueScaleBits = Array(UnsafeBufferPointer(
+            start: ring.valueScales, count: ringSlots * kvHeads
+        ))
+        var expected = [Float](repeating: 0, count: heads * headDim)
+        let scaling = 1 / Float(headDim).squareRoot()
+        for head in 0..<heads {
+            let kvHead = head / (heads / kvHeads)
+            var combined = [Float](repeating: 0, count: window + 1)
+            for row in 0..<state.rowCount {
+                let slot = (ringSlot + row) % ringSlots
+                var dot: Float = 0
+                for dimension in 0..<headDim {
+                    dot += query[head * headDim + dimension]
+                        * Inkling2KVQuantization.load(
+                            keyBytes[slot * kvWidth + kvHead * headDim + dimension],
+                            scale: keyScaleBits[slot * kvHeads + kvHead]
+                        )
+                }
+                let distance = position - (state.windowStart + row)
+                var bias: Float = 0
+                if distance >= 0, distance < extent {
+                    for r in 0..<dRel {
+                        bias += relative[head * dRel + r] * bank[r * extent + distance]
+                    }
+                }
+                combined[row] = dot * scaling + bias
+            }
+            combined[window] = sink[head]
+            let maximum = combined.max() ?? 0
+            let exponentials = combined.map { exp($0 - maximum) }
+            let denominator = exponentials.reduce(0, +)
+            for row in 0..<state.rowCount {
+                let slot = (ringSlot + row) % ringSlots
+                let weight = exponentials[row] / denominator
+                for dimension in 0..<headDim {
+                    expected[head * headDim + dimension] += weight
+                        * Inkling2KVQuantization.load(
+                            valueBytes[slot * kvWidth + kvHead * headDim + dimension],
+                            scale: valueScaleBits[slot * kvHeads + kvHead]
+                        )
+                }
+            }
+        }
+        for index in actual.indices {
+            XCTAssertEqual(actual[index], expected[index], accuracy: 2e-5, "element \(index)")
+        }
+        XCTAssertGreaterThan(Set((0..<heads).map { actual[$0 * headDim] }).count, 1)
+        XCTAssertGreaterThan(abs(actual[0]), 1e-4)
+        // The window really did advance, or the slot addressing above is the
+        // trivial "row i is row i" and the case proves nothing.
+        XCTAssertGreaterThan(state.windowStart, 0)
+    }
+
+    /// The device's INT8 store writes the bytes and the factors the HOST rule
+    /// would, which is what lets a prefix written by a device visit be resumed
+    /// by a host one.
+    ///
+    /// One threadgroup a KV head, so the two shapes that break a quantization
+    /// scale are both in the fixture: a head whose values are 100x another's (a
+    /// scale taken over the whole row rather than the head), and a width that is
+    /// NOT a multiple of the head count (the ragged tail the host rule covers
+    /// with `min(width, (head + 1) * headWidth)`). A zero row is included
+    /// because the floored factor is the one value that can round to zero in
+    /// FP16 and turn the row into NaN.
+    func testTheDeviceStoresTheInt8RowTheHostRuleWould() throws {
+        let (device, _, _) = try environment()
+        let heads = 3
+        // 3 heads over 20 columns: 6, 6 and 8, so the last head takes the tail
+        // a `width / heads` divisor would drop.
+        let kvWidth = 20
+        let capacity = 3
+        let headWidth = kvWidth / heads
+
+        func row(seed: Int) -> [Float] {
+            let base = values(kvWidth, seed: seed)
+            return (0..<kvWidth).map { index in
+                index < headWidth ? base[index] * 0.01 : base[index]
+            }
+        }
+        let keyRows = [row(seed: 400), [Float](repeating: 0, count: kvWidth), row(seed: 402)]
+        let valueRows = [row(seed: 410), row(seed: 411), [Float](repeating: 0, count: kvWidth)]
+
+        let storedKeys = try bytes(device, [Int8](repeating: 0, count: capacity * kvWidth))
+        let storedValues = try bytes(device, [Int8](repeating: 0, count: capacity * kvWidth))
+        let keyScales = try bits(device, [UInt16](repeating: 0, count: capacity * heads))
+        let valueScales = try bits(device, [UInt16](repeating: 0, count: capacity * heads))
+        let constants = try [
+            UInt32(kvWidth), UInt32(heads)
+        ].map { try buffer(device, [$0]) }
+        let threadgroup = min(1024, max(32, ((kvWidth / heads + 31) / 32) * 32))
+        for slot in 0..<capacity {
+            let keyBuffer = try buffer(device, keyRows[slot])
+            let valueBuffer = try buffer(device, valueRows[slot])
+            let slotConstant = try buffer(device, [UInt32(slot)])
+            try run(
+                "inkling_kv_store_int8_f32",
+                threads: (heads, 1, 1), threadgroup: (threadgroup, 1, 1),
+                threadgroupMemory: 32 * MemoryLayout<Float>.stride, byThreadgroup: true
+            ) { encoder in
+                encoder.setBuffer(keyBuffer, offset: 0, index: 0)
+                encoder.setBuffer(valueBuffer, offset: 0, index: 1)
+                encoder.setBuffer(storedKeys, offset: 0, index: 2)
+                encoder.setBuffer(storedValues, offset: 0, index: 3)
+                encoder.setBuffer(keyScales, offset: 0, index: 4)
+                encoder.setBuffer(valueScales, offset: 0, index: 5)
+                for (index, constant) in constants.enumerated() {
+                    encoder.setBuffer(constant, offset: 0, index: 6 + index)
+                }
+                encoder.setBuffer(slotConstant, offset: 0, index: 8)
+            }
+        }
+
+        let storedKeyBytes = Array(UnsafeBufferPointer(
+            start: storedKeys.contents().bindMemory(to: Int8.self, capacity: capacity * kvWidth),
+            count: capacity * kvWidth
+        ))
+        let storedValueBytes = Array(UnsafeBufferPointer(
+            start: storedValues.contents().bindMemory(to: Int8.self, capacity: capacity * kvWidth),
+            count: capacity * kvWidth
+        ))
+        let keyScaleBits = Array(UnsafeBufferPointer(
+            start: keyScales.contents().bindMemory(to: UInt16.self, capacity: capacity * heads),
+            count: capacity * heads
+        ))
+        let valueScaleBits = Array(UnsafeBufferPointer(
+            start: valueScales.contents().bindMemory(to: UInt16.self, capacity: capacity * heads),
+            count: capacity * heads
+        ))
+
+        func expected(_ row: [Float]) -> ([Int8], [UInt16]) {
+            var bytes = [Int8](repeating: 0, count: row.count)
+            var scales = [UInt16](repeating: 0, count: heads)
+            let width = max(1, row.count / heads)
+            for head in 0..<heads {
+                let range = (head * width)..<min(row.count, (head + 1) * width)
+                guard !range.isEmpty else { continue }
+                let factor = Inkling2KVQuantization.scale(row[range])
+                let inverse = 1 / factor
+                for index in range {
+                    bytes[index] = Inkling2KVQuantization.store(row[index], inverseScale: inverse)
+                }
+                scales[head] = Float16(factor).bitPattern
+            }
+            return (bytes, scales)
+        }
+
+        for slot in 0..<capacity {
+            let (keyBytes, keyExpected) = expected(keyRows[slot])
+            let (valueBytes, valueExpected) = expected(valueRows[slot])
+            for index in 0..<kvWidth {
+                XCTAssertEqual(
+                    storedKeyBytes[slot * kvWidth + index], keyBytes[index],
+                    "slot \(slot) key element \(index)"
+                )
+                XCTAssertEqual(
+                    storedValueBytes[slot * kvWidth + index], valueBytes[index],
+                    "slot \(slot) value element \(index)"
+                )
+            }
+            for head in 0..<heads {
+                XCTAssertEqual(
+                    Float16(bitPattern: keyScaleBits[slot * heads + head]),
+                    Float16(bitPattern: keyExpected[head]),
+                    "slot \(slot) key head \(head) factor"
+                )
+                XCTAssertEqual(
+                    Float16(bitPattern: valueScaleBits[slot * heads + head]),
+                    Float16(bitPattern: valueExpected[head]),
+                    "slot \(slot) value head \(head) factor"
+                )
+            }
+        }
+        // The zero row stored zero rather than a NaN byte, and the first head's
+        // 100x smaller values still occupied their range.
+        XCTAssertEqual(storedKeyBytes[kvWidth], 0)
+        XCTAssertEqual(storedValueBytes[2 * kvWidth], 0)
+        XCTAssertGreaterThan(abs(Int(storedKeyBytes[0])), 1)
+    }
+
     /// An INT8 visit stages its rows as BYTES plus a per-head scale block, and
     /// a visit in the other storage is refused rather than misread.
     ///
@@ -13253,16 +13566,16 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// Both cannot stand, so this walks the length and replaces the table with
     /// a curve.
     ///
-    /// **The two KV forms are not the same shape of work, and that is the
-    /// second thing this measures.** Only a `.float32` visit can bind a device
-    /// ring (`Inkling2MetalForward.swift:3224`); an `.int8` visit dequantizes
-    /// and copies every row it attends over into the workspace on every
-    /// position, which is 630 MB at this length and grows with the context --
-    /// and `runPosition` REFUSES a copied ring outright, so Phase 7's form
-    /// cannot run the shipped decode path at any length. INT8 is therefore
-    /// priced at the window against FP32's, and extrapolated along a row count
-    /// that is structural, rather than walked for an hour to learn the same
-    /// thing.
+    /// **The two KV forms used to be different shapes of work, and slice 79
+    /// made them the same one.** Until then only a `.float32` visit could bind
+    /// a device ring (`Inkling2MetalForward.swift:3224`); an `.int8` visit
+    /// dequantized and copied every row it attended over on every position,
+    /// which is 630 MB at this length and grows with the context, and
+    /// `runPosition` REFUSED a copied ring outright. Slice 78 priced that form
+    /// at the window and extrapolated it. Slice 79 gave `int8` its own ring and
+    /// a store kernel, so the storage now runs BOTH paths and the arms below
+    /// price it on each; the deep INT8 walk is behind `/tmp/
+    /// dynamoe_inkling2_int8_walk` because it is a second sixteen minutes.
     ///
     /// **And the recorded curve was fitted to a path production no longer
     /// runs.** Slice 30's 8,200-position arm installed only the visit runner,
@@ -13285,14 +13598,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     ///   * `tau` at 32,768 is 1.1386 rather than slice 30's 1.00001216, and the
     ///     device's full-layer relative state scales by exactly it;
     ///   * the last position's logits are finite, which is the only thing about
-    ///     a 32,768-position INT8 cache this port has not established.
+    ///     a 32,768-position INT8 cache this port has not established;
+    ///   * a bound INT8 ring carries no per-visit surcharge at the window, and
+    ///     its position path prices like float32's there.
     ///
     /// Opt-in: `touch /tmp/dynamoe_inkling2_long_context` runs it, sixteen
-    /// minutes for the walk plus about a minute and a half for the two window
-    /// arms. FP32 leads because it binds its ring, so it is both the cheaper
-    /// arm and the one the port's own budget is stated in (25.09-25.15 ms a
-    /// position at the window); the INT8 form cannot take that path at all, so
-    /// it is priced at the window and extrapolated rather than walked.
+    /// minutes for the walk plus a minute or two for the window arms.
+    /// `/tmp/dynamoe_inkling2_int8_walk` adds the INT8 deep arm.
     func testWhatAThirtyTwoThousandPositionWalkCosts() throws {
         try XCTSkipUnless(
             FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_long_context"),
@@ -13369,6 +13681,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             var relativeRatio: Float = 0
             var expectedScale: Float = 0
             var lastTokens: [Int] = []
+            var lastLogits: [Float] = []
         }
 
         func walk(_ storage: Inkling2KVStorage) throws -> Walk {
@@ -13495,6 +13808,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 if isLast {
                     XCTAssertFalse(logits.isEmpty)
                     XCTAssertEqual(logits.filter { !$0.isFinite }.count, 0, "every logit must be finite")
+                    result.lastLogits = logits
                 }
                 if position % 1_024 == 1_023 {
                     let elapsed = -started.timeIntervalSinceNow
@@ -13637,14 +13951,16 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 + String(format: "%.0f", rate) + " GB/s of row traffic"
         )
 
-        // Two arms at the WINDOW, because that is the only length at which a
-        // visit can be priced without pricing the curve as well. The first is
-        // the path the plan's recorded table was fitted to -- slice 30's arm
-        // installed only the visit runner, so it committed once a VISIT rather
-        // than once a position. The second is Phase 7's INT8 form, which cannot
-        // take the shipped path at all: `runPosition` REFUSES a copied ring, and
-        // only a `.float32` visit has a bindable one.
-        func windowArm(_ storage: Inkling2KVStorage) throws -> Double {
+        // Window arms, because that is the only length at which a visit can be
+        // priced without pricing the curve as well. The first is the path the
+        // plan's recorded table was fitted to -- slice 30's arm installed only
+        // the visit runner, so it committed once a VISIT rather than once a
+        // position. Slice 78 measured Phase 7's INT8 form there and found it
+        // copying every row it attends over, because `runPosition` refused a
+        // copied ring and only a `.float32` visit had a bindable one; slice 79
+        // gave `int8` a ring, so the storage now takes BOTH paths and the arms
+        // below price it on each.
+        func windowArm(_ storage: Inkling2KVStorage, positionLoop: Bool) throws -> Double {
             let forward = try Inkling2CPUForward(
                 config: config, weights: source,
                 options: Inkling2ForwardOptions(maxPositions: window, kvStorage: storage)
@@ -13658,6 +13974,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             )
             defer {
                 forward.visitRunner = nil
+                forward.positionRunner = nil
                 forward.headRunner = nil
                 executor.quantizedProjections = nil
                 executor.removeExpertArena()
@@ -13679,6 +13996,15 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                     messages: messages, position: position, workspace: workspace
                 )
             }
+            if positionLoop {
+                XCTAssertTrue(
+                    (try? executor.canRunPositionSchedule()) == true,
+                    "the shipped position path must run this arm"
+                )
+                forward.positionRunner = { position, embedding in
+                    try executor.runPosition(embedding, position: position, workspace: workspace)
+                }
+            }
             forward.headRunner = { hidden in
                 try executor.headLogits(hidden: hidden, workspace: workspace)
             }
@@ -13688,47 +14014,81 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             }
             return -began.timeIntervalSinceNow / Double(window) * 1_000
         }
-        let perVisitMilliseconds = try windowArm(.float32)
-        let compactMilliseconds = try windowArm(.int8)
-        let copyMilliseconds = compactMilliseconds - perVisitMilliseconds
+        let perVisitMilliseconds = try windowArm(.float32, positionLoop: false)
+        let compactPerVisit = try windowArm(.int8, positionLoop: false)
+        let compactPosition = try windowArm(.int8, positionLoop: true)
         print(
             "\u{1F50E} [inkling2 long context] at the window, ms a position: "
-                + String(format: "%.2f", windowMilliseconds) + " shipped position path, "
-                + String(format: "%.2f", perVisitMilliseconds) + " per-visit path (the recorded "
-                + "table's basis, "
+                + String(format: "%.2f", windowMilliseconds) + " float32 shipped position path, "
+                + String(format: "%.2f", perVisitMilliseconds) + " float32 per-visit ("
                 + String(format: "%.3f", perVisitMilliseconds / windowMilliseconds) + "x), "
-                + String(format: "%.2f", compactMilliseconds) + " int8 per-visit ("
-                + String(format: "%.2f", copyMilliseconds) + " ms of KV staging copy and dequant)"
+                + String(format: "%.2f", compactPosition) + " int8 position path, "
+                + String(format: "%.2f", compactPerVisit) + " int8 per-visit"
         )
         XCTAssertGreaterThan(
             perVisitMilliseconds, windowMilliseconds * 1.1,
             "the position loop must be worth something or the recorded table's basis is moot"
         )
-        XCTAssertGreaterThan(
-            compactMilliseconds, perVisitMilliseconds,
-            "an int8 visit copies every row it attends over, so it cannot be the cheaper walk"
+        // Slice 79: a bound `int8` ring removes the staging copy, so the storage
+        // no longer carries a per-visit surcharge. Anything near slice 78's
+        // 13.03-13.15 ms of copy is the ring not being bound.
+        XCTAssertLessThan(
+            compactPerVisit, perVisitMilliseconds * 1.15,
+            "a bound int8 ring must not pay the staging copy it used to"
+        )
+        XCTAssertLessThan(
+            compactPosition, windowMilliseconds * 1.15,
+            "the int8 position path must price like the float32 one at the window"
         )
 
-        // What INT8 would cost at 32,768. Its copy is `rows x rowBytes` a visit
-        // and the rows a position reads are a structural number, so the copy's
-        // growth is this arm's own measured copy times the row ratio; the rest
-        // of the position grows like the curve the shipped path just measured.
-        let windowRows = 48 * window
-        let deepRows = 40 * window + 8 * positions
-        let rowRatio = Double(deepRows) / Double(windowRows)
-        XCTAssertGreaterThan(rowRatio, 6, "a deep position reads every full visit's rows")
-        let projectedInt8 = compactMilliseconds
-            + copyMilliseconds * (rowRatio - 1)
-            + (predictedTail - windowMilliseconds)
-        print(
-            "\u{1F50E} [inkling2 long context] int8 at \(positions) is "
-                + String(format: "%.1f", projectedInt8) + " ms a position ("
-                + String(format: "%.0f", projectedInt8 * Double(positions) / 60_000)
-                + " min a walk) against " + String(format: "%.2f", predictedTail)
-                + " for float32: the cache is a quarter of the bytes and its copy is "
-                + String(format: "%.2f", rowRatio) + "x a window position's, which is why the "
-                + "shipped position path refuses it"
-        )
+        // The deep arm: the length slice 78 could only project. Its own marker,
+        // because it is a second 32,768-position walk.
+        if FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_int8_walk") {
+            let compact = try walk(.int8)
+            print(
+                "\u{1F50E} [inkling2 long context] int8 arm: \(positions) positions in "
+                    + String(format: "%.0f", compact.totalSeconds) + " s ("
+                    + String(format: "%.1f", compact.totalSeconds / 60) + " min); "
+                    + String(format: "%.3f", compact.buckets.first ?? 0) + " ms at 1,024 rows, "
+                    + String(format: "%.3f", compact.buckets.last ?? 0) + " at \(positions)"
+            )
+            XCTAssertEqual(compact.ringRows, window)
+            XCTAssertEqual(compact.ringStart, positions - window)
+            XCTAssertEqual(compact.fullRows, positions)
+            func argmax(_ row: [Float]) -> Int {
+                row.enumerated().max { $0.element < $1.element }?.offset ?? -1
+            }
+            XCTAssertEqual(
+                argmax(compact.lastLogits), argmax(exact.lastLogits),
+                "the greedy token at \(positions) must not move with the KV form"
+            )
+            if !compact.lastLogits.isEmpty, compact.lastLogits.count == exact.lastLogits.count {
+                var differences: [Float] = []
+                differences.reserveCapacity(exact.lastLogits.count)
+                var worst: Float = 0
+                for index in exact.lastLogits.indices {
+                    let reference = exact.lastLogits[index]
+                    let difference = abs(compact.lastLogits[index] - reference)
+                    differences.append(difference)
+                    worst = max(worst, difference / (1 + abs(reference)))
+                }
+                let mean = differences.reduce(0, +) / Float(differences.count)
+                let p99 = differences.sorted()[Int(0.99 * Float(differences.count - 1))]
+                print(
+                    "\u{1F50E} [inkling2 long context] int8 against float32 at the last "
+                        + "position: mean \(String(format: "%.4g", mean)), p99 "
+                        + String(format: "%.4g", p99) + ", worst relative "
+                        + String(format: "%.4g", worst)
+                )
+            }
+            let deepRatio = (compact.buckets.last ?? 0) / Swift.max(1e-9, predictedTail)
+            print(
+                "\u{1F50E} [inkling2 long context] int8 at \(positions) is "
+                    + String(format: "%.2f", compact.buckets.last ?? 0) + " ms a position ("
+                    + String(format: "%.2f", deepRatio) + "x the float32 arm's "
+                    + String(format: "%.2f", predictedTail) + ")"
+            )
+        }
     }
 
     // MARK: The app's own turn path

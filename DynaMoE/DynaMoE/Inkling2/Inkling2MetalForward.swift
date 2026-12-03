@@ -1128,6 +1128,28 @@ nonisolated final class Inkling2DeviceRingOwner: Inkling2DeviceWritableRing {
     }
 }
 
+/// The Metal buffers one visit's INT8 KV ring lives in: the byte rows and the
+/// two per-slot FP16 scale regions.
+///
+/// The FP32 owner's twin, and it carries FOUR buffers where that one carries
+/// two because a quantized row's scale is stored beside the row rather than
+/// folded into it. Every one is `.storageModeShared`: the host append writes a
+/// row in place, and a device position fills the slot with a quantize dispatch
+/// encoded into the command buffer that then attends over it (slice 79).
+nonisolated final class Inkling2DeviceINT8RingOwner: Inkling2DeviceWritableRing {
+    let keys: MTLBuffer
+    let values: MTLBuffer
+    let keyScales: MTLBuffer
+    let valueScales: MTLBuffer
+
+    init(keys: MTLBuffer, values: MTLBuffer, keyScales: MTLBuffer, valueScales: MTLBuffer) {
+        self.keys = keys
+        self.values = values
+        self.keyScales = keyScales
+        self.valueScales = valueScales
+    }
+}
+
 // MARK: - The device forward
 
 /// One visit's device path. It owns the pipelines and the workspace; the turn
@@ -1500,6 +1522,44 @@ nonisolated public final class Inkling2MetalForward {
     }
     let ringAllocationStats = Inkling2RingAllocationStats()
 
+    /// The INT8 twin of `fp32RingFactory`: two byte regions and two per-slot
+    /// FP16 scale regions, all `.storageModeShared`.
+    ///
+    /// The scale count is `capacity * heads`, one FP16 a (slot, KV head), which
+    /// is the shape `Inkling2KVQuantization` writes and the INT8 kernel reads.
+    /// Four buffers a ring instead of two is what a quantized store costs: the
+    /// row and the factor it was divided by cannot share a byte.
+    lazy var int8RingFactory: Inkling2INT8RingFactory = {
+        [device, ringAllocationStats] capacity, width, heads in
+        let began = DispatchTime.now().uptimeNanoseconds
+        let keyBytes = capacity * width * MemoryLayout<Int8>.stride
+        let scaleBytes = capacity * heads * MemoryLayout<UInt16>.stride
+        guard capacity > 0, width > 0, heads > 0, keyBytes > 0, scaleBytes > 0,
+            let keys = device.makeBuffer(length: keyBytes, options: .storageModeShared),
+            let values = device.makeBuffer(length: keyBytes, options: .storageModeShared),
+            let keyScales = device.makeBuffer(length: scaleBytes, options: .storageModeShared),
+            let valueScales = device.makeBuffer(length: scaleBytes, options: .storageModeShared)
+        else { return nil }
+        let ring = Inkling2INT8Ring(
+            capacity: capacity, width: width, heads: heads,
+            keys: keys.contents().bindMemory(to: Int8.self, capacity: capacity * width),
+            values: values.contents().bindMemory(to: Int8.self, capacity: capacity * width),
+            keyScales: keyScales.contents().bindMemory(
+                to: UInt16.self, capacity: capacity * heads
+            ),
+            valueScales: valueScales.contents().bindMemory(
+                to: UInt16.self, capacity: capacity * heads
+            ),
+            owner: Inkling2DeviceINT8RingOwner(
+                keys: keys, values: values, keyScales: keyScales, valueScales: valueScales
+            )
+        )
+        ringAllocationStats.count += 1
+        ringAllocationStats.bytes += 2 * keyBytes + 2 * scaleBytes
+        ringAllocationStats.nanoseconds += DispatchTime.now().uptimeNanoseconds - began
+        return ring
+    }
+
     /// The expert arena the mixture reads from, when one is installed.
     ///
     /// Nil in every production path -- this family's banks are the shard mmap
@@ -1724,6 +1784,8 @@ nonisolated public final class Inkling2MetalForward {
         "inkling_attention_split_quad_lanes_f32",
         "inkling_attention_split_group_f32",
         "inkling_attention_split_int8_f32",
+        "inkling_attention_split_quad_lanes_int8_f32",
+        "inkling_kv_store_int8_f32",
         "inkling_attention_split_combine_f32",
         "inkling_expert_row_f32",
         // Both arithmetic families are BUILT: the graph dispatches the round-free
@@ -2870,8 +2932,11 @@ nonisolated public final class Inkling2MetalForward {
         // This visit's rows will be appended below, and they go into memory the
         // attention can bind: the state is the host forward's, so this is the
         // one place the walk says "this cache lives on the device". A state that
-        // already holds rows keeps its ring, and `int8` never takes one.
-        if state.storage == .float32 { state.attachRingFactory(fp32RingFactory) }
+        // already holds rows keeps its ring.
+        switch state.storage {
+        case .float32: state.attachRingFactory(fp32RingFactory)
+        case .int8: state.attachInt8RingFactory(int8RingFactory)
+        }
         let isFull = !config.isLocalLayer(layer)
         let heads = isFull ? config.numAttentionHeads : config.swaNumAttentionHeads
         let kvHeads = isFull ? config.numKeyValueHeads : config.swaNumKeyValueHeads
@@ -2916,13 +2981,15 @@ nonisolated public final class Inkling2MetalForward {
         // encoded. It takes two things: the tail's host values computed on the
         // device (so the host carries nothing between the halves), and a KV row
         // the GPU can fill in place (a `.storageModeShared` ring with a
-        // reservation for the slot this position goes into). A host ring --
-        // the A/B's copy arm, every `int8` visit, and every state that staged
-        // its own rows -- takes the two-commit path, because the host would have
-        // to write the row before the tail could read it.
+        // reservation for the slot this position goes into). A host ring -- the
+        // A/B's copy arm, and every state that staged its own rows -- takes the
+        // two-commit path, because the host would have to write the row before
+        // the tail could read it. Both storages fold when their ring is a device
+        // ring; an `int8` visit fills its slot with a quantize dispatch where an
+        // FP32 one blits (slice 79).
         var reservation: Inkling2RingReservation?
         if foldsAttentionCommits, computesAttentionStateOnDevice,
-           state.storage == .float32, !copiesRingsToTheWorkspace {
+           !copiesRingsToTheWorkspace {
             reservation = try state.reserveRingAppend(width: kvHeads * headDim)
         }
         let folds = reservation != nil
@@ -3134,39 +3201,66 @@ nonisolated public final class Inkling2MetalForward {
         let bankBuffer: MTLBuffer
         let rows: Int
         var attentionRing: Inkling2FP32Ring?
+        var attentionInt8Ring: Inkling2INT8Ring?
         var ringMapping: (slot: Int, slots: Int)?
         let tailBuffer: MTLCommandBuffer
         var tailEncoder: MTLComputeCommandEncoder
         if folds, let reservation {
-            guard let ring = state.fp32Ring,
-                  let deviceRing = ring.owner as? Inkling2DeviceRingOwner else {
-                throw Inkling2ForwardError.unsupported(
-                    "the reserved KV row has no Metal ring to write it into"
-                )
-            }
             bankBuffer = try stagedConstant(
                 .attnRelLogitsProj, layer: layer, label: "the relative bank", arena: arena
             )
             bill(.stateStaging)
-            let rowBytes = kvHeads * headDim * MemoryLayout<Float>.stride
-            guard let blit = commandBuffer.makeBlitCommandEncoder() else {
-                throw Inkling2ForwardError.unsupported("could not make a blit encoder")
+            // The row this position just convolved goes into the slot the
+            // reservation named, before the tail attends over it. FP32 rides a
+            // blit; INT8 needs the store's arithmetic, so it is a dispatch into
+            // the same command buffer -- which orders it before the attention
+            // for the same reason the blit was ordered.
+            switch state.storage {
+            case .float32:
+                guard let ring = state.fp32Ring,
+                      let deviceRing = ring.owner as? Inkling2DeviceRingOwner else {
+                    throw Inkling2ForwardError.unsupported(
+                        "the reserved KV row has no Metal ring to write it into"
+                    )
+                }
+                let rowBytes = kvHeads * headDim * MemoryLayout<Float>.stride
+                guard let blit = commandBuffer.makeBlitCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("could not make a blit encoder")
+                }
+                blit.copy(
+                    from: workspace.convolvedKey, sourceOffset: 0,
+                    to: deviceRing.keys, destinationOffset: reservation.slot * rowBytes,
+                    size: rowBytes
+                )
+                blit.copy(
+                    from: workspace.convolvedValue, sourceOffset: 0,
+                    to: deviceRing.values, destinationOffset: reservation.slot * rowBytes,
+                    size: rowBytes
+                )
+                blit.endEncoding()
+                attentionRing = ring
+            case .int8:
+                guard let ring = state.int8Ring,
+                      ring.owner is Inkling2DeviceINT8RingOwner else {
+                    throw Inkling2ForwardError.unsupported(
+                        "the reserved INT8 KV row has no Metal ring to store it into"
+                    )
+                }
+                guard let storeEncoder = commandBuffer.makeComputeCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("could not make a compute encoder")
+                }
+                try encodeInt8KVStore(
+                    encoder: storeEncoder,
+                    convolvedKey: workspace.convolvedKey,
+                    convolvedValue: workspace.convolvedValue,
+                    ring: ring, slot: reservation.slot, arena: arena
+                )
+                storeEncoder.endEncoding()
+                attentionInt8Ring = ring
             }
-            blit.copy(
-                from: workspace.convolvedKey, sourceOffset: 0,
-                to: deviceRing.keys, destinationOffset: reservation.slot * rowBytes,
-                size: rowBytes
-            )
-            blit.copy(
-                from: workspace.convolvedValue, sourceOffset: 0,
-                to: deviceRing.values, destinationOffset: reservation.slot * rowBytes,
-                size: rowBytes
-            )
-            blit.endEncoding()
             relativeBuffer = workspace.relativeStates
             sinkBuffer = workspace.sinkLogits
             rows = reservation.rows
-            attentionRing = ring
             // The reservation's base is the slot of the OLDEST row AFTER the
             // append, which is what the kernel maps chronological row 0 to; the
             // window it reports starts at the position the append advanced it to.
@@ -3178,7 +3272,7 @@ nonisolated public final class Inkling2MetalForward {
             tailBuffer = commandBuffer
             bill(.kvAppend)
             profile?.recordStagedShape(
-                rows: rows, width: state.rowWidth, storage: "float32"
+                rows: rows, width: state.rowWidth, storage: state.storage.rawValue
             )
         } else {
             let keyValues = readBack(workspace.key, count: kvHeads * headDim)
@@ -3215,23 +3309,42 @@ nonisolated public final class Inkling2MetalForward {
 
             // The KV rows this position attends over. A device ring is already
             // in memory the attention binds, so there is nothing to move; a
-            // host ring (the A/B's arm, and every `int8` visit) is copied here
-            // first. A ring is bindable when its owner is the Metal pair this
-            // walk's factory makes; a state that already held rows when the
-            // factory was attached (a caller staging its own rows, which is how
-            // the stage's own tests fabricate one) keeps its host ring and
-            // takes the copy path, so the two forms cannot be confused.
-            let ring = state.storage == .float32 && !copiesRingsToTheWorkspace
-                ? state.fp32Ring.flatMap { $0.owner is Inkling2DeviceRingOwner ? $0 : nil }
-                : nil
-            attentionRing = ring
-            if let ring {
-                rows = state.rowCount
-                // The profile's staged-shape line is what a copy's rate is read
-                // against; a ring moves nothing, so it reports the shape only.
-                profile?.recordStagedShape(
-                    rows: rows, width: state.rowWidth, storage: "float32"
-                )
+            // host ring (the A/B's arm, and an `int8` visit with no factory) is
+            // copied here first. A ring is bindable when its owner is the Metal
+            // set this walk's factory makes; a state that already held rows
+            // when the factory was attached (a caller staging its own rows,
+            // which is how the stage's own tests fabricate one) keeps its host
+            // ring and takes the copy path, so the two forms cannot be
+            // confused.
+            if state.storage == .float32, !copiesRingsToTheWorkspace {
+                let ring = state.fp32Ring.flatMap {
+                    $0.owner is Inkling2DeviceRingOwner ? $0 : nil
+                }
+                attentionRing = ring
+                if let ring {
+                    rows = state.rowCount
+                    // The profile's staged-shape line is what a copy's rate is
+                    // read against; a ring moves nothing, so it reports the
+                    // shape only.
+                    profile?.recordStagedShape(
+                        rows: rows, width: state.rowWidth, storage: "float32"
+                    )
+                } else {
+                    rows = try workspace.stage(state, profile: profile)
+                }
+            } else if state.storage == .int8, !copiesRingsToTheWorkspace {
+                let ring = state.int8Ring.flatMap {
+                    $0.owner is Inkling2DeviceINT8RingOwner ? $0 : nil
+                }
+                attentionInt8Ring = ring
+                if let ring {
+                    rows = state.rowCount
+                    profile?.recordStagedShape(
+                        rows: rows, width: state.rowWidth, storage: "int8"
+                    )
+                } else {
+                    rows = try workspace.stage(state, profile: profile)
+                }
             } else {
                 rows = try workspace.stage(state, profile: profile)
             }
@@ -3266,7 +3379,8 @@ nonisolated public final class Inkling2MetalForward {
         if ablation != .attention {
             try attention(
                 encoder: tailEncoder, workspace: workspace, state: state, rows: rows,
-                ring: attentionRing, ringMapping: ringMapping,
+                ring: attentionRing, int8Ring: attentionInt8Ring,
+                ringMapping: ringMapping,
                 position: position, relative: relativeBuffer, bank: bankBuffer,
                 sink: sinkBuffer, output: workspace.attentionOutput, arena: tailArena,
                 dumpsScores: dumpsAttentionScores
@@ -3474,7 +3588,8 @@ nonisolated public final class Inkling2MetalForward {
                 if repeatsAttention {
                     try attention(
                         encoder: tailEncoder, workspace: workspace, state: state,
-                        rows: rows, ring: attentionRing, ringMapping: ringMapping,
+                        rows: rows, ring: attentionRing, int8Ring: attentionInt8Ring,
+                        ringMapping: ringMapping,
                         position: position, relative: relativeBuffer,
                         bank: bankBuffer, sink: sinkBuffer,
                         output: workspace.attentionOutput, arena: tailArena
@@ -3630,6 +3745,67 @@ nonisolated public final class Inkling2MetalForward {
         }
     }
 
+    /// Quantizes one position's convolved K/V rows into an INT8 ring's slot, on
+    /// the device (slice 79).
+    ///
+    /// The FP32 folded path fills a reserved slot with a blit. An INT8 ring
+    /// cannot take that blit: the row leaving the convolution is FP32 and the
+    /// ring holds a signed byte plus a per-head factor, and reading the row back
+    /// to the host to quantize it would cost the copy the ring exists to remove.
+    /// The dispatch is encoded into the same command buffer between the
+    /// convolution and the attention, so the slot is filled and read in one
+    /// submission -- the same ordering the blit relied on.
+    ///
+    /// One threadgroup a KV head, both directions: `threadgroup_reduce_max` is a
+    /// broadcast, so the factor each lane divides by is the row's own and no
+    /// lane re-reads the row. The rule is `Inkling2KVQuantization` exactly --
+    /// `max(abs(x), 1e-7) / 127`, half away from zero, clamped to +/-127, the
+    /// factor as FP16 -- because the host graph's stored bytes and the device's
+    /// must be the same bytes for a resumed prefix to dequantize identically.
+    func encodeInt8KVStore(
+        encoder: MTLComputeCommandEncoder,
+        convolvedKey: MTLBuffer,
+        convolvedValue: MTLBuffer,
+        keyOffset: Int = 0,
+        valueOffset: Int = 0,
+        ring: Inkling2INT8Ring,
+        slot: Int,
+        arena: Inkling2ScalarArena
+    ) throws {
+        guard let deviceRing = ring.owner as? Inkling2DeviceINT8RingOwner else {
+            throw Inkling2ForwardError.unsupported(
+                "this INT8 KV ring is not backed by Metal buffers, so a row cannot be "
+                    + "quantized into it"
+            )
+        }
+        guard ring.heads > 0, ring.width >= ring.heads else {
+            throw Inkling2ForwardError.unsupported(
+                "an INT8 KV ring of \(ring.width) columns over \(ring.heads) heads has no "
+                    + "head to quantize"
+            )
+        }
+        let headDim = ring.width / ring.heads
+        let width = min(1024, max(32, ((headDim + 31) / 32) * 32))
+        encoder.setComputePipelineState(try pipeline("inkling_kv_store_int8_f32"))
+        encoder.setBuffer(convolvedKey, offset: keyOffset, index: 0)
+        encoder.setBuffer(convolvedValue, offset: valueOffset, index: 1)
+        encoder.setBuffer(deviceRing.keys, offset: 0, index: 2)
+        encoder.setBuffer(deviceRing.values, offset: 0, index: 3)
+        encoder.setBuffer(deviceRing.keyScales, offset: 0, index: 4)
+        encoder.setBuffer(deviceRing.valueScales, offset: 0, index: 5)
+        arena.bind(UInt32(ring.width), to: encoder, index: 6)
+        arena.bind(UInt32(ring.heads), to: encoder, index: 7)
+        arena.bind(UInt32(slot), to: encoder, index: 8)
+        // 32 floats of reduction scratch covers every width up to 1,024 lanes,
+        // which is the same ceiling the attention's own staging uses.
+        encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
+        Self.bumpDispatch()
+        encoder.dispatchThreadgroups(
+            MTLSize(width: ring.heads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1)
+        )
+    }
+
     /// The attention kernel over one visit's KV rows, in whatever form the
     /// visit's cache holds them.
     ///
@@ -3637,12 +3813,13 @@ nonisolated public final class Inkling2MetalForward {
     /// into memory the kernel can bind. The kernel then maps chronological row
     /// `i` to slot `(ringSlot + i) % ringSlots` and reads the ring; without one
     /// the rows come from the workspace's chronological staging copy (the A/B's
-    /// arm, `int8`, and every test that dispatches the kernel directly).
+    /// arm, `int8` without a ring, and every test that dispatches the kernel
+    /// directly). `int8Ring` is the same binding in the quantized storage.
     ///
     /// `ringMapping` overrides the mapping the STATE reports. A folded visit's
     /// reservation has already advanced the state, so the two agree today --
     /// the override is passed anyway so the mapping travels with the row the
-    /// blit filled, and a future booking that no longer mutates the state
+    /// store filled, and a future booking that no longer mutates the state
     /// cannot silently leave the kernel reading a window one row behind.
     func attention(
         encoder: MTLComputeCommandEncoder,
@@ -3650,6 +3827,10 @@ nonisolated public final class Inkling2MetalForward {
         state: Inkling2VisitState,
         rows: Int,
         ring: Inkling2FP32Ring? = nil,
+        // The `int8` twin of `ring` (slice 79). A visit holds one storage form,
+        // so at most one of the two is ever set; both are optional so a caller
+        // that stages takes neither.
+        int8Ring: Inkling2INT8Ring? = nil,
         ringMapping: (slot: Int, slots: Int)? = nil,
         position: Int,
         relative: MTLBuffer,
@@ -3764,21 +3945,60 @@ nonisolated public final class Inkling2MetalForward {
                 arena.bind(ringSlots, to: encoder, index: 21)
             }
         case .int8:
-            encoder.setComputePipelineState(try pipeline("inkling_attention_split_int8_f32"))
-            encoder.setBuffer(queryBuffer ?? workspace.query, offset: queryOffset, index: 0)
-            encoder.setBuffer(workspace.stagedKeys, offset: 0, index: 1)
-            encoder.setBuffer(workspace.stagedValues, offset: 0, index: 2)
-            encoder.setBuffer(workspace.stagedKeyScales, offset: 0, index: 3)
-            encoder.setBuffer(workspace.stagedValueScales, offset: 0, index: 4)
-            encoder.setBuffer(relative, offset: relativeOffset, index: 5)
-            encoder.setBuffer(bank, offset: 0, index: 6)
-            encoder.setBuffer(sink, offset: sinkOffset, index: 7)
-            encoder.setBuffer(workspace.attentionPartials, offset: 0, index: 8)
-            for (index, value) in values.enumerated() {
-                arena.bind(value, to: encoder, index: 9 + index)
+            // A ring is bound where the store put it; a staged buffer is the
+            // chronological copy. The ring form is the quad-lanes kernel -- the
+            // FP32 shipped form's twin -- because the older `split_int8` has no
+            // four-row pass and gives every lane the same sequential bias
+            // chain, so binding a ring to it would trade the staging copy for a
+            // slower schedule (slice 78).
+            let deviceRing = int8Ring?.owner as? Inkling2DeviceINT8RingOwner
+            guard int8Ring == nil || deviceRing != nil else {
+                throw Inkling2ForwardError.unsupported(
+                    "this INT8 KV ring is not backed by Metal buffers, so the attention "
+                        + "cannot bind it"
+                )
             }
-            encoder.setBuffer(workspace.scoreDump, offset: 0, index: 20)
-            arena.bind(dumpsScores, to: encoder, index: 21)
+            let ringSlot = UInt32(int8Ring == nil ? 0 : (ringMapping?.slot ?? state.ringSlot))
+            let ringSlots = UInt32(
+                int8Ring == nil ? 0 : (ringMapping?.slots ?? state.ringSlots)
+            )
+            if let deviceRing {
+                encoder.setComputePipelineState(
+                    try pipeline("inkling_attention_split_quad_lanes_int8_f32")
+                )
+                encoder.setBuffer(queryBuffer ?? workspace.query, offset: queryOffset, index: 0)
+                encoder.setBuffer(deviceRing.keys, offset: 0, index: 1)
+                encoder.setBuffer(deviceRing.values, offset: 0, index: 2)
+                encoder.setBuffer(deviceRing.keyScales, offset: 0, index: 3)
+                encoder.setBuffer(deviceRing.valueScales, offset: 0, index: 4)
+                encoder.setBuffer(relative, offset: relativeOffset, index: 5)
+                encoder.setBuffer(bank, offset: 0, index: 6)
+                encoder.setBuffer(sink, offset: sinkOffset, index: 7)
+                encoder.setBuffer(workspace.attentionPartials, offset: 0, index: 8)
+                for (index, value) in values.enumerated() {
+                    arena.bind(value, to: encoder, index: 9 + index)
+                }
+                encoder.setBuffer(workspace.scoreDump, offset: 0, index: 20)
+                arena.bind(dumpsScores, to: encoder, index: 21)
+                arena.bind(ringSlot, to: encoder, index: 22)
+                arena.bind(ringSlots, to: encoder, index: 23)
+            } else {
+                encoder.setComputePipelineState(try pipeline("inkling_attention_split_int8_f32"))
+                encoder.setBuffer(queryBuffer ?? workspace.query, offset: queryOffset, index: 0)
+                encoder.setBuffer(workspace.stagedKeys, offset: 0, index: 1)
+                encoder.setBuffer(workspace.stagedValues, offset: 0, index: 2)
+                encoder.setBuffer(workspace.stagedKeyScales, offset: 0, index: 3)
+                encoder.setBuffer(workspace.stagedValueScales, offset: 0, index: 4)
+                encoder.setBuffer(relative, offset: relativeOffset, index: 5)
+                encoder.setBuffer(bank, offset: 0, index: 6)
+                encoder.setBuffer(sink, offset: sinkOffset, index: 7)
+                encoder.setBuffer(workspace.attentionPartials, offset: 0, index: 8)
+                for (index, value) in values.enumerated() {
+                    arena.bind(value, to: encoder, index: 9 + index)
+                }
+                encoder.setBuffer(workspace.scoreDump, offset: 0, index: 20)
+                arena.bind(dumpsScores, to: encoder, index: 21)
+            }
         }
         // A split stages only its own chunk, so this is 1.2 KB at the widest
         // arm instead of the whole row count -- which is what let the shipped
@@ -6082,8 +6302,11 @@ nonisolated public final class Inkling2MetalForward {
             appendsByVisit[try host.visitIndex(layer: layer, pass: pass), default: 0] += 1
         }
         for (visitIndex, state) in host.states.enumerated() {
-            guard let appends = appendsByVisit[visitIndex], state.storage == .float32 else { continue }
-            state.attachRingFactory(fp32RingFactory)
+            guard let appends = appendsByVisit[visitIndex] else { continue }
+            switch state.storage {
+            case .float32: state.attachRingFactory(fp32RingFactory)
+            case .int8: state.attachInt8RingFactory(int8RingFactory)
+            }
             let width = state.isFullAttention
                 ? config.numKeyValueHeads * config.headDim
                 : config.swaNumKeyValueHeads * config.swaHeadDim
@@ -6658,7 +6881,13 @@ nonisolated public final class Inkling2MetalForward {
             )
         }
         guard !embeddings.isEmpty else { return [:] }
-        if Self.batchesPrefillProjections {
+        // The chunk driver binds each visit's own FP32 ring and fills it with a
+        // blit, so an INT8 visit has no slot in it. An INT8 prompt walks the
+        // position loop instead, which is the same folded schedule with a
+        // quantize dispatch where the blit was (slice 79) -- a chunk's batching
+        // is a projection saving, and refusing the storage entirely would trade
+        // that saving for the staging copy the ring removes.
+        if Self.batchesPrefillProjections, storage == .float32 {
             // Slice 69: the block is cut into chunks of up to eight positions
             // and each chunk runs ONE schedule with five slot dispatches inside
             // every visit. The arithmetic is the same dot product in a

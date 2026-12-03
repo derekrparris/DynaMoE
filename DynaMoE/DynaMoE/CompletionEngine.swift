@@ -1155,11 +1155,12 @@ public final class CompletionEngine: @unchecked Sendable {
             // while `batchesPrefillProjections` is on; with the seam off the
             // block driver is exactly the per-position loop below, so installing
             // it would add a hop per chunk and no behavior.
-            // The chunk driver binds each visit's own FP32 ring and refuses an
-            // int8 one by name, so an int8 cache keeps the per-position loop.
+            // The chunk driver binds each visit's own FP32 ring, so an INT8
+            // prompt takes the position loop's walk instead (slice 79) -- the
+            // same folded schedule, with a quantize dispatch where the blit
+            // was. Both storages therefore have a runner.
             let inklingPositionsRunner: Inkling2CPUForward.PositionsRunner? = {
                 guard Inkling2MetalForward.batchesPrefillProjections,
-                      inklingStorage == .float32,
                       let half = deviceHalfForTurn,
                       (try? half.executor.canRunPositionSchedule()) == true else { return nil }
                 return { embeddings, positions, wantsLogits in
