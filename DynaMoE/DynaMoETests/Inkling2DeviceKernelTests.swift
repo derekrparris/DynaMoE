@@ -17337,6 +17337,498 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         withExtendedLifetime(engine) {}
     }
 
+    /// What a decoded position costs at a REAL context, and which figure the
+    /// port's fixed point actually is.
+    ///
+    /// Slice 76 priced the attention kernel on a seeded 1,024-row ring, got
+    /// 4.7-4.8x its twelve-row cost, then ADDED that to a twelve-position
+    /// walk's own pieces and concluded the 25.65 ms fixed point was a
+    /// shallow-context figure. That is arithmetic, not a measurement, and the
+    /// port's own record disagrees with it: the fixed point was taken by
+    /// `testTheRoundFreeMixtureKeepsTheContinuation` on a 1,032-position walk,
+    /// where every sliding ring is full for 1,012 of its positions. So both
+    /// depths are walked here in ONE process on the SAME token stream, with the
+    /// shipped fused projections and the shipped arena, and the reading is
+    /// which of them the fixed point is.
+    ///
+    /// It also takes three readings no probe in this port had taken: the
+    /// per-position series of a real walk, so the cost's saturation point is
+    /// visible rather than assumed; the same kernel at depth for a FULL layer
+    /// (slice 76 priced the sliding one only), including PAST the window, which
+    /// is the term a long context actually pays; and how much of the depth cost
+    /// the kernel explains against how much does not.
+    func testWhereADecodedPositionsBudgetGoesAtARealContext() throws {
+        let marker = "/tmp/dynamoe_inkling2_deep_position"
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw XCTSkip("opt-in: touch \(marker) (a decoded position at a real context)")
+        }
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        // Slice 66's own stream, so this walk's absolute is comparable to the
+        // 25.65 ms fixed point it recorded rather than merely similar to it.
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        let window = config.slidingWindowSize
+        XCTAssertEqual(window, 1_024)
+        // Two windows, not one: a walk of `window + 8` is only JUST past the
+        // ring, so nine of its positions are deep and the rest are a ramp. Two
+        // windows give the steady state a thousand positions and put the
+        // 1,032-position figure the port quotes INSIDE the arm as its prefix.
+        let positions = 2 * window + 8
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        let (device, library, queue) = try environment()
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        // A full-attention visit keeps EVERY position, so its ring has to hold
+        // the whole walk -- `maxRows` is `maxPositions` on those and the host
+        // refuses a position past it by name.
+        let forward = try Inkling2CPUForward(
+            config: config, weights: source,
+            options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: .float32)
+        )
+        let weights = try Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let executor = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: weights, host: forward
+        )
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: 2_048
+        )
+        let arenaLine = try inkling2InstallExpertArenas(
+            executor: executor, weights: weights, summary: summary, snapshot: snapshot,
+            config: config, catalog: catalog, positions: 2_048
+        )
+        XCTAssertFalse(arenaLine.contains("no arena"), arenaLine)
+        defer {
+            executor.removeExpertArena()
+            executor.repeatsVisitHalfRegion = 0
+            executor.repeatsVisitHalfRegionMask = 0
+            executor.recordsVisitTiming = false
+            executor.quantizedProjections = nil
+            forward.visitRunner = nil
+            forward.positionRunner = nil
+            forward.headRunner = nil
+        }
+        // The SHIPPED projection form. Slice 76's twelve-position control did
+        // not install it, so its 24.62 ms is a BF16-projections walk and not
+        // the graph the fixed point was taken on -- one more reason the two
+        // numbers could not be subtracted.
+        executor.quantizedProjections = try Inkling2QuantizedProjections.build(
+            device: device, queue: queue, library: library,
+            weights: weights, config: config
+        )
+        XCTAssertNotNil(executor.quantizedProjections, "the fused projections are the shipped form")
+
+        XCTAssertTrue(
+            (try? executor.canRunPositionSchedule()) == true,
+            "the position loop is the shipped decode path and this probe needs it"
+        )
+        forward.visitRunner = { layer, pass, hidden, blockStates, messages, position in
+            try executor.runVisit(
+                layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
+                messages: messages, position: position, workspace: workspace
+            )
+        }
+        forward.positionRunner = { position, embedding in
+            try executor.runPosition(embedding, position: position, workspace: workspace)
+        }
+        forward.headRunner = { hidden in
+            try executor.headLogits(hidden: hidden, workspace: workspace)
+        }
+
+        let plan = try config.makeVisitPlan()
+        let fullVisits = plan.filter { $0.isFullAttention }.count
+        let localVisits = plan.count - fullVisits
+        XCTAssertGreaterThan(fullVisits, 0, "the fixture assumes both layer types run")
+        XCTAssertGreaterThan(localVisits, 0)
+
+        struct Run {
+            let perPosition: [Double]
+            let logits: [Float]
+        }
+        func walk(_ count: Int) throws -> Run {
+            // Every arm starts from an EMPTY sequence: a walk appends a KV row a
+            // visit a position, so a second run without this would attend over
+            // the first run's rows instead of its own.
+            forward.reset()
+            var perPosition: [Double] = []
+            perPosition.reserveCapacity(count)
+            var logits: [Float] = []
+            for (position, id) in ids.prefix(count).enumerated() {
+                let began = DispatchTime.now().uptimeNanoseconds
+                logits = try forward.forwardToken(token: UInt32(id), position: position)
+                let ended = DispatchTime.now().uptimeNanoseconds
+                perPosition.append(Double(ended - began) / 1e6)
+            }
+            return Run(perPosition: perPosition, logits: logits)
+        }
+        func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            guard !sorted.isEmpty else { return 0 }
+            return sorted.count % 2 == 1
+                ? sorted[sorted.count / 2]
+                : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+        }
+        func mean(_ values: ArraySlice<Double>) -> Double {
+            guard !values.isEmpty else { return 0 }
+            return values.reduce(0, +) / Double(values.count)
+        }
+
+        // A discarded walk first: the GPU ramps its clock over the first tens of
+        // milliseconds of sub-millisecond dispatches (slice 52), and this arm is
+        // the first thing the process does with a warm arena.
+        let shallowCount = 12
+        _ = try walk(positions)
+
+        var shallow: [[Double]] = []
+        var deep: [Run] = []
+        for round in 0..<2 {
+            let deepFirst = round % 2 == 0
+            let first = try walk(deepFirst ? positions : shallowCount)
+            let second = try walk(deepFirst ? shallowCount : positions)
+            let deepRun = deepFirst ? first : second
+            let shallowRun = deepFirst ? second : first
+            deep.append(deepRun)
+            shallow.append(shallowRun.perPosition)
+        }
+
+        // The repeats must be the SAME walk before any of their times is
+        // quoted: this port's walks are bit-identical, and an arm that answered
+        // something else priced a graph nobody ships.
+        var moved = 0
+        var worst: Float = 0
+        var firstDivergence = -1
+        let reference = deep[0].logits
+        for index in 0..<min(reference.count, deep[1].logits.count) where
+            reference[index] != deep[1].logits[index] {
+            moved += 1
+            if firstDivergence < 0 { firstDivergence = index }
+            worst = max(worst, abs(reference[index] - deep[1].logits[index]))
+        }
+        XCTAssertEqual(
+            moved, 0,
+            "the two deep walks moved \(moved) of \(reference.count) logits "
+                + "(worst \(worst) at \(firstDivergence))"
+        )
+        print("\u{1F50E} [inkling2 deep position] two walks of \(positions) positions are identical")
+
+        // The sliding ring has to be FULL at the end, or "deep" is a claim.
+        let localLayer = try XCTUnwrap(
+            (0..<config.numHiddenLayers).first { config.isLocalLayer($0) }
+        )
+        let localState = forward.states[try forward.visitIndex(layer: localLayer, pass: 0)]
+        XCTAssertTrue(localState.isFullAttention == false)
+        XCTAssertEqual(
+            localState.rowCount, window,
+            "the walk has to leave every sliding ring at exactly its window"
+        )
+        let fullLayer = try XCTUnwrap(
+            (0..<config.numHiddenLayers).first { !config.isLocalLayer($0) }
+        )
+        let fullState = forward.states[try forward.visitIndex(layer: fullLayer, pass: 0)]
+        XCTAssertEqual(
+            fullState.rowCount, positions,
+            "a full-attention visit keeps every position, which is what makes it the "
+                + "term a long context pays"
+        )
+
+        let shallowMilliseconds = median(shallow.flatMap { $0 })
+        let deepSeries = zip(deep[0].perPosition, deep[1].perPosition).map { ($0 + $1) / 2 }
+        let firstTwelve = Array(deepSeries.prefix(12))
+        let firstWindowWalk = mean(deepSeries[0..<(window + 8)])
+        let steady = median(Array(deepSeries.suffix(512)))
+        print(String(
+            format: "\u{1F50E} [inkling2 deep position] shallow (%d positions) %.2f ms a "
+                + "position; the same stream's first %d positions %.2f ms, its first %d %.2f, "
+                + "its last 512 %.2f",
+            shallowCount, shallowMilliseconds, shallowCount, median(firstTwelve),
+            window + 8, firstWindowWalk, steady
+        ))
+
+        // The series, bucketed: where the cost stops growing is the ring filling,
+        // and a bucket table is the only way to see that it does stop.
+        let buckets: [(String, Range<Int>)] = [
+            ("0-11", 0..<12), ("12-63", 12..<64), ("64-255", 64..<256),
+            ("256-511", 256..<512), ("512-1023", 512..<1_024),
+            ("1024-1535", 1_024..<1_536), ("1536-\(positions - 1)", 1_536..<positions)
+        ]
+        for (label, range) in buckets {
+            let clamped = range.lowerBound..<min(range.upperBound, deepSeries.count)
+            guard clamped.lowerBound < clamped.upperBound else { continue }
+            print(String(
+                format: "\u{1F50E} [inkling2 deep position] positions %@: %.2f ms "
+                    + "(mean of %d, first %.2f, last %.2f)",
+                label, mean(deepSeries[clamped]), clamped.count,
+                deepSeries[clamped.lowerBound], deepSeries[clamped.upperBound - 1]
+            ))
+        }
+
+        // The reading the slice exists for. The port's fixed point came off a
+        // 1,032-position walk, so it has to sit on the DEEP arm -- slice 76
+        // concluded the opposite, on arithmetic, and this is the measurement
+        // that decides it.
+        let fixedPoint = 25.65
+        print(String(
+            format: "\u{1F50E} [inkling2 deep position] the fixed point %.2f sits %.2f from "
+                + "this arm's first %d positions and %.2f from its steady state; the shallow "
+                + "arm is %.2f away, i.e. the fixed point is a %@ figure",
+            fixedPoint, abs(firstWindowWalk - fixedPoint), window + 8,
+            abs(steady - fixedPoint), abs(shallowMilliseconds - fixedPoint),
+            abs(firstWindowWalk - fixedPoint) < abs(shallowMilliseconds - fixedPoint)
+                ? "DEEP-context" : "SHALLOW-context"
+        ))
+        XCTAssertLessThan(
+            abs(firstWindowWalk - fixedPoint), abs(shallowMilliseconds - fixedPoint),
+            "the port's fixed point was taken on a 1,032-position walk, so it has to be "
+                + "closer to a deep arm than to a twelve-position one"
+        )
+        XCTAssertGreaterThan(
+            steady, shallowMilliseconds,
+            "a full ring cannot be cheaper than twelve rows"
+        )
+        let depthCost = steady - shallowMilliseconds
+        print(String(
+            format: "\u{1F50E} [inkling2 deep position] a real context costs %+.2f ms a "
+                + "position (%.1f%% of %.2f) over the twelve-row form every probe in this "
+                + "port has used",
+            depthCost, depthCost / shallowMilliseconds * 100, shallowMilliseconds
+        ))
+
+        // What the kernel explains, at BOTH layer types and past the window.
+        //
+        // Slice 76's own lesson applies: a difference of two single-call WALL
+        // clocks cannot price a sub-millisecond call -- the commit pickup jitters
+        // by more than the piece -- so this is the buffer's own device window,
+        // over several K values, with the call order rotated. The SWEEP is the
+        // other half of it: two points (twelve rows and the window) say nothing
+        // about the SHAPE of the growth, and a walk's own series does not climb
+        // linearly, so interpolating between those two points would be the same
+        // arithmetic slice 76 was corrected for.
+        enum Rail: Int {
+            /// The attention kernel's split and its combine.
+            case attention = 16
+        }
+        func kernelCost(layer: Int, rows: Int) throws -> (visit: Double, kernel: Double) {
+            let state = forward.states[try forward.visitIndex(layer: layer, pass: 0)]
+            state.reset()
+            state.attachRingFactory(executor.fp32RingFactory)
+            let isFull = !config.isLocalLayer(layer)
+            let kvWidth = isFull
+                ? config.numKeyValueHeads * config.headDim
+                : config.swaNumKeyValueHeads * config.swaHeadDim
+            func row(_ seed: Int) -> [Float] {
+                (0..<kvWidth).map { index in
+                    Float((index &* 31 &+ seed &* 17) % 251) / 125 - 1
+                }
+            }
+            let width = config.hiddenSize
+            let queryInput = (0..<width).map { Float(($0 &* 13 &+ 61) % 97) / 97 - 0.5 }
+            let keyInput = (0..<width).map { Float(($0 &* 7 &+ 62) % 89) / 89 - 0.5 }
+            let valueInput = (0..<width).map { Float(($0 &* 11 &+ 63) % 83) / 83 - 0.5 }
+            for index in 0..<rows {
+                _ = try state.append(key: row(index), value: row(index + 5_000))
+            }
+            XCTAssertEqual(state.rowCount, rows, "the seeded ring has to hold what it was given")
+            executor.recordsVisitTiming = true
+            let profile = executor.visitProfile
+            func pass(_ repeats: Int) throws -> (device: Double, dispatches: Int) {
+                executor.repeatsVisitHalfRegion = repeats
+                executor.repeatsVisitHalfRegionMask = Rail.attention.rawValue
+                executor.resetDispatchCensus()
+                executor.countsDispatches = true
+                profile.reset()
+                _ = try executor.attentionHalf(
+                    layer: layer, state: state, queryInput: queryInput,
+                    keyInput: keyInput, valueInput: valueInput,
+                    position: state.committedPositions, workspace: workspace,
+                    profile: profile
+                )
+                executor.countsDispatches = false
+                return (
+                    Double(profile.timing(.attentionTail).deviceNanoseconds) / 1e6,
+                    executor.dispatchCensus
+                )
+            }
+            for _ in 0..<3 { _ = try pass(0) }
+            let control = try pass(0)
+            XCTAssertEqual(
+                try pass(1).dispatches - control.dispatches, 2,
+                "one extra attention is its split and its combine"
+            )
+            XCTAssertGreaterThan(control.device, 0, "the window arm billed no device time")
+            var byK: [[Double]] = [[], [], []]
+            for round in 0..<5 {
+                for step in (0..<3).map({ ($0 + round) % 3 }) {
+                    byK[step].append(try pass(step).device)
+                }
+            }
+            let points = (0..<3).map { (Double($0), median(byK[$0])) }
+            let meanX = points.map(\.0).reduce(0, +) / 3
+            let meanY = points.map(\.1).reduce(0, +) / 3
+            let slope = points.map { ($0.0 - meanX) * ($0.1 - meanY) }.reduce(0, +)
+                / points.map { ($0.0 - meanX) * ($0.0 - meanX) }.reduce(0, +)
+            XCTAssertGreaterThan(
+                slope, 0,
+                "the kernel has to cost something at \(rows) rows for its price to be quoted"
+            )
+            return (control.device, slope)
+        }
+
+        var sliding: [(rows: Int, kernel: Double)] = []
+        for rows in [12, 32, 64, 128, 256, 512, window] {
+            sliding.append((rows, try kernelCost(layer: localLayer, rows: rows).kernel))
+        }
+        var full: [(rows: Int, kernel: Double)] = []
+        for rows in [12, window, positions] {
+            full.append((rows, try kernelCost(layer: fullLayer, rows: rows).kernel))
+        }
+        for (rows, kernel) in sliding {
+            print(String(
+                format: "\u{1F50E} [inkling2 deep position] a SLIDING visit at %d rows: one "
+                    + "attention is %.4f ms (%.3f ms a position over %d visits)",
+                rows, kernel, kernel * Double(localVisits), localVisits
+            ))
+        }
+        for (rows, kernel) in full {
+            print(String(
+                format: "\u{1F50E} [inkling2 deep position] a FULL visit at %d rows: one "
+                    + "attention is %.4f ms (%.3f ms a position over %d visits)",
+                rows, kernel, kernel * Double(fullVisits), fullVisits
+            ))
+        }
+        for index in 1..<sliding.count {
+            XCTAssertGreaterThan(
+                sliding[index].kernel, sliding[index - 1].kernel,
+                "a sliding visit's kernel grows with the rows it attends over"
+            )
+        }
+        for index in 1..<full.count {
+            XCTAssertGreaterThan(
+                full[index].kernel, full[index - 1].kernel,
+                "a full visit's kernel grows with the rows it attends over, and past the "
+                    + "window it keeps growing -- that is the term a long context pays"
+            )
+        }
+
+        // The prediction, integrated over the walk rather than against one
+        // point: each position attends over its own row count, so a bucket's
+        // predicted growth is the mean of `48 x kernel(rows)` across it.
+        func interpolate(_ table: [(rows: Int, kernel: Double)], _ rows: Int) -> Double {
+            if rows <= table[0].rows { return table[0].kernel }
+            for index in 1..<table.count where rows <= table[index].rows {
+                let lower = table[index - 1]
+                let upper = table[index]
+                let span = Double(upper.rows - lower.rows)
+                let fraction = Double(rows - lower.rows) / span
+                return lower.kernel + (upper.kernel - lower.kernel) * fraction
+            }
+            return table[table.count - 1].kernel
+        }
+        func predictedAttention(_ position: Int) -> Double {
+            let rows = position + 1
+            return Double(localVisits) * interpolate(sliding, min(rows, window))
+                + Double(fullVisits) * interpolate(full, rows)
+        }
+        let baseAttention = (0..<12).map(predictedAttention).reduce(0, +) / 12
+        let baseMeasured = mean(deepSeries[0..<12])
+        for (label, range) in buckets {
+            let clamped = range.lowerBound..<min(range.upperBound, deepSeries.count)
+            guard clamped.lowerBound < clamped.upperBound else { continue }
+            let predicted = clamped.map { predictedAttention($0) }.reduce(0, +)
+                / Double(clamped.count) - baseAttention
+            print(String(
+                format: "\u{1F50E} [inkling2 deep position] positions %@: measured %+.2f ms "
+                    + "over the first twelve, the kernel predicts %+.2f of it",
+                label, mean(deepSeries[clamped]) - baseMeasured, predicted
+            ))
+        }
+        let steadyPredicted = predictedAttention(positions - 1) - baseAttention
+        let steadyMeasured = steady - baseMeasured
+        print(String(
+            format: "\u{1F50E} [inkling2 deep position] at the end of the walk the kernel "
+                + "predicts %+.2f ms of the %+.2f measured, i.e. %.0f%%, so %.2f ms of the "
+                + "depth cost is NOT the attention read",
+            steadyPredicted, steadyMeasured,
+            steadyMeasured == 0 ? 0 : steadyPredicted / steadyMeasured * 100,
+            steadyMeasured - steadyPredicted
+        ))
+        XCTAssertGreaterThan(
+            steadyMeasured, 0.5 * steadyPredicted,
+            "the measured depth cost is far below the kernel's own curve, so one of the two "
+                + "instruments is not measuring what it says"
+        )
+        XCTAssertLessThan(
+            steadyMeasured, 2 * steadyPredicted,
+            "the measured depth cost is far above the kernel's own curve, so one of the two "
+                + "instruments is not measuring what it says"
+        )
+
+        // The residue is ROW TRAFFIC, and the rate is what says so. A visit at
+        // the window reads its whole ring: 1,024 rows x a KV width x two
+        // regions. The isolated arm above writes those rows immediately before
+        // it reads them, so they are cache-resident and the kernel pays for the
+        // arithmetic alone; a walk's rows were written up to a window ago and
+        // the bytes are real. Dividing the unexplained part by the volume is
+        // the check that it is bytes and not a missing piece of the graph.
+        let slidingRowBytes = window * config.swaNumKeyValueHeads * config.swaHeadDim
+            * 2 * MemoryLayout<Float>.stride
+        let fullRowBytes = positions * config.numKeyValueHeads * config.headDim
+            * 2 * MemoryLayout<Float>.stride
+        let rowBytes = Double(localVisits * slidingRowBytes + fullVisits * fullRowBytes)
+        let residual = steadyMeasured - steadyPredicted
+        print(String(
+            format: "\u{1F50E} [inkling2 deep position] a position at the window reads "
+                + "%.1f MB of KV rows, so the whole %+.2f ms is %.0f GB/s and the %+.2f the "
+                + "kernel does not explain is %.0f GB/s",
+            rowBytes / 1_048_576, steadyMeasured, rowBytes / (steadyMeasured / 1_000) / 1e9,
+            residual, residual > 0 ? rowBytes / (residual / 1_000) / 1e9 : 0
+        ))
+        XCTAssertGreaterThan(
+            rowBytes / (residual / 1_000) / 1e9, 50,
+            "a residual rate below 50 GB/s would mean the unexplained part is not the row "
+                + "bytes at all"
+        )
+        XCTAssertLessThan(
+            rowBytes / (residual / 1_000) / 1e9, 800,
+            "a residual rate above the machine's own bandwidth would mean the arithmetic is "
+                + "wrong, so the volume or the time is"
+        )
+
+        // The terms a long context adds, per 1,024 rows, once the ring is full:
+        // the sliding half saturates and only the full half does not.
+        let perWindowOfFull = full[full.count - 1].kernel - full[full.count - 2].kernel
+        print(String(
+            format: "\u{1F50E} [inkling2 deep position] past the window a position pays "
+                + "%+.3f ms for every further 1,024 rows (%d full visits x %+.4f), so the "
+                + "sliding half of a position SATURATES and only the full half does not",
+            perWindowOfFull * Double(fullVisits), fullVisits, perWindowOfFull
+        ))
+        withExtendedLifetime(engine) {}
+    }
+
     func testWhatTheMixtureLegIsBoundByOnThePublishedSlotShape() throws {
         let marker = "/tmp/dynamoe_inkling2_mixture_leg"
         guard FileManager.default.fileExists(atPath: marker) else {
