@@ -13238,6 +13238,499 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         )
     }
 
+    // MARK: The long context
+
+    /// Phase 7 item 4's last length this machine can walk: 32,768 positions.
+    ///
+    /// The plan's prices for the lengths past the onset -- ~11.5 h for 32K,
+    /// ~95 h for 128K, ~13 days for 262K -- are an extrapolation of
+    /// `c(P) = 0.815 + 2.75e-5 * P` s/position fitted to an 8,200-position arm
+    /// run on a 16 GB M1 Pro before the expert arena, the split-K attention,
+    /// the per-visit commit and the round-free mixture existed. Slice 77 then
+    /// measured the only term in a position that does not saturate at the
+    /// window (a full visit's rows, +0.181-0.205 ms per further 1,024), and
+    /// that slope puts a 32K-row position near 31-32 ms rather than near 0.9 s.
+    /// Both cannot stand, so this walks the length and replaces the table with
+    /// a curve.
+    ///
+    /// **The two KV forms are not the same shape of work, and that is the
+    /// second thing this measures.** Only a `.float32` visit can bind a device
+    /// ring (`Inkling2MetalForward.swift:3224`); an `.int8` visit dequantizes
+    /// and copies every row it attends over into the workspace on every
+    /// position, which is 630 MB at this length and grows with the context --
+    /// and `runPosition` REFUSES a copied ring outright, so Phase 7's form
+    /// cannot run the shipped decode path at any length. INT8 is therefore
+    /// priced at the window against FP32's, and extrapolated along a row count
+    /// that is structural, rather than walked for an hour to learn the same
+    /// thing.
+    ///
+    /// **And the recorded curve was fitted to a path production no longer
+    /// runs.** Slice 30's 8,200-position arm installed only the visit runner,
+    /// so it committed once a VISIT -- forty-eight times a position -- while the
+    /// shipped decode path is `runPosition`, one command buffer a position. The
+    /// per-visit form is measured here at the window beside the shipped one, so
+    /// the table's own basis is quotable rather than assumed.
+    ///
+    /// **What is asserted**, in the order a length bug would show up:
+    ///   * at eight checkpoints across the walk, every ring holds exactly 1,024
+    ///     rows with `windowStart` at `committed - 1,024`, and every full visit
+    ///     holds every position from 0;
+    ///   * every visit committed the same count, the token history is the whole
+    ///     prefix, and `reusablePrefix` is `positions - 1`;
+    ///   * one position past the cap REFUSES by name at this length;
+    ///   * the split geometry: a 64-row chunk is the rule only while
+    ///     `rows / 64` fits the 256-split cap, so 16,384 is the last length at a
+    ///     chunk of 64 and 32,768 runs 128 -- a curve fitted across that change
+    ///     would be fitted across two shapes;
+    ///   * `tau` at 32,768 is 1.1386 rather than slice 30's 1.00001216, and the
+    ///     device's full-layer relative state scales by exactly it;
+    ///   * the last position's logits are finite, which is the only thing about
+    ///     a 32,768-position INT8 cache this port has not established.
+    ///
+    /// Opt-in: `touch /tmp/dynamoe_inkling2_long_context` runs it, sixteen
+    /// minutes for the walk plus about a minute and a half for the two window
+    /// arms. FP32 leads because it binds its ring, so it is both the cheaper
+    /// arm and the one the port's own budget is stated in (25.09-25.15 ms a
+    /// position at the window); the INT8 form cannot take that path at all, so
+    /// it is priced at the window and extrapolated rather than walked.
+    func testWhatAThirtyTwoThousandPositionWalkCosts() throws {
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_long_context"),
+            "opt-in: touch /tmp/dynamoe_inkling2_long_context (a 32,768-position device walk)"
+        )
+        let snapshot = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: snapshot.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
+        }
+        let (device, library, queue) = try environment()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let rawSummary = try engine.getSummary()
+        let summary = try inkling2MetalReadySummary(rawSummary)
+        let config = try Inkling2Config.decode(
+            contentsOf: snapshot.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let shardBuffers = try inkling2MetalShardBuffers(summary, device: device)
+        let source = Inkling2SnapshotWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers
+        )
+        let deviceWeights = Inkling2DeviceWeights(
+            config: config, catalog: catalog, shardBuffers: shardBuffers,
+            fileOrigins: InferenceEngine.shardFileOrigins(original: rawSummary, segmented: summary)
+        )
+        let tokenizer = try DynaMoeTokenizer(
+            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        )
+        let seed = try tokenizer.encode(
+            text: "The quick brown fox jumps over the lazy dog, and the dog does not mind it at all."
+        ).map { Int($0) }
+        XCTAssertFalse(seed.isEmpty)
+
+        let window = config.slidingWindowSize
+        let floor = config.logScalingNFloor
+        XCTAssertEqual(window, 1_024)
+        XCTAssertEqual(floor, 8_192)
+
+        let positions = 32_768
+        let ids = (0..<positions).map { seed[$0 % seed.count] }
+
+        // The split geometry this length runs, pinned before the walk. A chunk
+        // of 64 is the rule only until `rows / targetChunk` passes the
+        // 256-split cap, and a curve fitted across that change would be fitted
+        // across two shapes.
+        let atWindow = Inkling2AttentionSplit.plan(rowCount: window)
+        let lastSixtyFour = Inkling2AttentionSplit.plan(rowCount: 16_384)
+        let firstWider = Inkling2AttentionSplit.plan(rowCount: 16_385)
+        let atLength = Inkling2AttentionSplit.plan(rowCount: positions)
+        XCTAssertEqual(atWindow.chunk, 32)
+        XCTAssertEqual(atWindow.splits, Inkling2AttentionSplit.minimumSplits)
+        XCTAssertEqual(lastSixtyFour.chunk, 64)
+        XCTAssertEqual(
+            lastSixtyFour.splits, Inkling2AttentionSplit.maximumSplits,
+            "16,384 rows is the last length whose chunk is still 64"
+        )
+        XCTAssertEqual(
+            firstWider.chunk, 65,
+            "the length past 16,384 is where the split cap starts widening the chunk"
+        )
+        XCTAssertEqual(atLength.splits, Inkling2AttentionSplit.maximumSplits)
+        XCTAssertEqual(atLength.chunk, 128)
+
+        struct Walk {
+            var buckets: [Double] = []
+            var totalSeconds: Double = 0
+            var ringRows = 0
+            var ringStart: Int = 0
+            var fullRows = 0
+            var relativeRatio: Float = 0
+            var expectedScale: Float = 0
+            var lastTokens: [Int] = []
+        }
+
+        func walk(_ storage: Inkling2KVStorage) throws -> Walk {
+            var result = Walk()
+            let forward = try Inkling2CPUForward(
+                config: config, weights: source,
+                options: Inkling2ForwardOptions(maxPositions: positions, kvStorage: storage)
+            )
+            let executor = try Inkling2MetalForward(
+                device: device, library: library, queue: queue,
+                weights: deviceWeights, host: forward
+            )
+            let workspace = try Inkling2DeviceWorkspace(
+                device: device, config: config, stagedPositions: positions, storage: storage
+            )
+            defer {
+                forward.visitRunner = nil
+                forward.positionRunner = nil
+                forward.headRunner = nil
+                executor.quantizedProjections = nil
+                executor.removeExpertArena()
+            }
+            // The SHIPPED projection form and the SHIPPED decode path. Without
+            // these two the arm is a BF16 way in that commits once a visit --
+            // which is what the plan's recorded curve was fitted to, and a third
+            // reason that table is stale (`perVisitControl` below prices it).
+            executor.quantizedProjections = try Inkling2QuantizedProjections.build(
+                device: device, queue: queue, library: library,
+                weights: deviceWeights, config: config
+            )
+            XCTAssertNotNil(executor.quantizedProjections, "the fused projections are the shipped form")
+            let arenaLine = try inkling2InstallExpertArenas(
+                executor: executor, weights: deviceWeights, summary: summary,
+                snapshot: snapshot, config: config, catalog: catalog,
+                positions: positions, kvElementBytes: storage.bytesPerElement
+            )
+            XCTAssertFalse(arenaLine.contains("no arena"), arenaLine)
+            // Only now: the position loop addresses every routed expert through
+            // the arena's fixed map, so this is false until the arena is in.
+            XCTAssertTrue(
+                (try? executor.canRunPositionSchedule()) == true,
+                "the position loop is the shipped decode path and this walk must run it"
+            )
+            forward.visitRunner = { layer, pass, hidden, blockStates, messages, position in
+                try executor.runVisit(
+                    layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
+                    messages: messages, position: position, workspace: workspace
+                )
+            }
+            forward.positionRunner = { position, embedding in
+                try executor.runPosition(embedding, position: position, workspace: workspace)
+            }
+            forward.headRunner = { hidden in
+                try executor.headLogits(hidden: hidden, workspace: workspace)
+            }
+
+            // `tau` at this length, pinned by arithmetic before the walk. The
+            // full layer's relative state is the same projection of the same
+            // input, so the only thing that may differ between 8,191 and
+            // 32,767 is the published log scale -- and here `tau - 1` is 0.14
+            // rather than the 1.2e-5 slice 30 had to work with.
+            let probe = (0..<config.hiddenSize).map { sin(Float($0) * 0.017) }
+            let unscaled = try executor.relativeStates(
+                layer: 5, queryInput: probe, position: floor - 1, isFull: true
+            )
+            let deep = try executor.relativeStates(
+                layer: 5, queryInput: probe, position: positions - 1, isFull: true
+            )
+            let expectedScale = Inkling2Math.logScale(
+                position: positions - 1, alpha: config.logScalingAlpha, floor: floor
+            )
+            XCTAssertEqual(unscaled.count, deep.count)
+            XCTAssertGreaterThan(expectedScale, 1.1)
+            var ratioSum: Double = 0
+            var ratioCount = 0
+            for index in 0..<min(unscaled.count, deep.count) {
+                let expected = unscaled[index] * expectedScale
+                XCTAssertEqual(
+                    deep[index], expected,
+                    accuracy: Swift.max(1e-9, abs(expected) * 1e-6),
+                    "the relative state must scale by tau and only by tau at this length"
+                )
+                guard abs(unscaled[index]) > 1e-6 else { continue }
+                ratioSum += Double(deep[index] / unscaled[index])
+                ratioCount += 1
+            }
+            result.expectedScale = expectedScale
+            result.relativeRatio = ratioCount > 0 ? Float(ratioSum / Double(ratioCount)) : 0
+
+            func check(_ position: Int) {
+                let committed = position + 1
+                XCTAssertEqual(forward.sequence.committedPositions, committed)
+                XCTAssertTrue(
+                    forward.sequence.isConsistent,
+                    "every visit must commit the same positions at \(committed)"
+                )
+                XCTAssertEqual(forward.sequence.tokenHistory, Array(ids[0..<committed]))
+                let windowed = forward.sequence.visits.filter { !$0.isFullAttention }
+                let full = forward.sequence.visits.filter { $0.isFullAttention }
+                XCTAssertEqual(windowed.count, 40)
+                XCTAssertEqual(full.count, 8)
+                for visit in windowed {
+                    XCTAssertEqual(visit.rowCount, window, "a ring must hold exactly its window")
+                    XCTAssertEqual(
+                        visit.windowStart, committed - window,
+                        "the ring must have dropped \(committed - window) rows at \(committed)"
+                    )
+                    XCTAssertEqual(visit.committedPositions, committed)
+                }
+                for visit in full {
+                    XCTAssertEqual(
+                        visit.rowCount, committed, "a full visit must hold every position"
+                    )
+                    XCTAssertEqual(visit.windowStart, 0)
+                    XCTAssertEqual(visit.committedPositions, committed)
+                }
+            }
+
+            var lastStamp = 0.0
+            let started = Date()
+            for (position, id) in ids.enumerated() {
+                let isLast = position == positions - 1
+                let logits = try forward.forwardToken(token: UInt32(id), position: position)
+                if isLast {
+                    XCTAssertFalse(logits.isEmpty)
+                    XCTAssertEqual(logits.filter { !$0.isFinite }.count, 0, "every logit must be finite")
+                }
+                if position % 1_024 == 1_023 {
+                    let elapsed = -started.timeIntervalSinceNow
+                    let bucket = (elapsed - lastStamp) / 1_024 * 1_000
+                    lastStamp = elapsed
+                    result.buckets.append(bucket)
+                    print(
+                        "\u{1F50E} [inkling2 long context] \(storage) arm: "
+                            + "\(position + 1) of \(positions) positions, "
+                            + String(format: "%.0f", elapsed) + " s, "
+                            + String(format: "%.3f", bucket) + " ms/position"
+                    )
+                }
+                if position % 4_096 == 4_095, !isLast { check(position) }
+            }
+            result.totalSeconds = -started.timeIntervalSinceNow
+            check(positions - 1)
+
+            XCTAssertEqual(
+                forward.sequence.reusablePrefix(proposedPrefix: positions, promptTokenIds: ids),
+                positions - 1,
+                "a resume at this length must be evidence-backed"
+            )
+            // One position past the plan is the first length at which this port
+            // states its own limit instead of growing.
+            XCTAssertThrowsError(try forward.sequence.checkCapacity(position: positions)) { error in
+                XCTAssertTrue(
+                    "\(error)".contains("past the KV budget"),
+                    "the cap must refuse by name: \(error)"
+                )
+            }
+
+            let windowed = try XCTUnwrap(forward.sequence.visits.first { !$0.isFullAttention })
+            let full = try XCTUnwrap(forward.sequence.visits.first { $0.isFullAttention })
+            result.ringRows = windowed.rowCount
+            result.ringStart = windowed.windowStart
+            result.fullRows = full.rowCount
+            result.lastTokens = forward.sequence.tokenHistory.suffix(8).map { $0 }
+            return result
+        }
+
+        let exact = try walk(.float32)
+        print(
+            "\u{1F50E} [inkling2 long context] float32 arm: \(positions) positions in "
+                + String(format: "%.0f", exact.totalSeconds) + " s ("
+                + String(format: "%.1f", exact.totalSeconds / 60) + " min); a ring holds "
+                + "\(exact.ringRows) rows from \(exact.ringStart), a full visit holds "
+                + "\(exact.fullRows); the relative state scales by "
+                + String(format: "%.9g", exact.relativeRatio) + " (rule says "
+                + String(format: "%.9g", exact.expectedScale) + ")"
+        )
+        XCTAssertEqual(exact.ringRows, window)
+        XCTAssertEqual(exact.ringStart, positions - window)
+        XCTAssertEqual(exact.fullRows, positions)
+        XCTAssertEqual(
+            exact.relativeRatio, exact.expectedScale,
+            accuracy: exact.expectedScale * 1e-5,
+            "the device's full-layer relative state must scale by the published tau"
+        )
+        // The ring is bound by construction on this path: `runPosition` refuses a
+        // copied ring outright, so a walk of 32,768 positions on it is the proof.
+
+        // The curve, fitted to the buckets past the ring's filling, and what it
+        // prices the lengths the plan could only extrapolate.
+        func fit(_ buckets: [Double]) -> (intercept: Double, slope: Double) {
+            let samples = buckets.enumerated().compactMap { index, milliseconds -> (Double, Double)? in
+                guard index >= 2 else { return nil }
+                return (Double(index) * 1_024 + 512, milliseconds)
+            }
+            let n = Double(samples.count)
+            guard n > 1 else { return (buckets.last ?? 0, 0) }
+            let sx = samples.reduce(0) { $0 + $1.0 }
+            let sy = samples.reduce(0) { $0 + $1.1 }
+            let sxx = samples.reduce(0) { $0 + $1.0 * $1.0 }
+            let sxy = samples.reduce(0) { $0 + $1.0 * $1.1 }
+            let denominator = n * sxx - sx * sx
+            guard abs(denominator) > 0 else { return (sy / n, 0) }
+            let slope = (n * sxy - sx * sy) / denominator
+            return ((sy - slope * sx) / n, slope)
+        }
+        let curve = fit(exact.buckets)
+        XCTAssertGreaterThan(curve.slope, 0, "a longer context cannot be cheaper")
+        let tail = Swift.max(0, exact.buckets.count - 1)
+        let predictedTail = curve.intercept + curve.slope * (Double(tail) * 1_024 + 512)
+        XCTAssertEqual(
+            exact.buckets.last ?? 0, predictedTail, accuracy: predictedTail * 0.15,
+            "the fitted curve must describe the arm it was fitted to"
+        )
+        XCTAssertGreaterThan(
+            exact.buckets.last ?? 0, (exact.buckets.first ?? 0) * 1.05,
+            "the length term must be visible across the walk"
+        )
+        func wallSeconds(from start: Double, to end: Double) -> Double {
+            (curve.intercept * (end - start)
+                + curve.slope / 2 * (end * end - start * start)) / 1_000
+        }
+        XCTAssertEqual(
+            wallSeconds(from: 0, to: Double(positions)), exact.totalSeconds,
+            accuracy: exact.totalSeconds * 0.15,
+            "the curve must integrate to the arm it was fitted to"
+        )
+
+        let windowMilliseconds = exact.buckets.first ?? 0
+        let record = [
+            (32_768, 41_400.0, "~11.5 h"),
+            (131_072, 342_000.0, "~95 h"),
+            (262_144, 1_123_200.0, "~13 days")
+        ]
+        var priced: [(Int, Double, String)] = []
+        for (length, recorded, label) in record {
+            let seconds = wallSeconds(from: 1_024, to: Double(length)) + 1_024 * windowMilliseconds / 1_000
+            let ratio = recorded / seconds
+            priced.append((length, seconds, label))
+            print(
+                "\u{1F50E} [inkling2 long context] \(length) positions: "
+                    + String(format: "%.1f", seconds / 60) + " min ("
+                    + String(format: "%.2f", seconds / 3_600) + " h) measured-curve wall, "
+                    + "recorded \(label) -- " + String(format: "%.1f", ratio) + "x stale"
+            )
+        }
+        XCTAssertEqual(priced.count, 3)
+        XCTAssertEqual(
+            priced[0].1, exact.totalSeconds, accuracy: exact.totalSeconds * 0.15,
+            "the 32K price must be the walk this arm just took"
+        )
+
+        let wide = Inkling2KVStorage.float32
+        let fullRowBytes = (2 * config.numKeyValueHeads * config.headDim) * wide.bytesPerElement
+            + (2 * config.numKeyValueHeads) * wide.scaleBytesPerHead
+        let slidingRowBytes = (2 * config.swaNumKeyValueHeads * config.swaHeadDim) * wide.bytesPerElement
+            + (2 * config.swaNumKeyValueHeads) * wide.scaleBytesPerHead
+        let perPositionBytes = 40 * window * slidingRowBytes + 8 * positions * fullRowBytes
+        let rate = Double(perPositionBytes) / 1_000_000_000 / (predictedTail / 1_000)
+        print(
+            "\u{1F50E} [inkling2 long context] the last position's attention reads "
+                + String(format: "%.2f", Double(perPositionBytes) / 1_073_741_824) + " GB of KV rows "
+                + "(" + String(format: "%.1f", Double(8 * positions * fullRowBytes) / 1_073_741_824)
+                + " of it the eight full visits) and a position at that length is "
+                + String(format: "%.2f", predictedTail) + " ms, i.e. "
+                + String(format: "%.0f", rate) + " GB/s of row traffic"
+        )
+
+        // Two arms at the WINDOW, because that is the only length at which a
+        // visit can be priced without pricing the curve as well. The first is
+        // the path the plan's recorded table was fitted to -- slice 30's arm
+        // installed only the visit runner, so it committed once a VISIT rather
+        // than once a position. The second is Phase 7's INT8 form, which cannot
+        // take the shipped path at all: `runPosition` REFUSES a copied ring, and
+        // only a `.float32` visit has a bindable one.
+        func windowArm(_ storage: Inkling2KVStorage) throws -> Double {
+            let forward = try Inkling2CPUForward(
+                config: config, weights: source,
+                options: Inkling2ForwardOptions(maxPositions: window, kvStorage: storage)
+            )
+            let executor = try Inkling2MetalForward(
+                device: device, library: library, queue: queue,
+                weights: deviceWeights, host: forward
+            )
+            let workspace = try Inkling2DeviceWorkspace(
+                device: device, config: config, stagedPositions: window, storage: storage
+            )
+            defer {
+                forward.visitRunner = nil
+                forward.headRunner = nil
+                executor.quantizedProjections = nil
+                executor.removeExpertArena()
+            }
+            let arenaLine = try inkling2InstallExpertArenas(
+                executor: executor, weights: deviceWeights, summary: summary,
+                snapshot: snapshot, config: config, catalog: catalog,
+                positions: window, kvElementBytes: storage.bytesPerElement
+            )
+            XCTAssertFalse(arenaLine.contains("no arena"), arenaLine)
+            executor.quantizedProjections = try Inkling2QuantizedProjections.build(
+                device: device, queue: queue, library: library,
+                weights: deviceWeights, config: config
+            )
+            XCTAssertNotNil(executor.quantizedProjections)
+            forward.visitRunner = { layer, pass, hidden, blockStates, messages, position in
+                try executor.runVisit(
+                    layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
+                    messages: messages, position: position, workspace: workspace
+                )
+            }
+            forward.headRunner = { hidden in
+                try executor.headLogits(hidden: hidden, workspace: workspace)
+            }
+            let began = Date()
+            for (position, id) in ids.prefix(window).enumerated() {
+                _ = try forward.forwardToken(token: UInt32(id), position: position)
+            }
+            return -began.timeIntervalSinceNow / Double(window) * 1_000
+        }
+        let perVisitMilliseconds = try windowArm(.float32)
+        let compactMilliseconds = try windowArm(.int8)
+        let copyMilliseconds = compactMilliseconds - perVisitMilliseconds
+        print(
+            "\u{1F50E} [inkling2 long context] at the window, ms a position: "
+                + String(format: "%.2f", windowMilliseconds) + " shipped position path, "
+                + String(format: "%.2f", perVisitMilliseconds) + " per-visit path (the recorded "
+                + "table's basis, "
+                + String(format: "%.3f", perVisitMilliseconds / windowMilliseconds) + "x), "
+                + String(format: "%.2f", compactMilliseconds) + " int8 per-visit ("
+                + String(format: "%.2f", copyMilliseconds) + " ms of KV staging copy and dequant)"
+        )
+        XCTAssertGreaterThan(
+            perVisitMilliseconds, windowMilliseconds * 1.1,
+            "the position loop must be worth something or the recorded table's basis is moot"
+        )
+        XCTAssertGreaterThan(
+            compactMilliseconds, perVisitMilliseconds,
+            "an int8 visit copies every row it attends over, so it cannot be the cheaper walk"
+        )
+
+        // What INT8 would cost at 32,768. Its copy is `rows x rowBytes` a visit
+        // and the rows a position reads are a structural number, so the copy's
+        // growth is this arm's own measured copy times the row ratio; the rest
+        // of the position grows like the curve the shipped path just measured.
+        let windowRows = 48 * window
+        let deepRows = 40 * window + 8 * positions
+        let rowRatio = Double(deepRows) / Double(windowRows)
+        XCTAssertGreaterThan(rowRatio, 6, "a deep position reads every full visit's rows")
+        let projectedInt8 = compactMilliseconds
+            + copyMilliseconds * (rowRatio - 1)
+            + (predictedTail - windowMilliseconds)
+        print(
+            "\u{1F50E} [inkling2 long context] int8 at \(positions) is "
+                + String(format: "%.1f", projectedInt8) + " ms a position ("
+                + String(format: "%.0f", projectedInt8 * Double(positions) / 60_000)
+                + " min a walk) against " + String(format: "%.2f", predictedTail)
+                + " for float32: the cache is a quarter of the bytes and its copy is "
+                + String(format: "%.2f", rowRatio) + "x a window position's, which is why the "
+                + "shipped position path refuses it"
+        )
+    }
+
     // MARK: The app's own turn path
 
     /// The whole app path for this family, once on the host and once with the
