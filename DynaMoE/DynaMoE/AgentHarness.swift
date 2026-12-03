@@ -7850,17 +7850,6 @@ public final class AgentHarness {
         return nil
     }
 
-    /// Matches inline `data:...;base64,...` payloads of 256+ base64 characters.
-    private nonisolated static let inlineBase64Regex: NSRegularExpression? = {
-        try? NSRegularExpression(pattern: "data:[a-zA-Z0-9.+/-]{1,64};base64,([A-Za-z0-9+/=]{256,})", options: [])
-    }()
-
-    /// Matches standalone base64 runs of 768+ characters (embedded binary blobs that
-    /// no model can read and that otherwise flood the truncation tail with gibberish).
-    private nonisolated static let longBase64Regex: NSRegularExpression? = {
-        try? NSRegularExpression(pattern: "[A-Za-z0-9+/=]{768,}", options: [])
-    }()
-
     /// The broad pass, for text whose author is NOT the operator: a web page,
     /// an MCP result, a skill body, a subagent report, an error body.
     ///
@@ -7885,26 +7874,10 @@ public final class AgentHarness {
     private nonisolated static func sanitize(_ text: String, markers: (String) -> String) -> String {
         // Every family's control markers, not just ChatML: a tool result or a
         // skill description carrying a turn marker or a fullwidth role marker
-        // forges a boundary just as well.
-        var s = markers(text)
-        // Scrub inline base64 (data URIs first, then any remaining standalone run)
-        // so binary payloads become compact placeholders instead of garbling context.
-        if let re = Self.inlineBase64Regex {
-            let ns = NSMutableString(string: s)
-            for m in re.matches(in: s as String, options: [], range: NSRange(location: 0, length: ns.length)).reversed() {
-                let b64Len = m.range(at: 1).length
-                ns.replaceCharacters(in: m.range, with: "[inline base64 data omitted (\(b64Len) chars)]")
-            }
-            s = ns as String
-        }
-        if let re2 = Self.longBase64Regex {
-            let ns2 = NSMutableString(string: s)
-            for m2 in re2.matches(in: s as String, options: [], range: NSRange(location: 0, length: ns2.length)).reversed() {
-                ns2.replaceCharacters(in: m2.range, with: "[long base64 run omitted (\(m2.range.length) chars)]")
-            }
-            s = ns2 as String
-        }
-        return s
+        // forges a boundary just as well. The binary scrub lives in
+        // `PromptMarkers` so the history rebuild applies the same pair in the
+        // same order; see `ChatPromptFormatter`'s DeepSeek tool-result branch.
+        PromptMarkers.scrubBinaryPayloads(markers(text))
     }
 
     /// Conservative characters-per-token estimate for mixed prose/code output.

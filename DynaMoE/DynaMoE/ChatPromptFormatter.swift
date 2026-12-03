@@ -513,7 +513,24 @@ public enum ChatPromptFormatter {
                     // The result's payload, in the family's output pair, after the
                     // call turn's closer. No role marker: the checkpoint has no
                     // tool role, and the pair is what the loop appends live.
-                    return .init(isUser: false, text: turn.text, isToolOutput: true)
+                    //
+                    // The payload crosses the same sanitizer the live loop's
+                    // `AgentHarness.renderToolResultForModel` applies, in the
+                    // same order, and that is a load-bearing contract rather
+                    // than tidiness: the live continuation is what the pinned
+                    // prompt was recorded from, so a rebuild that neutralizes a
+                    // marker differently (the dialect escapes it with a BOM,
+                    // the sanitizer rewrites it to `[User]`) ends in a
+                    // different byte string and the follow-up turn loses the
+                    // whole prefix. `testTheLiveContinuationSuffixMatchesTheHistoryRender`
+                    // is the gate.
+                    return .init(
+                        isUser: false,
+                        text: PromptMarkers.scrubBinaryPayloads(
+                            PromptMarkers.sanitizeControlMarkers(turn.text)
+                        ),
+                        isToolOutput: true
+                    )
                 }
                 guard turn.role == .assistant else {
                     return .init(isUser: true, text: turn.text)

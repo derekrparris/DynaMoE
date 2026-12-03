@@ -23,6 +23,17 @@ import Metal
 import XCTest
 @testable import DynaMoE
 
+/// A threadgroup staging length the device accepts.
+///
+/// The attention kernels address their shared arrays from the FRONT, so rounding
+/// the tail up to a 16-byte multiple costs nothing and is what every shipped
+/// dispatch does. The driver runs an unrounded length; `MTL_DEBUG_LAYER` rejects
+/// it by name, and `32 + chunk` floats is 148 B at chunk 5, so the fixtures here
+/// need the rounding rather than only the production shapes.
+func inkling2StagedBytes(_ bytes: Int) -> Int {
+    (bytes + 15) / 16 * 16
+}
+
 final class Inkling2DeviceKernelTests: XCTestCase {
 
     private func environment() throws -> (MTLDevice, MTLLibrary, MTLCommandQueue) {
@@ -121,7 +132,15 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
         encoder.setComputePipelineState(pipeline)
-        if threadgroupMemory > 0 { encoder.setThreadgroupMemoryLength(threadgroupMemory, index: 0) }
+        if threadgroupMemory > 0 {
+            // Rounded up to a 16-byte multiple, which is what the device requires
+            // and what every shipped dispatch already does: a staging of
+            // `32 + rows` floats is only a multiple of four floats at some row
+            // counts (37 rows = 148 B), and the driver runs it while
+            // `MTL_DEBUG_LAYER` rejects it by name. The kernels address their
+            // shared arrays from the front, so the padding is unused.
+            encoder.setThreadgroupMemoryLength(inkling2StagedBytes(threadgroupMemory), index: 0)
+        }
         encode(encoder)
         let grid = MTLSize(width: threads.0, height: threads.1, depth: threads.2)
         let perGroup = MTLSize(width: threadgroup.0, height: threadgroup.1, depth: threadgroup.2)
@@ -512,6 +531,17 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let scalarBuffers = try scalars.enumerated().map { index, value in
             try buffer(device, [value])
         }
+        // The kernel's optional score dump is two more bindings (16 and 17), and
+        // Metal validation rejects the dispatch when they are absent even though
+        // the flag is false: the kernel declares them, so they must exist. An
+        // empty dump buffer and a false flag are the production shape when the
+        // parity probe is off.
+        let scoreDumpBuffer = try buffer(device, [Float](repeating: 0, count: keyRows))
+        var dumpFlag = false
+        let dumpsScoresBuffer = try XCTUnwrap(
+            device.makeBuffer(bytes: &dumpFlag, length: MemoryLayout<Bool>.stride,
+                              options: .storageModeShared)
+        )
         try run("inkling_attention_f32", threads: (heads, 1, 1), threadgroup: (32, 1, 1),
                 threadgroupMemory: (32 + keyRows) * MemoryLayout<Float>.stride,
                 byThreadgroup: true) { encoder in
@@ -523,6 +553,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             encoder.setBuffer(sinkBuffer, offset: 0, index: 5)
             encoder.setBuffer(outputBuffer, offset: 0, index: 6)
             for (index, b) in scalarBuffers.enumerated() { encoder.setBuffer(b, offset: 0, index: 7 + index) }
+            encoder.setBuffer(scoreDumpBuffer, offset: 0, index: 16)
+            encoder.setBuffer(dumpsScoresBuffer, offset: 0, index: 17)
         }
         let actual = read(outputBuffer, heads * headDim)
 
@@ -660,7 +692,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
                 encoder.setComputePipelineState(shippedPipeline)
                 encoder.setThreadgroupMemoryLength(
-                    (32 + rows) * MemoryLayout<Float>.stride, index: 0
+                    inkling2StagedBytes((32 + rows) * MemoryLayout<Float>.stride), index: 0
                 )
                 encoder.setBuffer(query, offset: 0, index: 0)
                 encoder.setBuffer(keys, offset: 0, index: 1)
@@ -733,7 +765,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                     encoder.setBuffer(constant, offset: 0, index: 20 + index)
                 }
                 encoder.setThreadgroupMemoryLength(
-                    (32 + chunk) * MemoryLayout<Float>.stride, index: 0
+                    inkling2StagedBytes((32 + chunk) * MemoryLayout<Float>.stride), index: 0
                 )
                 encoder.dispatchThreadgroups(
                     MTLSize(width: heads * splits, height: 1, depth: 1),
@@ -783,33 +815,68 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // floor -- the last is the arm slice 30's cost curve is about. The KV
         // rows are built once per arm and both kernels read the same buffers,
         // so the comparison is the shape and not the data.
+        // The device's threadgroup-memory ceiling is 32 KiB, and BOTH forms stage
+        // `32 + chunk` floats: at 8,192 rows that is 32,896 B. The driver runs
+        // it; `MTL_DEBUG_LAYER` refuses it by name, which is the same finding
+        // slice 32 recorded when it made this split a chunked form ("the shipped
+        // form's staging admits only 8,160 score rows"). So the arm keeps its
+        // parity assertion against the narrowest split that DOES fit rather than
+        // asserting that an undefined dispatch is undefined.
+        let stageFloats = device.maxThreadgroupMemoryLength / MemoryLayout<Float>.stride
+        func stageable(_ rows: Int) -> Bool { 32 + rows <= stageFloats }
+
         for rows in [1_024, 4_096, 8_192] {
             let keys = try buffer(device, values(rows * kvWidth, seed: 22))
             let vals = try buffer(device, values(rows * kvWidth, seed: 23))
-            let baseline = try shipped(rows: rows, keys: keys, vals: vals)
-            for value in baseline.output {
-                XCTAssertTrue(value.isFinite, "\(rows) rows: shipped output must be finite")
-            }
             let useful = Double(rows * heads * 4 * headDim) / 1e9   // dot + fold, both 2*headDim
-            print(
-                String(
-                    format: "inkling2 attention shipped: %5d rows  %8.3f ms  %6.2f GFLOP/s",
-                    rows, baseline.millis, useful / (baseline.millis / 1_000)
+            let reference: (millis: Double, output: [Float])
+            let baselineIsShipped = stageable(rows)
+            if baselineIsShipped {
+                reference = try shipped(rows: rows, keys: keys, vals: vals)
+                for value in reference.output {
+                    XCTAssertTrue(value.isFinite, "\(rows) rows: shipped output must be finite")
+                }
+                print(
+                    String(
+                        format: "inkling2 attention shipped: %5d rows  %8.3f ms  %6.2f GFLOP/s",
+                        rows, reference.millis, useful / (reference.millis / 1_000)
+                    )
                 )
-            )
+            } else {
+                reference = try split(rows: rows, keys: keys, vals: vals, splits: 128)
+                print(
+                    String(
+                        format: "inkling2 attention shipped: %5d rows  not stageable "
+                            + "(32 + %d floats > %d); splits 128 is the reference",
+                        rows, rows, stageFloats
+                    )
+                )
+            }
             for splits in [1, 4, 8, 16, 32, 64, 128] {
+                let chunk = (rows + splits - 1) / splits
+                guard stageable(chunk) else {
+                    print(
+                        String(
+                            format: "inkling2 attention split:   %5d rows  skipped at %2d splits "
+                                + "(chunk %4d is past the %d-row staging ceiling)",
+                            rows, splits, chunk, stageFloats - 32
+                        )
+                    )
+                    continue
+                }
                 let candidate = try split(rows: rows, keys: keys, vals: vals, splits: splits)
                 for value in candidate.output {
                     XCTAssertTrue(value.isFinite, "\(rows)/\(splits): split output must be finite")
                 }
-                let delta = disagreement(baseline.output, candidate.output)
+                let delta = disagreement(reference.output, candidate.output)
                 print(
                     String(
                         format: "inkling2 attention split:   %5d rows  %8.3f ms  %5.2fx  "
                             + "%6.2f GFLOP/s  splits %2d (chunk %4d)  |diff| %.2e rel %.2e",
-                        rows, candidate.millis, baseline.millis / candidate.millis,
+                        rows, candidate.millis,
+                        baselineIsShipped ? reference.millis / candidate.millis : Double.nan,
                         useful / (candidate.millis / 1_000), splits,
-                        (rows + splits - 1) / splits, delta.abs, delta.relative
+                        chunk, delta.abs, delta.relative
                     )
                 )
                 // Parity is the assertion: the combination is the shipped
@@ -910,8 +977,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 encoder.setBuffer(dumps, offset: 0, index: 20)
                 encoder.setBuffer(ring[0], offset: 0, index: 21)
                 encoder.setBuffer(ring[1], offset: 0, index: 22)
+                // Rounded to a 16-byte multiple, as the shipped dispatch is: at
+                // chunk 100 the staging is 332 B, which the driver runs and
+                // `MTL_DEBUG_LAYER` rejects by name.
                 encoder.setThreadgroupMemoryLength(
-                    (32 + 3 * chunk) * MemoryLayout<Float>.stride, index: 0)
+                    inkling2StagedBytes((32 + 3 * chunk) * MemoryLayout<Float>.stride), index: 0)
                 encoder.dispatchThreadgroups(
                     MTLSize(width: kvHeads * splits, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -921,7 +991,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 encoder.setBuffer(ring[0], offset: 0, index: 20)
                 encoder.setBuffer(ring[1], offset: 0, index: 21)
                 encoder.setThreadgroupMemoryLength(
-                    (32 + chunk) * MemoryLayout<Float>.stride, index: 0)
+                    inkling2StagedBytes((32 + chunk) * MemoryLayout<Float>.stride), index: 0)
                 encoder.dispatchThreadgroups(
                     MTLSize(width: heads * splits, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -1113,7 +1183,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             ].map { try buffer(device, [$0]) }
             let pipeline = grouped ? groupPipeline : splitPipeline
             let grid = (grouped ? kvHeads : heads) * splits
-            let memory = (32 + (grouped ? 3 * chunk : chunk)) * MemoryLayout<Float>.stride
+            let memory = inkling2StagedBytes(
+                (32 + (grouped ? 3 * chunk : chunk)) * MemoryLayout<Float>.stride
+            )
             let execute: () throws -> Double = {
                 let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
                 let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
@@ -1343,7 +1415,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 encoder.setBuffer(zero, offset: 0, index: 20)
                 encoder.setBuffer(zero, offset: 0, index: 21)
                 encoder.setThreadgroupMemoryLength(
-                    (32 + chunk) * MemoryLayout<Float>.stride, index: 0)
+                    inkling2StagedBytes((32 + chunk) * MemoryLayout<Float>.stride), index: 0)
                 encoder.dispatchThreadgroups(
                     MTLSize(width: heads * splits, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -1499,7 +1571,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             encoder.setBuffer(zero, offset: 0, index: 20)
             encoder.setBuffer(zero, offset: 0, index: 21)
             encoder.setThreadgroupMemoryLength(
-                (32 + chunk) * MemoryLayout<Float>.stride, index: 0)
+                inkling2StagedBytes((32 + chunk) * MemoryLayout<Float>.stride), index: 0)
             encoder.dispatchThreadgroups(
                 MTLSize(width: heads * splits, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -1747,7 +1819,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                     // chunk: a width of 256 stages eight warps, which still fits
                     // the 32 slots every arm reserves.
                     encoder.setThreadgroupMemoryLength(
-                        (32 + armChunk) * MemoryLayout<Float>.stride, index: 0)
+                        inkling2StagedBytes((32 + armChunk) * MemoryLayout<Float>.stride), index: 0)
                     encoder.dispatchThreadgroups(
                         MTLSize(width: heads * splits, height: 1, depth: 1),
                         threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
@@ -1935,7 +2007,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             encoder.setBuffer(zero, offset: 0, index: 20)
             encoder.setBuffer(zero, offset: 0, index: 21)
             encoder.setThreadgroupMemoryLength(
-                (32 + chunk) * MemoryLayout<Float>.stride, index: 0)
+                inkling2StagedBytes((32 + chunk) * MemoryLayout<Float>.stride), index: 0)
             encoder.dispatchThreadgroups(
                 MTLSize(width: heads * splits, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
@@ -2117,7 +2189,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                     encoder.setBuffer(zero, offset: 0, index: 20)
                     encoder.setBuffer(zero, offset: 0, index: 21)
                     encoder.setThreadgroupMemoryLength(
-                        (32 + armChunk) * MemoryLayout<Float>.stride, index: 0)
+                        inkling2StagedBytes((32 + armChunk) * MemoryLayout<Float>.stride), index: 0)
                     encoder.dispatchThreadgroups(
                         MTLSize(width: heads * splits, height: 1, depth: 1),
                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -4036,7 +4108,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             let encoder = try XCTUnwrap(commandBuffer.makeComputeCommandEncoder())
             encoder.setComputePipelineState(splitPipeline)
             encoder.setThreadgroupMemoryLength(
-                (32 + plan.chunk) * MemoryLayout<Float>.stride, index: 0)
+                inkling2StagedBytes((32 + plan.chunk) * MemoryLayout<Float>.stride), index: 0)
             encoder.setBuffer(query, offset: 0, index: 0)
             encoder.setBuffer(keys, offset: 0, index: 1)
             encoder.setBuffer(vals, offset: 0, index: 2)
@@ -12477,7 +12549,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 encoder.setBuffer(workspace.scoreDump, offset: 0, index: 16)
                 encoder.setBuffer(arena.make(false), offset: 0, index: 17)
                 encoder.setThreadgroupMemoryLength(
-                    (32 + rows) * MemoryLayout<Float>.stride, index: 0
+                    inkling2StagedBytes((32 + rows) * MemoryLayout<Float>.stride), index: 0
                 )
                 encoder.dispatchThreadgroups(
                     MTLSize(width: heads, height: 1, depth: 1),
