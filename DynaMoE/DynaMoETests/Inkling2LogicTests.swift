@@ -3427,6 +3427,36 @@ final class Inkling2IdentityTests: XCTestCase {
         XCTAssertTrue(Inkling2Conformance.loopSchedule.isVerified)
     }
 
+    /// The ledger's sentence is what the load log prints, so it has to NAME the
+    /// unverified rules rather than count them -- and it has to exist at all:
+    /// the file's own header claimed the load printed it while nothing called
+    /// into the ledger, which is how two unmatched numeric rules stayed
+    /// invisible (slice 81).
+    func testTheLedgerSaysWhichNumericRulesAreUnverified() {
+        let line = Inkling2Conformance.diagnosticLine
+        let unverified = Inkling2Conformance.unverifiedSummary
+        XCTAssertFalse(unverified.isEmpty, "this port still carries unverified activation rules")
+        for name in unverified {
+            XCTAssertTrue(line.contains(name), "the log line has to name \(name): \(line)")
+        }
+        // The count is what makes the sentence readable; the names are what make
+        // it actionable, so both are asserted.
+        let verified = Inkling2Conformance.all.count - unverified.count
+        XCTAssertTrue(
+            line.contains("\(verified) of \(Inkling2Conformance.all.count)"),
+            "the line states how much of the ledger is matched: \(line)"
+        )
+        // A gate that IS matched must not be listed, or the line would accuse a
+        // rule the suite already pins.
+        for name in Inkling2Conformance.all.map(\.name) where !unverified.contains(name) {
+            XCTAssertFalse(line.contains(name), "\(name) is matched and must not be listed: \(line)")
+        }
+        XCTAssertEqual(
+            line.components(separatedBy: "UNVERIFIED").count - 1, 1,
+            "exactly one UNVERIFIED section, so a reader cannot miss it"
+        )
+    }
+
     /// Discovery names the family from the checkpoint's own config and reads its
     /// two expert layouts out of `hf_quant_config.json`, so the model row is not
     /// labelled a plain "Mixture of Experts" in "MODELOPT".

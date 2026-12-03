@@ -12,24 +12,49 @@
 //  order, a prompt marker) runs at full speed and produces plausible text,
 //  which is far worse: the model looks like it is working.
 //
-//  So each such rule carries a gate here. The load log prints the unverified
-//  ones, and flipping a gate to `.verifiedAgainstReference` is a one-line change
-//  that comes WITH a test carrying vectors from a real reference run. The gates
-//  are diagnostics, not switches: a stage the port implements runs whether or
-//  not its rule has been matched.
+//  So each such rule carries a gate here, and `diagnosticLine` is the sentence
+//  the load log prints for them. (It did not, until slice 81: this header
+//  claimed the log printed the unverified gates and nothing called into the
+//  ledger at all, so the port's mechanism for surfacing an unmatched numeric
+//  rule was documentation. `CompletionEngine` now logs it once per checkpoint.)
+//  Flipping a gate to `.verifiedAgainstReference` is a one-line change that
+//  comes WITH a test carrying vectors from a real reference run. The gates are
+//  diagnostics, not switches: a stage the port implements runs whether or not
+//  its rule has been matched.
 //
 
 import Foundation
 
 /// Whether the family can serve a turn.
 ///
-/// TRUE for TEXT turns: the host graph runs the published checkpoint through
-/// `Inkling2TurnRunner`, which `CompletionEngine.launchTurn` calls, and
-/// `testAPublishedPromptCompletesATurnThroughTheRuntime` runs exactly that.
-/// What is still missing is named here rather than hidden behind the flag: no
-/// image path (the vision tower is not wired into this family's turns), no
-/// device (Metal) graph, no speculative verify, and no tool dialect -- so an
-/// agent turn ends on EOS or the cap instead of freezing on a call.
+/// TRUE, and every shipped capability behind it is named here so the flag is
+/// not doing the talking on its own. `CompletionEngine.launchTurn` serves this
+/// family from its own branch (`Inkling2/`), and a turn gets:
+///
+/// - TEXT: the 48-visit loop, prefill and decode, through `Inkling2TurnRunner`.
+/// - THE DEVICE GRAPH: `Inkling2MetalForward` executes a visit, a whole
+///   position, and a prefill chunk of up to eight positions on the GPU, with the
+///   host graph keeping the schedule and standing as the reference the device
+///   halves are compared against stage by stage. It degrades to the host walk by
+///   name when Metal or the expert arena is unavailable, and logs which.
+/// - IMAGES: the tower is built from the checkpoint's own vision tensors on the
+///   first image turn, its span is priced before it is encoded, and the encoded
+///   span is cached by `snapshot | sha256` so a picture kept in context is
+///   encoded once.
+/// - TOOLS: `Inkling2ToolDialect` is the family's own call contract, and an agent
+///   turn freezes on a complete call through the engine's own path.
+/// - INT8 KV as well as FP32: one signed byte plus an FP16 scale per KV head and
+///   token, read directly by the device attention, with a bindable ring and a
+///   chunk-prefill fill that quantizes on the device.
+///
+/// What is NOT here, recorded rather than implied: no speculative verify (the
+/// checkpoint publishes a DSpark draft block and nothing of it is wired -- Phase 8's
+/// own gate requires widths 2-8 measured against ordinary decode before any of it
+/// ships, and nothing has been measured for THIS family; the sibling DeepSeek port's
+/// narrow-verify measurement is the prior, not this family's result), and the two
+/// ACTIVATION quantizers carry an `unverified` gate below -- transcribed and
+/// mirrored, but not yet matched against a reference run of the checkpoint's own
+/// quantized experts.
 nonisolated public enum Inkling2Availability {
     public static let isRuntimeAvailable = true
 }
@@ -171,5 +196,24 @@ nonisolated public enum Inkling2Conformance {
 
     public static var unverifiedSummary: [String] {
         all.filter { !$0.gate.isVerified }.map(\.name)
+    }
+
+    /// The one sentence the load log prints for this ledger.
+    ///
+    /// A gate is only worth carrying if something says it out loud, and this is
+    /// that something: `CompletionEngine` logs it once per checkpoint, at the
+    /// same place it logs the plan and the device half. It names the rules
+    /// rather than counting them, because the number is what a reader would have
+    /// to go and resolve; the empty answer is deliberately not silence either,
+    /// so "the log says nothing" can never mean "nobody wired the ledger".
+    public static var diagnosticLine: String {
+        let unverified = unverifiedSummary
+        guard !unverified.isEmpty else {
+            return "numeric rules: all \(all.count) matched against the reference"
+        }
+        let verified = all.count - unverified.count
+        return "numeric rules: \(verified) of \(all.count) matched against the reference; "
+            + "UNVERIFIED \(unverified.joined(separator: ", ")) -- transcribed and mirrored, "
+            + "not compared with a reference run of the checkpoint's own quantized experts"
     }
 }

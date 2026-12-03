@@ -643,10 +643,14 @@ public final class CompletionEngine: @unchecked Sendable {
         // loop cannot bind these tensors and would emit plausible text from the
         // wrong graph, so this family never falls through to it.
         //
-        // The runtime is the HOST forward: the Metal graph for this family is
-        // not written yet, and a host turn is slow but correct. It is kept
-        // between turns (like the DeepSeek runtime) because its per-visit KV
-        // state is what a follow-up reuses.
+        // The runtime is the HOST graph with a DEVICE executor beside it: the
+        // host forward keeps the 48-visit schedule and is the reference, and
+        // `Inkling2MetalForward` runs a visit, a whole position and a chunk of
+        // up to eight prefill positions on the GPU when Metal and the expert
+        // arena allow it (a host-only turn is correct and about 30x slower, and
+        // the fallback is logged by name rather than silent). It is kept between
+        // turns (like the DeepSeek runtime) because its per-visit KV state is
+        // what a follow-up reuses.
         if let config = modelConfig, config.isInkling2Model {
             let path = activeLoadedModelPath
             let loadedSummary = summary
@@ -814,6 +818,17 @@ public final class CompletionEngine: @unchecked Sendable {
                 )
                 stateLock.unlock()
                 forward = built
+                // The conformance ledger, said out loud where the plan and the
+                // device half are said out loud (slice 81). `Inkling2Conformance`
+                // claimed the load log printed its unverified gates and nothing
+                // called the ledger at all, so an unmatched numeric rule was
+                // documentation rather than a fact anyone saw. Once per build,
+                // because it is a property of the checkpoint and not of a turn.
+                if Inkling2Conformance.unverifiedSummary.isEmpty {
+                    DiagLog.info("inkling2.conformance", Inkling2Conformance.diagnosticLine)
+                } else {
+                    DiagLog.warning("inkling2.conformance", Inkling2Conformance.diagnosticLine)
+                }
             }
             guard let forward else {
                 throw CompletionLaunchError.engineNotReady(
@@ -1155,10 +1170,13 @@ public final class CompletionEngine: @unchecked Sendable {
             // while `batchesPrefillProjections` is on; with the seam off the
             // block driver is exactly the per-position loop below, so installing
             // it would add a hop per chunk and no behavior.
-            // The chunk driver binds each visit's own FP32 ring, so an INT8
-            // prompt takes the position loop's walk instead (slice 79) -- the
-            // same folded schedule, with a quantize dispatch where the blit
-            // was. Both storages therefore have a runner.
+            // The chunk driver fills each visit's own ring, and storage is the
+            // only thing that changes which: FP32 takes two blits per position,
+            // INT8 the on-device quantize store (slice 80). Both storages batch,
+            // so an INT8 prompt no longer falls back to the walked position loop
+            // (slice 79's behaviour, and the reason slice 80 exists). The form
+            // is passed per call so the forward, its workspace and the driver
+            // cannot disagree about what the sequence holds.
             let inklingPositionsRunner: Inkling2CPUForward.PositionsRunner? = {
                 guard Inkling2MetalForward.batchesPrefillProjections,
                       let half = deviceHalfForTurn,

@@ -349,9 +349,9 @@ Controls the floating-point representation of the autoregressive key-value cache
 ### Inkling 2 KV Format
 Shown only while an Inkling 2 Mini checkpoint is loaded. Inkling 2 keeps its own KV store rather than the generic FP8 cache above, because the sequence and the GPU staging buffers are built for one form per turn:
 - **FP32**: The reference graph's own form. Default, and what every parity test compares against.
-- **INT8**: One signed byte per element plus an FP16 scale per KV head and token, using DynaMoE's `scale = max(abs(x), 1e-7) / 127` rule. 75% less KV memory, which is what makes a long conversation affordable on a 16 GB Mac.
+- **INT8**: One signed byte per element plus an FP16 scale per KV head and token, using DynaMoE's `scale = max(abs(x), 1e-7) / 127` rule. 75% less KV memory, which is what makes a long conversation affordable on a 16 GB Mac - and it is the faster form at depth, not the cheaper-but-slower one: at 32,768 positions a walk runs 56.6 ms per position at INT8 against 59.8-60.2 at FP32, with the same greedy continuation.
 
-The choice applies to the next turn: the cache, the device staging buffers, and the reported context budget are all priced at the form it selects. Switching mid-conversation re-prefills, because the pinned prefix's bytes are only valid in the form that wrote them.
+The choice applies to the next turn: the cache, the device staging buffers, and the reported context budget are all priced at the form it selects. Switching mid-conversation re-prefills, because the pinned prefix's bytes are only valid in the form that wrote them. Both forms batch their prefill - up to eight positions per schedule - so choosing INT8 costs nothing at the front of a long prompt either.
 
 ### Speculative MoE Lookahead Prefetching
 When running sparse MoE models in SSD streaming mode:

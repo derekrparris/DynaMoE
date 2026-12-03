@@ -1645,7 +1645,7 @@ struct SettingsSheetView: View {
 
                     SettingsRow(
                         title: "Inkling 2 KV Format",
-                        subtitle: "How Inkling 2 holds its attention key/value history. INT8 stores one byte per element plus a per-head scale, which is what makes a long conversation fit on this machine."
+                        subtitle: "How Inkling 2 holds its attention key/value history. INT8 stores one byte per element plus a per-head scale: what makes a long conversation fit on this machine, and the faster form once the context is long (57 ms a position against 60 at 32K). Both forms batch their prefill."
                     ) {
                         HStack(spacing: 8) {
                             SettingsStatusBadge(
