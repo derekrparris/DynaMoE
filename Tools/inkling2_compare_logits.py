@@ -4,7 +4,7 @@
 This is the offline half of the logit-fidelity investigation: the port dumps its
 logits from `testTheHostRankingMatchesTheReferencePositionByPosition`
 (`/tmp/inkling2_tool_logits_mine.json`) and the reference dumps its own from
-`/tmp/inkling_tool_logits_ref.py` -- twice, in BF16 (the checkpoint's shipped
+`Tools/inkling2_logits_ref.py prompt` -- twice, in BF16 (the checkpoint's shipped
 dtype) and in FP32. The FP32 run is the yardstick, not the BF16 one: the BF16
 reference disagrees with its own FP32 run by ~0.27 mean / 3.7 max, flipping its
 argmax at one position and its top-4 set at two, so a port that merely differs
@@ -118,7 +118,10 @@ def main():
     mine = load_mine()
     others = {name: load(path) for name, path in REFERENCE.items() if os.path.exists(path)}
     if not others:
-        raise SystemExit("no reference dump: run /tmp/inkling_tool_logits_ref.py (BF16 and FP32)")
+        raise SystemExit(
+            "no reference dump: run Tools/inkling2_logits_ref.py prompt, once with "
+            "--dtype bfloat16 and once with --dtype float32"
+        )
     # The reference covers the PROMPT only; a port dump from the device walk
     # also carries the generated tokens, which are compared by the tail script
     # and the test case's own table, not here. The length is the FP32 dump's,

@@ -478,6 +478,25 @@ def _select(value, axis, index):
 # that would fail the gate is worth knowing about at the producer.
 
 
+def trim_logits(logits, width):
+    """One reference row cut to the port's vocabulary.
+
+    The checkpoint pads its unembedding to `vocab_size` while the port emits
+    `unpadded_vocab_size`, so an untrimmed dump ranks over ids the graph can
+    never produce. A row NARROWER than the port is refused rather than padded:
+    the reference then answers fewer logits than the graph, and padding would
+    hide a configuration disagreement behind zeros.
+    """
+    if not width:
+        return logits
+    if len(logits) < width:
+        raise SystemExit(
+            f"the reference answered {len(logits)} logits, the port emits {width}: "
+            "a narrower reference is a configuration disagreement, not something to pad"
+        )
+    return logits[:width]
+
+
 def contract_problems(payload, bias_payload=None, vocabulary=None,
                       visits=48, expected_layers=24, core_layers=12, passes=3):
     problems = []
@@ -704,6 +723,17 @@ def run_reference(argv):
 
     hidden = int(_configured(config, "hidden_size", 0)) or 0
     layer_count = int(_configured(config, "num_hidden_layers", 0)) or 0
+    # The width the PORT emits, which is what the dump must carry. The
+    # checkpoint's unembedding is padded to `vocab_size` (201,024 here) while
+    # `Inkling2Forward.rawLogits` asserts `unpadded_vocab_size` (200,058) and
+    # `Inkling2LogicTests` asserts this dump is that wide -- so an untrimmed row
+    # fails the gate's FIRST assertion with a number that reads like a
+    # conformance problem. Slice 84 found this; see `inkling2_logits_ref.py`.
+    logit_width = (
+        int(_configured(config, "unpadded_vocab_size", 0))
+        or int(_configured(config, "vocab_size", 0))
+        or 0
+    )
     passes = _loop_field(config, ("num_passes", "loop_num_passes"), 1)
     core_start = _loop_field(config, ("core_start", "loop_layer_index_start"), 0)
     core_end = _loop_field(config, ("core_end", "loop_layer_index_end"), layer_count)
@@ -733,7 +763,7 @@ def run_reference(argv):
     capture.select_messages(message_pool)
     capture.select_final_read(final_pool)
 
-    logits = as_list(out.logits[0, -1])
+    logits = trim_logits(as_list(out.logits[0, -1]), logit_width)
     payload = {
         "ids": list(ids),
         "logits": logits,
@@ -760,7 +790,7 @@ def run_reference(argv):
     problems = contract_problems(
         payload,
         bias_payload={"visits": capture.bias} if capture.bias else None,
-        vocabulary=len(logits),
+        vocabulary=logit_width or len(logits),
         visits=expected_visits,
         expected_layers=layer_count,
         core_layers=core_layers,
@@ -1098,6 +1128,18 @@ def selftest():
          {**payload, "visits": _drop_last_call(payload["visits"], core[0])},
          bias_payload, 1024),
     ]
+    # The padding rule itself, which `contract_problems` can only see if it is
+    # told the port's width: the padded row is trimmed, a zero width is a
+    # no-op, and a narrower reference is refused rather than padded.
+    assert trim_logits([1.0] * 12, 10) == [1.0] * 10, "a padded row was not trimmed"
+    assert trim_logits([1.0] * 10, 0) == [1.0] * 10, "an unstated width was not a no-op"
+    try:
+        trim_logits([1.0] * 8, 10)
+    except SystemExit as error:
+        assert "narrower reference" in str(error), error
+    else:
+        raise AssertionError("a row narrower than the port was accepted")
+
     for label, payload_variant, bias_variant, vocabulary in broken:
         assert contract_problems(
             payload_variant, bias_payload=bias_variant, vocabulary=vocabulary,
