@@ -133,14 +133,12 @@ final class Inkling2ImagePromptBudgetTests: XCTestCase {
 /// images" case, and the only form of it that proves each picture gets its OWN
 /// rows rather than the first one twice.
 ///
-/// Opt-in, because the host tower is scalar Swift and a turn is minutes.
+/// Not opt-in: with the device visit runner and the device tower shipped this
+/// measured 6.4 s on an M5 Max (slice 86), so the "a turn is minutes" gate it
+/// carried was hiding an exit-gate case rather than protecting the suite.
 extension Inkling2VisionTests {
 
     func testTwoPicturesInOneTurnKeepTheirOwnRows() async throws {
-        try XCTSkipUnless(
-            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_image_turn"),
-            "opt-in image turn; touch /tmp/dynamoe_inkling2_image_turn to run"
-        )
         let (_, tokenizer, config) = try configureAppOrderEngine()
         defer {
             CompletionEngine.shared.configure(

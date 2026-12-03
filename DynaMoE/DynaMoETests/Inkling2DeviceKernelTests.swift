@@ -8183,13 +8183,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// the app pins it, so a re-encode that disagreed would mean the model reads
     /// a different prompt than the one measured here.
     ///
-    /// Opt-in: a host turn is minutes per position.
-    /// `touch /tmp/dynamoe_inkling2_agent_turn` to run it.
+    /// Not opt-in. The gate that used to hide this case said "a host turn is
+    /// minutes per position", which described the host graph an earlier slice
+    /// ran; the turn goes through the DEVICE executor now, and the whole case
+    /// -- configure, a 384-token call turn and a 25-token continuation --
+    /// measured 64.6 s on an M5 Max (slice 86). It is the family's only
+    /// end-to-end tool witness, so it belongs in a default run.
     func testATurnAnswersAfterAToolResultOnThePublishedCheckpoint() async throws {
-        try XCTSkipUnless(
-            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_agent_turn"),
-            "opt-in agent turn; touch /tmp/dynamoe_inkling2_agent_turn to run"
-        )
         let snapshot = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
         guard FileManager.default.fileExists(atPath: snapshot.path) else {
@@ -8412,8 +8412,10 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// position whose ranking disagrees is the first position whose logits
     /// disagree, and that is the length a bisect needs.
     ///
-    /// Opt-in with `/tmp/dynamoe_inkling2_agent_turn` (the dump) and the
-    /// reference JSON from `Tools/inkling2_logits_ref.py prompt --dtype float32`.
+    /// Opt-in with `/tmp/dynamoe_inkling2_host_ranking` (this case's own
+    /// marker), the prompt dump the agent case writes in
+    /// `/tmp/dynamoe_inkling2_prompt_only` mode, and the reference JSON from
+    /// `Tools/inkling2_logits_ref.py prompt --dtype float32`.
     ///
     /// FP32 is preferred and BF16 is the fallback: the reference disagrees with
     /// itself between the two (its BF16 run flips an argmax at two positions
@@ -10930,13 +10932,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// generic engine path this family refuses -- fails only on a real
     /// checkpoint.
     ///
-    /// Opt-in: a host turn is minutes, and four turns is most of an hour.
-    /// `touch /tmp/dynamoe_inkling2_server_routes` to run it.
+    /// Not opt-in. Four turns through a real listening server -- a
+    /// non-streaming OpenAI request and a streaming Anthropic one, plus the two
+    /// log rows -- measured 15.8 s on an M5 Max (slice 86), not the "most of an
+    /// hour" the gate claimed while the host graph was the only executor.
     func testBothProtocolsAnswerTextTurnsOverTheLocalServer() async throws {
-        try XCTSkipUnless(
-            FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_server_routes"),
-            "opt-in server routes; touch /tmp/dynamoe_inkling2_server_routes to run"
-        )
         let snapshot = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
         guard FileManager.default.fileExists(atPath: snapshot.path) else {
@@ -14642,8 +14642,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// turn task, and the KV budget -- and it is where a mistake in that
     /// plumbing shows up, since the halves themselves are verified elsewhere.
     ///
-    /// Opt-in: a host turn is minutes per token, so the default suite stays
-    /// fast. `touch /tmp/dynamoe_inkling2_engine_turn` to run it.
+    /// Opt-in, and the one dogfood case that still has to be: what it proves is
+    /// that the forced-HOST arm and the shipped device arm agree, so it cannot
+    /// be cheap. Measured on an M5 Max (slice 86): 373.2 s for the host arm
+    /// against 1.4 s for the device arm on the SAME two-token turn (267x), 375.8
+    /// s for the case. The device path on its own is covered by the default-on
+    /// cases; this gate is for the comparison, not for the turn.
+    /// `touch /tmp/dynamoe_inkling2_engine_turn` to run it.
     func testTheEngineAnswersTheSameOnTheHostAndOnTheDevice() async throws {
         try XCTSkipUnless(
             FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_engine_turn"),
