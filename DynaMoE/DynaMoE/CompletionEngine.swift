@@ -801,6 +801,61 @@ public final class CompletionEngine: @unchecked Sendable {
             }
             stateLock.unlock()
             if forward == nil {
+                // WHICH checkpoint this is, before anything is built from it
+                // (slice 82). Every rule this port carries was read off one
+                // publication: the visit plan and the quant layout in the config,
+                // the 1,244 tensor bindings the catalog resolves, the marker
+                // literals, the reference vectors behind each verified gate. A
+                // republished checkpoint keeps every shape valid, so the load
+                // succeeds and those rules answer for a model nobody checked --
+                // which is the failure class `Inkling2Conformance` exists to name
+                // and cannot detect on its own. The identity is content, not the
+                // snapshot directory's name: on this machine `refs/main` and the
+                // validated directory are two names for the same bytes.
+                let identity: Inkling2CheckpointIdentity
+                do {
+                    identity = try Inkling2CheckpointIdentity.compute(
+                        snapshot: snapshotDir, config: inklingConfig, catalog: catalog
+                    )
+                } catch {
+                    // The check itself failing is not a reason to run the turn:
+                    // an identity nobody could compute is an identity nobody
+                    // compared, and this family's failure mode is plausible text
+                    // from an unchecked graph.
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Inkling 2 Mini's checkpoint files could not be read for its "
+                            + "identity check (\(error)), so this turn will not run on a "
+                            + "checkpoint that cannot be identified."
+                    )
+                }
+                DiagLog.info("inkling2.identity", identity.diagnosticLine)
+                switch identity.admission(
+                    acceptingUnvalidated: UserDefaults.standard.bool(
+                        forKey: "dynamoe_inkling2_accept_unvalidated_checkpoint"
+                    )
+                ) {
+                case .serve:
+                    break
+                case .serveRepublished(let changed):
+                    DiagLog.warning(
+                        "inkling2.identity",
+                        "checkpoint republished in \(changed.joined(separator: ", ")): the "
+                            + "graph and the prompts are unchanged, so this turn runs as validated"
+                    )
+                case .serveUnvalidated(let reasons):
+                    // A debug seam, not a preference: revalidating a new
+                    // publication REQUIRES running it, and the reasons say which
+                    // facts moved so the run can be judged. Every build of an
+                    // unvalidated checkpoint shouts about it.
+                    DiagLog.warning(
+                        "inkling2.identity",
+                        "running an UNVALIDATED checkpoint because "
+                            + "dynamoe_inkling2_accept_unvalidated_checkpoint is set -- "
+                            + reasons.joined(separator: "; ")
+                    )
+                case .refuse(let sentence):
+                    throw CompletionLaunchError.engineNotReady(sentence)
+                }
                 let source = Inkling2SnapshotWeights(
                     config: inklingConfig, catalog: catalog, shardBuffers: loadedShards
                 )

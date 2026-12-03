@@ -148,9 +148,16 @@ What it supports, and what it costs:
 
 * **Images.** The tower is built from the checkpoint's own vision tensors on the first image turn, one placeholder becomes one marker per 40-pixel cell, the span is priced *before* it is encoded (so an impossible prompt is refused rather than run), and the encoded span is cached per picture, so a picture kept in context is encoded once. The composer only offers the attachment button when the tower's weights are actually in the snapshot, and the local API accepts the same images on both protocols.
 * **Tool calls and agent turns.** An agent turn freezes on a complete call, the block is canonicalized into the shared parser, and a continuation after the result answers from that result (verified end to end on the published checkpoint: the call, the freeze, a 240 = 240 splice with 209 positions resumed, and an answer carrying the returned file's contents).
+* **A checkpoint it can identify, or a refusal.** The family's rules are read off one publication, so a turn
+  compares what is loaded against it first: the decoded config's structure, the tensor catalog's
+  name/dtype/shape mapping, and the digests of the tokenizer and template (the two files whose bytes change
+  answers without changing a weight). A republished `config.json` with the same meaning is reported, not
+  refused; a moved graph or tokenizer is refused by name instead of answering out of a graph nobody checked.
+  The identity is content rather than a revision id, because two hub revisions of this model are the same
+  bytes here - a directory-keyed check would have refused the one `main` names.
 * **KV in FP32 or INT8**, chosen in Settings per turn. INT8 is one signed byte plus an FP16 scale per KV head and token, read directly by the device attention - and it is the *cheaper* form at depth, not the cheaper-but-slower one: on a 32,768-position walk INT8 runs **1763 s (56.6 ms per position) against FP32's 1832 s (59.8-60.2)**, at a quarter of the KV bytes, with the same greedy token. Both forms batch their prefill.
 
-Still open, named rather than implied: **DSpark** (the checkpoint's draft head) is not wired: Phase 8's gate requires widths 2-8 measured against ordinary decode before any of it ships, and nothing has been measured for this family the NVFP4 and MXFP8 **activation quantizers** are the two numerical rules the family's conformance ledger still marks unverified, and the load log now names them (it previously claimed to and did not); and the FP32 reference comparison has one unexplained early-position step, where positions 0-3 agree about 30x better than every row after them - a fidelity item that does not change the answer.
+Still open, named rather than implied: **DSpark** (the checkpoint's draft head) is not wired: Phase 8's gate requires widths 2-8 measured against ordinary decode before any of it ships, and nothing has been measured for this family; the NVFP4 and MXFP8 **activation quantizers** are the two numerical rules the family's conformance ledger still marks unverified, and the load log now names them (it previously claimed to and did not); and the FP32 reference comparison has one unexplained early-position step, where positions 0-3 agree about 30x better than every row after them - a fidelity item that does not change the answer.
 
 ---
 

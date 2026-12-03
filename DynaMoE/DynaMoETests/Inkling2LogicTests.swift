@@ -3181,12 +3181,17 @@ final class Inkling2PublishedConfigTests: XCTestCase {
 /// a role I invented would pass a fixture I also wrote.
 final class Inkling2PublishedTensorTests: XCTestCase {
 
-    /// The revision the checks were validated against, and the ONLY one the
-    /// repository publishes (`refs/main`). An earlier pin named `ed40e7da...`,
-    /// which resolves to nothing: every checkpoint-gated case below then SKIPPED,
-    /// and a suite that reports "0 failures" while the device parity cases were
-    /// reading zeros is how four real failures stayed hidden. A pin has to be a
-    /// path a download actually produces.
+    /// The revision the checks were validated against. It is NOT what `refs/main`
+    /// says on every machine: on the machine this was written on `refs/main` is
+    /// `ed40e7da...`, a second snapshot directory that holds the same blobs for
+    /// every file this port reads (only `README.md` differs, plus a
+    /// `.eval_results/` folder the later revision added) -- which is why
+    /// `Inkling2CheckpointIdentity` is content-based rather than
+    /// revision-based. The pin names the directory a download produced, because a
+    /// path is what a checkpoint-gated case needs: an earlier pin named a
+    /// revision with no snapshot behind it, every case below then SKIPPED, and a
+    /// suite that reports "0 failures" while the device parity cases were reading
+    /// zeros is how four real failures stayed hidden.
     static let snapshotRelativePath =
         ".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/"
         + "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
@@ -6975,5 +6980,388 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
             XCTAssertLessThanOrEqual(distinct, floor.misses, "arena \(arena): first touches are misses")
             XCTAssertEqual(lru.hits + lru.misses, arenaKeys.count, "arena \(arena): every request lands")
         }
+    }
+}
+
+// MARK: - Checkpoint identity
+
+/// What identifies the checkpoint the port was validated against (slice 82).
+///
+/// The three decisions this pins are the ones that are easy to undo by
+/// accident: the identity is CONTENT rather than the revision id (two hub
+/// revisions of this model are the same bytes), the config is reflected rather
+/// than hand-listed (a new knob joins the fingerprint by existing), and the
+/// tensor side ignores the machine's own shard segmentation.
+final class Inkling2CheckpointIdentityTests: XCTestCase {
+
+    /// A directory holding the files the identity records, plus the ability to
+    /// rewrite one of them. The `config.json` bytes are deliberately unrelated to
+    /// the config OBJECT the identity is computed with: `compute` takes the
+    /// decoded config, so the file's bytes are the publication detail this test
+    /// is about and the object is the graph.
+    private func snapshot(
+        overrides: [String: String] = [:], missing: Set<String> = []
+    ) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inkling2-identity-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let contents: [String: String] = [
+            "config.json": "{\"text_config\": {}}",
+            "hf_quant_config.json": "{}",
+            "chat_template.jinja": "{{ messages }}",
+            "tokenizer.json": "{\"model\": {}}"
+        ]
+        for (name, body) in contents where !missing.contains(name) {
+            try (overrides[name] ?? body).write(
+                to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8
+            )
+        }
+        return directory
+    }
+
+    private func config(_ json: String = Inkling2ConfigTests.smallJSON) throws -> Inkling2Config {
+        try Inkling2Config.decode(jsonData: Data(json.utf8))
+    }
+
+    private func catalog(_ tensors: [Inkling2TensorRef], layerCount: Int = 12) -> Inkling2WeightCatalog {
+        Inkling2WeightCatalog(mainFile: tensors, layerCount: layerCount)
+    }
+
+    private func tensor(
+        _ name: String, _ shape: [Int], _ dtype: String = "BF16",
+        shard: UInt32 = 0, offset: UInt64 = 0
+    ) -> Inkling2TensorRef {
+        Inkling2TensorRef(
+            name: name, dtype: dtype, shape: shape, shardIndex: shard, byteOffset: offset
+        )
+    }
+
+    /// The recorded publication, not a placeholder. A forgotten bake is how a
+    /// fail-closed gate turns into a wall every user walks into.
+    func testTheValidatedIdentityIsARealFingerprint() {
+        XCTAssertFalse(
+            Inkling2CheckpointIdentity.validated.configStructure.contains("compute me"),
+            "the validated config structure was never baked"
+        )
+        XCTAssertFalse(
+            Inkling2CheckpointIdentity.validated.tensorLayout.contains("compute me"),
+            "the validated tensor layout was never baked"
+        )
+        XCTAssertEqual(Inkling2CheckpointIdentity.validated.configStructure.count, 64)
+        XCTAssertEqual(Inkling2CheckpointIdentity.validated.tensorLayout.count, 64)
+        for (name, digest) in Inkling2CheckpointIdentity.validated.files {
+            XCTAssertEqual(digest.count, 64, "\(name) is not a sha256")
+            XCTAssertEqual(
+                Set(digest).count > 1, true, "\(name)'s digest is a single repeated character"
+            )
+        }
+    }
+
+    /// A new file has to be classified, or it is recorded and its drift is
+    /// silently advisory. This is the guard for the list's own maintenance.
+    func testEveryRecordedFileIsClassified() {
+        let loadBearing = Set(Inkling2CheckpointIdentity.loadBearingFiles)
+        let advisory = Set(Inkling2CheckpointIdentity.advisoryFiles)
+        XCTAssertTrue(
+            loadBearing.isDisjoint(with: advisory),
+            "a file cannot be both load-bearing and advisory"
+        )
+        XCTAssertEqual(
+            loadBearing.union(advisory), Set(Inkling2CheckpointIdentity.recordedFiles)
+        )
+        XCTAssertEqual(
+            loadBearing.union(advisory), Set(Inkling2CheckpointIdentity.validated.files.keys)
+        )
+    }
+
+    /// The leaf types have to be told apart before the mirror is asked, because
+    /// `Int` and `Double` are structs too: folding every number to empty braces
+    /// would call two different checkpoints identical, which is the one failure
+    /// this whole file exists to prevent.
+    func testTheCanonicalFormTellsNumbersAndStringsApart() {
+        let form = Inkling2CheckpointIdentity.canonicalForm(of:)
+        XCTAssertNotEqual(form(12), form(13))
+        XCTAssertNotEqual(form(12), form(12.0 as Double))
+        XCTAssertNotEqual(form(1), form("1"))
+        XCTAssertNotEqual(form(true), form(1))
+        XCTAssertNotEqual(form(0.5 as Float), form(0.25 as Float))
+        XCTAssertEqual(form(12), form(12))
+        XCTAssertTrue(form(["a", "b"]).contains("s'a'"), form(["a", "b"]))
+        XCTAssertNotEqual(form(["a", "b"]), form(["b", "a"]), "array order is the plan's order")
+    }
+
+    /// The two hub revisions this machine holds are the same model: every file
+    /// the port reads is the same blob, so an identity keyed on the snapshot
+    /// DIRECTORY would refuse the one `refs/main` names. The fingerprint has to
+    /// come out identical for a differently segmented copy of the same bytes.
+    func testTheLayoutForgivesTheMachinesOwnSegmentation() {
+        let name = "model.llm.layers.0.attn_norm.weight"
+        let first = catalog([tensor(name, [16], shard: 0, offset: 4_096)])
+        let second = catalog([tensor(name, [16], shard: 7, offset: 9_999)])
+        XCTAssertFalse(first.slots.isEmpty, "the fixture tensor did not classify")
+        XCTAssertEqual(
+            Inkling2CheckpointIdentity.layoutForm(of: first),
+            Inkling2CheckpointIdentity.layoutForm(of: second)
+        )
+    }
+
+    func testTheLayoutSeesADtypeOrShapeChange() {
+        let name = "model.llm.layers.0.mlp.experts.w13_weight"
+        let bf16 = catalog([tensor(name, [4, 8, 8], "BF16")])
+        let packed = catalog([tensor(name, [4, 8, 8], "U8")])
+        let wider = catalog([tensor(name, [4, 8, 16], "BF16")])
+        XCTAssertFalse(bf16.slots.isEmpty, "the fixture tensor did not classify")
+        XCTAssertNotEqual(
+            Inkling2CheckpointIdentity.layoutForm(of: bf16),
+            Inkling2CheckpointIdentity.layoutForm(of: packed)
+        )
+        XCTAssertNotEqual(
+            Inkling2CheckpointIdentity.layoutForm(of: bf16),
+            Inkling2CheckpointIdentity.layoutForm(of: wider)
+        )
+    }
+
+    func testTheSameCheckpointIsValidated() throws {
+        let identity = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(), config: try config(), catalog: catalog([])
+        )
+        XCTAssertEqual(identity.verdict(against: identity), .validated)
+        XCTAssertNil(identity.refusal(against: identity))
+        XCTAssertTrue(identity.diagnosticLine.contains("checkpoint identity:"))
+        XCTAssertTrue(
+            identity.diagnosticLine.contains("tokenizer.json="),
+            "the log has to name the files it compared: \(identity.diagnosticLine)"
+        )
+    }
+
+    /// A geometry change keeps every shape in the catalog valid, so nothing else
+    /// in the port fails closed on it. This is the case this file is for.
+    func testAChangedGeometryIsRefusedByName() throws {
+        let narrow = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(), config: try config(), catalog: catalog([])
+        )
+        let wideJSON = Inkling2ConfigTests.smallJSON
+            .replacingOccurrences(of: "\"hidden_size\": 64", with: "\"hidden_size\": 128")
+        let wide = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(), config: try config(wideJSON), catalog: catalog([])
+        )
+        XCTAssertNotEqual(narrow.configStructure, wide.configStructure)
+        guard case .unvalidated(let reasons) = wide.verdict(against: narrow) else {
+            return XCTFail("a changed hidden size has to be unvalidated")
+        }
+        XCTAssertEqual(reasons.count, 1, "\(reasons)")
+        XCTAssertTrue(reasons[0].contains("decoded config differs"), reasons[0])
+        let refusal = try XCTUnwrap(wide.refusal(against: narrow))
+        XCTAssertTrue(refusal.contains("not the one this port was validated against"), refusal)
+        XCTAssertTrue(
+            refusal.contains("dynamoe_inkling2_accept_unvalidated_checkpoint"),
+            "the refusal has to name the way past it: \(refusal)"
+        )
+    }
+
+    /// The layout half, on its own: the config is identical and only a bound
+    /// tensor moved.
+    func testAChangedTensorLayoutIsRefusedByName() throws {
+        let name = "model.llm.layers.0.mlp_norm.weight"
+        let before = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(), config: try config(),
+            catalog: catalog([tensor(name, [64])])
+        )
+        let after = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(), config: try config(),
+            catalog: catalog([tensor(name, [64], "F32")])
+        )
+        XCTAssertEqual(before.configStructure, after.configStructure)
+        guard case .unvalidated(let reasons) = after.verdict(against: before) else {
+            return XCTFail("a dtype change on a bound tensor has to be unvalidated")
+        }
+        XCTAssertEqual(reasons.count, 1, "\(reasons)")
+        XCTAssertTrue(reasons[0].contains("tensor catalog differs"), reasons[0])
+    }
+
+    /// A re-saved `config.json` (whitespace, `6` respelled `6.0`, a dict reordered)
+    /// changes the file and not the model. Refusing it would break a machine for a
+    /// publication detail, so it is reported instead.
+    func testARepublishedConfigWithTheSameMeaningIsReportedNotRefused() throws {
+        let before = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(), config: try config(), catalog: catalog([])
+        )
+        let after = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(overrides: ["config.json": "{\n  \"text_config\": {}\n}\n"]),
+            config: try config(), catalog: catalog([])
+        )
+        XCTAssertEqual(after.configStructure, before.configStructure)
+        XCTAssertEqual(after.verdict(against: before), .republished(changedFiles: ["config.json"]))
+        XCTAssertNil(after.refusal(against: before), "a re-save must not block a turn")
+    }
+
+    /// The two files whose bytes change ANSWERS rather than layout: every token
+    /// id, and the template the prompt and tool literals were read off.
+    func testAChangedTokenizerOrTemplateIsRefusedByName() throws {
+        let before = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(), config: try config(), catalog: catalog([])
+        )
+        let tokenizer = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(overrides: ["tokenizer.json": "{\"model\": {\"x\": 1}}"]),
+            config: try config(), catalog: catalog([])
+        )
+        let template = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(overrides: ["chat_template.jinja": "{{ turns }}"]),
+            config: try config(), catalog: catalog([])
+        )
+        for (identity, name) in [(tokenizer, "tokenizer.json"), (template, "chat_template.jinja")] {
+            guard case .unvalidated(let reasons) = identity.verdict(against: before) else {
+                return XCTFail("a changed \(name) has to be unvalidated")
+            }
+            XCTAssertEqual(reasons.count, 1, "\(reasons)")
+            XCTAssertTrue(reasons[0].contains(name), reasons[0])
+        }
+    }
+
+    /// A file that is gone is drift, not an I/O error: a snapshot assembled by
+    /// hand without a template still has to be REFUSED rather than crash the
+    /// launch path.
+    func testAMissingFileIsDriftRatherThanAnError() throws {
+        let before = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(), config: try config(), catalog: catalog([])
+        )
+        let missing = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(missing: ["chat_template.jinja"]),
+            config: try config(), catalog: catalog([])
+        )
+        XCTAssertEqual(missing.files["chat_template.jinja"], "absent")
+        guard case .unvalidated(let reasons) = missing.verdict(against: before) else {
+            return XCTFail("an absent template has to be unvalidated")
+        }
+        XCTAssertTrue(reasons[0].contains("chat_template.jinja"), reasons[0])
+    }
+
+    /// The identity is CONTENT, and this machine is the proof: the hub has two
+    /// revisions of this model checked out side by side (`refs/main` names
+    /// `ed40e7da`, the pin names `c9d02830`), and every file the port reads is
+    /// the same blob in both. A gate keyed on the snapshot directory's name would
+    /// refuse whichever one it was not baked for.
+    func testEverySnapshotOfTheSameModelIsTheSameIdentity() throws {
+        let snapshots = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                ".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots"
+            )
+        guard FileManager.default.fileExists(atPath: snapshots.path) else {
+            throw XCTSkip("Inkling 2 snapshots are not downloaded at \(snapshots.path)")
+        }
+        let names = try FileManager.default
+            .contentsOfDirectory(atPath: snapshots.path)
+            .sorted()
+        guard names.count > 1 else {
+            throw XCTSkip("only one snapshot is checked out here, so there is nothing to compare")
+        }
+        var identities: [(name: String, identity: Inkling2CheckpointIdentity)] = []
+        for name in names {
+            let directory = snapshots.appendingPathComponent(name)
+            guard FileManager.default.fileExists(
+                atPath: directory.appendingPathComponent("model.safetensors.index.json").path
+            ) else { continue }
+            let engine = try DynaMoeEngine(filePath: directory.path)
+            let summary = try inkling2MetalReadySummary(try engine.getSummary())
+            let config = try Inkling2Config.decode(
+                contentsOf: directory.appendingPathComponent("config.json")
+            )
+            let catalog = Inkling2WeightCatalog(
+                mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+                layerCount: config.numHiddenLayers
+            )
+            identities.append(
+                (name, try Inkling2CheckpointIdentity.compute(
+                    snapshot: directory, config: config, catalog: catalog
+                ))
+            )
+        }
+        let first = try XCTUnwrap(identities.first)
+        for other in identities.dropFirst() {
+            XCTAssertEqual(
+                other.identity, first.identity,
+                "snapshots \(first.name) and \(other.name) are different models to the gate"
+            )
+            XCTAssertEqual(other.identity.verdict(), .validated, other.name)
+        }
+    }
+
+    /// The published checkpoint against the baked constant, which is the only
+    /// evidence the constant describes a real publication. Skips when the
+    /// snapshot is absent, like every other checkpoint-gated case here.
+    func testThePublishedCheckpointIsTheValidatedOne() throws {
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+        guard FileManager.default.fileExists(atPath: directory.path) else {
+            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(directory.path)")
+        }
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        let summary = try inkling2MetalReadySummary(try engine.getSummary())
+        let config = try Inkling2Config.decode(
+            contentsOf: directory.appendingPathComponent("config.json")
+        )
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let identity = try Inkling2CheckpointIdentity.compute(
+            snapshot: directory, config: config, catalog: catalog
+        )
+        let validated = Inkling2CheckpointIdentity.validated
+        // Printed as well as asserted: revalidating a new publication means
+        // pasting exactly these two numbers into `validated`.
+        print("\u{1F510} [inkling2 identity] configStructure: \(identity.configStructure)")
+        print("\u{1F510} [inkling2 identity] tensorLayout:    \(identity.tensorLayout)")
+        for (name, digest) in identity.files.sorted(by: { $0.key < $1.key }) {
+            print("\u{1F510} [inkling2 identity] \(name): \(digest)")
+        }
+        XCTAssertEqual(identity.configStructure, validated.configStructure)
+        XCTAssertEqual(identity.tensorLayout, validated.tensorLayout)
+        XCTAssertEqual(identity.verdict(against: validated), .validated)
+    }
+}
+
+// MARK: - Checkpoint admission
+
+extension Inkling2CheckpointIdentityTests {
+
+    /// The four outcomes `CompletionEngine` branches on, in one place. Without
+    /// this, the only reachable evidence for the refusal is a launch against a
+    /// checkpoint nobody has: the guard would be a `throw` no test can reach.
+    func testTheAdmissionTableRefusesReportsOrServes() throws {
+        let validated = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(), config: try config(), catalog: catalog([])
+        )
+        let republished = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(overrides: ["config.json": "{\"text\": 1}"]),
+            config: try config(), catalog: catalog([])
+        )
+        let mutated = try Inkling2CheckpointIdentity.compute(
+            snapshot: try snapshot(overrides: ["tokenizer.json": "{\"model\": 2}"]),
+            config: try config(), catalog: catalog([])
+        )
+        XCTAssertEqual(validated.admission(acceptingUnvalidated: false, against: validated), .serve)
+        XCTAssertEqual(
+            republished.admission(acceptingUnvalidated: false, against: validated),
+            .serveRepublished(changedFiles: ["config.json"])
+        )
+        guard case .refuse(let sentence) = mutated.admission(
+            acceptingUnvalidated: false, against: validated
+        ) else {
+            return XCTFail("an unvalidated checkpoint has to be refused when nothing overrides it")
+        }
+        XCTAssertTrue(sentence.contains("not the one this port was validated against"), sentence)
+        XCTAssertTrue(
+            sentence.contains("dynamoe_inkling2_accept_unvalidated_checkpoint"),
+            "a refusal with no way past it is a wall: \(sentence)"
+        )
+        guard case .serveUnvalidated(let reasons) = mutated.admission(
+            acceptingUnvalidated: true, against: validated
+        ) else {
+            return XCTFail("the seam has to admit an unvalidated checkpoint, loudly")
+        }
+        XCTAssertEqual(reasons.count, 1, "\(reasons)")
+        XCTAssertTrue(reasons[0].contains("tokenizer.json"), reasons[0])
     }
 }
