@@ -73,9 +73,10 @@ actor TurnExecutionQueue {
     }
 
     /// Chain element for successor turns: resolves only once every earlier
-    /// operation's work has drained. A timed-out operation contributes no
-    /// work, so its chain element resolves when its own predecessor drains.
-    private var tail: Task<Void, Never> = Task {}
+    /// operation's work has drained. It starts RESOLVED, so a request that finds
+    /// the queue empty reads its drain synchronously and claims the slot at once
+    /// instead of sleeping out a poll interval.
+    private var tail = SlotDrain(resolved: true)
     private var enqueuedOperations = 0
     private var completedOperations = 0
     /// Live server-owned operations, each with a cancel invoker. Server
@@ -150,23 +151,18 @@ actor TurnExecutionQueue {
     /// on. Returning `.opened` means the slot is genuinely free; callers run work
     /// only then, so the FIFO barrier for real work is untouched.
     nonisolated private static func waitForSlot(
-        _ previous: Task<Void, Never>,
+        _ previous: SlotDrain,
         deadline: Date?,
         slotProbe: @Sendable () async -> Bool,
         slotReserve: @Sendable () async -> TurnSlotClaim?
     ) async throws -> SlotWaitOutcome {
-        let drained = DrainFlag()
-        let watcher = Task.detached(priority: .utility) { [previous, drained] in
-            _ = await previous.value
-            drained.mark()
-        }
-        defer { watcher.cancel() }
-        // `Task.value` awaits ignore cancellation, so an unbounded wait polls the
-        // drained flag rather than awaiting the predecessor directly. With no
-        // deadline (the user asked to wait indefinitely) there is nothing to race,
-        // so await it properly and spend nothing.
+        // `Task.value` awaits ignore cancellation, so the bounded wait polls the
+        // drain rather than awaiting it. The poll is a HAND-OFF, not a cadence:
+        // the first read is synchronous and already true for a drained
+        // predecessor, so the idle case never sleeps — an interval here is the
+        // cost of a genuinely busy queue, not of arriving at an empty one.
         if let deadline {
-            while !drained.isDrained {
+            while !previous.isResolved {
                 try Task.checkCancellation()
                 if Date() >= deadline {
                     return .timedOutBehindTurns
@@ -174,7 +170,7 @@ actor TurnExecutionQueue {
                 try? await Task.sleep(nanoseconds: 20_000_000)
             }
         } else {
-            await previous.value
+            await previous.wait()
         }
         // Same deadline, same cadence: only reached while a generation is actually
         // running, so the idle case costs one MainActor hop. A probe that says free
@@ -217,18 +213,15 @@ actor TurnExecutionQueue {
         onSlotOpened: (@Sendable () -> Void)? = nil
     ) -> (AsyncStream<QueuedTurnEvent>, Task<Void, Never>) {
         let (stream, continuation) = AsyncStream.makeStream(of: QueuedTurnEvent.self, bufferingPolicy: .unbounded)
-        // Read and advance the chain with no suspension in between, exactly as
-        // `perform` does: the gate is built first and waits on `drained`, which the
-        // turn's own task resolves in its `defer`.
+        // Read and advance the chain with no suspension in between: this turn's
+        // own drain IS the new chain element, and it can only resolve after this
+        // turn got past `waitForSlot`, so the FIFO is preserved transitively
+        // without a gate task.
         let previous = tail
         enqueuedOperations += 1
         let deadline = queueWaitTimeout.map { Date().addingTimeInterval($0) }
         let drained = SlotDrain()
-        let gate = Task<Void, Never> { [previous, drained] in
-            await previous.value
-            await drained.wait()
-        }
-        tail = gate
+        tail = drained
 
         let cancelBox = ServerTurnCancelBox()
         let hookID = registerCancelBox(cancelBox)
@@ -320,18 +313,14 @@ actor TurnExecutionQueue {
         // only value construction and a nonisolated lock box sit between them. That
         // atomicity is the queue: a successor that read a half-advanced `tail` would
         // chain off the turn BEFORE this one and run alongside it, which the engine
-        // then refuses as a second active turn. Building the gate before the work
-        // task is what makes it possible — the gate waits on `drained`, which the
-        // task resolves in its own `defer`.
+        // then refuses as a second active turn. This turn's own drain is the new
+        // chain element and resolves in its `defer`, after its work, which it can
+        // only reach once its own predecessor drained, so the ordering is transitive.
         let previous = tail
         enqueuedOperations += 1
         let deadline = queueWaitTimeout.map { Date().addingTimeInterval($0) }
         let drained = SlotDrain()
-        let gate = Task<Void, Never> { [previous, drained] in
-            await previous.value
-            await drained.wait()
-        }
-        tail = gate
+        tail = drained
 
         let cancelBox = ServerTurnCancelBox()
         let hookID = registerCancelBox(cancelBox)
@@ -374,41 +363,32 @@ actor TurnExecutionQueue {
     }
 }
 
-/// Lock-guarded one-shot flag so a queue slot wait can poll its
-/// predecessor's drain without a data race.
-///
-/// `nonisolated` because every one of these boxes is touched from the queue
-/// actor and from a nonisolated static wait: the target builds with
-/// `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`, so leaving them unannotated
-/// makes them main-actor types called across an isolation boundary from the
-/// queue's critical path.
-private nonisolated final class DrainFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var drained = false
-
-    func mark() {
-        lock.lock()
-        drained = true
-        lock.unlock()
-    }
-
-    var isDrained: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return drained
-    }
-}
-
-/// One-shot completion signal for a queued turn.
+/// One-shot completion signal for a queued turn, and the queue's chain element.
 ///
 /// The FIFO gate has to exist BEFORE the turn's task does — that is what lets the
-/// queue read and advance its chain without a suspension in between — so the gate
-/// waits on this instead of on `Task.value`. Resolving twice is free, and a
-/// resolve that lands before the wait still releases it.
+/// queue read and advance its chain without a suspension in between. This box IS
+/// that chain element: a turn resolves its own on the way out, and its successor
+/// polls `isResolved` instead of awaiting a `Task`, because `Task.value` ignores
+/// cancellation and a drained predecessor has to be readable SYNCHRONOUSLY.
+///
+/// That synchronous read is the whole point of it being a box rather than a
+/// `Task`: with a `Task` the successor needed a detached watcher to publish the
+/// drain, so a request arriving at an IDLE queue still waited one poll interval
+/// for a watcher to be scheduled — measured at 33.5-34.2 ms on every request
+/// (`Inkling2QueueWaitTests.testAnIdleQueueBarelyDelaysARequest`), i.e. 7.5% of a
+/// prefix-resumed turn's 443 ms. Resolving twice is free, and a resolve that
+/// lands before the wait still releases it.
 private nonisolated final class SlotDrain: @unchecked Sendable {
     private let lock = NSLock()
-    private var resolved = false
+    private var resolved: Bool
     private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    /// A chain element starts unresolved; the queue's SEED starts resolved, so a
+    /// request that finds nothing ahead of it polls zero times instead of
+    /// sleeping once.
+    init(resolved: Bool = false) {
+        self.resolved = resolved
+    }
 
     func resolve() {
         lock.lock()
@@ -421,6 +401,14 @@ private nonisolated final class SlotDrain: @unchecked Sendable {
         waiters = []
         lock.unlock()
         for waiter in pending { waiter.resume() }
+    }
+
+    /// Whether the chain element ahead has drained. Read without hopping, which
+    /// is what keeps the idle case at zero queue wait.
+    var isResolved: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolved
     }
 
     func wait() async {
@@ -441,7 +429,7 @@ private nonisolated final class SlotDrain: @unchecked Sendable {
 /// does not exist yet at enqueue time, so the real cancel closure is
 /// installed right after task creation; `invoke` before that is a no-op.
 ///
-/// `nonisolated` for the same reason as `DrainFlag`: the queue actor installs
+/// `nonisolated` for the same reason as `SlotDrain`: the queue actor installs
 /// and invokes it, and `cancelLiveWork()` must be able to run it from server
 /// shutdown without crossing an actor.
 private nonisolated final class ServerTurnCancelBox: @unchecked Sendable {

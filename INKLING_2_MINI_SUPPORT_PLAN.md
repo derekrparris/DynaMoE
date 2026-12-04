@@ -4794,9 +4794,10 @@ renders the call from its record. The prompt gets one call, in the shape the tem
 published weights put a bare `response` closer from ANOTHER family's dialect inside a text block, and
 that is content the model chose, not control syntax this family's template produced. It does not touch the Anthropic route's shape (the same `TurnResult` fixes it
 there) and does not add a marker strip to `PromptMarkers`, which is about text going INTO a prompt.
-`timedOutBehindTurns`, a model switch mid-preparation, `/v1/models` vision pricing and the 16 GB
-low-memory envelope remain unwitnessed; the two untested `endTag` chains at `ContentView:8634`/`:8711`
-still have no Inkling arm. Nothing here re-opens Phase 7's tiled prefill half or Phase 8.
+`timedOutBehindTurns` was witnessed in slice 91; a model switch mid-preparation, `/v1/models` vision
+pricing and the 16 GB low-memory envelope remain unwitnessed; the two untested `endTag` chains at
+`ContentView:8634`/`:8711` still have no Inkling arm. Nothing here re-opens Phase 7's tiled prefill half
+or Phase 8.
 
 **Suite.** The whole `DynaMoETests` target at `-O` on fresh derived data (`/tmp/dd_inkling90`),
 `-parallel-testing-enabled NO`, `ServerControllerSmokeTests` excluded and run alone: **3,057 started,
@@ -4813,6 +4814,97 @@ failures** (`Inkling2PhaseFiveTests`, `Inkling2DeviceKernelTests` -- 111 of them
 `ServerRequestLogLogicTests`, `ReasoningRoundTripTests`), and `Inkling2VisionTests` 19 with 1 skipped,
 its two-picture case re-run green after the assertion moved, `Inkling2DogfoodTests` 3, and
 `Inkling2ResumedSessionTests` 2/2 again after its turn-one assertion was made channel-agnostic.
+
+### Slice 91: A request queued behind a real SERVER turn, and the poll interval an idle queue was charging (Phase 9 item 2)
+
+**Route.** `next_dimension` → `timed_out_behind_turns` 0.7742 @ 0.7178 against `model_switch_mid_preparation`
+0.1515, `cleanup` 0.0558, `models_vision_pricing` 0.0155 and `low_memory_envelope` 0.0031; and
+`is_witness_worth_a_slice` → **0.9741 yes**, on the argument that in this project an unwitnessed production
+path has repeatedly turned out broken when finally exercised (slice 90's marker leak, slice 78's never-run
+engine `configure` path), so proving a path is itself worth a slice. That answer is what made this slice
+legitimate, and it is also what paid: the witness found a defect no one had measured.
+
+**The last third of the queue-wait contract.** `SlotWaitOutcome` has two timeout cases because there are two
+things a request can wait on — earlier SERVER turns in the FIFO, or a generation the app started outside it —
+and the whole reason for the split is that the 408 message names which one. Slice 88 witnessed only the
+second, because its holder was an in-app `launchTurn` it launched itself and could cancel. The first needed a
+real turn the ROUTE started to be holding the slot when a second request arrives, which is why it needed its
+own slice: the only way to get one is to send it.
+
+**What the witness says.** Two new cases in `Inkling2QueueWaitTests` (port 8797, the fixture's one-second
+queue budget) send a real `POST /v1/chat/completions`, poll `CompletionEngine.shared.isActive` until that turn
+holds the slot, then send the request under test at it. Measured: the winner runs **7.62–7.76 s** (its budget
+is 8 tokens — what keeps it alive is the PREFILL) and the request queued behind it answers **408 after
+1.02–1.03 s** with `"Request timed out waiting in the generation queue"`, which is the string slice 88 could
+not produce. The discriminator is asserted, not assumed: the message contains `generation queue` and does
+**not** contain `DynaMoE app`, so the two timeouts are distinguishable over the wire by a client. The
+streaming arm is the same wait on a route that commits to `200 text/event-stream` before the turn is queued,
+so the refusal travels as an error frame with the same message, `[DONE]` still terminates it, and no
+`chat.completion.chunk` frame is emitted. Four things are new coverage rather than a restatement: the turn
+that WON is asserted to be a completed reply (slice 88's holder was cancelled, so "the winner still works"
+was never observed); `pendingQueueDepth()` reads 1 with the queued request counted beside the running winner
+and 0 once both drained, so a count-before-refuse bug would show; the refused row carries `queueWaitMs == nil`
+(no turn ran, so no wait may be billed); and a request arriving AFTER the mid-chain timeout answers 200 in
+0.41–0.44 s, which is the invariant a timed-out middle turn could break — its chain element has to resolve
+for its successor. **No defect was found in any of that**: the two messages, the frames, the row and the
+chain were all already correct.
+
+**The defect the witness found.** Asserting the queue-wait/generation split on the winner's row — a property
+`ServerRequestLogLogicTests` pins on the box but no case had observed on a real turn — printed a number
+nobody had measured: **33.4 ms of `queueWaitMs` on a turn that found the queue empty**. Three sequential
+requests on an idle queue reproduced it at **33.5–34.2 ms, spread 0.7 ms** (`testAnIdleQueueBarelyDelaysARequest`),
+i.e. a fixed cost, not noise, and **7.5% of a prefix-resumed turn's 443 ms**. The cause was structural: the
+queue's chain element was a `Task`, and `waitForSlot` published its predecessor's drain through a
+`Task.detached(priority: .utility)` watcher, so even a request that found NOTHING ahead of it had to sleep one
+20 ms poll interval waiting for a low-priority task to be scheduled and mark a flag.
+
+**The fix.** `SlotDrain` — which already existed as the one-shot `resolve()`/`wait()` box — IS the chain
+element now: it gained `init(resolved:)` and a synchronous `isResolved`, `tail` starts as
+`SlotDrain(resolved: true)`, each turn publishes its OWN drain as the new `tail` (legal because a turn can only
+reach its `defer` after its predecessor drained, so the ordering is transitive), `waitForSlot` takes a
+`SlotDrain` and reads `isResolved` on its first iteration, and the gate `Task` plus the whole `DrainFlag` type
+are deleted. Two things this improves beyond the latency: a request at an idle queue polls **zero** times
+instead of once, and the chain is one box rather than a `Task` chain holding every prior turn alive. The
+atomicity slice 88 established is untouched and slightly strengthened — reading `tail` and assigning the new
+one still happens with no suspension between them, and now no `Task` is constructed in that gap at all.
+
+**Measured, same instrument, same fixture.** Idle-queue `queueWaitMs` **33.5–34.2 → 11.1–12.6 ms**
+(2.7–3.0x less, three samples each, spread ~0.5 ms), the winner's row **33.4 → 10.9–11.6 ms of a ~7,650 ms
+turn**, and a prefix-resumed turn end to end **443.4–451.9 → 403.7–407.1 ms**, i.e. **2.7–2.9%** off the
+cheapest request this server serves. The residual 11.1–12.6 ms is the route's own arrival cost — Hummingbird
+dispatch, body decode and the slot-probe hop — not the FIFO; the case asserts `< 20 ms` so a return of the
+watcher fails it.
+
+**What this does not do.** It does not change the 20 ms poll cadence for a QUEUE THAT IS ACTUALLY BUSY
+(that wait is bounded by the same deadline and fed by the same heartbeat, and its cost is a genuinely
+occupied slot, not an idle one). It does not touch the streaming heartbeat: a queued streaming request is
+still pinged every 5 s, which a one-second budget never exercises — that is its own dimension. It does not
+witness a request queued behind an in-app turn AND an earlier server turn at once, `stop()`'s
+`cancelLiveWork()` against a queued-but-not-yet-running request, or `queueWaitMs` on the streaming route
+(which stamps through `onSlotOpened` in `streamTurn` instead of `perform`).
+`model_switch_mid_preparation`, `/v1/models` vision pricing and the 16 GB low-memory envelope remain.
+
+**Files.** `DynaMoE/DynaMoE/ServerController.swift` (`SlotDrain` gains `init(resolved:)`/`isResolved`, `tail` becomes a
+`SlotDrain`, `waitForSlot` takes one, both enqueue sites publish their own drain, `DrainFlag` deleted);
+`DynaMoE/DynaMoETests/Inkling2QueueWaitTests.swift` (two witness cases — non-streaming with the chain-survives
+and depth assertions, streaming — plus `testAnIdleQueueBarelyDelaysARequest`, and `postChat` parameterised for
+budget/prompt so all five cases share one helper). Five cases in that suite now, up from two.
+
+**Suite.** The whole target at `-O` on fresh derived data (`/tmp/dd_inkling91`),
+`-parallel-testing-enabled NO`, `ServerControllerSmokeTests` excluded and run alone: **3,064 started,
+2,850 passed, 13 failed, 201 skipped, 39m13s** (`^Test Case` counting, and every started case has a terminal
+line -- 3,064 started, 3,064 terminal), with **0 `failed assertion`** and **0 `Restarting after unexpected
+exit`** and the SAME thirteen failures in the same places (four in the legacy `DynaMoETests` class, nine in
+`ModelDogfoodAndPrefixCacheTests`). Against slice 90's 3,057 / 2,843 / 13 / 201 / 2,336 s that is 7 more
+started, which is exactly this slice's three new cases PLUS four `DynaMoEUITests` cases this invocation also
+picked up -- a name-by-name diff of the two runs' started lines shows no other difference, so the
+`DynaMoETests` delta is exactly +3 and nothing regressed. `ServerControllerSmokeTests` alone: **30 executed,
+1 skipped, 0 failures, 2.29 s**. The suites that own the changed code were run together on the FINAL source:
+`ServerQueueLogicTests` (23) plus `Inkling2QueueWaitTests` (5) = **28 executed, 0 failures, 37.0 s**, and
+`ServerRequestLogLogicTests` 48 with 0 failures in the earlier combined run. `ServerQueueLogicTests` is the
+file that caught slice 88's FIFO violation, and its `testConcurrentEnqueuesNeverRunTwoTurnsAtOnce` is the case
+that measured 24 concurrent turns on the pre-fix queue, so it is the specific gate this change had to survive;
+the idle-queue measurement was reproduced on four separate processes (33.5-34.2 ms before, 11.1-12.6 after).
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
