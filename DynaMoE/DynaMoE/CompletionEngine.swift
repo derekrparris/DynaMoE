@@ -657,6 +657,15 @@ public final class CompletionEngine: @unchecked Sendable {
             let loadedShards = shardBuffers
             let loadedOrigins = shardFileOrigins
             stateLock.unlock()
+#if DEBUG
+            // One end of the window this launch is responsible for, standing
+            // inside it: the claim is taken and the turn's task does not exist
+            // yet, and because `launchTurn` is main-actor and synchronous
+            // nothing outside can look in, so a swap's
+            // `awaitGenerationTeardown`, which reads `isActive`, is the only
+            // thing covering it. See `preparationHookForTesting`.
+            Self.preparationHookForTesting?(.preparing)
+#endif
 
             guard let snapshotDir = path.map({ URL(fileURLWithPath: $0) }) else {
                 throw CompletionLaunchError.engineNotReady(
@@ -1587,6 +1596,13 @@ public final class CompletionEngine: @unchecked Sendable {
                     )))
                 }
             }
+#if DEBUG
+            // The far end: everything the turn needs is built and the task is
+            // about to be registered. If the claim were dropped anywhere in
+            // between, this is where a model swap would be free to run
+            // `configure` over the shard buffers captured above.
+            Self.preparationHookForTesting?(.registering)
+#endif
             stateLock.lock()
             if currentGenerationId == myGenerationId && endedGenerationId != myGenerationId {
                 currentGenerationTask = handleTask
@@ -12909,6 +12925,42 @@ if layer.attnGateProjTensor != nil,
         activeTurnPriority = .interactive
         activeTurnCancelled = false
         stateLock.unlock()
+    }
+
+    /// Tests only: the two ends of a launch's PREPARATION window, i.e. the
+    /// stretch where a turn occupies the engine with a claim and no task.
+    enum PreparationMomentForTesting: String, Sendable {
+        /// The slot claim is taken and the turn's branch has released
+        /// `stateLock`. The launch is committed to running and has no task.
+        case preparing
+        /// Everything the turn needs has been built; the task is about to be
+        /// registered.
+        case registering
+    }
+
+    /// Tests only: runs inside a launch's preparation window, at each end.
+    ///
+    /// That window is unobservable from anywhere else. `launchTurn` is
+    /// main-actor and synchronous, so no other work on this actor runs while a
+    /// turn prepares, and a caller on another task can read only that the slot
+    /// looks claimed, which a RUNNING turn also looks like. The two readings
+    /// differ in exactly the way `EngineTurnSlot.swift` exists to cover: a
+    /// model swap that waits on the registered task alone sees a free engine
+    /// mid-preparation and then replaces the shard buffers `configure` holds
+    /// while the launch is still capturing them. A hook at both ends is how a
+    /// test stands in that gap rather than arguing about it, and the case that
+    /// uses it (`Inkling2PreparationWindowTests`) is the only place it is set.
+    static var preparationHookForTesting: (@MainActor (PreparationMomentForTesting) -> Void)?
+
+    /// Tests only: whether a turn's task is registered right now.
+    ///
+    /// `isActive` folds the slot claim, a registered task and a scoped tool mask
+    /// into one answer, which is what a prober wants and what hides the
+    /// difference between them. This exposes the task half alone.
+    var hasRegisteredTurnForTesting: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentGenerationTask != nil
     }
 #endif
 

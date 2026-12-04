@@ -4882,7 +4882,8 @@ still pinged every 5 s, which a one-second budget never exercises — that is it
 witness a request queued behind an in-app turn AND an earlier server turn at once, `stop()`'s
 `cancelLiveWork()` against a queued-but-not-yet-running request, or `queueWaitMs` on the streaming route
 (which stamps through `onSlotOpened` in `streamTurn` instead of `perform`).
-`model_switch_mid_preparation`, `/v1/models` vision pricing and the 16 GB low-memory envelope remain.
+`model_switch_mid_preparation` was witnessed in slice 92; `/v1/models` vision pricing and the 16 GB low-memory
+envelope remain.
 
 **Files.** `DynaMoE/DynaMoE/ServerController.swift` (`SlotDrain` gains `init(resolved:)`/`isResolved`, `tail` becomes a
 `SlotDrain`, `waitForSlot` takes one, both enqueue sites publish their own drain, `DrainFlag` deleted);
@@ -4905,6 +4906,77 @@ picked up -- a name-by-name diff of the two runs' started lines shows no other d
 file that caught slice 88's FIFO violation, and its `testConcurrentEnqueuesNeverRunTwoTurnsAtOnce` is the case
 that measured 24 concurrent turns on the pre-fix queue, so it is the specific gate this change had to survive;
 the idle-queue measurement was reproduced on four separate processes (33.5-34.2 ms before, 11.1-12.6 after).
+
+### Slice 92: A model switch meeting a turn that has no task yet (Phase 9 item 2)
+
+**Route.** `next_dimension` → `model_switch_mid_preparation` **0.8557 @ 0.8076** against
+`models_vision_pricing` 0.0736, `queue_gaps` 0.0686 and `cleanup` 0.0021; and
+`is_witness_worth_a_slice` → **0.9982 yes**, for the reason slice 91 recorded: in this project an unwitnessed
+production path has repeatedly turned out broken when finally exercised.
+
+**The window, and why a swap has to know about it.** The engine has ONE generation slot, and a turn occupies it
+in two different shapes. Once its task is registered the shape is obvious — `currentGenerationTask`, which
+`awaitIdle` awaits. Before that there is no task at all: `launchTurn` runs main-actor and synchronous, building
+the family's runtime and pricing the prompt, and for that stretch the ONLY evidence the slot is spoken for is the
+`TurnSlotClaim` (`EngineTurnSlot.swift`). A model load that waited on the registered task alone would therefore
+see a free engine in the middle of exactly that window, call `configure`, and replace the shard buffers the launch
+had already captured — the SIGSEGV-on-unmapped-memory failure mode, arriving nowhere near its cause.
+
+Slice 103 closed it by making `awaitIdle` read `isActive`, which folds the claim in, and by having the load hold a
+claim of its own across the load. `EngineTurnSlotTests` pins the ledger, the claim and
+`testAModelSwapWaitsForATurnThatIsOnlyPreparing` — but every one of those cases STANDS IN for a preparing turn by
+calling `reserveTurnSlot()` itself. The claim could have been given back a line early inside `launchTurn`, the task
+could have been registered too soon, and all sixteen of them would still pass.
+
+**What this slice witnesses.** Two cases in a new `Inkling2PreparationWindowTests` launch the published
+checkpoint's own turn through `CompletionEngine.launchTurn` and look at the engine from INSIDE it, through a
+`#if DEBUG` `PreparationMomentForTesting` hook that fires at both ends of the window — `.preparing` (the claim is
+taken and the branch has released `stateLock`) and `.registering` (everything is built and the task is about to be
+registered). At each end the case asserts three things, which are the load path's three exact questions: `isActive`
+is true, `hasRegisteredTurnForTesting` is false, and `reserveTurnSlot()` — the call a model load makes — is
+refused. Measured on the same run: **`.preparing` at 0 ms and `.registering` at 233 ms of a 1,065 ms turn**, so
+**232 ms — 22% of that turn's life — is invisible to a task-only wait** (printed, not asserted: it is a property of
+the machine and the checkpoint, and the DeepSeek branch's runtime build is the same window at ~17 s).
+
+The second case closes the other half: a launch REFUSED for the slot must leave the engine launchable. It holds an
+interactive claim of the shape a model load takes, asserts `launchTurn` names the load as a possible holder (the
+ledger cannot, so the message has to), asserts the refused launch did not give back a claim it does not own, then
+releases and runs a real turn that generates tokens. A refusal that leaked or double-released would wedge every
+later turn in the process, and the ledger never sees the launch, so nothing else could have caught it.
+
+**No defect was found.** The invariant holds at both ends of both branches it was checked at: the claim is taken
+before anything else in `launchTurn`, one `defer` gives it back only after the task is registered, and a launch
+that throws on the way leaves nothing behind (the Inkling branch's preparation is validation, planning and a
+runtime build — it touches no shared cache before the commit, so a refusal is non-destructive). This slice's
+result is the witness and the number, not a fix.
+
+**What this does not do.** It does not witness a REAL model swap against a preparing turn end to end — that needs
+two checkpoints loaded in one process, and the load's own claim is what the second case stands in for. The hook is
+placed in the Inkling branch, the one this app's shipped checkpoint takes; the DeepSeek and generic branches carry
+the same single `defer`, and their registration points are the `currentGenerationTask = handleTask` sites at
+`CompletionEngine.swift:1931`/`:3668`'s counterparts, but neither is sampled. It does not change the load path's
+patience: a switch behind an unpreemptable turn still waits 10 s, then 60 s, before refusing — and that second
+wait is NOT pure loss, because a turn that ends at 11 s lets the load proceed, so shortening it would trade a
+refusal for a success. `models_vision_pricing`, the 16 GB low-memory envelope, and the queue gaps slice 91 named
+(two waits at once, `cancelLiveWork()` against a queued request, `queueWaitMs` on the streaming route, a heartbeat
+with a long budget) remain.
+
+**Files.** `DynaMoE/DynaMoE/CompletionEngine.swift` (`PreparationMomentForTesting`, `preparationHookForTesting` and
+`hasRegisteredTurnForTesting` in the existing `#if DEBUG` block beside `installTurnForTesting`, plus the two hook
+calls in `launchTurn`'s Inkling branch — one just past its `stateLock.unlock()`, one immediately before its task
+registration). Nothing ships in Release: both hook calls and all three members are compiled out.
+`DynaMoE/DynaMoETests/Inkling2PreparationWindowTests.swift` (new, two cases).
+
+**Suite.** The whole target at `-O` on fresh derived data (`/tmp/dd_inkling92`), `-parallel-testing-enabled NO`,
+`ServerControllerSmokeTests` excluded and run alone: **3,066 started, 2,852 passed, 13 failed, 201 skipped,
+39m16s** (`^Test Case` counting, every started case having a terminal line -- 3,066 started, 3,066 terminal), with
+**0 `failed assertion`** and **0 `Restarting after unexpected exit`**, and the SAME thirteen failures in the same
+places (four in the legacy `DynaMoETests` class, nine in `ModelDogfoodAndPrefixCacheTests`). Against slice 91's
+3,064 / 2,850 / 13 / 201 that is 2 more started, and a name-by-name diff of the two runs' started lines shows the
+delta is EXACTLY the two new cases and nothing else. `ServerControllerSmokeTests` alone: **30 executed, 1 skipped,
+0 failures, 2.20 s**. The suites that own the changed code, on the FINAL source (`/tmp/dd_inkling92_final`):
+`EngineTurnSlotTests` (16) plus `Inkling2PreparationWindowTests` (2) = **18 executed, 0 failures, 4.5 s**, and the
+window measurement reproduced there at **259 ms of 1,082 ms** against the first run's 233 of 1,065.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
