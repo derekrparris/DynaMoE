@@ -4697,10 +4697,16 @@ struct ContentView: View {
                         let think = msg.thinkingContent!.trimmingCharacters(in: .whitespacesAndNewlines)
                         body = think + TurnTextSplitter.canonicalReasoningCloseTag + body
                     }
-                    // A call the stored content no longer carries is rebuilt from
-                    // its record, in this family's own block.
-                    if let calls = msg.toolCalls, !calls.isEmpty,
-                       !cleanMsg.contains(markers.contentInvokeToolJSON) {
+                    // A tool turn's call is rendered from its own record, always:
+                    // the reply's `content` carries it in the canonical block
+                    // (what `Inkling2Reply` produces and what every other family
+                    // emits), which is not a shape this template can reproduce,
+                    // so leaving it in place would render the call twice -- once
+                    // as prose inside a text block and once as the family's own
+                    // call block.
+                    if let calls = msg.toolCalls, !calls.isEmpty {
+                        body = Inkling2Reply.removingCallBlocks(body, markers: markers)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
                         for call in calls {
                             let rendered = Inkling2ToolDialect.renderCall(
                                 name: call.name, arguments: call.arguments, markers: markers

@@ -95,21 +95,11 @@ nonisolated public enum Inkling2ToolDialect {
                 return calls
             }
             let body = text[open.upperBound..<close.lowerBound]
-            if let invoke = body.range(of: markers.contentInvokeToolJSON) {
-                let name = body[body.startIndex..<invoke.lowerBound]
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let payload = String(body[invoke.upperBound...])
-                if !name.isEmpty,
-                   let data = payload.data(using: .utf8),
-                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let declared = object[nameKey] as? String,
-                   declared == name,
-                   let arguments = object[argumentsKey] as? [String: Any] {
-                    calls.append((
-                        name: name, arguments: arguments,
-                        raw: String(text[open.lowerBound..<close.upperBound])
-                    ))
-                }
+            if let call = callBlock(in: body, markers: markers) {
+                calls.append((
+                    name: call.name, arguments: call.arguments,
+                    raw: String(text[open.lowerBound..<close.upperBound])
+                ))
             }
             // Not a call block: keep scanning after it, and leave the bytes.
             cursor = close.upperBound
@@ -138,17 +128,36 @@ nonisolated public enum Inkling2ToolDialect {
         return output
     }
 
+    /// One message block's body as a call, or nil when it is not one.
+    ///
+    /// Shared by the parser (which needs the call) and by `Inkling2Reply` (which
+    /// needs to know whether the block is a call at all), so the two can never
+    /// disagree about what this model called.
+    static func callBlock(
+        in body: Substring, markers: Inkling2PromptMarkers
+    ) -> (name: String, arguments: [String: Any])? {
+        guard let invoke = body.range(of: markers.contentInvokeToolJSON) else { return nil }
+        let name = body[body.startIndex..<invoke.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = String(body[invoke.upperBound...])
+        guard !name.isEmpty,
+              let data = payload.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let declared = object[nameKey] as? String,
+              declared == name,
+              let arguments = object[argumentsKey] as? [String: Any] else { return nil }
+        return (name, arguments)
+    }
+
+    /// The call in the canonical block the shared parser reads.
+    ///
+    /// The arguments are re-encoded with sorted keys rather than handed to
+    /// `JSONSerialization`: this text reaches a client and is compared against a
+    /// re-render of the same turn, and a Swift dictionary's iteration order is
+    /// per-process, so the unsorted form is neither reproducible nor testable.
     static func canonicalBlock(name: String, arguments: [String: Any]) -> String {
-        var object: [String: Any] = [:]
-        for (key, value) in arguments { object[key] = value }
-        let json: String
-        if JSONSerialization.isValidJSONObject(object),
-           let data = try? JSONSerialization.data(withJSONObject: object),
-           let text = String(data: data, encoding: .utf8) {
-            json = text
-        } else {
-            json = "{}"
-        }
+        let fields = arguments.mapValues { MCPJSONValue(any: $0) }
+        let json = Inkling2TemplateJSON.compact(.object(fields))
         return canonicalOpen + canonicalFunctionOpen + name + ">" + json + canonicalFunctionClose
             + canonicalClose
     }

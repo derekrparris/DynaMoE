@@ -199,13 +199,19 @@ func inkling2StartServerFixture(
 ) async throws -> Inkling2ServerFixture {
     let loaded = try inkling2ConfigureAppOrderEngine()
     let defaults = UserDefaults.standard
-    let saved = [
+    // Every key this suite touches, the caller's overrides included: a key that
+    // `settings` sets and `saved` does not hold is left on the operator's
+    // machine after the suite, which is the one thing this fixture promises not
+    // to do.
+    let baseKeys = [
         ServerController.enabledKey,
         ServerController.portKey,
         ServerController.apiKeyKey,
         ServerController.maxPromptTokensKey,
         ServerController.queueTimeoutKey
-    ].map { (key: $0, value: defaults.object(forKey: $0)) }
+    ]
+    let saved = (baseKeys + settings.keys.filter { !baseKeys.contains($0) })
+        .map { (key: $0, value: defaults.object(forKey: $0)) }
     defaults.set(true, forKey: ServerController.enabledKey)
     defaults.set(port, forKey: ServerController.portKey)
     defaults.removeObject(forKey: ServerController.apiKeyKey)

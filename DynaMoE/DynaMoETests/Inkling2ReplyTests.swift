@@ -1,0 +1,354 @@
+//
+//  Inkling2ReplyTests.swift
+//  DynaMoE
+//
+//  Phase 9: what a client is shown of a turn this family generated.
+//
+//  Slice 89 measured the defect on the published weights and left it named:
+//  with `enable_thinking: false` (effort 0, which this checkpoint treats as
+//  "none" rather than "no channel") the model still opens its thinking block,
+//  so a plain API request answered
+//
+//      content: "<|message_model|><|content_thinking|>The user asks name three
+//                primary colours…"
+//      reasoning_content: null
+//
+//  -- the reasoning in the answer field and the control syntax on the wire.
+//  `TurnTextSplitter` could not see it: it looks for the reasoning tags every
+//  other family emits and this one emits markers instead. The fix is
+//  `Inkling2Reply`, and these cases pin the three properties it has to hold:
+//  the parts come out separated, a call block survives as a call, and the
+//  reduction only ever APPENDS (which is what a streaming client needs).
+//
+//  Every literal here is built from `Inkling2PromptMarkers.familyDefault` rather
+//  than typed: a rendered view strips tag-like text, so a copied marker is how a
+//  case ends up asserting a spelling the tokenizer does not have.
+//
+
+import XCTest
+@testable import DynaMoE
+
+final class Inkling2ReplyTests: XCTestCase {
+
+    private let markers = Inkling2PromptMarkers.familyDefault
+
+    /// The shape the checkpoint actually emits: it has no assistant prefix, so it
+    /// writes the role marker itself, a thinking block, a text block, then the
+    /// end-sampling marker.
+    private func reply(reasoning: String, answer: String) -> String {
+        markers.model + markers.contentThinking + reasoning + markers.endMessage
+            + markers.model + markers.contentText + answer + markers.endMessage
+            + markers.contentModelEndSampling
+    }
+
+    private func callReply(name: String, json: String) -> String {
+        markers.model + name + markers.contentInvokeToolJSON + json + markers.endMessage
+    }
+
+    // MARK: - The reasoning leaves the answer
+
+    /// The measured case: a turn's reasoning and its answer are two fields, and
+    /// neither carries control syntax.
+    func testAPlainReplyIsSplitIntoItsReasoningAndItsAnswer() {
+        let text = reply(
+            reasoning: "The user asks for three primary colours.",
+            answer: "Red, blue and yellow."
+        )
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertTrue(parts.recognized)
+        XCTAssertEqual(parts.reasoning, "The user asks for three primary colours.")
+        XCTAssertEqual(parts.content, "Red, blue and yellow.")
+        XCTAssertFalse(parts.isThinking)
+        for marker in [
+            markers.model, markers.contentThinking, markers.contentText,
+            markers.endMessage, markers.contentModelEndSampling
+        ] {
+            XCTAssertFalse(parts.content.contains(marker), "content carries \(marker)")
+            XCTAssertFalse(parts.reasoning.contains(marker), "reasoning carries \(marker)")
+        }
+    }
+
+    /// Effort 0 is "none", not "no channel": the checkpoint still opens the
+    /// thinking block, and that is exactly the turn slice 89 caught. The
+    /// reasoning belongs in `reasoning`, never in the answer.
+    func testAThinkingChannelTheClientDidNotAskForStillSplits() {
+        let parts = Inkling2Reply.split(
+            reply(reasoning: "The user asks name three primary colours.",
+                  answer: "Red, green and blue."),
+            markers: markers
+        )
+        XCTAssertEqual(parts.content, "Red, green and blue.")
+        XCTAssertFalse(parts.content.contains("primary colours"), "the reasoning leaked into content")
+        XCTAssertTrue(parts.reasoning.contains("primary colours"))
+    }
+
+    /// A turn ended by its budget inside the answer: the text block has no
+    /// closer, and its text is still the answer rather than nothing.
+    func testATruncatedAnswerKeepsWhatTheModelWrote() {
+        let text = markers.model + markers.contentThinking + "thinking" + markers.endMessage
+            + markers.model + markers.contentText + "Red, blue and"
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertEqual(parts.reasoning, "thinking")
+        XCTAssertEqual(parts.content, "Red, blue and")
+    }
+
+    /// Nothing after the end-sampling marker is this turn's text.
+    func testNothingAfterTheEndSamplingMarkerIsShown() {
+        let text = reply(reasoning: "r", answer: "a") + "A second turn the model started."
+        XCTAssertEqual(Inkling2Reply.split(text, markers: markers).content, "a")
+    }
+
+    // MARK: - A call is still a call
+
+    /// A call block is not deleted and its markers are not shown: it becomes the
+    /// canonical block every other family puts in `content`, and it parses back
+    /// into the call the model asked for.
+    func testAToolCallBecomesTheCanonicalBlock() {
+        let text = callReply(
+            name: "shell_run", json: #"{"name":"shell_run","args":{"command":"ls"}}"#
+        )
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertFalse(parts.content.contains(markers.contentInvokeToolJSON))
+        XCTAssertFalse(parts.content.contains(markers.model))
+        let parsed = StreamingToolParser.shared.parseStreamingToolCalls(
+            from: parts.content, format: .qwenXML
+        )
+        XCTAssertEqual(parsed.calls.count, 1, "reduced content: \(parts.content)")
+        XCTAssertEqual(parsed.calls.first?.name, "shell_run")
+        XCTAssertEqual(parsed.calls.first?.arguments["command"] as? String, "ls")
+    }
+
+    /// A call whose JSON never finished is prose, exactly as the dialect's own
+    /// freeze rule treats it -- the payload is kept, the marker between the name
+    /// and it is not.
+    func testAnUnfinishedCallStaysProse() {
+        let text = callReply(name: "shell_run", json: #"{"name":"shell_run","args":{"comm"#)
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertFalse(parts.content.contains(markers.contentInvokeToolJSON))
+        XCTAssertTrue(parts.content.contains("shell_run"))
+        XCTAssertTrue(parts.content.contains("\"comm"))
+        XCTAssertTrue(
+            StreamingToolParser.shared
+                .parseStreamingToolCalls(from: parts.content, format: .qwenXML)
+                .calls.isEmpty,
+            "an incomplete call must not become executable"
+        )
+    }
+
+    // MARK: - The property a streaming client depends on
+
+    /// Every prefix of a reply reduces to a prefix of the reply's answer, and of
+    /// its reasoning.
+    ///
+    /// This is the whole reason the reduction is a walker: `safeStreamDelta`
+    /// only ever sends the suffix of the engine's snapshot a client has not seen,
+    /// so a snapshot that stopped extending what was sent would stall the stream.
+    /// A strip that could shrink -- or a hold-back that released late without
+    /// holding -- fails here, on every offset, with no model.
+    func testEveryPrefixOfAReplyReducesToAPrefixOfItsAnswer() {
+        let text = reply(
+            reasoning: "The user asks name three primary colours.",
+            answer: "Red, blue and yellow."
+        ) + callReply(name: "shell_run", json: #"{"name":"shell_run","args":{"command":"ls"}}"#)
+        let full = Inkling2Reply.split(text, markers: markers)
+        XCTAssertTrue(full.content.contains("Red, blue and yellow."))
+        // The first prefix that carries the whole role marker: shorter ones are
+        // not this family's rendering at all, and say so.
+        for offset in markers.model.count...text.count {
+            let prefix = String(text.prefix(offset))
+            let parts = Inkling2Reply.split(prefix, markers: markers)
+            XCTAssertTrue(parts.recognized, "offset \(offset): \(prefix.debugDescription)")
+            XCTAssertTrue(
+                full.content.hasPrefix(parts.content),
+                "offset \(offset): content \(parts.content.debugDescription) "
+                    + "does not prefix \(full.content.debugDescription)"
+            )
+            XCTAssertTrue(
+                full.reasoning.hasPrefix(parts.reasoning),
+                "offset \(offset): reasoning \(parts.reasoning.debugDescription) "
+                    + "does not prefix \(full.reasoning.debugDescription)"
+            )
+        }
+    }
+
+    // MARK: - Everything else is left alone
+
+    /// Text that is not this family's rendering -- a client's plain echo, a
+    /// continuation from another dialect -- comes back untouched and says so, so
+    /// the caller keeps its own splitter.
+    func testTextWithoutTheRoleMarkerIsLeftAlone() {
+        let text = "Red, blue and yellow."
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertFalse(parts.recognized)
+        XCTAssertEqual(parts.content, text)
+        XCTAssertEqual(parts.reasoning, "")
+        XCTAssertFalse(parts.isThinking)
+    }
+
+    // MARK: - The history rebuild's half
+
+    /// Both shapes of a stored call are removed, and the prose around them is
+    /// kept: the chat UI renders a turn's call from its own record, so leaving
+    /// the call text in place would put the call into the prompt twice.
+    func testRemovingCallBlocksKeepsTheProseAndDropsBothShapes() {
+        let canonical = Inkling2ToolDialect.canonicalBlock(
+            name: "shell_run", arguments: ["command": "ls"]
+        )
+        let familyRaw = callReply(
+            name: "shell_run", json: #"{"name":"shell_run","args":{"command":"ls"}}"#
+        )
+        for stored in [canonical, familyRaw] {
+            let kept = Inkling2Reply.removingCallBlocks(
+                "Before " + stored + " after", markers: markers
+            )
+            XCTAssertFalse(kept.contains("shell_run"), "kept: \(kept.debugDescription)")
+            XCTAssertFalse(kept.contains(markers.contentInvokeToolJSON))
+            XCTAssertTrue(kept.contains("Before"))
+            XCTAssertTrue(kept.contains("after"))
+        }
+    }
+
+    /// The composition the history rebuild performs renders the call exactly
+    /// once: the stored content carries it in the canonical block, which is
+    /// removed, and the record's own block is what the template receives.
+    func testTheHistoryRebuildRendersOneCallBlock() throws {
+        let stored = Inkling2Reply.split(
+            callReply(name: "shell_run", json: #"{"name":"shell_run","args":{"command":"ls"}}"#),
+            markers: markers
+        ).content
+        var body = Inkling2Reply.removingCallBlocks(stored, markers: markers)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        body += (body.isEmpty ? "" : "\n") + Inkling2ToolDialect.renderCall(
+            name: "shell_run", arguments: ["command": "ls"], markers: markers
+        )
+        let prompt = try Inkling2Prompt().render(
+            turns: [.assistant(reasoning: nil, content: body, calls: [])], effort: 0
+        )
+        XCTAssertEqual(
+            prompt.components(separatedBy: markers.contentInvokeToolJSON).count - 1, 1,
+            "the call is in the prompt more than once: \(prompt.debugDescription)"
+        )
+        XCTAssertFalse(prompt.contains("<tool_call>"), "a canonical block survived into the prompt")
+    }
+}
+
+// MARK: - The wire
+
+/// The same reduction, seen by a client: one real request over a real socket on
+/// the published checkpoint.
+///
+/// The engine-level cases above prove the splitter; this proves the wiring,
+/// which is where the defect was -- `TurnTextSplitter` sat between the raw
+/// generation and `TurnResult.responseText`, so no splitter case could have seen
+/// the markers reach a reply.
+@MainActor
+final class Inkling2ReplyWireTests: XCTestCase {
+
+    /// A port of its own, above the resumed-session suite's 8788. 8791-8798
+    /// belong to the published-turn, vision, queue-wait and dogfood suites.
+    private static let port = 8789
+
+    private struct Reply {
+        let status: Int
+        let content: String
+        let reasoning: String
+    }
+
+    private func postChat(thinking: Bool, budget: Int) async throws -> Reply {
+        let messages: [[String: Any]] = [
+            ["role": "user", "content": "Name three primary colours."]
+        ]
+        let body: [String: Any] = [
+            "model": "any",
+            "max_tokens": budget,
+            // Both shapes are worth a turn. With the channel asked CLOSED the
+            // checkpoint may still open it -- effort 0 is "none", not "no
+            // channel", which is the turn slice 89 measured -- and with it asked
+            // OPEN the reasoning is written for certain, so the two turn
+            // together cover both of this family's openings.
+            "enable_thinking": thinking,
+            "messages": messages
+        ]
+        var request = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(Self.port)/v1/chat/completions")!
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.timeoutInterval = 240
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "the chat route answered something other than a JSON object: \(String(decoding: data, as: UTF8.self))"
+        )
+        let choices = try XCTUnwrap(json["choices"] as? [[String: Any]])
+        let message = try XCTUnwrap(choices.first?["message"] as? [String: Any])
+        return Reply(
+            status: http.statusCode,
+            content: message["content"] as? String ?? "",
+            reasoning: message["reasoning_content"] as? String ?? ""
+        )
+    }
+
+    /// A reply carries text, not control syntax: no role marker and no block
+    /// marker survives into either field, whichever way the turn opened.
+    ///
+    /// This is the case `TurnTextSplitter` could never have caught: the defect
+    /// was in the wiring between the raw generation and `TurnResult`, so only a
+    /// reply read back off the socket shows it.
+    func testAChatReplyCarriesNoControlMarkers() async throws {
+        // Inline reasoning is a server setting whose whole job is to fold the
+        // reasoning into `content`, so it is turned OFF here: the case is about
+        // which field the reasoning lands in, and that setting would answer for
+        // it. (Its own form is pinned by the adapter's cases.)
+        let fixture = try await inkling2StartServerFixture(
+            port: Self.port,
+            settings: [ServerController.inlineReasoningKey: false]
+        )
+        var replies: [(thinking: Bool, reply: Reply)] = []
+        do {
+            replies.append((false, try await postChat(thinking: false, budget: 96)))
+            replies.append((true, try await postChat(thinking: true, budget: 96)))
+        } catch {
+            await fixture.restore()
+            throw error
+        }
+        await fixture.restore()
+
+        let markers = Inkling2PromptMarkers.familyDefault
+        for (thinking, reply) in replies {
+            let label = thinking ? "thinking on" : "thinking off"
+            XCTAssertEqual(reply.status, 200, label)
+            for marker in [
+                markers.model, markers.contentThinking, markers.contentText,
+                markers.contentImage, markers.contentInvokeToolJSON,
+                markers.endMessage, markers.contentModelEndSampling
+            ] {
+                XCTAssertFalse(reply.content.contains(marker), "\(label): content carries \(marker)")
+                XCTAssertFalse(reply.reasoning.contains(marker), "\(label): reasoning carries \(marker)")
+            }
+            // The turn said something, and it said it in one of the two fields.
+            let spoken = reply.content + reply.reasoning
+            XCTAssertFalse(
+                spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, label
+            )
+            XCTAssertTrue(
+                spoken.contains(where: { $0.isLetter }),
+                "\(label): neither field carries text: content=\(reply.content.debugDescription) "
+                    + "reasoning=\(reply.reasoning.debugDescription)"
+            )
+            print("🔎 [inkling2 reply] \(label) content=\(reply.content.debugDescription)")
+            print("🔎 [inkling2 reply] \(label) reasoning=\(reply.reasoning.debugDescription)")
+        }
+        // With the channel asked open the model reasons for certain, and the
+        // bytes go to the field the protocol has for them rather than into the
+        // answer.
+        let openTurn = try XCTUnwrap(replies.first(where: { $0.thinking })?.reply)
+        XCTAssertFalse(
+            openTurn.reasoning.isEmpty,
+            "a thinking-on reply reported no reasoning: content=\(openTurn.content.debugDescription)"
+        )
+    }
+}

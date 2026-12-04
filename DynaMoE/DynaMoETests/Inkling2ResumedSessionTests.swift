@@ -57,6 +57,12 @@ final class Inkling2ResumedSessionTests: XCTestCase {
         /// prefilled its whole prompt does.
         let cachedTokens: Int?
         let content: String
+        /// What the route put in `reasoning_content`, which is nil unless the
+        /// server is in its separate-fields mode. This family separates its
+        /// reasoning from its answer (slice 90), so a turn whose budget ran out
+        /// inside the thinking channel has an EMPTY answer and a full reasoning
+        /// field -- the pair, not `content` alone, is "the turn said something".
+        let reasoningContent: String
         let seconds: Double
     }
 
@@ -100,6 +106,7 @@ final class Inkling2ResumedSessionTests: XCTestCase {
             completionTokens: try XCTUnwrap(usage["completion_tokens"] as? Int),
             cachedTokens: details?["cached_tokens"] as? Int,
             content: message["content"] as? String ?? "",
+            reasoningContent: message["reasoning_content"] as? String ?? "",
             seconds: seconds
         )
     }
@@ -208,8 +215,9 @@ final class Inkling2ResumedSessionTests: XCTestCase {
             )
             XCTAssertEqual(first.status, 200)
             XCTAssertFalse(
-                first.content.isEmpty,
-                "turn one must answer, or there is nothing for turn two to echo back"
+                (first.content + first.reasoningContent)
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                "turn one must say something, or there is nothing for turn two to echo back"
             )
             XCTAssertNil(
                 first.cachedTokens,

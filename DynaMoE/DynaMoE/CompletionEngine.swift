@@ -1370,6 +1370,33 @@ public final class CompletionEngine: @unchecked Sendable {
                     eosTokenIds: inklingEos,
                     stopSequences: inklingStopSequences
                 )
+                // This checkpoint writes its OWN role and block markers instead
+                // of the reasoning tags `TurnTextSplitter` knows, so its visible
+                // answer is divided by `Inkling2Reply` and the generic splitter
+                // is only the fallback for text that is not this family's
+                // rendering at all. The other way round is what put the
+                // reasoning in `content` with `<|message_model|>` in front of
+                // it: measured on the published weights in slice 89, a plain
+                // API call answered with the role marker and
+                // `content_thinking` inside `content` and `reasoning_content`
+                // null.
+                let splitInklingText: (String) -> (thinking: String, resp: String, isThinking: Bool) = { raw in
+                    let parts = Inkling2Reply.split(raw, markers: inklingMarkers)
+                    guard parts.recognized else {
+                        let split = TurnTextSplitter.splitThinkingAndResponse(
+                            raw: raw,
+                            promptRequestsThinking: TurnTextSplitter.promptRequestsThinking(
+                                inklingPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                        )
+                        return (
+                            split.thinkClose || split.thinkOpen ? split.think : "",
+                            split.resp,
+                            split.thinkOpen && !split.thinkClose
+                        )
+                    }
+                    return (parts.reasoning, parts.content, parts.isThinking)
+                }
                 do {
                     let output = try Inkling2TurnRunner.run(
                         forward: forward,
@@ -1449,18 +1476,12 @@ public final class CompletionEngine: @unchecked Sendable {
                             guard tokens == 1 || now - lastFrameTime >= 0.016 || tokens % 4 == 0
                             else { return }
                             lastFrameTime = now
-                            let split = TurnTextSplitter.splitThinkingAndResponse(
-                                raw: text,
-                                promptRequestsThinking: TurnTextSplitter.promptRequestsThinking(
-                                    inklingPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                                )
-                            )
-                            let thinking = split.thinkClose || split.thinkOpen ? split.think : ""
+                            let split = splitInklingText(text)
                             emit(.frame(CompletionFrame(
                                 rawText: text,
-                                thinkingText: thinking,
+                                thinkingText: split.thinking,
                                 responseText: split.resp,
-                                isActivelyThinking: split.thinkOpen && !split.thinkClose,
+                                isActivelyThinking: split.isThinking,
                                 tokensGenerated: tokens,
                                 elapsedMs: elapsed * 1000,
                                 tokensPerSecond: elapsed > 0 ? Double(tokens) / elapsed : 0,
@@ -1501,12 +1522,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         return
                     }
 
-                    let split = TurnTextSplitter.splitThinkingAndResponse(
-                        raw: output.text,
-                        promptRequestsThinking: TurnTextSplitter.promptRequestsThinking(
-                            inklingPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                        )
-                    )
+                    let split = splitInklingText(output.text)
                     // Agent calls arrive in this checkpoint's own dialect
                     // (a model message naming the tool, then its JSON). Rewriting
                     // into the canonical block keeps the executor, HITL gating,
@@ -1535,7 +1551,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         promptTokenIds: inklingPromptIds.map { UInt32($0) },
                         generatedTokenIds: output.generatedTokenIds,
                         rawDecodedText: output.text,
-                        thinkingText: split.thinkClose || split.thinkOpen ? split.think : "",
+                        thinkingText: split.thinking,
                         responseText: split.resp,
                         tokensGenerated: output.tokensGenerated,
                         elapsedMs: elapsedMs,
