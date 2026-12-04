@@ -5169,6 +5169,75 @@ shows the delta is EXACTLY the four new cases and nothing else. `ServerControlle
 executed, 1 skipped, 0 failures, 2.10 s**. The two suites that own the changed code,
 `Inkling2QueueWaitTests` (12) plus `ServerQueueLogicTests` (25), **37 executed, 0 failures, 85.2 s**.
 
+### Slice 95: The assistant turn was sealed with another family's token (Phase 9 item 2)
+
+**Route, and a mid-band answer overturned by evidence.** The first pass asked which slice to build with a
+`state` that carried slice 94's result and the open items, and it answered
+`running_streamed_cancel_completions` **0.5669 @ 0.4586** -- below the 0.8 gate at 0.46 confidence, with
+`defect_risk` **0.2728**, i.e. "coverage of a path believed already correct". A mid-band answer is decided by
+hand, so the survey went looking instead of building it, and the `cleanup` bucket turned out to hold a live
+defect. Re-routed with that finding in the `state`, the answer was decisive:
+`continuation_end_tag` **0.9967 @ 0.9957**, `defect_certainty` **0.9997 yes**. The lesson is the same one
+slice 94 taught from the other direction: a mid-band route is a reason to go and look, not a reason to grind
+out the thing it named.
+
+**The defect.** `ContentView.startAutoregressiveGeneration` decides which tag seals the assistant's own turn
+before it appends a continuation turn, and it made that decision as the same nested ternary copied at SIX call
+sites. They are the agent continuation paths: truncated-tool-call continuation, action continuation,
+search-guard synthesis, failed-tool synthesis, and subagent result relay. By the time the second family needed
+an arm, one of the six had learned about it:
+
+| Site | Path | Inkling 2 | DeepSeek V4.1 |
+|---|---|---|---|
+| 8095 | post-turn synthesis | wrong | right |
+| 8565 | mid-run relay | right | right |
+| 8640 | search-guard / failed-tool synthesis | wrong | wrong |
+| 8717 | subagent result relay | wrong | wrong |
+| 8818 | truncated tool call continuation | wrong | wrong |
+| 8881 | action continuation | wrong | wrong |
+
+So five paths sealed an Inkling 2 turn with `<|im_end|>` and four did the same for DeepSeek V4.1.
+
+**Measured, on the checkpoint's own vocabulary before anything was changed.** `<|im_end|>` is not one of the
+60 added tokens the Inkling 2 checkpoint carries, so it is not merely the wrong name for this family: asked to
+encode it, the tokenizer returns **7 ids `[27, 91, 315, 62, 406, 91, 29]`** where the family's own marker is
+**1 id `[200006]`**. That matters twice over, because the tag is used twice: `closedAssistantTurnText` appends
+it to the assistant turn text that goes into the continuation prompt, and `buildSplicedContinuationTokens`
+hands it to `StreamingToolParser.turnClosureSuffix`, which encodes it and SPLICES those ids into the pinned
+token prefix. The pinned prefix therefore ended in seven pieces of ordinary text where the model's own single
+end-sampling id belongs, and the model was then asked to continue from that. The second-order damage is the
+same shape: a turn that already ended with its marker could not be recognised as closed, because the code was
+looking for a different string, so it was closed again.
+
+**Spark is not part of this, and that was checked rather than assumed.** The Spark arm reads
+`<|end_of_sentence|>`, which looks like a copy-paste of the DeepSeek arm and is not one:
+`ChatPromptFormatter.sparkEndOfSentence` is that exact spelling. It has been the Spark arm since Spark support
+was added, and `assistantTurnCloseTag` answers nil for Spark for a different reason (a caller stripping a
+closer the template already wrote), so the suspicion was written down and then discarded on evidence.
+
+**What changed.** One resolver, `ChatPromptFormatter.assistantTurnTerminator(modelConfig:promptDialect:)`,
+returning a non-optional because a caller that WRITES the closer back cannot use nil. It answers Spark
+explicitly and defers every other family to `assistantTurnCloseTag`, which is the table that already knew about
+Inkling 2, DeepSeek V4.1, Ling, Gemma 4 and the generic closer -- and which already carries the warning that
+`isLingModel` is a substring match on "ling", so the Inkling branch has to be asked first. All six call sites
+are now one line, so the next family is added in one place instead of six.
+
+**What this does not do.** It does not touch the server's `assistantTurnCloseTag`, including its nil-for-Spark
+arm, because that answer serves a different question (what to strip from a recorded generation). It does not
+change any family's tag that was already right. The rest of the `cleanup` debt is still open: port 8798 is
+claimed by both `Inkling2DogfoodTests` and `DeepSeekV41PublishedTurnTests`, `Inkling2VisionTests` duplicates
+`inkling2ConfigureAppOrderEngine`, seven assertions are stale after a UI redesign, and `inkling2StartServerFixture`
+carries a stale doc comment. The claim-before-launch race stays closed for the reason slice 94 gave.
+
+**Files.** `ChatPromptFormatter.swift` (+20, the resolver), `ContentView.swift` (six call sites, -6/+6),
+`ChatPromptFormatterConversationTests.swift` (+163, two new classes).
+
+**Suite.** `ChatPromptFormatterConversationTests` plus the two new classes: **27 executed, 0 failures**. The
+new cases are the per-family table, a guard that no family which owns a closer is ever answered the generic one
+(including the Ling-collision check), and three checkpoint-backed cases that pin the 1-id vs 7-id difference,
+the spliced closure, and the "already closed" recognition.
+
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**

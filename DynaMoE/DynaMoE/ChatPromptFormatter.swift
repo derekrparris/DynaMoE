@@ -717,4 +717,25 @@ public enum ChatPromptFormatter {
         if modelConfig?.isGemma4Model == true { return "<turn|>" }
         return "<|im_end|>"
     }
+
+    /// The terminator a continuation turn must APPEND to seal the assistant's own
+    /// turn with. `assistantTurnCloseTag` answers nil for Spark because its caller
+    /// is deciding what to STRIP from a recorded generation that the template
+    /// already closed; a caller that has to write the closer back needs a value, so
+    /// this spelling fills that one hole and defers every other family to that
+    /// table. Keeping both here is the point: the chat UI hand-rolled this chain at
+    /// six call sites, and by the time the second family needed an arm only one of
+    /// the six had learned about it, so five continuation paths sealed an Inkling 2
+    /// turn with `<|im_end|>`, an id the checkpoint does not carry at all, and
+    /// spliced its pieces into the pinned token prefix.
+    public static func assistantTurnTerminator(
+        modelConfig: ModelConfig?,
+        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
+    ) -> String {
+        // Spark's end-of-sentence marker is the same spelling DeepSeek V4.1 uses,
+        // which is why the arm that used to sit inline looked like a copy-paste
+        // error and is not one.
+        if modelConfig?.isSparkModel == true { return sparkEndOfSentence }
+        return assistantTurnCloseTag(modelConfig: modelConfig, promptDialect: promptDialect) ?? ""
+    }
 }

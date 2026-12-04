@@ -672,3 +672,166 @@ final class ChatPromptFormatterConversationTests: XCTestCase {
         XCTAssertTrue(prompt.contains("\"description\":\"\""), "an absent description still renders as its default")
     }
 }
+
+/// The assistant-turn terminator is the tag a continuation turn writes back to
+/// seal the model's own turn, and it is spliced into the pinned token prefix. It
+/// was once hand-rolled inline at six call sites in `ContentView`; by the time
+/// Inkling 2 needed an arm only one of the six had it, so five continuation paths
+/// (truncated tool call, action continuation, search-guard synthesis, failed-tool
+/// synthesis, subagent relay) sealed an Inkling turn with the generic closer and
+/// four did the same for DeepSeek V4.1. These cases pin the table so the answer
+/// lives in one place.
+final class ChatPromptFormatterTurnTerminatorTests: XCTestCase {
+
+    private func config(_ modelType: String) throws -> ModelConfig {
+        try JSONDecoder().decode(ModelConfig.self, from: Data("{\"model_type\":\"\(modelType)\"}".utf8))
+    }
+
+    func testEachFamilyIsAnsweredItsOwnTurnTerminator() throws {
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnTerminator(modelConfig: nil),
+            "<|im_end|>",
+            "an unidentified family keeps the generic closer"
+        )
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnTerminator(modelConfig: try config("bailing")),
+            ChatPromptFormatter.lingRoleEnd
+        )
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnTerminator(modelConfig: try config("gemma4")),
+            "<turn|>"
+        )
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnTerminator(modelConfig: try config("deepseek_v41")),
+            DeepSeekV41PromptDialect().markers.endOfSentence
+        )
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnTerminator(modelConfig: try config("inkling2_loop")),
+            Inkling2PromptMarkers.familyDefault.contentModelEndSampling
+        )
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnTerminator(modelConfig: try config("spark")),
+            ChatPromptFormatter.sparkEndOfSentence,
+            "Spark and DeepSeek V4.1 share one spelling, which is why the shared arm reads like a copy-paste error"
+        )
+    }
+
+    /// The families that carry their own marker must not be answered the generic
+    /// one, which is the exact drift this table exists to stop. Inkling 2 is also
+    /// checked against the Ling closer: `isLingModel` is a substring match on
+    /// "ling", so a branch ordered the other way can only not fire while the
+    /// Inkling exclusion holds.
+    func testNoOwnedFamilyIsAnsweredTheGenericCloser() throws {
+        let owned: [(String, String)] = [
+            ("inkling2_loop", Inkling2PromptMarkers.familyDefault.contentModelEndSampling),
+            ("deepseek_v41", DeepSeekV41PromptDialect().markers.endOfSentence),
+            ("spark", ChatPromptFormatter.sparkEndOfSentence),
+        ]
+        for (modelType, expected) in owned {
+            let resolved = try ChatPromptFormatter.assistantTurnTerminator(
+                modelConfig: config(modelType)
+            )
+            XCTAssertEqual(resolved, expected, modelType)
+            XCTAssertNotEqual(resolved, "<|im_end|>", "\(modelType) must not get the generic closer")
+            XCTAssertNotEqual(resolved, "", "\(modelType) carries a closer, so the answer cannot be empty")
+        }
+        XCTAssertNotEqual(
+            try ChatPromptFormatter.assistantTurnTerminator(modelConfig: config("inkling2_loop")),
+            ChatPromptFormatter.lingRoleEnd,
+            "the Ling closer is a different family, never Inkling's"
+        )
+    }
+}
+
+/// The tag the stale fallback appended is not merely the wrong name for this
+/// family: it is absent from the checkpoint's added tokens, so it tokenized into
+/// ordinary pieces and those pieces were spliced into the pinned prefix. The
+/// checkpoint is the authority, and the case skips without it.
+final class ChatPromptFormatterTerminatorVocabularyTests: XCTestCase {
+
+    private func tokenizer() throws -> DynaMoeTokenizer {
+        let directory = try inkling2SnapshotDirectory()
+        return try DynaMoeTokenizer(
+            tokenizerPath: directory.appendingPathComponent("tokenizer.json").path
+        )
+    }
+
+    func testTheFamilyTerminatorIsOneTokenAndTheGenericCloserIsNot() throws {
+        let tokenizer = try tokenizer()
+        let own = try tokenizer.encode(
+            text: Inkling2PromptMarkers.familyDefault.contentModelEndSampling
+        )
+        XCTAssertEqual(own.count, 1, "the family terminator is a single added token")
+
+        let generic = try tokenizer.encode(text: "<|im_end|>")
+        print("terminator vocabulary: family marker \(own.count) id(s) \(own), stale generic closer \(generic.count) id(s) \(generic)")
+        XCTAssertGreaterThan(
+            generic.count, 1,
+            "the generic closer is not in this vocabulary, so it cannot encode as one token"
+        )
+        XCTAssertNotEqual(generic, own)
+    }
+
+    /// The splice is the consequence that matters: a continuation turn hands this
+    /// tag to `turnClosureSuffix`, which encodes it and appends those ids after
+    /// the model's own generation. With the family marker that is one id; with the
+    /// generic closer it is several, and the pinned prefix ends in a shape the
+    /// model never emits.
+    func testTheSplicedClosureCarriesOneIdForTheFamilyAndSeveralForTheGeneric() throws {
+        let tokenizer = try tokenizer()
+        let encode: (String) throws -> [UInt32] = { try tokenizer.encode(text: $0) }
+        let turn = "I will read the file."
+
+        let own = try XCTUnwrap(
+            StreamingToolParser.turnClosureSuffix(
+                forRawDecodedTurn: turn,
+                endTag: Inkling2PromptMarkers.familyDefault.contentModelEndSampling,
+                encode: encode
+            )
+        )
+        XCTAssertEqual(own, [200006], "the checkpoint's own end-sampling id, and nothing else")
+
+        let generic = try XCTUnwrap(
+            StreamingToolParser.turnClosureSuffix(
+                forRawDecodedTurn: turn,
+                endTag: "<|im_end|>",
+                encode: encode
+            )
+        )
+        XCTAssertGreaterThan(
+            generic.count, 1,
+            "the stale tag splices several ids into the prefix instead of one"
+        )
+        XCTAssertFalse(generic.contains(200006))
+    }
+
+    /// A turn that already ends with its marker must not be closed twice. The
+    /// generic tag cannot satisfy that test for this family, which is the second
+    /// way the stale fallback was wrong: it appended a closer the turn did not
+    /// need because it was looking for a different string.
+    func testATurnThatAlreadyEndsWithItsMarkerIsNotClosedTwice() throws {
+        let tokenizer = try tokenizer()
+        let encode: (String) throws -> [UInt32] = { try tokenizer.encode(text: $0) }
+        let marker = Inkling2PromptMarkers.familyDefault.contentModelEndSampling
+        let closedTurn = "Done." + marker
+
+        let own = try XCTUnwrap(
+            StreamingToolParser.turnClosureSuffix(
+                forRawDecodedTurn: closedTurn,
+                endTag: marker,
+                encode: encode
+            )
+        )
+        XCTAssertEqual(own, [], "the turn already carries its closer")
+
+        let generic = try XCTUnwrap(
+            StreamingToolParser.turnClosureSuffix(
+                forRawDecodedTurn: closedTurn,
+                endTag: "<|im_end|>",
+                encode: encode
+            )
+        )
+        XCTAssertFalse(generic.isEmpty, "the stale tag cannot see this family's marker, so it appends again")
+    }
+}
+
