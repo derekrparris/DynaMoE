@@ -8092,7 +8092,7 @@ struct ContentView: View {
                     }
                 }
                 if shouldForceSynthesis {
-                    let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : ((modelConfig?.isDeepSeekV41Model == true) ? CompletionEngine.shared.promptDialect.markers.endOfSentence : "<|im_end|>")) )
+                    let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                     let synthesisDirective = """
                     \n\n<system>
@@ -8562,7 +8562,7 @@ struct ContentView: View {
                                 includeThinkSuffix: thinkingEnabled
                             )
                         }
-                        let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : ((modelConfig?.isDeepSeekV41Model == true) ? CompletionEngine.shared.promptDialect.markers.endOfSentence : ((modelConfig?.isInkling2Model == true) ? Inkling2PromptMarkers.familyDefault.contentModelEndSampling : "<|im_end|>"))))
+                        let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                         // Gemma keeps the tool call and its response in one model turn (no
                         // <turn|> between them), so the assistant text is not closed here and
                         // the response turn is appended with no separator. DeepSeek V4.1
@@ -8637,7 +8637,7 @@ struct ContentView: View {
                             )
                         }
                         if (shouldForceSynthesis || escalateToSynthesis) && !ranCompleteTool {
-                            let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : "<|im_end|>") )
+                            let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                             let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                             let toolResponseContext = toolResponses.map { AgentHarness.renderToolResultForModel($0) }.joined(separator: "\n")
                             let synthesisDirective = """
@@ -8714,7 +8714,7 @@ struct ContentView: View {
                             // once the relay turn launches.
                             let pendingRelay = await self.gatherCompletedSubagentRelayResponses(forSession: sessionId)
                             if !pendingRelay.isEmpty {
-                                let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : "<|im_end|>") )
+                                let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                                 let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                                 let relayContext = pendingRelay.joined(separator: "\n\n")
                                 let relayDirective = """
@@ -8815,7 +8815,7 @@ struct ContentView: View {
                             includeThinkSuffix: thinkingEnabled
                         )
                     }
-                    let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : "<|im_end|>") )
+                    let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                     let nextPrompt = formattedPrompt + assistantTurnText + "\n" + continuationTurn
                     let splicedTokens = self.buildSplicedContinuationTokens(
@@ -8878,7 +8878,7 @@ struct ContentView: View {
                             includeThinkSuffix: thinkingEnabled
                         )
                     }
-                    let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : "<|im_end|>") )
+                    let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                     let nextPrompt = formattedPrompt + assistantTurnText + "\n" + continuationTurn
                     let splicedTokens = self.buildSplicedContinuationTokens(
