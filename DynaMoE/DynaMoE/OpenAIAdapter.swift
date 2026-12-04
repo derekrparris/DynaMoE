@@ -664,12 +664,40 @@ nonisolated struct OpenAICompletionsRequest: Decodable {
 struct OpenAIUsage: Encodable {
     let promptTokens: Int
     let completionTokens: Int
+    /// How many of `promptTokens` this turn was served from the engine's pinned
+    /// KV prefix instead of being prefilled.
+    ///
+    /// OpenAI's own spelling on its own terms: `cached_tokens` is a SUBSET of
+    /// `prompt_tokens`, so a client that ignores the detail still bills the
+    /// whole prompt and one that reads it does not double-count. Nil rather
+    /// than 0 on a cold turn because the protocol only includes
+    /// `prompt_tokens_details` when there is something to report, and an absent
+    /// object is the shape every client of this route already parses.
+    var cachedTokens: Int?
+
     var totalTokens: Int { promptTokens + completionTokens }
 
     enum CodingKeys: String, CodingKey {
         case promptTokens = "prompt_tokens"
         case completionTokens = "completion_tokens"
         case totalTokens = "total_tokens"
+        case promptTokensDetails = "prompt_tokens_details"
+    }
+
+    /// The nested object OpenAI uses for the prompt's cache split.
+    private struct PromptTokensDetails: Encodable {
+        let cachedTokens: Int
+
+        enum CodingKeys: String, CodingKey {
+            case cachedTokens = "cached_tokens"
+        }
+    }
+
+    /// A turn that reused nothing reports only the three numbers it always has,
+    /// so a fresh conversation's body is unchanged by this field's existence.
+    private var promptTokensDetails: PromptTokensDetails? {
+        guard let cachedTokens, cachedTokens > 0 else { return nil }
+        return PromptTokensDetails(cachedTokens: cachedTokens)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -677,6 +705,7 @@ struct OpenAIUsage: Encodable {
         try container.encode(promptTokens, forKey: .promptTokens)
         try container.encode(completionTokens, forKey: .completionTokens)
         try container.encode(totalTokens, forKey: .totalTokens)
+        try container.encodeIfPresent(promptTokensDetails, forKey: .promptTokensDetails)
     }
 }
 

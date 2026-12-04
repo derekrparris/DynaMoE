@@ -616,7 +616,27 @@ public struct ModelConfig: Codable {
         return textConfig?.ropeInterleave ?? ropeInterleave ?? false
     }
 
+    /// Ling, and the Bailing lineage it descends from.
+    ///
+    /// The match is a SUBSTRING because Ling's own checkpoints spell the family
+    /// inside longer names, and that is also why Inkling 2 has to be excluded by
+    /// NAME rather than by shape: its `model_type` is `inkling2_loop`, which
+    /// contains "ling", so this predicate claimed a checkpoint with its own
+    /// renderer, its own executor and its own markers. The symptom was silent
+    /// and two-fold: `assistantTurnCloseTag` answered `<|role_end|>` for a family
+    /// that never emits it (which cost a resumed API conversation every token of
+    /// its predecessor's answer), and every family branch ordered AFTER this
+    /// predicate was unreachable for Inkling. Mutual exclusivity is the
+    /// invariant; a family whose name is a substring of another needs the
+    /// narrower identity asked first.
     public var isLingModel: Bool {
+        if Self.isInkling2Identity(
+            modelType: modelType,
+            textModelType: textConfig?.modelType,
+            architectures: architectures
+        ) {
+            return false
+        }
         let rawType = (modelType ?? "").lowercased()
         let archs = architectures?.map { $0.lowercased() } ?? []
         return rawType.contains("bailing") || rawType.contains("ling") || archs.contains(where: { $0.contains("bailing") || $0.contains("ling") })

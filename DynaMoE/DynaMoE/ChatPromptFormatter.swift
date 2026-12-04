@@ -485,7 +485,16 @@ public enum ChatPromptFormatter {
                     let text = turn.text
                     let reasoning: String?
                     let content: String
-                    if splitter.containsReasoningClose(text) {
+                    if let parts = Inkling2Prompt().splitRenderedAssistantTurn(text) {
+                        // Already a rendering of this family's assistant turn: the
+                        // server spliced in the raw generation, markers and all.
+                        // Reducing it to its parts is what makes the renderer
+                        // reproduce the pinned sequence instead of wrapping it a
+                        // second time, which is the difference between reusing a
+                        // follow-up's answer and re-prefilling it.
+                        reasoning = parts.reasoning
+                        content = parts.content
+                    } else if splitter.containsReasoningClose(text) {
                         let split = splitter.splitThinkingAndResponse(raw: text, promptRequestsThinking: true)
                         reasoning = split.think.isEmpty ? nil : split.think
                         content = split.resp
@@ -692,6 +701,16 @@ public enum ChatPromptFormatter {
         modelConfig: ModelConfig?,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
     ) -> String? {
+        // Inkling 2 closes a generated turn with its own end-sampling marker, not
+        // `<|im_end|>`. It is asked BEFORE the Ling branch even though
+        // `isLingModel` now answers false for this family: that predicate is a
+        // substring match on "ling", so the two names collide by construction and
+        // a branch ordered after it is only reachable while the exclusion holds.
+        // The splice drops the closer so the renderer can put it back, and a
+        // family whose closer is misspelled leaves the marker in the text.
+        if modelConfig?.isInkling2Model == true {
+            return Inkling2PromptMarkers.familyDefault.contentModelEndSampling
+        }
         if modelConfig?.isDeepSeekV41Model == true { return promptDialect.markers.endOfSentence }
         if modelConfig?.isLingModel == true { return lingRoleEnd }
         if modelConfig?.isSparkModel == true { return nil }
