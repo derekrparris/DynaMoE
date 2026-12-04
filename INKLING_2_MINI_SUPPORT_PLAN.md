@@ -4959,7 +4959,8 @@ patience: a switch behind an unpreemptable turn still waits 10 s, then 60 s, bef
 wait is NOT pure loss, because a turn that ends at 11 s lets the load proceed, so shortening it would trade a
 refusal for a success. `models_vision_pricing`, the 16 GB low-memory envelope, and the queue gaps slice 91 named
 (two waits at once, `cancelLiveWork()` against a queued request, `queueWaitMs` on the streaming route, a heartbeat
-with a long budget) remain.
+with a long budget) were all closed in slice 93, which found the first defect in them: `stop()` with a request
+queued (or running) answered 500 on both. `models_vision_pricing` and the 16 GB low-memory envelope remain.
 
 **Files.** `DynaMoE/DynaMoE/CompletionEngine.swift` (`PreparationMomentForTesting`, `preparationHookForTesting` and
 `hasRegisteredTurnForTesting` in the existing `#if DEBUG` block beside `installTurnForTesting`, plus the two hook
@@ -4977,6 +4978,106 @@ delta is EXACTLY the two new cases and nothing else. `ServerControllerSmokeTests
 0 failures, 2.20 s**. The suites that own the changed code, on the FINAL source (`/tmp/dd_inkling92_final`):
 `EngineTurnSlotTests` (16) plus `Inkling2PreparationWindowTests` (2) = **18 executed, 0 failures, 4.5 s**, and the
 window measurement reproduced there at **259 ms of 1,082 ms** against the first run's 233 of 1,065.
+
+### Slice 93: A server shutdown meeting a request that is queued (Phase 9 item 2)
+
+**Route.** `next_dimension` -> `stop_vs_queued` 0.7860 @ 0.7325 against `both_waits_at_once` 0.1032,
+`heartbeat_long_budget` 0.0658, `stream_queue_wait_ms` 0.0427 and `cleanup` 0.0023; `bundling` -> 0.6504 (a
+mid-band answer, decided by hand: one slice, because all four gaps live in one file, one test file and one
+fixture, and the alternative was paying a 39-minute suite run four times for four small cases);
+`defect_risk` -> **0.9841 yes**. That last answer is what made the slice worth its cost, and it paid: two of the
+four shapes were answering the wrong thing.
+
+**The four shapes, and why each needed a regime the fixture could not produce.** Slice 91 finished the queue's
+two TIMEOUT causes and named what it left. Each gap needs something the default fixture cannot build:
+
+1. **Two entries in the FIFO at once.** Every case in the file, including slice 91's request behind a real SERVER
+   turn, enqueued exactly one request. Two entries are a different shape: the second request's predecessor is a
+   turn that will never run work, and its own budget starts while the first is still waiting.
+2. **`stop()` arriving while a request is QUEUED.** `cancelLiveWork()` is documented as the one thing that
+   cancels server-owned turns and is called only on shutdown, and nothing had ever cancelled a turn that had not
+   started. That is the shape where the only thing that can answer the client is the cancellation itself.
+3. **A STREAMED turn's own `queueWaitMs`.** The three streaming writers stamp it through `streamTurn`'s
+   `onSlotOpened` rather than `perform`'s, so the field travels a different closure onto a box the body writer
+   claims later. The non-streaming arm has been asserted since slice 91; the streamed one never had been.
+4. **A budget longer than the heartbeat interval.** Every queue case anywhere used a one-second budget and the
+   ping is five seconds, so the keep-alive could not fire even once, on the only thing keeping a client or a
+   proxy from closing a socket during a wait that is measured at ~95 s for a picture's prefill.
+
+**The defect: both clients were told the server broke.** `stop()` with a real server turn running and a second
+request queued behind it measured, before this slice: the QUEUED request answered **500 with no body at all**
+(0.02 s), and the RUNNING one **500 `{"message":"Generation stream closed without a result","type":"api_error"}`**
+(0.27-0.29 s). Both are wrong, for two different reasons, and neither is what an operator stopping the server did.
+
+The queued one was an unmapped `CancellationError`: `waitForSlot` throws it, `perform` propagated it, and the
+middleware recorded whatever `recordedStatus(for:)` could find -- 500 -- while Hummingbird rendered a bare error.
+The running one is subtler and is the interesting half: cancelling the queue's task terminates `launch.stream`
+(a `makeStream` iterator ends on cancellation), so `runTurn`'s `for await` simply falls through to
+`internalError("Generation stream closed without a result")` before the engine can ever report
+`.failedTurn(cancelled)`. A turn that HAD generated tokens was reported as a broken stream.
+
+**What changed, each at the layer that knows the answer.**
+
+- `runTurn` is now a thin wrapper over `performTurn` (the queue body, unchanged) that maps a
+  `CancellationError` to `serviceUnavailable(TurnExecutionQueue.cancelledBeforeTheSlot)`. The mapping is
+  deliberately NOT inside `perform`: the queue's contract is that a cancellation stays a cancellation, and
+  `ServerQueueLogicTests` pins that on both its arms (the queued caller-cancel case and
+  `testCancelLiveWorkCancelsServerOwnedTurnsOnly`), so the sentence a CLIENT is told belongs in the route.
+- `runTurn`'s loop-end now checks `Task.isCancelled` before calling a closed stream a defect, so a cancelled
+  running turn answers `"Generation cancelled"` -- the sentence slice 87 already established for a cancelled
+  turn -- instead of a 500.
+- `streamTurn` yields a `.launchFailed` on cancellation rather than finishing silently, on both cancellation
+  points (`waitForSlot` throwing, and the claim-then-cancelled guard). A queued STREAM therefore gets an error
+  frame plus `[DONE]` and its row says `.errorFrame` instead of `.clientDisconnected` -- a disconnect that never
+  happened, on a client that was still holding an open `200`.
+
+`serviceUnavailable` is the status, deliberately: a 500 tells a client this server is broken, and 503 is what
+this server already answers for a cancelled turn, so one condition reads as one thing whichever side of the slot
+it happened on. Five new cases, and the file's header now says which regime each one needs.
+
+**Measured, same fixture, same instrument.** Stop with one running and one queued, non-streaming: **500 + 500
+`"Generation stream closed without a result"` -> 503 `"The request was cancelled before it reached the
+generation slot"` for the queued request (0.02 s) and 503 `"Generation cancelled"` for the running one
+(0.28 s)**, with both rows at 503 and only the running one billing `queueWaitMs`. Stop with a queued STREAM:
+**200 carrying an error frame and `data: [DONE]`, row `.errorFrame`** (it used to be a truncated body and
+`.clientDisconnected`). Two entries at once behind an in-app turn: **both 408 after 1.02 s**, both counted
+(depth 2), and both naming the in-app generation -- because once the first entry times out the app is what is
+still holding the slot, which is the honest answer and the reason the two messages exist. Streamed turn on an
+idle queue: `queueWaitMs` **0.2 ms of a 7,814.6 ms turn**. Heartbeat: a 7 s budget sees **exactly 1 ping** and
+still ends in `request_timeout`. The wedge test: after both 503s, `start()` on the same port answers `/health`
+and a fresh request **200 in 7.52 s**, which is what a chain element left unresolved would have prevented.
+
+**What this does not do.** It does not fix the same mislabel on a RUNNING streamed turn: cancelling its task ends
+the writer's relay with no terminal event, so that row still says `.clientDisconnected` and the client's 200
+body still stops mid-stream. The queued arm is fixed because the relay can be handed an event before it finishes;
+the running arm would need the writer to synthesize one after its `for await`, in three writer closures, and none
+of them is witnessed yet. It also does not raise the 20 ms poll cadence for a genuinely busy queue, does not
+touch the two timeout messages (both still correct and still distinguishable), and does not change
+`perform`'s contract, so `ServerQueueLogicTests`' 23 cases are untouched by design rather than by luck.
+
+**Files.** `DynaMoE/DynaMoE/ServerController.swift` (`TurnExecutionQueue.cancelledBeforeTheSlot`;
+`streamTurn`'s two cancellation points yielding `.launchFailed`; `runTurn` split into the mapping wrapper plus
+`performTurn`; the `Task.isCancelled` arm at `performTurn`'s loop end).
+`DynaMoE/DynaMoETests/Inkling2QueueWaitTests.swift` (five new cases -- `testTwoRequestsQueuedAtOnceBehindTheAppBothAnswer408`,
+`testStoppingTheServerAnswersAQueuedRequestAndLeavesTheQueueClean`,
+`testStoppingTheServerEndsAQueuedStreamWithAnErrorFrame`, `testAStreamedTurnBillsItsOwnQueueWait`,
+`testAQueuedStreamIsKeptAliveByTheQueueHeartbeat` -- plus `makeFixture(queueSeconds:)`, `ChatOutcome`,
+`StopProbe`, `stopWithAQueuedRequest`, `postChatToleratingAClosedSocket`, `waitForQueueDepth`,
+`waitForRowCount` and `waitForHealth`; the class is 10 cases now, up from 5).
+
+**Suite.** The whole target at `-O` on fresh derived data (`/tmp/dd_inkling93`), `-parallel-testing-enabled NO`,
+`ServerControllerSmokeTests` excluded and run alone: **3,071 started, 2,857 passed, 13 failed, 201 skipped,
+39m39s** (`^Test Case` counting, every started case having a terminal line -- 3,071 started, 3,071 terminal),
+with **0 `failed assertion`** and **0 `Restarting after unexpected exit`**, and the SAME thirteen failures in the
+same places (four in the legacy `DynaMoETests` class, nine in `ModelDogfoodAndPrefixCacheTests`). Against slice
+92's 3,066 / 2,852 / 13 / 201 that is 5 more started, and a name-by-name diff of the two runs' started lines shows
+the delta is EXACTLY the five new cases and nothing else. On the FINAL source (`/tmp/dd_inkling93_final`):
+`ServerControllerSmokeTests` **30 executed, 1 skipped, 0 failures, 2.28 s**; the suites that own the changed
+code, `Inkling2QueueWaitTests` (10) plus `ServerQueueLogicTests` (23), **33 executed, 0 failures, 67.8 s**; the
+three together **63 executed, 1 skipped, 0 failures**. `ServerQueueLogicTests` is the gate this change had to
+survive rather than merely pass: its two cancellation cases (a cancelled CALLER, and
+`testCancelLiveWorkCancelsServerOwnedTurnsOnly`) pin `perform`'s contract as a `CancellationError`, which is
+exactly why the 503 mapping lives in the route and not in the queue.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 

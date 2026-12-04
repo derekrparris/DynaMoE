@@ -24,6 +24,15 @@
 //  503 this path used to return immediately, and the message names which of the
 //  two things it waited on so a client debugging a 408 knows.
 //
+//  Slice 93 finished the shapes that were still unwitnessed, and each one needs
+//  a regime the default fixture cannot produce: TWO entries in the FIFO at once
+//  (every earlier case enqueued one, including the case behind a server turn),
+//  `stop()` arriving while a request is QUEUED (nothing had ever cancelled a
+//  turn that had not started), a STREAMED turn's own `queueWaitMs` (stamped
+//  through `streamTurn`'s hook rather than `perform`'s), and a budget LONGER
+//  than the queue's five-second heartbeat (a one-second budget can never see
+//  the keep-alive fire).
+//
 
 import HTTPTypes
 import Metal
@@ -55,9 +64,17 @@ final class Inkling2QueueWaitTests: XCTestCase {
     /// server on this suite's own port, with the queue budget this suite needs.
     /// `restore()` puts every default back and drops the checkpoint.
     private func makeFixture() async throws -> Inkling2ServerFixture {
+        try await makeFixture(queueSeconds: Self.queueWaitSeconds)
+    }
+
+    /// The same fixture with a budget of the caller's choosing. The one-second
+    /// default is what keeps the other cases cheap; a budget LONGER than the
+    /// queue's own five-second heartbeat interval is the only way to observe the
+    /// keep-alive at all.
+    private func makeFixture(queueSeconds: Double) async throws -> Inkling2ServerFixture {
         try await inkling2StartServerFixture(
             port: Self.port,
-            settings: [ServerController.queueTimeoutKey: Self.queueWaitSeconds]
+            settings: [ServerController.queueTimeoutKey: queueSeconds]
         )
     }
 
@@ -529,6 +546,438 @@ final class Inkling2QueueWaitTests: XCTestCase {
             throw error
         }
         await tearDownAServerTurn(fixture)
+    }
+
+    // MARK: Two requests in the queue at once
+
+    // Every case above enqueues ONE request. The queue's chain is a linked list
+    // of drains, so two entries in it at once is a different shape: the second
+    // one's predecessor is a turn that will never run any work (it times out),
+    // and its own budget starts while the first is still waiting. It is also the
+    // only shape in which the two timeout causes are BOTH present at the moment
+    // of refusal, because the app can hold the engine slot while two server
+    // requests wait in the FIFO.
+
+    /// Polls the queue's published depth until it reaches `target`.
+    private func waitForQueueDepth(_ target: Int, seconds: Double = 20) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if await ServerController.shared.pendingQueueDepth() >= target { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return false
+    }
+
+    /// Two requests queued at once behind an in-app generation: both answer
+    /// **408** with a message naming one of the two causes, neither hangs, and
+    /// the queue drains to empty with no work run.
+    ///
+    /// The interesting assertion is the pair of messages rather than one: with a
+    /// non-empty FIFO AND an in-app generation holding the slot, `SlotWaitOutcome`
+    /// can only name one of the two things a request waited on. Whichever it
+    /// names, a client must be able to tell it apart from the other, and the
+    /// depth must show both entries counted before either left.
+    func testTwoRequestsQueuedAtOnceBehindTheAppBothAnswer408() async throws {
+        let fixture = try await makeFixture()
+        let launch = try holdTheSlot(tokenizer: fixture.loaded.tokenizer)
+        do {
+            async let first = postChat(stream: false)
+            // Far enough apart that the FIFO order is not a race: the second
+            // request's predecessor is the first, and its own budget starts
+            // later, which is what makes its wait strictly longer than one gate.
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            async let second = postChat(stream: false)
+            let bothCounted = await waitForQueueDepth(2)
+            XCTAssertTrue(
+                bothCounted,
+                "both queued requests have to be counted in the queue before either leaves it"
+            )
+            let responses = try await [first, second]
+            for (index, response) in responses.enumerated() {
+                print(
+                    "🔎 [inkling2 queue] two-at-once request \(index + 1): \(response.status) after "
+                        + String(format: "%.2f s", response.seconds) + ": \(response.body)"
+                )
+                XCTAssertEqual(response.status, 408, response.body)
+                XCTAssertGreaterThanOrEqual(
+                    response.seconds, Self.queueWaitSeconds * 0.9,
+                    "each request must spend its own budget waiting"
+                )
+                let json = try XCTUnwrap(
+                    JSONSerialization.jsonObject(with: Data(response.body.utf8)) as? [String: Any]
+                )
+                let message = try XCTUnwrap((json["error"] as? [String: Any])?["message"] as? String)
+                let namesTheQueue = message.contains("generation queue")
+                let namesTheApp = message.contains("DynaMoE app")
+                XCTAssertTrue(
+                    namesTheQueue != namesTheApp,
+                    "a 408 must name exactly one of the two things it waited on: \(message)"
+                )
+            }
+
+            let depthAfter = await ServerController.shared.pendingQueueDepth()
+            XCTAssertEqual(depthAfter, 0, "both timed-out entries must have left the queue")
+
+            let rows = await fixture.logStore.fetch(limit: 50)
+            let refused = rows.filter { $0.httpStatus == 408 }
+            XCTAssertEqual(refused.count, 2, "both refused requests are logged")
+            for row in refused {
+                XCTAssertNil(row.queueWaitMs, "no turn ran, so no queue wait may be billed")
+            }
+        } catch {
+            await release(launch)
+            await fixture.restore()
+            throw error
+        }
+        await release(launch)
+        await fixture.restore()
+    }
+
+    // MARK: A server shutdown meeting a request that is queued
+
+    /// What one request saw, including a socket the server closed under it.
+    private struct ChatOutcome {
+        let status: Int?
+        let body: String
+        let seconds: Double
+        let transportError: String?
+    }
+
+    /// Sends a request and treats a closed socket as an OUTCOME rather than as a
+    /// thrown error, because a server that is shutting down is entitled to drop
+    /// the connection. What it is not entitled to do is HANG, which is what the
+    /// elapsed time is measured for.
+    private func postChatToleratingAClosedSocket(stream: Bool) async throws -> ChatOutcome {
+        let body = """
+        {"model":"any","max_tokens":8\(stream ? ",\"stream\":true" : ""),"messages":[{"role":"user","content":"The capital of France is"}]}
+        """
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(Self.port)/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(body.utf8)
+        request.timeoutInterval = 120
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return ChatOutcome(
+                status: (response as? HTTPURLResponse)?.statusCode,
+                body: String(decoding: data, as: UTF8.self),
+                seconds: CFAbsoluteTimeGetCurrent() - startedAt,
+                transportError: nil
+            )
+        } catch {
+            return ChatOutcome(
+                status: nil,
+                body: "",
+                seconds: CFAbsoluteTimeGetCurrent() - startedAt,
+                transportError: error.localizedDescription
+            )
+        }
+    }
+
+    /// Polls `/health` until the server answers again.
+    private func waitForHealth(seconds: Double = 20) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if let (_, response) = try? await URLSession.shared.data(
+                from: URL(string: "http://127.0.0.1:\(Self.port)/health")!
+            ), (response as? HTTPURLResponse)?.statusCode == 200 {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return false
+    }
+
+    /// What one `stop() with a request queued` probe observed.
+    private struct StopProbe {
+        let queued: ChatOutcome
+        let winner: ChatOutcome
+        let stopSeconds: Double
+        let depthBeforeStop: Int
+        let depthAfterStop: Int
+        let rows: [ServerRequestLog]
+    }
+
+    /// Sends a real server turn, queues a second request behind it, then stops
+    /// the server with both in flight.
+    private func stopWithAQueuedRequest(
+        stream: Bool,
+        in fixture: Inkling2ServerFixture
+    ) async throws -> StopProbe {
+        async let winner = postChatToleratingAClosedSocket(stream: false)
+        let held = await waitForTheEngineSlotToBeHeld()
+        XCTAssertTrue(held, "the server's own turn has to reach the engine slot first")
+        async let queued = postChatToleratingAClosedSocket(stream: stream)
+        let bothCounted = await waitForQueueDepth(2)
+        XCTAssertTrue(
+            bothCounted,
+            "the second request must be COUNTED behind the running winner before the server is stopped"
+        )
+        let depthBeforeStop = await ServerController.shared.pendingQueueDepth()
+
+        let stoppedAt = CFAbsoluteTimeGetCurrent()
+        await ServerController.shared.stop()
+        let stopSeconds = CFAbsoluteTimeGetCurrent() - stoppedAt
+        let queuedOutcome = try await queued
+        let winnerOutcome = try await winner
+        let depthAfterStop = await ServerController.shared.pendingQueueDepth()
+        let rows = await waitForRowCount(in: fixture.logStore, target: 2)
+        return StopProbe(
+            queued: queuedOutcome,
+            winner: winnerOutcome,
+            stopSeconds: stopSeconds,
+            depthBeforeStop: depthBeforeStop,
+            depthAfterStop: depthAfterStop,
+            rows: rows
+        )
+    }
+
+    /// Polls the store until it holds at least `target` rows, so a case can read
+    /// back several requests at once (the recorder appends off the main path).
+    private func waitForRowCount(
+        in store: ServerRequestLogStore,
+        target: Int,
+        seconds: Double = 5
+    ) async -> [ServerRequestLog] {
+        var rows: [ServerRequestLog] = []
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            rows = await store.fetch(limit: 50)
+            if rows.count >= target { return rows }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return rows
+    }
+
+    /// Stopping the server with a request QUEUED answers that request with the
+    /// status this server already uses for a cancelled turn, leaves the queue
+    /// empty, and lets a restarted server serve again.
+    ///
+    /// This is the shape `stop()` -> `cancelLiveWork()` was written for and
+    /// nothing had ever exercised, on either side of the slot. Both used to
+    /// answer the same wrong thing: the queued request a bodiless **500**, and
+    /// the running one 500 `"Generation stream closed without a result"`. Both say
+    /// this server broke, when what happened is that an operator stopped it.
+    func testStoppingTheServerAnswersAQueuedRequestAndLeavesTheQueueClean() async throws {
+        let fixture = try await makeFixture()
+        do {
+            let probe = try await stopWithAQueuedRequest(stream: false, in: fixture)
+            print(
+                "🔎 [inkling2 queue] stop() took " + String(format: "%.2f s", probe.stopSeconds)
+                    + " with depth \(probe.depthBeforeStop); the QUEUED request answered "
+                    + describe(probe.queued) + "; the RUNNING one answered " + describe(probe.winner)
+            )
+
+            // Neither hangs, and neither is reported as a defect.
+            XCTAssertLessThan(
+                probe.queued.seconds, 60,
+                "a queued request must be answered when the server stops, never left hanging"
+            )
+            XCTAssertEqual(
+                probe.queued.status, 503,
+                "a cancellation is not a server defect, so it must not answer 500: \(probe.queued.body)"
+            )
+            XCTAssertTrue(
+                probe.queued.body.contains("cancelled before it reached the generation slot"),
+                "and must say what happened rather than leave the body empty: \(probe.queued.body)"
+            )
+            XCTAssertEqual(
+                probe.winner.status, 503,
+                "a turn cancelled mid-generation must not answer 500 either: \(probe.winner.body)"
+            )
+            XCTAssertTrue(
+                probe.winner.body.contains("Generation cancelled"),
+                "the same sentence a cancelled turn has always carried: \(probe.winner.body)"
+            )
+
+            // The queue is the thing under test: a cancelled entry that never
+            // released its chain element would still read as pending here.
+            XCTAssertEqual(
+                probe.depthAfterStop, 0,
+                "a shutdown must drain the queue, not leave a cancelled entry counted forever"
+            )
+            XCTAssertEqual(probe.rows.count, 2, "both requests are logged, including the cancelled one")
+            XCTAssertTrue(
+                probe.rows.allSatisfy { $0.httpStatus == 503 },
+                "both rows carry the status the clients were told: \(probe.rows.map(\.httpStatus))"
+            )
+            XCTAssertTrue(
+                probe.rows.allSatisfy { $0.isError },
+                "a cancelled turn is still an error row, it is just not a broken one"
+            )
+            XCTAssertEqual(
+                probe.rows.filter { $0.queueWaitMs == nil }.count, 1,
+                "the queued request never claimed the slot; the running one did"
+            )
+
+            // The wedge test: a restarted server must serve.
+            ServerController.shared.start()
+            let healthy = await waitForHealth()
+            XCTAssertTrue(healthy, "the server must come back up on the same port after a shutdown")
+            let afterRestart = try await postChat(stream: false)
+            print(
+                "🔎 [inkling2 queue] after restart: \(afterRestart.status) in "
+                    + String(format: "%.2f s", afterRestart.seconds)
+            )
+            XCTAssertEqual(
+                afterRestart.status, 200,
+                "a queue stranded by the cancelled entry would never serve again: \(afterRestart.body)"
+            )
+            let finalDepth = await ServerController.shared.pendingQueueDepth()
+            XCTAssertEqual(finalDepth, 0, "the restarted server drains its queue")
+        } catch {
+            await tearDownAServerTurn(fixture)
+            throw error
+        }
+        await tearDownAServerTurn(fixture)
+    }
+
+    /// The streaming half: the same shutdown on a route that committed to
+    /// `200 text/event-stream` before the turn was queued, so the cancellation
+    /// can only travel as an error frame.
+    ///
+    /// It used to travel as nothing at all. The relay simply ended, the writer
+    /// recorded `.clientDisconnected` (a disconnect that never happened), and the
+    /// client held an open 200 whose body stopped mid-stream with no terminator,
+    /// which is the one failure a client cannot tell from a hung server.
+    func testStoppingTheServerEndsAQueuedStreamWithAnErrorFrame() async throws {
+        let fixture = try await makeFixture()
+        do {
+            let probe = try await stopWithAQueuedRequest(stream: true, in: fixture)
+            print("🔎 [inkling2 queue] stop() with a QUEUED stream answered " + describe(probe.queued))
+            XCTAssertEqual(
+                probe.queued.status, 200,
+                "the stream route commits to 200 before the turn is queued"
+            )
+            XCTAssertTrue(
+                probe.queued.body.contains("\"type\":\"overloaded_error\""),
+                "a cancelled queued stream must carry an error frame: \(probe.queued.body)"
+            )
+            XCTAssertTrue(
+                probe.queued.body.contains("[DONE]"),
+                "and must still terminate the stream: \(probe.queued.body)"
+            )
+            XCTAssertFalse(
+                probe.queued.body.contains("chat.completion.chunk"),
+                "it never got the slot, so it emitted no choice frames: \(probe.queued.body)"
+            )
+            XCTAssertEqual(probe.depthAfterStop, 0, "the cancelled entry must leave the queue")
+
+            let streamed = probe.rows.filter { $0.wasStreaming }
+            XCTAssertEqual(streamed.count, 1, "the queued stream is logged")
+            let logged = try XCTUnwrap(streamed.first)
+            XCTAssertEqual(
+                logged.streamTermination, .errorFrame,
+                "a server-cancelled stream is an error frame, not a client disconnect"
+            )
+            XCTAssertNil(logged.queueWaitMs, "no turn ran, so no queue wait may be billed")
+        } catch {
+            await tearDownAServerTurn(fixture)
+            throw error
+        }
+        await tearDownAServerTurn(fixture)
+    }
+
+    private func describe(_ outcome: ChatOutcome) -> String {
+        let status = outcome.status.map(String.init) ?? "no status"
+        let failure = outcome.transportError.map { " (\($0))" } ?? ""
+        let body = outcome.body.isEmpty ? "" : " \(outcome.body)"
+        return "\(status)\(failure) after " + String(format: "%.2f s", outcome.seconds) + body
+    }
+
+    // MARK: The queue wait a STREAMED turn bills
+
+    /// A streamed turn that reaches the slot stamps its own `queueWaitMs`.
+    ///
+    /// The three streaming writers pass `onSlotOpened` to `streamTurn` instead
+    /// of `perform`, so the stamp travels a different closure and lands on a box
+    /// the body writer claims later. The chat route's non-streaming arm has been
+    /// asserted since slice 91; this one had never been observed, so the field
+    /// could read nil on every streamed row in the app and nothing would notice.
+    func testAStreamedTurnBillsItsOwnQueueWait() async throws {
+        let fixture = try await makeFixture()
+        do {
+            let response = try await postChat(stream: true)
+            print(
+                "🔎 [inkling2 queue] streamed turn on an idle queue: \(response.status) in "
+                    + String(format: "%.2f s", response.seconds)
+            )
+            XCTAssertEqual(response.status, 200, response.body)
+            XCTAssertTrue(response.body.contains("[DONE]"), "the stream must terminate")
+            XCTAssertTrue(response.body.contains("chat.completion.chunk"), response.body)
+
+            let row = try await waitForRow(in: fixture.logStore) { $0.wasStreaming }
+            let logged = try XCTUnwrap(row, "a streamed turn is logged")
+            XCTAssertEqual(logged.streamTermination, .completed)
+            let queueMs = try XCTUnwrap(
+                logged.queueWaitMs,
+                "a streamed turn that reached the slot has a queue wait, however small"
+            )
+            print(
+                "🔎 [inkling2 queue] streamed row: queue wait "
+                    + String(format: "%.1f ms", queueMs) + " of "
+                    + String(format: "%.1f ms", logged.durationMs)
+            )
+            XCTAssertLessThan(
+                queueMs, logged.durationMs,
+                "queue wait is the wait FOR the slot, not the turn that ran on it"
+            )
+        } catch {
+            await tearDownAServerTurn(fixture)
+            throw error
+        }
+        await tearDownAServerTurn(fixture)
+    }
+
+    // MARK: The keep-alive a queued stream depends on
+
+    /// Every queue case in this file (and in slice 88's and 91's) used a
+    /// one-second budget, which is SHORTER than the queue's five-second ping
+    /// interval, so the heartbeat had never been observed to fire even once. It
+    /// is the only thing keeping a client or an intermediate proxy from closing
+    /// the socket during a long wait (a picture's prefill is measured at ~95 s).
+    ///
+    /// The budget here is deliberately longer than the interval: the request
+    /// must see at least one ping, and must still end in the timeout it promised
+    /// rather than in silence.
+    func testAQueuedStreamIsKeptAliveByTheQueueHeartbeat() async throws {
+        let budget = 7.0
+        let fixture = try await makeFixture(queueSeconds: budget)
+        let launch = try holdTheSlot(tokenizer: fixture.loaded.tokenizer)
+        do {
+            let response = try await postChat(stream: true)
+            let pings = response.body.components(separatedBy: ":ping\n\n").count - 1
+            print(
+                "🔎 [inkling2 queue] a stream queued for "
+                    + String(format: "%.2f s", response.seconds) + " saw \(pings) heartbeat(s)"
+            )
+            XCTAssertEqual(response.status, 200, "the stream route commits to 200 before queueing")
+            XCTAssertGreaterThanOrEqual(
+                response.seconds, budget * 0.9,
+                "the request must have waited out the LONGER budget, or the heartbeat was never due"
+            )
+            XCTAssertGreaterThanOrEqual(
+                pings, 1,
+                "a wait longer than the ping interval must carry at least one keep-alive frame"
+            )
+            XCTAssertTrue(
+                response.body.contains("\"type\":\"request_timeout\""),
+                "and must still end in the timeout it promised: \(response.body)"
+            )
+            XCTAssertTrue(response.body.contains("[DONE]"), "the stream must terminate")
+
+            let row = try await waitForRow(in: fixture.logStore) { $0.wasStreaming }
+            let logged = try XCTUnwrap(row)
+            XCTAssertEqual(logged.streamTermination, .errorFrame)
+            XCTAssertNil(logged.queueWaitMs, "no turn ran, so no queue wait may be billed")
+        } catch {
+            await release(launch)
+            await fixture.restore()
+            throw error
+        }
+        await release(launch)
+        await fixture.restore()
     }
 
     /// The store appends on a background queue, so a row assertion polls.
