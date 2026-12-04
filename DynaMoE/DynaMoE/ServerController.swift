@@ -90,6 +90,17 @@ actor TurnExecutionQueue {
         max(0, enqueuedOperations - completedOperations)
     }
 
+    /// What a request is told when its turn was cancelled before it ran.
+    ///
+    /// The queue cannot tell an operator's shutdown from a caller that went
+    /// away, and both mean the same thing to whoever is still reading: no token
+    /// was generated and nothing is broken. It is deliberately NOT a 500, which
+    /// is what an unmapped `CancellationError` used to produce, and it is the
+    /// same status a cancelled RUNNING turn answers, so one condition reads as
+    /// one thing whichever side of the slot it happened on.
+    nonisolated static let cancelledBeforeTheSlot =
+        "The request was cancelled before it reached the generation slot"
+
     /// Cancels every live server-owned turn (queued or running). Called on
     /// server shutdown only.
     func cancelLiveWork() {
@@ -270,12 +281,26 @@ actor TurnExecutionQueue {
                     return
                 }
             } catch {
-                // waitForSlot throws only on cancellation.
+                // `waitForSlot` throws only on cancellation. The stream route has
+                // already committed to `200 text/event-stream`, so the refusal can
+                // only travel as an error frame -- the same shape both timeout
+                // paths above use -- rather than as the silent truncation this
+                // used to be, which the writer recorded as a client disconnect
+                // that never happened.
+                continuation.yield(.launchFailed(
+                    ServerAPIError.serviceUnavailable(Self.cancelledBeforeTheSlot)
+                ))
                 continuation.finish()
                 return
             }
             heldClaim = claim
             guard !Task.isCancelled else {
+                // Same condition, one step later: the claim is in hand, and the
+                // `defer` gives it back, but the work was cancelled before it
+                // could start.
+                continuation.yield(.launchFailed(
+                    ServerAPIError.serviceUnavailable(Self.cancelledBeforeTheSlot)
+                ))
                 continuation.finish()
                 return
             }
@@ -2285,7 +2310,33 @@ final class ServerController: ObservableObject {
     /// Runs a planned turn through the FIFO queue to completion. Shared by
     /// both adapters' non-streaming paths. The slot-open signal stamps the
     /// box's queue wait so it can be split from generation time.
-    nonisolated private static func runTurn(plan: TurnPlan, queue: TurnExecutionQueue, logBox: ServerRequestLogBox?) async throws -> TurnResult {
+    ///
+    /// A turn the queue cancels before it runs answers **503**, not a 500. The
+    /// queue's own contract is that a cancellation stays a `CancellationError`
+    /// (`ServerQueueLogicTests` pins that on both of its arms), so the sentence a
+    /// CLIENT is told belongs here, where the protocol is known: unmapped, the
+    /// cancellation reached the wire as a bodiless 500 on a request that never
+    /// generated a token, which tells a client this server is broken rather than
+    /// that an operator stopped it.
+    nonisolated private static func runTurn(
+        plan: TurnPlan,
+        queue: TurnExecutionQueue,
+        logBox: ServerRequestLogBox?
+    ) async throws -> TurnResult {
+        do {
+            return try await performTurn(plan: plan, queue: queue, logBox: logBox)
+        } catch is CancellationError {
+            throw ServerAPIError.serviceUnavailable(TurnExecutionQueue.cancelledBeforeTheSlot)
+        }
+    }
+
+    /// The queue body `runTurn` wraps. It is unchanged by the cancellation
+    /// mapping above, so a turn's OWN failures keep the answers they always had.
+    nonisolated private static func performTurn(
+        plan: TurnPlan,
+        queue: TurnExecutionQueue,
+        logBox: ServerRequestLogBox?
+    ) async throws -> TurnResult {
         try await queue.perform({ claim in
             try await withTurnToolMask(plan.maskSchemas) {
                 let launch: CompletionLaunch
@@ -2317,6 +2368,15 @@ final class ServerController: ObservableObject {
                         case .started, .priming, .prefillProgress, .frame:
                             continue
                         }
+                    }
+                    // A cancelled request stops its turn, and cancelling the task
+                    // terminates `launch.stream` before the engine can report
+                    // `.failedTurn(cancelled)`: the loop above simply ends. That is
+                    // a cancellation, not a broken stream, and it used to reach the
+                    // wire as a 500 naming a defect that did not happen -- on a turn
+                    // that had already generated tokens.
+                    if Task.isCancelled {
+                        throw ServerAPIError.serviceUnavailable("Generation cancelled")
                     }
                     throw ServerAPIError.internalError("Generation stream closed without a result")
                 } onCancel: {
