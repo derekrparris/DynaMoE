@@ -5351,6 +5351,79 @@ failure, because the retired case flipped from red to green in place. `ServerCon
 isolation: **30 executed, 0 failures**.
 
 
+### Slice 98: Four red cases pinned a system prompt that had been rewritten under them (Phase 9 item 2)
+
+**Route.** `next_slice` -> `prompt_content_family` **0.9683 @ 0.9578** against `dead_predicate_sweep` 0.0241,
+`scraper_cases` 0.0066 and `datetime_assertion_only` 0.0010, with `is_coverage_defect` **0.9996 yes**. The four
+cases were taken together rather than one at a time because they turned out to have one root cause. A second
+route fixed the shape of the repair: `design` -> `extract_single_source` **0.9981 @ 0.9972**, `retired_intents`
+-> `drop_with_record` **0.8164 @ 0.7246** over `assert_tool_schema_instead` 0.1797, and `tools_assertion` ->
+`derive_from_core_set` **0.9968 @ 0.9952**.
+
+**The defect.** Four failing cases (`testAgentHarnessWebResearchPromptGuardrails`,
+`testAgentHarnessTemporalGroundingAndVendorDomainValidation`,
+`testAgentHarnessStructuredSectionsAndReleaseCyclePromptGuardrails`,
+`testAgentHarnessBuildSystemPromptIncludesDateTime`) put 18 failed assertions on
+`AgentHarness.buildSystemPrompt`, which is live production code with many callers. All four went red for one
+reason: commit `d69dc7d` ("harness updates") consolidated the prompt's web-research grounding guidance from
+thirteen rules into six, and every heading the tests pinned was deleted with them. `grep` across production
+finds **0 of the 19 asserted headings**. The rules that replaced them had **zero test coverage**: no test
+named "Web Research Grounding Rules", none asserted the live sentences, so the only witnesses to that surface
+were pinned to wording that no longer existed.
+
+**The duplication behind the drift.** The six-rule block is not in one place. It appears **five times**, once per
+prompt family branch: four copies are byte-identical (Ling, Gemma 4, DeepSeek V4.1, generic) and the Inkling 2
+copy is three of the same six rules verbatim (rules 1, 2 and 4). That is why nobody noticed the tests had
+drifted: the guidance text lived inside a 200-line multi-line string literal in five branches, and no test could
+say which copy was the promise.
+
+**What shipped.** `AgentHarness.WebResearchRule` names the six rules and owns their text,
+`AgentHarness.inkling2GroundingRules` names the three Inkling 2 carries, and
+`AgentHarness.webResearchGroundingRules(_:)` composes the block. All five branches now interpolate it, so the
+prompt text has one home and a rule is added, removed or reworded once.
+
+**The move was proved to be a pure move.** `buildSystemPrompt` is deterministic given its arguments, so a
+temporary case dumped all five families' prompts, the production change was stashed, the build was retaken and
+the same case dumped again, and `diff -r` over the two directories is **clean for all five families**, byte for
+byte. The temporary case was deleted before committing. Two em dashes survive in rules 3 and 6 because they are
+relocated pre-existing prompt copy, not new prose: rewording them would have made the byte comparison prove
+nothing.
+
+**The tests are now derived rather than transcribed.** `testAgentHarnessWebResearchPromptGuardrails` walks the
+five families and requires each to carry the block and each rule it names, so a branch that stops interpolating,
+or a family that loses a rule, fails. `testEveryGroundingRuleNamesTheConceptItPromises` is new and holds a
+per-rule concept table plus a completeness assertion, so a rule cannot keep its place while losing its subject.
+`testAgentHarnessStructuredSectionsAndReleaseCyclePromptGuardrails` became a **13-row carrier table**: eleven
+retired intents each pinned to the live text that now carries them, plus two enumerated retirements with their
+reasons (Neutral Queries First, and Natural Linear Fetching, whose behaviour survives in `WebFetchTool`'s own
+`query` parameter description), and a count assertion that the table covers all thirteen so nothing can be
+dropped quietly. `testAgentHarnessTemporalGroundingAndVendorDomainValidation` keeps its
+`isOfficialVendorDomain` half untouched and pins the two live rules that carry its three retired headings.
+
+**The datetime case was wrong in both directions.** `XCTAssertTrue(prompt.contains("grep_search"))` named a tool
+that is deliberately not core, and `XCTAssertFalse(prompt.contains("web_search"))` could never pass: `web_search`
+is named by the grounding rules and by the date-time block, in prose, which is not the same as being offered a
+schema. Both are replaced by a derivation from production. The `<tools>` block is sliced out of the prompt, every
+core tool that is actually loaded must be offered there, and every tool in `allToolDefinitions` that is not
+offered must not be. The first attempt at that half still failed, and the reason is worth keeping: it named two
+tools by hand, and an earlier case in the same process had legitimately left `web_search` loaded, so the
+assertion was order-dependent. The derived form asks the question the invariant actually states, which is
+"unloaded means unoffered", whatever the shared harness did first.
+
+**Suite.** First broad run: **3,086 started, 2,876 passed, 9 failed, 201 skipped**, 0 restarts, with the datetime
+case still red on that order dependency. After the derivation: **3,086 started, 2,877 passed, 8 failed, 201
+skipped**, 0 restarts, and a filtered `started`-line diff against slice 97 proves the delta is exactly the one new
+case with nothing removed. `ServerControllerSmokeTests` in isolation: **30 executed, 0 failures** (one skipped).
+
+**What this does not do.** Known failures go **12 -> 8**. The eight left are the three scraper cases, the bare
+`$price.display.smart` rule, the press-release notice fixture, the two agent-core cases and the Qwen all-zeros
+diagnostic, all exactly where slice 97 left them. Nothing here touches the model's behaviour: the prompt is
+byte-identical.
+
+**Files.** `AgentHarness.swift` (+96/-53 across the enum, the two statics and five call sites),
+`DynaMoETests.swift` (+155/-53 across four repaired cases and one new case).
+
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**

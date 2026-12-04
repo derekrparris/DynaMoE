@@ -13051,9 +13051,42 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         XCTAssertTrue(prompt.contains("September 7, 2026"))
         XCTAssertTrue(prompt.contains("Current Year: 2026"))
         XCTAssertTrue(prompt.contains("# Tools"))
-        XCTAssertTrue(prompt.contains("grep_search"))
-        XCTAssertTrue(prompt.contains("tools_discover"))
-        XCTAssertFalse(prompt.contains("web_search"), "Unloaded tools must not be advertised in the initial system prompt")
+
+        // "Advertised" means a schema inside the tools block, which is what
+        // progressive disclosure promises: the core tools are offered and every
+        // other installed tool is only named by the discover/load instructions.
+        // The two hand-named assertions this replaces were both wrong about
+        // that: `grep_search` is not core (it is discovered), and `web_search`
+        // does appear in the prompt, in the grounding rules and the date-time
+        // block, as prose that names a tool rather than offering it.
+        guard let toolsStart = prompt.range(of: "<tools>"),
+              let toolsEnd = prompt.range(of: "</tools>", range: toolsStart.upperBound..<prompt.endIndex) else {
+            XCTFail("The system prompt must carry a <tools> block")
+            return
+        }
+        let toolsSection = String(prompt[toolsStart.upperBound..<toolsEnd.lowerBound])
+        let offered = AgentHarness.shared.availableToolDefinitions(mode: .code).map { $0.function.name }
+        XCTAssertGreaterThanOrEqual(offered.count, 2, "The core tools must actually be offered, or the loop below proves nothing")
+        for name in AgentHarness.coreLoadedToolNames where offered.contains(name) {
+            XCTAssertTrue(
+                toolsSection.contains("\"name\":\"\(name)\""),
+                "\(name) is core and loaded, so its schema must be offered in the tools block"
+            )
+        }
+        // The unloaded half is derived from the live catalog rather than naming
+        // two tools by hand, because a schema is only forbidden while the tool
+        // is unloaded: the shared harness means an earlier case in the same
+        // process can legitimately leave a tool loaded, and a hardcoded name
+        // then fails for a reason that has nothing to do with this code.
+        let catalog = AgentHarness.shared.allToolDefinitions.map { $0.function.name }
+        let unloaded = catalog.filter { !offered.contains($0) }
+        XCTAssertFalse(unloaded.isEmpty, "This build has discoverable tools, or the check below is vacuous")
+        for name in unloaded {
+            XCTAssertFalse(
+                toolsSection.contains("\"name\":\"\(name)\""),
+                "\(name) is not loaded, so its schema must not be offered in the tools block"
+            )
+        }
         XCTAssertTrue(prompt.contains("<tool_call>"))
         XCTAssertTrue(prompt.contains("You are an expert engineer."))
     }
@@ -13220,17 +13253,59 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
     }
 
     func testAgentHarnessWebResearchPromptGuardrails() {
-        let systemPrompt = AgentHarness.shared.buildSystemPrompt(
-            baseSystem: "Expert assistant.",
-            currentDate: Date()
-        )
+        // The block is composed from `AgentHarness.WebResearchRule` instead of
+        // being retyped per branch, so this walks the five families rather than
+        // pinning one prompt's prose. It fails if a branch stops interpolating
+        // the block, if a family loses a rule it names, or if a rule is added to
+        // the enum and never reaches a prompt.
+        let date = Date()
+        let families: [(name: String, prompt: String, rules: [AgentHarness.WebResearchRule])] = [
+            ("generic", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date), AgentHarness.WebResearchRule.allCases),
+            ("Ling", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date, isLingModel: true), AgentHarness.WebResearchRule.allCases),
+            ("Gemma 4", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date, isGemma4Model: true), AgentHarness.WebResearchRule.allCases),
+            ("DeepSeek V4.1", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date, isDeepSeekV41Model: true), AgentHarness.WebResearchRule.allCases),
+            ("Inkling 2", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date, isInkling2Model: true), AgentHarness.inkling2GroundingRules)
+        ]
 
-        XCTAssertTrue(systemPrompt.contains("Web Research & Grounding Guidelines"), "Must include research and grounding guidelines")
-        XCTAssertTrue(systemPrompt.contains("Neutral Queries First"), "Must instruct agent to use neutral queries")
-        XCTAssertTrue(systemPrompt.contains("Strict URL Grounding"), "Must instruct agent to strictly ground URLs from web_search")
-        XCTAssertTrue(systemPrompt.contains("Official vs. Speculative Rumors"), "Must instruct agent to differentiate shipping hardware from rumors")
-        XCTAssertTrue(systemPrompt.contains("Natural Linear Fetching"), "Must instruct agent to use natural linear fetching")
-        XCTAssertTrue(systemPrompt.contains("Multi-Category Technical Specifications"), "Must instruct agent on multi-category spec sheets")
+        for family in families {
+            XCTAssertTrue(
+                family.prompt.contains(AgentHarness.webResearchGroundingRules(family.rules)),
+                "\(family.name) must carry the grounding block for the rules it names"
+            )
+            for rule in family.rules {
+                XCTAssertTrue(family.prompt.contains(rule.text), "\(family.name) must carry the rule \(rule)")
+            }
+        }
+
+        XCTAssertEqual(AgentHarness.inkling2GroundingRules.count, 3, "Inkling 2 carries three of the six rules")
+        XCTAssertTrue(AgentHarness.WebResearchRule.allCases.count > AgentHarness.inkling2GroundingRules.count)
+    }
+
+    func testEveryGroundingRuleNamesTheConceptItPromises() {
+        // A rule that keeps its place but loses its subject is the failure this
+        // guards. The block was consolidated once already (thirteen rules to
+        // six), and the drift that followed was invisible because nothing
+        // checked that a rule still said the thing its name promises.
+        let required: [AgentHarness.WebResearchRule: [String]] = [
+            .liveDataSupersedesFrozenMemory: ["supersedes frozen pre-training memory", "hallucinated"],
+            .officialVendorDomainsAreGroundTruth: ["authentic ground truth"],
+            .realNamesAndPricesAreGenuine: ["Real executive names", "lease prices"],
+            .noInventedURLsOrGenerations: ["NEVER invent URLs", "web_search"],
+            .officialHardwareVersusRumors: ["speculative rumors"],
+            .verifiedResultsNeedNoResearchLoop: ["is_official_domain", "ground_truth_notice"]
+        ]
+        XCTAssertEqual(
+            required.count,
+            AgentHarness.WebResearchRule.allCases.count,
+            "Every rule needs a concept check, or one can be gutted without a failure"
+        )
+        for rule in AgentHarness.WebResearchRule.allCases {
+            let phrases = required[rule] ?? []
+            XCTAssertFalse(phrases.isEmpty, "\(rule) has no concept check")
+            for phrase in phrases {
+                XCTAssertTrue(rule.text.contains(phrase), "\(rule) must still say \"\(phrase)\"")
+            }
+        }
     }
 
     func testWebFetchPreservesStrictSequentialOrder() {
@@ -13310,9 +13385,20 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         XCTAssertFalse(AgentHarness.isOfficialVendorDomain("randomtechblog.xyz"))
 
         let prompt = AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: Date())
-        XCTAssertTrue(prompt.contains("Temporal Grounding & Live Reality"), "Must include temporal grounding guidelines")
-        XCTAssertTrue(prompt.contains("Authoritative Official Domain Reality"), "Must instruct agent to trust official vendor domains as ground truth")
-        XCTAssertTrue(prompt.contains("Never Reject Live Data"), "Must explicitly tell agent not to reject newer hardware models or names as hallucinations")
+        // The three headings this case used to pin ('Temporal Grounding & Live
+        // Reality', 'Authoritative Official Domain Reality', 'Never Reject Live
+        // Data') were consolidated into the grounding rules below, which are
+        // composed rather than retyped. What the vendor-domain half of the case
+        // promises is what the prompt has to say about official domains and
+        // about live data superseding pre-training memory.
+        XCTAssertTrue(
+            prompt.contains(AgentHarness.WebResearchRule.officialVendorDomainsAreGroundTruth.text),
+            "Must instruct agent to trust official vendor domains as ground truth"
+        )
+        XCTAssertTrue(
+            prompt.contains(AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            "Must explicitly tell agent not to reject newer hardware models or names as hallucinations"
+        )
     }
 
     func testWebFetchStructuredSectionsAndAriaGridExtraction() {
@@ -13394,11 +13480,50 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
 
     func testAgentHarnessStructuredSectionsAndReleaseCyclePromptGuardrails() {
         let prompt = AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: Date())
-        XCTAssertTrue(prompt.contains("Structured Tool Responses"), "Must include structured tool responses in prompt")
-        XCTAssertTrue(prompt.contains("Hardware Model Numbering & Non-Linear Release Cycles"), "Must include release cycle guidance")
-        XCTAssertTrue(prompt.contains("Workstation Engineering Ratings"), "Must include workstation engineering ratings guidance")
-        XCTAssertTrue(prompt.contains("Real Executive Names & Official Quotes"), "Must include executive names guidance")
-        XCTAssertTrue(prompt.contains("Relative Benchmark Multipliers & Monthly Lease Pricing"), "Must include lease and benchmark guidance")
+
+        // Every heading this case used to pin was deleted when the prompt's
+        // thirteen grounding rules were consolidated into six (`d69dc7d`,
+        // "harness updates"). Most of the intents survived inside the surviving
+        // rules, so pinning the heading again would be wrong twice over: the
+        // heading is gone and it was never the thing that mattered. What is
+        // pinned instead is the CARRIER of each retired intent, plus an explicit
+        // list of the ones that really did leave, so nothing disappears quietly.
+        let carriers: [(retired: String, live: String)] = [
+            ("Structured Tool Responses", "# Tool Result Format & Reading Guidance"),
+            ("Temporal Grounding & Live Reality", AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            ("Authoritative Official Domain Reality", AgentHarness.WebResearchRule.officialVendorDomainsAreGroundTruth.text),
+            ("Real Executive Names & Official Quotes", AgentHarness.WebResearchRule.realNamesAndPricesAreGenuine.text),
+            ("Relative Benchmark Multipliers & Monthly Lease Pricing", AgentHarness.WebResearchRule.realNamesAndPricesAreGenuine.text),
+            ("Hardware Model Numbering & Non-Linear Release Cycles", AgentHarness.WebResearchRule.noInventedURLsOrGenerations.text),
+            ("Workstation Engineering Ratings", AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            ("Never Reject Live Data", AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            ("Press Releases & Marketing Phrasing", AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            ("Strict URL Grounding", AgentHarness.WebResearchRule.noInventedURLsOrGenerations.text),
+            ("Official vs. Speculative Rumors", AgentHarness.WebResearchRule.officialHardwareVersusRumors.text)
+        ]
+
+        // Retired with no prompt-level carrier, and why. Enumerated rather than
+        // omitted so the count below can prove the table covers all thirteen.
+        let retiredWithoutCarrier: [(rule: String, why: String)] = [
+            (
+                "Neutral Queries First",
+                "Search-strategy advice about how to phrase a query; nothing in the toolchain enforces a phrasing, so the rule left with the consolidation."
+            ),
+            (
+                "Natural Linear Fetching",
+                "The behaviour survives and is now documented where it belongs: WebFetchTool's own `query` parameter description tells the model to omit it for the full document in reading order."
+            )
+        ]
+
+        XCTAssertEqual(
+            carriers.count + retiredWithoutCarrier.count,
+            13,
+            "The table must account for every rule the consolidation touched, or a retired intent is silently unaccounted for"
+        )
+
+        for carrier in carriers {
+            XCTAssertTrue(prompt.contains(carrier.live), "\(carrier.retired) lost its carrier in the system prompt")
+        }
     }
 
     func testPressReleaseNoiseStrippingAndGroundTruthNotices() {
