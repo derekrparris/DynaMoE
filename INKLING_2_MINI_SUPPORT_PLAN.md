@@ -5238,6 +5238,60 @@ new cases are the per-family table, a guard that no family which owns a closer i
 the spliced closure, and the "already closed" recognition.
 
 
+### Slice 96: The test server ports were a hand-kept registry with three silent collisions (Phase 9 item 2)
+
+**Route.** `next_slice` -> `cleanup_debt` **0.7967 @ 0.7458**, a clear lead over the 16 GB envelope at
+0.1296 and the completions streaming witness at 0.0658, with `dspark_worth_retesting` answering **0.0057**.
+That last number is the record of a question worth answering once and then quoting: DSpark's bar was measured
+at 45-46% acceptance at verify widths 2-3 with a drafter that costs NOTHING (`Benchmarks/PERF_FINDINGS.md`,
+"DSV4.1 #68"), the checkpoint's own drafter accepts 50-55% at width 2 and 31% at width 5, and the bar rises
+to 82% once the drafter's measured 56-90 ms is charged against it. Break-even at width 2 needs a drafter under
+14 ms, against a best fully-resident projection of 25-30 ms. Every slice since has made the walk FASTER, which
+raises the bar rather than lowering it, so a re-test would reproduce the loss rather than discover anything.
+
+**The defect.** The ports the app-hosted suites bind lived in a doc comment on `inkling2StartServerFixture`,
+and a comment cannot be checked, so it had drifted four ways. Three numbers were held by two suites each:
+
+| Port | Inkling suite | Published-turn case |
+|---|---|---|
+| 8795 | `Inkling2VisionTests.testAnAPIRequestWithAnImageAnswersOnThePublishedCheckpoint` | `testTheServerAdvertisesWhatTheLoadedCheckpointCanDo` |
+| 8796 | `Inkling2DeviceKernelTests.testBothProtocolsAnswerTextTurnsOverTheLocalServer` | `testTheModelsRouteAnswersEachClientInItsOwnShape` |
+| 8798 | `Inkling2DogfoodTests.testThePromptCeilingRefusesWithTheContextLengthCodeOnBothProtocols` | `testTheStreamedUsageTailIsOptIn` |
+
+and one file had two of its own cases on 8793. The failure mode is the quiet one, and the doc comment said so
+in its own words: a bind that fails becomes an `XCTSkip` on `/health` rather than a failure, so a collision
+does not turn the run red, it makes a suite's server cases stop running. The comment also claimed "a new
+caller takes 8788 upward" while 8788 already belonged to the resumed-session suite. The published-turn suite's
+own cases were the cheapest and most valuable ones to lose: slice 81 measured its capability check at **1.716 s**
+and said a capability check costs nothing and belongs in the suite.
+
+**What changed.** `TestServerPort` is now the registry, one named constant per case, allocated in a contiguous
+block per suite (Inkling 8788-8798, DeepSeek V4.1 8810-8821), and all eighteen `let port = <number>` sites read
+from it. `TestServerPortTests` pins what a comment could not: no two entries are equal, the app's own 8787 is
+never claimed, and every entry is inside the block. The three suites that configured an app-order engine for
+themselves now collapse onto the shared loader: `Inkling2VisionTests.configureAppOrderEngine` was a second copy
+of `inkling2ConfigureAppOrderEngine` (including a dead `var buffers` line), and its `snapshot()` was a second
+copy of `inkling2SnapshotDirectory`, same path and same skip message. Two stale doc comments that restated the
+old registry were replaced rather than left to drift again.
+
+**What this does not do, on purpose.** It does not rewrite the thirteen pre-existing failures. Seven of them
+were judged safe to rewrite by an earlier slice's `stale_is_safe` reading, and that slice declined for a reason
+that still holds: rewriting an assertion to match behaviour is a decision that belongs with the subsystem's
+owner and needs the replacement's own coverage read first. One of the seven must NOT be rewritten at all,
+`testTruncatedAndMalformedToolCallRecovery`, because the note on it says the rule and the assertion disagree
+and that case is the only witness, so it is a candidate defect rather than stale coverage. The three
+unclassified scraper cases and the Qwen diagnostic stay red for the same reason they were left.
+
+**Files.** New `TestServerPorts.swift` and `TestServerPortTests.swift`; eight test files migrated
+(`DeepSeekV41PublishedTurnTests`, `Inkling2DeviceKernelTests`, `Inkling2DogfoodTests`, `Inkling2QueueWaitTests`,
+`Inkling2ReplyTests`, `Inkling2ResumedSessionTests`, `Inkling2VisionTests`, `Inkling2TestSupport`).
+
+**Suite.** `TestServerPortTests` + `Inkling2QueueWaitTests` + `ServerQueueLogicTests`: **40 executed, 0
+failures**, so a migrated suite binds its table port and its server cases still answer. The collapsed vision
+helper is exercised by `Inkling2VisionTests.testTheEngineInstallsTheMetalVisitRunner` against the real
+checkpoint, which passed.
+
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**

@@ -1,0 +1,75 @@
+//
+//  TestServerPorts.swift
+//  DynaMoE
+//
+//  Every port an app-hosted suite binds, in one table.
+//
+//  A suite needs a port of its own because a second `start()` cannot bind one
+//  that is already listening, and a failed bind turns into an `XCTSkip` on
+//  `/health` rather than a failure. That is the dangerous shape: the coverage
+//  disappears while the run still reads green. The registry used to live in a
+//  doc comment on `inkling2StartServerFixture`, and it had already drifted three
+//  times, with 8795, 8796 and 8798 each held by both an Inkling suite and the
+//  published-turn suite. A comment cannot be checked, so it was replaced by this
+//  table and `TestServerPortTests`, which asserts no two entries are equal.
+//
+//  Allocation is by contiguous block per suite, so a reader can tell at a glance
+//  whether a number is free. The app's own default, 8787, is deliberately absent:
+//  it belongs to the operator, and `ServerControllerSmokeTests` saves and
+//  restores whatever is configured there.
+//
+
+import Foundation
+
+enum TestServerPort {
+
+    // MARK: - Inkling 2 (8788 - 8798)
+
+    static let inkling2ResumedSession = 8788
+    static let inkling2Reply = 8789
+    static let inkling2Vision = 8795
+    static let inkling2DeviceKernel = 8796
+    static let inkling2QueueWait = 8797
+    static let inkling2Dogfood = 8798
+
+    // MARK: - DeepSeek V4.1 published turn (8810 - 8821)
+
+    /// One port per streaming case, so no case inherits a listener a previous
+    /// one left behind.
+    static let deepSeekImageChat = 8810
+    static let deepSeekImageMessages = 8811
+    static let deepSeekTokenCountRoute = 8812
+    static let deepSeekStreamedImageChat = 8813
+    static let deepSeekStreamedImageMessages = 8814
+    static let deepSeekModelsAdvertise = 8815
+    static let deepSeekModelsRouteShape = 8816
+    static let deepSeekStreamedUsageTail = 8817
+    static let deepSeekLegacyCompletions = 8818
+    static let deepSeekLogitBias = 8819
+    static let deepSeekReplyBudget = 8820
+    static let deepSeekModelId = 8821
+
+    /// Every port above. `TestServerPortTests` walks this, so an entry that is
+    /// added without being listed here (and an entry that duplicates another) is
+    /// what the case catches.
+    static let all: [Int] = [
+        inkling2ResumedSession,
+        inkling2Reply,
+        inkling2Vision,
+        inkling2DeviceKernel,
+        inkling2QueueWait,
+        inkling2Dogfood,
+        deepSeekImageChat,
+        deepSeekImageMessages,
+        deepSeekTokenCountRoute,
+        deepSeekStreamedImageChat,
+        deepSeekStreamedImageMessages,
+        deepSeekModelsAdvertise,
+        deepSeekModelsRouteShape,
+        deepSeekStreamedUsageTail,
+        deepSeekLegacyCompletions,
+        deepSeekLogitBias,
+        deepSeekReplyBudget,
+        deepSeekModelId,
+    ]
+}

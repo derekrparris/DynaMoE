@@ -239,7 +239,7 @@ final class Inkling2DogfoodTests: XCTestCase {
             }
             inkling2UnconfigureAppOrderEngine()
         }
-        let port = 8798
+        let port = TestServerPort.inkling2Dogfood
         defaults.set(true, forKey: ServerController.enabledKey)
         defaults.set(port, forKey: ServerController.portKey)
         defaults.removeObject(forKey: ServerController.apiKeyKey)
