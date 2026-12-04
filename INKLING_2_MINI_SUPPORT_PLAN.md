@@ -4705,6 +4705,115 @@ were run on their own and are green: `OpenAIAdapterLogicTests` 45, `ServerReques
 measured gap is what the wire carries: control markers in `content`. Then the two unwitnessed server
 dimensions (`timedOutBehindTurns`, a model switch mid-preparation), then `/v1/models` vision pricing.
 
+### Slice 90: A reply carried its reasoning in the answer field with the control syntax in front of it (Phase 9 item 2)
+
+**Route.** Two SubQ routes, both decisive. The dimension: `next_dimension` ->
+`control_markers_in_content` **0.9859** @ 0.9823 against `timed_out_behind_turns` 0.0078,
+`models_vision_pricing` 0.0030, `model_switch_mid_preparation` 0.0020 and `cleanup` 0.0013, with
+`is_worth_a_slice` **0.9975**. The design: `where_to_reduce` -> `engine_family_split` **0.9987** @
+0.9981 (against `server_wire_only` 0.0008 and `both` 0.0005), and `call_block_in_content` ->
+`canonical_block` **0.8922** @ 0.8382 (against `prose_only` 0.1052 and `raw_family_block` 0.0026,
+the one mid-band number in the pair).
+
+**The defect, and why nothing could see it.** Slice 89 measured it and left it named: even with
+`enable_thinking: false` (effort 0 is "none", not "no channel") this checkpoint opens its thinking
+block, so a plain API request answered `content: "<|message_model|><|content_thinking|>The user asks
+name three primary colours…"` with `reasoning_content: null`. Both halves of that are one cause.
+`CompletionEngine`'s Inkling branch split the raw generation with the GENERIC
+`TurnTextSplitter.splitThinkingAndResponse`, which looks for the reasoning tags every other family
+emits (` thinking`, `<thought>`, `<|thought|>`, `<|channel>`); this family emits role and block markers
+instead, so the splitter found no reasoning, answered `think == ""`, and returned the whole raw text
+as the response. Every consumer downstream of `TurnResult` then did the right thing with the wrong
+input: the OpenAI and Anthropic writers put the markers on the wire, the request-log row recorded
+them, and the chat UI stored them as the assistant's message (its own history rebuild has a
+`storedTurnText` that strips these markers precisely because they were there).
+
+**`Inkling2Reply`, and the two properties that shaped it.** One walker over a raw generation, dividing
+it into the reasoning the model wrote and the answer a client should read. Two constraints decided its
+shape rather than its convenience:
+
+1. **It only appends.** `ServerController.safeStreamDelta` sends the suffix of the engine's snapshot a
+   streaming client has not seen, so a reduction that ever SHRANK its output would stall the stream --
+   the snapshot would stop extending what was sent and every later frame would be dropped silently. So
+   an unterminated block contributes its settled text minus any trailing partial closer
+   (`trailingMarkerPrefixLength`), and a block whose kind is not yet decidable contributes NOTHING:
+   emitting a call's name and withdrawing it once the invoke marker arrived would be exactly the
+   shrink this forbids. `testEveryPrefixOfAReplyReducesToAPrefixOfItsAnswer` checks every offset of a
+   reply that carries reasoning, an answer and a call, and is the reason the shape is a walker rather
+   than a pass of `replacingOccurrences`.
+2. **A call block is not deleted.** This family's tool calls ARE marker blocks
+   (`<|message_model|>NAME<|content_invoke_tool_json|>{…}<|end_message|>`), so a strip that did not
+   know the shape would delete the call. A complete, parseable call becomes the canonical
+   `<tool_call><function=NAME>{…}</function></tool_call>` block every other family puts in `content`;
+   a call whose JSON never finished stays prose with the marker dropped, which is what the dialect's
+   own freeze rule already says about it (`Inkling2ToolDialect.callBlock` is now the ONE parse both the
+   parser and the reducer use, so they cannot disagree about what this model called). The canonical
+   block's arguments are re-encoded with sorted keys through `Inkling2TemplateJSON` instead of
+   `JSONSerialization`: this text reaches a client and is compared against a re-render, and a Swift
+   dictionary's iteration order is per-process, i.e. neither reproducible nor testable.
+
+**The wiring, in one place and with a fallback.** `CompletionEngine`'s Inkling branch now splits
+through `Inkling2Reply.split`, and keeps `TurnTextSplitter` as the FALLBACK for text that is not this
+family's rendering at all (`recognized == false`: a client's plain echo, a continuation from another
+dialect). Both the streaming frame and the terminal result go through the same closure, so the two
+cannot report different parts. `TurnResult.rawDecodedText` is untouched, which is what keeps the prefix
+pin safe on the server path: `ServerTurnMemory` splices the RAW turn, and `responseText` is only what
+the client is shown.
+
+**One knock-on, in the chat UI.** With a tool turn's call now in `content` as the canonical block, the
+history rebuild's old guard (`!cleanMsg.contains(<|content_invoke_tool_json|>)`) would have rendered the
+call TWICE -- once as prose inside a text block, once as the family's own block from the record. It now
+always strips the call text (`Inkling2Reply.removingCallBlocks`, which knows both shapes) and always
+renders the call from its record. The prompt gets one call, in the shape the template trains on.
+`testTheHistoryRebuildRendersOneCallBlock` pins the composition through the family's own renderer.
+
+**Eleven default-run cases, 17 s, and the one that had to move.**
+- `Inkling2ReplyTests`, ten weightless cases: a plain reply's reasoning and answer separate and carry no
+  marker; the effort-0 turn (the measured one) has its reasoning OUT of `content`; a truncated answer
+  keeps what the model wrote; nothing after the end-sampling marker is shown; a tool call becomes the
+  canonical block AND parses back through `StreamingToolParser` into the call the model asked for; an
+  unfinished call stays prose and is NOT executable; the prefix property above; text without the role
+  marker comes back untouched with `recognized == false`; both stored call shapes are removed from the
+  prose around them; and the history rebuild renders one call block.
+- `Inkling2ReplyWireTests.testAChatReplyCarriesNoControlMarkers`, on port **8789**, drives TWO real
+  turns over a socket -- the channel asked closed and asked open -- and asserts that neither field of
+  either reply carries any of this family's seven markers and that the turn said something in one of
+  them. It turns `dynamoe_server_inline_reasoning` off for the suite (and the shared fixture now saves
+  and restores any key it is handed, which it did not before: a `settings` override outside its base
+  list used to be left on the operator's machine). Measured: both arms answered with `content: ""` and
+  the whole turn in `reasoning` -- the model spent a 96-token budget inside its thinking channel, which
+  is the honest report and is why the case asserts on the PAIR.
+- `Inkling2VisionTests.testTwoPicturesInOneTurnKeepTheirOwnRows` was the only existing case that had to
+  change: it asserted `responseText` non-empty on a real turn with a 24-token budget, and with the
+  reasoning separated out that budget can be entirely reasoning, leaving the answer empty beside a full
+  reasoning field. It now asserts on `rawDecodedText`, which is what "the turn produced text" always
+  meant. `Inkling2ResumedSessionTests`' turn-one assertion was the same shape and now reads the pair
+  too, because it would otherwise pass or fail depending on the operator's inline-reasoning setting.
+
+**What this does not do.** It does not strip markers from text the MODEL wrote as prose: on this prompt the
+published weights put a bare `response` closer from ANOTHER family's dialect inside a text block, and
+that is content the model chose, not control syntax this family's template produced. It does not touch the Anthropic route's shape (the same `TurnResult` fixes it
+there) and does not add a marker strip to `PromptMarkers`, which is about text going INTO a prompt.
+`timedOutBehindTurns`, a model switch mid-preparation, `/v1/models` vision pricing and the 16 GB
+low-memory envelope remain unwitnessed; the two untested `endTag` chains at `ContentView:8634`/`:8711`
+still have no Inkling arm. Nothing here re-opens Phase 7's tiled prefill half or Phase 8.
+
+**Suite.** The whole `DynaMoETests` target at `-O` on fresh derived data (`/tmp/dd_inkling90`),
+`-parallel-testing-enabled NO`, `ServerControllerSmokeTests` excluded and run alone: **3,057 started,
+2,843 passed, 13 failed, 201 skipped, 2,336 s** (`^Test Case` counting, and every started case has a
+terminal line -- 3,057 started, 3,057 terminal). That is slice 89's 3,050 / 2,838 / 13 / 199 / 2,332
+with the SAME thirteen failures in the same places (four in the legacy `DynaMoETests` class, nine in
+`ModelDogfoodAndPrefixCacheTests`), 0 `failed assertion` and 0 `Restarting after unexpected exit`, and
+all eleven cases this slice adds ran and passed -- the ten weightless ones plus the wire case's 17.1 s.
+`ServerControllerSmokeTests` alone: **30 executed, 1 skipped, 0 failures, 2.33 s**. The neighbour
+suites touched by the production change were run together first: **281 executed, 40 skipped, 0
+failures** (`Inkling2PhaseFiveTests`, `Inkling2DeviceKernelTests` -- 111 of them, 462 s --
+`Inkling2PromptCountWiringTests`, `Inkling2QueueWaitTests`, `Inkling2ResumedSessionTests`,
+`OpenAIAdapterLogicTests`, `AnthropicAdapterLogicTests`, `ChatPromptFormatterConversationTests`,
+`ServerRequestLogLogicTests`, `ReasoningRoundTripTests`), and `Inkling2VisionTests` 19 with 1 skipped,
+its two-picture case re-run green after the assertion moved, `Inkling2DogfoodTests` 3, and
+`Inkling2ResumedSessionTests` 2/2 again after its turn-one assertion was made channel-agnostic.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -4774,7 +4883,7 @@ The workspace is what spends the storage choice on memory. `Inkling2DeviceWorksp
 **Work**
 
 1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements. *(Slice 85 RAN it: the whole `DynaMoETests` target at `-O` on fresh derived data -- 289 classes, 2,819 passed, 13 failed, 206 skipped and 0 failures inside this port -- plus the Rust core (22) and the server smoke class in isolation (29). The Metal debug layer needed four test-harness fixes before it could answer (three unrounded or oversized threadgroup stagings and one missing buffer binding), and it is now clean: 108 passed, 0 violations, 0 restarts. The 13 failures are named with their causes in slice 85's table; none is reachable from this port's turn path.)*
-2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)* *(Slice 87 took the first and the last of those five, and the last was ALREADY WRONG rather than merely unwitnessed: "this prompt does not fit" had three answers -- the server's token ceiling threw a 400 with no code, the generic KV gate threw `promptTooLong` (400 + `context_length_exceeded`), and this family's own guard threw `engineNotReady`, i.e. a 503 that tells an SDK to retry a prompt only the caller can shorten. The guard now throws `promptTooLong` and the ceiling carries the code, and three default-run cases pin it in 4.99 s: a real turn cancelled on its first frame (1 of 128 tokens, slot returned, `.failedTurn` kind `.cancelled`), the engine's refusal measured at the checkpoint's declared ceiling plus one position (1,048,577 vs a provisioned 1,048,576), and the ceiling over a real listening server on BOTH protocols with the code asserted on the OpenAI envelope. Still unwitnessed: a request queued behind a real turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 88 took the queue: a real turn launched through `CompletionEngine.launchTurn` -- the chat UI's own path -- holds the single-flight slot while real HTTP requests arrive with `dynamoe_server_queue_timeout` lowered to 1.0, and each waits a measured 1.02 s before the answer the queue promises, on both transports: 408 `request_timeout` with a message naming the in-app generation on the non-streaming route, and an error frame plus `[DONE]` inside the already-committed 200 on the streaming one, the latter with its row recording `200` + `streamTermination: .errorFrame` rather than a 408. Two default-run cases, 5.0-5.4 s, and NO production change -- SubQ's `is_a_defect_hunt` predicted a defect at 0.8047 and the queue's wiring, both message strings and the row all matched what slices 83-85 described. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 89 took the long resumed session, and it was WORSE than unwitnessed: turn two of a real conversation reused 182 of 211 prompt rows, i.e. the first prompt plus one token, because the renderer re-wrapped the raw assistant turn in markers it already carried and `isLingModel` (a substring match on `inkling2_loop`) made `assistantTurnCloseTag` answer `<|role_end|>` for a family that never emits it. `Inkling2Prompt.splitRenderedAssistantTurn` reduces a rendered turn to its parts, `isLingModel` now asks `isInkling2Identity` first, and the same turn reports 197 of 209 with the streamed third at 225 of 238. The claim needed a number that did not exist, so `usage.prompt_tokens_details.cached_tokens` and the row's `cachedInputTokens` now carry it on the OpenAI routes (the Anthropic route keeps its exclusive `input_tokens`, so `count_tokens` stays honest). Two default-run cases, 12.0 s, on port 8788. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, and the 16 GB low-memory envelope.)*
+2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)* *(Slice 87 took the first and the last of those five, and the last was ALREADY WRONG rather than merely unwitnessed: "this prompt does not fit" had three answers -- the server's token ceiling threw a 400 with no code, the generic KV gate threw `promptTooLong` (400 + `context_length_exceeded`), and this family's own guard threw `engineNotReady`, i.e. a 503 that tells an SDK to retry a prompt only the caller can shorten. The guard now throws `promptTooLong` and the ceiling carries the code, and three default-run cases pin it in 4.99 s: a real turn cancelled on its first frame (1 of 128 tokens, slot returned, `.failedTurn` kind `.cancelled`), the engine's refusal measured at the checkpoint's declared ceiling plus one position (1,048,577 vs a provisioned 1,048,576), and the ceiling over a real listening server on BOTH protocols with the code asserted on the OpenAI envelope. Still unwitnessed: a request queued behind a real turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 88 took the queue: a real turn launched through `CompletionEngine.launchTurn` -- the chat UI's own path -- holds the single-flight slot while real HTTP requests arrive with `dynamoe_server_queue_timeout` lowered to 1.0, and each waits a measured 1.02 s before the answer the queue promises, on both transports: 408 `request_timeout` with a message naming the in-app generation on the non-streaming route, and an error frame plus `[DONE]` inside the already-committed 200 on the streaming one, the latter with its row recording `200` + `streamTermination: .errorFrame` rather than a 408. Two default-run cases, 5.0-5.4 s, and NO production change -- SubQ's `is_a_defect_hunt` predicted a defect at 0.8047 and the queue's wiring, both message strings and the row all matched what slices 83-85 described. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 89 took the long resumed session, and it was WORSE than unwitnessed: turn two of a real conversation reused 182 of 211 prompt rows, i.e. the first prompt plus one token, because the renderer re-wrapped the raw assistant turn in markers it already carried and `isLingModel` (a substring match on `inkling2_loop`) made `assistantTurnCloseTag` answer `<|role_end|>` for a family that never emits it. `Inkling2Prompt.splitRenderedAssistantTurn` reduces a rendered turn to its parts, `isLingModel` now asks `isInkling2Identity` first, and the same turn reports 197 of 209 with the streamed third at 225 of 238. The claim needed a number that did not exist, so `usage.prompt_tokens_details.cached_tokens` and the row's `cachedInputTokens` now carry it on the OpenAI routes (the Anthropic route keeps its exclusive `input_tokens`, so `count_tokens` stays honest). Two default-run cases, 12.0 s, on port 8788. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, and the 16 GB low-memory envelope.)* *(Slice 90 took what the wire's `content` carries, which was slice 89's named next candidate, and it was a DEFECT rather than a gap: `TurnTextSplitter` looks for the reasoning tags every other family emits while this checkpoint writes its own role and block markers, so it answered "no reasoning" and handed the whole raw generation to `responseText` -- reasoning included, `<|message_model|><|content_thinking|>` in front of it and `reasoning_content` null. `Inkling2Reply` is this family's own walker (reasoning blocks, text blocks, call blocks canonicalized, and append-only, so a streaming delta never has to shrink); the engine's Inkling branch splits through it with the generic splitter kept as the fallback for text that is not this family's rendering; and the chat UI's history rebuild now strips a stored call block and renders the call from its record, so a tool turn's call reaches the prompt once instead of twice. Ten weightless cases plus one over a real socket on port 8789 (both of the turn's openings), 17 s. The one thing that had to move was the two-picture device gate's `responseText` assertion, which now reads `rawDecodedText`: with a 24-token budget the model can spend the whole turn in its thinking channel, and an empty answer beside a full reasoning field is the honest report.)*
 3. Update the README/project docs, settings/help, architecture labels, quantization display, conformance ledger, and `Benchmarks/PERF_FINDINGS.md` with final findings and rejected optimizations. *(Slice 81 did this family's half: README, the settings guide's KV card, the availability and load comments, the conformance ledger's log line, and a new `Benchmarks/PERF_FINDINGS.md` section carrying the shipped ladder, the measured negatives and the open items. The ARCHITECTURE label and the quantization display were already correct and are pinned by `testDiscoveryNamesTheFamilyAndItsQuantization`. Item 4 -- the validated-revision contract -- is still open.)*
 4. Record which reference revision and checkpoint hash was validated, and make new checkpoint/config rev changes fail closed until revalidated. *(Slice 82 CLOSED this for the family: `Inkling2CheckpointIdentity` records the decoded config's structure, the catalog's slot mapping and the digests of `config.json` / `tokenizer.json` / `chat_template.jinja` / `hf_quant_config.json`, refuses a checkpoint whose graph or prompts moved (by name, with the way past it), reports a re-saved file without refusing it, and is computed and logged once per forward build in `CompletionEngine`. It keys on CONTENT rather than the revision id because this machine holds two revisions of this model with identical blobs for every file the port reads -- the test proving that is `testEverySnapshotOfTheSameModelIsTheSameIdentity`, and it is why a revision-keyed gate would have refused `refs/main`. What it cannot see: the weights' values, which no rule here depends on.)*
 

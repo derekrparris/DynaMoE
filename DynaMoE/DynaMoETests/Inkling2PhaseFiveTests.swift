@@ -220,10 +220,20 @@ extension Inkling2VisionTests {
         // have collapsed onto one span.
         XCTAssertNotEqual(turn.imageSpans[0].range, turn.imageSpans[1].range)
 
-        // The answer is about the pictures: the prompt named their colours, so
-        // it must not answer as if only one were sent.
-        let answer = turn.responseText.lowercased()
-        XCTAssertFalse(answer.isEmpty)
+        // The turn produced text about the pictures rather than stopping at
+        // nothing.
+        //
+        // It is `rawDecodedText` and not `responseText` because this family's
+        // reasoning is now separated out of the answer (slice 90): with a
+        // 24-token budget the model can spend the whole turn in its thinking
+        // channel, and an empty `responseText` beside a non-empty reasoning
+        // field is then the honest report rather than a failed turn -- the
+        // marker-laden text this used to read was the same reasoning wearing its
+        // control syntax.
+        XCTAssertFalse(
+            turn.rawDecodedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "the turn generated no text at all"
+        )
     }
 
     private func solidImage(
