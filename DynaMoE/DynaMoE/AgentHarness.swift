@@ -6421,34 +6421,17 @@ public final class AgentHarness {
         return turn
     }
 
-    /// Structural check for a tool call that generation abandoned mid-stream:
-    /// a tool-call opener with no closer, or a function tag that never reached a
-    /// closing angle bracket. The parser drops such fragments silently, so the
-    /// turn would otherwise end with the intended action never executed and no
-    /// recovery nudge (observed: a function tag cut off before its parameters).
-    public func hasTruncatedToolCall(in text: String) -> Bool {        if let openRange = text.range(of: StreamingToolParser.qwenToolCallOpen, options: .backwards) {
-            if text.range(of: StreamingToolParser.qwenToolCallClose, range: openRange.upperBound..<text.endIndex) == nil {
-                return true
-            }
-        }
-        if let fnRange = text.range(of: StreamingToolParser.qwenFunctionOpen, options: .backwards) {
-            let after = text[fnRange.upperBound...]
-            if after.contains(StreamingToolParser.qwenFunctionClose) || after.contains(">") {
-                return false
-            }
-            return true
-        }
-        return false
-    }
-
     /// True when the text carries tool-call markup from ANY dialect the parser accepts:
     /// Qwen XML (`<tool_call>` / `<function=`), the hermetic/Ling JSON bodies that also sit
     /// inside `<tool_call>`, and Llama 3's `<|python_tag|>` opener. Used to recover a turn
     /// where the model ATTEMPTED a call that the parser could not turn into a single
-    /// actionable call — a truncated fragment, a wrong dialect, or a body with no usable
-    /// parameter. Without this the agent run ended silently mid-task:
-    /// `hasTruncatedToolCall` misses a call that is closed but malformed, and the recovery
-    /// branch was gated to the first step only.
+    /// actionable call: a truncated fragment, a wrong dialect, or a body with no usable
+    /// parameter, INCLUDING one whose opener closed and whose body was then cut.
+    /// An opener that never reached its `>` is only the narrowest truncation shape,
+    /// and anything cut after `<function=name>` reads as complete there, which is
+    /// why the recovery path asks this broader question instead. Without it the
+    /// agent run ended silently mid-task; the recovery branch was also gated to
+    /// the first step only.
     public func hasToolCallMarkup(in text: String) -> Bool {
         text.contains(StreamingToolParser.qwenToolCallOpen)
             || text.contains(StreamingToolParser.qwenFunctionOpen)
