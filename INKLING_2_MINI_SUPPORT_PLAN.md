@@ -5292,6 +5292,65 @@ helper is exercised by `Inkling2VisionTests.testTheEngineInstallsTheMetalVisitRu
 checkpoint, which passed.
 
 
+### Slice 97: The only witness for a truncation rule was witnessing a function nothing called (Phase 9 item 2)
+
+**Route.** The user picked this one out of the thirteen pre-existing failures, after the classification that
+split them into six mechanical-stale and seven that need a decision. It was the one flagged as a possible live
+defect rather than stale coverage, because its own note said the rule and the assertion disagree and that case
+is the only witness. `resolution` -> `delete_and_move` **0.9876 @ 0.9814** against `fix_fixture` 0.0026 and
+`fix_both` 0.0098, with `dead_public_api_is_a_defect` **0.8633 yes**.
+
+**What the case actually asserts.** `hasTruncatedToolCall(in: "prose <function=shell_run\n</function>")` must be
+true. The rule returns false, because after the `<function=` opener it does exactly what its own doc comment
+says it does: "a tool-call opener with no closer, or a function tag that never reached a closing angle bracket",
+and it tests for that with `after.contains("</function>") || after.contains(">")`. The fixture supplies a real
+closer, and `</function>` contains the `>` the rule is looking for, so the fixture defeats the intent it was
+written to express: a tag cut off before its parameters would have no `>` anywhere after it. The rule matched
+its documented intent; the fixture did not.
+
+**The decisive fact, and it is not the one the note assumed.** `hasTruncatedToolCall` has **zero production call
+sites**. Repo-wide it was referenced by its own definition, one doc-comment mention, and four assertions in that
+one red case. The live recovery path is `ContentView:8788` asking a different predicate, `hasToolCallMarkup`,
+which matches any `<tool_call>`, `<function=`, Llama `python_tag` or Gemma opener. And the two are not
+alternatives with different strengths: every input the narrow rule called truncated necessarily contains
+`<tool_call>` or `<function=`, so the broader predicate is true on all of them. The narrow one is a strict
+subset and can never report something the broad one misses. So the "only witness" was witnessing dead code,
+while the predicate production actually uses had no test at all.
+
+**What changed.** The predicate and its doc comment are gone, and the comment on `hasToolCallMarkup` that
+referred to it by name now states the distinction it was reaching for: an unterminated opener is only the
+NARROWEST truncation, and anything cut after `<function=name>` reads as complete to a rule that only looks for
+a `>`, which is why the recovery path asks the broader question. The four assertions went with the function;
+the case keeps its `parseAllXMLFunctionCalls` and `formatTruncatedToolCallTurn`/`formatLingTruncatedToolCallTurn`
+assertions, which are live and were never part of the failure.
+
+**The deletion is paid for by two new cases, not absorbed.** `hasToolCallMarkup` gains its first coverage:
+eight shapes, including the cut-after-a-well-formed-opener case that the retired rule missed, a complete call
+the parser could not use, both other dialects, and two prose controls that must not fire. And because deleting
+a rule is only safe if nothing it caught can now slip through, the retired rule is kept in
+`testTheBroaderPredicateCoversEverythingTheRetiredOneCalledTruncated` as a test-local ORACLE and the
+replacement is required to be a superset of it over a six-shape corpus. That case also asserts the corpus
+really exercises the property (exactly two of the six are truncated under the oracle), so it cannot pass
+vacuously. Fixtures are built from `StreamingToolParser`'s own constants rather than typed out, so no tag is
+hand-copied into a test.
+
+**What this does not do.** It does not touch the other twelve failures. The six mechanical-stale cases and the
+remaining decision cases (the `web_search` "advertised" question, the bare `$price.display.smart` rule, the
+three unclassified scraper cases and the Qwen all-zeros diagnostic) are exactly where slice 96 left them. The
+known-failure count drops 13 -> 12, and the drop is a retired predicate rather than a weakened assertion.
+
+**Files.** `AgentHarness.swift` (+7/-24: the predicate and its doc comment removed, the referencing doc
+comment rewritten), `DynaMoETests.swift` (+86/-7: four assertions and two constant bindings removed, two cases
+added).
+
+**Suite.** The three affected cases pass: the retired one, the live predicate's eight-shape case, and the
+superset proof. Broad run: **3,085 started, 2,872 passed, 12 failed, 201 skipped**, 0 failed assertions and 0
+restarts, and a filtered `started`-line diff against slice 96 proves the delta is exactly the two new cases
+with nothing removed. Against slice 96's 3,083/2,869/13/201 that is +2 started, +3 passed and one fewer
+failure, because the retired case flipped from red to green in place. `ServerControllerSmokeTests` in
+isolation: **30 executed, 0 failures**.
+
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**

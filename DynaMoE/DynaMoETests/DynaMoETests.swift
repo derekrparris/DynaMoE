@@ -11306,13 +11306,6 @@ final class DynaMoETests: XCTestCase {
         let harness = AgentHarness.shared
         let FN_OPEN = "<function="
         let FN_CLOSE = "</function>"
-        let TC_OPEN = "<tool_call>"
-        let TC_CLOSE = "</tool_call>"
-
-        XCTAssertTrue(harness.hasTruncatedToolCall(in: "prose "+FN_OPEN+"shell_run\n"+FN_CLOSE))
-        XCTAssertTrue(harness.hasTruncatedToolCall(in: "prose "+TC_OPEN+" then nothing"))
-        XCTAssertFalse(harness.hasTruncatedToolCall(in: "complete: "+TC_OPEN+"x"+FN_OPEN+"file_read\n"+FN_CLOSE+"done"+TC_CLOSE))
-        XCTAssertFalse(harness.hasTruncatedToolCall(in: "no tool markers at all"))
 
         let parsed = AgentHarness.shared.parseAllXMLFunctionCalls(
             FN_OPEN + "tools_discover query name=\"shell\" /" + ">optional body" + FN_CLOSE
@@ -11329,6 +11322,92 @@ final class DynaMoETests: XCTestCase {
         XCTAssertTrue(lingTurn.contains("<role>SYSTEM</role>"))
         XCTAssertTrue(lingTurn.contains("<role>ASSISTANT</role>"))
         XCTAssertTrue(lingTurn.contains("<think>"))
+    }
+
+    /// The recovery path asks `hasToolCallMarkup`, not a truncation shape, and that
+    /// predicate had no coverage at all until this case existed. The distinction is
+    /// the point: an opener that never reached its `>` is only the NARROWEST
+    /// truncation, and a call cut off AFTER a well-formed opener is the shape a live
+    /// turn actually produces when generation hits the token cap, so a check that
+    /// only looks for the first misses it. Fixtures are built from the parser's own
+    /// constants so no tag is written out by hand here.
+    func testToolCallMarkupIsRecognisedInEveryDialectAndEveryTruncationShape() {
+        let harness = AgentHarness.shared
+        let fnOpen = StreamingToolParser.qwenFunctionOpen
+        let fnClose = StreamingToolParser.qwenFunctionClose
+        let tcOpen = StreamingToolParser.qwenToolCallOpen
+        let tcClose = StreamingToolParser.qwenToolCallClose
+
+        // A tool-call opener with no closer behind it.
+        XCTAssertTrue(harness.hasToolCallMarkup(in: "prose " + tcOpen + " then nothing"))
+        // An opener that never reached its closing angle bracket.
+        XCTAssertTrue(harness.hasToolCallMarkup(in: "prose " + fnOpen + "shell_run"))
+        // Cut off AFTER a well-formed opener, inside the arguments: the shape that
+        // used to read as complete.
+        XCTAssertTrue(
+            harness.hasToolCallMarkup(
+                in: "prose " + fnOpen + "shell_run>" + "<parameter=command>ls -la"
+            )
+        )
+        // A complete call the parser could not turn into one actionable call.
+        XCTAssertTrue(harness.hasToolCallMarkup(in: fnOpen + "file_read>" + fnClose + tcClose))
+        // The other dialects the parser accepts.
+        XCTAssertTrue(harness.hasToolCallMarkup(in: "x" + StreamingToolParser.llamaTagOpen + "{}"))
+        XCTAssertTrue(harness.hasToolCallMarkup(in: "x" + StreamingToolParser.gemmaToolCallOpen + "{}"))
+        // Ordinary prose must not fire, or every answer would earn a nudge.
+        XCTAssertFalse(harness.hasToolCallMarkup(in: "no tool markers at all"))
+        XCTAssertFalse(harness.hasToolCallMarkup(in: "The function returns a value."))
+    }
+
+    /// Deleting the retired narrow predicate is only safe if nothing it called
+    /// truncated can now go unnoticed, so that rule is kept here as the REFERENCE
+    /// and the replacement is required to be a strict superset of it on a corpus of
+    /// real shapes. A future change that narrows `hasToolCallMarkup` fails here
+    /// rather than reopening the silent mid-task dead end this whole path exists to
+    /// prevent.
+    func testTheBroaderPredicateCoversEverythingTheRetiredOneCalledTruncated() {
+        let harness = AgentHarness.shared
+
+        /// The rule that used to answer this question, kept verbatim as an oracle.
+        func structurallyTruncated(_ text: String) -> Bool {
+            if let openRange = text.range(of: StreamingToolParser.qwenToolCallOpen, options: .backwards) {
+                if text.range(of: StreamingToolParser.qwenToolCallClose, range: openRange.upperBound..<text.endIndex) == nil {
+                    return true
+                }
+            }
+            if let fnRange = text.range(of: StreamingToolParser.qwenFunctionOpen, options: .backwards) {
+                let after = text[fnRange.upperBound...]
+                if after.contains(StreamingToolParser.qwenFunctionClose) || after.contains(">") {
+                    return false
+                }
+                return true
+            }
+            return false
+        }
+
+        let fnOpen = StreamingToolParser.qwenFunctionOpen
+        let fnClose = StreamingToolParser.qwenFunctionClose
+        let tcOpen = StreamingToolParser.qwenToolCallOpen
+        let tcClose = StreamingToolParser.qwenToolCallClose
+        let corpus = [
+            "prose " + tcOpen + " then nothing",
+            "prose " + fnOpen + "shell_run",
+            "prose " + fnOpen + "shell_run\n" + fnClose,
+            "prose " + fnOpen + "shell_run>" + "<parameter=command>ls -la",
+            "complete: " + tcOpen + "x" + fnOpen + "file_read" + fnClose + "done" + tcClose,
+            "no tool markers at all",
+        ]
+
+        for text in corpus {
+            if structurallyTruncated(text) {
+                XCTAssertTrue(
+                    harness.hasToolCallMarkup(in: text),
+                    "the retired rule called this truncated but the live predicate misses it: \(text.debugDescription)"
+                )
+            }
+        }
+        // The corpus has to actually exercise the property, or this proves nothing.
+        XCTAssertEqual(corpus.filter(structurallyTruncated).count, 2)
     }
 
     func testUncalledActionIntentDetection() {
