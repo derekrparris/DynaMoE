@@ -110,9 +110,15 @@ final class Inkling2QueueWaitTests: XCTestCase {
 
     // MARK: The requests
 
-    private func postChat(stream: Bool) async throws -> (status: Int, contentType: String, body: String, seconds: Double) {
+    /// `prompt` is spliced into the JSON verbatim, so it may not contain a
+    /// quote -- every caller here sends one plain sentence.
+    private func postChat(
+        stream: Bool,
+        maxTokens: Int = 8,
+        prompt: String = "The capital of France is"
+    ) async throws -> (status: Int, contentType: String, body: String, seconds: Double) {
         let body = """
-        {"model":"any","max_tokens":8\(stream ? ",\"stream\":true" : ""),"messages":[{"role":"user","content":"The capital of France is"}]}
+        {"model":"any","max_tokens":\(maxTokens)\(stream ? ",\"stream\":true" : ""),"messages":[{"role":"user","content":"\(prompt)"}]}
         """
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(Self.port)/v1/chat/completions")!)
         request.httpMethod = "POST"
@@ -238,6 +244,291 @@ final class Inkling2QueueWaitTests: XCTestCase {
         }
         await release(launch)
         await fixture.restore()
+    }
+
+    // MARK: A request queued behind a SERVER turn
+
+    // The two cases above hold the slot with an IN-APP turn, which is why they
+    // see `.timedOutBehindInAppTurn` and a message naming the DynaMoE app. The
+    // other half of `SlotWaitOutcome` — a request that waited behind an actual
+    // SERVER turn — has never been observed: it needs a real turn the ROUTE
+    // started to be holding the slot when a second request arrives, and the only
+    // way to get one is to send it. That measurement is what these two cases
+    // are, and the discriminator is the message: the queue distinguishes the
+    // two waits precisely so a client debugging a 408 learns which one it hit.
+
+    /// What one `winner then queued` probe observed.
+    private struct ServerQueuedProbe {
+        /// The turn the SERVER owns — the request the queue exists to run.
+        let winner: (status: Int, contentType: String, body: String, seconds: Double)
+        /// The request that queued behind it and spent its budget waiting.
+        let queued: (status: Int, contentType: String, body: String, seconds: Double)
+        /// Queue depth sampled with the queued request already counted and the
+        /// winner still generating.
+        let depthWhileQueued: Int
+    }
+
+    /// Sends a real server turn, waits until it holds the engine's slot, then
+    /// sends the request under test at it.
+    ///
+    /// The winner's budget is deliberately tiny: what keeps it long-lived is its
+    /// PREFILL (printed below), so the case pays one prefill rather than one full
+    /// answer, and the queued request's one-second budget expires comfortably
+    /// inside it. Both halves are asserted rather than assumed — a winner that
+    /// finished early would leave the second request to be SERVED, which shows up
+    /// as a different answer instead of as a quiet pass.
+    private func queueBehindAServerTurn(stream: Bool) async throws -> ServerQueuedProbe {
+        async let winner = postChat(stream: false)
+        let held = await waitForTheEngineSlotToBeHeld()
+        XCTAssertTrue(
+            held,
+            "the server's own turn has to reach the engine slot before a second request can queue behind it"
+        )
+        let queued = try await postChat(stream: stream)
+        let depthWhileQueued = await ServerController.shared.pendingQueueDepth()
+        let winnerResponse = try await winner
+        return ServerQueuedProbe(
+            winner: winnerResponse, queued: queued, depthWhileQueued: depthWhileQueued
+        )
+    }
+
+    /// Polls until SOME generation holds the engine's slot.
+    ///
+    /// `isActive` counts an outstanding claim as busy, not only a running turn,
+    /// so this can return a few hundred milliseconds before the winner's first
+    /// token — which is exactly the window a second request has to queue in.
+    private func waitForTheEngineSlotToBeHeld(seconds: Double = 30) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if await CompletionEngine.shared.isActive { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return false
+    }
+
+    /// Stops the server (which cancels the turn it owns), waits for the engine
+    /// slot back, then restores the fixture.
+    ///
+    /// The wait is load-bearing rather than tidy: `restore()` unconfigures the
+    /// engine, and a turn still running against shard buffers that were just
+    /// unmapped is a SIGSEGV far from here, not a test failure.
+    private func tearDownAServerTurn(_ fixture: Inkling2ServerFixture) async {
+        await ServerController.shared.stop()
+        let idle = await CompletionEngine.shared.awaitIdle(boundedBy: 120)
+        XCTAssertTrue(idle, "the server's own turn must give the single-flight slot back")
+        await fixture.restore()
+    }
+
+    /// A request queued behind a real SERVER turn answers **408** with the
+    /// QUEUE's message, not the in-app one, and the turn it waited behind is
+    /// unharmed.
+    ///
+    /// Four things here are new coverage rather than a restatement of the cases
+    /// above: the winner ANSWERS (slice 88's holder was an in-app turn it
+    /// cancelled, so "the request that won still works" was never observed); the
+    /// message names the generation queue and does NOT name the app, which is the
+    /// whole reason `SlotWaitOutcome` has two timeout cases; the queue depth
+    /// proves the timed-out request was counted and then left; and a request
+    /// arriving AFTER a mid-chain timeout is still served, which is the invariant
+    /// a timed-out middle turn could break — its chain element has to resolve for
+    /// its successor.
+    func testARequestQueuedBehindARealServerTurnAnswers408NamingTheQueue() async throws {
+        let fixture = try await makeFixture()
+        do {
+            let probe = try await queueBehindAServerTurn(stream: false)
+            print(
+                "🔎 [inkling2 queue] server turn won in "
+                    + String(format: "%.2f s", probe.winner.seconds) + ", the request queued behind it answered "
+                    + "\(probe.queued.status) after "
+                    + String(format: "%.2f s", probe.queued.seconds) + ": \(probe.queued.body)"
+            )
+
+            // The winner: a SERVER turn, completed, and it outlasted the other
+            // request's budget -- otherwise nothing actually queued.
+            XCTAssertEqual(probe.winner.status, 200, probe.winner.body)
+            let winnerJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(probe.winner.body.utf8)) as? [String: Any]
+            )
+            XCTAssertNotNil(
+                (winnerJSON["usage"] as? [String: Any])?["total_tokens"],
+                "the turn that won the slot must be a completed chat reply: \(probe.winner.body)"
+            )
+            XCTAssertGreaterThan(
+                probe.winner.seconds, Self.queueWaitSeconds,
+                "the winner must still be generating when the other request's budget expires, or nothing queued"
+            )
+
+            // The request that waited.
+            XCTAssertGreaterThanOrEqual(
+                probe.queued.seconds, Self.queueWaitSeconds * 0.9,
+                "the request must spend its queue budget waiting, not be refused on arrival"
+            )
+            XCTAssertEqual(probe.queued.status, 408, "a request that waited out its budget is a timeout")
+            let json = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(probe.queued.body.utf8)) as? [String: Any]
+            )
+            let error = try XCTUnwrap(json["error"] as? [String: Any])
+            XCTAssertEqual(error["type"] as? String, "request_timeout")
+            let message = try XCTUnwrap(error["message"] as? String)
+            XCTAssertTrue(
+                message.contains("generation queue"),
+                "a request that waited behind ANOTHER REQUEST must be told so: \(message)"
+            )
+            XCTAssertFalse(
+                message.contains("DynaMoE app"),
+                "and must NOT be told an in-app generation blocked it, which is the other timeout's message: \(message)"
+            )
+            XCTAssertTrue(message.contains("timed out"), message)
+
+            XCTAssertEqual(
+                probe.depthWhileQueued, 1,
+                "the timed-out request must have been COUNTED in the queue and then left it, leaving only the winner in flight"
+            )
+
+            // The row records the same condition, and nothing is billed as queue
+            // wait because no turn ever claimed the slot.
+            let row = try await waitForRow(in: fixture.logStore) { $0.httpStatus == 408 }
+            let logged = try XCTUnwrap(row, "a refused request is still a logged request")
+            XCTAssertTrue(logged.isError)
+            XCTAssertNil(logged.queueWaitMs, "no turn ran, so no queue wait may be billed")
+
+            // The winner's own row splits queue wait from generation time,
+            // which is what `onSlotOpened` exists for: a turn that reached the
+            // slot immediately waited microseconds for it, so its row must not
+            // bill the answer as queue wait. `ServerRequestLogLogicTests` pins
+            // the box's stamping; no case has observed it on a real turn.
+            let winnerRow = try await waitForRow(in: fixture.logStore) { $0.httpStatus == 200 }
+            let loggedWinner = try XCTUnwrap(winnerRow, "the turn that ran is logged too")
+            let queueMs = try XCTUnwrap(
+                loggedWinner.queueWaitMs,
+                "a turn that reached the slot has a queue wait, however small"
+            )
+            print(
+                "🔎 [inkling2 queue] winner row: queue wait "
+                    + String(format: "%.1f ms", queueMs) + " of "
+                    + String(format: "%.1f ms", loggedWinner.durationMs)
+            )
+            XCTAssertLessThan(
+                queueMs, loggedWinner.durationMs,
+                "queue wait is the wait FOR the slot, not the turn that ran on it"
+            )
+
+            // The chain survives a mid-chain timeout.
+            let after = try await postChat(stream: false)
+            print(
+                "🔎 [inkling2 queue] the request after the timed-out one answered "
+                    + "\(after.status) in " + String(format: "%.2f s", after.seconds)
+            )
+            XCTAssertEqual(
+                after.status, 200,
+                "a timed-out turn contributes no work, so its successor must still be served: \(after.body)"
+            )
+            let finalDepth = await ServerController.shared.pendingQueueDepth()
+            XCTAssertEqual(finalDepth, 0, "both turns have drained, so the queue must be empty")
+        } catch {
+            await tearDownAServerTurn(fixture)
+            throw error
+        }
+        await tearDownAServerTurn(fixture)
+    }
+
+    /// The same wait on the streaming route, where it cannot be a status code:
+    /// the route answers `200 text/event-stream` before the turn is queued, so
+    /// the refusal travels as an error frame carrying the QUEUE's message.
+    func testThatSameQueueOnTheStreamingRouteIsAnErrorFrameNamingTheQueue() async throws {
+        let fixture = try await makeFixture()
+        do {
+            let probe = try await queueBehindAServerTurn(stream: true)
+            print(
+                "🔎 [inkling2 queue] streaming request behind a server turn: "
+                    + "\(probe.queued.status) after "
+                    + String(format: "%.2f s", probe.queued.seconds) + ": \(probe.queued.body)"
+            )
+            XCTAssertEqual(probe.winner.status, 200, probe.winner.body)
+            XCTAssertEqual(
+                probe.queued.status, 200,
+                "the stream route commits to 200 before the turn is queued"
+            )
+            XCTAssertTrue(probe.queued.contentType.contains("text/event-stream"), probe.queued.contentType)
+            XCTAssertGreaterThanOrEqual(
+                probe.queued.seconds, Self.queueWaitSeconds * 0.9,
+                "the streaming request must wait too, not fail fast"
+            )
+            XCTAssertTrue(probe.queued.body.contains("\"type\":\"request_timeout\""), probe.queued.body)
+            XCTAssertTrue(
+                probe.queued.body.contains("generation queue"),
+                "the frame must carry the queue's message: \(probe.queued.body)"
+            )
+            XCTAssertFalse(
+                probe.queued.body.contains("DynaMoE app"),
+                "and not the in-app one: \(probe.queued.body)"
+            )
+            XCTAssertTrue(probe.queued.body.contains("[DONE]"), "the stream must still terminate")
+            XCTAssertFalse(
+                probe.queued.body.contains("chat.completion.chunk"),
+                "a request that never got the slot must emit no choice frames: \(probe.queued.body)"
+            )
+            XCTAssertEqual(
+                probe.depthWhileQueued, 1,
+                "the timed-out request must have been counted in the queue beside the winner, then left it"
+            )
+
+            let row = try await waitForRow(in: fixture.logStore) {
+                $0.wasStreaming && $0.isError
+            }
+            let logged = try XCTUnwrap(row)
+            XCTAssertEqual(logged.httpStatus, 200)
+            XCTAssertEqual(logged.streamTermination, .errorFrame)
+            XCTAssertNil(logged.queueWaitMs, "no turn ran, so no queue wait may be billed")
+        } catch {
+            await tearDownAServerTurn(fixture)
+            throw error
+        }
+        await tearDownAServerTurn(fixture)
+    }
+
+    /// What an IDLE queue costs a request that never had to wait for anything.
+    ///
+    /// The witness above measured 33.4 ms of `queueWaitMs` on a turn that found
+    /// the slot free, which is either the poll cadence showing through or the
+    /// route's own arrival cost. Three sequential requests tell the two apart:
+    /// a fixed cost stays put, a poll shows up as a bounded spread and would be
+    /// paid by every request this server ever serves.
+    func testAnIdleQueueBarelyDelaysARequest() async throws {
+        let fixture = try await makeFixture()
+        do {
+            var waits: [Double] = []
+            for index in 0..<3 {
+                let response = try await postChat(stream: false)
+                XCTAssertEqual(response.status, 200, response.body)
+                let row = try await waitForRow(in: fixture.logStore) { $0.httpStatus == 200 && $0.queueWaitMs != nil }
+                let logged = try XCTUnwrap(row)
+                if let wait = logged.queueWaitMs {
+                    waits.append(wait)
+                    print(
+                        "🔎 [inkling2 queue] idle request \(index + 1): queue wait "
+                            + String(format: "%.1f ms", wait) + " of "
+                            + String(format: "%.1f ms", logged.durationMs)
+                    )
+                }
+            }
+            XCTAssertEqual(waits.count, 3, "all three requests reached the slot and were logged")
+            // The bound is what makes this a regression gate rather than a
+            // measurement. Before the queue's chain element became a
+            // synchronously-readable drain, every one of these read 33.5-34.2 ms
+            // -- one poll interval charged to a request that never waited --
+            // which is 7.5% of a prefix-resumed turn's 443 ms.
+            for wait in waits {
+                XCTAssertLessThan(
+                    wait, 20,
+                    "an IDLE queue must not charge a request a poll interval of queue wait"
+                )
+            }
+        } catch {
+            await tearDownAServerTurn(fixture)
+            throw error
+        }
+        await tearDownAServerTurn(fixture)
     }
 
     /// The store appends on a background queue, so a row assertion polls.
