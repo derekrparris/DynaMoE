@@ -417,6 +417,78 @@ final class ServerQueueLogicTests: XCTestCase {
         try await waitUntil { await queue.pendingCount == 0 }
     }
 
+    // MARK: A stream turn that never says how it ended
+
+    // A streamed turn owes its writer one of three terminal events. Everything
+    // upstream of the queue treats that as given and both protocols render only
+    // those three as a terminator, so a turn that returns without one is a
+    // truncated body -- the failure a client cannot tell from a hung server.
+    // These two cases pin the queue's two answers: the turn was cancelled, or it
+    // was not and the silence is a defect.
+
+    func testAStreamTurnThatReturnsWithoutSayingHowStillTerminatesTheStream() async throws {
+        let queue = TurnExecutionQueue()
+
+        let (stream, task) = await queue.streamTurn { _, emit in
+            emit(.ping(comment: "work began"))
+        }
+        var events: [QueuedTurnEvent] = []
+        for await event in stream { events.append(event) }
+
+        XCTAssertEqual(
+            events.count, 2,
+            "the work's own ping plus exactly one synthesized terminal, not none and not two"
+        )
+        guard case .launchFailed(let apiError)? = events.last else {
+            return XCTFail("a turn that never said how it ended must still terminate the stream: \(events)")
+        }
+        XCTAssertEqual(apiError.status, .internalServerError, "nothing cancelled it, so this names a defect")
+        XCTAssertTrue(
+            apiError.message.contains("how it finished"),
+            "the sentence has to say what went wrong: \(apiError.message)"
+        )
+        task.cancel()
+        try await waitUntil { await queue.pendingCount == 0 }
+    }
+
+    func testACancelledRunningStreamTurnIsToldItWasCancelled() async throws {
+        let queue = TurnExecutionQueue()
+        let gate = Gate()
+        let running = FlagBox()
+
+        // The work has to be INSIDE the run when the cancellation lands, or the
+        // turn bails at `waitForSlot` and answers the other sentence. `pendingCount`
+        // counts the enqueue, not the launch, so it cannot witness that: the flag
+        // is set by the work itself. `Gate.wait()` is deliberately not
+        // cancellation-aware either, so the gate is still holding the turn when
+        // `task.cancel()` arrives.
+        let (stream, task) = await queue.streamTurn { _, _ in
+            running.set(true)
+            await gate.wait()
+        }
+        try await waitUntil { running.get() }
+        task.cancel()
+        gate.open()
+
+        var terminal: ServerAPIError?
+        for await event in stream {
+            if case .launchFailed(let apiError) = event { terminal = apiError }
+        }
+        let apiError = try XCTUnwrap(
+            terminal,
+            "a cancelled RUNNING turn must still terminate its stream"
+        )
+        XCTAssertEqual(
+            apiError.status, .serviceUnavailable,
+            "a cancellation is not a server defect, and it is the status the non-streaming route answers"
+        )
+        XCTAssertEqual(
+            apiError.message, TurnExecutionQueue.cancelledDuringTheTurn,
+            "and the sentence has to be the RUNNING one, not the pre-launch one"
+        )
+        try await waitUntil { await queue.pendingCount == 0 }
+    }
+
     func testPerformInvokesSlotOpenedOnlyWhenSlotOpens() async throws {
         let queue = TurnExecutionQueue()
         let gate = Gate()
