@@ -136,3 +136,113 @@ func inkling2InstallExpertArenas(
     )
     return line
 }
+
+// MARK: - The local inference server, as a real listening socket
+
+/// The checkpoint installed in the shared engine AND the local server listening
+/// on a port of its own, with every default the suite changes saved so
+/// `restore()` can put the operator's machine back.
+///
+/// A suite needs this rather than more engine-level cases when the thing under
+/// test is the WIRE: the routes' own defaults, the envelopes they write and the
+/// rows they log are each invisible from inside the engine.
+///
+/// Ports are per-suite because a second `start()` cannot bind one that is
+/// already listening, and a failed bind turns into an `XCTSkip` on `/health`
+/// rather than a failure -- lost coverage that still reads green. 8791-8797
+/// belong to the published-turn and queue-wait suites and 8798 to the dogfood
+/// file, so a new caller takes 8788 upward and greps for the number first.
+struct Inkling2ServerFixture {
+    let port: Int
+    /// The checkpoint in the shared engine, held until the very end: an engine
+    /// that deallocates unmaps the `bytesNoCopy` shard buffers out from under
+    /// the runtime, which surfaces as a SIGSEGV far from here.
+    let loaded: (
+        engine: DynaMoeEngine,
+        directory: URL,
+        tokenizer: DynaMoeTokenizer,
+        config: Inkling2Config,
+        modelConfig: ModelConfig
+    )
+    /// The store every row of this suite's requests lands in, so a case can read
+    /// back what the server recorded without touching the operator's log.
+    let logStore: ServerRequestLogStore
+    /// Restored by `restore()`; a caller has no reason to read it.
+    let savedDefaults: [(key: String, value: Any?)]
+
+    /// Stops the server, restores every default, gives the shared engine its
+    /// empty state, then drops the checkpoint last.
+    func restore() async {
+        await ServerController.shared.stop()
+        let defaults = UserDefaults.standard
+        for (key, value) in savedDefaults {
+            if let value { defaults.set(value, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        ServerRequestLogRecorder.shared.useOverrideStore(nil)
+        inkling2UnconfigureAppOrderEngine()
+        withExtendedLifetime(loaded) {}
+    }
+}
+
+/// Configures the app-order engine, starts the server on `port`, and polls
+/// `/health` until it answers.
+///
+/// `settings` are extra defaults to install for the suite. They are applied after
+/// the base ones, and every key is restored by `restore()` whether or not the
+/// caller overrode it. No API key is configured because the suites post
+/// unauthenticated requests, and a key saved on the developer's machine would
+/// turn every expectation into a 401.
+func inkling2StartServerFixture(
+    port: Int,
+    settings: [String: Any] = [:]
+) async throws -> Inkling2ServerFixture {
+    let loaded = try inkling2ConfigureAppOrderEngine()
+    let defaults = UserDefaults.standard
+    let saved = [
+        ServerController.enabledKey,
+        ServerController.portKey,
+        ServerController.apiKeyKey,
+        ServerController.maxPromptTokensKey,
+        ServerController.queueTimeoutKey
+    ].map { (key: $0, value: defaults.object(forKey: $0)) }
+    defaults.set(true, forKey: ServerController.enabledKey)
+    defaults.set(port, forKey: ServerController.portKey)
+    defaults.removeObject(forKey: ServerController.apiKeyKey)
+    for (key, value) in settings { defaults.set(value, forKey: key) }
+
+    let logStore = ServerRequestLogStore.inMemory()
+    ServerRequestLogRecorder.shared.useOverrideStore(logStore)
+    let fixture = Inkling2ServerFixture(
+        port: port, loaded: loaded, logStore: logStore, savedDefaults: saved
+    )
+
+    if ServerController.shared.isRunning { await ServerController.shared.stop() }
+    ServerController.shared.start()
+
+    let deadline = Date().addingTimeInterval(20)
+    while Date() < deadline {
+        if let (_, response) = try? await URLSession.shared.data(
+            from: URL(string: "http://127.0.0.1:\(port)/health")!
+        ), (response as? HTTPURLResponse)?.statusCode == 200 {
+            return fixture
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+    }
+    await fixture.restore()
+    throw XCTSkip("the local server never answered /health on port \(port)")
+}
+
+/// The store appends on a background queue, so a row assertion polls.
+func inkling2WaitForLoggedRow(
+    in store: ServerRequestLogStore,
+    matching predicate: @escaping (ServerRequestLog) -> Bool
+) async throws -> ServerRequestLog? {
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline {
+        let rows = await store.fetch(limit: 50)
+        if let hit = rows.first(where: predicate) { return hit }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    return nil
+}

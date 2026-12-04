@@ -2365,7 +2365,14 @@ final class ServerController: ObservableObject {
             created: Int(Date().timeIntervalSince1970),
             model: plan.modelName,
             choices: [.init(index: 0, message: message, finishReason: finishReason)],
-            usage: .init(promptTokens: plan.promptTokenCount, completionTokens: result.tokensGenerated)
+            usage: .init(
+                promptTokens: plan.promptTokenCount,
+                completionTokens: result.tokensGenerated,
+                // The turn's own count of rows it skipped. A local engine knows
+                // exactly; `prompt_tokens` stays the whole prompt either way,
+                // which is OpenAI's convention for this pair.
+                cachedTokens: result.prefixTokensReused
+            )
         )
     }
 
@@ -2392,7 +2399,11 @@ final class ServerController: ObservableObject {
             created: Int(Date().timeIntervalSince1970),
             model: plan.modelName,
             choices: [.init(text: text, index: 0, finishReason: finishReason)],
-            usage: .init(promptTokens: plan.promptTokenCount, completionTokens: result.tokensGenerated)
+            usage: .init(
+                promptTokens: plan.promptTokenCount,
+                completionTokens: result.tokensGenerated,
+                cachedTokens: result.prefixTokensReused
+            )
         )
     }
 
@@ -2438,6 +2449,16 @@ final class ServerController: ObservableObject {
             row.finishReason = finishReason
             row.toolCalls = toolRecords
             row.responseBody = responseBody
+            // The engine's own count of prompt rows it resumed instead of
+            // prefilling, recorded the way a cloud provider's cache split is: a
+            // subset of the prompt, and absent rather than zero when nothing was
+            // reused, so "no cache detail" never reads as "nothing cached".
+            // Clamped to the prompt for the reason `noteProviderUsage` clamps,
+            // because every reader subtracts this from `inputTokens`.
+            if result.prefixTokensReused > 0 {
+                let prompt = max(0, row.inputTokens ?? result.prefixTokensReused)
+                row.cachedInputTokens = min(max(0, result.prefixTokensReused), prompt)
+            }
         }
     }
 
@@ -2802,15 +2823,27 @@ final class ServerController: ObservableObject {
                     try await sse(chunkBuffer(.init(role: nil, content: nil, reasoningContent: nil, toolCalls: nil), finishReason: finishReason))
                     // Final usage chunk, when the client asked for it with
                     // `stream_options.include_usage`.
-                    let usageTail = OpenAIUsage(promptTokens: promptTokensBox.get(), completionTokens: result.tokensGenerated)
+                    let usageTail = OpenAIUsage(
+                        promptTokens: promptTokensBox.get(),
+                        completionTokens: result.tokensGenerated,
+                        cachedTokens: result.prefixTokensReused
+                    )
+                    var usagePayload: [String: Any] = [
+                        "prompt_tokens": usageTail.promptTokens,
+                        "completion_tokens": usageTail.completionTokens,
+                        "total_tokens": usageTail.totalTokens,
+                    ]
+                    // The same rule the non-streaming body applies: the nested
+                    // object is present only when the turn reused rows, so a
+                    // client's parser sees one shape per condition rather than
+                    // an empty object to interpret.
+                    if let cached = usageTail.cachedTokens, cached > 0 {
+                        usagePayload["prompt_tokens_details"] = ["cached_tokens": cached]
+                    }
                     if includeUsage, let data = try? JSONSerialization.data(withJSONObject: [
                         "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                         "choices": [],
-                        "usage": [
-                            "prompt_tokens": usageTail.promptTokens,
-                            "completion_tokens": usageTail.completionTokens,
-                            "total_tokens": usageTail.totalTokens,
-                        ],
+                        "usage": usagePayload,
                     ]) {
                         try await sse(ByteBuffer(data: data))
                     }

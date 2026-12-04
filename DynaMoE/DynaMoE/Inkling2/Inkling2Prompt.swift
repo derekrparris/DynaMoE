@@ -459,6 +459,64 @@ nonisolated public struct Inkling2Prompt: Sendable {
         }
     }
 
+    /// The semantic parts of an assistant turn the model has already RENDERED.
+    ///
+    /// A resumed turn hands this renderer the raw generation the server recorded,
+    /// and that text carries the family's own markers: this checkpoint has no
+    /// assistant prefix, so the model emits `<|message_model|>` itself and the
+    /// cache holds it. Passing that text to `render(turn:)` as `content` wraps it
+    /// a SECOND time, and the prompt then diverges from the pinned sequence at
+    /// the first generated token past the role marker -- so every follow-up
+    /// re-prefills its predecessor's answer, which is the whole per-turn saving
+    /// multi-turn reuse exists for. Measured on the published checkpoint before
+    /// this reduction existed: turn two of a two-turn API conversation reused
+    /// 182 of its 211 prompt rows, i.e. the first prompt plus exactly one
+    /// generated token, instead of the 196 the pin actually held.
+    ///
+    /// Returns nil when the text is not a rendering of this family's assistant
+    /// turn, which is what a client's plain echo looks like; the caller then
+    /// renders it as content, exactly as it did before.
+    public func splitRenderedAssistantTurn(_ text: String) -> (reasoning: String?, content: String)? {
+        guard text.hasPrefix(markers.model) else { return nil }
+        var rest = text.dropFirst(markers.model.count)
+        var reasoning: String?
+        var content: String?
+        while true {
+            let marker: String
+            let isThinking: Bool
+            if rest.hasPrefix(markers.contentThinking) {
+                marker = markers.contentThinking
+                isThinking = true
+            } else if rest.hasPrefix(markers.contentText) {
+                marker = markers.contentText
+                isThinking = false
+            } else {
+                // A tool-call block or anything else this reduction does not
+                // model: the renderer cannot reproduce the text, so the caller
+                // must fall back rather than guess.
+                return nil
+            }
+            rest = rest.dropFirst(marker.count)
+            let body: Substring
+            if let end = rest.range(of: markers.endMessage) {
+                body = rest[rest.startIndex..<end.lowerBound]
+                rest = rest[end.upperBound...]
+            } else {
+                // A budget that ran out inside the block: the cache holds the
+                // text without its closer, and so must the re-render.
+                body = rest
+                rest = rest[rest.endIndex...]
+            }
+            if isThinking { reasoning = String(body) } else { content = String(body) }
+            guard rest.hasPrefix(markers.model) else { break }
+            rest = rest.dropFirst(markers.model.count)
+        }
+        // Only the end-sampling marker may follow the last block; anything else
+        // means the shape is not one this renderer produced.
+        guard rest.isEmpty || rest == markers.contentModelEndSampling else { return nil }
+        return (reasoning, content ?? "")
+    }
+
     /// The typed content blocks of one message. Internal rather than private so
     /// the image-placement refusal can be exercised on a role the turn enum
     /// cannot express (an assistant turn carrying a picture).

@@ -51,71 +51,14 @@ final class Inkling2QueueWaitTests: XCTestCase {
     /// the 120-second default.
     private static let queueWaitSeconds = 1.0
 
-    /// The checkpoint installed in the shared engine, plus everything this
-    /// suite changes and must put back.
-    private struct Fixture {
-        let loaded: (
-            engine: DynaMoeEngine,
-            directory: URL,
-            tokenizer: DynaMoeTokenizer,
-            config: Inkling2Config,
-            modelConfig: ModelConfig
+    /// The shared fixture: the checkpoint in the shared engine plus a real
+    /// server on this suite's own port, with the queue budget this suite needs.
+    /// `restore()` puts every default back and drops the checkpoint.
+    private func makeFixture() async throws -> Inkling2ServerFixture {
+        try await inkling2StartServerFixture(
+            port: Self.port,
+            settings: [ServerController.queueTimeoutKey: Self.queueWaitSeconds]
         )
-        let savedDefaults: [(key: String, value: Any?)]
-        let logStore: ServerRequestLogStore
-
-        /// Stops the server, restores every default, gives the shared engine its
-        /// empty state and keeps the shard mappings alive until the very end (an
-        /// engine that deallocates unmaps the `bytesNoCopy` buffers out from
-        /// under the runtime, which surfaces as a SIGSEGV far from here).
-        func restore() async {
-            await ServerController.shared.stop()
-            let defaults = UserDefaults.standard
-            for (key, value) in savedDefaults {
-                if let value { defaults.set(value, forKey: key) }
-                else { defaults.removeObject(forKey: key) }
-            }
-            ServerRequestLogRecorder.shared.useOverrideStore(nil)
-            inkling2UnconfigureAppOrderEngine()
-            withExtendedLifetime(loaded) {}
-        }
-    }
-
-    private func makeFixture() async throws -> Fixture {
-        let loaded = try inkling2ConfigureAppOrderEngine()
-        let defaults = UserDefaults.standard
-        let saved = [
-            ServerController.enabledKey,
-            ServerController.portKey,
-            ServerController.apiKeyKey,
-            ServerController.queueTimeoutKey
-        ].map { (key: $0, value: defaults.object(forKey: $0)) }
-        // The suite sends unauthenticated requests, so a key saved on the
-        // developer's machine must not turn every expectation into a 401.
-        defaults.set(true, forKey: ServerController.enabledKey)
-        defaults.set(Self.port, forKey: ServerController.portKey)
-        defaults.removeObject(forKey: ServerController.apiKeyKey)
-        defaults.set(Self.queueWaitSeconds, forKey: ServerController.queueTimeoutKey)
-        // Rows go to an in-memory store: this suite must never write to the
-        // developer's real request log.
-        let logStore = ServerRequestLogStore.inMemory()
-        ServerRequestLogRecorder.shared.useOverrideStore(logStore)
-
-        if ServerController.shared.isRunning { await ServerController.shared.stop() }
-        ServerController.shared.start()
-
-        let deadline = Date().addingTimeInterval(20)
-        while Date() < deadline {
-            if let (_, response) = try? await URLSession.shared.data(
-                from: URL(string: "http://127.0.0.1:\(Self.port)/health")!
-            ), (response as? HTTPURLResponse)?.statusCode == 200 {
-                return Fixture(loaded: loaded, savedDefaults: saved, logStore: logStore)
-            }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-        await ServerController.shared.stop()
-        inkling2UnconfigureAppOrderEngine()
-        throw XCTSkip("the local server never answered /health on port \(Self.port)")
     }
 
     // MARK: Holding the slot the way the chat UI does
@@ -302,12 +245,6 @@ final class Inkling2QueueWaitTests: XCTestCase {
         in store: ServerRequestLogStore,
         matching predicate: @escaping (ServerRequestLog) -> Bool
     ) async throws -> ServerRequestLog? {
-        let deadline = Date().addingTimeInterval(5)
-        while Date() < deadline {
-            let rows = await store.fetch(limit: 50)
-            if let hit = rows.first(where: predicate) { return hit }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        return nil
+        try await inkling2WaitForLoggedRow(in: store, matching: predicate)
     }
 }
