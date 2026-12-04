@@ -5819,6 +5819,65 @@ public final class AgentHarness {
         return prompt
     }
 
+    /// The web-research grounding guidance the system prompt carries.
+    ///
+    /// The rules live in one place because the block is embedded in five
+    /// per-family prompt branches. It used to be five inline copies of the same
+    /// paragraph, and that is how the guidance and the tests guarding it drifted
+    /// apart: one commit consolidated thirteen rules into six, four of the five
+    /// copies moved with it, and every assertion pinning the retired headings
+    /// stayed red for hundreds of builds while the duplication went unnoticed.
+    ///
+    /// A rule is now added, removed or reworded once, and
+    /// `testAgentHarnessWebResearchPromptGuardrails` fails if a family stops
+    /// advertising one of the rules it names.
+    public enum WebResearchRule: CaseIterable, Sendable {
+        case liveDataSupersedesFrozenMemory
+        case officialVendorDomainsAreGroundTruth
+        case realNamesAndPricesAreGenuine
+        case noInventedURLsOrGenerations
+        case officialHardwareVersusRumors
+        case verifiedResultsNeedNoResearchLoop
+
+        /// The rule as the prompt renders it, without the leading bullet.
+        public var text: String {
+            switch self {
+            case .liveDataSupersedesFrozenMemory:
+                return "Live web data supersedes frozen pre-training memory. Never dismiss results as \"hallucinated\", \"corrupted\", or \"parody\" because names, specs, or prices are newer or unfamiliar."
+            case .officialVendorDomainsAreGroundTruth:
+                return "Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching."
+            case .realNamesAndPricesAreGenuine:
+                return "Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses."
+            case .noInventedURLsOrGenerations:
+                return "NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search."
+            case .officialHardwareVersusRumors:
+                return "Distinguish official shipping hardware (vendor domains) from speculative rumors (\"rumored\", \"leaked\", \"expected\")."
+            case .verifiedResultsNeedNoResearchLoop:
+                return "When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search."
+            }
+        }
+    }
+
+    /// The rules the Inkling 2 branch carries. Its prompt is the checkpoint's own
+    /// template plus a short reminder, so it names three of the six.
+    public static let inkling2GroundingRules: [WebResearchRule] = [
+        .liveDataSupersedesFrozenMemory,
+        .officialVendorDomainsAreGroundTruth,
+        .noInventedURLsOrGenerations
+    ]
+
+    /// The grounding block exactly as the prompt embeds it, `rules` naming the
+    /// subset a family carries. The lines come back unindented because this is
+    /// interpolated into a multi-line string literal that already contributes
+    /// the prompt's own indentation.
+    public static func webResearchGroundingRules(_ rules: [WebResearchRule] = WebResearchRule.allCases) -> String {
+        var block = "Web Research Grounding Rules:"
+        for rule in rules {
+            block += "\n- " + rule.text
+        }
+        return block
+    }
+
     public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, mode: AgentMode = .code) -> String {
         var cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanBase.isEmpty {
@@ -5937,13 +5996,7 @@ public final class AgentHarness {
             - For any file the user names, use its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename, and never assume the working directory already contains the file.
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 
-            Web Research Grounding Rules:
-            - Live web data supersedes frozen pre-training memory. Never dismiss results as "hallucinated", "corrupted", or "parody" because names, specs, or prices are newer or unfamiliar.
-            - Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching.
-            - Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses.
-            - NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search.
-            - Distinguish official shipping hardware (vendor domains) from speculative rumors ("rumored", "leaked", "expected").
-            - When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search.
+            \(AgentHarness.webResearchGroundingRules())
             </IMPORTANT>
             """
         } else if isGemma4Model {
@@ -5964,13 +6017,7 @@ public final class AgentHarness {
             - For any file the user names, use its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename, and never assume the working directory already contains the file.
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 
-            Web Research Grounding Rules:
-            - Live web data supersedes frozen pre-training memory. Never dismiss results as "hallucinated", "corrupted", or "parody" because names, specs, or prices are newer or unfamiliar.
-            - Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching.
-            - Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses.
-            - NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search.
-            - Distinguish official shipping hardware (vendor domains) from speculative rumors ("rumored", "leaked", "expected").
-            - When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search.
+            \(AgentHarness.webResearchGroundingRules())
             </IMPORTANT>
             """
         } else if isInkling2Model {
@@ -5980,10 +6027,7 @@ public final class AgentHarness {
             prompt += """
 
 
-            Web Research Grounding Rules:
-            - Live web data supersedes frozen pre-training memory. Never dismiss results as "hallucinated", "corrupted", or "parody" because names, specs, or prices are newer or unfamiliar.
-            - Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching.
-            - NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search.
+            \(AgentHarness.webResearchGroundingRules(AgentHarness.inkling2GroundingRules))
 
             Tool Result Format & Reading Guidance:
             Tool results arrive as text blocks after the tool's name, not as JSON, and may carry `--- content ---` sections, truncation markers and page hints. Read the content section as the actual file/page text; `next_start_line`/`continuation_hint` mean the result was paged, so call the tool again with that start line rather than assuming the document is broken.
@@ -5998,13 +6042,7 @@ public final class AgentHarness {
             prompt += """
 
 
-            Web Research Grounding Rules:
-            - Live web data supersedes frozen pre-training memory. Never dismiss results as "hallucinated", "corrupted", or "parody" because names, specs, or prices are newer or unfamiliar.
-            - Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching.
-            - Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses.
-            - NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search.
-            - Distinguish official shipping hardware (vendor domains) from speculative rumors ("rumored", "leaked", "expected").
-            - When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search.
+            \(AgentHarness.webResearchGroundingRules())
 
             Tool Result Format & Reading Guidance:
             Tool results arrive inside the tool-output markers as plain text, not JSON, and may carry `--- content ---` sections, truncation markers and page hints. Read the content section as the actual file/page text; `next_start_line`/`continuation_hint` mean the result was paged, so call the tool again with that start line rather than assuming the document is broken.
@@ -6037,13 +6075,7 @@ public final class AgentHarness {
             - For any file the user names, use its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename, and never assume the working directory already contains the file.
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 
-            Web Research Grounding Rules:
-            - Live web data supersedes frozen pre-training memory. Never dismiss results as "hallucinated", "corrupted", or "parody" because names, specs, or prices are newer or unfamiliar.
-            - Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching.
-            - Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses.
-            - NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search.
-            - Distinguish official shipping hardware (vendor domains) from speculative rumors ("rumored", "leaked", "expected").
-            - When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search.
+            \(AgentHarness.webResearchGroundingRules())
             </IMPORTANT>
             """
         }
