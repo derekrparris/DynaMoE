@@ -58,7 +58,7 @@ final class Inkling2QueueWaitTests: XCTestCase {
 
     /// A port of its own, so a developer's app on 8787 or a leftover socket
     /// from another suite cannot decide this case's answer.
-    private static let port = 8797
+    private static let port = TestServerPort.inkling2QueueWait
 
     /// One second: long enough that the wait is measurably a wait, short enough
     /// that a queued request costs the suite a second rather than two minutes.

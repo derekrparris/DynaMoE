@@ -3559,7 +3559,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             "the span has to exceed the placeholder it replaces or there is nothing to check"
         )
 
-        let port = 8791
+        let port = TestServerPort.deepSeekImageChat
         let question = "what is in this picture?"
         try await withLocalServer(on: port) { store in
             let plain = try await postChat(port: port, text: question, imageBase64: nil)
@@ -3801,7 +3801,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
 
         // A different private port from `#78`'s, so neither case can inherit the
         // other's listening socket if a stop ever leaves one behind.
-        let port = 8792
+        let port = TestServerPort.deepSeekImageMessages
         let question = "what is in this picture?"
         try await withLocalServer(on: port) { store in
             let plain = try await postMessages(port: port, text: question, imageBase64: nil)
@@ -3881,7 +3881,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
 
         // A different private port from `#78`'s and `#79`'s, so no case can inherit
         // another's listening socket if a stop ever leaves one behind.
-        let port = 8793
+        let port = TestServerPort.deepSeekTokenCountRoute
         let text = "Name one file in this repository."
         try await withLocalServer(on: port) { store in
             let counted = try await postTokenCount(port: port, text: text)
@@ -4299,7 +4299,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
         )
         XCTAssertGreaterThan(estimate.spanPositions, 1)
 
-        let port = 8793
+        let port = TestServerPort.deepSeekStreamedImageChat
         let question = "what is in this picture?"
         try await withLocalServer(on: port) { store in
             let plain = try await streamChat(port: port, text: question, imageBase64: nil)
@@ -4393,7 +4393,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
         )
         XCTAssertGreaterThan(estimate.spanPositions, 1)
 
-        let port = 8794
+        let port = TestServerPort.deepSeekStreamedImageMessages
         let question = "what is in this picture?"
         try await withLocalServer(on: port) { store in
             let plain = try await streamMessages(port: port, text: question, imageBase64: nil)
@@ -4475,7 +4475,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             withExtendedLifetime(engine) {}
         }
 
-        let port = 8795
+        let port = TestServerPort.deepSeekModelsAdvertise
         try await withLocalServer(on: port) { _ in
             let (data, response) = try await URLSession.shared.data(
                 from: URL(string: "http://127.0.0.1:\(port)/v1/models")!
@@ -4582,7 +4582,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             snapshot.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
                 .dropFirst("models--".count)
         ).replacingOccurrences(of: "--", with: "/")
-        let port = 8796
+        let port = TestServerPort.deepSeekModelsRouteShape
 
         try await withLocalServer(on: port) { store in
             let openAIList = try await fetchJSON(port: port, path: "/v1/models")
@@ -4695,7 +4695,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             unloadSharedEngine()
             withExtendedLifetime(engine) {}
         }
-        let port = 8798
+        let port = TestServerPort.deepSeekStreamedUsageTail
 
         func stream(askingForUsage: Bool) async throws -> String {
             let options = askingForUsage ? #","stream_options":{"include_usage":true}"# : ""
@@ -4753,7 +4753,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             unloadSharedEngine()
             withExtendedLifetime(engine) {}
         }
-        let port = 8799
+        let port = TestServerPort.deepSeekLegacyCompletions
 
         func post(_ body: String) async throws -> (status: Int, text: String) {
             var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/completions")!)
@@ -4877,7 +4877,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
         guard tokenizer != nil else {
             throw XCTSkip("the checkpoint's tokenizer could not be opened")
         }
-        let port = 8801
+        let port = TestServerPort.deepSeekLogitBias
 
         func ask(bias: [Int: Float]?) async throws -> String {
             var body: [String: Any] = [
@@ -4963,7 +4963,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             unloadSharedEngine()
             withExtendedLifetime(engine) {}
         }
-        let port = 8802
+        let port = TestServerPort.deepSeekReplyBudget
 
         func ask(_ budgetFields: String) async throws -> (completion: Int, finish: String) {
             var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
@@ -5021,7 +5021,7 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
             unloadSharedEngine()
             withExtendedLifetime(engine) {}
         }
-        let port = 8803
+        let port = TestServerPort.deepSeekModelId
 
         let info = try await MainActor.run { () -> CompletionEngine.LoadedModelInfo in
             try XCTUnwrap(CompletionEngine.shared.loadedModelInfo)

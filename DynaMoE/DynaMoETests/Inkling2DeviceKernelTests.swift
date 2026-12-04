@@ -10983,7 +10983,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 shardBuffers: [:], activeLoadedModelPath: nil
             )
         }
-        let port = 8796
+        let port = TestServerPort.inkling2DeviceKernel
         let store = ServerRequestLogStore.inMemory()
         defaults.set(true, forKey: ServerController.enabledKey)
         defaults.set(port, forKey: ServerController.portKey)

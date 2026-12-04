@@ -244,9 +244,9 @@ final class Inkling2ReplyTests: XCTestCase {
 @MainActor
 final class Inkling2ReplyWireTests: XCTestCase {
 
-    /// A port of its own, above the resumed-session suite's 8788. 8791-8798
-    /// belong to the published-turn, vision, queue-wait and dogfood suites.
-    private static let port = 8789
+    /// A port of its own, taken from `TestServerPort` so it cannot be the one a
+    /// case running beside it binds.
+    private static let port = TestServerPort.inkling2Reply
 
     private struct Reply {
         let status: Int

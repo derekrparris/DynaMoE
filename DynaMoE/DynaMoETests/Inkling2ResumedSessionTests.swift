@@ -33,10 +33,9 @@ final class Inkling2ResumedSessionTests: XCTestCase {
 
     // MARK: Fixture
 
-    /// A port of its own. 8791-8797 belong to the published-turn and queue-wait
-    /// suites and 8798 to the dogfood file, so this suite takes the next free
-    /// number rather than sharing a socket with a case that may run beside it.
-    private static let port = 8788
+    /// A port of its own, taken from `TestServerPort` so it cannot be the one a
+    /// case running beside it binds.
+    private static let port = TestServerPort.inkling2ResumedSession
 
     /// Sixteen tokens: enough for a visible answer, small enough that two turns
     /// cost the suite seconds rather than minutes.

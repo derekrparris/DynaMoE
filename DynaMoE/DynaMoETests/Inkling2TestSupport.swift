@@ -147,11 +147,13 @@ func inkling2InstallExpertArenas(
 /// test is the WIRE: the routes' own defaults, the envelopes they write and the
 /// rows they log are each invisible from inside the engine.
 ///
-/// Ports are per-suite because a second `start()` cannot bind one that is
-/// already listening, and a failed bind turns into an `XCTSkip` on `/health`
-/// rather than a failure -- lost coverage that still reads green. 8791-8797
-/// belong to the published-turn and queue-wait suites and 8798 to the dogfood
-/// file, so a new caller takes 8788 upward and greps for the number first.
+/// The port comes from `TestServerPort`, which is the whole registry: a suite
+/// takes its own because a second `start()` cannot bind one that is already
+/// listening, and a failed bind turns into an `XCTSkip` on `/health` rather than
+/// a failure, so a collision is lost coverage that still reads green. This
+/// comment used to be the registry, and it had drifted three times, which is why
+/// `TestServerPortTests` now checks the table instead of a reader checking this
+/// sentence.
 struct Inkling2ServerFixture {
     let port: Int
     /// The checkpoint in the shared engine, held until the very end: an engine

@@ -39,12 +39,7 @@ final class Inkling2VisionTests: XCTestCase {
     }
 
     private func snapshot() throws -> URL {
-        let path = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
-        guard FileManager.default.fileExists(atPath: path.path) else {
-            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(path.path)")
-        }
-        return path
+        try inkling2SnapshotDirectory()
     }
 
     private func makeForward() throws -> Inkling2VisionForward {
@@ -516,28 +511,11 @@ final class Inkling2VisionTests: XCTestCase {
     func configureAppOrderEngine() throws -> (
         directory: URL, tokenizer: DynaMoeTokenizer, config: Inkling2Config
     ) {
-        let directory = try snapshot()
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal GPU device") }
-        let tokenizer = try DynaMoeTokenizer(
-            tokenizerPath: directory.appendingPathComponent("tokenizer.json").path
-        )
-        let modelConfig = try XCTUnwrap(ModelConfig.load(from: directory))
-        let config = try Inkling2Config.decode(
-            contentsOf: directory.appendingPathComponent("config.json")
-        )
-        let engine = try DynaMoeEngine(filePath: directory.path)
-        self.engine = engine
-        let indexed = try engine.getSummary()
-        let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength)
-        )
-        var buffers: [UInt32: MTLBuffer] = [:]
-        buffers = try inkling2MetalShardBuffers(summary, device: device)
-        CompletionEngine.shared.configure(
-            summary: summary, modelConfig: modelConfig, tokenizer: tokenizer,
-            shardBuffers: buffers, activeLoadedModelPath: directory.path
-        )
-        return (directory, tokenizer, config)
+        // Delegates rather than keeping a second copy of the loader; retaining
+        // the engine on `self` is the half only this caller needs.
+        let loaded = try inkling2ConfigureAppOrderEngine()
+        self.engine = loaded.engine
+        return (loaded.directory, loaded.tokenizer, loaded.config)
     }
 
     /// A turn must actually use the Metal visit runner: a silent host fallback
@@ -1115,7 +1093,7 @@ extension Inkling2VisionTests {
         let grid = try Inkling2ImagePixels.cells(pixels).grid
         XCTAssertEqual(grid, Inkling2ImageGrid(cellRows: 1, cellColumns: 2))
 
-        let port = 8795
+        let port = TestServerPort.inkling2Vision
         try await withLocalServer(port: port) { _ in
             let catalog = try await getModels(port: port)
             let vision = (catalog.first?["capabilities"] as? [String: Any])?["vision"] as? Bool
