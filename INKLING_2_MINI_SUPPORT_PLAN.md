@@ -62,8 +62,13 @@ That guard now throws `promptTooLong` like the generic path, the server's own to
 the `context_length_exceeded` code it was missing, and three default-run cases pin the result in
 4.99 s: a real turn stopped on its first frame (1 of 128 tokens, slot returned), the engine's
 refusal measured at the declaration plus one position, and the ceiling over a real listening server
-on BOTH protocols. Queueing behind a real turn, model switching mid-preparation, a long session
-through the server and the low-memory envelope remain unwitnessed, and are named below.
+on BOTH protocols. Slice 88 then took the queue: a real turn launched through the engine (the chat
+UI's own path) holds the single-flight slot while real HTTP requests arrive with the queue timeout
+lowered to one second, and both transports answer the wait the queue promises -- **408
+`request_timeout`** on the non-streaming route and an **error frame inside a 200** on the streaming
+one -- after a measured 1.02 s of waiting rather than the 503 this path used to return on arrival. Two
+default-run cases, 5.0 s. Model switching mid-preparation, a long session through the server and the
+low-memory envelope remain unwitnessed, and are named below.
 **Slice-level detail carried below the status line** (the long form of the loaded-port
 records; it was displaced out of the status paragraph by later edits and is kept here
 because the facts in it are the slice records' evidence):
@@ -4466,6 +4471,108 @@ reference-bound items (the two activation quantizers, the positions-0-3 fidelity
 `testTheTowerMatchesTheReferenceStageByStage`). Nothing here re-opens Phase 7's tiled prefill half or
 Phase 8.
 
+### Slice 88: A request that waits for a busy engine, observed over the wire instead of through a hand-flipped probe (Phase 9 item 2)
+
+**Route.** SubQ's decisions API, re-taken on slice 87's shape: `next_slice` -> `queued_408` **0.9461**
+(confidence 0.9326, decisive) against `resumed_session` 0.0226, `cleanup` 0.0167, `vision_pricing`
+0.0117 and `model_switch` 0.0030; `is_exit_gate` **0.9935** and `needs_absent_machine` **0.0075**. A
+second route bounded the shape: `inapp_plus_streaming` **0.6475** at confidence **0.5300** -- a
+MID-BAND answer, so it was not followed on the number. It was followed on the reasoning behind it,
+which this record states rather than inherits: the in-app half is the `408`-instead-of-`503` claim
+item 2 names, the streaming half is the same condition where it cannot be a status code and costs one
+more request against a fixture already held, and the FIFO-behind-a-real-server-turn half costs a
+whole real server turn's prefill (a shape this family has never timed) to change one string. That
+last half is named as unwitnessed below rather than quietly dropped.
+
+**What was unwitnessed, precisely.** `ServerQueueLogicTests` has twenty-four cases for
+`TurnExecutionQueue` and every one of them hands the queue a `slotProbe:` closure the test flips by
+hand. That is the right way to unit-test a FIFO, and it means three pieces of the shipped path had
+never been observed together: the queue's own wiring of `slotProbe` to
+`CompletionEngine.shared.isActive`, the routes' `queueWaitTimeout:` wiring (four call sites, all
+reading `dynamoe_server_queue_timeout`), and the two error SHAPES -- a status code on the non-streaming
+route, an error frame inside a committed 200 on the streaming one.
+
+**The fixture is a real engine slot, held the way the chat UI holds it.** Two new default-run cases
+(`DynaMoETests/Inkling2QueueWaitTests.swift`, a new file, picked up by the file-system-synchronized
+target) load the checkpoint in the app's order, start a real `ServerController` on **8797**, lower
+`dynamoe_server_queue_timeout` to **1.0** and then call `CompletionEngine.launchTurn` directly --
+the same entry point `ContentView.startAutoregressiveGeneration` uses, not a scripted executor and
+not a probe. The held prompt is a counting task with a 1024-token budget, so the turn cannot end on
+its own during the couple of seconds these cases take: the claim is about a BUSY engine, and a turn
+that finished early would prove nothing while looking like a passing run. Two details are load-bearing
+and both are silent when wrong: the timeout must be stored as a `Double` (an `Int` under that key
+decodes as nil and silently restores the 120-second default), and the port is unauthenticated with
+rows routed to an in-memory store so the suite never writes to the developer's real request log.
+
+| Case | What it witnesses | Measured |
+| --- | --- | --- |
+| `testARequestQueuedBehindARealInAppGenerationAnswers408` | the non-streaming route's timeout, its message and its row | **2.38-2.77 s** |
+| `testThatSameWaitOnTheStreamingRouteIsAnErrorFrameInsideA200` | the same condition where the route has already committed 200 | **2.56-2.66 s** |
+
+**The measurement.** The non-streaming request answers
+`408 {"error":{"message":"Request timed out waiting for a generation running in the DynaMoE app","type":"request_timeout"}}`
+after **1.02 s** against a 1.0 s budget -- the 20 ms poll cadence is the whole overshoot -- and the
+streaming request answers `200 text/event-stream` in **1.00 s** with `data: {"error":{...
+"type":"request_timeout"}}` followed by `data: [DONE]`. Three assertions are deliberately separate
+because each half fails differently: the elapsed time proves the request waited out its budget rather
+than being refused on arrival (the pre-`#83` behaviour, and the old 503); the status and `type` prove
+the wire carries a timeout a client can act on; and the message proves a client can tell which of the
+two things it waited on, which is the entire reason `SlotWaitOutcome` has two timeout cases. The
+streaming case additionally asserts that NO `chat.completion.chunk` frame appears, because a streamed
+refusal that emitted a choice frame would be indistinguishable from a served turn to a client that
+only reads `choices[0]`.
+
+**A finding about the ROW, which cost this slice its first red run.** The first draft asserted the
+streaming row's `httpStatus` was 408 and failed: it is **200**, by construction, because that route
+commits to `200 text/event-stream` before the turn is planned. What distinguishes the row is
+`streamTermination == .errorFrame` (`isError` is true through that, not through the status), and both
+rows carry `queueWaitMs == nil` -- no queue wait is billed, because no turn ever claimed the slot.
+The assertion, not the product, was wrong. Worth recording because the temptation on seeing it is to
+"fix" the row to 408, which would be a lie: the wire really did say 200.
+
+**No production code changed, and the route's defect hypothesis did not reproduce.** The route asked
+`is_a_defect_hunt` **0.8047** (yes), i.e. it expected real slots, real HTTP and the timer paths to
+diverge from the injected-probe model. They did not: the queue's wiring, both message strings, the
+envelope and the row all behaved exactly as slices 83-85 described. The one divergence found was in
+the TEST (above), which is a weaker result and is recorded as one.
+
+**The default run after the change** (`-O`, fresh derived data, `-parallel-testing-enabled NO`,
+`ServerControllerSmokeTests` excluded and run alone as usual, per-case `Test Case` lines counted the
+same way slice 87's log was): **3,047 started, 2,835 passed, 13 failed, 199 skipped, 2,259 s** (the
+suite's own summary reads 3,043 executed / 199 skipped / "32 failures", which counts assertion
+failures rather than cases and under-reports the case total by four -- the same artifact slices 86 and
+87 recorded). That is slice 87's 3,045 / 2,833 / 13 / 199 / 2,245 with **+2 passed and +14 s and 0 new
+skips or failures**, and the same thirteen failures slice 85 traced (four in `DynaMoETests`, nine in
+`ModelDogfoodAndPrefixCacheTests`), with 0 `failed assertion` lines and 0 process restarts. The two new
+cases measured 2.65 s each inside that run. `ServerControllerSmokeTests` alone: 30 cases, 1 skip, 0
+failures in 2.4 s.
+
+**A port collision the growing suite has earned.** **8799** -- this slice's first choice -- is used by
+`DeepSeekV41PublishedTurnTests` (line 4756), and **8798**, which slice 87's ceiling case took, is used
+by the same file (line 4698). Both are opt-in, so the default run never met either; if both did run,
+the second `start()` could not bind and one side would `XCTSkip` on `/health`, which is a loss of
+coverage and never a false pass. Slice 88 moved to 8797 (unused) and leaves slice 87's 8798 as
+one-line cleanup debt rather than editing a case after its validation run. Free ports now start at
+8788.
+
+**What this does not do.** Three dimensions stay unwitnessed and are named: a request queued behind a
+real SERVER turn (the `timedOutBehindTurns` message "Request timed out waiting in the generation
+queue"), which needs a real turn's prefill held open for longer than the budget; a model switch
+landing mid-preparation, which needs a turn caught between its slot claim and its task registration
+and `CompletionEngine` exposes no hook for; and the low-memory envelope, which this machine is not.
+The Anthropic route's rendering of the same timeout is also unobserved here, though it is the same
+`ServerAPIError` through the same `perform` -- the envelope it produces is
+`{"type":"error","error":{"type":"request_timeout",...}}`, and `request_timeout` is not a type
+Anthropic itself defines, so an Anthropic SDK reaches its status-code fallback. That is tolerable
+(the status is 408 either way) and is left alone rather than inventing a type neither protocol has.
+
+**What this leaves.** Phase 9 item 2 now has default-run witnesses for text, images, tools, both
+protocols, the engine seam, cancellation, the over-budget refusal, and the queue wait on both
+transports. What remains is the three dimensions above; then `/v1/models` vision pricing and the
+reference-bound items (the two activation quantizers, the positions-0-3 fidelity step,
+`testTheTowerMatchesTheReferenceStageByStage`). Nothing here re-opens Phase 7's tiled prefill half or
+Phase 8.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -4535,7 +4642,7 @@ The workspace is what spends the storage choice on memory. `Inkling2DeviceWorksp
 **Work**
 
 1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements. *(Slice 85 RAN it: the whole `DynaMoETests` target at `-O` on fresh derived data -- 289 classes, 2,819 passed, 13 failed, 206 skipped and 0 failures inside this port -- plus the Rust core (22) and the server smoke class in isolation (29). The Metal debug layer needed four test-harness fixes before it could answer (three unrounded or oversized threadgroup stagings and one missing buffer binding), and it is now clean: 108 passed, 0 violations, 0 restarts. The 13 failures are named with their causes in slice 85's table; none is reachable from this port's turn path.)*
-2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)* *(Slice 87 took the first and the last of those five, and the last was ALREADY WRONG rather than merely unwitnessed: "this prompt does not fit" had three answers -- the server's token ceiling threw a 400 with no code, the generic KV gate threw `promptTooLong` (400 + `context_length_exceeded`), and this family's own guard threw `engineNotReady`, i.e. a 503 that tells an SDK to retry a prompt only the caller can shorten. The guard now throws `promptTooLong` and the ceiling carries the code, and three default-run cases pin it in 4.99 s: a real turn cancelled on its first frame (1 of 128 tokens, slot returned, `.failedTurn` kind `.cancelled`), the engine's refusal measured at the checkpoint's declared ceiling plus one position (1,048,577 vs a provisioned 1,048,576), and the ceiling over a real listening server on BOTH protocols with the code asserted on the OpenAI envelope. Still unwitnessed: a request queued behind a real turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)*
+2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)* *(Slice 87 took the first and the last of those five, and the last was ALREADY WRONG rather than merely unwitnessed: "this prompt does not fit" had three answers -- the server's token ceiling threw a 400 with no code, the generic KV gate threw `promptTooLong` (400 + `context_length_exceeded`), and this family's own guard threw `engineNotReady`, i.e. a 503 that tells an SDK to retry a prompt only the caller can shorten. The guard now throws `promptTooLong` and the ceiling carries the code, and three default-run cases pin it in 4.99 s: a real turn cancelled on its first frame (1 of 128 tokens, slot returned, `.failedTurn` kind `.cancelled`), the engine's refusal measured at the checkpoint's declared ceiling plus one position (1,048,577 vs a provisioned 1,048,576), and the ceiling over a real listening server on BOTH protocols with the code asserted on the OpenAI envelope. Still unwitnessed: a request queued behind a real turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 88 took the queue: a real turn launched through `CompletionEngine.launchTurn` -- the chat UI's own path -- holds the single-flight slot while real HTTP requests arrive with `dynamoe_server_queue_timeout` lowered to 1.0, and each waits a measured 1.02 s before the answer the queue promises, on both transports: 408 `request_timeout` with a message naming the in-app generation on the non-streaming route, and an error frame plus `[DONE]` inside the already-committed 200 on the streaming one, the latter with its row recording `200` + `streamTermination: .errorFrame` rather than a 408. Two default-run cases, 5.0-5.4 s, and NO production change -- SubQ's `is_a_defect_hunt` predicted a defect at 0.8047 and the queue's wiring, both message strings and the row all matched what slices 83-85 described. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)*
 3. Update the README/project docs, settings/help, architecture labels, quantization display, conformance ledger, and `Benchmarks/PERF_FINDINGS.md` with final findings and rejected optimizations. *(Slice 81 did this family's half: README, the settings guide's KV card, the availability and load comments, the conformance ledger's log line, and a new `Benchmarks/PERF_FINDINGS.md` section carrying the shipped ladder, the measured negatives and the open items. The ARCHITECTURE label and the quantization display were already correct and are pinned by `testDiscoveryNamesTheFamilyAndItsQuantization`. Item 4 -- the validated-revision contract -- is still open.)*
 4. Record which reference revision and checkpoint hash was validated, and make new checkpoint/config rev changes fail closed until revalidated. *(Slice 82 CLOSED this for the family: `Inkling2CheckpointIdentity` records the decoded config's structure, the catalog's slot mapping and the digests of `config.json` / `tokenizer.json` / `chat_template.jinja` / `hf_quant_config.json`, refuses a checkpoint whose graph or prompts moved (by name, with the way past it), reports a re-saved file without refusing it, and is computed and logged once per forward build in `CompletionEngine`. It keys on CONTENT rather than the revision id because this machine holds two revisions of this model with identical blobs for every file the port reads -- the test proving that is `testEverySnapshotOfTheSameModelIsTheSameIdentity`, and it is why a revision-keyed gate would have refused `refs/main`. What it cannot see: the weights' values, which no rule here depends on.)*
 
