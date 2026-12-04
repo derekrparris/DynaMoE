@@ -5051,7 +5051,10 @@ and a fresh request **200 in 7.52 s**, which is what a chain element left unreso
 the writer's relay with no terminal event, so that row still says `.clientDisconnected` and the client's 200
 body still stops mid-stream. The queued arm is fixed because the relay can be handed an event before it finishes;
 the running arm would need the writer to synthesize one after its `for await`, in three writer closures, and none
-of them is witnessed yet. It also does not raise the 20 ms poll cadence for a genuinely busy queue, does not
+of them is witnessed yet. Slice 94 closed that in a place this paragraph did not anticipate: the queue speaks for
+the turn, once, upstream of all three writers, so no writer needed a new arm at all and two real routes (OpenAI
+and Anthropic) now end a cancelled running stream with an error frame, a terminator and an `.errorFrame` row.
+It also does not raise the 20 ms poll cadence for a genuinely busy queue, does not
 touch the two timeout messages (both still correct and still distinguishable), and does not change
 `perform`'s contract, so `ServerQueueLogicTests`' 23 cases are untouched by design rather than by luck.
 
@@ -5078,6 +5081,93 @@ three together **63 executed, 1 skipped, 0 failures**. `ServerQueueLogicTests` i
 survive rather than merely pass: its two cancellation cases (a cancelled CALLER, and
 `testCancelLiveWorkCancelsServerOwnedTurnsOnly`) pin `perform`'s contract as a `CancellationError`, which is
 exactly why the 503 mapping lives in the route and not in the queue.
+
+### Slice 94: A server shutdown meeting a stream that is already producing (Phase 9 item 2)
+
+**Route.** `next_slice` -> `running_streamed_cancel` **0.8563 @ 0.8204** against `claim_before_launch_stop`
+0.1290, `cleanup` 0.0134, `low_memory_envelope` 0.0008 and `phase7_262k` 0.0005; `defect_risk` ->
+**0.9166 yes**; `bundling` -> 0.5718 @ 0.1436, a mid-band answer decided by hand the OTHER way from slice 93's:
+one item, not two, because the runner-up (`stop()` racing a request that holds the turn-slot claim but has not
+launched) has no deterministic seam, and a test that has to win a timing race is worse than no test.
+
+**The other side of the slot.** Slice 93 fixed a stream that was still QUEUED, and it could do that inside
+`streamTurn` because the relay can be handed an event before it finishes: both cancellation points yield
+`.launchFailed` and the writer's existing arm renders it. A stream that is already RUNNING cannot work that
+way, and the reason is in slice 93's own diagnosis of the non-streaming route: cancelling the queue's task
+terminates `launch.stream` (a `makeStream` iterator ends on cancellation), so the `for await` in the route's
+work closure ends with NO terminal event, the closure returns, and `continuation.finish()` closes the relay.
+The writer then leaves its own `for await` with `finishedCleanly == false` and does what it was written to do:
+abort the engine turn and throw, which truncates the HTTP body.
+
+**The defect, measured before the fix.** The new case opens a streamed turn with a four-figure budget, waits
+for the CLIENT to hold token text, then stops the server. Before this slice: `stop()` returned in **0.00 s**,
+the body ended at the last frame the client had already received (the role chunk followed by
+`{"delta":{"content":"The"}}`), the exchange took **8.17 s** and ended with no error frame, no `[DONE]` and a
+socket closed under it, and the row said **`.clientDisconnected`** -- a disconnect that never happened -- with
+`isError` false. Five assertions fail on that, and the truncation is the one failure a client cannot diagnose:
+a body that stops looks exactly like a server that hung.
+
+**What changed, at the one layer that knows the answer.** The turn's own drain is the only code that can tell
+"the turn is over" from "the client stopped reading", so the sentence is said there, once, for all three
+writers:
+
+- `QueuedTurnEvent.isTerminal` names the three events a stream can END on. It is the queue's copy of the
+  writers' `finishedCleanly` set and the two must move together: a future event a writer treats as terminal has
+  to be added here too, or the queue will speak a second terminator after it.
+- `streamTurn` wraps the work's `emit` in a `TerminalEventBox` (a lock box, because the work and the queue-wait
+  heartbeat write the relay from different tasks) and, when the work returns without a terminal event, yields
+  one. `Task.isCancelled` decides which: `serviceUnavailable(cancelledDuringTheTurn)` for a cancellation, and
+  `internalError(streamEndedWithoutSayingHow)` for a turn that simply went quiet, because that second one names
+  a defect in this file rather than a condition to work around.
+- `TurnExecutionQueue.cancelledDuringTheTurn` is now the ONE spelling of "Generation cancelled". It is used by
+  the queue's synthesized event, by `performTurn`'s two throw sites and by all five writer arms that rendered
+  the literal before. Eight literals became one constant, so a streamed and a non-streamed reply to the same
+  condition cannot drift apart.
+- The three writers are untouched apart from a corrected comment on their `if !finishedCleanly` throw, which is
+  now reachable only when the WRITER's own task is cancelled.
+
+**Measured, same fixture, same instrument.**
+
+- OpenAI, `/v1/chat/completions`: the body now ends with the content delta the client already had, then
+  `data: {"error":{"type":"overloaded_error","message":"Generation cancelled"}}`, then `data: [DONE]`. The row
+  is 200, `stream=errorFrame`, `in=197 out=3`, `first=7974 ms`, `queue=0 ms`, with `queueWaitMs` PRESENT, which
+  is what tells a running cancellation apart from a queued one (a queued turn never claims the slot).
+- Anthropic, `/v1/messages`: the turn was inside a thinking block, and the wire shows the block signed and
+  closed before the error -- `content_block_start` (thinking), `thinking_delta`, `signature_delta`,
+  `content_block_stop`, then `event: error` with `overloaded_error` and `Generation cancelled`, and NO
+  `message_stop`, because an error IS that protocol's terminator. Row: 200, `errorFrame`, `proto=anthropic`,
+  `in=195 out=3`.
+- Both routes keep the partial answer and its token count on the row (`out=3`), for the same reason a dropped
+  socket does: a truncated answer is still the answer.
+
+**What this does not do.** It does not close `stop()` racing a request that holds the claim but has not
+launched: that window is a few statements inside the queue task, between `heldClaim = claim` and
+`onSlotOpened?()`, and reaching it deterministically needs a seam the queue does not have. It does not raise
+the 20 ms poll cadence for a busy queue, does not change `perform`'s contract (so `ServerQueueLogicTests`'
+cancellation cases still pin it as a `CancellationError`), and does not make a shutdown wait for the error frame
+to reach the socket: `stop()` cancels live work before it drains the server, and a write that fails anyway is a
+dropped socket like any other.
+
+**Files.** `DynaMoE/DynaMoE/ServerController.swift` (`QueuedTurnEvent.isTerminal`; `TerminalEventBox`;
+`TurnExecutionQueue.cancelledDuringTheTurn` and `.streamEndedWithoutSayingHow`; `streamTurn`'s post-work
+terminal check; eight literals replaced by the constant; three corrected writer comments).
+`DynaMoE/DynaMoETests/Inkling2QueueWaitTests.swift` (two new cases,
+`testStoppingTheServerEndsARunningStreamWithAnErrorFrame` and
+`testStoppingTheServerClosesAnOpenAnthropicBlockBeforeTheError`, plus `RunningStreamProbe`, `StreamSignal` and
+`stopWithARunningStream(in:path:tokenTextMarkers:)`; the class is 12 cases now, up from 10).
+`DynaMoE/DynaMoETests/ServerQueueLogicTests.swift` (two new cases pinning both arms of the queue's new
+sentence: `testAStreamTurnThatReturnsWithoutSayingHowStillTerminatesTheStream` and
+`testACancelledRunningStreamTurnIsToldItWasCancelled`; 23 -> 25).
+
+**Suite.** The whole target at `-O` on `/tmp/dd_inkling94`, `-parallel-testing-enabled NO`,
+`ServerControllerSmokeTests` excluded and run alone: **3,075 started, 2,861 passed, 13 failed, 201 skipped,
+40m16s** (`^Test Case` counting, every started case having a terminal line -- 3,075 started, 3,075 terminal),
+with **0 `failed assertion`** and **0 `Restarting after unexpected exit`**, and the SAME thirteen failures in the
+same places (four in the legacy `DynaMoETests` class, nine in `ModelDogfoodAndPrefixCacheTests`). Against slice
+93's 3,071 / 2,857 / 13 / 201 that is 4 more started, and a name-by-name diff of the two runs' started lines
+shows the delta is EXACTLY the four new cases and nothing else. `ServerControllerSmokeTests` alone: **30
+executed, 1 skipped, 0 failures, 2.10 s**. The two suites that own the changed code,
+`Inkling2QueueWaitTests` (12) plus `ServerQueueLogicTests` (25), **37 executed, 0 failures, 85.2 s**.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 

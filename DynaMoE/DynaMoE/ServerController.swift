@@ -36,6 +36,23 @@ enum QueuedTurnEvent: @unchecked Sendable {
     /// Carries the wire-shaped error so both protocol adapters render their
     /// native envelope (status/type included).
     case launchFailed(ServerAPIError)
+
+    /// Whether this event is one of the things a stream can END on. The three
+    /// SSE writers treat exactly these as terminal (`finishedCleanly`), so the
+    /// queue asks its own relay the same question when deciding whether a turn
+    /// that returned without one still owes its client a sentence.
+    var isTerminal: Bool {
+        switch self {
+        case .ping:
+            return false
+        case .launchFailed:
+            return true
+        case .engine(.failedTurn), .engine(.finished):
+            return true
+        case .engine:
+            return false
+        }
+    }
 }
 
 /// FIFO queue over the engine's single-flight generation slot. Each request
@@ -100,6 +117,24 @@ actor TurnExecutionQueue {
     /// one thing whichever side of the slot it happened on.
     nonisolated static let cancelledBeforeTheSlot =
         "The request was cancelled before it reached the generation slot"
+
+    /// What a client is told when its turn was cancelled while it was RUNNING.
+    ///
+    /// One spelling on purpose: the non-streaming route answers it as a 503,
+    /// both writers render it inside a failed-turn frame once the engine reports
+    /// the cancellation, and the queue SYNTHESIZES it when the cancellation
+    /// arrives before the engine can report anything (see `streamTurn`). Two
+    /// transports answering the same condition must not answer two sentences.
+    nonisolated static let cancelledDuringTheTurn = "Generation cancelled"
+
+    /// What a stream is told when its turn returned without saying how it ended
+    /// and nothing cancelled it.
+    ///
+    /// No caller can cause this, so it names a defect in this file rather than a
+    /// condition to work around -- but it is still SAID, because a truncated
+    /// body is the one failure a client cannot tell from a hung server.
+    nonisolated static let streamEndedWithoutSayingHow =
+        "The turn ended without reporting how it finished"
 
     /// Cancels every live server-owned turn (queued or running). Called on
     /// server shutdown only.
@@ -305,7 +340,29 @@ actor TurnExecutionQueue {
                 return
             }
             onSlotOpened?()
-            await work(claim) { continuation.yield($0) }
+            // The writer's `for await` over this relay ends the moment the task
+            // below is cancelled, because cancelling the consumer terminates the
+            // engine stream it is iterating. A turn cancelled while it RUNS
+            // therefore reaches here without ever having said how it ended, and
+            // the relay simply finished: the writer truncated a 200 whose body
+            // had already carried tokens, with no error frame, no `[DONE]`, and
+            // a row recording `.clientDisconnected` -- a disconnect that never
+            // happened. Nothing above this layer can tell "the turn is over"
+            // from "the client stopped reading", so the queue speaks for the
+            // turn here. `stop()` cancels live work BEFORE it drains the server,
+            // so the writer is still connected and can still be told.
+            let spoke = TerminalEventBox()
+            await work(claim) { event in
+                spoke.note(event)
+                continuation.yield(event)
+            }
+            if !spoke.didSpeak {
+                continuation.yield(.launchFailed(
+                    Task.isCancelled
+                        ? ServerAPIError.serviceUnavailable(Self.cancelledDuringTheTurn)
+                        : ServerAPIError.internalError(Self.streamEndedWithoutSayingHow)
+                ))
+            }
             continuation.finish()
         }
         cancelBox.set { task.cancel() }
@@ -472,6 +529,33 @@ private nonisolated final class ServerTurnCancelBox: @unchecked Sendable {
         let target = cancel
         lock.unlock()
         target?()
+    }
+}
+
+/// Whether a queued turn ever told its client how it ended.
+///
+/// The relay is written from more than one task, since the turn's own work
+/// emits engine events and the queue-wait heartbeat emits pings, and it is READ
+/// from the queue's task after the work returns. The answer therefore crosses
+/// tasks and the lock is what makes that safe rather than merely plausible.
+/// `nonisolated` for the same reason as `SlotDrain`: it is constructed and read
+/// inside the queue's own detached task, which must not hop to the main actor
+/// for it.
+private nonisolated final class TerminalEventBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sawTerminal = false
+
+    func note(_ event: QueuedTurnEvent) {
+        guard event.isTerminal else { return }
+        lock.lock()
+        sawTerminal = true
+        lock.unlock()
+    }
+
+    var didSpeak: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sawTerminal
     }
 }
 
@@ -2360,7 +2444,7 @@ final class ServerController: ObservableObject {
                             // The throw unwinds before any success-path stamping, so the
                             // tokens generated before the failure must reach the row here.
                             Self.recordFailedTurnTokenCount(logBox: logBox, failure: failure)
-                            if failure.cancelled { throw ServerAPIError.serviceUnavailable("Generation cancelled") }
+                            if failure.cancelled { throw ServerAPIError.serviceUnavailable(TurnExecutionQueue.cancelledDuringTheTurn) }
                             throw ServerAPIError.internalError(failure.message)
                         case .finished(let result):
                             Self.recordCompletedTurn(plan: plan, result: result)
@@ -2376,7 +2460,7 @@ final class ServerController: ObservableObject {
                     // wire as a 500 naming a defect that did not happen -- on a turn
                     // that had already generated tokens.
                     if Task.isCancelled {
-                        throw ServerAPIError.serviceUnavailable("Generation cancelled")
+                        throw ServerAPIError.serviceUnavailable(TurnExecutionQueue.cancelledDuringTheTurn)
                     }
                     throw ServerAPIError.internalError("Generation stream closed without a result")
                 } onCancel: {
@@ -2825,9 +2909,9 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? "Generation cancelled" : failure.message
+                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: failure.cancelled ? "Generation cancelled" : failure.message,
+                        message: failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message,
                         type: failure.cancelled ? "cancelled" : "server_error",
                         code: nil
                     ))
@@ -2902,7 +2986,11 @@ final class ServerController: ObservableObject {
                 if finishedCleanly { break }
             }
             if !finishedCleanly {
-                // Client disconnect or queue cancellation: abort the engine turn.
+                // Reached only when THIS writer's task was cancelled: the queue
+                // speaks for any turn that would otherwise end without a terminal
+                // event, so a queue cancellation arrives as one. Abort the engine
+                // turn and unwind, because a client that stopped reading has
+                // nothing left to be told.
                 task.cancel()
                 throw CancellationError()
             }
@@ -3124,9 +3212,9 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? "Generation cancelled" : failure.message
+                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: failure.cancelled ? "Generation cancelled" : failure.message,
+                        message: failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message,
                         type: failure.cancelled ? "cancelled" : "server_error",
                         code: nil
                     ))
@@ -3183,6 +3271,9 @@ final class ServerController: ObservableObject {
                 if finishedCleanly { break }
             }
             if !finishedCleanly {
+                // Same rule as the chat writer: only this writer's own
+                // cancellation reaches here, because the queue answers for a turn
+                // that ends without a terminal event.
                 task.cancel()
                 throw CancellationError()
             }
@@ -3450,10 +3541,10 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? "Generation cancelled" : failure.message
+                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
                     try await ensureStart()
                     try await closeOpenBlocks()
-                    try await errorEvent(failure.cancelled ? "Generation cancelled" : failure.message)
+                    try await errorEvent(failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message)
                     finishedCleanly = true
                 case .engine(.finished(let result)):
                     // Same ordering contract as the OpenAI writer: the row's
@@ -3499,7 +3590,11 @@ final class ServerController: ObservableObject {
                 if finishedCleanly { break }
             }
             if !finishedCleanly {
-                // Client disconnect or queue cancellation: abort the engine turn.
+                // Reached only when THIS writer's task was cancelled: the queue
+                // speaks for any turn that would otherwise end without a terminal
+                // event, so a queue cancellation arrives as one. Abort the engine
+                // turn and unwind, because a client that stopped reading has
+                // nothing left to be told.
                 task.cancel()
                 throw CancellationError()
             }

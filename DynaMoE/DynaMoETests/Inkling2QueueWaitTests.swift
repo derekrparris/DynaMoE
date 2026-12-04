@@ -33,6 +33,13 @@
 //  than the queue's five-second heartbeat (a one-second budget can never see
 //  the keep-alive fire).
 //
+//  Slice 94 then took the same shutdown to the other side of the slot, where a
+//  stream is already carrying tokens. That one needs what no earlier fixture
+//  had: a body read INCREMENTALLY, because a buffered response cannot say
+//  whether the turn had spoken before the stop, and "cancelled while RUNNING" is
+//  the whole claim. Its drain therefore runs on its own task, so the case can
+//  stop the server from a different one.
+//
 
 import HTTPTypes
 import Metal
@@ -884,6 +891,266 @@ final class Inkling2QueueWaitTests: XCTestCase {
         let failure = outcome.transportError.map { " (\($0))" } ?? ""
         let body = outcome.body.isEmpty ? "" : " \(outcome.body)"
         return "\(status)\(failure) after " + String(format: "%.2f s", outcome.seconds) + body
+    }
+
+    // MARK: A server shutdown meeting a stream that is already producing
+
+    /// What one `stop()` with a stream mid-body observed.
+    private struct RunningStreamProbe {
+        /// The body as it stood the instant `stop()` was called, which is the
+        /// witness that the turn had already spoken.
+        let bodyBeforeStop: String
+        /// Everything the client received, start to finish.
+        let body: String
+        let status: Int?
+        let contentType: String
+        let seconds: Double
+        let transportError: String?
+        let stopSeconds: Double
+        let rows: [ServerRequestLog]
+    }
+
+    /// What the streaming drain has seen, readable from the case's own task
+    /// while the drain runs. A lock box because the two are separate tasks and
+    /// one polls what the other writes.
+    private nonisolated final class StreamSignal: @unchecked Sendable {
+        private let lock = NSLock()
+        /// What a frame carrying TOKEN text looks like on this protocol, and NOT
+        /// what the opening frame looks like: OpenAI's role frame and Anthropic's
+        /// `message_start` are both written before prefill, so stopping on one of
+        /// those would stop a server that had generated nothing.
+        private let tokenTextMarkers: [String]
+        private var spoke = false
+        private var text = ""
+
+        init(tokenTextMarkers: [String]) {
+            self.tokenTextMarkers = tokenTextMarkers
+        }
+
+        func note(_ line: String) {
+            lock.lock()
+            text += line + "\n"
+            if tokenTextMarkers.contains(where: { line.contains($0) }) {
+                spoke = true
+            }
+            lock.unlock()
+        }
+
+        var sawTokenText: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return spoke
+        }
+
+        var snapshot: String {
+            lock.lock()
+            defer { lock.unlock() }
+            return text
+        }
+    }
+
+    /// Opens a streamed request, stops the server the moment the CLIENT has
+    /// token text in hand, and returns everything the client then saw.
+    ///
+    /// Draining incrementally is the instrument: a buffered `data(for:)` cannot
+    /// say whether the turn had produced anything before the stop, and
+    /// "cancelled while RUNNING" is exactly the claim under test. A stop that
+    /// landed earlier would take one of the neighbouring shapes (cancelled while
+    /// queued, which slice 93 covers, or cancelled before the launch, which has
+    /// no frame at all) and would look identical in the final body.
+    ///
+    /// The drain runs on its own task for a second reason: `stop()` waits for
+    /// the server's in-flight work and this request cannot finish until its body
+    /// does, so calling `stop()` from inside the body loop would deadlock the
+    /// two against each other.
+    private func stopWithARunningStream(
+        in fixture: Inkling2ServerFixture,
+        path: String = "/v1/chat/completions",
+        tokenTextMarkers: [String] = ["\"content\":\"", "\"reasoning_content\":\""]
+    ) async throws -> RunningStreamProbe {
+        let signal = StreamSignal(tokenTextMarkers: tokenTextMarkers)
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let streaming = Task { () -> (status: Int?, contentType: String, transportError: String?) in
+            // One body serves both routes: Anthropic's `messages` body needs the
+            // same `max_tokens` and role/content shape OpenAI's does.
+            let body = """
+            {"model":"any","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"List the integers from 1 to 5000, one per line, with no other text:"}]}
+            """
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(Self.port)\(path)")!)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data(body.utf8)
+            request.timeoutInterval = 180
+            do {
+                let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                let http = response as? HTTPURLResponse
+                for try await line in bytes.lines {
+                    signal.note(line)
+                }
+                return (http?.statusCode, http?.value(forHTTPHeaderField: "Content-Type") ?? "", nil)
+            } catch {
+                return (nil, "", error.localizedDescription)
+            }
+        }
+        let deadline = Date().addingTimeInterval(90)
+        while Date() < deadline, !signal.sawTokenText {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let bodyBeforeStop = signal.snapshot
+        let stoppedAt = CFAbsoluteTimeGetCurrent()
+        await ServerController.shared.stop()
+        let stopSeconds = CFAbsoluteTimeGetCurrent() - stoppedAt
+        let outcome = await streaming.value
+        let seconds = CFAbsoluteTimeGetCurrent() - startedAt
+        let rows = await waitForRowCount(in: fixture.logStore, target: 1)
+        return RunningStreamProbe(
+            bodyBeforeStop: bodyBeforeStop,
+            body: signal.snapshot,
+            status: outcome.status,
+            contentType: outcome.contentType,
+            seconds: seconds,
+            transportError: outcome.transportError,
+            stopSeconds: stopSeconds,
+            rows: rows
+        )
+    }
+
+    /// A stream that is already carrying tokens when the server stops still ends
+    /// with an error frame and a terminal marker, and its row says the server
+    /// cancelled it rather than claiming the client hung up.
+    ///
+    /// This is slice 93's sibling on the other side of the slot. That slice fixed
+    /// the QUEUED stream, which can be handed an event before its relay finishes;
+    /// a RUNNING one cannot be, because cancelling the queue's task ends the
+    /// relay immediately. The turn's drain therefore ends with no terminal event
+    /// at all, the writer's `for await` falls out of its loop, and what it did
+    /// was abort: the client kept a 200 whose body stopped mid-answer, with no
+    /// error frame and no `[DONE]`, which is the one failure a client cannot tell
+    /// from a hung server. The row said `.clientDisconnected`, a disconnect that
+    /// never happened.
+    func testStoppingTheServerEndsARunningStreamWithAnErrorFrame() async throws {
+        let fixture = try await makeFixture()
+        do {
+            let probe = try await stopWithARunningStream(in: fixture)
+            print(
+                "🔎 [inkling2 queue] stop() took " + String(format: "%.2f s", probe.stopSeconds)
+                    + " with the stream already producing; body before the stop was "
+                    + "\(probe.bodyBeforeStop.components(separatedBy: "data: ").count - 1) frame(s) long"
+                    + ", and the client then saw " + String(format: "%.2f s", probe.seconds)
+                    + " in total: \(probe.body)"
+            )
+            XCTAssertNil(probe.transportError, "the server must end the body, not drop the socket")
+            XCTAssertEqual(probe.status, 200, "the stream route commits to 200 before the turn runs")
+            XCTAssertTrue(probe.contentType.contains("text/event-stream"), probe.contentType)
+            XCTAssertTrue(
+                probe.bodyBeforeStop.contains("reasoning_content")
+                    || probe.bodyBeforeStop.contains("\"content\":\""),
+                "the client has to have seen TOKEN text before the stop, or this is not the running shape: \(probe.bodyBeforeStop)"
+            )
+            XCTAssertTrue(
+                probe.body.contains("\"type\":\"overloaded_error\""),
+                "a turn cancelled mid-answer must say so rather than just stop: \(probe.body)"
+            )
+            XCTAssertTrue(
+                probe.body.contains("Generation cancelled"),
+                "and must use the sentence the non-streaming route uses: \(probe.body)"
+            )
+            XCTAssertTrue(
+                probe.body.contains("[DONE]"),
+                "and must still terminate the stream: \(probe.body)"
+            )
+
+            let streamed = probe.rows.filter { $0.wasStreaming }
+            XCTAssertEqual(streamed.count, 1, "the cancelled stream is logged")
+            let logged = try XCTUnwrap(streamed.first)
+            XCTAssertEqual(logged.httpStatus, 200, "the wire status cannot change once the body has begun")
+            XCTAssertEqual(
+                logged.streamTermination, .errorFrame,
+                "a server-cancelled stream is an error frame, not a client disconnect"
+            )
+            XCTAssertTrue(logged.isError)
+            XCTAssertNotNil(
+                logged.queueWaitMs,
+                "this turn CLAIMED the slot, which is what tells a running cancellation apart from a queued one"
+            )
+            // The row keeps what the client was told before the cancellation,
+            // for the same reason a dropped socket does: a truncated answer is
+            // still the answer.
+            let billed = try XCTUnwrap(logged.outputTokens, "a stream that produced tokens bills them")
+            XCTAssertGreaterThan(billed, 0)
+        } catch {
+            await tearDownAServerTurn(fixture)
+            throw error
+        }
+        await tearDownAServerTurn(fixture)
+    }
+
+    /// The same shutdown on the OTHER protocol's stream, where the terminator is
+    /// not a bare `[DONE]` and an error must not arrive with a block still open.
+    ///
+    /// The queue change that turns a cancelled running turn into an event is
+    /// shared by all three writers, so this case exists to witness the one whose
+    /// terminal shape is genuinely different: Anthropic's error arm has to close
+    /// whatever content block the turn had opened and then emit its `error`
+    /// event, with no `message_stop` after it, because an error IS that
+    /// protocol's terminator. A client holding an open text block would otherwise
+    /// be left mid-block in the same way the HTTP body used to be left mid-frame.
+    func testStoppingTheServerClosesAnOpenAnthropicBlockBeforeTheError() async throws {
+        let fixture = try await makeFixture()
+        do {
+            let probe = try await stopWithARunningStream(
+                in: fixture,
+                path: "/v1/messages",
+                tokenTextMarkers: ["\"thinking_delta\"", "\"text_delta\""]
+            )
+            print(
+                "🔎 [inkling2 queue] stop() took " + String(format: "%.2f s", probe.stopSeconds)
+                    + " mid-block on /v1/messages; body before the stop was "
+                    + "\(probe.bodyBeforeStop.components(separatedBy: "event: ").count - 1) event(s) long"
+                    + ", client saw " + String(format: "%.2f s", probe.seconds)
+                    + ", ending: \(probe.body)"
+            )
+            XCTAssertNil(probe.transportError, "the server must end the body, not drop the socket")
+            XCTAssertEqual(probe.status, 200, "the stream route commits to 200 before the turn runs")
+            XCTAssertTrue(probe.contentType.contains("text/event-stream"), probe.contentType)
+            XCTAssertTrue(
+                probe.bodyBeforeStop.contains("content_block_delta"),
+                "the client has to have been inside a block before the stop: \(probe.bodyBeforeStop)"
+            )
+            XCTAssertTrue(
+                probe.body.contains("\"type\":\"overloaded_error\""),
+                "the error event has to carry this protocol's envelope: \(probe.body)"
+            )
+            XCTAssertTrue(
+                probe.body.contains("Generation cancelled"),
+                "and the sentence the other route uses: \(probe.body)"
+            )
+            let starts = probe.body.components(separatedBy: "\"type\":\"content_block_start\"").count - 1
+            let stops = probe.body.components(separatedBy: "\"type\":\"content_block_stop\"").count - 1
+            XCTAssertGreaterThanOrEqual(
+                stops, starts,
+                "every block the error interrupts has to be closed first, or the client holds an open block"
+            )
+            XCTAssertFalse(
+                probe.body.contains("message_stop"),
+                "an error event IS this protocol's terminator; a message_stop after it would be a second one"
+            )
+
+            let streamed = probe.rows.filter { $0.wasStreaming }
+            XCTAssertEqual(streamed.count, 1, "the cancelled stream is logged")
+            let logged = try XCTUnwrap(streamed.first)
+            XCTAssertEqual(
+                logged.proto, .anthropic,
+                "one path, two protocols, and the row says which"
+            )
+            XCTAssertEqual(logged.streamTermination, .errorFrame)
+            XCTAssertTrue(logged.isError)
+            XCTAssertNotNil(logged.queueWaitMs, "this turn claimed the slot before it was cancelled")
+        } catch {
+            await tearDownAServerTurn(fixture)
+            throw error
+        }
+        await tearDownAServerTurn(fixture)
     }
 
     // MARK: The queue wait a STREAMED turn bills
