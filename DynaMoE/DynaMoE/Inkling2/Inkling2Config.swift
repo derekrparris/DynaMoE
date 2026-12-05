@@ -110,7 +110,14 @@ nonisolated struct Inkling2JSON {
     func ints(_ key: String) -> [Int]? {
         guard let value = raw[key] else { return nil }
         if let list = value as? [Int] { return list }
-        if let list = value as? [Double] { return list.compactMap { Int(exactly: $0) } }
+        // Every branch must either convert the WHOLE list or refuse it: a
+        // `compactMap` silently drops a fractional entry, which shortens the
+        // list and turns `local_layer_ids: [1, 2.5, 3]` into two ids rather
+        // than an error.
+        if let list = value as? [Double] {
+            let converted = list.compactMap { Int(exactly: $0) }
+            return converted.count == list.count ? converted : nil
+        }
         if let list = value as? [NSNumber] {
             let converted = list.compactMap { Int(exactly: $0.doubleValue) }
             return converted.count == list.count ? converted : nil
@@ -331,11 +338,29 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         if !localLayerIDs.isEmpty {
             return localLayerIDs.contains(layer)
         }
-        if layer < layerTypes.count {
-            return layerTypes[layer] == "hybrid_sliding"
+        if layer < layerTypes.count,
+           let sliding = Inkling2Config.isSlidingLayerType(layerTypes[layer]) {
+            return sliding
         }
         let block = max(1, nLayersPerAttnResBlock)
         return (layer + 1) % block != 0
+    }
+
+    /// Whether one `layer_types` entry names a bounded window ring, or nil for a
+    /// spelling this port does not know.
+    ///
+    /// TWO vocabularies reach the field: the checkpoint's own (`hybrid` /
+    /// `hybrid_sliding`) and HF's (`full_attention` / `sliding_attention`), and
+    /// `validate` accepts all four. `isLocalLayer` used to test only the first,
+    /// so a config written in the HF spelling loaded and ran as ALL full
+    /// attention -- six times the KV, the wrong branch, and a `missingWeight`
+    /// several layers later that named a projection nobody had asked for.
+    public static func isSlidingLayerType(_ type: String) -> Bool? {
+        switch type {
+        case "hybrid_sliding", "sliding_attention": return true
+        case "hybrid", "full_attention": return false
+        default: return nil
+        }
     }
 
     /// Physical layers that own a growing full-attention cache.
@@ -499,6 +524,14 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         }
         guard numHiddenLayers > 0 else {
             throw Inkling2ConfigError.invalidField("num_hidden_layers", "must be positive")
+        }
+        // The attention-residual block size drives every residual grouping and
+        // the derived `layer_types`, so a zero or negative value would make
+        // `% block` a trap or silently collapse the schedule.
+        guard nLayersPerAttnResBlock >= 1 else {
+            throw Inkling2ConfigError.invalidField(
+                "n_layers_per_attn_res_block", "must be at least 1"
+            )
         }
         guard headDim > 0, numAttentionHeads > 0, numKeyValueHeads > 0,
               numAttentionHeads % numKeyValueHeads == 0 else {
@@ -740,7 +773,9 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
                 "vision_config.temporal_patch_size", "must be at least 1"
             )
         }
-        guard hidden % heads == 0 else {
+        // `heads` first: the division below traps on zero, and a config that
+        // omits the field is a checkpoint this port must refuse, not crash on.
+        guard heads > 0, hidden % heads == 0 else {
             throw Inkling2ConfigError.invalidField(
                 "vision_config.num_attention_heads", "\(heads) must divide \(hidden)"
             )
@@ -807,9 +842,12 @@ nonisolated public struct Inkling2MTPSpec: Sendable, Equatable {
             markovHeadType: json.string("markov_head_type") ?? "rnn_hidden",
             targetLayerIDs: json.ints("target_layer_ids") ?? []
         )
-        guard heads % kvHeads == 0 else {
+        // The modulo traps on a zero divisor, so both counts are checked first:
+        // a sidecar declaring `num_key_value_heads: 0` is torn down at load with
+        // a named message rather than at decode with a signal.
+        guard heads > 0, kvHeads > 0, heads % kvHeads == 0 else {
             throw Inkling2ConfigError.invalidField(
-                "mtp_config.num_attention_heads", "\(heads) must be a multiple of \(kvHeads)"
+                "mtp_config.num_attention_heads", "\(heads) must be a positive multiple of \(kvHeads)"
             )
         }
         guard spec.blockSize > 0, spec.markovRank > 0 else {

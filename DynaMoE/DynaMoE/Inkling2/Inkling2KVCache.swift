@@ -706,21 +706,49 @@ nonisolated public final class Inkling2VisitState {
     }
 
     /// Drops every row at or after `positions`: the rollback a rejected
-    /// speculative suffix needs. Returns the number of rows removed.
+    /// speculative suffix needs, and what a resumed prefix that is SHORTER than
+    /// the cache requires. Returns the number of rows removed.
+    ///
+    /// `positions` past the committed count is clamped rather than obeyed: this
+    /// cannot invent rows, and a caller that asked for more than exists is
+    /// describing a cache it does not have.
+    ///
+    /// The window is re-derived, not left alone. A ring's retained rows are the
+    /// LAST `ringCount` positions before the cut, so `committedPositions -
+    /// rowCount` is where its window starts -- and for a full-attention visit
+    /// the two are equal, so the same expression answers 0 there. Leaving
+    /// `windowStart` stale after the ring had wrapped made every retained row
+    /// read as a FUTURE position, which attention admits with bias 0.
     @discardableResult
     public func rollback(to positions: Int) -> Int {
-        let removed = max(0, committedPositions - positions)
-        committedPositions = positions
+        let target = max(0, min(positions, committedPositions))
+        let removed = committedPositions - target
+        committedPositions = target
         if removed > 0 {
             ringCount -= min(removed, ringCount)
         }
+        windowStart = max(0, committedPositions - ringCount)
+        historiesAreDeviceOwned = false
         return removed
     }
 
-    /// Drops convolution history past `positions` rows, matching a rollback.
-    public func rollbackConvolutions(to positions: Int) {
-        for index in convolutionHistory.indices where convolutionHistory[index].count > positions {
-            convolutionHistory[index].removeLast(convolutionHistory[index].count - positions)
+    /// Drops the last `rows` convolution rows, matching a KV rollback.
+    ///
+    /// Rows removed, not an absolute position: a history is capped at
+    /// `historyDepth`, so it holds `min(positions, historyDepth)` entries and
+    /// comparing that count against a position is false for every rollback
+    /// shallower than the kernel size -- which silently left a rejected
+    /// suffix's taps in all four histories.
+    public func rollbackConvolutions(dropping rows: Int) {
+        let drop = max(0, rows)
+        guard drop > 0 else {
+            historiesAreDeviceOwned = false
+            return
+        }
+        for index in convolutionHistory.indices {
+            let count = convolutionHistory[index].count
+            guard count > 0 else { continue }
+            convolutionHistory[index].removeLast(min(drop, count))
         }
         historiesAreDeviceOwned = false
     }
@@ -1055,14 +1083,21 @@ nonisolated public final class Inkling2SequenceState {
     /// Refuses a position the KV budget cannot hold, before anything is
     /// written. A full-attention visit keeps every position, so the tightest
     /// one decides; ring visits are capped at their window and never refuse.
-    public func checkCapacity(position: Int) throws {
+    ///
+    /// `rows` is how many positions the caller is about to commit. A BLOCK
+    /// commits several at once, and checking only that the last one's index fits
+    /// let a block of eight start at 2,044 of a 2,048-row budget and end at
+    /// 2,052 -- half the block inside the budget, the rest past it, with nothing
+    /// to refuse it because each append is unconditional.
+    public func checkCapacity(position: Int, rows: Int = 1) throws {
+        let needed = max(1, rows)
         for (slot, visit) in visits.enumerated() where visit.isFullAttention {
-            if visit.isAtCapacity {
+            if visit.committedPositions + needed > (visit.maxRows ?? Int.max) {
                 throw Inkling2ForwardError.unsupported(
                     "position \(position) is past the KV budget: this sequence holds "
-                        + "\(visit.committedPositions) positions and the plan provisions "
-                        + "\(visit.maxRows ?? 0) (visit \(slot)). Start a new conversation or "
-                        + "raise the context budget."
+                        + "\(visit.committedPositions) positions, this step needs \(needed), "
+                        + "and the plan provisions \(visit.maxRows ?? 0) (visit \(slot)). "
+                        + "Start a new conversation or raise the context budget."
                 )
             }
         }
@@ -1081,10 +1116,14 @@ nonisolated public final class Inkling2SequenceState {
     }
 
     /// Drops everything past `positions`, in every visit and the history.
+    ///
+    /// Each visit reports the rows it actually removed, and the convolution
+    /// histories drop that many -- not `positions`, which is a different number
+    /// once a history has filled to `historyDepth`.
     public func rollback(to positions: Int) {
         for visit in visits {
-            visit.rollback(to: positions)
-            visit.rollbackConvolutions(to: positions)
+            let removed = visit.rollback(to: positions)
+            visit.rollbackConvolutions(dropping: removed)
         }
         if tokenHistory.count > positions {
             tokenHistory.removeLast(tokenHistory.count - positions)

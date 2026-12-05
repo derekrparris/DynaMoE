@@ -144,8 +144,16 @@ nonisolated public enum Inkling2Conformance {
     /// Transcribed from the vLLM `nvfp4.py` rule (candidates `amax/6` and
     /// `amax/4`, E4M3-rounded, lowest summed absolute reconstruction error wins,
     /// ties to 6.0) and pinned by a test against an independent Python mirror.
-    /// No reference run of the checkpoint's own quantized experts has been
-    /// compared yet.
+    ///
+    /// Its outer-scale DENOMINATOR is now the checkpoint's own rather than a
+    /// literal: `nvfp4OuterScaleDenominator` is derived as `448 * 6`, the same
+    /// 2688.0 the published snapshot stores in
+    /// `model.llm.layers.N.mlp.experts.w13_weight_outer_scale_denominator`. The
+    /// constant this replaced was 1536, so the activation half of a dot product
+    /// was divided by a denominator its weight half was not -- a mismatch no
+    /// mirror generated from the same constant could see. What is still
+    /// unverified is the quantizer against a REFERENCE RUN of the checkpoint's
+    /// own quantized experts.
     public static let nvfp4Activation: Gate = .unverified
 
     /// The MXFP8 activation quantizer: power-of-two E8M0 scales.

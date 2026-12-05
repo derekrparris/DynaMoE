@@ -30,12 +30,16 @@ from the same formula and asserts them against `pixels.checksum` before it
 compares a single activation, so a fixture that drifted cannot pass quietly.
 """
 import json
+import os
 
 import torch
 from transformers import Inkling2LoopForConditionalGeneration
 
-SNAPSHOT = (
-    "/Users/derekparris/.cache/huggingface/hub/"
+# Resolved rather than written down, with an override for another revision or a
+# copy outside the hub cache: an absolute home directory makes this run on one
+# machine only.
+SNAPSHOT = os.environ.get("INKLING2_SNAPSHOT") or os.path.expanduser(
+    "~/.cache/huggingface/hub/"
     "models--thinkingmachines--Inkling-2-Mini/snapshots/"
     "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
 )

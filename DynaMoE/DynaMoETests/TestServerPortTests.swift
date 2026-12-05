@@ -45,4 +45,43 @@ final class TestServerPortTests: XCTestCase {
             XCTAssertLessThan(port, 8830, "\(port) is outside the block the suites own")
         }
     }
+
+    /// Completeness, read from the table's own source: every `static let` the
+    /// enum declares must also appear in `all`.
+    ///
+    /// The three cases above can only see `all`, so a port that is declared and
+    /// used but never LISTED passed every one of them -- and that entry is then
+    /// checked neither for a duplicate nor for the range. `all` cannot check
+    /// itself, so this reads the declarations out of the file and compares the
+    /// two sets.
+    func testEveryDeclaredPortIsListed() throws {
+        let source = try String(
+            contentsOfFile: (#filePath as NSString)
+                .deletingLastPathComponent + "/TestServerPorts.swift",
+            encoding: .utf8
+        )
+        func names(_ pattern: String, in text: String) -> [String] {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+            let range = NSRange(text.startIndex..., in: text)
+            return regex.matches(in: text, range: range).compactMap { match in
+                Range(match.range(at: 1), in: text).map { String(text[$0]) }
+            }
+        }
+        let declared = names("static let ([A-Za-z0-9_]+) *=", in: source)
+            .filter { $0 != "all" }
+        XCTAssertFalse(declared.isEmpty, "the table's declarations could not be read")
+        // Only the `all` array's own body, so a name mentioned anywhere else in
+        // the file cannot stand in for a listing.
+        guard let start = source.range(of: "static let all: [Int] = ["),
+              let end = source.range(of: "\n    ]", range: start.upperBound..<source.endIndex)
+        else {
+            return XCTFail("`static let all: [Int] = [` was not found in TestServerPorts.swift")
+        }
+        let body = String(source[start.upperBound..<end.lowerBound])
+        let listed = names("([A-Za-z0-9_]+)", in: body).filter { declared.contains($0) }
+        XCTAssertEqual(
+            declared.sorted(), listed.sorted(),
+            "a declared port is missing from `all`, so no case can check it"
+        )
+    }
 }

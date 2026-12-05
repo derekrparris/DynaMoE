@@ -153,13 +153,23 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // FP16 scale), so its element is one byte and its scales are priced
         // separately, as the plan's table notes.
         let recordPerToken = 2 * config.numKeyValueHeads * config.headDim * max(1, kvElementBytes)
+        // A LOCAL visit stores its rows in the sliding geometry, which need not
+        // be the same width as the full-attention one (`swa_num_key_value_heads`
+        // x `swa_head_dim`). Pricing both halves with one record makes the ring
+        // estimate wrong on any checkpoint where the two disagree.
+        let localRecordPerToken =
+            2 * config.swaNumKeyValueHeads * config.swaHeadDim * max(1, kvElementBytes)
         // Full-attention visits: a FULL physical layer appears once per pass it
         // participates in, so the count comes from the schedule, not from
         // `fullAttentionLayers.count`. The published schedule has one full layer
         // per six and the core's three passes repeat layers 6...17: eight visits.
         let plan = (try? config.makeVisitPlan()) ?? []
+        // A plan that cannot be built is a config error `validate` already
+        // refuses, so this is the fallback for a caller that skipped validation.
+        // It prices EVERY executed visit as full attention: the conservative
+        // direction, where the physical layer count under-prices a looped core.
         let fullVisitCount = plan.isEmpty
-            ? config.fullAttentionLayers.count
+            ? config.executedVisitCount
             : plan.filter(\.isFullAttention).count
         let full = fullVisitCount * context * recordPerToken
         // Rings belong to the LOCAL visits: a full-attention visit's cache is
@@ -168,20 +178,29 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // this plan needs to reserve). At 32,768 tokens this is what makes the
         // hybrid total 1.242 GB rather than 1.275.
         let localVisitCount = plan.isEmpty
-            ? config.executedVisitCount - config.fullAttentionLayers.count
+            ? 0
             : plan.filter { !$0.isFullAttention }.count
-        let rings = localVisitCount * min(context, config.slidingWindowSize) * recordPerToken
+        let rings = localVisitCount * min(context, config.slidingWindowSize) * localRecordPerToken
         let visitCount = plan.isEmpty ? config.executedVisitCount : plan.count
-        // Four states per visit, three history values each, FP32:
+        // Four states per visit, one value per convolution TAP, FP32:
         //   K and V are `kvHeads * headDim` wide, the post-attention and post-MLP
-        //   convolutions are `hidden` wide.
-        let channels = 2 * (config.numKeyValueHeads * config.headDim) + 2 * config.hiddenSize
-        let convolution = visitCount * channels * 3 * MemoryLayout<Float>.stride
+        //   convolutions are `hidden` wide. The depth is the kernel's own
+        //   (`convKernelSize - 1` rows, what `Inkling2DeviceSequenceMirrors` and
+        //   `Inkling2VisitState.pushConvolution` both keep), not the literal 3
+        //   the published checkpoint happens to imply -- a checkpoint with a
+        //   wider kernel holds more, and this line is what makes the budget
+        //   account for it.
+        let convolutionDepth = max(1, config.convKernelSize - 1)
+        let fullChannels = 2 * (config.numKeyValueHeads * config.headDim) + 2 * config.hiddenSize
+        let localChannels = 2 * (config.swaNumKeyValueHeads * config.swaHeadDim) + 2 * config.hiddenSize
+        let convolution = (fullVisitCount * fullChannels + localVisitCount * localChannels)
+            * convolutionDepth * MemoryLayout<Float>.stride
         let messages = config.coreLayerCount * 4 * config.hiddenSize * MemoryLayout<Float>.stride
 
         var dense = 0
         var expertSlot = 0
         var vision = 0
+        var sidecar = 0
         if let catalog {
             for slot in catalog.slots {
                 let bytes = Inkling2WeightCatalog.byteCount(slot.ref)
@@ -189,6 +208,10 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
                     vision += bytes
                 } else if slot.scope == .sidecar {
                     // The sidecar is its own budget; it is not part of a text turn.
+                    // Counted anyway: a field that always reads 0 is a field a
+                    // residency decision cannot use, and its doc says it is
+                    // "counted separately again".
+                    sidecar += bytes
                     continue
                 } else if slot.role.isExpertBank {
                     expertSlot += bytes / max(1, slot.ref.shape.first ?? 1)
@@ -204,7 +227,11 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             contextLength: context,
             kvElementBytes: max(1, kvElementBytes),
             bytesPerPosition: fullVisitCount * recordPerToken,
-            kvStagingBytesPerPosition: 2 * config.numKeyValueHeads * config.headDim
+            kvStagingBytesPerPosition: 2
+                * max(
+                    config.numKeyValueHeads * config.headDim,
+                    config.swaNumKeyValueHeads * config.swaHeadDim
+                )
                 * max(1, kvElementBytes),
             fullAttentionCacheBytes: full,
             localRingBytes: rings,
@@ -213,7 +240,7 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             denseWeightBytes: dense,
             bytesPerExpertSlot: expertSlot,
             visionWeightBytes: vision,
-            sidecarWeightBytes: 0
+            sidecarWeightBytes: sidecar
         )
     }
 }

@@ -13903,8 +13903,12 @@ kernel void inkling_block_read_f32(
     // element loop below would interleave reductions from different lanes'
     // iterations and read a shared buffer mid-reduction. `rows` is the
     // attention-residual stack, tens of entries, so a per-thread array is cheap.
+    // The two per-row arrays are sized by the STACK, not by a literal: the
+    // host allocates `32 + 2 * rows` floats, and a fixed 64-slot region meant a
+    // config with more residual blocks wrote past it (threadgroup memory, so
+    // there is no fault to catch it -- the next kernel's scratch).
     threadgroup float* weights = sharedWarpSums + 32;
-    threadgroup float* inverses = sharedWarpSums + 32 + 64;
+    threadgroup float* inverses = weights + rows;
 
     float localMax = -INFINITY;
     for (uint row = 0; row < rows; row++) {
@@ -13933,6 +13937,10 @@ kernel void inkling_block_read_f32(
     // `maximum` and the denominator are identical on every lane (each score is
     // reduced, and the sum over rows is complete per lane), so no third
     // reduction is needed -- one would multiply it by the threadgroup size.
+    // The barrier is: `weights` is written by lane 0 and read by EVERY lane
+    // below, and the last write is not ordered against those reads by anything
+    // else (the reduction's own trailing barrier covers an earlier row).
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < width; i += tgSize) {
         float accumulator = 0.0f;
         for (uint row = 0; row < rows; row++) {
@@ -14102,7 +14110,9 @@ kernel void inkling_attention_int8_f32(
     threadgroup float* scores = shared + 32;
     float localMax = -INFINITY;
     for (uint row = 0; row < keyRows; row++) {
-        uint keyBase = (uint64_t)row * kvWidth + (uint64_t)kvHead * headDim;
+        // 64-bit: a long context times the KV width passes 2^32, and this
+        // product is the row's byte-independent element offset into the cache.
+        uint64_t keyBase = (uint64_t)row * kvWidth + (uint64_t)kvHead * headDim;
         float currentScale = float(keyScales[(uint64_t)row * kvHeads + kvHead]);
         float localDot = 0.0f;
         for (uint d = tid; d < headDim; d += tgSize) {
@@ -15337,7 +15347,9 @@ kernel void inkling_attention_split_int8_f32(
 
     float localMax = split == 0 ? sinkLogits[head] : -INFINITY;
     for (uint row = firstRow; row < lastRow; row++) {
-        uint keyBase = (uint64_t)row * kvWidth + (uint64_t)kvHead * headDim;
+        // 64-bit: a long context times the KV width passes 2^32, and this
+        // product is the row's byte-independent element offset into the cache.
+        uint64_t keyBase = (uint64_t)row * kvWidth + (uint64_t)kvHead * headDim;
         float currentScale = float(keyScales[(uint64_t)row * kvHeads + kvHead]);
         float localDot = 0.0f;
         for (uint d = tid; d < headDim; d += tgSize) {
@@ -16735,8 +16747,11 @@ INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(inkling_expert_row_group1_plan_route
 // The same fused route body with `inkling_round_bf16` dropped. Slice 65 priced
 // the round with it (the arm that separates the round from the loads and the
 // route axis, which the constant form cannot because its dispatch is thirty-two
-// launches a visit) and slice 66 made it the PRODUCTION fused kernel: it is what
-// `Inkling2ExpertRowDispatch.plannedRoutesKernelName` names. The rounded twin
+// launches a visit), and slice 66 shipped the round-free body -- but NOT this
+// spelling of it: `Inkling2ExpertRowDispatch.plannedRoutesKernelName` names the
+// lane-table form (`inkling_expert_row_lanetable_plan_routes_f32`), which is
+// this body plus a threadgroup-resident decode table. This kernel is the
+// measured control it is compared against. The rounded twin
 // above stays as the gate's other arm.
 INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(
     inkling_expert_row_noround_plan_routes_f32, 1, false
@@ -17492,11 +17507,11 @@ kernel void inkling_fp8_block32_gemv_rows(
     device const uchar* sRow = rawScaleBuffer + scaleOffset + scaleRowBase;
     device const float* xRow = inputVector + ((uint64_t)tokenIdx * inStride);
 
-    // Two accumulators: the block loop is short (72 steps over 32 lanes at the
-    // published widths), and a dependent FMA chain in one register is the
-    // defect this family already paid for.
+    // One accumulator per lane, because the block loop is STRIDED across the
+    // lanes: a lane takes every `laneCount`-th block, so at the published widths
+    // it runs twice, not 72 times. (A second accumulator used to sit here and
+    // was never added to anything -- `dot1` stayed 0.0f.)
     float dot0 = 0.0f;
-    float dot1 = 0.0f;
     for (uint32_t block = lane; block < blockCount; block += laneCount) {
         // E8M0 IS an exponent byte, so the scale is the float with that field.
         // Byte 0 (which the quantizer emits only for an all-zero block) decodes
@@ -17516,7 +17531,7 @@ kernel void inkling_fp8_block32_gemv_rows(
             * blockScale;
     }
 
-    float warpTotal = simd_sum(dot0 + dot1);
+    float warpTotal = simd_sum(dot0);
     if (laneCount <= 32u) {
         if (lane == 0u) {
             outputVector[((uint64_t)tokenIdx * outStride) + row] = warpTotal;

@@ -24,7 +24,9 @@
 //      step so a multi-byte character split across tokens is never frozen
 //      half-formed),
 //    * `onText` receives the accumulated text for a streaming frame,
-//    * `isCancelled` is the cooperative-stop check, consulted at every position.
+//    * `isCancelled` is the cooperative-stop check, consulted before every
+//      prefill CHUNK and every draw -- a chunk is the finest granularity the
+//      prefill form offers, so a turn stops within one chunk of being asked.
 //
 //  Stop conditions: EOS (200006), the per-turn token cap, the checkpoint's
 //  context limit, a caller-supplied stop sequence, the tool-call freeze and a
@@ -80,6 +82,15 @@ nonisolated public protocol Inkling2PositionForward: AnyObject {
     /// conversation but not what this cache holds; only the executor can answer.
     /// Zero means "prefill the prompt in full".
     func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int
+    /// Drops every position at or after `positions`, so the next forward appends
+    /// there and `storedPositions` reports `positions`.
+    ///
+    /// Required whenever `reusablePrefix` can answer less than `storedPositions`:
+    /// the rows past the reuse point belong to a DIFFERENT prefix, and a forward
+    /// appends at the tail, so leaving them would put two sequences in one cache.
+    /// The default gives the whole prefix up (`reset`) instead of guessing, and
+    /// the loop re-reads `storedPositions` rather than trusting the answer.
+    func rollback(to positions: Int)
     /// Drops the sequence so the next forward starts at position 0.
     func reset()
     /// Appends one position and returns its logits.
@@ -100,6 +111,11 @@ public extension Inkling2PositionForward {
     /// A wrong resume mixes two sequences with no error anywhere, which is worse
     /// than re-prefilling.
     func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int { 0 }
+
+    /// Nothing here can be unwound, so the prefix is given up rather than
+    /// truncated: a cache left holding rows past the reuse point is two mixed
+    /// sequences, and re-prefilling is merely slower.
+    func rollback(to positions: Int) { reset() }
 
     func forwardRow(_ row: [Float], position: Int) throws -> [Float] {
         throw Inkling2TurnError.imageRowsNotSupported(position: position)
@@ -123,6 +139,10 @@ extension Inkling2CPUForward: Inkling2PositionForward {
     /// can share one -- so the history is the authority.
     public func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int {
         sequence.reusablePrefix(proposedPrefix: proposedPrefix, promptTokenIds: promptTokenIds)
+    }
+
+    public func rollback(to positions: Int) {
+        sequence.rollback(to: positions)
     }
 
     public func forwardToken(_ token: Int, position: Int) throws -> [Float] {
@@ -195,9 +215,10 @@ nonisolated public enum Inkling2TurnRunner {
         public var tokensGenerated: Int
         public var promptTokens: Int
         public var prefixTokensReused: Int
-        /// Prompt positions the cache actually holds after this turn: shorter
-        /// than the prompt when a cancellation stopped it partway, and exactly
-        /// that many ids are pinned by the caller.
+        /// Positions the sequence holds after this turn -- the prompt plus every
+        /// generated token, since a generated row is committed too. A cancelled
+        /// turn reports where it stopped, and the caller pins exactly this many
+        /// ids.
         public var storedPromptTokens: Int
         public var cancelled: Bool
     }
@@ -261,10 +282,26 @@ nonisolated public enum Inkling2TurnRunner {
         // history says nothing about whose rows the cache holds. An
         // image-bearing prompt therefore never resumes.
         let proposed = imageRows.isEmpty ? max(0, min(prefixTokens, promptTokenIds.count - 1)) : 0
-        let reusable = proposed > 0
+        var reusable = proposed > 0
             ? forward.reusablePrefix(proposedPrefix: proposed, promptTokenIds: promptTokenIds)
             : 0
-        if reusable == 0 { forward.reset() }
+        // The reuse point can be SHORTER than what the cache holds -- a
+        // re-rendered call turn, an echo that is not the recorded raw
+        // generation, an edited message all diverge inside the pinned prefix --
+        // and a forward appends at the tail, so the rows past the reuse point
+        // would sit between the kept prefix and the new positions and attention
+        // would read both as one sequence. Truncate to the reuse point first.
+        if reusable > 0, forward.storedPositions != reusable {
+            forward.rollback(to: reusable)
+        }
+        if reusable > 0, forward.storedPositions != reusable {
+            // An executor that could not be brought to exactly the reuse point
+            // has nothing provably this prompt's prefix, so nothing is skipped.
+            forward.reset()
+            reusable = 0
+        } else if reusable == 0 {
+            forward.reset()
+        }
 
         // Prefill: every prompt position from the reused prefix runs; the last
         // one's logits are the first draw's.
@@ -286,7 +323,7 @@ nonisolated public enum Inkling2TurnRunner {
                 return Output(
                     generatedTokenIds: [], text: "", finishReason: .stopped,
                     matchedStopSequence: nil, tokensGenerated: 0,
-                    promptTokens: promptTokenIds.count, prefixTokensReused: 0,
+                    promptTokens: promptTokenIds.count, prefixTokensReused: reusable,
                     storedPromptTokens: forward.storedPositions, cancelled: true
                 )
             }
@@ -343,18 +380,40 @@ nonisolated public enum Inkling2TurnRunner {
             constrain(&constrained, text)
             let token = sample(constrained, generated)
             generated.append(token)
-            text = decode(generated)
+            // Re-decoded in whole: a BPE boundary can split a multi-byte
+            // character, and a partial sequence decodes to U+FFFD. The next
+            // token replaces it, and the REPLACEMENT is the problem -- a
+            // streamed frame that carried the placeholder makes the snapshot
+            // stop extending what was sent (`safeStreamDelta` answers "" forever
+            // and the rest of the turn is swallowed), so the placeholder is held
+            // back one frame, exactly as the DeepSeek runner does.
+            let decoded = decode(generated)
+            var shown = decoded.hasSuffix("\u{FFFD}") ? String(decoded.dropLast()) : decoded
+            // A stop sequence ends the turn at its FIRST occurrence, not only at
+            // the end of the text: one token can carry text past it, and the
+            // generic loop truncates at the match start because the sequence
+            // itself is not part of the answer.
+            if let hit = settings.stopSequences
+                .filter({ !$0.isEmpty })
+                .compactMap({ stop -> (stop: String, range: Range<String.Index>)? in
+                    guard let range = shown.range(of: stop) else { return nil }
+                    return (stop, range)
+                })
+                .min(by: { $0.range.lowerBound < $1.range.lowerBound })
+            {
+                shown = String(shown[..<hit.range.lowerBound])
+                matchedStop = hit.stop
+                finishReason = .stoppedBySequence
+            }
+            text = shown
             onText(text, generated.count)
 
             if settings.eosTokenIds.contains(token) {
                 finishReason = .eos
+                matchedStop = nil
                 break
             }
-            if let stop = settings.stopSequences.first(where: { !$0.isEmpty && text.hasSuffix($0) }) {
-                finishReason = .stoppedBySequence
-                matchedStop = stop
-                break
-            }
+            if matchedStop != nil { break }
             if shouldFreeze(text) {
                 finishReason = .toolFreeze
                 break

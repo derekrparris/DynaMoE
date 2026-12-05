@@ -170,6 +170,15 @@ nonisolated public enum Inkling2ToolDialect {
     /// when it parses and kept as a string otherwise -- the same rule the
     /// template's `args` apply, since it refuses a string where it expects an
     /// object but takes any JSON value inside one.
+    ///
+    /// The one thing this cannot recover is the TYPE of a value that was a
+    /// string looking like JSON: a stored `"123"` re-renders as the number 123,
+    /// and a stored `"true"` as the boolean. `ParsedToolCall` keeps argument
+    /// text and not its type, so the information is gone before this runs; the
+    /// rule is applied uniformly so the same record always re-renders the same
+    /// way. (The history rebuild calls this rather than echoing the canonical
+    /// block, because that block is another dialect's spelling -- so a replay
+    /// of a stored call inherits this rule.)
     public static func renderCall(
         name: String, arguments: [String: String], markers: Inkling2PromptMarkers = .familyDefault
     ) -> String {

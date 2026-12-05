@@ -43,10 +43,38 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
     /// gigabytes for a single read.
     private let matrixCacheLock = NSLock()
     private var matrixCache: [String: [Float]] = [:]
+    /// Insertion order, so an over-budget insert can retire the oldest entry.
+    private var matrixCacheOrder: [String] = []
+    /// What the cache holds, so the budget is enforced in one place.
+    private var matrixCacheBytes = 0
     /// What one cached matrix may cost. The largest control matrix is an
     /// `attn_res` query block (hidden x 3 * hidden, ~64 MB at the published
     /// width), so this admits every control tensor and excludes the banks.
     public static let matrixCacheByteLimit = 96 * 1_024 * 1_024
+
+    /// What the WHOLE cache may cost.
+    ///
+    /// The per-tensor limit bounds one entry and nothing else: this tower keeps
+    /// two `attn_res` query blocks and a dozen smaller control tensors per
+    /// LAYER, so 24 layers of admitted entries is ~3 GB of FP32 copies of
+    /// tensors the shard mapping already holds -- retained for the life of the
+    /// cached forward, which outlives a turn.
+    ///
+    /// `physicalMemory / 16` clamped to `[512 MB, 4 GB]` is deliberately not a
+    /// fixed number: on a machine that can hold the whole control set (a 128 GB
+    /// Mac gets 4 GB) nothing is ever evicted, and on one that cannot, the
+    /// footprint is bounded and a layer's matrices are re-decoded when they are
+    /// reached again. That trade is only paid by the HOST graph, which is this
+    /// app's fallback for the device path (and what the parity tests run).
+    public static func matrixCacheTotalByteLimit(physicalBytes: UInt64) -> Int {
+        let share = Int(clamping: physicalBytes / 16)
+        return min(4 * 1_024 * 1_024 * 1_024, max(512 * 1_024 * 1_024, share))
+    }
+
+    /// The limit this instance enforces.
+    public static var defaultMatrixCacheTotalByteLimit: Int {
+        matrixCacheTotalByteLimit(physicalBytes: ProcessInfo.processInfo.physicalMemory)
+    }
 
     public init(
         config: Inkling2Config,
@@ -202,8 +230,23 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         let decoded = Self.decode(raw, dtype: ref.dtype, count: ref.elementCount)
         if cacheable {
             matrixCacheLock.lock()
-            matrixCache[key] = decoded
+            let existing = matrixCache[key]
+            if existing == nil {
+                matrixCache[key] = decoded
+                matrixCacheOrder.append(key)
+                matrixCacheBytes += decoded.count * MemoryLayout<Float>.stride
+                // Retire the oldest entries until the whole cache fits. The new
+                // entry is last in the order, so it is never the one dropped.
+                let limit = Self.defaultMatrixCacheTotalByteLimit
+                while matrixCacheBytes > limit, matrixCacheOrder.count > 1 {
+                    let victim = matrixCacheOrder.removeFirst()
+                    if let dropped = matrixCache.removeValue(forKey: victim) {
+                        matrixCacheBytes -= dropped.count * MemoryLayout<Float>.stride
+                    }
+                }
+            }
             matrixCacheLock.unlock()
+            if let existing { return existing }
         }
         return decoded
     }
@@ -336,6 +379,15 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         let scaleRef = try tensor(
             role == .expertW13 ? .expertW13Scale : .expertW2Scale, layer: layer
         )
+        // The scale bank is [experts][rows][columns] as well, and it is read
+        // with the SAME expert index: a bank with fewer experts than the weight
+        // bank would run past its own allocation, and a rank below three would
+        // trap on the subscripts below rather than refuse.
+        guard scaleRef.shape.count == 3, expert >= 0, expert < scaleRef.shape[0] else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "expert \(expert) of the \(role.rawValue) scale bank \(scaleRef.shape)"
+            )
+        }
         let scaleWidth = Self.elementWidth(scaleRef.dtype)
         let scaleRows = scaleRef.shape[1]
         let scaleColumns = scaleRef.shape[2]
@@ -358,15 +410,26 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
                 Self.rawValues(try bytes(of: amaxRef), count: amaxRef.elementCount, dtype: amaxRef.dtype),
                 dtype: amaxRef.dtype, count: amaxRef.elementCount
             )
+            guard expert < amaxValues.count else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "expert \(expert) of the amax bank (\(amaxValues.count) value(s))"
+                )
+            }
             amax = amaxValues[expert]
             let denominatorRef = try tensor(
                 role == .expertW13 ? .expertW13OuterScaleDenominator : .expertW2OuterScaleDenominator,
                 layer: layer
             )
-            denominator = Self.decode(
+            let denominators = Self.decode(
                 Self.rawValues(try bytes(of: denominatorRef), count: 1, dtype: denominatorRef.dtype),
                 dtype: denominatorRef.dtype, count: 1
-            )[0]
+            )
+            guard let first = denominators.first, first > 0 else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "the \(role.rawValue) outer-scale denominator bank carries no positive value"
+                )
+            }
+            denominator = first
         }
 
         // The logical input width: w13 is 2 * intermediate over the hidden, w2 is
