@@ -13367,6 +13367,7 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         <main>
             <h1>Mac mini Overview</h1>
             <p>The new Mac mini with M4 and M4 Pro delivers monstrous performance in an impossibly small frame.</p>
+            <p>Starting at $599, or $1,299 fully loaded.</p>
         </main>
         <footer><p>Copyright 2026 Apple Inc.</p></footer>
         </body>
@@ -13377,6 +13378,7 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         XCTAssertFalse(cleaned.contains("MacBook Neo (A18 Pro)"), "Must strip <select> and <option> dropdown navigation clutter")
         XCTAssertFalse(cleaned.contains("{MBN_2026_MAIN}"), "Must strip unrendered JavaScript template strings")
         XCTAssertFalse(cleaned.contains("$price.display.smart"), "Must strip unhydrated template expressions")
+        XCTAssertTrue(cleaned.contains("Starting at $599"), "Must keep a real price that sits beside a template placeholder")
         XCTAssertFalse(cleaned.contains("Subscribe"), "Must strip form and button clutter")
         XCTAssertTrue(cleaned.contains("Mac mini Overview"), "Must preserve primary article/main heading")
         XCTAssertTrue(cleaned.contains("The new Mac mini with M4 and M4 Pro"), "Must preserve main content text")
