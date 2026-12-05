@@ -316,6 +316,17 @@ public final class CompletionEngine: @unchecked Sendable {
     private var shardFileOrigins: [UInt32: UInt64] = [:]
     private var activeLoadedModelPath: String?
     private var cachedPromptDialect: DeepSeekV41PromptDialect?
+    /// The loaded checkpoint's per-layer descriptors, built once per load.
+    ///
+    /// `InferenceEngine.buildCachedLayers` is a pure function of the summary and
+    /// the config: it splits the tensor list by layer and then runs a predicate
+    /// per role over each layer's tensors. Measured on the published Nanbeige 4.3
+    /// Q8 checkpoint it costs 89.6 ms, and `launchTurn`'s generic branch called it
+    /// once per turn, on the main actor, which was 81% of that branch's whole
+    /// preparation window (`INKLING_2_MINI_SUPPORT_PLAN.md`, "Slice 109"). Nothing
+    /// about it can change while a checkpoint is loaded, so `configure` builds it
+    /// once and `layerDescriptors()` serves it.
+    private var cachedLayerDescriptors: [EngineCachedLayer]?
     /// The DeepSeek-V4.1 runtime, kept across turns.
     ///
     /// Building it is load work, not turn work: it indexes 96k tensors, opens the
@@ -3195,7 +3206,7 @@ public final class CompletionEngine: @unchecked Sendable {
         let totalLoops: Int = max(1, modelConfig?.effectiveNumLoops ?? (isNanbeige ? 2 : 1))
         let eosTokenId: UInt32 = UInt32(modelConfig?.effectiveEosTokenId ?? (isNanbeige ? 166101 : 248044))
 
-        let cachedLayers = InferenceEngine.shared.buildCachedLayers(summary: summary, config: modelConfig)
+        let cachedLayers = layerDescriptors()
         let actualLayers = cachedLayers.count
         guard actualLayers > 0 else {
             let err = "❌ No layer tensors found in model."
@@ -13136,6 +13147,14 @@ if layer.attnGateProjTensor != nil,
         activeLoadedModelPath: String?,
         shardFileOrigins: [UInt32: UInt64] = [:]
     ) {
+        // The layer descriptors are a pure function of what is being configured and
+        // cost 89.6 ms to build, so they are built here, on the load path, rather
+        // than inside the first turn that needs them. Built before the lock: it is
+        // the same work either way, and holding `stateLock` for it would stall
+        // every other reader of the engine's state for that long.
+        let descriptors = summary.map {
+            InferenceEngine.shared.buildCachedLayers(summary: $0, config: modelConfig)
+        }
         stateLock.lock()
         self.summary = summary
         self.modelConfig = modelConfig
@@ -13144,6 +13163,8 @@ if layer.attnGateProjTensor != nil,
         self.shardFileOrigins = shardFileOrigins
         self.activeLoadedModelPath = activeLoadedModelPath
         self.cachedPromptDialect = nil
+        // A new checkpoint (or an unload) has different layers, or none.
+        self.cachedLayerDescriptors = descriptors
         // A model switch retires the DeepSeek runtime with the checkpoint it was
         // built for; its mapped shards and open tables must not outlive the load.
         // The encoded image spans go with it: their keys carry the old snapshot's
@@ -13165,6 +13186,24 @@ if layer.attnGateProjTensor != nil,
         // one (or over-price a smaller one) until the next prefill corrects it.
         PrefillThroughput.reset()
         retired?.runtime.shutdown()
+    }
+
+    /// The loaded checkpoint's layer descriptors, from the cache `configure` fills.
+    ///
+    /// Falls back to building them when the cache is empty, so a caller that
+    /// configured the engine in a way that skipped the eager build still gets an
+    /// answer rather than an empty layer list.
+    func layerDescriptors() -> [EngineCachedLayer] {
+        stateLock.lock()
+        let cached = cachedLayerDescriptors
+        stateLock.unlock()
+        if let cached { return cached }
+        guard let summary else { return [] }
+        let built = InferenceEngine.shared.buildCachedLayers(summary: summary, config: modelConfig)
+        stateLock.lock()
+        cachedLayerDescriptors = built
+        stateLock.unlock()
+        return built
     }
 
     /// The prompt dialect for the loaded checkpoint, resolved once from its own

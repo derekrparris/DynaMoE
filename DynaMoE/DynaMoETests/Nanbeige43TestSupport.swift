@@ -47,7 +47,8 @@ func nanbeige43SnapshotDirectory() throws -> URL {
 func nanbeige43ConfigureAppOrderEngine(directory: URL) throws -> (
     engine: DynaMoeEngine,
     tokenizer: DynaMoeTokenizer,
-    modelConfig: ModelConfig
+    modelConfig: ModelConfig,
+    summary: ModelSummary
 ) {
     guard let device = MTLCreateSystemDefaultDevice() else {
         throw XCTSkip("no Metal device")
@@ -99,7 +100,7 @@ func nanbeige43ConfigureAppOrderEngine(directory: URL) throws -> (
         shardBuffers: buffers,
         activeLoadedModelPath: directory.path
     )
-    return (engine, tokenizer, modelConfig)
+    return (engine, tokenizer, modelConfig, summary)
 }
 
 /// Gives the shared engine back its empty state.
