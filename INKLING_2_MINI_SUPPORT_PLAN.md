@@ -5574,6 +5574,102 @@ harness still has order-dependent state.
 sites and `hasOfficialGroundTruth`), `DynaMoETests.swift` (+106/-1 across the repaired mock and the new case).
 
 
+### Slice 101: A notice no code path emitted, behind a case that could not fail (Phase 9 item 3)
+
+**Route.** The first route offered the standing candidate list and came back mid-band and low confidence
+(`spark_notice` 0.4489 @ 0.3112, `bare_template_strip` 0.2649, `tool_discover_lifecycle` 0.1417,
+`interagent_flake` 0.1416, `qwen38_zeros` 0.0028), so it was not followed on its own. Surveying instead
+changed the facts: the Spark dialect does NOT withhold the ground-truth fact, because `renderToolResultForModel`
+already renders the payload's own `ground_truth_notice` field, so that case is a salience difference rather than
+a withheld fact. The survey then turned up something the candidate list did not contain, and a second route
+decided it: `production_and_case` **0.9123 @ 0.8830** over `signal_hole_first` 0.0847, `case_only` 0.0019 and
+`production_only` 0.0012, with `mechanism_worth_chasing` **0.2012** (no: pin the observation and fix the code
+rather than root-cause why XCTest drops the failures).
+
+**A red case, for two stale reasons.** `DynaMoETests.testToolDiscoverLoadUnloadLifecycle` fails
+deterministically in isolation, at two assertions, both of which assert a state or a shape the app no longer has.
+It asserted `harness.loadedTools["grep_search"]` was non-nil, but the core loaded set is exactly `shell_run`,
+`complete`, `tools_discover`, `tools_load`, `tools_unload`, `web_fetch` and `skill_load`: `grep_search` is loaded
+on demand and had left the core set. It also asserted `result["registration"] == true`, but `tools_load` answers a
+BATCH (`result.tools[]`, one entry per requested tool carrying its own `registration` flag, plus `loaded_count`,
+`message` and `schemas` keyed by name) and has never written a top-level `registration`.
+
+**The hole behind the second one.** `AgentHarness.toolRegistrationNotice` reads `result["registration"]`,
+`result["tool_name"]` and `result["schema"]`, i.e. the shape `tools_unload` uses, where it writes `de_registration`
+and `tool_name` at the top level. So the DEREGISTRATION half works and the REGISTRATION half could never fire: a
+rendered `tools_load` turn for `web_search` was dumped and contains no `[TOOL_REGISTRATION]` line at all. The
+payload the model sees does still carry `registration: true` and the schema inline, so what was lost is the
+explicit notice sentence ("is now loaded and may be called directly", plus the schema) and not the interface
+itself. One fact with two homes and only one of them wired, which is slice 98's, 99's and 100's shape again.
+
+**What shipped in production (`AgentHarness.swift`, +17/-9).** `toolRegistrationNotice` now answers the shape
+`tools_load` actually emits: it reads `result.tools[]`, keeps one notice per newly registered entry, takes that
+entry's schema out of `result.schemas` when there is one, joins several entries with a newline, and falls through
+to the unchanged `de_registration` branch. The dead top-level `registration` read is gone rather than left beside
+the live one, because nothing has ever emitted it.
+
+**A third fixture in a shape no tool emits, and the broad run is what found it.** Removing the dead top-level
+branch broke `testGemma4ToolResponseTurnFormat`, which builds `result: {registration: true, tool_name: ...,
+schema: ...}`, i.e. the same invented shape, and asserts the notice appears. That case's INTENT is real and worth
+keeping: the notice carries response-controlled schema text and is appended outside the response value, so it must be
+delimiter-sanitized or a schema can restructure a Gemma turn (its schema literally contains `<turn|>` and
+`<|channel>`). So the fixture was moved to the real batch shape rather than the assertion being dropped, and the two
+sanitization assertions still hold. That it was green against a branch no code path could reach is the same defect the
+slice set out to fix, one level down: a fixture can only ever test itself.
+
+**What shipped in tests (`DynaMoETests.swift`).**
+1. The lifecycle case's core-set assertion is now the POLICY's, not a hand-copied list: it asserts `shell_run` and
+   `tools_discover` are core, that `grep_search` is NOT, and that the two it relies on are loaded. A future change
+   to the core set now fails against the constant that defines it.
+2. Its load assertion reads the batch entry (`result.tools[]` matched on `tool_name`) and pins both `registration`
+   and `already_loaded`.
+3. A new default-run SYNCHRONOUS case, `testToolLoadAndUnloadTurnsCarryTheirRegistrationNotices`, owns the notice:
+   a registering load announces itself with its schema, an already-loaded entry announces nothing, an unload still
+   says `[TOOL_DEREGISTRATION]`, and the continuation turn's own shape is pinned beside them.
+
+**Why the notice assertions had to move, and it is the reason this stayed green.** In an `async` test, XCTest stops
+REPORTING assertion failures after the first call to a tool-response formatter. Measured, not guessed: a
+constant-false probe inserted immediately after `formatToolResponseTurn(...)` in the lifecycle case is not reported
+(the run reports the case's two other failures and nothing else), while the SAME probe with the formatter call
+replaced by a plain assignment is reported (the run reports every failure in the method). It is not dialect-specific
+(`formatLingToolResponseTurn` behaves identically) and not global (`renderToolResultForModel` alone does not trigger
+it, and every SYNCHRONOUS case that renders a turn, including slice 100's, reports assertions after the call). Scope
+was measured by scanning the test target: exactly three `async` cases call one of these formatters, and the two that
+run by default both had dead tails. So both were restructured (the formatter calls removed, their assertions moved
+to the synchronous case) and their remaining assertions are reported again. The mechanism is recorded as an open
+item rather than chased, per the route: the assertion that matters is now in a synchronous case, where it works by
+construction.
+
+**Verified four ways.** All three cases pass in isolation (`exit=0`). Both guards were then PROVEN able to fail in a
+single build with production temporarily reverted to the top-level read: the new synchronous case fails on
+"a successful tools_load must announce itself in the turn", and the repaired lifecycle case reports a probe inserted
+in its tail, which it could not do before. Both probes were then removed and the sources restored.
+
+**Suite, and what could not be finished.** The honest `-O` broad run for this slice is `/tmp/test101_broad.log`: **3,090
+started, 2,883 passed, 4 failed, 203 skipped**, 0 restarts, 7 assertion lines. Its four red were
+`testGemma4ToolResponseTurnFormat`, `testInterAgentMessagingAndListTool`, `testQwen38FlashNextForward` and
+`testWebFetchNoiseAndTemplateStripping`. Two of those are this slice's business: `testToolDiscoverLoadUnloadLifecycle`
+LEFT the list (repaired, and green in every run since), and the Gemma case was made red by the production change
+alone (its fixture used the invented top-level shape), repaired, and green in isolation. The other two are slice 100's
+known set. That same run's `started` set is the fixture for the delta check, and the two attempts at a final broad run
+after the Gemma repair did NOT produce numbers: the first was built by an `xcodebuild test` invocation that omitted
+`SWIFT_OPTIMIZATION_LEVEL=-O`, so it silently ran `-Onone` (7h50m instead of 40m, and two timing-sensitive cases red
+that are green at `-O`), and the second wedged in XCTest's own session handshake and then took the machine down with
+it. So the count above is from the run BEFORE the last fixture repair, and the repair is verified in isolation rather
+than in a full suite: `testGemma4ToolResponseTurnFormat` and `testToolDiscoverLoadUnloadLifecycle` both assert string
+and JSON shapes, which do not depend on the optimization level. A final broad run is the first thing to redo.
+
+**Two environment lessons, both recorded in `AGENTS.md`.** Never drop `SWIFT_OPTIMIZATION_LEVEL=-O` between
+measurement runs: a bare `xcodebuild test` rebuilds the shared derived data at `-Onone` and every later
+`test-without-building` inherits it, which is what turned a 100 us bar into 820 us. And a run that stops at
+`ApplePersistenceIgnoreState` with no `Test Suite` line is wedged in
+`-[XCTestDriver _prepareTestConfigurationAndIDESession]`; killing the user-owned `testmanagerd` restores it.
+
+**Files.** `AgentHarness.swift` (+17/-9, the notice now answering the batch shape `tools_load` emits),
+`DynaMoETests.swift` (+117/-14 across the two repaired fixtures, the removed formatter calls in two async cases and the
+new synchronous case), `INKLING_2_MINI_SUPPORT_PLAN.md`.
+
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
