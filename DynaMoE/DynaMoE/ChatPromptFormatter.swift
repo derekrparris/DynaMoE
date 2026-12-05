@@ -485,15 +485,19 @@ public enum ChatPromptFormatter {
                     let text = turn.text
                     let reasoning: String?
                     let content: String
+                    var calls: [Inkling2ToolCall] = []
                     if let parts = Inkling2Prompt().splitRenderedAssistantTurn(text) {
                         // Already a rendering of this family's assistant turn: the
                         // server spliced in the raw generation, markers and all.
                         // Reducing it to its parts is what makes the renderer
                         // reproduce the pinned sequence instead of wrapping it a
                         // second time, which is the difference between reusing a
-                        // follow-up's answer and re-prefilling it.
+                        // follow-up's answer and re-prefilling it. A call turn
+                        // comes back as calls for the same reason: re-wrapping it
+                        // as text would lose the prefix on every tool round trip.
                         reasoning = parts.reasoning
                         content = parts.content
+                        calls = parts.calls
                     } else if splitter.containsReasoningClose(text) {
                         let split = splitter.splitThinkingAndResponse(raw: text, promptRequestsThinking: true)
                         reasoning = split.think.isEmpty ? nil : split.think
@@ -502,7 +506,7 @@ public enum ChatPromptFormatter {
                         reasoning = nil
                         content = text
                     }
-                    rendered.append(.assistant(reasoning: reasoning, content: content))
+                    rendered.append(.assistant(reasoning: reasoning, content: content, calls: calls))
                 }
             }
             return (try? Inkling2Prompt().render(

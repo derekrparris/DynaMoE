@@ -44,6 +44,10 @@ def read_tests(root):
         current = None
         for line in lines:
             opened = re.match(r"^(?:final |public |nonisolated )*class (\w+): XCTestCase", line)
+            # A case may carry modifiers the plan's filter still resolves
+            # (`nonisolated func testX`, `@MainActor func testX ...`), so the
+            # method pattern below has to allow them too: matching only `func` at
+            # the start of an indented line reported live cases as missing.
             if opened:
                 current = opened.group(1)
                 classes.setdefault(current, {"file": name, "cases": set()})
@@ -52,7 +56,10 @@ def read_tests(root):
                 current = None
                 continue
             if current is not None:
-                case = re.match(r"^\s+func (test\w+)\s*\(", line)
+                case = re.match(
+                    r"^\s+(?:(?:nonisolated|@MainActor|@discardableResult)\s+)*func (test\w+)\s*\(",
+                    line,
+                )
                 if case:
                     classes[current]["cases"].add(case.group(1))
     return classes

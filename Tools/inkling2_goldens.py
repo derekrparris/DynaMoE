@@ -344,7 +344,12 @@ class Capture:
                     f"{layer} ran {expected}x"
                 )
                 continue
-            dims = shape_of(candidate.fires[0]) if candidate.fires else []
+            # The hook captures the module's own OUTPUT, which for a bias is
+            # `[batch, heads, query, key]` -- that rank-4 shape is what
+            # `as_pyramid` exists to peel. Measuring the RAW fire here rejected
+            # every real capture and left the `relativeBias` gate silently
+            # un-dumped, while the self-test's rank-3 fake passed.
+            dims = shape_of(as_pyramid(candidate.fires[0])) if candidate.fires else []
             if len(dims) != 3 or dims[-1] < 1:
                 self.rejected.append(
                     f"bias {candidate.describe()}: not [heads][query][key]"
@@ -956,12 +961,15 @@ def _fake_model(layers=24, core=(6, 18), passes=3, hidden=8, heads=2, positions=
                     # exactly the case squareness exists to separate. The alias
                     # is square and correct in every way, so only the
                     # one-per-layer rule can retire it.
+                    # Rank 4, `[batch, heads, query, key]`, exactly what the
+                    # real hook sees -- a rank-3 fake is what let the selector's
+                    # rank check stay wrong.
                     layer.attn.rel_logits_proj.fire(
-                        [[[0.5] * (positions - 2) for _ in range(positions)]
-                         for _ in range(heads)]
+                        [[[[0.5] * (positions - 2) for _ in range(positions)]
+                          for _ in range(heads)]]
                     )
-                    layer.attn.rel_pos_bias_alias.fire(bias)
-                layer.attn.rel_pos_bias.fire(bias)
+                    layer.attn.rel_pos_bias_alias.fire([bias])
+                layer.attn.rel_pos_bias.fire([bias])
                 layer.fire([[[row for _ in range(positions)]]])
         final_read.fire([[[row for _ in range(positions)]]])
 

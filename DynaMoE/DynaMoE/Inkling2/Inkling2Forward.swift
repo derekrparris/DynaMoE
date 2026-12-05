@@ -545,7 +545,7 @@ nonisolated public final class Inkling2CPUForward {
     ) throws -> [Int: [Float]] {
         let count = tokenIds.count
         guard count > 0 else { return [:] }
-        try sequence.checkCapacity(position: startPosition + count - 1)
+        try sequence.checkCapacity(position: startPosition + count - 1, rows: count)
         // Every position's embedding first: a position's visits read only its
         // own hidden state, so nothing depends on the order of this pass.
         var block: [Inkling2BlockPosition] = []

@@ -8638,6 +8638,21 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             print("🔎 [inkling2 device] prompt \(position): mine \(mine.prefix(4)) ref \(expected.ids.prefix(4))")
         }
         print("🔎 [inkling2 device] prompt: argmax \(promptArgmax)/\(promptScored), top-4 \(promptTop4)/\(promptScored) against FP32")
+        // The counters above are the table this case exists to print, so they are
+        // deliberately not a pass/fail RATE -- but "scored nothing" must not read
+        // as agreement, which is what a counter nobody asserts allows. Every
+        // prompt position that has a reference row must have been compared, and
+        // there has to be at least one. (Top-4 agreement also has to be at least
+        // the argmax rate: a top-4 hit that missed the argmax is possible, the
+        // reverse is not, so that ordering checks the two counters are measuring
+        // the same rows.)
+        XCTAssertGreaterThan(promptScored, 0, "no prompt position was compared")
+        XCTAssertEqual(
+            promptScored,
+            (0..<min(promptIds.count, rows.count)).filter { reference[$0] != nil }.count,
+            "a prompt position with a reference row was skipped"
+        )
+        XCTAssertGreaterThanOrEqual(promptTop4, promptArgmax)
 
         // The continuation: every step's distribution, and the margin at the
         // step the two paths part. This is the table the gate has been missing.
@@ -8645,7 +8660,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         var entries: [[String: Any]] = []
         for step in 0..<continuation.count {
             let position = promptCount + step
-            guard position < rows.count else { break }
+            guard position < rows.count else {
+                // A short walk is what a malformed reference entry used to turn
+                // into: the loop broke out and the case still passed, because
+                // every remaining assertion was structural.
+                XCTFail("the walk produced \(rows.count) rows for \(inputIds.count) ids")
+                break
+            }
             let row = rows[position]
             let mine = ranking(row, 8)
             let following = step + 1 < continuation.count ? continuation[step + 1] : -1

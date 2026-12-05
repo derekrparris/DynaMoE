@@ -6383,6 +6383,110 @@ edit.
 paths, 31 scripts, 42 slice headings, 68 global records, 2 phase-local records). No Swift changed, so no
 suite was run: the only source edit in the pass is prose.
 
+### Slice 112: The PR review, and the resume path it found was mixing two sequences
+
+**What it is.** A consolidated review of this PR raised three must-fix defects and a list of
+verified-but-latent ones. All three must-fixes were real, and each was a defect that no test in the
+tree could have caught: two were in primitives nothing called, and one was a silent-wrong-answer path
+in the live resume.
+
+**The resume mixed two sequences.** `Inkling2TurnRunner` reset the cache only when the reuse point was
+ZERO, then prefilled from it. `reusablePrefix` caps the common prefix by `committedPositions`, so it can
+answer LESS than the cache holds -- a re-rendered call turn, an echo that is not the recorded raw
+generation, an edited message all diverge inside the pinned prefix -- and a forward appends at the ring
+TAIL. The new rows therefore landed AFTER the stale ones: the window read both, and attention over
+them is not a shortened prefix, it is two prompts interleaved with no error anywhere. The loop now
+truncates to the reuse point first (`Inkling2PositionForward.rollback(to:)`, whose default gives the
+prefix up rather than guessing), and re-reads `storedPositions` afterwards: an executor that cannot be
+brought to exactly that point is RESET and reused for nothing, because nothing it holds is provably
+this prompt's prefix.
+
+**And the two primitives that fix depended on were themselves buggy.** (1) `Inkling2VisitState.
+rollback(to:)` never rewound `windowStart`. Before the ring wraps the two agree by luck; after it, every
+retained row read as a FUTURE position -- admitted with bias 0 -- so a rollback produced a different
+sequence. It is now `committedPositions - rowCount`, which answers 0 for a full-attention visit where
+the two are equal. (2) `rollbackConvolutions(to:)` compared an absolute POSITION against a row count
+that is capped at `historyDepth`, so `count > positions` was false for every rollback shallower than the
+kernel size and the rejected suffix's taps stayed in all four histories. It takes the rows the KV
+rollback actually removed.
+
+**Three more, all verified and all shipped.** A stop sequence was matched with `hasSuffix` only and was
+left in the answer, while every client-side hold-back assumes the engine trims at the match start; the
+turn now takes the EARLIEST occurrence and truncates there. A trailing U+FFFD (a multi-byte character
+split across tokens) was streamed, and the next step REPLACED it, which makes `safeStreamDelta` answer
+"" for the rest of the turn -- it is held back one frame, as the DeepSeek runner does. `validate()`
+accepted HF's `full_attention`/`sliding_attention` spellings while `isLocalLayer` only understood
+`hybrid_sliding`, so a config written in HF's words loaded and ran as ALL full attention (6x the KV, the
+wrong branch, a `missingWeight` layers later); one classifier now answers both vocabularies.
+
+**The activation quantizer's outer scale was not the checkpoint's.** `Inkling2ActivationQuantizer.nvfp4`
+divided by `rowAmax / 1536` while its own doc said "the E4M3 maximum times the E2M1 maximum", which is
+448 * 6 = 2688 -- and the PUBLISHED checkpoint stores `...w13_weight_outer_scale_denominator` = 2688.0
+for its own weights (read out of the shard, not inferred), so the activation half of a dot product was
+divided by a denominator its weight half was not. `nvfp4OuterScaleDenominator` is now derived from the
+format maxima, the block scales on the probe moved 110/120 -> 116/126 and the row maximum lands exactly
+on the top of both ranges, and the golden was regenerated (the mirror was first checked to reproduce the
+OLD golden byte for byte, so the regenerated one is a measurement of the new constant and not of a new
+mirror).
+
+**Silently-ignored weights are now a refusal.** `Inkling2WeightCatalog.validate(config:)` had no
+production caller while `unconsumed`'s own doc claimed "the load refuses when this is not empty", so a
+renamed or duplicated tensor loaded, was skipped, and every downstream buffer was built from a model
+that was not the one on disk. The turn launch calls it before the memory plan. The sidecar half is
+scoped to a catalog that CARRIES a sidecar (the turn builds its catalog from the main file), which is
+what keeps the gate from refusing the published checkpoint for a phase nothing runs.
+
+**Latent, fixed while the file was open.** The assistant-turn reduction kept only the last
+thinking/text block, reordered text-then-thinking, treated an EMPTY reasoning block as present and
+returned nil for every call block (so a call turn was re-wrapped as prose, a prefix miss on every tool
+round trip). It now reproduces calls and refuses every shape the renderer cannot rebuild byte for byte,
+and refuses rather than reduces because a WRONG reduction and an un-reused prefix look identical from
+outside. `render`'s text-block condition is the template's own truthiness test (`reasoning_content`),
+which makes `Some("")` and `nil` render alike. The per-visit workspace buffers (query/key/value/gate/
+`relativeStates`/`sinkLogits`, the KV staging width, the convolution mirror's widths) were sized from
+the FULL-attention geometry while a sliding visit uses `swa_*`; they take the max, as the rest of the
+initializer already did. `checkCapacity` ignored the block's row count, so a block of eight could start
+at 2,044 of a 2,048-row budget; `stage()` returned 0 on an overflow that folded the previous position's
+rows into the attention; a shared command buffer with no device ring read the front's rows back on the
+host before anything had committed them (now refused by name); `storeEncoder`/`withBlit` left encoders
+open on a throw (Metal asserts on release); the memory plan hardcoded convolution depth 3 and priced a
+failed visit plan as physical layers; `sidecarWeightBytes` was always 0; the matrix cache was bounded per
+tensor and never in aggregate (~3 GB across 24 layers); a corrupt header could size the slot table at
+~1 TB before the refusal; the expert scale bank was indexed without rank or expert-count checks; the
+vision tower's `linear`/`layerNorm` tolerated wrong shapes instead of refusing at load (and would trap
+on a short bias); `ints` silently truncated a fractional layer id; three divisions-by-zero on a zero
+head count trapped instead of refusing; `describedBytes` matched no buffer; a cancelled prefill reported
+`prefixTokensReused: 0`; `removingCallBlocks` deleted any block that merely MENTIONED the invoke marker;
+`inkling_block_read_f32` read its last row's weight without a barrier and staged into a fixed 64-slot
+region no deeper stack could exceed safely; `keyBase` was narrowed to 32 bits; a dead `dot1`
+accumulator and a stale `plannedRoutesKernelName` comment are gone.
+
+**Tooling.** `inkling2_goldens.py`'s bias selector required rank 3 of the RAW fire while the hook
+captures `[batch, heads, query, key]` -- exactly what `as_pyramid` peels -- so every real capture was
+rejected and the `relativeBias` gate was silently un-dumped while the self-test's rank-3 fake passed; the
+selector measures the peeled shape and the fake now fires rank 4. `inkling2_logits_ref.py`'s EOS
+self-test asserted `<= length` after a loop bounded by `length` with an EOS the fake never emits, i.e. it
+could not fail; it now takes the token the fake's first forward peaks at. Two goldens producers
+hardcoded `/Users/derekparris/...`; both resolve `~` and honour `INKLING2_SNAPSHOT`. `plan_lint.py` did
+not see `nonisolated func test...`, and `TestServerPort.all` is now checked against its own
+declarations, so a port that is declared and used but never listed cannot hide.
+
+**Verification.** App and test bundle build clean (Debug, `SWIFT_OPTIMIZATION_LEVEL=-O`). The pure-logic
+suites run green: `Inkling2KVStorageTests` (with the two new rollback cases), `Inkling2TurnTests` (three
+new resume cases plus the stop-sequence and U+FFFD cases), `Inkling2ActivationQuantizerTests`,
+`Inkling2MemoryPlanTests`, `Inkling2PromptTests`, `Inkling2RenderedTurnSplitTests` (new),
+`TestServerPortTests` (with the new completeness case) and `Inkling2ConfigTests`, 89 cases and 0
+failures, plus `Inkling2ReplyTests`/`Inkling2ReplyWireTests` (11), `Inkling2ToolPromptTests` (10, 3
+skipped) and `Inkling2ImagePromptBudgetTests` (2), 0 failures. Two published-checkpoint cases pin the
+new load gate: `testTheTurnsOwnCatalogValidatesThePublishedCheckpoint` (new -- the catalog the TURN
+builds, main file only, validates clean, so the refusal cannot start rejecting the published model in
+the field) and `testEveryPublishedTensorHasARoleAndEveryRequiredRoleIsPresent`; and
+`Inkling2DeviceKernelTests.testTheDeviceVisitMatchesTheHostGraph` (79 s, real weights) re-checks the
+workspace sizing, the `stage()` overflow refusal and the block-read kernel against the host graph.
+`python3 Tools/inkling2_goldens.py --selftest` and `inkling2_logits_ref.py --selftest` pass, and
+`python3 Tools/plan_lint.py` reports 0 findings. The turn-level, dogfood, queue-wait and vision suites
+were NOT re-run.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**

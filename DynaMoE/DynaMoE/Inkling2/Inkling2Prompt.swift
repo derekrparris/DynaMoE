@@ -428,8 +428,12 @@ nonisolated public struct Inkling2Prompt: Sendable {
                 output += markers.model + markers.contentThinking + reasoning + markers.endMessage
             }
             // An assistant turn with only reasoning or tool calls has no text
-            // block, matching the template's condition.
-            if let content, (!content.isEmpty || (reasoning == nil && calls.isEmpty)) {
+            // block. The template's test is `message.content or not
+            // (tool_calls or reasoning_content)` -- a TRUTHINESS test on the
+            // reasoning -- so an empty reasoning string counts as absent here
+            // too, which is what makes `Some("")` and `nil` render alike.
+            if let content,
+               !content.isEmpty || ((reasoning?.isEmpty ?? true) && calls.isEmpty) {
                 output += markers.model + markers.contentText + content + markers.endMessage
             }
             // One call block per call, each opening its own model message with
@@ -473,48 +477,75 @@ nonisolated public struct Inkling2Prompt: Sendable {
     /// 182 of its 211 prompt rows, i.e. the first prompt plus exactly one
     /// generated token, instead of the 196 the pin actually held.
     ///
-    /// Returns nil when the text is not a rendering of this family's assistant
-    /// turn, which is what a client's plain echo looks like; the caller then
-    /// renders it as content, exactly as it did before.
-    public func splitRenderedAssistantTurn(_ text: String) -> (reasoning: String?, content: String)? {
+    /// Returns nil when the text is not EXACTLY a rendering of this family's
+    /// assistant turn -- which is what a client's plain echo looks like, and
+    /// also what a shape this reduction cannot reproduce looks like (a block
+    /// with no closer, a second thinking or text block, a call before the text,
+    /// an empty thinking block). The caller then renders it as content, exactly
+    /// as it did before. Refusing is deliberate: a reduction that returns parts
+    /// the renderer cannot rebuild byte for byte puts a WRONG turn in the
+    /// prompt instead of an un-reused one, and the two failures look identical
+    /// from the outside -- a prefix that quietly stops matching.
+    public func splitRenderedAssistantTurn(
+        _ text: String
+    ) -> (reasoning: String?, content: String, calls: [Inkling2ToolCall])? {
         guard text.hasPrefix(markers.model) else { return nil }
         var rest = text.dropFirst(markers.model.count)
         var reasoning: String?
         var content: String?
+        var calls: [Inkling2ToolCall] = []
         while true {
-            let marker: String
-            let isThinking: Bool
+            if rest.isEmpty { break }
             if rest.hasPrefix(markers.contentThinking) {
-                marker = markers.contentThinking
-                isThinking = true
+                // The template writes the reasoning block FIRST and never twice,
+                // and skips it entirely when it is empty (`if reasoning_content`
+                // is a truthiness test), so an empty one here is a turn this
+                // renderer could not have produced.
+                guard reasoning == nil, content == nil, calls.isEmpty else { return nil }
+                rest = rest.dropFirst(markers.contentThinking.count)
+                guard let (body, after) = blockBody(rest) else { return nil }
+                guard !body.isEmpty else { return nil }
+                reasoning = body
+                rest = after
             } else if rest.hasPrefix(markers.contentText) {
-                marker = markers.contentText
-                isThinking = false
+                // One text block, after the reasoning and before any call
+                // (`calls` are rendered last, one block each).
+                guard content == nil, calls.isEmpty else { return nil }
+                rest = rest.dropFirst(markers.contentText.count)
+                guard let (body, after) = blockBody(rest) else { return nil }
+                content = body
+                rest = after
             } else {
-                // A tool-call block or anything else this reduction does not
-                // model: the renderer cannot reproduce the text, so the caller
-                // must fall back rather than guess.
-                return nil
+                // The family's call block: the tool's name, the invoke marker,
+                // then `{"name":…,"args":{…}}`. Anything that does not parse is
+                // a shape the template did not write.
+                guard let (body, after) = blockBody(rest),
+                      let call = Inkling2ToolDialect.callBlock(in: body[...], markers: markers)
+                else { return nil }
+                calls.append(
+                    Inkling2ToolCall(
+                        name: call.name,
+                        arguments: call.arguments.mapValues { MCPJSONValue(any: $0) }
+                    )
+                )
+                rest = after
             }
-            rest = rest.dropFirst(marker.count)
-            let body: Substring
-            if let end = rest.range(of: markers.endMessage) {
-                body = rest[rest.startIndex..<end.lowerBound]
-                rest = rest[end.upperBound...]
-            } else {
-                // A budget that ran out inside the block: the cache holds the
-                // text without its closer, and so must the re-render.
-                body = rest
-                rest = rest[rest.endIndex...]
-            }
-            if isThinking { reasoning = String(body) } else { content = String(body) }
             guard rest.hasPrefix(markers.model) else { break }
             rest = rest.dropFirst(markers.model.count)
         }
-        // Only the end-sampling marker may follow the last block; anything else
-        // means the shape is not one this renderer produced.
+        // Only the end-sampling marker may follow the last block.
         guard rest.isEmpty || rest == markers.contentModelEndSampling else { return nil }
-        return (reasoning, content ?? "")
+        return (reasoning, content ?? "", calls)
+    }
+
+    /// One block's body and everything after its closer.
+    ///
+    /// Nil when the block has no closer: `render` always writes one, so a turn
+    /// whose budget ran out inside a block is not a rendering this round trip
+    /// can rebuild.
+    private func blockBody(_ rest: Substring) -> (String, Substring)? {
+        guard let end = rest.range(of: markers.endMessage) else { return nil }
+        return (String(rest[rest.startIndex..<end.lowerBound]), rest[end.upperBound...])
     }
 
     /// The typed content blocks of one message. Internal rather than private so

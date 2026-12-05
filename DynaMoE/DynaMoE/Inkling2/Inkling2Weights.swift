@@ -560,8 +560,16 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
         // A layerless slot sits at code 0 and layer L at L + 1. The table is
         // sized by the deepest layer any slot NAMES, so a lookup for a layer
         // past the checkpoint's own is a miss rather than an out-of-bounds.
-        let deepest = collected.compactMap(\.layer).max() ?? -1
-        let layers = deepest + 2
+        //
+        // The axis is CEILINGED because a name is not a bound: a corrupt header
+        // naming `layers.999999999.…` would size this table at 10^9 * scopes *
+        // roles entries (terabytes) and `outOfRangeLayers` would refuse only
+        // after the allocation. A slot past the ceiling is dropped from the
+        // table -- a lookup there is a miss -- and `validate` is what refuses a
+        // checkpoint that named it, so the ceiling changes nothing that loads.
+        let namedDeepest = collected.compactMap(\.layer).max() ?? -1
+        let deepest = min(namedDeepest, 4_096)
+        let layers = max(1, deepest + 2)
         var table = [Int32](repeating: -1, count: scopes * roles * layers)
         // First occurrence wins, exactly as the string index above does: a
         // duplicate slot is collected (so a diagnostic can name both) but is not
@@ -1180,8 +1188,14 @@ extension Inkling2WeightCatalog {
             )
         }
 
-        // DSpark sidecar: only what the config declares.
-        if let mtp = config.mtp {
+        // DSpark sidecar: only what the config declares AND what this catalog
+        // was given. The production turn builds its catalog from the main file
+        // alone (the draft block is not wired into a turn), so requiring these
+        // roles unconditionally would refuse every checkpoint that declares
+        // `mtp_config` -- including the published one -- for a phase nothing
+        // runs. A catalog that DOES carry a sidecar is checked in full.
+        let hasSidecar = !slots.filter({ $0.scope == .sidecar }).isEmpty
+        if let mtp = config.mtp, hasSidecar {
             for layer in 0..<mtp.numHiddenLayers {
                 for role in [Inkling2TensorRole.draftInputNorm, .draftPostAttentionNorm,
                              .draftDflareNorm, .draftQProj, .draftKProj, .draftVProj,
@@ -1199,7 +1213,7 @@ extension Inkling2WeightCatalog {
             where tensor(role, scope: .sidecar) == nil {
                 problems.append("mtp: missing \(role.rawValue)")
             }
-        } else if !slots.filter({ $0.scope == .sidecar }).isEmpty {
+        } else if hasSidecar {
             problems.append("mtp: the sidecar is present but config.json declares no mtp_config")
         }
 

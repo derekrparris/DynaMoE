@@ -672,6 +672,62 @@ final class Inkling2KVStorageTests: XCTestCase {
         }
     }
 
+    /// A rollback after the ring has WRAPPED re-derives the window: the rows it
+    /// keeps are the last ones before the cut, so the window starts at
+    /// `committedPositions - rowCount`. Leaving it stale made every retained row
+    /// read as a FUTURE position, which attention admits with bias 0 -- a
+    /// different sequence with no error anywhere.
+    func testARollbackRewindsTheWindowStartOfAWrappedRing() throws {
+        for storage in [Inkling2KVStorage.float32, .int8] {
+            let state = visit(storage: storage, window: 3, full: false)
+            for index in 0..<9 {
+                _ = try state.append(key: [Float(index), 0, 0, 0], value: [Float(index), 0, 0, 0])
+            }
+            XCTAssertEqual(state.windowStart, 6, "\(storage): rows 6, 7, 8")
+            XCTAssertEqual(state.rollback(to: 8), 1, "\(storage)")
+            XCTAssertEqual(state.rowCount, 2, "\(storage)")
+            XCTAssertEqual(state.windowStart, 6, "\(storage): rows 6 and 7 are kept")
+            let tolerance: Float = storage == .int8 ? 0.03 : 0
+            XCTAssertEqual(state.keys[0][0], 6, accuracy: tolerance, "\(storage)")
+            XCTAssertEqual(state.keys[1][0], 7, accuracy: tolerance, "\(storage)")
+            // A cut below everything the ring holds leaves it empty, and the
+            // window then starts at the cut rather than where it used to.
+            XCTAssertEqual(state.rollback(to: 1), 7, "\(storage)")
+            XCTAssertEqual(state.rowCount, 0, "\(storage)")
+            XCTAssertEqual(state.windowStart, 1, "\(storage)")
+            // A rollback past the committed count cannot invent rows.
+            XCTAssertEqual(state.rollback(to: 99), 0, "\(storage)")
+            XCTAssertEqual(state.committedPositions, 1, "\(storage)")
+        }
+    }
+
+    /// The convolution histories drop the rows a KV rollback dropped. They are
+    /// capped at `historyDepth`, so the number to drop is the ROLLBACK's row
+    /// count and not the absolute position: `count > positions` is false for
+    /// every rollback shallower than the kernel size, which left a rejected
+    /// suffix's taps in all four histories.
+    func testARollbackDropsConvolutionRowsRatherThanComparingPositions() throws {
+        let state = visit(storage: .float32, width: 3)
+        for index in 0..<5 {
+            _ = try state.append(key: [Float(index), 0, 0], value: [Float(index), 0, 0])
+            state.pushConvolution(0, value: [Float(index), 0, 0])
+            state.pushConvolution(1, value: [0, Float(index), 0])
+        }
+        // Five pushes over a two-row history: rows 3 and 4 survive.
+        XCTAssertEqual(state.history(0).count, 2)
+        XCTAssertEqual(state.history(0).last?[0], 4)
+        // Dropping the single row a shallow rollback removed must remove ONE row.
+        XCTAssertEqual(state.rollback(to: 4), 1)
+        state.rollbackConvolutions(dropping: 1)
+        XCTAssertEqual(state.history(0).count, 1, "the rejected suffix's tap is gone")
+        XCTAssertEqual(state.history(0).last?[0], 3)
+        XCTAssertEqual(state.history(1).count, 1)
+        // Dropping more rows than a history holds empties it rather than trapping.
+        state.rollbackConvolutions(dropping: 9)
+        XCTAssertTrue(state.history(0).isEmpty)
+        XCTAssertTrue(state.history(1).isEmpty)
+    }
+
     /// The flat ring hands a whole window to the staging buffer in position
     /// order, including after it has wrapped: the copy is at most two `memcpy`
     /// spans, so a wrapped ring is exactly where an off-by-one would show up.
@@ -1094,9 +1150,17 @@ final class Inkling2ActivationQuantizerTests: XCTestCase {
     func testNVFP4MatchesTheIndependentMirror() throws {
         let result = try Inkling2ActivationQuantizer.nvfp4(Self.nvfp4Probe)
         XCTAssertEqual(result.blockSize, 16)
-        // outer = rowAmax / 1536, rowAmax = 7
-        XCTAssertEqual(result.outerScale, Float(7.0 / 1536.0), accuracy: 1e-9)
-        XCTAssertEqual(result.blockScales, [56, 110, 120])
+        // outer = rowAmax / 2688 (E4M3 max 448 x E2M1 max 6), rowAmax = 7. The
+        // denominator is not the mirror's word: it is the checkpoint's own,
+        // published as `...w13_weight_outer_scale_denominator` = 2688.0, and
+        // `nvfp4OuterScaleDenominator` is derived from the format maxima rather
+        // than written down. The third block's scale is therefore exactly 448 --
+        // the row maximum lands on the top of BOTH the E4M3 range and the E2M1
+        // range, which is the property the constant exists to give.
+        XCTAssertEqual(result.outerScale, Float(7.0 / 2688.0), accuracy: 1e-12)
+        XCTAssertEqual(Inkling2ActivationQuantizer.nvfp4OuterScaleDenominator, 2688)
+        XCTAssertEqual(result.blockScales, [56, 116, 126])
+        XCTAssertEqual(Inkling2Element.decodeE4M3(126), 448)
         XCTAssertEqual(result.codes, [
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             4, 14, 7, 9, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
@@ -2620,6 +2684,95 @@ final class Inkling2PromptTests: XCTestCase {
 /// The tool half of the prompt dialect, against goldens rendered by the
 /// checkpoint's own template (`Tools/inkling2_tool_goldens.py`), plus the call
 /// parsing and freeze rules the template does not decide.
+// MARK: - The rendered-turn reduction
+
+/// `splitRenderedAssistantTurn` is what keeps a resumed turn's prompt equal to
+/// the sequence the pin recorded: the raw generation carries this family's own
+/// markers, and wrapping it as `content` re-wraps it and loses the prefix. It
+/// has to reproduce the turn byte for byte, so it refuses any shape it cannot --
+/// and it keeps call turns as CALLS, because re-wrapping those as prose is a
+/// prefix miss on every tool round trip.
+final class Inkling2RenderedTurnSplitTests: XCTestCase {
+
+    private let prompt = Inkling2Prompt()
+
+    func testARenderedAssistantTurnRoundTripsThroughItsOwnSplit() throws {
+        let calls = [Inkling2ToolCall(name: "read_file", arguments: ["path": .string("/tmp/a")])]
+        let rendered = try prompt.render(turns: [
+            .assistant(reasoning: "thinking", content: "answer", calls: calls)
+        ])
+        // `render` emits the effort line as its own system block when no system
+        // turn precedes the assistant, so the assistant's own text starts after it.
+        let effort = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+        XCTAssertTrue(rendered.hasPrefix(effort), rendered)
+        let body = String(rendered.dropFirst(effort.count))
+        let parts = try XCTUnwrap(prompt.splitRenderedAssistantTurn(body))
+        XCTAssertEqual(parts.reasoning, "thinking")
+        XCTAssertEqual(parts.content, "answer")
+        XCTAssertEqual(parts.calls, calls)
+        // Re-rendering from the reduction reproduces the body byte for byte.
+        let again = try prompt.render(turns: [
+            .assistant(reasoning: parts.reasoning, content: parts.content, calls: parts.calls)
+        ])
+        XCTAssertEqual(String(again.dropFirst(effort.count)), body)
+    }
+
+    func testACallTurnIsReducedToCallsRatherThanText() throws {
+        let markers = prompt.markers
+        let body = markers.model + "read_file" + markers.contentInvokeToolJSON
+            + "{\"name\":\"read_file\",\"args\":{\"path\":\"/tmp/a\"}}"
+            + markers.endMessage + markers.contentModelEndSampling
+        let parts = try XCTUnwrap(prompt.splitRenderedAssistantTurn(body))
+        XCTAssertNil(parts.reasoning)
+        XCTAssertEqual(parts.content, "")
+        XCTAssertEqual(parts.calls.map(\.name), ["read_file"])
+        XCTAssertEqual(parts.calls.first?.arguments["path"], MCPJSONValue.string("/tmp/a"))
+    }
+
+    /// Every shape the renderer cannot rebuild is refused rather than reduced
+    /// into something that looks plausible: a wrong reduction puts WRONG text in
+    /// the prompt, and the two failures are indistinguishable from outside.
+    func testShapesTheRendererCannotReproduceAreRefused() {
+        let markers = prompt.markers
+        let end = markers.contentModelEndSampling
+        let block = { (marker: String, text: String) in
+            markers.model + marker + text + markers.endMessage
+        }
+        let refused: [(String, String)] = [
+            ("text before thinking",
+             block(markers.contentText, "a") + block(markers.contentThinking, "b") + end),
+            ("two text blocks",
+             block(markers.contentText, "a") + block(markers.contentText, "b") + end),
+            ("two thinking blocks",
+             block(markers.contentThinking, "a") + block(markers.contentThinking, "b") + end),
+            ("an empty thinking block",
+             block(markers.contentThinking, "") + block(markers.contentText, "a") + end),
+            ("an unterminated block",
+             markers.model + markers.contentText + "a"),
+            ("text after the end-sampling marker",
+             block(markers.contentText, "a") + end + "junk"),
+            ("a call before the text",
+             block("read_file" + markers.contentInvokeToolJSON,
+                   "{\"name\":\"read_file\",\"args\":{}}")
+                 + block(markers.contentText, "a") + end),
+            ("an unparseable call block",
+             block("read_file" + markers.contentInvokeToolJSON, "{not json}") + end)
+        ]
+        for (label, text) in refused {
+            XCTAssertNil(prompt.splitRenderedAssistantTurn(text), label)
+        }
+    }
+
+    /// A turn the model never closed is still the refusal it was: the renderer
+    /// always writes the closer, so there is nothing to reproduce.
+    func testATruncatedTurnIsNotReduced() {
+        let markers = prompt.markers
+        XCTAssertNil(prompt.splitRenderedAssistantTurn(
+            markers.model + markers.contentThinking + "half a thought"
+        ))
+    }
+}
+
 final class Inkling2ToolPromptTests: XCTestCase {
 
     static let goldenPath = "/tmp/inkling2_tool_goldens.json"
@@ -3241,6 +3394,27 @@ final class Inkling2PublishedTensorTests: XCTestCase {
                   let shape = entry["shape"] as? [Int] else { return nil }
             return Inkling2TensorRef(name: name, dtype: dtype, shape: shape)
         }.sorted { $0.name < $1.name }
+    }
+
+    /// The catalog the TURN builds -- main file only, no DSpark sidecar -- has to
+    /// validate clean, because the turn now refuses the checkpoint when it does
+    /// not. The case above passes a sidecar, which is the form the sidecar
+    /// requirements are written for; this pins the form production actually
+    /// constructs, so a stricter rule cannot start refusing the published
+    /// checkpoint in the field.
+    func testTheTurnsOwnCatalogValidatesThePublishedCheckpoint() throws {
+        let (_directory, refs, config) = try mainTensors()
+        let catalog = Inkling2WeightCatalog(
+            mainFile: refs, layerCount: config.numHiddenLayers
+        )
+        XCTAssertTrue(catalog.unconsumed.isEmpty, "unplaced: \(catalog.unconsumed.prefix(10))")
+        XCTAssertTrue(catalog.duplicateRoles.isEmpty, "duplicates: \(catalog.duplicateRoles.prefix(5))")
+        let problems = catalog.validate(config: config)
+        XCTAssertTrue(problems.isEmpty, "catalog problems: \(problems.prefix(10))")
+        XCTAssertTrue(
+            catalog.slots.allSatisfy { $0.scope != .sidecar },
+            "the turn's catalog carries no sidecar slots"
+        )
     }
 
     func testEveryPublishedTensorHasARoleAndEveryRequiredRoleIsPresent() throws {
@@ -4636,6 +4810,15 @@ final class Inkling2HostForwardTests: XCTestCase {
         // gather and the out-of-extent zeroing all show up in this vector, and
         // a wrong L2 clip or log scale would not.
         let biasPath = "/tmp/inkling2_bias_ref.json"
+        // A missing dump used to be a SILENT skip: the block below simply did
+        // not run, so the `relativeBias` gate reported nothing and looked
+        // satisfied. Say so out loud instead.
+        if !FileManager.default.fileExists(atPath: biasPath) {
+            print(
+                "⚠️ [inkling2 real] relative bias NOT checked: \(biasPath) does not exist. "
+                    + "Run Tools/inkling2_goldens.py so the relativeBias gate is exercised."
+            )
+        }
         if FileManager.default.fileExists(atPath: biasPath),
            let biasData = try? Data(contentsOf: URL(fileURLWithPath: biasPath)),
            let biasRoot = try? JSONSerialization.jsonObject(with: biasData) as? [String: Any],
@@ -4910,6 +5093,19 @@ final class Inkling2HostForwardTests: XCTestCase {
             // The first position is the one that must agree: after a divergence,
             // every later id is conditioned on a different prefix, so comparing
             // the rest says nothing new. Report the first mismatch by position.
+            //
+            // The LENGTH is asserted separately, because `agreed == shared`
+            // over `min(...)` is true of an EMPTY generation and of any
+            // truncation -- a run that produced nothing agreed with everything.
+            // `maxTokens` is the reference's own count, so the only legitimate
+            // early end is the checkpoint's EOS.
+            XCTAssertFalse(actual.isEmpty, "\(prompt.debugDescription) generated nothing")
+            if actual.count < expected.count, output.finishReason != .eos {
+                XCTFail(
+                    "\(prompt.debugDescription) stopped after \(actual.count) of "
+                        + "\(expected.count) tokens (\(output.finishReason)), which is not EOS"
+                )
+            }
             let shared = min(actual.count, expected.count)
             var agreed = 0
             while agreed < shared, actual[agreed] == expected[agreed] { agreed += 1 }
@@ -4934,6 +5130,11 @@ private final class ScriptedInklingForward: Inkling2PositionForward {
     private(set) var forwardedRows: [(position: Int, first: Float)] = []
     private(set) var prefixProposals: [Int] = []
     private(set) var resets = 0
+    /// Every `rollback(to:)` the runner asked for, in order.
+    private(set) var rollbackTargets: [Int] = []
+    /// A forward that cannot unwind keeps its rows, which forces the runner to
+    /// reset rather than prefill over a stale suffix.
+    var refusesRollback = false
     /// Logits per forwarded position, cycled.
     var logits: [[Float]]
     var failAt: Int?
@@ -4950,6 +5151,19 @@ private final class ScriptedInklingForward: Inkling2PositionForward {
     func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int {
         prefixProposals.append(proposedPrefix)
         return min(prefixAnswer, proposedPrefix)
+    }
+
+    /// Pre-loads the fixture as if `positions` prompt rows were already
+    /// committed. A real executor cannot answer "5 rows resident" while holding
+    /// none, and the runner now re-checks that: it truncates the cache to the
+    /// reuse point before prefilling, and a forward that cannot be brought there
+    /// is reset and reused for nothing.
+    func seedResident(_ positions: Int) { storedPositions = positions }
+
+    func rollback(to positions: Int) {
+        rollbackTargets.append(positions)
+        guard !refusesRollback else { return }
+        storedPositions = min(max(0, positions), storedPositions)
     }
 
     func reset() {
@@ -5076,6 +5290,7 @@ final class Inkling2TurnTests: XCTestCase {
         logits[9] = 10
         let forward = ScriptedInklingForward(logits: [logits])
         forward.prefixAnswer = 3
+        forward.seedResident(3)
         let marker = 200054
         let output = try Inkling2TurnRunner.run(
             forward: forward, promptTokenIds: [1, marker, 2],
@@ -5090,6 +5305,7 @@ final class Inkling2TurnTests: XCTestCase {
         // rule above a rule about rows and not about prefix reuse in general.
         let text = ScriptedInklingForward(logits: [logits])
         text.prefixAnswer = 2
+        text.seedResident(2)
         let resumed = try Inkling2TurnRunner.run(
             forward: text, promptTokenIds: [1, 2, 3], prefixTokens: 2,
             settings: settings(maxTokens: 2),
@@ -5097,6 +5313,122 @@ final class Inkling2TurnTests: XCTestCase {
         )
         XCTAssertEqual(resumed.prefixTokensReused, 2)
         XCTAssertEqual(text.forwarded, [3])
+    }
+
+    /// A stop sequence ends the turn at its FIRST occurrence and is trimmed out
+    /// of the answer, exactly as the generic loop does: one token can carry text
+    /// past the sequence, and a streamed client is only ever sent text that can
+    /// still extend what it has (`safeStreamDelta`).
+    func testAStopSequenceEndsTheTurnWhereItOccurs() throws {
+        var logits = [Float](repeating: 0, count: 8)
+        logits[5] = 10
+        let forward = ScriptedInklingForward(logits: [logits])
+        var frames: [String] = []
+        let output = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2],
+            settings: Inkling2TurnRunner.Settings(
+                maxTokens: 4, eosTokenIds: [9], stopSequences: ["STOP"]
+            ),
+            sample: greedy,
+            decode: { _ in "helloSTOPworld" },
+            onText: { text, _ in frames.append(text) }
+        )
+        XCTAssertEqual(output.finishReason, .stoppedBySequence)
+        XCTAssertEqual(output.matchedStopSequence, "STOP")
+        XCTAssertEqual(output.text, "hello", "the sequence is not part of the answer")
+        XCTAssertEqual(frames, ["hello"], "no frame carries the stop sequence")
+    }
+
+    /// A multi-byte character split across tokens decodes to U+FFFD for one
+    /// frame. That placeholder is held back, because the next step REPLACES it:
+    /// a client told "abc\u{FFFD}" has a snapshot the engine can no longer
+    /// extend, and `safeStreamDelta` then answers "" for the rest of the turn.
+    func testATrailingReplacementCharacterIsHeldBackOneFrame() throws {
+        var logits = [Float](repeating: 0, count: 8)
+        logits[5] = 10
+        logits[6] = 9
+        let forward = ScriptedInklingForward(logits: [logits])
+        var frames: [String] = []
+        let output = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2],
+            settings: settings(maxTokens: 3),
+            sample: greedy,
+            decode: { ids in ids.count == 1 ? "abc\u{FFFD}" : "abcd" },
+            onText: { text, _ in frames.append(text) }
+        )
+        XCTAssertEqual(frames.first, "abc", "the placeholder is not streamed")
+        XCTAssertFalse(frames.contains { $0.hasSuffix("\u{FFFD}") })
+        XCTAssertEqual(output.text, "abcd")
+    }
+
+    /// A reuse point SHORTER than what the cache holds must truncate it before
+    /// the prefill runs. A forward appends at the tail, so the rows past the
+    /// reuse point -- a re-rendered call turn, an edited message, an echo that
+    /// is not the recorded generation -- would otherwise sit between the kept
+    /// prefix and the new positions, and attention would read both as one
+    /// sequence.
+    func testAResumeShorterThanTheCacheTruncatesIt() throws {
+        var logits = [Float](repeating: 0, count: 16)
+        logits[3] = 10
+        let forward = ScriptedInklingForward(logits: [logits])
+        forward.seedResident(5)
+        forward.prefixAnswer = 3
+        let output = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3, 4, 5, 6], prefixTokens: 5,
+            settings: settings(maxTokens: 1),
+            sample: greedy, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertEqual(forward.rollbackTargets, [3], "the cache is cut to the reuse point")
+        XCTAssertEqual(output.prefixTokensReused, 3)
+        // The first three forwards are the prompt's tail; the last entry is the
+        // decoded token itself, which the loop also forwards.
+        XCTAssertEqual(
+            Array(forward.forwarded.prefix(3)), [4, 5, 6],
+            "the prefill starts at the reuse point"
+        )
+        XCTAssertEqual(forward.resets, 0, "a truncatable cache is not thrown away")
+    }
+
+    /// The cache and the reuse point agreeing is the ordinary follow-up: no
+    /// rollback, and the whole resident prefix is skipped.
+    func testAResumeThatMatchesTheCacheIsNotTruncated() throws {
+        var logits = [Float](repeating: 0, count: 16)
+        logits[3] = 10
+        let forward = ScriptedInklingForward(logits: [logits])
+        forward.seedResident(3)
+        forward.prefixAnswer = 3
+        let output = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3, 4], prefixTokens: 3,
+            settings: settings(maxTokens: 1),
+            sample: greedy, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertTrue(forward.rollbackTargets.isEmpty)
+        XCTAssertEqual(output.prefixTokensReused, 3)
+        XCTAssertEqual(Array(forward.forwarded.prefix(1)), [4])
+    }
+
+    /// An executor that cannot reach the reuse point is reset instead: nothing
+    /// it holds is provably this prompt's prefix, and prefilling from a partial
+    /// cache is how two sequences get mixed.
+    func testAForwardThatCannotTruncateIsResetInstead() throws {
+        var logits = [Float](repeating: 0, count: 16)
+        logits[3] = 10
+        let forward = ScriptedInklingForward(logits: [logits])
+        forward.seedResident(5)
+        forward.prefixAnswer = 3
+        forward.refusesRollback = true
+        let output = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3, 4, 5, 6], prefixTokens: 5,
+            settings: settings(maxTokens: 1),
+            sample: greedy, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertEqual(forward.rollbackTargets, [3])
+        XCTAssertEqual(forward.resets, 1, "the cache is given up, not trusted")
+        XCTAssertEqual(output.prefixTokensReused, 0)
+        XCTAssertEqual(
+            Array(forward.forwarded.prefix(6)), [1, 2, 3, 4, 5, 6],
+            "the prompt is prefilled in full"
+        )
     }
 
     func testAnImageRowOutsideThePromptIsRefused() throws {

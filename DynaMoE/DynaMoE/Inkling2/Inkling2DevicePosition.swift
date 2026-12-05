@@ -71,12 +71,15 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
         visitCount: Int
     ) throws {
         historyDepth = max(1, config.convKernelSize - 1)
-        historyWidths = [
+        // A sliding visit pushes rows in the sliding geometry, which need not
+        // match the full-attention one; the mirror is one allocation per index
+        // for every visit, so it takes the wider of the two rather than the
+        // full-attention width alone.
+        let kvWidth = max(
             config.numKeyValueHeads * config.headDim,
-            config.numKeyValueHeads * config.headDim,
-            config.hiddenSize,
-            config.hiddenSize,
-        ]
+            config.swaNumKeyValueHeads * config.swaHeadDim
+        )
+        historyWidths = [kvWidth, kvWidth, config.hiddenSize, config.hiddenSize]
         func make(_ bytes: Int, _ label: String) throws -> MTLBuffer {
             guard let buffer = device.makeBuffer(
                 length: max(bytes, 16), options: .storageModeShared
@@ -295,9 +298,16 @@ nonisolated public final class Inkling2DevicePositionState {
         sequence.syncHistoryToHost(visit: visit, state: state)
     }
 
+    /// The bytes this state actually holds: the residual stack and its
+    /// snapshot (`stackRows` rows each), the hidden snapshot and the visit seed
+    /// (one row each), plus every visit's four convolution mirrors.
+    ///
+    /// `mirror` is the per-VISIT sum, so it is multiplied by the number of
+    /// visits -- the previous expression counted a single mirror, added rows the
+    /// object never allocates, and reported a number that matched no buffer.
     public var describedBytes: Int {
         let row = hiddenSize * MemoryLayout<Float>.stride
         let mirror = historyMirrors.first?.reduce(0) { $0 + $1.length } ?? 0
-        return 4 * row + 3 * row + stackRows * row + historyMirrors.count * mirror
+        return (2 * stackRows + 2) * row + historyMirrors.count * mirror
     }
 }

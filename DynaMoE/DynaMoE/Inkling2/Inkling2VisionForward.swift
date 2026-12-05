@@ -146,8 +146,10 @@ nonisolated public final class Inkling2VisionForward {
         self.weights = weights
         self.hidden = spec.hiddenSize
         self.heads = spec.numAttentionHeads
-        guard heads > 0, hidden % heads == 0 else {
-            throw Inkling2VisionError.invalidInput("\(hidden) hidden / \(heads) heads is not a whole head")
+        guard hidden > 0, heads > 0, hidden % heads == 0 else {
+            throw Inkling2VisionError.invalidInput(
+                "\(hidden) hidden / \(heads) heads is not a whole head"
+            )
         }
         self.headDim = hidden / heads
 
@@ -196,6 +198,66 @@ nonisolated public final class Inkling2VisionForward {
         blocks = loaded
         inWeight = try matrix(.visionProjIn)
         outWeight = try matrix(.visionProjOut)
+
+        // Every projection and norm is checked against the shape the GRAPH
+        // needs, once, here. `matrix` only proves a tensor was read in full, so
+        // a transposed or mis-shaped projection passes it: `linear` would then
+        // sum a short row (silently, producing a smaller dot product) and the
+        // biases and scales are indexed `0..<hidden` directly, which traps on a
+        // short vector. Both are load-time facts, and a checkpoint that cannot
+        // fill the shape is a tower that would answer with noise.
+        func require(_ values: [Float], _ label: String, _ expected: Int) throws {
+            guard values.count == expected else {
+                throw Inkling2VisionError.shapeMismatch(
+                    "\(label) has \(values.count) values, expected \(expected)"
+                )
+            }
+        }
+        func requireVector(_ values: [Float], _ label: String) throws {
+            try require(values, label, hidden)
+        }
+        func requireProjection(_ weight: [Float], _ bias: [Float], _ label: String) throws {
+            try require(weight, "\(label) weight", hidden * hidden)
+            try requireVector(bias, "\(label) bias")
+        }
+
+        try requireVector(preNormWeight, "pre-norm weight")
+        try requireVector(preNormBias, "pre-norm bias")
+        try requireVector(classEmbedding, "class embedding")
+        try requireVector(clsPositionEmbedding, "class position embedding")
+        let side = max(1, spec.posembGridSize)
+        try require(positionEmbedding, "position embedding", side * side * hidden)
+        for (layer, block) in loaded.enumerated() {
+            try requireVector(block.ln1Weight, "block \(layer) ln1 weight")
+            try requireVector(block.ln1Bias, "block \(layer) ln1 bias")
+            try requireVector(block.ln2Weight, "block \(layer) ln2 weight")
+            try requireVector(block.ln2Bias, "block \(layer) ln2 bias")
+            try requireVector(block.scale1, "block \(layer) scale1")
+            try requireVector(block.scale2, "block \(layer) scale2")
+            try requireProjection(block.qWeight, block.qBias, "block \(layer) q")
+            try requireProjection(block.kWeight, block.kBiass, "block \(layer) k")
+            try requireProjection(block.vWeight, block.vBias, "block \(layer) v")
+            try requireProjection(block.oWeight, block.oBias, "block \(layer) o")
+            try requireVector(block.projBias, "block \(layer) mlp proj bias")
+            // The MLP's width is not in the config: `encode` derives it from
+            // the fc weight (`count / hidden`), so the only thing to check is
+            // that the three MLP tensors agree with that derivation.
+            guard hidden > 0, block.fcWeight.count % hidden == 0 else {
+                throw Inkling2VisionError.shapeMismatch(
+                    "block \(layer) fc weight is \(block.fcWeight.count), not a multiple of \(hidden)"
+                )
+            }
+            let feedWidth = block.fcWeight.count / hidden
+            try require(block.fcBias, "block \(layer) fc bias", feedWidth)
+            try require(block.projWeight, "block \(layer) mlp proj weight", feedWidth * hidden)
+        }
+        let merge = max(1, spec.adapterMergeSize)
+        try require(
+            inWeight, "pooler in weight", spec.projectionHiddenDim * merge * merge * hidden
+        )
+        try require(
+            outWeight, "pooler out weight", spec.textHiddenSize * spec.projectionHiddenDim
+        )
     }
 
     // MARK: Entry point

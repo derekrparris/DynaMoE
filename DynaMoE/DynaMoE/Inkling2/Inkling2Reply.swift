@@ -183,7 +183,17 @@ nonisolated public enum Inkling2Reply {
                 break
             }
             if text[open.upperBound..<close.lowerBound].contains(markers.contentInvokeToolJSON) {
-                kept += " "
+                // Delete it only if it really IS a call. "Mentions the marker"
+                // is not the same claim: a block explaining the dialect, or a
+                // call whose JSON did not parse, is the model's own prose and
+                // deleting it would remove text from the history.
+                if Inkling2ToolDialect.callBlock(
+                    in: text[open.upperBound..<close.lowerBound], markers: markers
+                ) != nil {
+                    kept += " "
+                } else {
+                    kept += text[open.lowerBound..<close.upperBound]
+                }
             } else {
                 kept += text[open.lowerBound..<close.upperBound]
             }

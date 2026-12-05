@@ -273,7 +273,24 @@ nonisolated public struct Inkling2QuantizedActivation: Sendable, Equatable {
 
 nonisolated public enum Inkling2ActivationQuantizer {
 
-    /// NVFP4: 16-value blocks. The outer scale is `rowAmax / 1536` (the E4M3
+    /// The per-row denominator of the NVFP4 outer scale: the E4M3 maximum times
+    /// the E2M1 maximum, i.e. the largest value the two-level encoding can
+    /// represent once the row has been divided by its outer scale.
+    ///
+    /// Derived rather than written down, because the constant this replaced was
+    /// 1536 -- `256 * 6` -- while the doc comment beside it already said "the
+    /// E4M3 maximum times the E2M1 maximum". It is not a free choice: NVFP4's
+    /// global scale (ModelOpt's `448 * 6 / amax`) is the same number, and the
+    /// checkpoint publishes exactly this denominator for its own weights
+    /// (`model.llm.layers.N.mlp.experts.w13_weight_outer_scale_denominator` is
+    /// 2688.0 in the published snapshot), so an activation divided by
+    /// `rowAmax / 1536` and a weight divided by `expertAmax / 2688` would be two
+    /// different contracts inside one dot product.
+    public static var nvfp4OuterScaleDenominator: Float {
+        Inkling2ElementFormat.e4m3.maximumFiniteValue * Inkling2ElementFormat.e2m1.maximumFiniteValue
+    }
+
+    /// NVFP4: 16-value blocks. The outer scale is `rowAmax / 2688` (the E4M3
     /// maximum times the E2M1 maximum), each block's scale is chosen from two
     /// candidate rules -- `blockAmax / 6` and `blockAmax / 4` -- by rounding
     /// each to E4M3, reconstructing, and keeping the candidate with the lower
@@ -284,7 +301,8 @@ nonisolated public enum Inkling2ActivationQuantizer {
             return Inkling2QuantizedActivation(codes: [], blockScales: [], outerScale: 1, blockSize: blockSize)
         }
         let rowAmax = values.reduce(Float(0)) { max($0, abs($1)) }
-        let outerScale = rowAmax > 0 ? rowAmax / 1536.0 : 1.0
+        let denominator = nvfp4OuterScaleDenominator
+        let outerScale = rowAmax > 0 ? rowAmax / denominator : 1.0
         guard outerScale.isFinite, outerScale > 0 else {
             throw Inkling2QuantError.invalidScale("row amax \(rowAmax) gives outer scale \(outerScale)")
         }

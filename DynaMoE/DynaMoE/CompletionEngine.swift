@@ -840,6 +840,20 @@ public final class CompletionEngine: @unchecked Sendable {
                 mainFile: loadedSummary.tensors.map { Inkling2TensorRef(metadata: $0) },
                 layerCount: inklingConfig.numHiddenLayers
             )
+            // A checkpoint the catalog cannot place is one this engine would run
+            // with tensors silently IGNORED -- a renamed projection, a duplicate
+            // role, a name it does not know -- and every downstream price and
+            // buffer would be built from a model that is not the one on disk.
+            // `unconsumed`'s own doc claimed the load refuses; nothing called
+            // this, so only the tests ever asked.
+            let catalogProblems = catalog.validate(config: inklingConfig)
+            if !catalogProblems.isEmpty {
+                let shown = catalogProblems.prefix(4).joined(separator: "; ")
+                let more = catalogProblems.count > 4 ? " (+\(catalogProblems.count - 4) more)" : ""
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Inkling 2 Mini's checkpoint does not match this engine: \(shown)\(more)"
+                )
+            }
             // How this turn's KV rows are held. FP32 is the reference graph's
             // form and the default; `dynamoe_inkling_kv_storage=int8` selects
             // DynaMoE's signed-byte contract, which the device attention reads

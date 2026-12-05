@@ -687,7 +687,23 @@ nonisolated public final class Inkling2DeviceWorkspace {
     ) throws {
         self.includesKVStaging = includesKVStaging
         let hiddenBytes = config.hiddenSize * MemoryLayout<Float>.stride
-        let attentionWidth = config.numAttentionHeads * config.headDim
+        // Every buffer below is filled by whichever visit runs, and the two
+        // attention geometries need not agree: a sliding visit uses
+        // `swa_num_attention_heads` / `swa_head_dim` / `swa_num_key_value_heads`.
+        // Sizing these from the full-attention side alone is a heap overflow
+        // waiting for a checkpoint whose SWA geometry is the wider one, with no
+        // dispatch changed -- the published config has them equal, which is why
+        // it has never been seen. The rest of this initializer already takes the
+        // max (`scaleHeads`, `partialHeads`, `tapHeads`); these join it.
+        let attentionWidth = max(
+            config.numAttentionHeads * config.headDim,
+            config.swaNumAttentionHeads * config.swaHeadDim
+        )
+        let kvWidth = max(
+            config.numKeyValueHeads * config.headDim,
+            config.swaNumKeyValueHeads * config.swaHeadDim
+        )
+        let attentionHeads = max(config.numAttentionHeads, config.swaNumAttentionHeads)
         func make(_ length: Int, _ label: String) throws -> MTLBuffer {
             guard let buffer = device.makeBuffer(length: max(length, 16), options: .storageModeShared) else {
                 throw Inkling2ForwardError.unsupported("could not allocate the workspace's \(label)")
@@ -697,12 +713,12 @@ nonisolated public final class Inkling2DeviceWorkspace {
         hidden = try make(hiddenBytes, "hidden staging")
         attentionInput = try make(hiddenBytes, "attention input")
         query = try make(attentionWidth * MemoryLayout<Float>.stride, "query")
-        key = try make(config.numKeyValueHeads * config.headDim * MemoryLayout<Float>.stride, "key")
-        value = try make(config.numKeyValueHeads * config.headDim * MemoryLayout<Float>.stride, "value")
+        key = try make(kvWidth * MemoryLayout<Float>.stride, "key")
+        value = try make(kvWidth * MemoryLayout<Float>.stride, "value")
         gate = try make(attentionWidth * MemoryLayout<Float>.stride, "output gate")
         attentionOutput = try make(attentionWidth * MemoryLayout<Float>.stride, "attention output")
-        convolvedKey = try make(config.numKeyValueHeads * config.headDim * MemoryLayout<Float>.stride, "convolved key")
-        convolvedValue = try make(config.numKeyValueHeads * config.headDim * MemoryLayout<Float>.stride, "convolved value")
+        convolvedKey = try make(kvWidth * MemoryLayout<Float>.stride, "convolved key")
+        convolvedValue = try make(kvWidth * MemoryLayout<Float>.stride, "convolved value")
         routerScores = try make(config.numRoutedExperts * MemoryLayout<Float>.stride, "router scores")
         routeIndices = try make(config.numExpertsPerToken * MemoryLayout<UInt32>.stride, "route indices")
         routeWeights = try make(config.numExpertsPerToken * MemoryLayout<Float>.stride, "route weights")
@@ -730,7 +746,6 @@ nonisolated public final class Inkling2DeviceWorkspace {
         // The attention reads at most the window plus the compressed rows; the
         // checkpoint's declared maximum is the safe bound and a few dozen MB at
         // FP32, which is the same order as the host's own rows.
-        let kvWidth = config.numKeyValueHeads * config.headDim
         stagedStorage = storage
         stagedCapacity = includesKVStaging
             ? max(1, stagedPositions ?? config.maxPositionEmbeddings)
@@ -750,9 +765,9 @@ nonisolated public final class Inkling2DeviceWorkspace {
         keyInput = try make(hiddenBytes, "key input")
         valueInput = try make(hiddenBytes, "value input")
         relativeStates = try make(
-            config.numAttentionHeads * config.dRel * MemoryLayout<Float>.stride, "relative states"
+            attentionHeads * config.dRel * MemoryLayout<Float>.stride, "relative states"
         )
-        sinkLogits = try make(config.numAttentionHeads * MemoryLayout<Float>.stride, "sink logits")
+        sinkLogits = try make(attentionHeads * MemoryLayout<Float>.stride, "sink logits")
         bank = try make(
             config.dRel * max(config.relExtent, config.slidingWindowSize) * MemoryLayout<Float>.stride,
             "relative bank"
@@ -824,7 +839,24 @@ nonisolated public final class Inkling2DeviceWorkspace {
         }
         let rows = state.rowCount
         let width = state.rowWidth
-        guard rows > 0, width > 0, rows <= stagedCapacity else { return 0 }
+        // The staging buffers hold `stagedCapacity` rows of the width they were
+        // built for, so BOTH dimensions have to fit -- a visit whose row is
+        // wider than the buffer's would overrun it by `rows * width`. Returning
+        // 0 here (which is what this did) handed the attention kernel a row
+        // count of zero and left the PREVIOUS position's rows in the staging
+        // buffers, i.e. it attended over a different position's keys rather than
+        // refusing.
+        let capacity = stagedKeys.length
+            / (max(1, stagedStorage.bytesPerElement) * max(1, width))
+        guard rows <= capacity, stagedValues.length >= rows * width * stagedStorage.bytesPerElement
+        else {
+            throw Inkling2ForwardError.unsupported(
+                "this visit holds \(rows) row(s) of \(width) values, which does not fit the "
+                    + "workspace's \(capacity)-row staging buffer: build it for the geometry "
+                    + "this sequence runs"
+            )
+        }
+        guard rows > 0, width > 0 else { return 0 }
         profile?.recordStagedShape(rows: rows, width: width, storage: stagedStorage.rawValue)
         var stamp = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         switch stagedStorage {
@@ -2436,6 +2468,20 @@ nonisolated public final class Inkling2MetalForward {
         arena: Inkling2ScalarArena
     ) throws {
         let width = config.hiddenSize
+        // 32 floats of reduction scratch, then one weight and one inverse per
+        // ROW (`stackRows + 1`, the partial is a row too). The kernel derives
+        // both offsets from `stackRows`, so this is the same arithmetic; it used
+        // to reserve a flat 64 slots for each and let a deeper stack overrun the
+        // threadgroup allocation.
+        let rows = stackRows + 1
+        let threadgroupFloats = 32 + 2 * rows
+        guard threadgroupFloats * MemoryLayout<Float>.stride <= 16_384 else {
+            throw Inkling2ForwardError.unsupported(
+                "an attention-residual stack of \(rows) rows needs "
+                    + "\(threadgroupFloats * MemoryLayout<Float>.stride) bytes of threadgroup "
+                    + "memory for the block read, past the 16 KB every Metal family supports"
+            )
+        }
         encoder.setComputePipelineState(try pipeline("inkling_block_read_f32"))
         encoder.setBuffer(stack, offset: stackOffset, index: 0)
         encoder.setBuffer(partial, offset: partialOffset, index: 1)
@@ -2444,7 +2490,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(stackRows), to: encoder, index: 4)
         arena.bind(UInt32(width), to: encoder, index: 5)
         encoder.setThreadgroupMemoryLength(
-            (32 + 64 + 64) * MemoryLayout<Float>.stride, index: 0
+            threadgroupFloats * MemoryLayout<Float>.stride, index: 0
         )
         Self.bumpDispatch()
         encoder.dispatchThreadgroups(
@@ -2994,6 +3040,21 @@ nonisolated public final class Inkling2MetalForward {
         }
         let folds = reservation != nil
 
+        // A SHARED buffer belongs to the position loop, which commits it once
+        // for a whole segment -- so the two-commit path cannot run there: it
+        // reads the front's key and value back on the HOST between the halves,
+        // and nothing has committed them yet. That combination used to be
+        // reachable (a shared buffer with a host ring, i.e. no reservation) and
+        // it computed the tail from rows the GPU had not finished writing, so
+        // it is refused by name rather than answered.
+        if sharedBuffer != nil, !folds {
+            throw Inkling2ForwardError.unsupported(
+                "a shared command buffer needs the folded attention path, and this visit has no "
+                    + "device ring to reserve its KV slot in: the split path reads the front's "
+                    + "rows back on the host between the two commits"
+            )
+        }
+
         let encodeStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         let (commandBuffer, encoder) = try commandComponents(shared: sharedBuffer)
         // A dispatch's scalar arguments now travel inside the command buffer
@@ -3249,12 +3310,19 @@ nonisolated public final class Inkling2MetalForward {
                 guard let storeEncoder = commandBuffer.makeComputeCommandEncoder() else {
                     throw Inkling2ForwardError.unsupported("could not make a compute encoder")
                 }
-                try encodeInt8KVStore(
-                    encoder: storeEncoder,
-                    convolvedKey: workspace.convolvedKey,
-                    convolvedValue: workspace.convolvedValue,
-                    ring: ring, slot: reservation.slot, arena: arena
-                )
+                do {
+                    try encodeInt8KVStore(
+                        encoder: storeEncoder,
+                        convolvedKey: workspace.convolvedKey,
+                        convolvedValue: workspace.convolvedValue,
+                        ring: ring, slot: reservation.slot, arena: arena
+                    )
+                } catch {
+                    // Metal asserts on a released, unended encoder, so a refusal
+                    // in the middle of the store still has to close it.
+                    storeEncoder.endEncoding()
+                    throw error
+                }
                 storeEncoder.endEncoding()
                 attentionInt8Ring = ring
             }
@@ -6391,7 +6459,15 @@ nonisolated public final class Inkling2MetalForward {
             guard let blit = command.makeBlitCommandEncoder() else {
                 throw Inkling2ForwardError.unsupported("could not make a blit encoder")
             }
-            try body(blit)
+            // A throw between make and end leaves the encoder OPEN, and Metal
+            // asserts when it is released -- an assertion, not an error a caller
+            // can handle, so it must be ended on every path.
+            do {
+                try body(blit)
+            } catch {
+                blit.endEncoding()
+                throw error
+            }
             blit.endEncoding()
         }
         /// Everything that must be ordered BEFORE the next visit's dispatches:

@@ -11,12 +11,16 @@ Requires the pinned reference environment (jinja2 + transformers). Writes
 `/tmp/inkling2_tool_goldens.json` by default; pass a path as argv[1].
 """
 import json
+import os
 import sys
 
 from transformers.utils import chat_template_utils as ctu
 
-SNAPSHOT = (
-    "/Users/derekparris/.cache/huggingface/hub/"
+# The snapshot is resolved, not written down: a hardcoded absolute path is a
+# tool that only runs on one machine. `INKLING2_SNAPSHOT` overrides it (a
+# different revision, or a copy outside the hub cache).
+SNAPSHOT = os.environ.get("INKLING2_SNAPSHOT") or os.path.expanduser(
+    "~/.cache/huggingface/hub/"
     "models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
 )
 TEMPLATE = open(f"{SNAPSHOT}/chat_template.jinja").read()

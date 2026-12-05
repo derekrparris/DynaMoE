@@ -954,9 +954,20 @@ def selftest():
     assert greedy["cases"][0]["prompt"] == "hi", (
         "the case stored something other than the raw prompt text"
     )
-    # A greedy case stops at EOS instead of filling the budget.
-    short = greedy_payload(FakeReference(vocabulary=41, width=24, eos=1), ["hi"], length=5)
-    assert len(short["cases"][0]["continuation"]) <= 5, short["cases"]
+    # A greedy case stops at EOS instead of filling the budget. The EOS is the
+    # token the fake's FIRST forward peaks at, taken from a run rather than
+    # guessed: with a guessed EOS the fake never emits, the loop simply runs to
+    # its bound and `<= length` is true of any answer at all, so the old version
+    # of this line could not fail.
+    first = greedy_payload(FakeReference(vocabulary=41, width=24), ["hi"], length=1)
+    first_token = first["cases"][0]["continuation"][0]
+    stopped = greedy_payload(
+        FakeReference(vocabulary=41, width=24, eos=first_token), ["hi"], length=5
+    )
+    assert len(stopped["cases"][0]["continuation"]) == 1, (
+        f"an EOS at the first draw produced {len(stopped['cases'][0]['continuation'])} "
+        f"tokens: {stopped['cases'][0]['continuation']}"
+    )
 
     # Every check must reject the defect it exists for: a checker that accepts
     # these is testing nothing.
