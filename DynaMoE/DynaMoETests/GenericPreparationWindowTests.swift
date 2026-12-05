@@ -367,4 +367,104 @@ final class GenericPreparationWindowTests: XCTestCase {
             )
         }
     }
+
+    // MARK: - The cached role tensors
+
+    /// A comparable form of the role tensors a turn binds.
+    ///
+    /// Names and shard offsets: what a launch would actually bind. A cached
+    /// resolution and a fresh one must agree on both, or the turn would read a
+    /// different byte range than the checkpoint says.
+    private func roleFingerprint(_ roles: CompletionEngine.GenericRoleTensors) -> [String] {
+        func describe(_ tensor: TensorMetadata?) -> String {
+            guard let tensor else { return "-" }
+            return "\(tensor.name)@\(tensor.shardIndex):\(tensor.offsetStart)"
+        }
+        return [
+            "\(roles.isNanbeigeShape)",
+            describe(roles.embedWeight),
+            describe(roles.embedScale),
+            describe(roles.embedBias),
+            describe(roles.finalHcNormWeight),
+            describe(roles.finalHcDownWeight),
+            describe(roles.finalHcUpWeight),
+            describe(roles.normTensor),
+            describe(roles.lmHeadWeight),
+            describe(roles.lmHeadScale),
+            describe(roles.lmHeadBias)
+        ]
+    }
+
+    /// The role tensors a turn binds are the ones a fresh scan finds, and an
+    /// unload forgets them.
+    func testTheRoleTensorsATurnBindsAreTheOnesAFreshScanFinds() throws {
+        let directory = try nanbeige43SnapshotDirectory()
+        let loaded = try nanbeige43ConfigureAppOrderEngine(directory: directory)
+        let engine = CompletionEngine.shared
+
+        let cached = try XCTUnwrap(engine.genericRoleTensors(), "the loaded checkpoint resolves its roles")
+        let fresh = CompletionEngine.GenericRoleTensors.resolve(
+            summary: loaded.summary, config: loaded.modelConfig
+        )
+        XCTAssertEqual(roleFingerprint(cached), roleFingerprint(fresh))
+        XCTAssertNotNil(cached.embedWeight, "a checkpoint with no embedding weight cannot run a turn")
+        XCTAssertNotNil(cached.lmHeadWeight)
+        // Not false by accident: the legacy probe is the 22-layer shape check the
+        // hyperparameter fallbacks read, and this checkpoint is 52 layers with
+        // ordinary projections, so the 4.3 family's identity comes from
+        // `ModelConfig.isNanbeige43Model` rather than from here.
+        XCTAssertFalse(
+            cached.isNanbeigeShape,
+            "a 52-layer checkpoint is not the 22-layer legacy shape the fallbacks read"
+        )
+
+        nanbeige43UnconfigureAppOrderEngine()
+        _ = loaded.engine
+        XCTAssertNil(
+            engine.genericRoleTensors(),
+            "a retired checkpoint must not keep answering with its own role tensors"
+        )
+    }
+
+    /// The second read is served, not re-scanned.
+    ///
+    /// `resolve` is the scan the launch used to run in front of every turn: 9.3 ms
+    /// on this checkpoint. The comparison is a RATIO, so it holds on a machine of
+    /// any speed; the margin is set at 10x against a measured 9.3 ms versus a
+    /// dictionary-free property read.
+    func testTheRoleTensorsAreServedFromTheCache() throws {
+        let directory = try nanbeige43SnapshotDirectory()
+        let loaded = try nanbeige43ConfigureAppOrderEngine(directory: directory)
+        defer {
+            nanbeige43UnconfigureAppOrderEngine()
+            _ = loaded.engine
+        }
+        let engine = CompletionEngine.shared
+        _ = try XCTUnwrap(engine.genericRoleTensors())
+
+        var buildSeconds: [Double] = []
+        var cachedSeconds: [Double] = []
+        for _ in 0..<3 {
+            let buildStart = Date()
+            _ = CompletionEngine.GenericRoleTensors.resolve(
+                summary: loaded.summary, config: loaded.modelConfig
+            )
+            buildSeconds.append(Date().timeIntervalSince(buildStart))
+
+            let cachedStart = Date()
+            _ = engine.genericRoleTensors()
+            cachedSeconds.append(Date().timeIntervalSince(cachedStart))
+        }
+        let build = buildSeconds.min() ?? 0
+        let cached = cachedSeconds.min() ?? 0
+        print(
+            "role tensor resolution: scan \(String(format: "%.2f", build * 1000)) ms, "
+                + "cached \(String(format: "%.3f", cached * 1000)) ms"
+        )
+        XCTAssertGreaterThan(build, 0)
+        XCTAssertLessThan(
+            cached * 10, build,
+            "the cached read must not re-scan the tensor list"
+        )
+    }
 }
