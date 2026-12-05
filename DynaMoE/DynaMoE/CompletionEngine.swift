@@ -2350,6 +2350,16 @@ public final class CompletionEngine: @unchecked Sendable {
             throw CompletionLaunchError.engineNotReady("❌ Metal or Tokenizer not ready for text generation. Please load model and tokenizer in Settings.")
         }
         stateLock.unlock()
+#if DEBUG
+        // One end of the GENERIC branch's preparation window: the slot claim is
+        // taken and the turn's task does not exist yet. Every family that is
+        // neither Inkling 2 Mini nor DeepSeek V4.1 takes this branch, and until
+        // now it was the only branch with no hook here, so no case had ever
+        // stood inside its window: a claim given back a line early, or a task
+        // registered too soon, would have passed every test. See
+        // `preparationHookForTesting`.
+        Self.preparationHookForTesting?(.preparing)
+#endif
 
         guard !request.promptTokenIds.isEmpty else {
             throw CompletionLaunchError.engineNotReady("⚠️ Prompt tokenization produced 0 tokens.")
@@ -12789,6 +12799,13 @@ if layer.attnGateProjTensor != nil,
                 matchedStopSequence: matchedStopSequence
             )))
         }
+#if DEBUG
+        // The far end of this branch's preparation window: the prompt is
+        // rendered, the caches are provisioned, the sampler has its generation
+        // and the task is about to be registered. See the `.preparing` call
+        // above and `preparationHookForTesting`.
+        Self.preparationHookForTesting?(.registering)
+#endif
         stateLock.lock()
         if currentGenerationId == myGenerationId && endedGenerationId != myGenerationId {
             currentGenerationTask = handleTask

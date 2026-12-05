@@ -47,8 +47,6 @@ final class Nanbeige43PublishedTurnTests: XCTestCase {
     /// printed rather than asserted, because a wording change is not a regression.
     static let referencePrompt = "The capital of France is"
 
-    private let snapshotPath = "~/.cache/huggingface/hub/models--Nanbeige--Nanbeige4.3-33B/snapshots/df919e1e2cf077a22204c78b6c826bf3db18bc08"
-
     private var userText: String {
         if let text = ProcessInfo.processInfo.environment["DYNAMOE_NB43_PROMPT"], !text.isEmpty {
             return text
@@ -78,81 +76,6 @@ final class Nanbeige43PublishedTurnTests: XCTestCase {
         )
     }
 
-    private func snapshotDirectory() throws -> URL {
-        let expanded = (snapshotPath as NSString).expandingTildeInPath
-        let url = URL(fileURLWithPath: expanded)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            throw XCTSkip("the Nanbeige 4.3 snapshot is not downloaded at \(expanded)")
-        }
-        return url
-    }
-
-    /// Maps the checkpoint exactly the way the app does at load: UniFFI index,
-    /// `segmentShardsForMetal`, one zero-copy buffer per segment, `configure`.
-    /// The engine must outlive every read those buffers serve.
-    private func loadCheckpointIntoTheSharedEngine(_ snapshot: URL) throws -> DynaMoeEngine {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw XCTSkip("no Metal device")
-        }
-        let tokenizer = try XCTUnwrap(
-            try? DynaMoeTokenizer(tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path),
-            "the checkpoint's tokenizer could not be opened"
-        )
-        let modelConfig = try XCTUnwrap(
-            ModelConfig.load(from: snapshot),
-            "the checkpoint's config.json did not decode as a ModelConfig"
-        )
-        XCTAssertTrue(
-            modelConfig.isNanbeige43Model,
-            "the published checkpoint must identify as Nanbeige 4.3 from its own shape"
-        )
-        XCTAssertFalse(modelConfig.isMoE, "this checkpoint is dense; the routed path must not be taken")
-
-        let engine = try DynaMoeEngine(filePath: snapshot.path)
-        let indexed = try engine.getSummary()
-        let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength)
-        )
-        var buffers: [UInt32: MTLBuffer] = [:]
-        for shard in summary.shards {
-            let length = Int(shard.length)
-            guard length > 0, length <= Int(device.maxBufferLength),
-                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
-                  let buffer = device.makeBuffer(
-                      bytesNoCopy: pointer, length: length,
-                      options: .storageModeShared, deallocator: nil
-                  ) else { continue }
-            buffers[shard.index] = buffer
-        }
-        XCTAssertEqual(
-            buffers.count, summary.shards.count,
-            "every segment must be mappable: a 4.7 GB shard is inside maxBufferLength on this machine"
-        )
-        print(
-            "🔎 [nb43 real] \(indexed.tensors.count) tensors in \(summary.shards.count) segment(s), "
-                + "\(indexed.sizeGb) GB, \(modelConfig.effectiveNumHiddenLayers) layers, "
-                + "hidden \(modelConfig.effectiveHiddenSize), intermediate \(modelConfig.effectiveIntermediateSize), "
-                + "vocab \(modelConfig.effectiveVocabSize)"
-        )
-        CompletionEngine.shared.configure(
-            summary: summary,
-            modelConfig: modelConfig,
-            tokenizer: tokenizer,
-            shardBuffers: buffers,
-            activeLoadedModelPath: snapshot.path
-        )
-        return engine
-    }
-
-    private func unloadSharedEngine() {
-        CompletionEngine.shared.configure(
-            summary: nil, modelConfig: nil, tokenizer: nil,
-            shardBuffers: [:], activeLoadedModelPath: nil
-        )
-    }
-
     /// Touching this file opts into the (minutes-long) dense-repack round trip.
     static let repackMarkerPath = "/tmp/dynamoe_nb43_repack"
 
@@ -170,7 +93,7 @@ final class Nanbeige43PublishedTurnTests: XCTestCase {
             FileManager.default.fileExists(atPath: Self.repackMarkerPath),
             "opt-in dense-repack run; touch \(Self.repackMarkerPath) to run"
         )
-        let snapshot = try snapshotDirectory()
+        let snapshot = try nanbeige43SnapshotDirectory()
         let output = URL(fileURLWithPath: "/tmp/dynamoe_nb43_q4")
 
         // A previous run's blob is reused (minutes of work); delete the directory to
@@ -201,10 +124,10 @@ final class Nanbeige43PublishedTurnTests: XCTestCase {
         let blobBytes = (blobAttributes?[.size] as? NSNumber)?.uint64Value ?? 0
         print("📦 [nb43 repack] blob \(blobBytes / 1_048_576) MB")
 
-        let engine = try loadCheckpointIntoTheSharedEngine(output)
+        let loaded = try nanbeige43ConfigureAppOrderEngine(directory: output)
         defer {
-            unloadSharedEngine()
-            _ = engine
+            nanbeige43UnconfigureAppOrderEngine()
+            _ = loaded.engine
         }
         let tokenizer = try XCTUnwrap(
             try? DynaMoeTokenizer(tokenizerPath: output.appendingPathComponent("tokenizer.json").path)
@@ -294,11 +217,11 @@ final class Nanbeige43PublishedTurnTests: XCTestCase {
     }
 
     func testAPublishedNanbeige43PromptCompletesATurn() async throws {
-        let snapshot = try snapshotDirectory()
-        let engine = try loadCheckpointIntoTheSharedEngine(snapshot)
+        let snapshot = try nanbeige43SnapshotDirectory()
+        let loaded = try nanbeige43ConfigureAppOrderEngine(directory: snapshot)
         defer {
-            unloadSharedEngine()
-            _ = engine
+            nanbeige43UnconfigureAppOrderEngine()
+            _ = loaded.engine
         }
 
         let tokenizer = try XCTUnwrap(

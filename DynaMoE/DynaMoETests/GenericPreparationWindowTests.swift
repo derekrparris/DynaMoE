@@ -1,0 +1,251 @@
+//
+//  GenericPreparationWindowTests.swift
+//  DynaMoETests
+//
+//  Phase 9: the preparation window of the GENERIC branch, observed from inside
+//  a real launch.
+//
+//  `launchTurn` takes the single-flight slot claim and then builds a turn
+//  synchronously before registering `currentGenerationTask`. For that whole
+//  stretch the engine is busy and has no task, which is the reading a model
+//  swap has to tell apart from an idle engine. Slices 92, 103 and 105 witnessed
+//  that window in the Inkling 2 branch (`Inkling2PreparationWindowTests`) and in
+//  the DeepSeek V4.1 branch (`DeepSeekV41PreparationWindowTests`).
+//
+//  The generic branch is the one EVERY other family takes -- Nanbeige 4.3, Ling,
+//  Gemma, Spark, any plain dense transformer -- and until now it had no hook and
+//  therefore no witness at all. A claim released a line early, or a task
+//  registered before the last thing the turn needs, would have passed every
+//  existing case: the ledger cases stand in for a preparing turn by calling
+//  `reserveTurnSlot()` themselves, and the two branch cases only look at their
+//  own branches.
+//
+//  The checkpoint is Nanbeige 4.3 33B, loaded through its dense repack: one
+//  shard, dense, no expert arena, and the app's own load order. The turn is two
+//  tokens because the window is the subject, not the answer.
+//
+
+import Metal
+import XCTest
+@testable import DynaMoE
+
+/// What the engine looked like at one moment of a launch's preparation.
+///
+/// A value rather than a live reference, because the hook runs on the main actor
+/// inside the launch: it records, the case asserts afterwards.
+private struct GenericPreparationSample {
+    var moment: CompletionEngine.PreparationMomentForTesting
+    var secondsSinceLaunchStart: Double
+    var isActive: Bool
+    var hasRegisteredTask: Bool
+    /// A model load's exact question, `reserveTurnSlot()`, answered during the
+    /// window. `true` means the load was refused, which is the answer the
+    /// invariant requires.
+    var refusedReservation: Bool
+}
+
+@MainActor
+final class GenericPreparationWindowTests: XCTestCase {
+
+    // MARK: Fixture
+
+    /// A turn-sized request against the checkpoint's own renderer.
+    ///
+    /// Two tokens: enough that a turn which ran produced something a case can
+    /// count, short enough that this suite pays one prefill rather than a decode.
+    /// The prompt is three tokens wide on purpose, because the window is what is
+    /// being measured and a longer prompt would only make the case slower.
+    private func makeRequest(
+        tokenizer: DynaMoeTokenizer,
+        modelConfig: ModelConfig,
+        prompt: String = "Hi"
+    ) throws -> CompletionTurnRequest {
+        let rendered = ChatPromptFormatter.formatPrompt(
+            prompt: prompt,
+            cleanSystem: "You are helpful.",
+            thinkingEnabled: false,
+            modelSupportsThinking: true,
+            modelConfig: modelConfig
+        )
+        let ids = try tokenizer.encode(text: rendered)
+        XCTAssertFalse(ids.isEmpty, "the rendered prompt tokenized to nothing")
+        return CompletionTurnRequest(
+            promptTokenIds: ids,
+            formattedPrompt: rendered,
+            sessionId: nil,
+            sampling: TurnSampling(
+                temperature: 0, topP: 1, minP: 0, topK: 1,
+                repetitionPenalty: 1, maxTokens: 2
+            ),
+            memory: TurnMemorySettings(
+                executionMode: .residentRAM, budgetMode: .unrestricted, kvPrecision: .fp16
+            ),
+            agentToolsEnabled: false,
+            thinkingEnabled: false,
+            agentStep: 0,
+            forceSynthesis: false,
+            isSplicedContinuation: false,
+            stopSequences: [],
+            asOfDate: nil,
+            images: []
+        )
+    }
+
+    /// Pins the one default that changes the generation GRAPH rather than the
+    /// prompt, so a case cannot depend on a stale flag a developer left set.
+    private func pinJetSpecOff() -> () -> Void {
+        let defaults = UserDefaults.standard
+        let saved = defaults.object(forKey: "dynamoe_jetspec_enabled")
+        defaults.set(false, forKey: "dynamoe_jetspec_enabled")
+        return {
+            if let saved { defaults.set(saved, forKey: "dynamoe_jetspec_enabled") }
+            else { defaults.removeObject(forKey: "dynamoe_jetspec_enabled") }
+        }
+    }
+
+    /// Drains a launch and returns what it generated, failing the case on a
+    /// transport-level failure event.
+    private func run(_ launch: CompletionLaunch) async -> [UInt32] {
+        var generated: [UInt32] = []
+        for await event in launch.stream {
+            switch event {
+            case .finished(let result):
+                generated = result.generatedTokenIds
+            case .failedTurn(let failure):
+                XCTFail("the turn failed: \(failure.message)")
+            default:
+                break
+            }
+        }
+        return generated
+    }
+
+    private func message(_ error: Error) -> String {
+        (error as? CompletionLaunchError)?.errorDescription ?? "\(error)"
+    }
+
+    // MARK: - The window
+
+    /// A real generic launch is busy for its whole preparation, and for that
+    /// whole window the engine's occupancy is a CLAIM with no task behind it.
+    func testARealGenericLaunchIsBusyWhileItsTaskIsStillUnregistered() async throws {
+        let directory = try nanbeige43SnapshotDirectory()
+        let loaded = try nanbeige43ConfigureAppOrderEngine(directory: directory)
+        defer {
+            nanbeige43UnconfigureAppOrderEngine()
+            _ = loaded.engine
+        }
+        let restoreJetSpec = pinJetSpecOff()
+        defer { restoreJetSpec() }
+
+        let engine = CompletionEngine.shared
+        XCTAssertFalse(engine.isActive, "the slot must be free before this case launches anything")
+        XCTAssertFalse(engine.hasRegisteredTurnForTesting, "and no task may be registered yet")
+
+        var samples: [GenericPreparationSample] = []
+        let launchStarted = Date()
+        CompletionEngine.preparationHookForTesting = { moment in
+            // Take the reservation a model load would take, and give it straight
+            // back if the engine wrongly hands one out: a leaked claim here
+            // would wedge every later case in the process.
+            let stolen = engine.reserveTurnSlot()
+            defer { stolen?.release() }
+            samples.append(GenericPreparationSample(
+                moment: moment,
+                secondsSinceLaunchStart: Date().timeIntervalSince(launchStarted),
+                isActive: engine.isActive,
+                hasRegisteredTask: engine.hasRegisteredTurnForTesting,
+                refusedReservation: stolen == nil
+            ))
+        }
+        defer { CompletionEngine.preparationHookForTesting = nil }
+
+        let request = try makeRequest(
+            tokenizer: loaded.tokenizer, modelConfig: loaded.modelConfig
+        )
+        let generated = await run(try engine.launchTurn(request))
+
+        XCTAssertEqual(
+            samples.map(\.moment), [.preparing, .registering],
+            "the generic branch enters both ends of the window exactly once"
+        )
+        for window in samples {
+            XCTAssertTrue(
+                window.isActive,
+                "\(window.moment.rawValue): a preparing turn occupies the slot like a running one"
+            )
+            XCTAssertFalse(
+                window.hasRegisteredTask,
+                "\(window.moment.rawValue): the task must not be registered yet -- "
+                    + "that gap is the whole reason the claim exists"
+            )
+            XCTAssertTrue(
+                window.refusedReservation,
+                "\(window.moment.rawValue): a model load asking for the slot mid-preparation "
+                    + "must be refused, not handed it"
+            )
+        }
+        // Printed rather than asserted: it is a property of the machine, the
+        // checkpoint and the cache, and it is what makes the window worth
+        // covering at all.
+        let preparing = try XCTUnwrap(samples.first)
+        let registering = try XCTUnwrap(samples.last)
+        print(
+            "generic preparation window: preparing at \(Int(preparing.secondsSinceLaunchStart * 1000)) ms, "
+                + "registering at \(Int(registering.secondsSinceLaunchStart * 1000)) ms, "
+                + "so \(Int((registering.secondsSinceLaunchStart - preparing.secondsSinceLaunchStart) * 1000)) ms "
+                + "is invisible to a task-only wait"
+        )
+        XCTAssertGreaterThanOrEqual(generated.count, 1, "the turn must have actually generated")
+        XCTAssertFalse(engine.isActive, "the launch must give the slot back when its turn ends")
+        let drained = await engine.awaitIdle(boundedBy: 10)
+        XCTAssertTrue(drained, "the engine must be idle again once the turn is over")
+    }
+
+    /// A launch refused for the slot leaves the generic branch launchable.
+    ///
+    /// The refusal is a `throw` from inside the claim handover, and the engine
+    /// keeps a holdable slot across it: a launch that gave back a claim it did
+    /// not own, or that left its own behind, would wedge every later turn in the
+    /// process, and neither is visible from the ledger alone.
+    func testARefusedLaunchLeavesTheGenericBranchLaunchable() async throws {
+        let directory = try nanbeige43SnapshotDirectory()
+        let loaded = try nanbeige43ConfigureAppOrderEngine(directory: directory)
+        defer {
+            nanbeige43UnconfigureAppOrderEngine()
+            _ = loaded.engine
+        }
+        let restoreJetSpec = pinJetSpecOff()
+        defer { restoreJetSpec() }
+
+        let engine = CompletionEngine.shared
+        let request = try makeRequest(
+            tokenizer: loaded.tokenizer, modelConfig: loaded.modelConfig
+        )
+
+        // The shape a model load takes: an interactive claim, held across its own
+        // swap, which no preemption may drop.
+        let holder = try XCTUnwrap(engine.reserveTurnSlot())
+        XCTAssertTrue(engine.isActive)
+
+        do {
+            _ = try engine.launchTurn(request)
+            XCTFail("a launch holding no claim must be refused while the slot is claimed")
+        } catch {
+            let text = message(error)
+            XCTAssertTrue(
+                text.contains("model load"),
+                "the refusal must name the load as a possible holder, since the ledger cannot: \(text)"
+            )
+        }
+        XCTAssertTrue(holder.isHeld, "the refused launch must not give back a claim it does not own")
+        XCTAssertTrue(engine.isActive, "and the holder must still be the one occupying the slot")
+
+        holder.release()
+        XCTAssertFalse(engine.isActive)
+
+        let generated = await run(try engine.launchTurn(request))
+        XCTAssertGreaterThanOrEqual(generated.count, 1, "the engine must still be able to run a turn")
+        XCTAssertFalse(engine.isActive)
+    }
+}
