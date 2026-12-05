@@ -78,7 +78,8 @@ family branch ordered after that predicate unreachable), the same turn reports *
 1.24 s against 1.90 s, the streamed third turn reports **225 of 238**, and two default-run cases pin it
 in 12.0 s. Model switching mid-preparation has since been witnessed twice, in slice 92 for the Inkling
 branch (232 ms of a 1,065 ms turn) and in slice 105 for the DeepSeek branch (2,887 ms of a 6,247 ms turn);
-the 16 GB low-memory envelope remains unwitnessed, and is named below.
+the 16 GB low-memory envelope is closed as a testing item (slice 107: it was measured on the reference
+M1 Pro and cannot be re-witnessed on a 128 GB machine).
 **Slice-level detail carried below the status line** (the long form of the loaded-port
 records; it was displaced out of the status paragraph by later edits and is kept here
 because the facts in it are the slice records' evidence):
@@ -379,7 +380,7 @@ Use the synchronized-group layout so Xcode adds these automatically:
 | `Inkling2/Inkling2ImagePixels.swift` | EXIF, RGB/grayscale, alpha checkerboard, 40-pixel tiling, normalization |
 | `Inkling2/Inkling2Vision.swift` (as built: no file of this name) | Span pricing, tower/reference forward, span binding and digest identity -- shipped as `Inkling2VisionForward.swift` plus `Inkling2ImagePrompt.swift` |
 | `Inkling2/Inkling2VisionDevice.swift` (not built) | Batched/tiled Metal tower, added only after host parity -- the tower runs on the host and no `inkling_vision` kernel exists |
-| `Inkling2/Inkling2DSpark.swift` (not built) | Optional draft runtime after the base runtime is stable -- Phase 8 is not started: no `Inkling2DSpark` type and no `inkling_dspark` kernel exists |
+| `Inkling2/Inkling2DSpark.swift` (not built) | Optional draft runtime -- Phase 8 is closed by decision (slice 107) and not built: no `Inkling2DSpark` type and no `inkling_dspark` kernel exists |
 
 This table is the design map, not the inventory: eleven files shipped under names it did not predict (`Inkling2Primitives`, `Inkling2Profile`, `Inkling2Reply`, `Inkling2ProjectionQuantization`, `Inkling2CheckpointIdentity`, `Inkling2SnapshotWeights`, `Inkling2ExpertArena`, `Inkling2ChunkDriver`, `Inkling2DevicePosition`, `Inkling2ImagePrompt`, `Inkling2VisionForward`), and `ls DynaMoE/DynaMoE/Inkling2/` is what actually exists. `Tools/plan_lint.py` checks the rows above against the tree.
 
@@ -6333,6 +6334,55 @@ unload forgets the roles; `testTheRoleTensorsAreServedFromTheCache` asserts the 
 answer (`The capital of France is **Paris**.`), i.e. **23 executed, 0 failures**. Built at `-O` into
 `/tmp/dd_inkling109` and run with `test-without-building`. `Tools/plan_lint.py` reports 0 findings.
 
+### Slice 111: The documentation pass, and one recorded defect that was not there
+
+**What it is.** The operator asked for an overall documentation pass. Ten tracked markdown files
+(`README.md`, `PRODUCT.md`, `DESIGN.md`, `SETTINGS_GUIDE.md`, `SUBAGENTS.md`, `THIRD_PARTY_LICENSES.md`,
+`Tools/appcast/releasenotes.md`, `Skills/subq-decisions/SKILL.md` against the embedded copy,
+`Benchmarks/PERF_FINDINGS.md` and this plan) plus the gitignored `AGENTS.md` were audited against the
+code, not against each other. Six read-only audits ran in parallel, one per document group, and every
+claim was then checked here before it was applied: file counts, setting ranges, route tables, type
+names, repository URLs and test-suite names were all re-derived from the tree.
+
+**One audit item was REJECTED after checking.** `README.md`'s INT8-at-depth paragraph was reported
+stale against this plan's header, but it matches the newest record: slice 79's single-process table is
+1832 s at FP32 against 1763 s at INT8. The header fragment the audit compared it to is superseded, not
+the README.
+
+**And one recorded defect does not exist.** Slice 107 recorded that this plan's giant status paragraph
+ends MID-SENTENCE at "the controller gates ride the attention ". It is one 6,231-character LINE, and a
+viewer that clips long lines makes it LOOK cut off there; the line continues and ends at
+"...149 tests / 49 skipped**". `AGENTS.md` carried the same claim and now says the opposite. Nobody
+edited the paragraph to fix it, because there was nothing to fix.
+
+**What changed, by file.** `README.md`: the kernel line count (17.8k), the Inkling 2 runtime's file
+count in both places it is named (22), the XCTest file count (102), and the vision families, which are
+DeepSeek V4.1 AND Inkling 2 Mini rather than DeepSeek alone. `PRODUCT.md`: "weights are never resident"
+became "weights stream from storage", because the DeepSeek dense backbone and the active working set
+ARE held resident on purpose. `DESIGN.md`: Action Blue is the Turbo toggle's OFF accent (the enabled
+toggle is orange), the radius system is six values or a capsule rather than five, the sidebar is
+180-320 pt across the zoom range, and the zoom rule now admits that many call sites still use fixed
+sizes. `THIRD_PARTY_LICENSES.md`: memmap2's real repository and copyright holders, serde_json's own
+repository, three direct Swift packages rather than two (ServiceLifecycle is imported by
+`ServerController`), and a statement that the Rust section attributes direct dependencies while
+`Cargo.lock` pins the full graph. `SETTINGS_GUIDE.md`: the memory modes are 8 GB / 16 GB /
+Unrestricted, FP8 is one scale per (token, KV head) with the Ling FP16-only override, JetSpec requires
+routed experts, the tree and prefetch ranges, Max Tool Output is in TOKENS, the server's full route
+table, the 408-not-503 queue answer, the current UI labels, and sections for Turbo Mode, grammar
+masking, subagents, indexing, custom paths and the request-log capture switch. `SUBAGENTS.md`: the
+backend type names, a `stopSequences` field that IS forwarded, isolation as the spawn's argument rather
+than preset data, the spawn-approval rule, the backend descriptor's Scripted fallback, and five counts.
+`Benchmarks/PERF_FINDINGS.md`: eight entries annotated as superseded rather than rewritten.
+
+**Found and NOT fixed.** Slice 78 measured a 32,768-position walk at 958-963 s and slice 79 measured
+1832 s at FP32 in one process, a factor of about 1.9 that no record reconciles. Both are measurements
+of the same walk, so one of them is a different regime than it says; that is a re-measurement, not an
+edit.
+
+**Verification.** `python3 Tools/plan_lint.py` reports 0 findings (301 test classes, 3 identifiers, 57
+paths, 31 scripts, 42 slice headings, 68 global records, 2 phase-local records). No Swift changed, so no
+suite was run: the only source edit in the pass is prose.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -6568,8 +6618,12 @@ What is actually next, now that slices 106 and 107 have closed the two items tha
   window is **4 to 12 ms**, from 106 to 111. What is left inside it is the 2.9 ms of pipeline states
   (measured, not built), 0.5 ms of device setup and 7.3 ms of `KVCacheManager.shared.reset` on a
   process's first launch only.
-- **Open and NOT reference-bound:** this document's own layout, where 37 historical slice records for
-  Phases 6, 7 and 9 sit under Phase 6's heading (slice 106 named it and deliberately did not move it).
+- **Open and NOT reference-bound:** this document's own layout. Phase 6's section is lines 586 to 6335,
+  87.3% of the document: it holds the 68 `**Progress: slice N**` records (slices 1 to 68) and all 42
+  `### Slice N:` records (slices 69 to 110), of which 9 are Phase 6's own, 3 are Phase 7's and 30 are
+  Phase 9's. Phase 7 keeps only its 2 phase-local records and Phases 8 and 9 keep none. Slice 106 named
+  it and deliberately did not move it; a fix means moving about 5,700 lines, so it is recorded rather
+  than taken in passing.
   The generic branch's preparation window, which used to be named here as the one branch never
   sampled, is witnessed as of slice 108.
 

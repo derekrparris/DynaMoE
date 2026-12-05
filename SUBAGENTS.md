@@ -33,7 +33,7 @@ than a Settings opt-in (§16).
 |---|---|
 | Backends | **Both** local Metal engine and cloud providers, available from the first delivery |
 | Write capability | Subagents may write, edit, run shell and commit, behind isolation and approval |
-| Backend selection | Both available; **the spawn asks** which one, with model, workspace and budgets |
+| Backend selection | Both available; **the spawn asks** which one, with backend, preset, tools, isolation and budgets |
 | Local in-turn delegation | Allowed, gated by a **cost estimate + refusal** when the coordinator re-prefill would be too expensive |
 | Delegation depth | One level. A subagent may not spawn subagents |
 | Persistence | Every run is stored with its session and survives relaunch |
@@ -132,7 +132,7 @@ SubagentManager                      coordinator-facing API + registry + relays
 | `Subagents/AgentScheduler.swift` | Capacity, queueing, engine lease, cancellation tree |
 | `Subagents/AgentSpawn.swift` | The spawn resolver: preset, tools, budget, isolation, backend, policy |
 | `Subagents/AgentRunStore.swift` | Persistence, retention, corrupt-file handling |
-| `Subagents/AgentRolePresets.swift` | Role presets: tool set, budgets, approval policy, isolation |
+| `Subagents/AgentRolePresets.swift` | Role presets: tool set, budgets, approval policy |
 | `Subagents/WorkspaceIsolation.swift` | Git worktree lifecycle, base-commit snapshots, `git apply`, cleanup and stale sweep |
 | `Subagents/SubagentApply.swift` | The approved path that lands a run's worktree diff, used by both `apply_subagent_changes` and the inspector's Apply Changes (`SubagentApplyControl`, single-flight per run) |
 | `Subagents/SubagentApprovalCenter.swift` | The operator's approval queue: card lifetime, the Turbo rules and the bound (32) |
@@ -171,7 +171,7 @@ struct AgentBackendDescriptor {
     var providerId: String?       // cloud
     var modelId: String?          // upstream id or local model id
     var displayName: String
-    var isRemote: Bool
+    var isRemote: Bool { kind == .cloud }
 }
 
 enum AgentRunStatus: String {
@@ -340,7 +340,8 @@ Termination:
   nothing was sent; a spent request is never re-sent or re-billed.
 
 The loop never invents a finding. A finding must cite a tool result or the
-model's own text; the report renderer refuses an empty evidence string.
+model's own text, and the builder cites the step and the tool results that
+produced each finding.
 
 In-loop context bounds: the history is compacted only once it passes a
 character budget, never on turn count. Folding rewrites bytes in the middle
@@ -387,17 +388,18 @@ struct AgentBackendTurn {
 }
 ```
 
-### CloudModelBackend
+### CloudAgentBackend
 
 - Resolves a provider profile + upstream model from settings.
 - Uses `CloudChatClient.streamTurn`; maps `CloudTurnEvent` deltas to
   `assistantDelta`.
 - Tool calls arrive natively; assemble fragmented arguments before executing.
 - The cloud request carries temperature, top-p, max tokens and the native tool
-  declarations. `thinking` and `stopSequences` are LOCAL-TEMPLATE fields and are
-  not mapped onto provider fields: the spawn path passes an empty stop list, and
-  the reasoning channel is the local families' own convention. A future cloud
-  reasoning switch belongs here, not in the request struct.
+  declarations. `thinking` is a LOCAL-TEMPLATE field and is not mapped onto a
+  provider field; `stopSequences` IS forwarded as the provider's `stop` when
+  non-empty (the spawn path passes an empty list), and the reasoning channel is
+  the local families' own convention. A future cloud reasoning switch belongs
+  here, not in the request struct.
 - Cost from `CloudCostModel`; persisted per run.
 - **No engine lease.** Parallel-safe. Default pool size 3 per provider, global
   fan-out 6.
@@ -407,7 +409,7 @@ struct AgentBackendTurn {
   every 5xx (the provider answered, so the prompt may already have run), and a
   retry can be invoiced a second time for a turn nobody sees.
 
-### LocalModelBackend
+### LocalAgentBackend
 
 - Renders the run's conversation with the loaded model family's formatter
   (reuse `ChatPromptFormatter.formatConversation` and the family flags the
@@ -659,15 +661,19 @@ where a lifetime lease would land if it proves worth the mechanism.
 
 A preset is data, not a pipeline:
 
-| Preset | Tools | Isolation | Budget | Output |
-|---|---|---|---|---|
-| Explore | read/search/web/skills | none | 16 steps | findings + evidence |
-| Implementer | read + write/edit/shell/git | worktree | 40 steps | diff + tests |
-| Verifier | read + shell + lint | none | 24 steps | test outcomes + risks |
-| Reviewer | read + git (status, diff) | none | 16 steps | findings + risks |
-| General | read-only by default | none | 20 steps | report |
+| Preset | Tools | Budget | Output |
+|---|---|---|---|
+| Explore | read/search/web/skills | 16 steps | findings + evidence |
+| Implementer | read + write/edit/shell/git | 40 steps | diff + tests |
+| Verifier | read + shell + lint | 24 steps | test outcomes + risks |
+| Reviewer | read + git (status, diff) | 16 steps | findings + risks |
+| General | read-only by default | 20 steps | report |
 
-Custom roles map to `general` with the task text supplying the specialization.
+Isolation is not preset data: it is the spawn's own argument (`isolation`,
+default none) and a worktree is cut only when the run asks for one and its tool
+set can mutate.
+
+Custom shares `general`'s tool set and budget but remains its own preset (`custom`), with the task text supplying the specialization.
 The model may not name a tool outside the preset unless the spawn card granted
 it.
 
@@ -742,8 +748,8 @@ it.
 
 Pure-logic and fake-backend tests are the default; real-model tests are opt-in.
 One file can hold several suites (`SubagentPhase3LogicTests.swift` holds
-`SubagentRecordProjectionTests`, `SubagentRunLinkTests` and
-`LocalSubagentRelayTests`), so a suite name is an `-only-testing:` identifier,
+`SubagentRecordProjectionTests`, `SubagentRunLinkTests`, `SubagentRelayLineTests`
+and `LocalSubagentRelayTests`), so a suite name is an `-only-testing:` identifier,
 not a file name.
 
 | Suite | What it proves |
@@ -890,8 +896,8 @@ generated`, "The capital of France is Paris."), and the cloud run answered
 through the manager on a discovered tool-capable model. `AgentSchedulerTests`
 (14) pins local capacity 1, per-class priority, per-provider and global cloud
 caps, the cancellation tree, session-scoped stop and both queue outcomes;
-`AgentRunIntegrationTests` (15) drives a real manager run with a scripted
-backend; `AgentSpawnPolicyTests` (37) pins the preset table, plan-mode filtering,
+`AgentRunIntegrationTests` (16) drives a real manager run with a scripted
+backend; `AgentSpawnPolicyTests` (38) pins the preset table, plan-mode filtering,
 the write-spawn approval rule and the tool schema.
 
 **Implemented in Phase 2, with the reasoning recorded:**
@@ -915,8 +921,10 @@ the write-spawn approval rule and the tool schema.
 - **Spawn approval reuses the existing card.** `requiresApproval` treats a
   `spawn_subagent` that can write (its explicit tools, else its preset) as
   state-changing, so the operator approves the delegation once with the role and
-  tool set in front of them; read-only spawns and plan-mode spawns need no card,
-  and Turbo still bypasses routine writes.
+  tool set in front of them. A read-only LOCAL spawn at its preset's wall clock
+  needs no card; a spawn that resolves to cloud (even in plan mode), a legacy
+  Test Runner, an inflated wall clock, or a write-capable tool set gets one, and
+  Turbo still bypasses routine writes.
 - **Per-call approval in a run lives in the Task Manager.** A run's card cannot
   ride the coordinator's tool timeline (the spawning step may already be over),
   so `SubagentApprovalCenter` renders it in the drawer from the same
@@ -1000,7 +1008,7 @@ Implemented, with the decisions worth carrying:
   the keys were dead in production.
 
 Measured: the Phase 3 logic suites (`AgentRunStoreTests`, `SubagentRunLinkTests`,
-`LocalSubagentRelayTests`, `SubagentRecordProjectionTests`) are 44 cases; the
+`LocalSubagentRelayTests`, `SubagentRecordProjectionTests`) are 48 cases; the
 Phase 2 suites still pass (66). App and test targets build with the new files.
 At the time of Phase 3 the inspector could only show isolation as metadata; the
 worktree picker and `apply_subagent_changes` landed in Phase 4.
@@ -1186,8 +1194,8 @@ gap Phase 4 recorded.
    boundary and writes `.cancelled`.
 10. A local run is refused, with an estimate, when its re-prefill cost exceeds the
     configured limit, unless the operator overrides it on the spawn card.
-11. A run's backend descriptor is recorded on the run and in the report; a report
-    without its backend is invalid.
+11. A run's backend descriptor is recorded on the run and in the report; older
+    records that predate it decode as Scripted.
 12. No fabricated output: when the loop cannot ground a result, it reports a
     failure or an open question.
 

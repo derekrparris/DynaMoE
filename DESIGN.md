@@ -121,7 +121,7 @@ A neutral macOS canvas with one violet signal and a strict five-color status voc
 - **Signal Cyan** (`signal-cyan`): the third gradient stop on the welcome mark and the agent-working indicator, and the color of JetSpec's speculative-decoding readout.
 
 ### Secondary
-- **Action Blue** (`action-blue`): reserved for the Turbo Mode toggle and for system-provided accent moments. It is not a general-purpose link color; macOS already styles links.
+- **Action Blue** (`action-blue`): the Turbo Mode toggle's OFF-state accent (the enabled toggle is orange, per the status vocabulary) and system-provided accent moments. It is not a general-purpose link color; macOS already styles links.
 
 ### Neutral
 - **Window Surface** (`NSColor.windowBackgroundColor`): the transcript and sidebar ground.
@@ -157,13 +157,13 @@ A neutral macOS canvas with one violet signal and a strict five-color status voc
 ### Named Rules
 **The Small-Type Rule.** UI chrome lives between 9 and 13 pt. Nothing above 16.5 pt appears more than once per surface, and only as a display moment.
 
-**The Zoom-Not-Dynamic-Type Rule.** Type scales through the app zoom (`AppZoomManager`, 0.6–2.5 in 0.15 steps, persisted), never through per-view size variants. Every custom size is written as `max(floor, base * zoomScale)` so text never falls below its legibility floor; new text must do the same.
+**The Zoom-Not-Dynamic-Type Rule.** Type scales through the app zoom (`AppZoomManager`, 0.6–2.5 in 0.15 steps, persisted), never through per-view size variants. Custom text sizes are written as `max(floor, base * zoomScale)` so text never falls below its legibility floor; new text must do the same, and many existing call sites still use fixed sizes.
 
 **The Mono-Means-Measured Rule.** Any number the user might compare (tok/s, TTFT, GB, tokens, τ, durations) is monospaced. Prose numbers are not.
 
 ## Layout
 
-A two-column workspace: a sidebar of 220–320 pt (scaled by zoom) and a transcript with a centered, width-constrained floating composer. The default window is 880 × 680 and uses content-size resizability, so the app never invents a layout for a size it was not designed at.
+A two-column workspace: a sidebar of 220–320 pt at 100% zoom (180–320 pt across the zoom range, since its minimum has its own floor) and a transcript with a centered, width-constrained floating composer. The default window is 880 × 680 and uses content-size resizability, so the app never invents a layout for a size it was not designed at.
 
 Vertical rhythm runs on a 2 pt grid with 4/6/8/10 pt dominating inside groups and 14/18 pt between them. Transcript rows separate by 14 pt; markdown blocks by 10 pt; settings rows by 8 pt of vertical padding inside a card. Horizontal insets cluster at 6/8/10 for chrome, 12/14 for cards and code, and 16 for bubbles.
 
@@ -185,7 +185,7 @@ The system is flat. Depth is conveyed by tonal layering — window surface behin
 
 ## Shapes
 
-Corners step with containment, and every radius in the system is one of five values: 18 pt for the floating composer, 14 pt for user bubbles and counted badges, 10 pt for settings cards and toggle chips, 8 pt for code blocks, accordions, and standard controls, 6 pt for sidebar rows and inline status pills, with 4 pt on small icon buttons and true capsules for status badges.
+Corners step with containment, and every radius in the system is one of six values or a capsule: 18 pt for the floating composer, 14 pt for user bubbles and counted badges, 10 pt for settings cards and toggle chips, 8 pt for code blocks, accordions, and standard controls, 6 pt for sidebar rows and inline status pills, with 4 pt on small icon buttons and true capsules for status badges.
 
 Settings icon tiles use continuous corners (6.5 pt) to match System Settings; elsewhere the default circular curve is used. Circles are reserved for avatars and status dots. The assistant avatar is a 28 pt circle with a 12% violet fill.
 

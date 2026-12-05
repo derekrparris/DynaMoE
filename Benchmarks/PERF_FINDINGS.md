@@ -6195,7 +6195,8 @@ selection differs from its source's on the same keys.
 activation quantization in the dense path, and exactly equal scores break to the
 lower row index where `torch.topk` is unspecified. Neither was measured against real
 weights: the whole slice is synthetic-checkpoint coverage, and the published
-geometry's first real run has not happened.
+geometry's first real run has not happened. *(Superseded by `#29`, which ran it on the published
+checkpoint.)*
 
 ## DSV4.1 #29: THE INDEXER'S KEY CACHE WAS PRICED IN HALF THE WIDTH IT IS ADDRESSED IN
 
@@ -6292,6 +6293,8 @@ equal scores still break to the lower row index where `torch.topk` is unspecifie
 (the real run has no ties to break), and `candidateSelection`'s golden vectors remain
 synthetic: this contribution is the rule and the cache it reads, not a comparison of
 the port's scores against the checkpoint's own `Indexer.forward` at real weights.
+*(Superseded in part by `#30`: the real-weight comparison was done; the FP4 skip and the tie rule
+remain open.)*
 
 ## DSV4.1 #30: THE INDEXER'S SCORES ARE THE REFERENCE'S, AND TWO LONG PREFILLS DO NOT AGREE
 
@@ -6747,6 +6750,8 @@ measures ~10.4 hours for the smallest image the checkpoint accepts, so the compo
 refuses attachments — for a measured reason now, not an assumed one. DSpark is still unwired,
 still a measured loss at every width (`#26`), and cache rewind is still unbuilt. The flag
 advertises the text path that exists, not every head the checkpoint publishes.
+*(Superseded in part by `#38`: the composer now sends a picture; DSpark and cache rewind remain as
+stated.)*
 
 ## DSV4.1 #35: AN IMAGE SPAN NOW REACHES A REAL TURN, AND THE HOST TOWER MEASURES AT TEN HOURS A PICTURE
 
@@ -7878,6 +7883,8 @@ multiply-add and a 64-bit pointer add per key), its load instruction issue, and 
   the chain all cleared, the remaining cost is per-element instruction issue, and the matrix units
   do 512 multiply-adds per instruction. That is a different kernel (8x8 score tiles in registers,
   P x V as an MMA), not another reshape of this one, and it is its own slice.
+  *(Built and measured by `#45`: the MMA form is 0.31-0.56x of the shipped fold, because the matrix
+  units run at the FMA rate and a fragment cannot be rescaled.)*
 
 ### What it does not mean
 
@@ -8296,12 +8303,16 @@ different working sets, and why the composer's number is the one that describes 
   into one submission halves the buffer count (the eight compressed-index layers keep an extra split),
   and the two halves are adjacent in time anyway. That is a pure host-side change, it needs no new
   kernel, and by this table it addresses half of the largest term.
+  *(Measured dead by `#48`: the merge removes a submission, and the idle is the start gap after the
+  commit, not the submission count.)*
 - **Batching already removes the restart term entirely and still loses.** The chunk form runs 5,040
   mixture submissions for the same 1,005 positions -- about 5 buffers a position -- so the 184-257 ms
   of restarts is nearly gone, and yet it measured 345.62-386.90 s against the walk's 255.98-297.98 s.
   Whatever the block form's own cost is, it is therefore at least the restart saving plus its 84 ms
   deficit: **~215 ms/position that `#47` has not explained.** That, not the fill, is where the next
   measurement belongs.
+  *(Superseded by `#50`, which attributed it: the hand-off is 71-75% of a walked position and the
+  probe arms tile it to 96-97%.)*
 - **The vision cost model still prices 2% of a turn** (`#46`), and this slice does not change that: an
   image attachment's user-visible cost is the walk of its span, and the walk is CPU/GPU hand-off.
 
@@ -14350,6 +14361,8 @@ and nowhere else: they are strings the CALLER wrote about the REQUEST, not text 
 - **Not a 400 on a malformed map.** See finding 2.
 - **Not `prediction`, `web_search_options` or `service_tier`.** Still open, still candidates, still
   unable to move an answer; the guide now says so in one line instead of three stale ones.
+  *(Superseded by `#100`: `prediction` and `service_tier` are decoded and discarded, and
+  `web_search_options` is refused by name because dropping it answers a different question.)*
 - **Not `user`.** OpenAI's `user` is a single abuse-monitoring identifier with its own doc note, not a
   map, so folding it into `clientMetadata` would invent a vocabulary. It stays decoded and ignored; the
   field exists now if that changes.
@@ -14572,7 +14585,8 @@ before `tools` and `tool_choice` replaced them.
 
 1. **The absent-field audit has to be repeated per route, and it is not done at five keys.** `#96` listed
    the undecoded chat keys and ranked them by whether they can move an answer. Two of them can, and they
-   were the two that mattered; the three that could not were ranked correctly and are still open. The
+   were the two that mattered; the three that could not were ranked correctly and are still open.
+   *(Closed by `#100`: all three are accounted for, two discarded and one refused.)* The
    lesson is not "audit more", it is that a field which changes the answer and a field which cannot are
    different slices, and closing the cheap one first is what makes the expensive one visible.
 2. **"Mapping is free" was false, and the reason is the response.** Every other deprecated field this
@@ -15243,7 +15257,7 @@ bottleneck -- it is ~40 cycles against the ~1 KB of local traffic it replaced.
 `thinkingmachines/Inkling-2-Mini` is a different shape of problem from every family above: a 24-layer decoder
 executed as a FIXED 48-VISIT LOOP (layers 0-5 once, 6-17 three times, 18-23 once), with the weights shared
 across passes while KV and the four convolution histories are per visit. Its journal is
-`INKLING_2_MINI_SUPPORT_PLAN.md` -- eighty slice records, each with its own arms, controls and refusals -- and
+`INKLING_2_MINI_SUPPORT_PLAN.md` -- a slice record per slice, each with its own arms, controls and refusals -- and
 this section is the digest to read first: what shipped, what it was worth IN PLACE, what was measured and
 rejected so it is not re-proposed, and what is still open by decision rather than omission.
 
@@ -15333,6 +15347,8 @@ DeepSeek entries `#58`/`#59` above apply to unchanged.
 3. **`Tools/inkling2_goldens.py` was never committed**, so the three gates resting on
    `/tmp/inkling2_host_goldens.json` (`blockResidual`, `middleCycle`, `relativeBias`) cannot be re-checked on a
    fresh machine -- the same class of loss as the logit dump `#78` above diagnosed.
+   *(Superseded: the tool is committed as of slice 83; what a fresh machine still lacks is the reference
+   environment, not the producer.)*
 4. **DSpark is closed by decision and will not be built** (slice 107; see the rejected list, and its gate stays unmeasured for this family because nothing here will measure it), and
    Phase 7's tiled PREFILL half stays open on purpose: attention is 1.7% of a visit and the mixture is 62%.
 
