@@ -6356,7 +6356,6 @@ nonisolated public final class Inkling2MetalForward {
         let positionState = try state ?? positionDeviceState()
         let hiddenWidth = config.hiddenSize
         let hiddenBytes = hiddenWidth * MemoryLayout<Float>.stride
-        let kvWidth = config.numKeyValueHeads * config.headDim
         let hidden = workspace.hidden
         let coreStart = config.loopCoreStart
         let coreEnd = config.loopCoreEnd
@@ -6612,6 +6611,15 @@ nonisolated public final class Inkling2MetalForward {
                     )
                 }
                 let isFull = !config.isLocalLayer(layer)
+                // The visit's OWN KV row width: what its ring was reserved at,
+                // and what the row it wrote actually spans. A sliding visit packs
+                // at the SWA geometry, so a history push that took the
+                // full-attention width copies past this visit's row and shifts
+                // every later row of the mirror by the difference -- and the taps
+                // are floats either way, so the convolution corrupts in silence.
+                // The published checkpoint makes the two geometries equal, which
+                // is exactly why this has to be derived per visit.
+                let kvRowWidth = config.kvWidth(forLayer: layer)
                 let visitMessages: [[Float]]? = step.buildsMessages
                     ? messages[layer - coreStart]
                     : nil
@@ -6703,8 +6711,8 @@ nonisolated public final class Inkling2MetalForward {
                     )
                 }
                 pendingPushes = [
-                    (visit: visitIndex, index: 0, source: workspace.key, width: kvWidth),
-                    (visit: visitIndex, index: 1, source: workspace.value, width: kvWidth),
+                    (visit: visitIndex, index: 0, source: workspace.key, width: kvRowWidth),
+                    (visit: visitIndex, index: 1, source: workspace.value, width: kvRowWidth),
                     (visit: visitIndex, index: 2, source: workspace.projectionOutput, width: hiddenWidth),
                     (visit: visitIndex, index: 3, source: workspace.residualAccumulator, width: hiddenWidth),
                 ]

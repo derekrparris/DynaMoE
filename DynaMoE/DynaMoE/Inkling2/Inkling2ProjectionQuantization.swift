@@ -40,9 +40,9 @@ nonisolated public enum Inkling2ProjectionQuantization {
     /// One block's scale byte: the smallest power of two that keeps every value
     /// in the block inside E4M3's largest finite value (448).
     ///
-    /// A block whose largest magnitude is zero takes the byte 0, which the
-    /// kernels decode as a zero scale -- the same contribution as the zero
-    /// values it multiplies.
+    /// A block whose largest magnitude cannot be carried -- zero, or so small
+    /// that the exponent would fall below the format's floor -- takes the byte 0,
+    /// and this store reads that byte as a scale of ZERO. See `scale(for:)`.
     public static func scaleByte(maxMagnitude: Float) -> UInt8 {
         guard maxMagnitude > 0, maxMagnitude.isFinite else { return 0 }
         let wanted = maxMagnitude / Inkling2ElementFormat.e4m3.maximumFiniteValue
@@ -54,6 +54,23 @@ nonisolated public enum Inkling2ProjectionQuantization {
         if biased <= 0 { return 0 }
         if biased >= 0xFE { return 0xFE }
         return UInt8(biased)
+    }
+
+    /// The scale one of this store's E8M0 bytes stands for, with byte 0 meaning
+    /// a scale of ZERO rather than `2^-127`.
+    ///
+    /// That is the same rule the device already runs, in two places: the
+    /// quantizer writes codes of 0 when its own `scaleByte == 0`, and the GEMV
+    /// decodes a scale byte as `as_type<float>(byte << 23)`, which is +0.0 at
+    /// byte 0. `Inkling2Element.decode(_, .e8m0)` answers `2^-127` there instead
+    /// (correctly -- that is what the format means), so a host that used it made
+    /// the two backends disagree on exactly the blocks `scaleByte` can answer 0
+    /// for: a block whose maximum is a subnormal magnitude has nonzero
+    /// magnitudes, gets a scale byte of 0 by the exponent floor, and came out as
+    /// real numbers on the host and as an all-zero projection on the device.
+    /// The difference is a whole block, not a rounding step.
+    public static func scale(for byte: UInt8) -> Float {
+        byte == 0 ? 0 : Inkling2Element.decode(byte, as: .e8m0)
     }
 
     /// A matrix quantized block by block.
@@ -97,7 +114,7 @@ nonisolated public enum Inkling2ProjectionQuantization {
                 }
                 let byte = scaleByte(maxMagnitude: magnitude)
                 scales[rowBlock * columnBlocks + columnBlock] = byte
-                let scale = Inkling2Element.decode(byte, as: .e8m0)
+                let scale = scale(for: byte)
                 for row in 0..<blockSize {
                     let base = (rowBlock * blockSize + row) * columns + columnBlock * blockSize
                     for column in 0..<blockSize {
@@ -119,9 +136,7 @@ nonisolated public enum Inkling2ProjectionQuantization {
             let scaleRow = (row / blockSize) * columnBlocks
             for column in 0..<quantized.columns {
                 let at = row * quantized.columns + column
-                let scale = Inkling2Element.decode(
-                    quantized.scales[scaleRow + column / blockSize], as: .e8m0
-                )
+                let scale = scale(for: quantized.scales[scaleRow + column / blockSize])
                 values[at] = Inkling2Element.decode(quantized.codes[at], as: .e4m3) * scale
             }
         }

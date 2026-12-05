@@ -455,9 +455,11 @@ final class Inkling2ProjectionQuantizationTests: XCTestCase {
         XCTAssertEqual(rebuilt[0], 2.0, accuracy: 1e-6)
     }
 
-    /// A zero block takes byte 0 and still reconstructs to zeros, which is the
-    /// one case where the host's `decodeE8M0(0)` and the kernels' "byte 0 is
-    /// zero" disagree without any visible effect.
+    /// A zero block takes byte 0 and reconstructs to zeros, which is the case
+    /// where the format's own `decodeE8M0(0)` (`2^-127`) and this store's "byte 0
+    /// is zero" AGREE: the codes are zero, so the scale never multiplies
+    /// anything. `testATinyNonzeroBlockIsAZeroScaleOnBothBackends` is the case
+    /// where they do not.
     func testAZeroBlockTakesTheByteZeroAndReconstructsToZeros() {
         let rows = 32, columns = 64
         var values = [Float](repeating: 0, count: rows * columns)
@@ -478,6 +480,49 @@ final class Inkling2ProjectionQuantizationTests: XCTestCase {
                 XCTAssertEqual(rebuilt[row * columns + column], 0, "a zero block must reconstruct to zeros")
             }
         }
+    }
+
+    /// Byte 0 is a ZERO scale on both backends, so a block that is not all zeros
+    /// but sits below the exponent floor is zeros on both -- not numbers on the
+    /// host and zeros on the device.
+    ///
+    /// The floor is reachable with real, if subnormal, magnitudes:
+    /// `2^-133 / 448` is a subnormal, so `scaleByte` answers 0 for a block whose
+    /// largest value is `2^-133`. The device already reads that byte as zero in
+    /// both places it appears -- the quantizer writes codes of 0 when its own
+    /// scale byte is 0, and the GEMV decodes the byte as `as_type<float>(0 << 23)`
+    /// -- while a host that used `Inkling2Element.decode(_, .e8m0)` answered
+    /// `2^-127` and reconstructed `2^-6 x 2^-127`, i.e. a whole nonzero block
+    /// against the device's zeros.
+    func testATinyNonzeroBlockIsAZeroScaleOnBothBackends() {
+        let rows = 32, columns = 32
+        let tiny = Float(sign: .plus, exponent: -133, significand: 1)
+        XCTAssertGreaterThan(tiny, 0)
+        var values = [Float](repeating: 0, count: rows * columns)
+        values[5 * columns + 9] = tiny
+        values[6 * columns + 1] = -tiny
+        let quantized = Inkling2ProjectionQuantization.quantize(
+            values, rows: rows, columns: columns
+        )
+        XCTAssertEqual(quantized.scales[0], 0, "2^-133/448 is past the exponent floor")
+        XCTAssertTrue(quantized.codes.allSatisfy { $0 == 0 }, "the device writes zeros here")
+        let rebuilt = Inkling2ProjectionQuantization.dequantized(quantized)
+        XCTAssertTrue(rebuilt.allSatisfy { $0 == 0 }, "byte 0 is a zero scale, not 2^-127")
+
+        // The rule itself, and what the kernels do with the same bytes.
+        XCTAssertEqual(Inkling2ProjectionQuantization.scale(for: 0), 0)
+        XCTAssertEqual(Inkling2ProjectionQuantization.scale(for: 127), 1)
+        XCTAssertEqual(
+            Inkling2ProjectionQuantization.scale(for: 200),
+            Inkling2Element.decode(200, as: .e8m0),
+            "every other byte keeps the format's meaning"
+        )
+        // ... while the FORMAT's own decoder still answers 2^-127, which is what
+        // a checkpoint's MXFP8 scales are read with: `2 x 2^-127` is byte 1
+        // exactly, so this is the value and not an approximation.
+        XCTAssertEqual(
+            Inkling2Element.decode(0, as: .e8m0) * 2, Inkling2Element.decode(1, as: .e8m0)
+        )
     }
 }
 
@@ -699,6 +744,123 @@ final class Inkling2KVStorageTests: XCTestCase {
             XCTAssertEqual(state.rollback(to: 99), 0, "\(storage)")
             XCTAssertEqual(state.committedPositions, 1, "\(storage)")
         }
+    }
+
+    /// A rollback is exact only while nothing has been dropped, and each bounded
+    /// store answers for itself.
+    ///
+    /// A full-attention visit holds every row it wrote, so any cut is a state a
+    /// run to that position produces. A ring is exact only until it wraps, and a
+    /// convolution history only until it has `historyDepth` rows -- and the two
+    /// are independent, so a deep window with a shallow convolution is inexact
+    /// for the convolution's sake.
+    func testARollbackIsExactOnlyWhileNothingHasBeenDropped() throws {
+        func make(full: Bool, window: Int, historyDepth: Int) -> Inkling2VisitState {
+            Inkling2VisitState(
+                isFullAttention: full, window: window,
+                stateWidths: [2, 2, 2, 2], historyDepth: historyDepth
+            )
+        }
+        // Full attention: six rows, cut to three.
+        let full = make(full: true, window: 3, historyDepth: 8)
+        for index in 0..<6 { _ = try full.append(key: [Float(index), 0], value: [0, 0]) }
+        XCTAssertTrue(full.rollbackIsExact(to: 3), "a full visit never dropped a row")
+
+        // A ring of three, before and after its first wrap.
+        let ring = make(full: false, window: 3, historyDepth: 8)
+        for index in 0..<3 { _ = try ring.append(key: [Float(index), 0], value: [0, 0]) }
+        XCTAssertTrue(
+            ring.rollbackIsExact(to: 1),
+            "three rows in a three-row window have dropped nothing"
+        )
+        _ = try ring.append(key: [3, 0], value: [0, 0])
+        XCTAssertFalse(
+            ring.rollbackIsExact(to: 3),
+            "row 0 is gone and the target's own window starts at it"
+        )
+
+        // A convolution with two taps, before and after the third push.
+        let conv = make(full: true, window: 3, historyDepth: 2)
+        for index in 0..<2 {
+            _ = try conv.append(key: [Float(index), 0], value: [0, 0])
+            for channel in 0..<4 { conv.pushConvolution(channel, value: [Float(index), 0]) }
+        }
+        XCTAssertTrue(conv.rollbackIsExact(to: 1))
+        _ = try conv.append(key: [2, 0], value: [0, 0])
+        for channel in 0..<4 { conv.pushConvolution(channel, value: [2, 0]) }
+        XCTAssertFalse(conv.rollbackIsExact(to: 2), "position 0's tap has been pushed out")
+
+        // Removing no row is exact at any depth: a count is not a value. And a
+        // target past the committed count is clamped, not obeyed.
+        XCTAssertTrue(ring.rollbackIsExact(to: 4))
+        XCTAssertTrue(conv.rollbackIsExact(to: 3))
+        XCTAssertTrue(conv.rollbackIsExact(to: 99))
+    }
+
+    /// A rollback past a wrapped window or a wrapped convolution is NOT the state
+    /// a run to that position holds, and this is the difference in the rows.
+    ///
+    /// Nine positions of a three-row window keep 6, 7 and 8; cutting to 8 leaves
+    /// 6 and 7, where a run that stopped at 8 attends over 5, 6 and 7. The
+    /// convolution has the same shape one tap back. `storedPositions` is the
+    /// target in BOTH arms, which is why a count check cannot see it and why the
+    /// runner asks `rollbackIsExact` before it cuts.
+    func testAWrappedRollbackIsNotWhatARunToThatPositionHolds() throws {
+        let window = 3
+        func rows(_ state: Inkling2VisitState) -> [Float] { state.keys.map { $0[0] } }
+        func taps(_ state: Inkling2VisitState) -> [Float] { state.history(0).map { $0[0] } }
+
+        // The resumed arm: nine positions, cut back to eight. `rollback` then
+        // `rollbackConvolutions` is the order `Inkling2SequenceState.rollback`
+        // uses, so the convolution drops the rows the KV cut actually removed.
+        let resumed = Inkling2VisitState(
+            isFullAttention: false, window: window,
+            stateWidths: [1, 1, 1, 1], historyDepth: 2
+        )
+        for index in 0..<9 {
+            _ = try resumed.append(key: [Float(index)], value: [Float(index)])
+            resumed.pushConvolution(0, value: [Float(index)])
+        }
+        XCTAssertFalse(resumed.rollbackIsExact(to: 8))
+        let removed = resumed.rollback(to: 8)
+        resumed.rollbackConvolutions(dropping: removed)
+
+        // The fresh arm: a run that stopped at eight.
+        let fresh = Inkling2VisitState(
+            isFullAttention: false, window: window,
+            stateWidths: [1, 1, 1, 1], historyDepth: 2
+        )
+        for index in 0..<8 {
+            _ = try fresh.append(key: [Float(index)], value: [Float(index)])
+            fresh.pushConvolution(0, value: [Float(index)])
+        }
+
+        XCTAssertEqual(resumed.committedPositions, fresh.committedPositions)
+        XCTAssertEqual(rows(fresh), [5, 6, 7])
+        XCTAssertEqual(rows(resumed), [6, 7], "row 5 is the one the tail pushed out")
+        XCTAssertEqual(taps(fresh), [6, 7])
+        XCTAssertEqual(taps(resumed), [7], "the shallow rollback still dropped a tap")
+    }
+
+    /// One wrapped visit makes the whole sequence inexact: the visits are cut
+    /// together, so the answer is the conjunction and not any one of them.
+    func testASequenceIsExactOnlyWhenEveryVisitIs() throws {
+        let config = try Inkling2Config.decode(jsonData: Data(Inkling2ConfigTests.smallJSON.utf8))
+        let plan = try config.makeVisitPlan()
+        let state = Inkling2SequenceState(
+            plan: plan, window: 2, kvWidth: 4, hidden: 4, historyDepth: 4, maxPositions: 32
+        )
+        for position in 0..<2 {
+            for visit in state.visits {
+                _ = try visit.append(key: [Float(position), 0, 0, 0], value: [0, 0, 0, 0])
+            }
+        }
+        XCTAssertTrue(state.rollbackIsExact(to: 1), "two rows in a two-row window")
+        for visit in state.visits {
+            _ = try visit.append(key: [2, 0, 0, 0], value: [0, 0, 0, 0])
+        }
+        XCTAssertFalse(state.rollbackIsExact(to: 2))
+        XCTAssertTrue(state.rollbackIsExact(to: 3), "nothing is removed at the tail")
     }
 
     /// The convolution histories drop the rows a KV rollback dropped. They are
@@ -1067,6 +1229,46 @@ final class Inkling2KVStorageTests: XCTestCase {
         )
         XCTAssertEqual(quantized.storage, Inkling2KVStorage.int8)
         XCTAssertTrue(quantized.visits.allSatisfy { $0.storage == Inkling2KVStorage.int8 && $0.heads == 2 })
+    }
+
+    /// A visit's KV ROW WIDTH follows its own geometry, and a driver that takes
+    /// the full-attention width for every visit is wrong on exactly one of them.
+    ///
+    /// This is not a nicety: `reserveRingAppend` RESIZES a ring whose width
+    /// differs, so a sliding visit asked for the full-attention width re-lays its
+    /// ring out at the wrong span, and its convolution history is pushed past the
+    /// row it wrote. The published checkpoint publishes 8 KV heads of 128 for
+    /// both geometries, so the two spellings agree there and the defect is
+    /// invisible; the mutation below is what makes it observable.
+    func testAVisitsKvWidthFollowsItsOwnGeometry() throws {
+        let json = Inkling2ConfigTests.smallJSON
+            .replacingOccurrences(of: "\"swa_num_key_value_heads\": 2", with: "\"swa_num_key_value_heads\": 1")
+            .replacingOccurrences(of: "\"swa_head_dim\": 16", with: "\"swa_head_dim\": 8")
+        let config = try Inkling2Config.decode(jsonData: Data(json.utf8))
+        // smallJSON has no `local_layer_ids`, so the derived schedule makes
+        // layer 0 sliding and layer 5 the block's full-attention layer.
+        XCTAssertTrue(config.isLocalLayer(0))
+        XCTAssertFalse(config.isLocalLayer(5))
+        let sliding = config.kvWidth(forLayer: 0)
+        let full = config.kvWidth(forLayer: 5)
+        XCTAssertEqual(sliding, 8, "1 SWA KV head of 8")
+        XCTAssertEqual(full, 32, "2 KV heads of 16")
+        // The expression both drivers used to take unconditionally: right for the
+        // full visit, twice the sliding visit's row.
+        XCTAssertEqual(full, config.numKeyValueHeads * config.headDim)
+        XCTAssertNotEqual(sliding, full)
+
+        // A ring appended at its own width holds a row of that span, so the
+        // full-attention width is bytes that belong to the next row.
+        let state = Inkling2VisitState(
+            isFullAttention: false, window: 8,
+            stateWidths: [sliding, sliding, config.hiddenSize, config.hiddenSize],
+            historyDepth: 3
+        )
+        let row = [Float](repeating: 1, count: sliding)
+        _ = try state.append(key: row, value: row)
+        XCTAssertEqual(state.rowWidth, sliding)
+        XCTAssertLessThan(state.rowWidth, full)
     }
 
     /// A scale covers one KV head, so a visit has to know ITS OWN geometry: a
@@ -3314,6 +3516,94 @@ final class Inkling2PublishedConfigTests: XCTestCase {
         let small = Inkling2MemoryPlan.make(config: config, catalog: nil, contextLength: 4_096)
         XCTAssertLessThanOrEqual(small.affordableContextLength(budgetGB: 16), 4_096)
     }
+
+    /// The slot count an arena is installed from is inside the budget it was
+    /// divided out of, fixed terms and all.
+    ///
+    /// The failure this pins is not a number but an arithmetic split:
+    /// `affordableExpertSlots` subtracted the caches and the dense weights while
+    /// `requiredBytes` charged those AND the executor's staging copy of the
+    /// growing K/V (and the loop messages) -- so the returned count, which
+    /// `installInklingExpertArenas` turns into buffers, was priced against a
+    /// budget that was too large by exactly those terms. The staging term grows
+    /// with the context, so a long context is where it would have hurt, and the
+    /// assertion is the property rather than a slot count: the answer fits, the
+    /// next one does not.
+    func testTheAffordableSlotCountIsInsideTheBudgetItCameFrom() throws {
+        let config = try published()
+        for context in [4_096, 32_768, 262_144, 1_048_576] {
+            let plan = Inkling2MemoryPlan.make(
+                config: config, catalog: nil, contextLength: context
+            )
+            // `catalog: nil` prices no expert geometry, so there is no arena to
+            // divide for and the documented floor is the only answer. The
+            // property below is about arithmetic this plan cannot do.
+            XCTAssertEqual(plan.bytesPerExpertSlot, 0)
+            for physicalGB in [16.0, 32.0, 128.0] {
+                XCTAssertEqual(plan.affordableExpertSlots(physicalGB: physicalGB), 1)
+            }
+            // What the budget has to divide out even before the arena: the
+            // staging copy is the term the old arithmetic skipped, and it grows
+            // with the context exactly as the cache does -- 4.3 GB of the 1M
+            // declaration's fixed cost.
+            XCTAssertEqual(
+                plan.fixedBytes - plan.cacheBytes - plan.denseWeightBytes,
+                plan.contextLength * plan.kvStagingBytesPerPosition
+                    + plan.loopMessageBytesPerPosition
+            )
+            if context == 1_048_576 {
+                XCTAssertGreaterThan(
+                    plan.fixedBytes - plan.cacheBytes - plan.denseWeightBytes, 3_000_000_000
+                )
+            }
+        }
+
+        // A plan that DOES have an arena to price, with the same shape of terms:
+        // a cache, a staging copy that grows with the context, the loop messages,
+        // the dense weights and a 4.27 MB slot (the published one).
+        let priced = Inkling2MemoryPlan(
+            contextLength: 32_768,
+            kvElementBytes: 2,
+            bytesPerPosition: 32_768,
+            kvStagingBytesPerPosition: 32_768,
+            fullAttentionCacheBytes: 1_000_000_000,
+            localRingBytes: 167_772_160,
+            convolutionStateBytes: 3_833_856,
+            loopMessageBytes: 442_368,
+            denseWeightBytes: 2_000_000_000,
+            bytesPerExpertSlot: 4_270_000,
+            visionWeightBytes: 0,
+            sidecarWeightBytes: 0
+        )
+        // The staging term is a real fraction of the fixed cost, so a plan that
+        // ignored it would answer a count this one refuses.
+        XCTAssertEqual(priced.fixedBytes, 1_000_000_000 + 167_772_160 + 3_833_856 + 442_368
+            + 32_768 * 32_768 + 2_000_000_000)
+        for physicalGB in [16.0, 32.0, 128.0] {
+            let fraction = 0.6
+            let budget = Int(physicalGB * fraction * 1_073_741_824)
+            let slots = priced.affordableExpertSlots(physicalGB: physicalGB, fraction: fraction)
+            XCTAssertGreaterThan(slots, 1)
+            XCTAssertLessThanOrEqual(
+                priced.requiredBytes(expertSlots: slots), budget,
+                "\(physicalGB) GB installs \(slots) slot(s) past the budget"
+            )
+            // And the answer is MAXIMAL: one more does not fit.
+            XCTAssertGreaterThan(
+                priced.requiredBytes(expertSlots: slots + 1), budget,
+                "\(physicalGB) GB left a slot unspent"
+            )
+        }
+        // Fixed terms past the budget answer the floor, not zero: "no arena"
+        // would run every expert through the mmap.
+        XCTAssertEqual(priced.affordableExpertSlots(physicalGB: 0.001), 1)
+        // A chunk longer than one position carries its own messages on top.
+        XCTAssertEqual(
+            priced.requiredBytes(expertSlots: 4, chunkPositions: 8)
+                - priced.requiredBytes(expertSlots: 4),
+            7 * priced.loopMessageBytesPerPosition
+        )
+    }
 }
 
 // MARK: - Published checkpoint (opt-in)
@@ -4810,19 +5100,28 @@ final class Inkling2HostForwardTests: XCTestCase {
         // gather and the out-of-extent zeroing all show up in this vector, and
         // a wrong L2 clip or log scale would not.
         let biasPath = "/tmp/inkling2_bias_ref.json"
-        // A missing dump used to be a SILENT skip: the block below simply did
-        // not run, so the `relativeBias` gate reported nothing and looked
-        // satisfied. Say so out loud instead.
-        if !FileManager.default.fileExists(atPath: biasPath) {
-            print(
-                "⚠️ [inkling2 real] relative bias NOT checked: \(biasPath) does not exist. "
-                    + "Run Tools/inkling2_goldens.py so the relativeBias gate is exercised."
-            )
-        }
-        if FileManager.default.fileExists(atPath: biasPath),
-           let biasData = try? Data(contentsOf: URL(fileURLWithPath: biasPath)),
-           let biasRoot = try? JSONSerialization.jsonObject(with: biasData) as? [String: Any],
-           let biasVisits = biasRoot["visits"] as? [[String: Any]] {
+        // REQUIRED, not optional. `relativeBias` is marked
+        // `verifiedAgainstReference`, and a dump without this capture leaves the
+        // gate asserting nothing while still reading verified -- which is exactly
+        // what `Tools/inkling2_goldens.py` now refuses to write (a partial dump
+        // needs `--diagnostics-only`), so reaching here without it means the
+        // artifact is a diagnostic and must not be read as a conformance one. A
+        // missing dump used to be a printed warning and a skipped block, i.e. a
+        // gate that reported nothing and looked satisfied.
+        let biasData = try XCTUnwrap(
+            try? Data(contentsOf: URL(fileURLWithPath: biasPath)),
+            "no bias capture at \(biasPath), which the `relativeBias` gate is checked "
+                + "against: run Tools/inkling2_goldens.py without --diagnostics-only"
+        )
+        let biasRoot = try XCTUnwrap(
+            try? JSONSerialization.jsonObject(with: biasData) as? [String: Any],
+            "\(biasPath) is not a JSON object"
+        )
+        let biasVisits = try XCTUnwrap(
+            biasRoot["visits"] as? [[String: Any]], "\(biasPath) carries no `visits`"
+        )
+        XCTAssertFalse(biasVisits.isEmpty, "the bias capture holds no visits")
+        if !biasVisits.isEmpty {
             var referenceBiasByVisit: [Int: [Float]] = [:]
             var seenPerLayerBias: [Int: Int] = [:]
             for entry in biasVisits {
@@ -4877,7 +5176,17 @@ final class Inkling2HostForwardTests: XCTestCase {
         // Comparing them checks more than the row unpacking -- the stack slice,
         // the partial state and the read itself all feed these numbers -- so a
         // mismatch names a channel rather than a "cycle".
-        let referenceMessages = (dumped["messages"] as? [Any]) ?? []
+        // REQUIRED, like the bias above: `middleCycle` is marked
+        // `verifiedAgainstReference` and this dump is the only thing that gate is
+        // checked with, so an empty capture is a gate that asserts nothing while
+        // still reading verified. The producer refuses to write a partial dump
+        // without `--diagnostics-only`, which is how the two stay in step.
+        let referenceMessages = try XCTUnwrap(
+            dumped["messages"] as? [Any],
+            "the dump carries no `messages` capture, which `middleCycle` is checked "
+                + "against: run Tools/inkling2_goldens.py without --diagnostics-only"
+        )
+        XCTAssertFalse(referenceMessages.isEmpty, "the `messages` capture holds no entries")
         if !referenceMessages.isEmpty {
             // The dump is PASS-MAJOR: the core reads messages on every pass but
             // the first, so entry `i` is core layer `i % coreCount` of loop pass
@@ -4914,7 +5223,13 @@ final class Inkling2HostForwardTests: XCTestCase {
         // `attnResOutputQuery` output: the one named value that depends on the
         // stack's contents AND order, so it is the check the `blockResidual`
         // gate closes on.
-        let referenceFinalRead = (dumped["finalRead"] as? [NSNumber])?.map(\.floatValue) ?? []
+        // REQUIRED, like the two above: `blockResidual` is checked with it.
+        let referenceFinalRead = try XCTUnwrap(
+            (dumped["finalRead"] as? [NSNumber])?.map(\.floatValue),
+            "the dump carries no `finalRead` capture, which `blockResidual` is checked "
+                + "against: run Tools/inkling2_goldens.py without --diagnostics-only"
+        )
+        XCTAssertFalse(referenceFinalRead.isEmpty, "the `finalRead` capture is empty")
         if !referenceFinalRead.isEmpty {
             let finalRead = try XCTUnwrap(
                 // Captured under visit 0 like every other named intermediate of
@@ -5135,6 +5450,11 @@ private final class ScriptedInklingForward: Inkling2PositionForward {
     /// A forward that cannot unwind keeps its rows, which forces the runner to
     /// reset rather than prefill over a stale suffix.
     var refusesRollback = false
+    /// What `rollbackIsExact` answers. True by default, because the fixture
+    /// models a full-attention cache and that holds every row it wrote; false
+    /// models a wrapped sliding ring (or a wrapped convolution), where the rows
+    /// a shorter target attends over have already been dropped.
+    var rollbackIsLossless = true
     /// Logits per forwarded position, cycled.
     var logits: [[Float]]
     var failAt: Int?
@@ -5165,6 +5485,8 @@ private final class ScriptedInklingForward: Inkling2PositionForward {
         guard !refusesRollback else { return }
         storedPositions = min(max(0, positions), storedPositions)
     }
+
+    func rollbackIsExact(to positions: Int) -> Bool { rollbackIsLossless }
 
     func reset() {
         resets += 1
@@ -5429,6 +5751,48 @@ final class Inkling2TurnTests: XCTestCase {
             Array(forward.forwarded.prefix(6)), [1, 2, 3, 4, 5, 6],
             "the prompt is prefilled in full"
         )
+    }
+
+    /// A cache whose cut would land on the reuse point but lose rows on the way
+    /// is given up too, and the answer is a fresh run's.
+    ///
+    /// This is the case a count check cannot see: `storedPositions` reaches the
+    /// target exactly here, so the executor looks like a good resume while the
+    /// window it kept begins somewhere else. It is what a wrapped sliding ring
+    /// or a wrapped convolution does to a shorter prefix, and the only
+    /// difference from a correct resume is which ROWS are resident -- so the
+    /// assertion is that nothing is skipped and the generation matches a
+    /// forward that never held anything.
+    func testAForwardWhoseRollbackWouldLoseRowsIsResetRatherThanUsed() throws {
+        var logits = [Float](repeating: 0, count: 16)
+        logits[3] = 10
+        let prompt = [1, 2, 3, 4, 5, 6]
+
+        let resumed = ScriptedInklingForward(logits: [logits])
+        resumed.seedResident(5)
+        resumed.prefixAnswer = 3
+        resumed.rollbackIsLossless = false
+        let output = try Inkling2TurnRunner.run(
+            forward: resumed, promptTokenIds: prompt, prefixTokens: 5,
+            settings: settings(maxTokens: 1),
+            sample: greedy, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertTrue(resumed.rollbackTargets.isEmpty, "a cut that loses rows is not attempted")
+        XCTAssertEqual(resumed.resets, 1, "the cache is given up in one step")
+        XCTAssertEqual(output.prefixTokensReused, 0)
+
+        let fresh = ScriptedInklingForward(logits: [logits])
+        let expected = try Inkling2TurnRunner.run(
+            forward: fresh, promptTokenIds: prompt, prefixTokens: 5,
+            settings: settings(maxTokens: 1),
+            sample: greedy, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertEqual(resumed.forwarded, fresh.forwarded, "the prompt runs in full")
+        XCTAssertEqual(
+            Array(resumed.forwarded.prefix(prompt.count)), prompt,
+            "and every position of it, since nothing was skipped"
+        )
+        XCTAssertEqual(output.generatedTokenIds, expected.generatedTokenIds)
     }
 
     func testAnImageRowOutsideThePromptIsRefused() throws {

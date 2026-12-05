@@ -47,11 +47,15 @@ fires -- rather than by trusting the name alone:
 
 Every candidate and the reason each was accepted or rejected is printed, so a
 binding can be checked instead of assumed, and `--inventory` dumps the whole
-module tree for a case the patterns miss. The Swift side treats `messages`,
-`finalRead` and the bias file as optional (`if !referenceMessages.isEmpty` and
-friends), so a capture that cannot be located degrades the run to
-visits-plus-logits and says so, rather than emitting an empty list a later
-reader would compare against in silence.
+module tree for a case the patterns miss.
+
+A MISSING capture is a FAILED run, not a smaller one. `relativeBias`,
+`middleCycle` and `blockResidual` are gates the ledger marks
+`verifiedAgainstReference`, and a dump without the values they are checked
+against leaves them asserting nothing while still reading verified. So the run
+refuses (exit 1) when any of the three cannot be bound, and writes the dump
+anyway so the numbers are kept; `--diagnostics-only` is the explicit partial
+mode for a machine debugging the capture itself, and it says what it skipped.
 
 Requires the pinned reference environment: `transformers` carrying
 `Inkling2LoopForConditionalGeneration`, which is not in the public package. It
@@ -60,6 +64,7 @@ downloads nothing; the snapshot must already be present.
     /tmp/inkling_venv/bin/python Tools/inkling2_goldens.py
     /tmp/inkling_venv/bin/python Tools/inkling2_goldens.py --prompt "Hi" --dtype bf16
     /tmp/inkling_venv/bin/python Tools/inkling2_goldens.py --inventory
+    /tmp/inkling_venv/bin/python Tools/inkling2_goldens.py --diagnostics-only
 
 The torch-free half is `--selftest`, which runs the SAME discovery, selection,
 emission and contract check against a fake module tree carrying the
@@ -77,13 +82,44 @@ import os
 import sys
 from collections import Counter
 
-SNAPSHOT = os.environ.get(
+def _resolve_snapshot(pinned):
+    """The pinned directory, or the one snapshot this repository actually has.
+
+    A pin names a DIRECTORY, and a directory only exists once that revision has
+    been downloaded -- which is how a pin to an unpublished revision turned every
+    checkpoint-gated case into a silent skip (slice 82). The pin is still the
+    first choice, because a machine with both revisions present should measure
+    the validated one; the fallback exists so a machine whose hub carried only a
+    later hash runs the tool instead of failing on a path.
+    """
+    if os.path.isdir(pinned):
+        return pinned
+    root = os.path.dirname(pinned)
+    if os.path.isdir(root):
+        candidates = sorted(
+            os.path.join(root, name) for name in os.listdir(root)
+            if os.path.isdir(os.path.join(root, name))
+        )
+        if len(candidates) == 1:
+            print(f"note: {pinned} is absent; using the one snapshot here, {candidates[0]}")
+            return candidates[0]
+    return pinned
+
+
+# The revision a download produces. `ed40e7da...` was pinned here for a while and
+# is NOT published: a fresh machine has no such directory, so every run died in
+# `from_pretrained` on a path nothing had created. The name is the same one
+# `Inkling2PublishedTensorTests.snapshotRelativePath` pins, and
+# `Inkling2CheckpointIdentity` is what decides whether the bytes are the validated
+# checkpoint -- a directory name is a convenience, not identity.
+SNAPSHOT = _resolve_snapshot(os.environ.get(
     "INKLING_SNAPSHOT",
     os.path.expanduser(
         "~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/"
-        "snapshots/ed40e7da625f594fc9c4990f5f66be24873c22d7"
+        "snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
     ),
-)
+))
+
 OUT_PATH = "/tmp/inkling2_host_goldens.json"
 BIAS_PATH = "/tmp/inkling2_bias_ref.json"
 DEFAULT_PROMPT = "The capital of France is"
@@ -503,7 +539,17 @@ def trim_logits(logits, width):
 
 
 def contract_problems(payload, bias_payload=None, vocabulary=None,
-                      visits=48, expected_layers=24, core_layers=12, passes=3):
+                      visits=48, expected_layers=24, core_layers=12, passes=3,
+                      require_captures=True):
+    """Everything this dump owes the Swift gate, by name.
+
+    `require_captures` is the difference between a conformance artifact and a
+    diagnostic one. With it on -- the default -- the three captures the
+    `verifiedAgainstReference` gates read are REQUIRED: a dump that omits one
+    leaves that gate asserting nothing while still reading verified, which is
+    the shape that hid four device cases behind `XCTSkip` in slice 82. Turning
+    it off is `--diagnostics-only`, and the caller prints what was skipped.
+    """
     problems = []
 
     ids = payload.get("ids")
@@ -560,12 +606,23 @@ def contract_problems(payload, bias_payload=None, vocabulary=None,
             if not all(isinstance(channel, list) and channel for channel in entry):
                 problems.append(f"message entry {index} has an empty channel")
                 break
+    elif require_captures and core_layers * max(0, passes - 1) > 0:
+        problems.append(
+            "the messages capture is missing: `middleCycle` is checked against it"
+        )
 
     final_read = payload.get("finalRead")
     if final_read is not None and (not isinstance(final_read, list) or not final_read):
         problems.append("finalRead is present but not a non-empty list")
+    elif require_captures and not final_read:
+        problems.append(
+            "the finalRead capture is missing: `blockResidual` is checked against it"
+        )
 
-    if bias_payload is not None:
+    if bias_payload is None:
+        if require_captures:
+            problems.append("the bias capture is missing: `relativeBias` is checked against it")
+    else:
         bias_visits = bias_payload.get("visits")
         if not isinstance(bias_visits, list) or not bias_visits:
             problems.append("bias visits must be a non-empty list")
@@ -682,6 +739,10 @@ def run_reference(argv):
     parser.add_argument("--bias-out", default=BIAS_PATH)
     parser.add_argument("--inventory", action="store_true",
                         help="print the module tree and exit, for a case the patterns miss")
+    parser.add_argument("--diagnostics-only", action="store_true",
+                        help="keep going when a required capture cannot be bound: the dump is "
+                             "diagnostics, not a conformance artifact, and the run says what "
+                             "it skipped instead of refusing")
     args = parser.parse_args(argv)
 
     try:
@@ -800,11 +861,21 @@ def run_reference(argv):
         expected_layers=layer_count,
         core_layers=core_layers,
         passes=passes,
+        require_captures=not args.diagnostics_only,
     )
     for problem in problems:
         print(f"CONTRACT: {problem}")
-    if problems:
-        print("the dump above will not satisfy the gate; writing it anyway so the numbers are kept")
+    if problems and args.diagnostics_only:
+        print(
+            "--diagnostics-only: the problems above are reported, not refused. This dump "
+            "is a diagnostic and must not be offered to a gate case as a conformance one."
+        )
+    elif problems:
+        print(
+            "REFUSING: a missing capture leaves a `verifiedAgainstReference` gate asserting "
+            "nothing, so this run is a failure. The dump is written anyway so the numbers are "
+            "kept; re-run with --diagnostics-only to accept a partial artifact on purpose."
+        )
 
     with open(args.out, "w") as handle:
         json.dump(payload, handle)
@@ -817,7 +888,7 @@ def run_reference(argv):
         print(f"wrote {args.bias_out}: {len(capture.bias)} bias row(s)")
     else:
         print(f"no bias capture, so {args.bias_out} was not written")
-    return 0
+    return 1 if problems and not args.diagnostics_only else 0
 
 
 # MARK: - Self-test
@@ -1135,6 +1206,12 @@ def selftest():
         ("a core layer that lost a loop pass",
          {**payload, "visits": _drop_last_call(payload["visits"], core[0])},
          bias_payload, 1024),
+        # The three a `verifiedAgainstReference` gate reads. A dump that omits one
+        # used to satisfy this check, which is how the Swift cases' `if !…isEmpty`
+        # guards left the gates asserting nothing while still reading verified.
+        ("a dump with no message capture", {**payload, "messages": []}, bias_payload, 1024),
+        ("a dump with no final read", {**payload, "finalRead": []}, bias_payload, 1024),
+        ("a dump with no bias capture", payload, None, 1024),
     ]
     # The padding rule itself, which `contract_problems` can only see if it is
     # told the port's width: the padded row is trimmed, a zero width is a
@@ -1154,6 +1231,24 @@ def selftest():
             visits=expected_visits, expected_layers=layers, core_layers=core_layers,
             passes=passes,
         ), f"the contract check accepted a broken dump: {label}"
+
+    # And `--diagnostics-only` is the one way past the capture rule: it must
+    # accept what the default refuses, or the partial mode is unusable; and it
+    # must still refuse the things that are wrong rather than missing.
+    for label, payload_variant, bias_variant, vocabulary in broken:
+        partial = contract_problems(
+            payload_variant, bias_payload=bias_variant, vocabulary=vocabulary,
+            visits=expected_visits, expected_layers=layers, core_layers=core_layers,
+            passes=passes, require_captures=False,
+        )
+        if "capture is missing" in " ".join(partial):
+            raise AssertionError(f"diagnostics mode still refused a missing capture: {label}")
+    for label, payload_variant, bias_variant, vocabulary in broken[1:6]:
+        assert contract_problems(
+            payload_variant, bias_payload=bias_variant, vocabulary=vocabulary,
+            visits=expected_visits, expected_layers=layers, core_layers=core_layers,
+            passes=passes, require_captures=False,
+        ), f"diagnostics mode accepted a broken dump: {label}"
 
     print(f"selftest: {len(capture.visits)} visit(s), {len(capture.messages)} message "
           f"entr(ies), {len(capture.bias)} bias row(s), {hidden}-wide, "
@@ -1184,8 +1279,9 @@ def selftest():
         print(f"selftest: the reader cross-check agrees on {sorted(dumped_keys)} "
               f"and the bias dump's {sorted(bias_keys)}")
 
-    print("selftest: the payload satisfies the gate's contract; six broken variants "
-          "and every decoy were rejected")
+    print(f"selftest: the payload satisfies the gate's contract; {len(broken)} broken "
+          "variants and every decoy were rejected, and diagnostics mode accepts only the "
+          "ones whose defect is a MISSING capture")
     return 0
 
 

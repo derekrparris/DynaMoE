@@ -705,9 +705,47 @@ nonisolated public final class Inkling2VisitState {
         ringCount -= drop
     }
 
+    /// Whether `rollback(to:)` reproduces EXACTLY the state a fresh run to
+    /// `positions` would hold.
+    ///
+    /// A full-attention visit holds every row it ever wrote, so truncating it is
+    /// exact by construction. A bounded store is the opposite, and there are two
+    /// here: a ring keeps only the last `window` rows and a convolution history
+    /// only the last `historyDepth`. Once either has wrapped, the rows a
+    /// SHORTER target needs are the ones the tail already pushed out -- nine
+    /// positions of a three-row window hold 6,7,8, and cutting to 8 leaves 6,7
+    /// where that target's own window is 5,6,7 -- and no amount of truncating
+    /// brings them back. Keeping the discarded rows does not help either:
+    /// position 5 is gone precisely because 8 entered.
+    ///
+    /// So the honest answer is "only while nothing has been dropped". A caller
+    /// that gets `false` has one correct move, which is `reset()` and a
+    /// re-prefill: a cache cut to a target it cannot reconstruct makes the next
+    /// position attend over history the model never had, and nothing downstream
+    /// can tell that apart from a correct answer.
+    public func rollbackIsExact(to positions: Int) -> Bool {
+        let target = max(0, min(positions, committedPositions))
+        // Removing no row is always exact: a count is not a value.
+        guard target < committedPositions else { return true }
+        let ringHoldsTarget = isFullAttention || committedPositions <= window
+        // The four histories take one row per append and are trimmed to
+        // `historyDepth`, so an untrimmed visit holds every committed row and a
+        // shallower target's taps are all inside it. The count itself is not
+        // consulted: a visit whose histories were never pushed holds none of
+        // them, and a fresh run to the target would hold none either -- what a
+        // rollback cannot restore is a row a TRIM removed, which is exactly the
+        // `committedPositions > historyDepth` case.
+        let historiesHoldTarget = committedPositions <= historyDepth
+        return ringHoldsTarget && historiesHoldTarget
+    }
+
     /// Drops every row at or after `positions`: the rollback a rejected
     /// speculative suffix needs, and what a resumed prefix that is SHORTER than
     /// the cache requires. Returns the number of rows removed.
+    ///
+    /// This does NOT report whether the target is a state the model could have
+    /// reached. `rollbackIsExact(to:)` is that question, and a caller that
+    /// skips it can leave a wrapped ring holding the wrong window.
     ///
     /// `positions` past the committed count is clamped rather than obeyed: this
     /// cannot invent rows, and a caller that asked for more than exists is
@@ -1115,11 +1153,25 @@ nonisolated public final class Inkling2SequenceState {
         return count
     }
 
+    /// Whether `rollback(to:)` reproduces exactly the state a fresh run to
+    /// `positions` would hold.
+    ///
+    /// Every visit has to answer yes: one wrapped ring is enough to make the
+    /// cut a state the model could not have reached, and the visits are
+    /// truncated together.
+    public func rollbackIsExact(to positions: Int) -> Bool {
+        visits.allSatisfy { $0.rollbackIsExact(to: positions) }
+    }
+
     /// Drops everything past `positions`, in every visit and the history.
     ///
     /// Each visit reports the rows it actually removed, and the convolution
     /// histories drop that many -- not `positions`, which is a different number
     /// once a history has filled to `historyDepth`.
+    ///
+    /// `rollbackIsExact(to:)` is the question this cannot answer: read it
+    /// first, because a wrapped ring cut to a shorter target is missing the
+    /// rows that target's window begins with.
     public func rollback(to positions: Int) {
         for visit in visits {
             let removed = visit.rollback(to: positions)

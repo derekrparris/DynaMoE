@@ -6487,6 +6487,110 @@ workspace sizing, the `stage()` overflow refusal and the block-read kernel again
 `python3 Tools/plan_lint.py` reports 0 findings. The turn-level, dogfood, queue-wait and vision suites
 were NOT re-run.
 
+### Slice 113: The second PR review, and the resume path's repair was still incomplete
+
+**What it is.** A second consolidated review of this PR raised six findings. All six were real, and
+each is a defect a green suite could not see: two live in paths whose two geometries happen to be equal
+on the published checkpoint, one is an arithmetic split between two functions that were both tested,
+one is a disagreement between the host oracle and the kernels it is supposed to pin, one is a gate that
+reported nothing while reading verified, and one is a tool that crashed on the input its own header
+documents.
+
+**The rollback slice 112 shipped was only half the answer.** `Inkling2VisitState.rollback(to:)`
+decrements `ringCount`, which cannot restore the rows a wrapped ring already dropped: nine positions of
+a three-row window keep 6, 7 and 8, and cutting to 8 leaves 6 and 7 where a run that stopped at 8
+attends over 5, 6 and 7. Keeping the discarded rows does not help -- position 5 is gone precisely
+because 8 entered -- so an exact cut past a wrapped window is impossible with a window-sized ring. The
+four convolution histories have the same shape one tap back, and their depth is 3 against the rings'
+1,024, so they wrap about three hundred times sooner. Slice 112's loop compared `storedPositions`
+against the reuse point, which the truncated cache reaches EXACTLY: the count is right and the ROWS are
+wrong, and a turn generated from it answers confidently out of history the model never had.
+`Inkling2VisitState.rollbackIsExact(to:)` is the missing question -- a full-attention visit holds every
+row it wrote and is always exact, a bounded store is exact only while it has not wrapped, and removing
+no row is exact at any depth because a count is not a value -- and `Inkling2SequenceState` answers the
+conjunction. `Inkling2PositionForward.rollbackIsExact(to:)` (default false, matching the default
+`rollback`, which already gives the prefix up) is asked in the turn loop BEFORE the cut; a `false` resets
+and re-prefills. The loop's truncate-then-verify pair is now one decision with one `reset()` on every
+path, which is also fewer resets than the old shape took.
+
+**Both drivers took the full-attention KV width for a sliding visit.** `Inkling2ChunkDriver` reserved
+its ring and pushed its two convolutions with `kvWidth = numKeyValueHeads * headDim` while its store
+used the per-visit `layerKvBytes`, and the walk's `pendingPushes` did the same. That is not a cosmetic
+over-copy: `reserveRingAppend` RESIZES a ring whose width differs, so a sliding visit's ring was
+re-laid out at the full-attention span, and `pushHistory` then copied past the row it wrote and shifted
+every later row of the mirror by the difference. The published checkpoint publishes 8 KV heads of 128
+for BOTH geometries, which is exactly why nothing noticed. The fix is one rule,
+`Inkling2Config.kvWidth(forLayer:)`, read by the chunk driver's reservation and its pushes and by the
+walk's pushes.
+
+**The arena's affordability was missing two fixed terms.** `affordableExpertSlots` subtracted the
+caches and the dense weights while `requiredBytes` charged those AND the executor's staging copy of the
+growing K/V (4.3 GB at the 1M declaration) and one chunk's loop messages -- and the returned count is
+what `installInklingExpertArenas` turns into buffers, so the term nobody subtracted was memory
+allocated past the budget. The two now share one `fixedBytes` property, and the count is a BINARY
+SEARCH over `requiredBytes` rather than a second derivation of it, so a term added to one side moves the
+other without a list to keep in step. The floor of 1 is preserved and documented: zero would read as
+"no arena" and run every expert through the mmap.
+
+**Byte zero of a projection's E8M0 scale meant `2^-127` on the host and zero on the device.** The
+format's own decoder is right about the format, but this store's quantizer answers byte 0 for a block
+whose maximum is below the exponent floor -- `2^-133 / 448` is a subnormal, so `biased <= 0` holds for a
+block that is NOT all zeros -- and the kernels read that byte as `as_type<float>(0 << 23)`, i.e. +0.0,
+in both places it appears. The host therefore reconstructed `2^-6 x 2^-127` for a block the device
+projected as zeros: a whole block, not a rounding step. `Inkling2ProjectionQuantization.scale(for:)` is
+the one rule (`0` is zero, every other byte keeps the format's meaning), and `quantize`/`dequantized`
+both read it.
+
+**A partial reference dump satisfied the gates that claim reference verification.** `inkling2_goldens.py`
+downgraded a missing bias/message/final-read capture to a warning and exited 0, while the Swift case
+guarded each comparison on `if !…isEmpty` -- so `relativeBias`, `middleCycle` and `blockResidual` could
+all read `verifiedAgainstReference` while asserting nothing, which is slice 82's shape with a different
+cause. The producer now refuses (exit 1) when any of the three cannot be bound and writes the dump anyway
+so the numbers are kept; `--diagnostics-only` is the explicit partial mode and says what it skipped.
+`contract_problems(require_captures:)` is where the rule lives, so the self-test proves both directions:
+the three new broken variants are refused, and diagnostics mode accepts exactly those and still refuses
+the rest. The Swift case `XCTUnwrap`s all three captures, with a message naming the tool.
+
+**The comparison tool crashed on the inputs its own header documents.** `inkling2_compare_logits.py`
+indexed `rows['bf16']` whenever FP32 existed, so an FP32-only input and a BF16 dump a few positions
+shorter than the FP32 one both raised `KeyError: 'bf16'` -- and the second is the case the header
+explains at length. The column is guarded per position and each summary figure now carries ITS OWN
+denominator (a BF16 reference covering 2 of 4 positions reports out of 2). The pre-fix tool was run
+against both fixtures to reproduce the crash before the fix, and against them again after it.
+
+**The two reference producers pinned a revision nothing publishes.** `inkling2_goldens.py` and
+`inkling2_logits_ref.py` defaulted to `ed40e7da...`, the same unpublished pin slice 82 removed from the
+tests, so on a fresh machine both died in `from_pretrained` on a path nothing had created. Both now name
+`c9d02830...` and both fall back to the single snapshot directory when the pin is absent (printing which
+one they took), because a pin names a DIRECTORY and a directory only exists once that revision has been
+downloaded.
+
+**Files.** `DynaMoE/DynaMoE/Inkling2/Inkling2KVCache.swift`, `Inkling2Turn.swift`, `Inkling2Config.swift`,
+`Inkling2ChunkDriver.swift`, `Inkling2MetalForward.swift`, `Inkling2MemoryPlan.swift`,
+`Inkling2ProjectionQuantization.swift`, `DynaMoE/DynaMoETests/Inkling2LogicTests.swift`,
+`Tools/inkling2_goldens.py`, `Tools/inkling2_logits_ref.py`, `Tools/inkling2_compare_logits.py`, this
+file and `AGENTS.md`. No Metal kernel changed: the device half of finding 4 was already self-consistent,
+which is how the host's disagreement was found at all.
+
+**Verification.** `xcodebuild build-for-testing` clean. The four classes the runtime fixes touch run green
+together: `Inkling2KVStorageTests` (24, four new -- the exactness rule, the wrapped-ring and
+wrapped-convolution row comparison against a fresh run, the sequence conjunction, and the per-visit KV
+width rule on a config whose two geometries disagree), `Inkling2TurnTests` (22, one new -- a forward whose
+cut would lose rows is reset and then answers what a fresh run answers),
+`Inkling2PublishedConfigTests` (8, one new -- the affordability property on the real plan plus a priced
+one, because `catalog: nil` leaves `bytesPerExpertSlot` 0 and such a plan can only answer the floor) and
+`Inkling2ProjectionQuantizationTests` (4, one new -- a subnormal block is zeros on both readings): 58
+cases, 0 failures. `python3 Tools/inkling2_goldens.py --selftest` passes with 9 broken variants,
+`inkling2_logits_ref.py --selftest` passes, both comparison-tool fixtures behave, and `python3
+Tools/plan_lint.py` reports 0 findings. The one failure on this machine outside that set is
+`Inkling2MemoryPlanTests.testWhatAResidentLookupCostsAtTheArenaSizeThisPortShips` (799.9 us against a
+100 us bar), the documented `-Onone`-versus-`-O` artifact: this build is Debug, and that case's own note
+records ~10 us at `-O`. One real-weights case covers the walk path the width rule changed:
+`Inkling2DeviceKernelTests.testTheDeviceVisitMatchesTheHostGraph` runs a device visit against the host
+graph on the published checkpoint and passed (650 s in this Debug build), which exercises the per-visit
+history push, the ring reservation it names and the new arena pricing. The rest of the dogfood and vision
+suites were NOT re-run.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -6687,11 +6791,11 @@ Use the same derived-data path for `build-for-testing` and `test-without-buildin
 2. Weights are shared across core passes; KV and all four convolution states are not.
 3. Preserve exact block residual behavior at 0/6/12/18 and restart from the same post-layer-5 state on each core pass.
 4. Relative attention uses chronological distance and no ordinary RoPE. Local rings must read chronologically.
-5. Keep HF dense-activation and trained quantized-activation arithmetic as distinct named profiles. Preserve scale/auxiliary layouts, interleaved gate/up rows, and reference-precision routing/mixtures/final logits in both.
+5. Keep HF dense-activation and trained quantized-activation arithmetic as distinct named profiles. Preserve scale/auxiliary layouts, interleaved gate/up rows, and reference-precision routing/mixtures/final logits in both. One E8M0 rule per store: in the dense projections' scale grid byte 0 means a ZERO scale on both backends, because the quantizer emits it for a block below the exponent floor that is not all zeros.
 6. Process bounded chunks through the entire visit schedule; never retain loop messages for the whole prompt by default.
 7. Price image-expanded positions before provisioning. Inkling uses 40-pixel cells, no DeepSeek cap, ViT subpatches, and RGBA checkerboard semantics.
 8. Prompt rendering, stream freeze, canonical replay, tools, server stops, and prefix identity are one dialect contract.
-9. Executor-owned history proves prefix reuse. A session key or matching id prefix alone is insufficient.
+9. Executor-owned history proves prefix reuse. A session key or matching id prefix alone is insufficient, and a truncation is only reusable where the bounded stores have not wrapped: `rollbackIsExact` answers that before the cut, because a wrapped window or convolution cut to a shorter target is missing the rows that target's window begins with while `storedPositions` reads correct.
 10. Every optimization needs independent parity plus an in-situ measured win. Reuse kernel forms by measurement, not by family resemblance.
 11. DSpark rollback covers KV, convolution, Markov, and exact committed token counts before it can be enabled. (Inert: Phase 8 is closed by decision, so nothing can enable it.)
 12. New tensor roles, quant declarations, loop layouts, dtypes, or processor behavior fail closed until revalidated.

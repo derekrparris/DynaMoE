@@ -99,13 +99,44 @@ import re
 import struct
 import sys
 
-SNAPSHOT = os.environ.get(
+def _resolve_snapshot(pinned):
+    """The pinned directory, or the one snapshot this repository actually has.
+
+    A pin names a DIRECTORY, and a directory only exists once that revision has
+    been downloaded -- which is how a pin to an unpublished revision turned every
+    checkpoint-gated case into a silent skip (slice 82). The pin is still the
+    first choice, because a machine with both revisions present should measure
+    the validated one; the fallback exists so a machine whose hub carried only a
+    later hash runs the tool instead of failing on a path.
+    """
+    if os.path.isdir(pinned):
+        return pinned
+    root = os.path.dirname(pinned)
+    if os.path.isdir(root):
+        candidates = sorted(
+            os.path.join(root, name) for name in os.listdir(root)
+            if os.path.isdir(os.path.join(root, name))
+        )
+        if len(candidates) == 1:
+            print(f"note: {pinned} is absent; using the one snapshot here, {candidates[0]}")
+            return candidates[0]
+    return pinned
+
+
+# The revision a download produces. `ed40e7da...` was pinned here for a while and
+# is NOT published: a fresh machine has no such directory, so every run died in
+# `from_pretrained` on a path nothing had created. The name is the same one
+# `Inkling2PublishedTensorTests.snapshotRelativePath` pins, and
+# `Inkling2CheckpointIdentity` is what decides whether the bytes are the validated
+# checkpoint -- a directory name is a convenience, not identity.
+SNAPSHOT = _resolve_snapshot(os.environ.get(
     "INKLING_SNAPSHOT",
     os.path.expanduser(
         "~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/"
-        "snapshots/ed40e7da625f594fc9c4990f5f66be24873c22d7"
+        "snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
     ),
-)
+))
+
 PROMPT_JSON = "/tmp/inkling2_tool_logits_ref.json"
 PROMPT_FULL = "/tmp/inkling2_tool_logits_full.npy"
 TAIL_JSON = "/tmp/inkling2_tool_logits_tail.json"

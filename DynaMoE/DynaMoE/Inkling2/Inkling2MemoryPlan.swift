@@ -63,16 +63,35 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// Bytes of executor state at this context length.
     public var cacheBytes: Int { fullAttentionCacheBytes + localRingBytes + convolutionStateBytes }
 
+    /// Everything an expert arena is priced ON TOP OF: the host caches, the
+    /// executor's staging copy of the growing K/V, one chunk's loop messages and
+    /// the dense weights.
+    ///
+    /// `requiredBytes` and `affordableExpertSlots` both read this one property,
+    /// and that is the point rather than tidiness: they used to keep separate
+    /// lists, so a term only `requiredBytes` knew about was memory nothing had
+    /// reserved. The staging copy is the term that made it visible -- it grows
+    /// with the context exactly as the cache does -- and the slot count is what
+    /// `installInklingExpertArenas` turns into buffers, so an unpriced term is a
+    /// budget exceeded at allocation rather than a number that reads wrong.
+    public var fixedBytes: Int {
+        cacheBytes
+            + contextLength * kvStagingBytesPerPosition
+            + loopMessageBytes
+            + denseWeightBytes
+    }
+
     /// Bytes needed with `expertSlots` resident (layer, expert) pairs, on a
     /// DEVICE turn: the host caches, the executor's staging copy of the growing
     /// K/V, the loop messages, the dense weights and the arena.
+    ///
+    /// A chunk longer than one position carries its own messages, and they are
+    /// released when it commits -- which is why they are the one term that is
+    /// not in `fixedBytes`.
     public func requiredBytes(expertSlots: Int, chunkPositions: Int = 1) -> Int {
         let slots = max(1, expertSlots)
-        return cacheBytes
-            + contextLength * kvStagingBytesPerPosition
-            + loopMessageBytesPerPosition * max(1, chunkPositions)
-            + denseWeightBytes
-            + slots * bytesPerExpertSlot
+        let extraMessages = loopMessageBytesPerPosition * (max(1, chunkPositions) - 1)
+        return fixedBytes + extraMessages + slots * bytesPerExpertSlot
     }
 
     /// One position's cross-pass message storage: four messages per core
@@ -83,13 +102,34 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// terms taken out of `fraction` of RAM. Routed experts are streamed, so
     /// the arena is a cache: the number decides how often a token re-reads an
     /// expert it already had.
+    ///
+    /// The answer is a binary search over `requiredBytes`, not a second
+    /// derivation of it. That is the point: the two used to be separate lists of
+    /// fixed terms, so `requiredBytes` charged the executor's staging copy of
+    /// the growing K/V (and one chunk's loop messages) while this divided only
+    /// the caches and the dense weights out of the budget -- and the returned
+    /// count is what `installInklingExpertArenas` turns into buffers, so the
+    /// term nobody subtracted was memory allocated past the budget. A term added
+    /// to `requiredBytes` now moves this without a list to keep in step.
+    ///
+    /// One slot always answers one even when the fixed terms do not fit: zero
+    /// would read as "no arena" and send every expert through the mmap, and an
+    /// install that cannot fit even one slot is the allocator's refusal to make.
     public func affordableExpertSlots(physicalGB: Double, fraction: Double = 0.6) -> Int {
         guard bytesPerExpertSlot > 0, physicalGB > 0, fraction > 0 else { return 1 }
         let budget = physicalGB * fraction * 1_073_741_824
-        let fixed = Double(cacheBytes + denseWeightBytes)
-        let slots = (budget - fixed) / Double(bytesPerExpertSlot)
-        guard slots.isFinite, slots >= 1 else { return 1 }
-        return Int(min(slots, 65_536))
+        guard budget.isFinite, Double(requiredBytes(expertSlots: 1)) <= budget else { return 1 }
+        var low = 1
+        var high = 65_536
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if Double(requiredBytes(expertSlots: middle)) <= budget {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+        return low
     }
 
     /// Positions the KV cache may hold under `budgetGB`, i.e. the cap the

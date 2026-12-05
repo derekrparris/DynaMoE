@@ -91,6 +91,17 @@ nonisolated public protocol Inkling2PositionForward: AnyObject {
     /// The default gives the whole prefix up (`reset`) instead of guessing, and
     /// the loop re-reads `storedPositions` rather than trusting the answer.
     func rollback(to positions: Int)
+    /// Whether `rollback(to:)` would leave EXACTLY the state a fresh run to
+    /// `positions` holds, i.e. whether the rows that target attends over are
+    /// still resident.
+    ///
+    /// A cache holds more than the target itself: a sliding visit keeps a window
+    /// of rows behind its tail and a convolution keeps a few taps, so once
+    /// either has wrapped, cutting the tail to a SHORTER target also drops the
+    /// rows that target's own window begins with. The loop asks BEFORE it cuts,
+    /// because a truncated-but-wrong prefix answers confidently from history the
+    /// model never saw -- the one failure a resumed turn cannot signal.
+    func rollbackIsExact(to positions: Int) -> Bool
     /// Drops the sequence so the next forward starts at position 0.
     func reset()
     /// Appends one position and returns its logits.
@@ -116,6 +127,11 @@ public extension Inkling2PositionForward {
     /// truncated: a cache left holding rows past the reuse point is two mixed
     /// sequences, and re-prefilling is merely slower.
     func rollback(to positions: Int) { reset() }
+
+    /// And nothing here can prove the target state either, which is the same
+    /// default said the other way round: `rollback` above gives the prefix up,
+    /// so the loop's answer has to be "re-prefill" and not "cut to N".
+    func rollbackIsExact(to positions: Int) -> Bool { false }
 
     func forwardRow(_ row: [Float], position: Int) throws -> [Float] {
         throw Inkling2TurnError.imageRowsNotSupported(position: position)
@@ -143,6 +159,10 @@ extension Inkling2CPUForward: Inkling2PositionForward {
 
     public func rollback(to positions: Int) {
         sequence.rollback(to: positions)
+    }
+
+    public func rollbackIsExact(to positions: Int) -> Bool {
+        sequence.rollbackIsExact(to: positions)
     }
 
     public func forwardToken(_ token: Int, position: Int) throws -> [Float] {
@@ -291,17 +311,25 @@ nonisolated public enum Inkling2TurnRunner {
         // and a forward appends at the tail, so the rows past the reuse point
         // would sit between the kept prefix and the new positions and attention
         // would read both as one sequence. Truncate to the reuse point first.
+        //
+        // A truncation is only good enough if the target state is the one a run
+        // to that position produces, and past a wrapped window or a wrapped
+        // convolution it is not: the rows the target attends over are the ones
+        // its own tail pushed out, so cutting leaves a window that begins
+        // somewhere else. `storedPositions` cannot see that -- the count is
+        // right and the ROWS are wrong -- which is exactly why the question is
+        // asked before the cut instead of after it.
         if reusable > 0, forward.storedPositions != reusable {
-            forward.rollback(to: reusable)
+            if forward.rollbackIsExact(to: reusable) {
+                forward.rollback(to: reusable)
+            }
+            // Re-read rather than trust the answer: an executor that could not
+            // be brought to exactly the reuse point -- or that would have lost
+            // rows getting there -- has nothing provably this prompt's prefix,
+            // so nothing is skipped.
+            if forward.storedPositions != reusable { reusable = 0 }
         }
-        if reusable > 0, forward.storedPositions != reusable {
-            // An executor that could not be brought to exactly the reuse point
-            // has nothing provably this prompt's prefix, so nothing is skipped.
-            forward.reset()
-            reusable = 0
-        } else if reusable == 0 {
-            forward.reset()
-        }
+        if reusable == 0 { forward.reset() }
 
         // Prefill: every prompt position from the reused prefix runs; the last
         // one's logits are the first draw's.

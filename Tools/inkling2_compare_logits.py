@@ -152,7 +152,13 @@ def main():
 
     print()
     print("pos | argmax mine/bf16/fp32 | top4 mine==32 bf16==32 | cos mine-32 bf16-32 | margin 4th-5th")
+    # The BF16 reference is OPTIONAL and is a few positions shorter than the FP32
+    # one, so every per-position column that reads it has to be guarded and every
+    # summary denominator has to be its own coverage. Indexing `rows['bf16']`
+    # whenever FP32 exists crashed with `KeyError` on an FP32-only input and with
+    # an `IndexError` on the shorter-BF16 input the header documents.
     tally = {name: 0 for name in ("mine", *others)}
+    covered = {name: 0 for name in tally}
     for position in range(count):
         rows = {"mine": mine[position]}
         rows.update({name: r[position] for name, r in others.items() if position < len(r)})
@@ -163,10 +169,14 @@ def main():
                 if name in rows:
                     same = top4(rows[name]) == top4(rows["fp32"])
                     tally[name] += same
+                    covered[name] += 1
                     agreement += f" {str(same):5s}"
             order = np.argsort(-rows["fp32"])
             margin = f"{rows['fp32'][order[3]] - rows['fp32'][order[4]]:7.4f}"
-            spread = f" {cosine(rows['mine'], rows['fp32']):.6f} {cosine(rows['bf16'], rows['fp32']):.6f}"
+            columns = [f"{cosine(rows['mine'], rows['fp32']):.6f}"]
+            if "bf16" in rows:
+                columns.append(f"{cosine(rows['bf16'], rows['fp32']):.6f}")
+            spread = " " + " ".join(columns)
         else:
             margin, spread = "      -", ""
         print(f"{position:3d} | {argmax:>20s} |{agreement} |{spread} | {margin}")
@@ -180,14 +190,22 @@ def main():
         argmax_mine = sum(
             np.argmax(mine[p]) == np.argmax(others["fp32"][p]) for p in range(count)
         )
-        argmax_bf16 = sum(
-            np.argmax(others["bf16"][p]) == np.argmax(others["fp32"][p])
-            for p in range(min(count, len(others["bf16"])))
-        ) if "bf16" in others else None
-        print(f"argmax agrees with FP32: port {argmax_mine}/{count}"
-              + (f", bf16 reference {argmax_bf16}/{count}" if argmax_bf16 is not None else ""))
-        print(f"top-4 agrees with FP32:  port {tally['mine']}/{count}"
-              + (f", bf16 reference {tally['bf16']}/{count}" if "bf16" in tally else ""))
+        # Each figure carries ITS OWN denominator: the BF16 reference covers
+        # fewer positions than the FP32 one, and dividing its count by the FP32
+        # span reported a ratio the reference could not have reached.
+        line = f"argmax agrees with FP32: port {argmax_mine}/{covered['mine']}"
+        if "bf16" in others:
+            span = min(count, len(others["bf16"]))
+            argmax_bf16 = sum(
+                np.argmax(others["bf16"][p]) == np.argmax(others["fp32"][p])
+                for p in range(span)
+            )
+            line += f", bf16 reference {argmax_bf16}/{span}"
+        print(line)
+        line = f"top-4 agrees with FP32:  port {tally['mine']}/{covered['mine']}"
+        if "bf16" in others:
+            line += f", bf16 reference {tally['bf16']}/{covered['bf16']}"
+        print(line)
 
 
 if __name__ == "__main__":

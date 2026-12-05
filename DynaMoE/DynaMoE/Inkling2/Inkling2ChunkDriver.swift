@@ -357,8 +357,13 @@ extension Inkling2MetalForward {
         let attentionWidth = config.numAttentionHeads * config.headDim
         let kvWidth = config.numKeyValueHeads * config.headDim
         // A visit's own row widths: the slot buffers are sized for the wider
-        // geometry, and a visit packs its rows at its own.
+        // geometry, and a visit packs its rows at its own. The WIDTH is carried
+        // beside the byte count because a ring reservation and a history push
+        // both take floats, and taking the full-attention width for a sliding
+        // visit resizes its ring and over-copies its history -- which the
+        // published checkpoint hides, because its two geometries are equal.
         var layerAttentionBytes = attentionWidth * MemoryLayout<Float>.stride
+        var layerKvWidth = kvWidth
         var layerKvBytes = kvWidth * MemoryLayout<Float>.stride
         let experts = config.numRoutedExperts
         let topK = config.numExpertsPerToken
@@ -609,7 +614,8 @@ extension Inkling2MetalForward {
                 let kvHeads = isFull ? config.numKeyValueHeads : config.swaNumKeyValueHeads
                 let headDim = isFull ? config.headDim : config.swaHeadDim
                 layerAttentionBytes = heads * headDim * MemoryLayout<Float>.stride
-                layerKvBytes = kvHeads * headDim * MemoryLayout<Float>.stride
+                layerKvWidth = config.kvWidth(forLayer: layer)
+                layerKvBytes = layerKvWidth * MemoryLayout<Float>.stride
                 let relativeRowBytes =
                     heads * config.dRel * MemoryLayout<Float>.stride
                 let sinkRowBytes = heads * MemoryLayout<Float>.stride
@@ -978,7 +984,7 @@ extension Inkling2MetalForward {
                         // This position's row in every visit's ring: a chunk
                         // appends one row per position inside one visit, so the
                         // row count and the window start are per position.
-                        guard let reservation = try state.reserveRingAppend(width: kvWidth) else {
+                        guard let reservation = try state.reserveRingAppend(width: layerKvWidth) else {
                             throw Inkling2ForwardError.unsupported(
                                 "the reserved KV row has no Metal ring to write it into"
                             )
@@ -1011,12 +1017,12 @@ extension Inkling2MetalForward {
                         try pushHistory(
                             encoder: encoder, mirror: mirror, visit: visitIndex, index: 0,
                             source: scratch.key, sourceOffset: kvOffset,
-                            width: kvWidth, arena: arena
+                            width: layerKvWidth, arena: arena
                         )
                         try pushHistory(
                             encoder: encoder, mirror: mirror, visit: visitIndex, index: 1,
                             source: scratch.value, sourceOffset: kvOffset,
-                            width: kvWidth, arena: arena
+                            width: layerKvWidth, arena: arena
                         )
                     }
                 }

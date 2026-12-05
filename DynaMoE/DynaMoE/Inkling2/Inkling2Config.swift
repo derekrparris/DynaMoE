@@ -346,6 +346,23 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         return (layer + 1) % block != 0
     }
 
+    /// The KV row width one visit holds: K and V are the same width, and a
+    /// sliding layer packs its rows at the SWA geometry rather than the
+    /// full-attention one.
+    ///
+    /// This is a rule and not an observation, which is why it lives here. A
+    /// visit's ring is reserved at this width and its convolution history is
+    /// pushed at this width, so a driver that used the full-attention width for
+    /// a sliding visit would resize that ring and copy past the row it wrote --
+    /// and the published checkpoint's two geometries are EQUAL, so the two
+    /// spellings agree there and disagree only on the config that finds the
+    /// bug.
+    public func kvWidth(forLayer layer: Int) -> Int {
+        isLocalLayer(layer)
+            ? swaNumKeyValueHeads * swaHeadDim
+            : numKeyValueHeads * headDim
+    }
+
     /// Whether one `layer_types` entry names a bounded window ring, or nil for a
     /// spelling this port does not know.
     ///
