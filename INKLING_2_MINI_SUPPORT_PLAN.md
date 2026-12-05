@@ -5658,6 +5658,13 @@ to the synchronous case) and their remaining assertions are reported again. The 
 item rather than chased, per the route: the assertion that matters is now in a synchronous case, where it works by
 construction.
 
+**RETRACTED in slice 104.** The mechanism above is not real. Twenty-two probe cases raising twenty-six labelled
+failures, over three rounds, were ALL reported, including the exact sequence described here (fail, format, fail) and
+failures raised from `Task.detached`, a raw `DispatchQueue.global()` and a background thread while the test awaited. The
+most likely cause of the original observation is the stale-test-bundle trap this plan already documents, not `async`
+tests. The two async tails were therefore RESTORED against the payloads the tools themselves emitted, which is coverage
+the synchronous case cannot supply because it hand-builds its payloads. See slice 104.
+
 **Verified four ways.** All three cases pass in isolation (`exit=0`). Both guards were then PROVEN able to fail in a
 single build with production temporarily reverted to the top-level read: the new synchronous case fails on
 "a successful tools_load must announce itself in the turn", and the repaired lifecycle case reports a probe inserted
@@ -5840,6 +5847,86 @@ between runs.
 
 **Files.** `DynaMoETests.swift` (+30/-4, the repaired case), `AgentRunIntegrationTests.swift` (+65, the new case),
 `INKLING_2_MINI_SUPPORT_PLAN.md`.
+
+
+### Slice 104: A mechanism recorded as fact that twenty-two probes could not reproduce (Phase 9 item 3)
+
+**Route.** `async_assertion_sweep` **0.9939 @ 0.9919** against `plan_bookkeeping` 0.0052, `scraper_cases_confirm` 0.0007
+and `phase9_dogfood` 0.0002, with `sweep_is_a_defect_class` **0.9979** and `mechanism_out_of_scope` **0.9966**: sweep and
+repair the affected cases, do not chase XCTest internals. Decisive on all three, so it was taken without a survey.
+**The sweep found its class EMPTY**, and a second route on the corrected facts decided what the slice then was:
+`retract_and_restore` **0.9727 @ 0.9590** over `retract_only` 0.0211 and `retract_restore_plus_case` 0.0063, with
+`restore_is_real_coverage` **0.9939** and the wording question answered `retracted` **0.9126 @ 0.8252** rather than
+"did not reproduce". Requests `/tmp/subq_route104.json` and `/tmp/subq_slice104.json`.
+
+**The claim under test.** Slice 101 recorded, and three sites still stated as fact, that in an `async` XCTest case XCTest
+stops REPORTING assertion failures after the first call to a tool-response formatter: `DynaMoETests.swift:1030` and the doc
+comment at `:1056`, slice 101's own paragraph in this plan, and `AGENTS.md`. It was not a note beside a decision, it WAS a
+decision: two async cases had their formatter calls removed and their assertions moved into the new synchronous case, on the
+strength of it.
+
+**Measured, and it does not exist.** A temporary probe suite (since deleted) raised a uniquely labelled assertion in
+twenty-two `async` cases over three rounds, and **all twenty-six failures were reported**. Round 1 isolated the purported
+trigger: a failure after `formatToolResponseTurn`, after `renderToolResultForModel`, after another `AgentHarness` call, after
+`Task.yield`, two failures in one case, plus synchronous and async controls. Round 2 ran the exact slice-101 sequence (a
+failure, then a formatter, then two more; and `ToolLoadTool.execute`, then a formatter, then an assertion, then
+`ToolUnloadTool.execute`, then another assertion) together with `await MainActor.run`. Round 3 went after the one mechanism
+that could have made the original observation real, failures recorded off the test's own thread: `Task.detached`, an
+unstructured `Task`, `MainActor.run`, `DispatchQueue.global()`, `async let`, and a failure raised on a background thread
+while the test body awaited. Every one was recorded, so this XCTest records failures from any thread, from a detached task
+and from a raw queue. Logs `/tmp/test104_probe1.log`, `_probe2.log`, `_probe3.log`.
+
+**The most likely real cause, recorded so it is not re-derived.** The stale-test-bundle trap this plan already documents:
+a probe that never reached the built bundle, or a run against products predating the probe. Whatever it was, it was a
+property of that run and not of `async` tests, and the claim is **retracted** rather than hedged, because a hedged version
+would still license the next slice to weaken a test on it.
+
+**The coverage the false premise cost.** Both async cases lost their turn-rendering assertions, and the synchronous
+replacement hand-builds its payloads with `AgentHarness.toolSuccessJSON`. Slice 101's own lesson is that a fixture can only
+ever test itself, and the load notice ended up asserted ONLY against a hand-built copy of the shape `tools_load` claims to
+emit: if the tool changed what it writes, every assertion in the suite would still pass. So restoring the async tails is
+real coverage rather than duplication, which the route put at 0.9939.
+
+**What shipped (tests only, and `git diff DynaMoE/DynaMoE/AgentHarness.swift` is empty).**
+1. `testToolDiscoverLoadUnloadLifecycle` renders the turn from `loadResult.resultJSON`, the payload `tools_load` itself
+   emitted, and asserts `[TOOL_REGISTRATION]` and the tool's name in it. The comment that justified skipping it ("because an
+   `async` test cannot report one this late") is gone.
+2. The same case renders the unload turn from `unloadResult.resultJSON` and asserts `[TOOL_DEREGISTRATION]`.
+3. `testAgentMultiTurnToolCallParsingAndContinuation` asserts its continuation turn again, from the real `shell_run`
+   payload: `<tool_response>`, the command's own output, and the assistant prefix at the end.
+4. The synchronous case stays, with its doc comment rewritten: it is synchronous because it owns the notice as one unit
+   and needs no harness or temp directory, NOT because async cases cannot report, and the retraction is stated there with
+   the probe count.
+
+**Both halves, each proven able to fail in one build apiece.** Probe A changed the notice's batch key to one nothing emits
+(`registration_top`), which is precisely slice 101's defect, and the RESTORED async assertion failed at
+`DynaMoETests.swift:1048` alongside the synchronous one at `:1101` (`/tmp/test104_b.log`). Probe B did the same to the unload
+key (`de_registration_top`) and the new unload assertion failed at `:1063` alongside the synchronous one at `:1130`
+(`/tmp/test104_c.log`). Production was then restored byte for byte and the three cases are green on the shipped build
+(`/tmp/test104_d.log`).
+
+**Not swept, deliberately.** The suite has 3,087 `DynaMoETests` cases and 528 `async` ones, so the sweep is only tractable
+through a mechanism that targets them; with no mechanism there is nothing to target. A scan for cases containing no assertion
+at all returned 38 raw hits and every one inspected was false: most delegate to a helper that asserts internally (a 6-line
+`testTheCoalescedFormMatchesTheHostRuleAtAPublishedWidth` is one call into a shared rule check), and two are the scanner
+matching `func testA()` inside a Swift fixture string. So the "a test that cannot fail" family that slices 101 to 103 were
+chasing has no member this scan can reach, and the 38 hits are recorded as a scan artifact rather than as a result.
+
+**Suite.** `/tmp/test104_broad.log`, `-O`, `test-without-building` against the same `/tmp/dd_inkling101` products:
+**3,091 started, 2,887 passed, 1 failed, 203 skipped**, 0 restarts, **1** assertion line, which tiles exactly
+(2,887 + 1 + 203 = 3,091). That is slice 103's exact shape, and the started SETS are IDENTICAL rather than merely equal in
+size: 3,088 normalised names each, one of which is the "Failing tests:" header the normaliser matches, with a clean `diff`.
+So nothing was added, removed or silently skipped, and the three restored assertions changed no case's membership. The single
+red is `testQwen38FlashNextForward` again, the model-bound all-zeros diagnostic this port does not own, and this slice moves
+no case from red to green: its subject is a claim, and the assertions it restores were alive the whole time, which is exactly
+what the retraction says. `DynaMoEUITests` ran again (4 cases, all passed), so like-for-like with slice 103 is `DynaMoETests`
+alone at 3,087 started. The broad run's products predate two COMMENT-only edits (the probe count in the doc comment and the
+same correction in this plan), so the products were rebuilt from the final source and the three affected cases re-run green
+(`/tmp/test104_e.log`). The wall clock, 40m35s against slice 103's 40m47s, is not comparable and is not a result: the
+model-bound Inkling cases take 166 to 281 s each and their page-cache state varies.
+
+**Files.** `DynaMoETests.swift` (+36/-13, two restored tails and one rewritten doc comment), `INKLING_2_MINI_SUPPORT_PLAN.md`,
+`AGENTS.md`.
 
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV

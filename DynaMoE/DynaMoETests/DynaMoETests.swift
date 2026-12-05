@@ -979,9 +979,15 @@ final class DynaMoETests: XCTestCase {
         let result = await harness.executeTool(call: parsed.calls[0])
         XCTAssertTrue(result.resultJSON.contains("hello world"))
 
-        // 4. Continuation turn formatting: asserted by
-        // testToolLoadAndUnloadTurnsCarryTheirRegistrationNotices, which is
-        // synchronous on purpose -- see the note there.
+        // 4. Continuation turn formatting
+        //
+        // Asserted against the payload the tool ITSELF emitted, not a hand-built
+        // copy of it. This is the only place the real shape is rendered into a
+        // turn, and it is what catches `shell_run` changing what it reports.
+        let nextTurn = harness.formatToolResponseTurn(responses: [result.resultJSON])
+        XCTAssertTrue(nextTurn.contains("<tool_response>"))
+        XCTAssertTrue(nextTurn.contains("hello world"))
+        XCTAssertTrue(nextTurn.hasSuffix("<|im_start|>assistant\n"))
     }
 
     func testToolDiscoverLoadUnloadLifecycle() async throws {
@@ -1025,9 +1031,7 @@ final class DynaMoETests: XCTestCase {
         // `tools_load` answers a BATCH, so the flag lives on the entry, not at the
         // top level of `result`. Asserting the top level made this case fail on a
         // shape the tool has never emitted, which is also why the notice built from
-        // that shape never reached a turn (see
-        // testToolLoadAndUnloadTurnsCarryTheirRegistrationNotices, which owns that
-        // assertion because an `async` test cannot report one this late).
+        // that shape never reached a turn (slice 101).
         let loadedEntries = (loadJSON?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
         let webSearchEntry = loadedEntries?.first { ($0["tool_name"] as? String) == "web_search" }
         XCTAssertEqual(webSearchEntry?["registration"] as? Bool, true,
@@ -1035,6 +1039,15 @@ final class DynaMoETests: XCTestCase {
         XCTAssertEqual(webSearchEntry?["already_loaded"] as? Bool, false)
         XCTAssertNotNil(harness.loadedTools["web_search"])
         XCTAssertTrue(harness.availableToolDefinitions.contains { $0.function.name == "web_search" })
+
+        // 3b. The turn the model reads announces the registration, built from THIS
+        // payload rather than a hand-built one. A crafted fixture can only ever
+        // prove the notice reads the shape the fixture invented; this reads what
+        // `tools_load` actually wrote.
+        let registrationTurn = harness.formatToolResponseTurn(responses: [loadResult.resultJSON])
+        XCTAssertTrue(registrationTurn.contains("[TOOL_REGISTRATION]"),
+                      "a successful tools_load must announce itself in the turn, not only in the payload")
+        XCTAssertTrue(registrationTurn.contains("web_search"))
 
         // 4. Fundamental tools are protected from unload
         let unloader = ToolUnloadTool()
@@ -1047,18 +1060,29 @@ final class DynaMoETests: XCTestCase {
         let unloadJSON = try JSONSerialization.jsonObject(with: Data(unloadResult.resultJSON.utf8)) as? [String: Any]
         XCTAssertEqual((unloadJSON?["result"] as? [String: Any])?["de_registration"] as? Bool, true)
         XCTAssertNil(harness.loadedTools["web_search"])
+        XCTAssertTrue(
+            harness.formatToolResponseTurn(responses: [unloadResult.resultJSON])
+                .contains("[TOOL_DEREGISTRATION]"),
+            "an unload must say the tool may no longer be called, from the tool's own payload"
+        )
     }
 
     /// A `tools_load` / `tools_unload` result, and a plain tool result, rendered
     /// into the next assistant turn.
     ///
-    /// Synchronous on purpose. Every tool-response formatter is MainActor
-    /// isolated, and in an `async` test XCTest stops REPORTING assertion
-    /// failures after the first call to one: measured with a constant-false
-    /// probe, which is reported in the same method when the formatter call is
-    /// replaced by a plain assignment. The two async cases that used to assert
-    /// the load notice and the continuation shape had therefore been unable to
-    /// fail, which is how a notice that no code path ever emitted stayed green.
+    /// Synchronous because it owns the notice as one unit and reads top to bottom
+    /// without a harness or a temp directory, NOT because an `async` test cannot
+    /// report an assertion. Slice 101 recorded that an async case stops REPORTING
+    /// failures after the first call to a tool-response formatter, and slice 104
+    /// RETRACTED it: twenty-two probe cases raised twenty-six labelled failures
+    /// across three rounds (`formatToolResponseTurn`, `renderToolResultForModel`,
+    /// `await MainActor.run`, `Task.detached`, an unstructured `Task`,
+    /// `DispatchQueue.global()`, `async let`, and failures raised before, between
+    /// and after real tool executions) and every one was reported, including the
+    /// exact slice-101 sequence of fail, format, fail. The two async cases above
+    /// therefore assert their turns again, against the payloads the tools
+    /// THEMSELVES emitted; this case cannot supply that because it hand-builds its
+    /// payloads.
     ///
     /// `tools_load` and `tools_unload` answer in DIFFERENT shapes, so both are
     /// pinned here: a batch of per-tool entries for the load, and a top-level
