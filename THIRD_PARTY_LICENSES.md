@@ -28,6 +28,11 @@ DynaMoE incorporates, links with, or is inspired by several open-source librarie
 
 ## Rust Dependencies
 
+The entries below are the crates `core/Cargo.toml` names directly. Every one of them is statically
+linked into the app along with its own dependencies, and the full resolved graph (162 packages at the
+time of writing) is pinned in the tracked `core/Cargo.lock`; this section attributes the direct
+dependencies rather than reproducing that lock file.
+
 ### safetensors
 * **Repository:** https://github.com/huggingface/safetensors
 * **Copyright:** Copyright (c) HuggingFace Inc.
@@ -71,11 +76,10 @@ limitations under the License.
 ---
 
 ### memmap2
-* **Repository:** https://github.com/DanBurkert/memmap2-rs
+* **Repository:** https://github.com/RazrFalcon/memmap2-rs
 * **Copyright:** 
-  - Copyright (c) 2020 Dan Burkert
-  - Copyright (c) 2021-2023 Alex Chi
-  - Copyright (c) 2023-2024 Yash Dani
+  - Copyright (c) 2020 Yevhenii Reizner
+  - Copyright (c) 2015 Dan Burkert
 * **License:** MIT License / Apache License 2.0
 
 ```text
@@ -101,7 +105,7 @@ SOFTWARE.
 ---
 
 ### serde & serde_json
-* **Repository:** https://github.com/serde-rs/serde
+* **Repository:** https://github.com/serde-rs/serde (serde), https://github.com/serde-rs/json (serde_json)
 * **Copyright:** Copyright (c) 2014-2024 Erick Tryzelaar and David Tolnay
 * **License:** MIT License / Apache License 2.0
 
@@ -244,7 +248,7 @@ limitations under the License.
 
 ## Swift Package Dependencies
 
-DynaMoE's Xcode targets resolve two Swift Package Manager dependencies. The exact resolved graph is pinned in [`Package.resolved`](DynaMoE/DynaMoE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved).
+DynaMoE's Xcode targets reference three Swift packages directly -- Sparkle, Hummingbird and ServiceLifecycle -- and Hummingbird's own graph brings in the rest. The exact resolved graph is pinned in [`Package.resolved`](DynaMoE/DynaMoE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved).
 
 ### Sparkle
 * **Repository:** https://github.com/sparkle-project/Sparkle

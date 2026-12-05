@@ -136,7 +136,7 @@ Its context is 1,048,576 architectural positions; what you can actually use is w
 
 ### Inkling 2 Mini
 
-`thinkingmachines/Inkling-2-Mini` is a 24-layer decoder executed as a **fixed 48-visit loop** (layers 0-5 once, 6-17 three times, 18-23 once). Its runtime lives in `DynaMoE/DynaMoE/Inkling2/` (20 files), for the same reason DeepSeek's does: the generic loop assumes ordinary GQA, RoPE, one residual topology and per-layer KV, and none of that describes this graph. The weights are shared across loop passes while KV and the four convolution histories are per visit, so the executor state is 48 bundles: eight visits own a growing full-attention cache and forty are bounded chronological rings.
+`thinkingmachines/Inkling-2-Mini` is a 24-layer decoder executed as a **fixed 48-visit loop** (layers 0-5 once, 6-17 three times, 18-23 once). Its runtime lives in `DynaMoE/DynaMoE/Inkling2/` (22 files), for the same reason DeepSeek's does: the generic loop assumes ordinary GQA, RoPE, one residual topology and per-layer KV, and none of that describes this graph. The weights are shared across loop passes while KV and the four convolution histories are per visit, so the executor state is 48 bundles: eight visits own a growing full-attention cache and forty are bounded chronological rings.
 
 * **No RoPE.** Positions enter through a relative-distance bias bank (extent 1,024) plus a logarithmic query scale on full-attention layers, and every attention carries a learned sink.
 * **Block attention residuals** every six physical layers, plus **cross-pass message gates** that move state between loop passes through rank-64 controllers.
@@ -279,7 +279,7 @@ flowchart TD
 ```text
 DynaMoE/
 ├── DynaMoE/                         # The Xcode project folder
-│   ├── ComputeShaders.metal         # Every MSL kernel (~14k lines): Q4/Q8 affine, SwiGLU,
+│   ├── ComputeShaders.metal         # Every MSL kernel (~17.8k lines): Q4/Q8 affine, SwiGLU,
 │   │                                #   MXFP8/FP8, DeltaNet, GQA, tree verify, cosine, and
 │   │                                #   the self-contained dsv41_* / inkling_* families
 │   ├── DynaMoE.xcodeproj/            # Project, with file-system-synchronized source groups
@@ -334,9 +334,9 @@ DynaMoE/
 │   │   ├── InferenceEngine.swift    # GPU pipeline abstractions, tensor metadata and sampler
 │   │   ├── DiagLog.swift            # os.Logger facade (subsystem DRP.DynaMoE)
 │   │   ├── DeepSeekV41/             # 33 files: the DeepSeek-V4.1 runtime (see Model Families)
-│   │   ├── Inkling2/               # 12 files: the Inkling 2 runtime (see Model Families)
+│   │   ├── Inkling2/               # 22 files: the Inkling 2 runtime (see Model Families)
 │   │   └── Subagents/              # 19 files: scheduler, run store, backends, inspector, approvals
-│   ├── DynaMoETests/               # 86 XCTest files: pure logic plus opt-in model-bound cases
+│   ├── DynaMoETests/               # 102 XCTest files: pure logic plus opt-in model-bound cases
 │   └── DynaMoEUITests/              # UI tests
 ├── GeneratedFFI/                   # Auto-generated Swift UniFFI bindings
 │   ├── dynamoe_core.swift           # High-level Swift wrapper around the Rust engine
@@ -614,7 +614,7 @@ A slash command cannot carry images: the composer refuses the send and keeps the
 
 Attachments live beside the conversation files in `~/Library/Application Support/DynaMoE/sessions/assets/<session>/`, never inside the session JSON (base64 there would rewrite megabytes on every streaming save). Deleting a conversation, auto-deletion, and the orphan pass all remove their images.
 
-For local weights, image input is a property of the checkpoint rather than a switch: a family whose snapshot ships an image tower (DeepSeek-V4.1-Flash-1017 today) takes pictures in the chat window and over the local inference server; every other local family and the Apple on-device model are text-only, so attaching an image to one is refused with a notice rather than dropped, and a historical image renders a metadata-only notice in the local prompt. The local inference server answers a non-text content part with `400` and `"code": "unsupported_content"` when the loaded checkpoint publishes no tower, instead of stripping it.
+For local weights, image input is a property of the checkpoint rather than a switch: a family whose snapshot ships an image tower (DeepSeek-V4.1-Flash-1017 and Inkling-2-Mini today) takes pictures in the chat window and over the local inference server; every other local family and the Apple on-device model are text-only, so attaching an image to one is refused with a notice rather than dropped, and a historical image renders a metadata-only notice in the local prompt. The local inference server answers a non-text content part with `400` and `"code": "unsupported_content"` when the loaded checkpoint publishes no tower, instead of stripping it.
 
 ### Troubleshooting
 
