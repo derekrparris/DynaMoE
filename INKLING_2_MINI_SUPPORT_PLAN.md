@@ -4244,7 +4244,7 @@ pre-existing:
 | Case (line) | Cause, traced |
 | --- | --- |
 | `DynaMoETests.testToolDiscoverLoadUnloadLifecycle` (1003, 1019) | asserts `grep_search` is core-loaded; 7642668 "streamline initial tools and tool use" (2026-09-12) removed it in favour of disclosure. `tools_load`'s `registration` flag also lives per-tool inside `result.tools[]` now (AgentHarness:2191), not at `result.registration` |
-| `DynaMoETests.testInterAgentMessagingAndListTool` (12420-12422) | `SendSubagentMessageTool` refuses a subagent from another conversation (`parentSessionId == AgentHarness.executingSessionId`, 1fa9862, 2026-11-19); the test spawns with no session context, so the tool answers "not found" and records nothing |
+| `DynaMoETests.testInterAgentMessagingAndListTool` (12561) | REPAIRED in slice 103. The cause recorded here was wrong: the session-scoping guard cannot fire (the case spawns with `parentSessionId: nil` and no TaskLocal session, so it compares nil to nil), and the case fails ALONE, so it was never order-dependent. The guard that fires is the terminal one: it spawns a legacy canned pipeline, which finishes in milliseconds, so `send_subagent_message` answers "has already finished". Production was right; the case now waits for terminal and asserts the refusal, and the missing live-run delivery half lives in `AgentRunIntegrationTests.testADirectiveReachesALiveRunAndIsRefusedOnceItHasFinished` |
 | `DynaMoETests.testTruncatedAndMalformedToolCallRecovery` (11312) | `hasTruncatedToolCall` (rewritten 51be468, 2026-09-22) short-circuits on `after.contains("</function>")`, so `<function=shell_run\n</function>` reads as NOT truncated. Either the rule or the assertion is wrong and this case is the only witness |
 | `DynaMoETests.testQwen38FlashNextForward` (1822) | "Output is all zeros!" -- a hand-built 48-layer diagnostic on the Qwen3.8-Flash-Next-FP8 snapshot. Model- and hardware-bound, outside this port |
 | `ModelDogfoodAndPrefixCacheTests.testAgentHarnessWebResearchPromptGuardrails` (13149-13154), `...TemporalGroundingAndVendorDomainValidation` (13234-13236), `...StructuredSectionsAndReleaseCyclePromptGuardrails` (13318-13322) | all three assert a `Web Research & Grounding Guidelines` block that was DELETED on 2026-09-09 (d69dc7d "harness updates") in favour of machine-readable payload fields (`ground_truth_notice`, `search_engine`, `sections`) |
@@ -4255,6 +4255,24 @@ pre-existing:
 
 None of the thirteen is reachable from this port's turn path, and none was caused by it: the
 Inkling suites are green in the same run, and each failure's cause is a commit outside `Inkling2/`.
+
+**Status of this table after slices 97 to 103.** Twelve of the thirteen are closed, two of those as opt-in cases
+that skip unless a live-network marker is present, and the table above is kept only as the record of what was traced
+on the day, so read these updates before trusting a row:
+
+- Slice 97 retired the `hasTruncatedToolCall` rule and its four assertions (the predicate had no production
+  caller), so `testTruncatedAndMalformedToolCallRecovery` is no longer in the table's red set.
+- Slice 98 gave the grounding rules one home and derived the assertions from it: the three
+  `AgentHarness*Grounding*` cases and `testAgentHarnessBuildSystemPromptIncludesDateTime` pass.
+- Slice 99 repaired a real scraper defect (a row pattern that deleted the row above it) and made the two live
+  web cases opt-in behind `/tmp/dynamoe_live_web`, so `testWebFetchStructuredSectionsAndAriaGridExtraction` is
+  green and the two headless-Chrome cases now SKIP by default rather than fail.
+- Slice 100 repaired `testPressReleaseNoiseStrippingAndGroundTruthNotices` (one notice predicate for both
+  payload shapes), slice 101 `testToolDiscoverLoadUnloadLifecycle` and the Gemma 4 formatter fixture, slice 102
+  `testWebFetchNoiseAndTemplateStripping` (a missing production rule), and slice 103
+  `testInterAgentMessagingAndListTool` (see the corrected row).
+- What is left is `testQwen38FlashNextForward` alone: model- and hardware-bound, outside this port. The broad
+  suite's only red is that case.
 
 **What this deliberately does not do.** It does not rewrite the thirteen tests. The route's
 `stale_is_safe` reading says seven of them are safe to rewrite (the redesign that removed the
@@ -5723,7 +5741,7 @@ sides instead of only demanding a deletion. With the rule disabled, ONLY
 to `\$[A-Za-z0-9_.]+`, which eats `$599` whole, ONLY `Must keep a real price that sits beside a template placeholder`
 failed (line 13381) and the strip assertion passed. The shipped rule then passes both.
 
-**Suite.** **Suite.** `/tmp/test102_broad.log`, `-O`, `test-without-building` against the same `/tmp/dd_inkling101` products:
+**Suite.** `/tmp/test102_broad.log`, `-O`, `test-without-building` against the same `/tmp/dd_inkling101` products:
 **3,086 started, 2,881 passed, 2 failed, 203 skipped**, 0 restarts, **4** assertion lines. The baseline is slice 101's
 own re-run (`/tmp/test101c_broad.log`), taken on the same tree with this slice's two-line change absent: 3,086 started,
 2,880 passed, 3 failed, 203 skipped. The started SETS are identical, 3,087 normalised lines each with a clean `diff`, so
@@ -5742,6 +5760,85 @@ rebuilt from scratch; every build here passed `SWIFT_OPTIMIZATION_LEVEL=-O` expl
 `test-without-building` against that tree.
 
 **Files.** `AgentHarness.swift` (+5, one rule), `DynaMoETests.swift` (+2, one fixture line and one assertion),
+`INKLING_2_MINI_SUPPORT_PLAN.md`.
+
+
+### Slice 103: A directive asserted against a channel that had already closed (Phase 9 item 3)
+
+**Route.** `interagent_mode_leak` **0.9101 @ 0.8876** against `plan_bookkeeping` 0.0735, `async_assertion_sweep` 0.0105,
+`scraper_cases_confirm` 0.0053 and `phase9_dogfood` 0.0005, with `is_a_real_defect` 0.9841 and `sweep_worth_now` 0.8619
+(the sweep is worth doing, but not this slice). Decisive, so it was taken without a survey first.
+`testInterAgentMessagingAndListTool` and `testQwen38FlashNextForward` were the only two reds left in the broad suite, and
+only the first is repairable here: the Qwen case is a model-bound all-zeros diagnostic outside this port.
+
+**The recorded cause was wrong, and one run showed it.** This plan has carried the case since slice 90 as an
+"order-dependent flake" whose cause was the session-scoping guard added in `1fa9862`. Run ALONE, in a fresh process, it
+fails in 0.021 s. That kills both state-dependent explanations at once. The session guard compares
+`subagent.parentSessionId` to `AgentHarness.executingSessionId`, and the case spawns with `parentSessionId: nil` while no
+TaskLocal session is bound, so the two are equal. The Plan Mode guard reads `AgentHarness.shared.activeMode`, which
+defaults to `.code` and which nothing in a one-test process can have changed. The only guard left is the terminal one:
+the case spawns a LEGACY canned pipeline ("Documentation Writer", one `file_read` tool, an empty temp directory), that
+pipeline runs its fixed sequence and finishes in milliseconds, and `SendSubagentMessageTool` then answers "has already
+finished; it cannot consume new directives". It is not order-dependent at all; it is deterministically red, and the plan's
+"passes alone" note had never been re-taken.
+
+**Which side was wrong.** Production, and it says why in its own comment: "A terminal run drains nothing: its channel is
+closed. Reporting a message delivered there was a promise the run could never keep, and the note was queued into an object
+nobody reads again." A finished run cannot read a note, so a refusal that records nothing is the honest answer. The case
+was asserting the promise against a channel that had already closed, and it could only ever have passed while the canned
+pipeline happened to still be in flight, which makes it exactly the "green for the wrong reason" shape this suite keeps
+finding. Re-routed with those facts: `is_a_real_defect` 0.9988 for "keep the guard", `fix_direction` `test_covers_both_arms`
+**0.9975 @ 0.9966** over queueing an unsent directive or always recording it, and `live_run_fixture`
+`parked_approval_run` **0.9964 @ 0.9946**.
+
+**Both halves were missing, not just one.** Nothing in the suite covered a SUCCESSFUL delivery either. The promise and the
+refusal are one rule seen from two sides, and only the refusal is observable through a canned pipeline, which is how the
+case came to assert the wrong side of it. So the slice repairs the case to assert what it can actually see, and adds the
+half that needs a run whose liveness a test controls.
+
+**What shipped (no production change).**
+
+- `DynaMoETests.swift:12561`, the repaired case. It now WAITS for the canned run to be terminal (a 10 s deadline polled
+  every 20 ms) instead of messaging whichever side of the race the scheduler picked, then asserts the refusal
+  (`has already finished`) and that `recordedMessages.count == 0`, with the reason spelled out: a terminal run must not
+  record a directive it cannot consume. The `list_subagents` half is unchanged, and a `clearCompleted()` defer keeps the
+  process-wide registry clean for later cases.
+- `AgentRunIntegrationTests.swift:561`, new
+  `testADirectiveReachesALiveRunAndIsRefusedOnceItHasFinished`, in a new "Steering a live run" section. It parks a
+  model-backed run on an approval card with the suite's existing `parkedWriteRun` fixture (`status == .waitingForApproval`,
+  which is non-terminal and deterministic), sends a directive through `SendSubagentMessageTool` under the run's own session,
+  and asserts `delivered` plus the recorded message; then cancels and releases the card, waits for terminal, and asserts the
+  second send is refused with the count unchanged. A run parked on a card is also the state in which a coordinator most
+  needs to steer it, so the fixture is the scenario rather than a convenience.
+
+**Both guards, each proven able to fail in one build apiece.** Probe A disabled the terminal guard (`if false,
+subagent.status.isTerminal`), which made a finished run accept a note: FOUR assertions failed, exactly the ones that
+assert it cannot, `DynaMoETests.swift:12607`/`:12611` and `AgentRunIntegrationTests.swift:607`/`:611`
+(`/tmp/test103_b.log`). Probe B refused a run parked on a card as well (`|| subagent.status == .waitingForApproval`), which
+is the live half's witness: THREE assertions failed, `AgentRunIntegrationTests.swift:584`/`:585`/`:586`, while the repaired
+`DynaMoETests` case stayed green because that change cannot reach it (`/tmp/test103_c.log`). Production was then restored
+byte for byte (`git diff` on `AgentHarness.swift` is empty) and the suites below are green on the shipped build.
+
+**Related suites.** With the shipped code, `AgentRunIntegrationTests`, `AgentSpawnPolicyTests`, `PlanModeTests` and the
+repaired `DynaMoETests` case together ran **86 started, 86 passed, 0 failed** (`/tmp/test103_d.log`), which is the
+messaging, subagent-lifecycle and mode-gating surface this rule sits in.
+
+**Suite.** `/tmp/test103_broad.log`, `-O`, `test-without-building` against the same `/tmp/dd_inkling101` products:
+**3,091 started, 2,887 passed, 1 failed, 203 skipped**, 0 restarts, **1** assertion line, which tiles exactly
+(2,887 + 1 + 203 = 3,091). The single red is `testQwen38FlashNextForward`, the model-bound all-zeros diagnostic the route
+put out of scope, so `testInterAgentMessagingAndListTool` is green in a full-suite run for the first time in this plan's
+record. **The headline is not directly comparable to the baseline**, and the reason is environmental rather than this
+slice: `DynaMoEUITests` ran this time (4 cases, all passed) while in both recorded baselines the UI runner never
+initialized ("Failed to initialize for UI testing: ... Timed out"), so like-for-like is `DynaMoETests` alone: **3,087
+started, 2,883 passed, 1 failed, 203 skipped** against slice 102's 3,086 / 2,881 / 2 / 203, which also tiles. The started
+SETS differ by exactly one line and it is this slice's: 3,088 normalised names against 3,087, with `comm` showing
+`AgentRunIntegrationTests testADirectiveReachesALiveRunAndIsRefusedOnceItHasFinished` added and NOTHING removed (both
+counts include the "Failing tests:" header, which the normaliser matches). The pass count rose by two, the new case plus
+the repaired one; the failure count fell by one, and the case that fell out is the repaired one. The wall clock is not
+comparable and is not quoted: the model-bound Inkling cases take 166 to 281 s each and their page-cache state varies
+between runs.
+
+**Files.** `DynaMoETests.swift` (+30/-4, the repaired case), `AgentRunIntegrationTests.swift` (+65, the new case),
 `INKLING_2_MINI_SUPPORT_PLAN.md`.
 
 

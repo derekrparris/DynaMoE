@@ -12562,6 +12562,7 @@ final class DynaMoETests: XCTestCase {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("SubagentMessageTest_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
+        defer { SubagentManager.shared.clearCompleted() }
 
         let subagent = SubagentManager.shared.spawn(
             role: "Documentation Writer",
@@ -12571,7 +12572,27 @@ final class DynaMoETests: XCTestCase {
             workingDirectory: tempDir
         )
 
-        // Send directive message to subagent
+        // A legacy canned pipeline has no channel to read later: it runs its
+        // fixed sequence and finishes. Wait for that instead of messaging
+        // whichever side of the race the scheduler happened to pick: the
+        // directive below is refused because the run is over, and that only
+        // means something if the run is known to be over.
+        var finished = false
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if subagent.status.isTerminal {
+                finished = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(finished, "the legacy pipeline must finish on its own (status: \(subagent.status))")
+
+        // A directive to a finished run is refused AND left unrecorded:
+        // reporting it "delivered" was a promise the run could never keep, and
+        // recording it would claim the run took it. The live half (a run that
+        // is still running and does accept a directive) is covered by
+        // AgentRunIntegrationTests, which can park a run on a card.
         let msgTool = SendSubagentMessageTool()
         let msgResult = try await msgTool.execute(
             arguments: [
@@ -12583,9 +12604,14 @@ final class DynaMoETests: XCTestCase {
         )
 
         XCTAssertFalse(msgResult.isCompleted)
-        XCTAssertTrue(msgResult.resultJSON.contains("delivered"))
-        XCTAssertEqual(subagent.recordedMessages.count, 1)
-        XCTAssertEqual(subagent.recordedMessages.first?.content, "Include Mermaid diagrams for component interactions")
+        XCTAssertTrue(
+            (msgResult.stderr ?? msgResult.resultJSON).contains("has already finished"),
+            msgResult.resultJSON
+        )
+        XCTAssertEqual(
+            subagent.recordedMessages.count, 0,
+            "a terminal run must not record a directive it cannot consume"
+        )
 
         // Test ListSubagentsTool
         let listTool = ListSubagentsTool()
