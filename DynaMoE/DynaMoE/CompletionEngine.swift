@@ -316,6 +316,114 @@ public final class CompletionEngine: @unchecked Sendable {
     private var shardFileOrigins: [UInt32: UInt64] = [:]
     private var activeLoadedModelPath: String?
     private var cachedPromptDialect: DeepSeekV41PromptDialect?
+    /// The role tensors a generic turn resolves by name, plus the legacy shape
+    /// probe beside them, resolved once per load.
+    ///
+    /// `launchTurn`'s generic branch finds the embedding weight and its scale and
+    /// bias, the final norm or hyper-connection mixer, and the LM head with its
+    /// companions by scanning `summary.tensors` with a predicate per role. That is
+    /// ~40 scans of ~1,200 tensor names and it measured **9.3 ms of a 13 to 24 ms
+    /// preparation window** on the published Nanbeige 4.3 Q8 checkpoint, in front
+    /// of every turn, for a list that cannot change while a checkpoint is loaded.
+    /// The tensors themselves are `TensorMetadata` values, so the answer does not
+    /// depend on the shard buffers at all; the launch still resolves those.
+    struct GenericRoleTensors {
+        /// The legacy 22-layer dense probe the hyperparameter fallbacks read. It
+        /// scans the tensor list three times, which is most of why this type exists.
+        let isNanbeigeShape: Bool
+        let embedWeight: TensorMetadata?
+        let embedScale: TensorMetadata?
+        let embedBias: TensorMetadata?
+        let finalHcNormWeight: TensorMetadata?
+        let finalHcDownWeight: TensorMetadata?
+        let finalHcUpWeight: TensorMetadata?
+        let normTensor: TensorMetadata?
+        /// The LM head, already fallen back to the embedding weight for a tied
+        /// checkpoint, so a caller has one tensor to bind rather than two to choose
+        /// between.
+        let lmHeadWeight: TensorMetadata?
+        let lmHeadScale: TensorMetadata?
+        let lmHeadBias: TensorMetadata?
+
+        static func resolve(summary: ModelSummary, config: ModelConfig?) -> GenericRoleTensors {
+            let isNanbeige = (config?.modelType?.lowercased().contains("nanbeige") == true) ||
+                             (config?.architectures?.contains(where: { $0.lowercased().contains("nanbeige") }) == true) ||
+                             (summary.layerCount == 22 && summary.maxExpertId == 0) ||
+                             (summary.tensors.contains(where: { $0.name.contains("dense_gate_up_proj") })) ||
+                             (summary.tensors.contains(where: { $0.name.hasPrefix("model.layers.0.mlp.gate_proj") }) && summary.layerCount == 22)
+
+            let isEmbedding: (TensorMetadata) -> Bool = { tensor in
+                !tensor.name.contains("visual") && !tensor.name.contains("mtp") &&
+                (tensor.name.contains("embed_tokens") || tensor.name.hasSuffix("embed.weight") ||
+                 tensor.name.hasSuffix("embedding.weight") || tensor.name.contains("wte") ||
+                 tensor.name.contains("word_embeddings") || tensor.category == "Embedding")
+            }
+            let embedWeight = summary.tensors.first(where: { tensor in
+                isEmbedding(tensor) &&
+                !tensor.name.contains("scale") && !tensor.name.contains("scales") &&
+                !tensor.name.contains("bias") && !tensor.name.contains("biases")
+            })
+            let embedScale = summary.tensors.first(where: { tensor in
+                isEmbedding(tensor) && (tensor.name.contains("scale") || tensor.name.contains("scales"))
+            })
+            let embedBias = summary.tensors.first(where: { tensor in
+                isEmbedding(tensor) && (tensor.name.contains("bias") || tensor.name.contains("biases"))
+            })
+
+            let finalHcNormWeight = summary.tensors.first(where: {
+                $0.name == "model.language_model.hyper_connection_mixer.hc_norm.weight" ||
+                $0.name == "language_model.hyper_connection_mixer.hc_norm.weight"
+            })
+            let finalHcDownWeight = summary.tensors.first(where: {
+                $0.name == "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight" ||
+                $0.name == "language_model.hyper_connection_mixer.input_mix_weight_down.weight"
+            })
+            let finalHcUpWeight = summary.tensors.first(where: {
+                $0.name == "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight" ||
+                $0.name == "language_model.hyper_connection_mixer.input_mix_weight_up.weight"
+            })
+            let normTensor = summary.tensors.first(where: {
+                $0.name == "model.language_model.norm.weight" ||
+                $0.name == "language_model.norm.weight" ||
+                $0.name == "model.norm.weight" ||
+                ($0.name.hasSuffix(".norm.weight") && !$0.name.contains("layers.") && !$0.name.contains("mixer"))
+            })
+
+            let lmHeadWeight = summary.tensors.first(where: {
+                ($0.name == "lm_head.weight" ||
+                 $0.name == "language_model.lm_head.weight" ||
+                 $0.name == "model.lm_head.weight" ||
+                 $0.name == "lm_head") &&
+                !$0.name.contains("scale") && !$0.name.contains("scales") &&
+                !$0.name.contains("bias") && !$0.name.contains("biases")
+            }) ?? embedWeight
+            // A tied checkpoint's head IS the embedding, so its companions are the
+            // embedding's. Kept here rather than at the call site because it is the
+            // same question the resolution above answered.
+            let lmHeadIsEmbedding = (lmHeadWeight != nil && lmHeadWeight == embedWeight)
+            let lmHeadScale = summary.tensors.first(where: {
+                $0.name.contains("lm_head") && ($0.name.contains("scale") || $0.name.contains("scales"))
+            }) ?? (lmHeadIsEmbedding ? embedScale : nil)
+            let lmHeadBias = summary.tensors.first(where: {
+                $0.name.contains("lm_head") && ($0.name.contains("bias") || $0.name.contains("biases"))
+            }) ?? (lmHeadIsEmbedding ? embedBias : nil)
+
+            return GenericRoleTensors(
+                isNanbeigeShape: isNanbeige,
+                embedWeight: embedWeight,
+                embedScale: embedScale,
+                embedBias: embedBias,
+                finalHcNormWeight: finalHcNormWeight,
+                finalHcDownWeight: finalHcDownWeight,
+                finalHcUpWeight: finalHcUpWeight,
+                normTensor: normTensor,
+                lmHeadWeight: lmHeadWeight,
+                lmHeadScale: lmHeadScale,
+                lmHeadBias: lmHeadBias
+            )
+        }
+    }
+
     /// The loaded checkpoint's per-layer descriptors, built once per load.
     ///
     /// `InferenceEngine.buildCachedLayers` is a pure function of the summary and
@@ -327,6 +435,9 @@ public final class CompletionEngine: @unchecked Sendable {
     /// about it can change while a checkpoint is loaded, so `configure` builds it
     /// once and `layerDescriptors()` serves it.
     private var cachedLayerDescriptors: [EngineCachedLayer]?
+    /// The role tensors a generic turn resolves by name, built once per load with
+    /// the descriptors above.
+    private var cachedGenericRoleTensors: GenericRoleTensors?
     /// The DeepSeek-V4.1 runtime, kept across turns.
     ///
     /// Building it is load work, not turn work: it indexes 96k tensors, opens the
@@ -2402,55 +2513,28 @@ public final class CompletionEngine: @unchecked Sendable {
         let jetSpecBranchingFactor = (userDefaults.object(forKey: "dynamoe_jetspec_branching") == nil) ? 2 : userDefaults.integer(forKey: "dynamoe_jetspec_branching")
         let jetSpecMaxExpertCap = (userDefaults.object(forKey: "dynamoe_jetspec_expert_cap") == nil) ? 8 : userDefaults.integer(forKey: "dynamoe_jetspec_expert_cap")
 
-        // Legacy family probe (hyperparameter fallbacks below consume it).
-        let isNanbeige = (modelConfig?.modelType?.lowercased().contains("nanbeige") == true) ||
-                         (modelConfig?.architectures?.contains(where: { $0.lowercased().contains("nanbeige") }) == true) ||
-                         (summary.layerCount == 22 && summary.maxExpertId == 0) ||
-                         (summary.tensors.contains(where: { $0.name.contains("dense_gate_up_proj") })) ||
-                         (summary.tensors.contains(where: { $0.name.hasPrefix("model.layers.0.mlp.gate_proj") }) && summary.layerCount == 22)
-
-        // Find Embedding Weight & Affine Scales/Biases
-        guard let embedWeight = summary.tensors.first(where: {
-            !$0.name.contains("visual") && !$0.name.contains("mtp") &&
-            ($0.name.contains("embed_tokens") || $0.name.hasSuffix("embed.weight") || $0.name.hasSuffix("embedding.weight") || $0.name.contains("wte") || $0.name.contains("word_embeddings") || $0.category == "Embedding") &&
-            !$0.name.contains("scale") && !$0.name.contains("scales") &&
-            !$0.name.contains("bias") && !$0.name.contains("biases")
-        }), let embedShardBuffer = shardBuffers[embedWeight.shardIndex] else {
+        // The role tensors this branch resolves by name, and the legacy family
+        // probe beside them, all come from the loaded checkpoint and cost 9.3 ms of
+        // per-turn predicate scans to find again. `configure` resolves them once;
+        // see `GenericRoleTensors`.
+        guard let roles = genericRoleTensors() else {
             let err = "❌ Embedding weight tensor not found."
             throw CompletionLaunchError.engineNotReady(err)
         }
+        let isNanbeige = roles.isNanbeigeShape
 
-        let embedScale = summary.tensors.first(where: {
-            !$0.name.contains("visual") && !$0.name.contains("mtp") &&
-            ($0.name.contains("embed_tokens") || $0.name.hasSuffix("embed.weight") || $0.name.hasSuffix("embedding.weight") || $0.name.contains("wte") || $0.name.contains("word_embeddings") || $0.category == "Embedding") &&
-            ($0.name.contains("scale") || $0.name.contains("scales"))
-        })
-        let embedBias = summary.tensors.first(where: {
-            !$0.name.contains("visual") && !$0.name.contains("mtp") &&
-            ($0.name.contains("embed_tokens") || $0.name.hasSuffix("embed.weight") || $0.name.hasSuffix("embedding.weight") || $0.name.contains("wte") || $0.name.contains("word_embeddings") || $0.category == "Embedding") &&
-            ($0.name.contains("bias") || $0.name.contains("biases"))
-        })
+        guard let embedWeight = roles.embedWeight,
+              let embedShardBuffer = shardBuffers[embedWeight.shardIndex] else {
+            let err = "❌ Embedding weight tensor not found."
+            throw CompletionLaunchError.engineNotReady(err)
+        }
+        let embedScale = roles.embedScale
+        let embedBias = roles.embedBias
 
-        // Find Final RMSNorm or Hyper-Connection Mixer
-        let finalHcNormWeight = summary.tensors.first(where: {
-            $0.name == "model.language_model.hyper_connection_mixer.hc_norm.weight" ||
-            $0.name == "language_model.hyper_connection_mixer.hc_norm.weight"
-        })
-        let finalHcDownWeight = summary.tensors.first(where: {
-            $0.name == "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight" ||
-            $0.name == "language_model.hyper_connection_mixer.input_mix_weight_down.weight"
-        })
-        let finalHcUpWeight = summary.tensors.first(where: {
-            $0.name == "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight" ||
-            $0.name == "language_model.hyper_connection_mixer.input_mix_weight_up.weight"
-        })
-
-        let normTensor = summary.tensors.first(where: {
-            $0.name == "model.language_model.norm.weight" ||
-            $0.name == "language_model.norm.weight" ||
-            $0.name == "model.norm.weight" ||
-            ($0.name.hasSuffix(".norm.weight") && !$0.name.contains("layers.") && !$0.name.contains("mixer"))
-        })
+        let finalHcNormWeight = roles.finalHcNormWeight
+        let finalHcDownWeight = roles.finalHcDownWeight
+        let finalHcUpWeight = roles.finalHcUpWeight
+        let normTensor = roles.normTensor
 
         let hasFinalHc = (finalHcNormWeight != nil && finalHcDownWeight != nil && finalHcUpWeight != nil)
         guard hasFinalHc || (normTensor != nil && shardBuffers[normTensor!.shardIndex] != nil) else {
@@ -2459,28 +2543,13 @@ public final class CompletionEngine: @unchecked Sendable {
         }
         let normShardBuffer = normTensor != nil ? shardBuffers[normTensor!.shardIndex] : nil
 
-        // Find LM Head Weight & Affine Scales/Biases
-        let lmHeadTensorCandidate = summary.tensors.first(where: {
-            ($0.name == "lm_head.weight" ||
-             $0.name == "language_model.lm_head.weight" ||
-             $0.name == "model.lm_head.weight" ||
-             $0.name == "lm_head") &&
-            !$0.name.contains("scale") && !$0.name.contains("scales") &&
-            !$0.name.contains("bias") && !$0.name.contains("biases")
-        }) ?? embedWeight
-
-        guard let lmHeadShardBuffer = shardBuffers[lmHeadTensorCandidate.shardIndex] else {
+        guard let lmHeadTensor = roles.lmHeadWeight,
+              let lmHeadShardBuffer = shardBuffers[lmHeadTensor.shardIndex] else {
             let err = "❌ LM Head weight not found."
             throw CompletionLaunchError.engineNotReady(err)
         }
-        let lmHeadTensor = lmHeadTensorCandidate
-
-        let lmHeadScale = summary.tensors.first(where: {
-            $0.name.contains("lm_head") && ($0.name.contains("scale") || $0.name.contains("scales"))
-        }) ?? (lmHeadTensor == embedWeight ? embedScale : nil)
-        let lmHeadBias = summary.tensors.first(where: {
-            $0.name.contains("lm_head") && ($0.name.contains("bias") || $0.name.contains("biases"))
-        }) ?? (lmHeadTensor == embedWeight ? embedBias : nil)
+        let lmHeadScale = roles.lmHeadScale
+        let lmHeadBias = roles.lmHeadBias
 
         // Compile Pipelines with correct kernel names
         guard let embedBF16Function = defaultLibrary.makeFunction(name: "lookup_embeddings_bf16"),
@@ -13155,6 +13224,9 @@ if layer.attnGateProjTensor != nil,
         let descriptors = summary.map {
             InferenceEngine.shared.buildCachedLayers(summary: $0, config: modelConfig)
         }
+        let roles = summary.map {
+            GenericRoleTensors.resolve(summary: $0, config: modelConfig)
+        }
         stateLock.lock()
         self.summary = summary
         self.modelConfig = modelConfig
@@ -13165,6 +13237,7 @@ if layer.attnGateProjTensor != nil,
         self.cachedPromptDialect = nil
         // A new checkpoint (or an unload) has different layers, or none.
         self.cachedLayerDescriptors = descriptors
+        self.cachedGenericRoleTensors = roles
         // A model switch retires the DeepSeek runtime with the checkpoint it was
         // built for; its mapped shards and open tables must not outlive the load.
         // The encoded image spans go with it: their keys carry the old snapshot's
@@ -13202,6 +13275,23 @@ if layer.attnGateProjTensor != nil,
         let built = InferenceEngine.shared.buildCachedLayers(summary: summary, config: modelConfig)
         stateLock.lock()
         cachedLayerDescriptors = built
+        stateLock.unlock()
+        return built
+    }
+
+    /// The role tensors a generic turn binds, from the cache `configure` fills.
+    ///
+    /// Falls back to resolving them when the cache is empty, which is the same
+    /// contract `layerDescriptors()` keeps.
+    func genericRoleTensors() -> GenericRoleTensors? {
+        stateLock.lock()
+        let cached = cachedGenericRoleTensors
+        stateLock.unlock()
+        if let cached { return cached }
+        guard let summary else { return nil }
+        let built = GenericRoleTensors.resolve(summary: summary, config: modelConfig)
+        stateLock.lock()
+        cachedGenericRoleTensors = built
         stateLock.unlock()
         return built
     }

@@ -136,8 +136,8 @@ and it is reference-bound plus this document's own layout.
 **Corrected by slice 109:** slice 108 attributed 102 ms of the generic branch's 106-111 ms preparation
 window to the Metal pipeline states it re-creates every turn. Re-probed with seven brackets, the
 pipelines are **2.9 ms**, and **89.6 ms was one `buildCachedLayers` call** rebuilding the loaded
-checkpoint's layer descriptors in front of every turn; `configure` builds that list once now and the
-window is **13 to 24 ms**.
+checkpoint's layer descriptors in front of every turn; `configure` builds that list once now, slice 110
+cached the ~40 role-tensor scans beside it, and the window is **4 to 12 ms** (from 106 to 111).
 
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
@@ -6291,6 +6291,48 @@ window is under 60 ms, printing 16.8 and 12.9), `EngineTurnSlotTests` 16 green b
 answer (`The capital of France is **Paris**.`), i.e. **21 executed, 0 failures**. Built at `-O` into
 `/tmp/dd_inkling109` and run with `test-without-building`. `Tools/plan_lint.py` reports 0 findings.
 
+### Slice 110: The window's next-largest item was the same mistake, in the tensor list
+
+**What it is.** Routed as `tensor_lookup_cache` 0.9855 at 0.9819 against `cache_reset`, `plan_layout`,
+`reference_bound` and `stop`, with "is a further 4 to 9 ms off a 13 to 24 ms main-actor window worth a
+slice of its own" answered 0.9706. Slice 109 left the generic branch's preparation window at 13 to
+24 ms and named ~9.3 ms of it as the next item: the ~40 `summary.tensors.first(where:)` scans at the
+top of the branch.
+
+**What they are for.** The embedding weight, its scale and its bias; the final norm or the
+hyper-connection mixer trio; the LM head, its companions, and the tied-checkpoint fallback to the
+embedding's; and one legacy shape probe that scans the tensor list three more times. Every one is a
+predicate over ~1,200 tensor names, and every answer is a `TensorMetadata` value that cannot change
+while a checkpoint is loaded.
+
+**The fix.** `CompletionEngine.GenericRoleTensors` resolves them once, in `configure`, beside the layer
+descriptors, and `genericRoleTensors()` serves the result with the same build fallback
+`layerDescriptors()` keeps. The launch still resolves its SHARD BUFFERS on the spot, because those are
+the per-load bindings rather than the metadata.
+
+**The number.** A fresh resolution is **9.0 to 9.1 ms** on the published checkpoint and the cached read
+is under a microsecond, which the case that pins the ratio prints (`scan 9.02 ms, cached 0.000 ms`). The
+window goes from **13 to 24 ms to 4 to 12 ms**: the pinned case's two turns print 7.2 and 4.0 ms where
+slice 109 measured 16.8 and 12.9, and the slice-108 witness case prints 12 ms because its launch is the
+first of its process and therefore the one that pays `KVCacheManager.shared.reset`'s 7.3 ms -- the
+manager reuses buffers of the same shape, so later launches pay nothing for it.
+
+**What is left, and why it is not the next slice.** The window is now the branch's fixed cost: the 272
+pipeline states 2.9 ms, `MTLCreateSystemDefaultDevice` plus queue plus library 0.5 ms, the 32 scratch
+buffer allocations 0.2 ms, the role tensors and the descriptors under 0.1 ms, and the KV reset 7.3 ms on
+a process's first launch only. Against the 106 to 111 ms this started at, that is **about 10x to 25x**.
+The pipeline cache stays measured-and-not-built at under a third of what remains; nothing left in the
+window is worth a slice without a new reason.
+
+**Verification.** `GenericPreparationWindowTests` 6 cases green: `testTheRoleTensorsATurnBindsAreTheOnesAFreshScanFinds`
+compares the cached resolution against a fresh scan by tensor name, shard index and offset, pins that a
+52-layer checkpoint is NOT the 22-layer legacy shape the hyperparameter fallbacks read, and pins that an
+unload forgets the roles; `testTheRoleTensorsAreServedFromTheCache` asserts the cached read is more than
+10x faster than the scan. `EngineTurnSlotTests` 16 green beside them and
+`Nanbeige43PublishedTurnTests.testAPublishedNanbeige43PromptCompletesATurn` green with the published
+answer (`The capital of France is **Paris**.`), i.e. **23 executed, 0 failures**. Built at `-O` into
+`/tmp/dd_inkling109` and run with `test-without-building`. `Tools/plan_lint.py` reports 0 findings.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -6522,9 +6564,10 @@ What is actually next, now that slices 106 and 107 have closed the two items tha
   preparation window at 106-111 ms and attributed 102 ms of it to the 272 Metal function and pipeline
   states re-created every turn. Slice 109 re-probed with seven brackets: the pipelines are 2.9 ms and
   **89.6 ms was one `buildCachedLayers` call** rebuilding the checkpoint's layer descriptors per turn,
-  which `configure` now builds once. The window is 13 to 24 ms. What is left inside it is ~9 ms of
-  tensor lookups and ~7 ms of `KVCacheManager.shared.reset`, both named and neither yet measured for its
-  own win.
+  which `configure` now builds once, and slice 110 cached the ~40 role-tensor scans the same way. The
+  window is **4 to 12 ms**, from 106 to 111. What is left inside it is the 2.9 ms of pipeline states
+  (measured, not built), 0.5 ms of device setup and 7.3 ms of `KVCacheManager.shared.reset` on a
+  process's first launch only.
 - **Open and NOT reference-bound:** this document's own layout, where 37 historical slice records for
   Phases 6, 7 and 9 sit under Phase 6's heading (slice 106 named it and deliberately did not move it).
   The generic branch's preparation window, which used to be named here as the one branch never
