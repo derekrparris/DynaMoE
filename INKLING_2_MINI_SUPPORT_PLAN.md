@@ -6195,6 +6195,49 @@ identifiers, 57 paths, 29 scripts, 39 headings, 68 global records, 2 phase-local
 keeps the newly added prose honest about paths and numbering. No Swift, no kernel and no test changed, so
 no suite was run: this slice adds no production behaviour to verify.
 
+### Slice 108: The branch every other family takes was the one with no witness, and its window is 100 ms of Metal setup
+
+**What it is.** Routed as `generic_preparation_window` 0.9817 at 0.9756 confidence, with "is an
+unsampled preparation window in the generic branch a real gap rather than a covered path" answered
+0.9392, and "load Nanbeige through its existing Q8 repack" 0.9706. Slices 92, 103 and 105 witnessed
+the preparation window in the Inkling 2 Mini and DeepSeek V4.1 branches: the stretch where
+`launchTurn` holds the single-flight slot claim and no task exists yet, which is precisely the reading
+a model swap has to tell apart from an idle engine. The GENERIC branch had no hook at all -- four call
+sites existed and all four belonged to those two branches -- and it is the branch every family that is
+neither of them takes: Nanbeige 4.3, Ling, Gemma, Spark, any plain dense transformer.
+
+**The witness.** Two hooks now bound that window (`CompletionEngine.swift:2361` fires `.preparing`
+right after the branch releases `stateLock`, `:12807` fires `.registering` immediately before the task
+is registered), and `GenericPreparationWindowTests` launches a real Nanbeige 4.3 turn through
+`launchTurn` and asks a model load's three exact questions at both ends: `isActive` true,
+`hasRegisteredTurnForTesting` false, `reserveTurnSlot()` refused. A second case pins that a launch
+refused for the slot leaves the branch launchable. Both run by default when the checkpoint is present
+(it is: a 34.86 GB Q8 dense repack, one segment, 1,199 tensors) and cost 2 to 10 s. The load and the
+identity assertions moved into `Nanbeige43TestSupport.swift` so the two suites cannot drift apart, the
+same consolidation slice 96 established.
+
+**The number, and what it is made of.** The window is **106 to 111 ms on a warm machine and 454 ms on
+the first launch of a cold process**, i.e. 2 to 9% of a generic turn that no task-only wait can see.
+Five temporary print sites (removed before the commit) decomposed the warm case: **102 ms of it, 94%,
+is the branch's Metal setup** -- 272 `defaultLibrary.makeFunction(name:)` and
+`makeComputePipelineState` statement sites, re-created on EVERY turn for kernels the previous turn
+already built. The KV budget arithmetic plus `KVCacheManager.shared.reset` is 6 to 7 ms (the chat
+floor is 2,048 rows, so that is roughly 435 MB of FP16 buffers), and
+`GrammarConstrainedSampler.beginGeneration` and the task's own creation are each under a millisecond.
+`launchTurn` is main-actor, so those 102 ms are a main-thread stall per turn, paid before the turn
+starts.
+
+**What this slice does NOT do.** It does not cache the pipelines. That is the fix the decomposition
+points at and it is its own slice: 272 call sites keyed on device and function name, with an
+invalidation story for `configure`, parity for every kernel a cached pipeline would serve, and an
+in-situ win measured the way every other optimization here is. Recording the measurement is the
+prerequisite for that, not a substitute for it.
+
+**Verification.** `GenericPreparationWindowTests` 2 cases green (9.585 s in the first cold process,
+2.0 to 3.9 s warm), `EngineTurnSlotTests` 16 cases green beside them, and the two existing branch
+suites are untouched by a hook that stays nil unless a case sets it. Built at `-O` into a fresh
+derived-data path and run with `test-without-building`.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -6422,10 +6465,14 @@ What is actually next, now that slices 106 and 107 have closed the two items tha
   stage-by-stage tower comparison, and the runs that write the logit dumps. All four need a torch
   environment and the Transformers source this machine no longer carries. `Tools/inkling2_logits_ref.py`
   passes its torch-free `--selftest`, and that is exactly as far as it goes without the reference.
+- **Open, measured and NOT built:** the generic branch re-creates 272 Metal function and pipeline
+  states on every turn, which is 102 ms of the 106-111 ms preparation window slice 108 measured. Caching
+  them is the fix, and it is a slice of its own because 272 call sites need a key, an invalidation story
+  and parity for every kernel a cached pipeline serves.
 - **Open and NOT reference-bound:** this document's own layout, where 37 historical slice records for
-  Phases 6, 7 and 9 sit under Phase 6's heading (slice 106 named it and deliberately did not move it),
-  and the preparation window of the families that are neither Inkling nor DeepSeek, which is the one
-  branch of the shared turn path slice 105 recorded as never sampled.
+  Phases 6, 7 and 9 sit under Phase 6's heading (slice 106 named it and deliberately did not move it).
+  The generic branch's preparation window, which used to be named here as the one branch never
+  sampled, is witnessed as of slice 108.
 
 ## 10. Primary references used for this analysis
 
