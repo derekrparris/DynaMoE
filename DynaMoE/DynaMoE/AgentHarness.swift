@@ -6150,6 +6150,42 @@ public final class AgentHarness {
         return prompt
     }
 
+    /// The line every tool-response dialect puts in front of a result that came
+    /// from a verified official vendor domain.
+    ///
+    /// One literal, because four dialects render it: a family that drifted would
+    /// give the model a different instruction depending on which model happened to
+    /// be loaded, and that is not a per-family decision.
+    nonisolated public static let groundTruthSystemNotice = "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]"
+
+    /// The notice a result JSON earns, or nil.
+    ///
+    /// The two research tools mark the same fact in two shapes, because they
+    /// describe two different things: `web_search` marks each ENTRY
+    /// (`result.results[].is_official_domain`) since one query returns many hosts,
+    /// and `web_fetch` marks the WHOLE result (`result.is_official_domain`) since
+    /// one fetch is one page from one host. Reading only the search shape meant a
+    /// fetch of a vendor's own newsroom, which is exactly the case the notice
+    /// exists for, never got it: the payload still carried `ground_truth_notice`
+    /// and the system prompt still steered on it, but the strongest line the app
+    /// says about authentic content was withheld from the content itself. Both
+    /// shapes are answered here so one tool cannot be the half that is forgotten.
+    ///
+    /// A malformed or already-rendered payload answers nil rather than guessing.
+    nonisolated public static func groundTruthNotice(for resultJSON: String) -> String? {
+        guard let data = resultJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = obj["result"] as? [String: Any] else { return nil }
+        if let results = result["results"] as? [[String: Any]],
+           results.contains(where: { ($0["is_official_domain"] as? Bool) == true }) {
+            return groundTruthSystemNotice
+        }
+        if (result["is_official_domain"] as? Bool) == true {
+            return groundTruthSystemNotice
+        }
+        return nil
+    }
+
     /// The ChatML tool-response turn: one `<|im_start|>user` turn wrapping each
     /// result in `<tool_response>`, then the next assistant turn.
     ///
@@ -6167,12 +6203,8 @@ public final class AgentHarness {
     ) -> String {
         var turn = "<|im_start|>user\n"
         for r in responses {
-            if let data = r.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let result = json["result"] as? [String: Any],
-               let results = result["results"] as? [[String: Any]],
-               results.contains(where: { $0["is_official_domain"] as? Bool == true }) {
-                turn += "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]\n"
+            if let notice = Self.groundTruthNotice(for: r) {
+                turn += notice + "\n"
             }
             if let registration = Self.toolRegistrationNotice(for: r) {
                 turn += registration + "\n"
@@ -6199,12 +6231,8 @@ public final class AgentHarness {
     public func formatLingToolResponseTurn(responses: [String], thinkingEnabled: Bool = true, includeAssistantPrefix: Bool = true) -> String {
         var turn = "<role>OBSERVATION</role>\n"
         for r in responses {
-            if let data = r.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let result = json["result"] as? [String: Any],
-               let results = result["results"] as? [[String: Any]],
-               results.contains(where: { $0["is_official_domain"] as? Bool == true }) {
-                turn += "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]\n"
+            if let notice = Self.groundTruthNotice(for: r) {
+                turn += notice + "\n"
             }
             if let registration = Self.toolRegistrationNotice(for: r) {
                 turn += registration + "\n"
@@ -6219,6 +6247,13 @@ public final class AgentHarness {
     }
 
     /// Spark 2.5 (DeepSeek-style) tool response turn: <｜start▁of▁sentence｜><|Tool|> <tool_response>{result}</tool_response> per result, ending with <｜end▁of▁sentence｜>
+    ///
+    /// Deliberately does NOT inject `groundTruthSystemNotice`. This dialect never
+    /// did, and adding a line to a live family's prompt is a prompt change rather
+    /// than the fixture repair this slice set out to make, so it is recorded in the
+    /// support plan as an open item instead of riding along with it. What Spark
+    /// still receives is the family-independent `[guardrail]` notice that
+    /// `applyWebSearchLoopGuard` writes into the search payload.
     public func formatSparkToolResponseTurn(responses: [String], includeAssistantPrefix: Bool = false, thinkingEnabled: Bool = true) -> String {
         var turn = "<｜start▁of▁sentence｜><|Tool|>"
         for r in responses {
@@ -6255,12 +6290,8 @@ public final class AgentHarness {
         var turn = ""
         let dialect = promptDialect
         for r in responses {
-            if let data = r.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let result = json["result"] as? [String: Any],
-               let results = result["results"] as? [[String: Any]],
-               results.contains(where: { $0["is_official_domain"] as? Bool == true }) {
-                turn += "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]\n"
+            if let notice = Self.groundTruthNotice(for: r) {
+                turn += notice + "\n"
             }
             if let registration = Self.toolRegistrationNotice(for: r) {
                 turn += dialect.escaped(registration) + "\n"
@@ -6288,12 +6319,8 @@ public final class AgentHarness {
     public func formatGemmaToolResponseTurn(responses: [String], toolNames: [String]? = nil, thinkingEnabled: Bool = true) -> String {
         var turn = ""
         for (index, r) in responses.enumerated() {
-            if let data = r.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let result = json["result"] as? [String: Any],
-               let results = result["results"] as? [[String: Any]],
-               results.contains(where: { $0["is_official_domain"] as? Bool == true }) {
-                turn += "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]\n"
+            if let notice = Self.groundTruthNotice(for: r) {
+                turn += notice + "\n"
             }
             if let registration = Self.toolRegistrationNotice(for: r) {
                 turn += Self.sanitizeGemmaToolResponseText(registration) + "\n"
@@ -7804,10 +7831,10 @@ public final class AgentHarness {
     /// True when the `web_search` result JSON contains at least one official vendor / .gov / .edu
     /// domain, i.e. authentic ground truth that means further searching is pointless.
     private func hasOfficialGroundTruth(in resultJSON: String) -> Bool {
-        guard let obj = try? JSONSerialization.jsonObject(with: Data(resultJSON.utf8)) as? [String: Any],
-              let result = obj["result"] as? [String: Any],
-              let results = result["results"] as? [[String: Any]] else { return false }
-        return results.contains { ($0["is_official_domain"] as? Bool) == true }
+        // One predicate for the fact, so the notice a turn carries and the
+        // guardrail that stops the model re-searching cannot disagree about
+        // whether the app already has ground truth.
+        Self.groundTruthNotice(for: resultJSON) != nil
     }
 
     // MARK: - Helpers & Utilities
