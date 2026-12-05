@@ -157,7 +157,18 @@ What it supports, and what it costs:
   bytes here - a directory-keyed check would have refused the one `main` names.
 * **KV in FP32 or INT8**, chosen in Settings per turn. INT8 is one signed byte plus an FP16 scale per KV head and token, read directly by the device attention - and it is the *cheaper* form at depth, not the cheaper-but-slower one: on a 32,768-position walk INT8 runs **1763 s (56.6 ms per position) against FP32's 1832 s (59.8-60.2)**, at a quarter of the KV bytes, with the same greedy token. Both forms batch their prefill.
 
-Still open, named rather than implied: **DSpark** (the checkpoint's draft head) is not wired: Phase 8's gate requires widths 2-8 measured against ordinary decode before any of it ships, and nothing has been measured for this family; the NVFP4 and MXFP8 **activation quantizers** are the two numerical rules the family's conformance ledger still marks unverified, and the load log now names them (it previously claimed to and did not); and the FP32 reference comparison has one unexplained early-position step, where positions 0-3 agree about 30x better than every row after them - a fidelity item that does not change the answer.
+Closed by decision: **DSpark** (the checkpoint's draft head) is not wired and will not be. Phase 8's gate
+requires widths 2-8 to beat ordinary decode after every cost, and the deciding numbers come from the
+sibling DeepSeek port that did build its drafter: 31% of its drafts accepted against a bar of about 47%,
+and a narrow verify that costs 0.83-0.89x a walk per position. Nothing was measured for this family, and
+a decoded position here settles at 22.6-25.2 ms, which is the faster side of that ledger.
+
+Still open, named rather than implied, and both reference-bound (they need the reference environment this
+machine no longer has): the NVFP4 and MXFP8 **activation quantizers** are the two numerical rules the
+family's conformance ledger still marks unverified, and the load log now names them (it previously
+claimed to and did not); and the FP32 reference comparison has one unexplained early-position step,
+where positions 0-3 agree about 30x better than every row after them - a fidelity item that does not
+change the answer.
 
 ---
 
