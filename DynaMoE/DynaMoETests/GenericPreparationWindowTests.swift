@@ -248,4 +248,123 @@ final class GenericPreparationWindowTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(generated.count, 1, "the engine must still be able to run a turn")
         XCTAssertFalse(engine.isActive)
     }
+    /// A structural fingerprint of a descriptor list.
+    ///
+    /// `EngineCachedLayer` carries forty optional tensor references and is not
+    /// `Equatable`, so a cached list and a freshly built one are compared through
+    /// the fields that decide what a turn dispatches: the layer's index, its
+    /// attention and MLP kinds, its slots, and the names and offsets of the
+    /// projections it resolves.
+    private func fingerprint(_ layers: [EngineCachedLayer]) -> [String] {
+        layers.map { layer in
+            [
+                "\(layer.layerIndex)",
+                "\(layer.attentionType)",
+                "\(layer.mlpType)",
+                "\(layer.fullAttnIndex)",
+                "\(layer.linAttnIndex)",
+                layer.norm1Tensor?.name ?? "-",
+                layer.norm2Tensor?.name ?? "-",
+                layer.denseGateWeight?.name ?? "-",
+                layer.denseUpWeight?.name ?? "-",
+                layer.denseDownWeight?.name ?? "-",
+                layer.qProjTensor?.name ?? "-",
+                layer.oProjTensor?.name ?? "-",
+                layer.routerTensor?.name ?? "-",
+                "\(layer.qProjTensor?.offsetStart ?? 0)"
+            ].joined(separator: "|")
+        }
+    }
+
+    // MARK: - The cached layer list
+
+    /// The list a turn uses is the one a fresh build produces.
+    ///
+    /// `configure` builds the descriptors once and `layerDescriptors()` serves
+    /// them. A cache keyed on the wrong thing, or one that outlived the checkpoint
+    /// it was built for, would hand the launch a different set of layers than the
+    /// builder does -- and every downstream symptom of that is silent, because the
+    /// projections it resolves are still real tensor names.
+    func testTheDescriptorsATurnUsesAreTheOnesAFreshBuildProduces() throws {
+        let directory = try nanbeige43SnapshotDirectory()
+        let loaded = try nanbeige43ConfigureAppOrderEngine(directory: directory)
+        let engine = CompletionEngine.shared
+
+        let served = engine.layerDescriptors()
+        let fresh = InferenceEngine.shared.buildCachedLayers(
+            summary: loaded.summary, config: loaded.modelConfig
+        )
+        XCTAssertFalse(served.isEmpty, "the loaded checkpoint describes at least one layer")
+        XCTAssertEqual(served.count, fresh.count, "one descriptor per layer, cached or built")
+        XCTAssertEqual(
+            fingerprint(served), fingerprint(fresh),
+            "the cached list must be the list the builder produces"
+        )
+        XCTAssertEqual(
+            fingerprint(engine.layerDescriptors()), fingerprint(served),
+            "a second read is answered by the cache, not by a rebuild"
+        )
+
+        // An unload has no layers to describe: the cache goes with the checkpoint.
+        nanbeige43UnconfigureAppOrderEngine()
+        _ = loaded.engine
+        XCTAssertTrue(
+            engine.layerDescriptors().isEmpty,
+            "a retired checkpoint must not keep answering with its own layers"
+        )
+    }
+
+    /// The window no longer rebuilds the descriptor list.
+    ///
+    /// Before the cache this called `buildCachedLayers` once per launch: 89.6 ms of
+    /// `launchTurn`'s synchronous prefix on the published checkpoint, 79% of the
+    /// whole window, on the main actor. Both turns here launch AFTER `configure`
+    /// built the list, so both are cheap; the bound is four times the 12-24 ms the
+    /// window measures, so it fails on a rebuild and not on a slow machine.
+    func testThePreparationWindowDoesNotRebuildTheDescriptorList() async throws {
+        let directory = try nanbeige43SnapshotDirectory()
+        let loaded = try nanbeige43ConfigureAppOrderEngine(directory: directory)
+        defer {
+            nanbeige43UnconfigureAppOrderEngine()
+            _ = loaded.engine
+        }
+        let restoreJetSpec = pinJetSpecOff()
+        defer { restoreJetSpec() }
+
+        let engine = CompletionEngine.shared
+        let request = try makeRequest(tokenizer: loaded.tokenizer, modelConfig: loaded.modelConfig)
+
+        var marks: [CompletionEngine.PreparationMomentForTesting] = []
+        var stamps: [Double] = []
+        let started = Date()
+        CompletionEngine.preparationHookForTesting = { moment in
+            marks.append(moment)
+            stamps.append(Date().timeIntervalSince(started))
+        }
+        defer { CompletionEngine.preparationHookForTesting = nil }
+
+        var windows: [Double] = []
+        for _ in 0..<2 {
+            let before = marks.count
+            let generated = await run(try engine.launchTurn(request))
+            XCTAssertGreaterThanOrEqual(generated.count, 1, "the turn must have actually generated")
+            XCTAssertEqual(
+                marks.count - before, 2,
+                "each launch enters both ends of the window exactly once"
+            )
+            windows.append((stamps[before + 1] - stamps[before]) * 1000)
+            let drained = await engine.awaitIdle(boundedBy: 30)
+            XCTAssertTrue(drained, "the engine must be idle before the next launch")
+        }
+
+        let printed = windows.map { String(format: "%.1f ms", $0) }.joined(separator: ", ")
+        print("generic preparation window with the descriptor cache: \(printed)")
+        for (index, window) in windows.enumerated() {
+            XCTAssertLessThan(
+                window, 60,
+                "launch \(index + 1) rebuilt the descriptor list: \(printed). It is a pure "
+                    + "function of the loaded checkpoint and `configure` builds it once."
+            )
+        }
+    }
 }

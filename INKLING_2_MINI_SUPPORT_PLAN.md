@@ -133,6 +133,12 @@ last remaining testing item, the 16 GB RAM envelope, is closed: that envelope wa
 reference M1 Pro and cannot be re-witnessed on a 128 GB machine. What is left is named in section 9,
 and it is reference-bound plus this document's own layout.
 
+**Corrected by slice 109:** slice 108 attributed 102 ms of the generic branch's 106-111 ms preparation
+window to the Metal pipeline states it re-creates every turn. Re-probed with seven brackets, the
+pipelines are **2.9 ms**, and **89.6 ms was one `buildCachedLayers` call** rebuilding the loaded
+checkpoint's layer descriptors in front of every turn; `configure` builds that list once now and the
+window is **13 to 24 ms**.
+
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
 **Local snapshot:** `~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195`  
@@ -6195,7 +6201,7 @@ identifiers, 57 paths, 29 scripts, 39 headings, 68 global records, 2 phase-local
 keeps the newly added prose honest about paths and numbering. No Swift, no kernel and no test changed, so
 no suite was run: this slice adds no production behaviour to verify.
 
-### Slice 108: The branch every other family takes was the one with no witness, and its window is 100 ms of Metal setup
+### Slice 108: The branch every other family takes was the one with no witness (Phase 9 item 2)
 
 **What it is.** Routed as `generic_preparation_window` 0.9817 at 0.9756 confidence, with "is an
 unsampled preparation window in the generic branch a real gap rather than a covered path" answered
@@ -6216,27 +6222,74 @@ refused for the slot leaves the branch launchable. Both run by default when the 
 identity assertions moved into `Nanbeige43TestSupport.swift` so the two suites cannot drift apart, the
 same consolidation slice 96 established.
 
-**The number, and what it is made of.** The window is **106 to 111 ms on a warm machine and 454 ms on
-the first launch of a cold process**, i.e. 2 to 9% of a generic turn that no task-only wait can see.
-Five temporary print sites (removed before the commit) decomposed the warm case: **102 ms of it, 94%,
-is the branch's Metal setup** -- 272 `defaultLibrary.makeFunction(name:)` and
-`makeComputePipelineState` statement sites, re-created on EVERY turn for kernels the previous turn
-already built. The KV budget arithmetic plus `KVCacheManager.shared.reset` is 6 to 7 ms (the chat
-floor is 2,048 rows, so that is roughly 435 MB of FP16 buffers), and
-`GrammarConstrainedSampler.beginGeneration` and the task's own creation are each under a millisecond.
-`launchTurn` is main-actor, so those 102 ms are a main-thread stall per turn, paid before the turn
-starts.
+**The number.** The window is **106 to 111 ms on a warm machine and 454 ms on the first launch of a
+cold process**, i.e. 2 to 9% of a generic turn that no task-only wait can see, and `launchTurn` is
+main-actor, so it is a main-thread stall paid before every generic turn.
 
-**What this slice does NOT do.** It does not cache the pipelines. That is the fix the decomposition
-points at and it is its own slice: 272 call sites keyed on device and function name, with an
-invalidation story for `configure`, parity for every kernel a cached pipeline would serve, and an
-in-situ win measured the way every other optimization here is. Recording the measurement is the
-prerequisite for that, not a substitute for it.
+**Where inside it the time went needed a second pass, and slice 108 got it wrong.** Five temporary
+print sites (removed before the commit) measured ONE wide bracket, from before
+`MTLCreateSystemDefaultDevice()` to after the 32 scratch buffers, which came out at 102 ms of the
+106-111, and it attributed that to the 272 `defaultLibrary.makeFunction(name:)` and
+`makeComputePipelineState` statement sites the bracket contained. **Slice 109 re-probed the same window
+with seven brackets and the attribution was wrong**: the pipelines are 2.9 ms and 89.6 ms was a single
+`buildCachedLayers` call, the loaded checkpoint's layer descriptors rebuilt per turn. What slice 108
+established is the window's SIZE and its main-actor cost, which is what the hooks exist to guard; the
+decomposition inside it is slice 109's.
+
+**What this slice does NOT do.** It does not fix the window. The pipeline cache its decomposition
+predicted was worth 2.9 ms and was not built; the descriptor build, which is 97% of the cost, was
+re-probed and cached in slice 109.
 
 **Verification.** `GenericPreparationWindowTests` 2 cases green (9.585 s in the first cold process,
 2.0 to 3.9 s warm), `EngineTurnSlotTests` 16 cases green beside them, and the two existing branch
 suites are untouched by a hook that stays nil unless a case sets it. Built at `-O` into a fresh
 derived-data path and run with `test-without-building`.
+
+### Slice 109: The generic branch rebuilt its layer descriptors in front of every turn
+
+**What it is.** Slice 108 recorded the generic branch's preparation window at 106 to 111 ms and
+attributed 102 ms of it to Metal pipeline setup. That bracket spanned two things and named the cheaper
+one. Re-probing with seven brackets, on the same Nanbeige 4.3 Q8 checkpoint and through the same two
+witness cases, put the cost somewhere else.
+
+**The number, before.** Of a ~110 ms warm window: `InferenceEngine.buildCachedLayers` **89.6 ms
+(81%)**, the ~40 tensor lookups at the top of the branch 9.3 ms, the 272 pipeline states 2.9 ms,
+`MTLCreateSystemDefaultDevice` plus queue plus `makeDefaultLibrary` 0.5 ms, the 32 scratch buffer
+allocations **0.2 ms**, the KV budget arithmetic 0.03 ms, `KVCacheManager.shared.reset` 7.3 ms, and
+everything after it under a millisecond.
+
+**Why it was pure waste.** `buildCachedLayers` splits the tensor list by layer and then runs a
+predicate per role over each layer's tensors: 52 layers of `first(where:)` string matching, 89.6 ms of
+it. It is a pure function of `(summary, config)`, and the generic branch called it once per turn, on
+the main actor, for the same checkpoint, in front of every turn that checkpoint serves.
+
+**The fix.** `CompletionEngine.cachedLayerDescriptors` is filled by `configure`, which is the only
+place the loaded checkpoint changes, and `layerDescriptors()` serves it; a launch that somehow reaches
+a turn without that running falls back to building on the spot. The build happens BEFORE `configure`
+takes `stateLock`, because the work is identical either way and holding the lock for 89.6 ms would
+stall every other reader of the engine's state for that long.
+
+**The number, after.** The same window is **13 to 24 ms** with `buildCachedLayers` at 0.01 to 0.03 ms
+and every other bracket unchanged: 16.8 and 12.9 ms on the two turns of the pinned case, 21 to 22 ms in
+the two slice-108 witness cases, against 106 to 111 ms before, i.e. **5 to 8x**.
+
+**Two things measured and REJECTED, which is why neither is in this slice.** The two expert staging
+buffers are `32 * 4 MiB = 134 MB` EACH for every checkpoint, including a dense one that cannot read
+them (every use is gated on a packed-expert directory, a non-zero expert size, or a non-empty
+active-expert set), so 268 MB of the scratch set is dead weight here. A name-keyed pool that kept all
+32 buffers between turns and a 4 KB staging buffer for a dense checkpoint were both written and
+measured: the allocation is **0.2 ms**, not the 88.6 ms the wide bracket appeared to show, because
+Metal defers the mapping of a large `.storageModeShared` buffer. Pooling it buys nothing that survives
+its own weight, so both were reverted and the allocator is untouched. The 0.2 ms is the finding: a
+per-turn 270 MB scratch set is cheap, and the window's cost was never the allocation.
+
+**Verification.** `GenericPreparationWindowTests` 4 cases green (`testTheDescriptorsATurnUsesAreTheOnesAFreshBuildProduces`
+compares the cached list field by field against a fresh build and pins that an unload clears it;
+`testThePreparationWindowDoesNotRebuildTheDescriptorList` launches two real turns and asserts each
+window is under 60 ms, printing 16.8 and 12.9), `EngineTurnSlotTests` 16 green beside them, and
+`Nanbeige43PublishedTurnTests.testAPublishedNanbeige43PromptCompletesATurn` green with the published
+answer (`The capital of France is **Paris**.`), i.e. **21 executed, 0 failures**. Built at `-O` into
+`/tmp/dd_inkling109` and run with `test-without-building`. `Tools/plan_lint.py` reports 0 findings.
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
@@ -6465,10 +6518,13 @@ What is actually next, now that slices 106 and 107 have closed the two items tha
   stage-by-stage tower comparison, and the runs that write the logit dumps. All four need a torch
   environment and the Transformers source this machine no longer carries. `Tools/inkling2_logits_ref.py`
   passes its torch-free `--selftest`, and that is exactly as far as it goes without the reference.
-- **Open, measured and NOT built:** the generic branch re-creates 272 Metal function and pipeline
-  states on every turn, which is 102 ms of the 106-111 ms preparation window slice 108 measured. Caching
-  them is the fix, and it is a slice of its own because 272 call sites need a key, an invalidation story
-  and parity for every kernel a cached pipeline serves.
+- **Closed, and what was booked here had the wrong cause:** slice 108 measured the generic branch's
+  preparation window at 106-111 ms and attributed 102 ms of it to the 272 Metal function and pipeline
+  states re-created every turn. Slice 109 re-probed with seven brackets: the pipelines are 2.9 ms and
+  **89.6 ms was one `buildCachedLayers` call** rebuilding the checkpoint's layer descriptors per turn,
+  which `configure` now builds once. The window is 13 to 24 ms. What is left inside it is ~9 ms of
+  tensor lookups and ~7 ms of `KVCacheManager.shared.reset`, both named and neither yet measured for its
+  own win.
 - **Open and NOT reference-bound:** this document's own layout, where 37 historical slice records for
   Phases 6, 7 and 9 sit under Phase 6's heading (slice 106 named it and deliberately did not move it).
   The generic branch's preparation window, which used to be named here as the one branch never
