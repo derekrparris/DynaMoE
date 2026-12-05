@@ -107,6 +107,18 @@ public struct AnyCodable: Codable, Equatable, @unchecked Sendable {
 
 public protocol AgentTool {
     var definition: ToolDefinition { get }
+
+    /// Returns `(resultJSON, stdout, stderr, isCompleted)`.
+    ///
+    /// `isCompleted` is NOT "the call succeeded". It means THIS RESULT ENDS THE
+    /// AGENT RUN, which is what `ToolExecutionStatus.endsAgentRun` reads to
+    /// decide whether to stop looping. `complete` ends the run; a forced
+    /// synthesis ends the run; every research tool returns `false` on success
+    /// and on failure alike, because a search or a fetch is always one more
+    /// step. The success/failure distinction lives in `resultJSON`'s `status`
+    /// field (`AgentHarness.toolSuccessJSON` / `toolErrorJSON`), never here.
+    /// Two scraper cases read this slot as a success flag and could never pass
+    /// (`#99`).
     func execute(arguments: [String: Any], workingDirectory: URL?, maxOutputLength: Int) async throws -> (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool)
 }
 
@@ -1243,6 +1255,18 @@ public final class WebSearchTool: AgentTool {
         ]
     )
 
+    /// The engines `web_search` can answer from, in the order it tries them.
+    /// The raw value is what `search_engine` carries on the wire, so this enum
+    /// is the only place those three strings exist: a test that pins the field
+    /// derives its vocabulary from here instead of retyping it, which is what
+    /// let one case assert `headless_chrome`/`brave_search` against a payload
+    /// that says `yahoo`/`brave`/`wikipedia` (`#99`).
+    public enum Engine: String, CaseIterable, Sendable {
+        case brave
+        case yahoo
+        case wikipedia
+    }
+
     public func execute(arguments: [String: Any], workingDirectory: URL?, maxOutputLength: Int) async throws -> (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool) {
         guard let query = arguments["query"] as? String, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let err = "Missing or empty 'query' parameter."
@@ -1256,22 +1280,22 @@ public final class WebSearchTool: AgentTool {
             // Check for optional custom Brave Search API key
             let braveKey = UserDefaults.standard.string(forKey: "dynamoe_brave_search_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var results: [[String: String]] = []
-            var searchEngineName = "yahoo"
+            var searchEngineName = Engine.yahoo.rawValue
 
             if !braveKey.isEmpty {
                 results = try await searchBrave(query: cleanQuery, apiKey: braveKey, maxResults: maxResults)
-                searchEngineName = "brave"
+                searchEngineName = Engine.brave.rawValue
             }
 
             // De facto search engine: Headless Chrome
             if results.isEmpty {
                 results = try await HeadlessChromeSearchEngine.shared.search(query: cleanQuery, maxResults: maxResults)
-                searchEngineName = "yahoo"
+                searchEngineName = Engine.yahoo.rawValue
             }
 
             if results.isEmpty {
                 results = try await searchWikipedia(query: cleanQuery, maxResults: maxResults)
-                searchEngineName = "wikipedia"
+                searchEngineName = Engine.wikipedia.rawValue
             }
 
             if results.isEmpty {
@@ -1635,6 +1659,30 @@ public final class WebFetchTool: AgentTool {
         return String(ms)
     }
 
+    /// The opening tag of a `techspecs-row` CONTAINER, shared by the Price and
+    /// Finish rules below so the two cannot disagree about what a row is.
+    ///
+    /// The class token is anchored on a whitespace boundary at each end, which
+    /// is load bearing rather than tidy: `techspecs-rowheader` is the class of
+    /// the LABEL CELL inside a row and it begins with the same ten characters,
+    /// so an unanchored `techspecs-row` opened a "row" at the previous row's
+    /// label instead of at a row.
+    static let techspecsRowOpenTag = #"<div[^>]+class=["'](?:[^"']*\s)?techspecs-row(?:\s[^"']*)?["'][^>]*>"#
+
+    /// The pattern for the techspecs row that carries `word` ("Price", "Finish").
+    ///
+    /// The body is a negative lookahead over the same row tag, so a match can
+    /// never cross into a LATER row on its way to the word. That guard is the
+    /// whole fix: with a plain `.*?` the rule opened at whatever row came first
+    /// and ran forward to the first "Price" anywhere below, so on a spec table
+    /// that lists Finish above Price the replacement swallowed every row in the
+    /// gap. The only symptom was a section count one short, and the Finish row
+    /// stopped reaching the model (`#99`).
+    static func techspecsRowPattern(word: String) -> String {
+        let guardBlock = "(?:(?!<div class=\"techspecs-section)(?!" + techspecsRowOpenTag + ").)*?"
+        return "(?is)" + techspecsRowOpenTag + guardBlock + word + #".*?</div>\s*</div>"#
+    }
+
     /// Strips non-content markup, templates, dropdowns, forms, and scripts from page HTML into clean markdown/text
     public static func cleanHTMLStructure(_ html: String) -> String {
         var pageHtml = html
@@ -1727,7 +1775,8 @@ public final class WebFetchTool: AgentTool {
         pageHtml = convertTablesToMarkdown(html: pageHtml)
 
         // Format techspecs Price row into an explicit, structured section
-        if let priceRegex = try? NSRegularExpression(pattern: #"(?is)<div[^>]+class=[\"'][^\"']*techspecs-row[^\"]*[\"'][^>]*>(?:(?!<div class=\"techspecs-section).)*?Price.*?</div>\s*</div>"#) {
+        let pricePattern = Self.techspecsRowPattern(word: "Price")
+        if let priceRegex = try? NSRegularExpression(pattern: pricePattern) {
             let nsStr = pageHtml as NSString
             let matches = priceRegex.matches(in: pageHtml, range: NSRange(location: 0, length: nsStr.length))
             for match in matches.reversed() {
@@ -1749,7 +1798,8 @@ public final class WebFetchTool: AgentTool {
         }
 
         // Format techspecs Finish row
-        if let finishRegex = try? NSRegularExpression(pattern: #"(?is)<div[^>]+class=[\"'][^\"']*techspecs-row[^\"]*[\"'][^>]*>(?:(?!<div class=\"techspecs-section).)*?Finish.*?</div>\s*</div>"#) {
+        let finishPattern = Self.techspecsRowPattern(word: "Finish")
+        if let finishRegex = try? NSRegularExpression(pattern: finishPattern) {
             let nsStr = pageHtml as NSString
             let matches = finishRegex.matches(in: pageHtml, range: NSRange(location: 0, length: nsStr.length))
             for match in matches.reversed() {
