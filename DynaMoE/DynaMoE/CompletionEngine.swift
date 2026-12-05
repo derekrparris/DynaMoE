@@ -1630,6 +1630,17 @@ public final class CompletionEngine: @unchecked Sendable {
             let loadedSummary = summary
             let loadedShards = shardBuffers
             stateLock.unlock()
+#if DEBUG
+            // This branch's preparation window is the same claim-with-no-task
+            // gap the Inkling branch reports, and it is the one slice 92 named
+            // as unsampled: building the V4.1 runtime resolves 96k tensors,
+            // opens the Engram tables, prices the caches and binds the turn's
+            // pictures. Measured at 2,887 ms of a 6,247 ms turn on the
+            // published checkpoint, against that branch's 232 ms of 1,065. A
+            // model swap landing anywhere in it would call `configure` over
+            // shard buffers this launch has already captured.
+            Self.preparationHookForTesting?(.preparing)
+#endif
 
             guard let snapshotDir = path.map({ URL(fileURLWithPath: $0) }) else {
                 throw CompletionLaunchError.engineNotReady(
@@ -2306,6 +2317,13 @@ public final class CompletionEngine: @unchecked Sendable {
                 // already have finished (it is started above), so a turn that ended
                 // is never registered — `endedGenerationId` is what makes that
                 // visible, because `turnDidEnd` has already cleared the field.
+#if DEBUG
+                // The far end of this branch's preparation window: the runtime
+                // is built, the images are bound, the caches are populated and
+                // the task is about to be registered. See the `.preparing` call
+                // above and `preparationHookForTesting`.
+                Self.preparationHookForTesting?(.registering)
+#endif
                 stateLock.lock()
                 if currentGenerationId == myGenerationId && endedGenerationId != myGenerationId {
                     currentGenerationTask = handleTask
@@ -12949,7 +12967,15 @@ if layer.attnGateProjTensor != nil,
     /// mid-preparation and then replaces the shard buffers `configure` holds
     /// while the launch is still capturing them. A hook at both ends is how a
     /// test stands in that gap rather than arguing about it, and the case that
-    /// uses it (`Inkling2PreparationWindowTests`) is the only place it is set.
+    /// uses it (`Inkling2PreparationWindowTests`, `DeepSeekV41PreparationWindowTests`)
+    /// is the only place it is set.
+    ///
+    /// The hook must be called with `stateLock` RELEASED, which every production
+    /// call site is. A hook that ran inside the critical section would deadlock
+    /// the first time a test asked the engine a question, because `isActive` and
+    /// `reserveTurnSlot()` both take that same lock. Slice 105 found that by
+    /// moving a hook there on purpose, and the failure mode is a hang rather
+    /// than a red assertion, so the placement is not a matter of convenience.
     static var preparationHookForTesting: (@MainActor (PreparationMomentForTesting) -> Void)?
 
     /// Tests only: whether a turn's task is registered right now.
