@@ -5504,6 +5504,76 @@ flakiness rather than a repair.
 constant and the pattern builder), `DynaMoETests.swift` (+147/-22 across three repaired cases and two new ones).
 
 
+### Slice 100: A tool marked its result official and the turn never said so (Phase 9 item 2)
+
+**Route.** `next_slice` -> `press_release_fixture` **0.9128 @ 0.8838** against `bare_template_strip` 0.0579,
+`tool_discover_lifecycle` 0.0214, `interagent_flake` 0.0079; `is_coverage_defect` **0.8995 yes**. A second route
+fixed the repair shape: `repair_shape` -> `one_predicate_both_shapes` **0.9164 @ 0.8746** over `fixture_only`
+0.0439 and `one_predicate_search_only` 0.0397, with `fetch_gap_is_defect` **0.8100 yes**. A third closed the one
+scope question the slice then had: `include_spark` -> `no_note_and_defer` **0.8682 @ 0.7364**.
+
+**The red case was one fixture and one hole, and the fixture was the smaller half.** `testPressReleaseNoiseStrippingAndGroundTruthNotices`
+had been red in **every recorded broad run from slice 90 through 99** (eleven logs, `/tmp/test9[0-9]_broad.log`
+plus `/tmp/test98b_broad.log`, "failed (0.002 seconds)" in each), and the failing line was the last one:
+"Must inject official domain ground truth notice". Its mock was
+`{"status": "success", "is_official_domain": true, "result": {}}`: no `tool` key, no entries, the flag at the TOP
+level of `result`. Production reads `result.results[].is_official_domain`, because that is what `web_search`
+emits (`AgentHarness.swift` `:~1316`, one entry per hit, one query returning many hosts). A mock in a shape no
+tool emits can only ever test the mock, and this one had been doing exactly that for ten runs.
+
+**The hole the fixture was standing on.** Fixing the mock alone would have made the case green and left the
+reason it could not have passed: `web_fetch` marks the SAME fact in the OTHER shape. One fetch is one page from
+one host, so it writes `is_official_domain` at the top level of its own `result` (`:~1566`), together with a
+`ground_truth_notice` string. The turn-level notice was read from the search shape only, so a fetch of a
+vendor's own newsroom, which is the case the line exists for, got no notice at all: the payload carried the
+weaker marker and the system prompt still steered on it, but the strongest sentence the app says about
+authentic content was withheld from the content itself. That is the shape slice 99 closed on the scraper side
+and slice 98 on the prompt side, one fact with two homes and only one of them wired.
+
+**What shipped in production (`AgentHarness.swift`, +55/-28).** One literal
+`nonisolated public static let groundTruthSystemNotice`, and one predicate
+`nonisolated public static func groundTruthNotice(for resultJSON: String) -> String?` that answers for both
+shapes: `result.results[].is_official_domain == true`, else `result.is_official_domain == true`, else nil. The
+four dialects that had their own copy of the literal and their own copy of the search-only guard (ChatML
+`formatToolResponseTurn`, `formatLingToolResponseTurn`, `formatDeepSeekV41ToolResponseTurn`,
+`formatGemmaToolResponseTurn`) now each call the predicate, six lines of guard collapsing to three. The private
+`hasOfficialGroundTruth(in:)` behind `applyWebSearchLoopGuard` is now `groundTruthNotice(for:) != nil`, so the
+line a turn carries and the guardrail that stops the model re-searching cannot disagree about whether the app
+already has ground truth. A malformed or already-rendered payload answers nil rather than guessing, which is the
+posture `renderToolResultForModel` already takes.
+
+**What shipped in tests (`DynaMoETests.swift`, +106/-1).** The repair, not a rewrite: the failing case keeps both
+of its assertions and now builds its payload through `AgentHarness.toolSuccessJSON(tool: "web_search", ...)` with
+a real entry, so the fixture is the envelope production emits and cannot drift back into a shape nothing writes.
+One new default-run case, `testBothResearchToolsCarryTheGroundTruthNotice`, pins the predicate against both
+shapes (search entry, fetch top level), against both negatives (an explicit `false`, a non-official entry), and
+against a malformed body and an envelope with no `result`, then renders an official fetch through all four
+dialects and an unofficial one through all four, so one family cannot drop the line or invent it. That is four
+renders each for a 0.005 s cost.
+
+**One dialect is left out on purpose.** `formatSparkToolResponseTurn` never injected the notice, for either tool,
+and it still does not: adding a line to a live family's prompt is a prompt change rather than the fixture repair
+this slice set out to make, so the route's answer (`no_note_and_defer`) was followed and the omission is written
+down at the dialect's own doc comment instead of riding along. Spark does still receive the family-independent
+`[guardrail]` notice that `applyWebSearchLoopGuard` writes into the search payload, so the search half is covered
+there by another mechanism and the open case is a fetch of an official domain. **Open item for a later slice.**
+
+**Suite.** Broad run `/tmp/test100_broad.log`: **3,089 started, 2,882 passed, 4 failed, 203 skipped**, 0
+restarts, and **7** assertion lines against slice 99's 5. The repaired case passes. A filtered `started`-line diff
+against `/tmp/test99_broad.log` shows exactly `testBothResearchToolsCarryTheGroundTruthNotice` added and nothing
+removed. `ServerControllerSmokeTests` in isolation: **30 executed, 1 skipped, 0 failures**. The four names still
+red are slice 99's list minus this one: `testInterAgentMessagingAndListTool`, which was green in slice 99 and is
+red again here with nothing touching it (so the flake is the case, not a repair), `testWebFetchNoiseAndTemplateStripping`,
+`testToolDiscoverLoadUnloadLifecycle` and `testQwen38FlashNextForward`. The assertion count rose by two because the
+flake came back, not because anything regressed: it contributes three lines of its own where the repaired case
+contributed one. So the known-failure count stays at four while its composition changes: the press-release case
+leaves the list and the inter-agent flake rejoins it, which is the honest bookkeeping on a suite whose shared
+harness still has order-dependent state.
+
+**Files.** `AgentHarness.swift` (+55/-28 across the shared literal, the shared predicate, four dialect call
+sites and `hasOfficialGroundTruth`), `DynaMoETests.swift` (+106/-1 across the repaired mock and the new case).
+
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**

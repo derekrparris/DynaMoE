@@ -13692,12 +13692,117 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         XCTAssertTrue(headings.contains("Pricing and Availability"), "Must extract Pricing and Availability as a structured heading")
 
         // Check tool response framing
+        // The payload is built through the same envelope `web_search` emits
+        // instead of being hand-typed: this assertion was red for nine runs because
+        // the fixture put `is_official_domain` at the TOP level of a result with no
+        // entries, while production reads `result.results[].is_official_domain`.
+        // A fixture in a shape no tool emits can only ever test the fixture.
+        let officialEntry: [String: Any] = [
+            "position": 1,
+            "title": "Apple Newsroom",
+            "url": "https://www.apple.com/newsroom/2026/03/apple-introduces-new-mac-studio/",
+            "domain": "apple.com",
+            "is_official_domain": true,
+            "source": WebSearchTool.Engine.brave.rawValue
+        ]
+        let officialSearchResponse = AgentHarness.toolSuccessJSON(tool: "web_search", data: [
+            "query": "Apple introduces new Mac Studio",
+            "count": 1,
+            "search_engine": WebSearchTool.Engine.brave.rawValue,
+            "results": [officialEntry]
+        ])
         let mockOfficialTurn = AgentHarness.shared.formatToolResponseTurn(
-            responses: ["{\"status\": \"success\", \"is_official_domain\": true, \"result\": {}}"],
+            responses: [officialSearchResponse],
             includeThinkSuffix: true
         )
         XCTAssertTrue(mockOfficialTurn.contains("SYSTEM NOTICE: Verified official vendor domain response"), "Must inject official domain ground truth notice")
         XCTAssertTrue(mockOfficialTurn.hasSuffix("<think>\n"), "Must include think tag suffix")
+    }
+
+    /// Both research tools mark ground truth, in two different shapes, and every
+    /// tool-response dialect has to render it.
+    ///
+    /// `web_search` marks each result ENTRY and `web_fetch` marks the WHOLE result,
+    /// because one query returns many hosts and one fetch is one page from one
+    /// host. The notice was read from the search shape only, which is why a fetch
+    /// of a vendor's own newsroom (the case the notice exists for) went without it.
+    /// This case pins both shapes so neither tool can be the half that is
+    /// forgotten again, and pins all four dialects so one family cannot drift.
+    func testBothResearchToolsCarryTheGroundTruthNotice() {
+        let officialEntry: [String: Any] = [
+            "position": 1,
+            "title": "Apple Newsroom",
+            "url": "https://www.apple.com/newsroom/",
+            "domain": "apple.com",
+            "is_official_domain": true
+        ]
+        let unofficialEntry: [String: Any] = [
+            "position": 1,
+            "title": "A blog",
+            "url": "https://example.com/post",
+            "domain": "example.com",
+            "is_official_domain": false
+        ]
+        let officialSearch = AgentHarness.toolSuccessJSON(tool: "web_search", data: [
+            "query": "Mac Studio",
+            "count": 1,
+            "results": [officialEntry]
+        ])
+        let unofficialSearch = AgentHarness.toolSuccessJSON(tool: "web_search", data: [
+            "query": "Mac Studio",
+            "count": 1,
+            "results": [unofficialEntry]
+        ])
+        let officialFetch = AgentHarness.toolSuccessJSON(tool: "web_fetch", data: [
+            "url": "https://www.apple.com/newsroom/",
+            "domain": "apple.com",
+            "is_official_domain": true,
+            "title": "Apple Newsroom",
+            "content": "CUPERTINO, CALIFORNIA Apple today announced the new Mac Studio."
+        ])
+        let unofficialFetch = AgentHarness.toolSuccessJSON(tool: "web_fetch", data: [
+            "url": "https://example.com/post",
+            "domain": "example.com",
+            "is_official_domain": false,
+            "title": "A blog",
+            "content": "An independent post about the Mac Studio."
+        ])
+
+        // The predicate, before any dialect renders it.
+        XCTAssertEqual(AgentHarness.groundTruthNotice(for: officialSearch), AgentHarness.groundTruthSystemNotice)
+        XCTAssertEqual(
+            AgentHarness.groundTruthNotice(for: officialFetch),
+            AgentHarness.groundTruthSystemNotice,
+            "a fetch of an official vendor domain is the case the notice exists for"
+        )
+        XCTAssertNil(AgentHarness.groundTruthNotice(for: unofficialSearch))
+        XCTAssertNil(AgentHarness.groundTruthNotice(for: unofficialFetch))
+        XCTAssertNil(AgentHarness.groundTruthNotice(for: "not json at all"))
+        XCTAssertNil(AgentHarness.groundTruthNotice(for: "{\"status\": \"success\"}"), "an envelope with no result earns nothing")
+        XCTAssertNil(
+            AgentHarness.groundTruthNotice(for: AgentHarness.toolSuccessJSON(tool: "web_fetch", data: ["is_official_domain": false])),
+            "an explicit false is not ground truth"
+        )
+
+        // Every dialect renders the same line, from the same constant.
+        let dialects: [(String, String)] = [
+            ("chatml", AgentHarness.shared.formatToolResponseTurn(responses: [officialFetch])),
+            ("ling", AgentHarness.shared.formatLingToolResponseTurn(responses: [officialFetch])),
+            ("deepseek", AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(responses: [officialFetch])),
+            ("gemma", AgentHarness.shared.formatGemmaToolResponseTurn(responses: [officialFetch]))
+        ]
+        for (name, turn) in dialects {
+            XCTAssertTrue(turn.contains(AgentHarness.groundTruthSystemNotice), "\(name) dropped the ground truth notice")
+        }
+        let unofficialDialects: [String] = [
+            AgentHarness.shared.formatToolResponseTurn(responses: [unofficialFetch]),
+            AgentHarness.shared.formatLingToolResponseTurn(responses: [unofficialFetch]),
+            AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(responses: [unofficialFetch]),
+            AgentHarness.shared.formatGemmaToolResponseTurn(responses: [unofficialFetch])
+        ]
+        for turn in unofficialDialects {
+            XCTAssertFalse(turn.contains("SYSTEM NOTICE"), "an unofficial fetch must not claim verified ground truth")
+        }
     }
 
     func testLingFlashMoERepackAndLoad() throws {
