@@ -1746,6 +1746,11 @@ public final class WebFetchTool: AgentTool {
         pageHtml = pageHtml.replacingOccurrences(of: #"\{[A-Z0-9_]+_MAIN[^\}]*\}"#, with: "", options: .regularExpression)
         pageHtml = pageHtml.replacingOccurrences(of: #"\{\{[^}]+\}\}"#, with: "", options: .regularExpression)
 
+        // The same tokens also reach the page WITHOUT braces, carrying a leading dollar when the client-side
+        // template never hydrated: "$price.display.smart". A price is a dollar sign followed by digits, so a rule
+        // that demands a letter start and at least one dotted segment cannot touch currency.
+        pageHtml = pageHtml.replacingOccurrences(of: #"\$[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+"#, with: "", options: .regularExpression)
+
         // Extract primary content body if <main>, <article>, or role="main" exists and is sufficiently rich
         if let mainRange = pageHtml.range(of: "(?is)<(main|article)[^>]*>([\\s\\S]*?)</\\1>", options: .regularExpression) {
             let mainSnippet = String(pageHtml[mainRange])

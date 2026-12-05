@@ -5645,19 +5645,24 @@ single build with production temporarily reverted to the top-level read: the new
 "a successful tools_load must announce itself in the turn", and the repaired lifecycle case reports a probe inserted
 in its tail, which it could not do before. Both probes were then removed and the sources restored.
 
-**Suite, and what could not be finished.** The honest `-O` broad run for this slice is `/tmp/test101_broad.log`: **3,090
-started, 2,883 passed, 4 failed, 203 skipped**, 0 restarts, 7 assertion lines. Its four red were
-`testGemma4ToolResponseTurnFormat`, `testInterAgentMessagingAndListTool`, `testQwen38FlashNextForward` and
-`testWebFetchNoiseAndTemplateStripping`. Two of those are this slice's business: `testToolDiscoverLoadUnloadLifecycle`
-LEFT the list (repaired, and green in every run since), and the Gemma case was made red by the production change
-alone (its fixture used the invented top-level shape), repaired, and green in isolation. The other two are slice 100's
-known set. That same run's `started` set is the fixture for the delta check, and the two attempts at a final broad run
-after the Gemma repair did NOT produce numbers: the first was built by an `xcodebuild test` invocation that omitted
+**Suite.** The `-O` broad run for this slice is `/tmp/test101_broad.log`: **3,090 started, 2,883 passed, 4 failed, 203
+skipped**, 0 restarts, 7 assertion lines. Its four red were `testGemma4ToolResponseTurnFormat`,
+`testInterAgentMessagingAndListTool`, `testQwen38FlashNextForward` and `testWebFetchNoiseAndTemplateStripping`. Two of
+those are this slice's business: `testToolDiscoverLoadUnloadLifecycle` LEFT the list (repaired), and the Gemma case was
+made red by the production change alone (its fixture used the invented top-level shape), repaired, and green in
+isolation. The other two are slice 100's known set. That run happened BEFORE the Gemma repair, and the two attempts at
+a confirming run after it did not produce numbers: the first was built by an `xcodebuild test` invocation that omitted
 `SWIFT_OPTIMIZATION_LEVEL=-O`, so it silently ran `-Onone` (7h50m instead of 40m, and two timing-sensitive cases red
 that are green at `-O`), and the second wedged in XCTest's own session handshake and then took the machine down with
-it. So the count above is from the run BEFORE the last fixture repair, and the repair is verified in isolation rather
-than in a full suite: `testGemma4ToolResponseTurnFormat` and `testToolDiscoverLoadUnloadLifecycle` both assert string
-and JSON shapes, which do not depend on the optimization level. A final broad run is the first thing to redo.
+it. **That gap is now closed.** After a reboot cleared `/tmp` (so the `-O` products had to be rebuilt from scratch),
+`/tmp/test101c_broad.log` reads **3,086 started, 2,880 passed, 3 failed, 203 skipped**, 0 restarts, **5** assertion
+lines in 41m27s, and BOTH repaired cases are green in it: `testToolDiscoverLoadUnloadLifecycle` and
+`testGemma4ToolResponseTurnFormat`. Its three red are the known set, `testInterAgentMessagingAndListTool`,
+`testQwen38FlashNextForward` and `testWebFetchNoiseAndTemplateStripping`. The run is internally consistent rather than
+merely green-looking: 2,880 + 3 + 203 = 3,086 tiles exactly, every started case has exactly one terminal line, and no
+name is duplicated. The 4-case gap against the earlier count is UNEXPLAINED and cannot be set-diffed, because that log
+did not survive the reboot; `3,119` declared `func test` methods minus the 30-case smoke class that `-skip-testing`
+removes leaves 3,089 against 3,086 run, so no suite vanished, and the count above is the one to trust.
 
 **Two environment lessons, both recorded in `AGENTS.md`.** Never drop `SWIFT_OPTIMIZATION_LEVEL=-O` between
 measurement runs: a bare `xcodebuild test` rebuilds the shared derived data at `-Onone` and every later
@@ -5668,6 +5673,76 @@ measurement runs: a bare `xcodebuild test` rebuilds the shared derived data at `
 **Files.** `AgentHarness.swift` (+17/-9, the notice now answering the batch shape `tools_load` emits),
 `DynaMoETests.swift` (+117/-14 across the two repaired fixtures, the removed formatter calls in two async cases and the
 new synchronous case), `INKLING_2_MINI_SUPPORT_PLAN.md`.
+
+
+### Slice 102: A template token the cleaner was never told about (Phase 9 item 3)
+
+**Route.** `web_fetch_template` **0.9469 @ 0.9336** against `interagent_flake` 0.0272, `async_assertion_sweep` 0.0247,
+`spark_notice` 0.0008 and `qwen38_zeros` 0.0004, with `is_a_real_defect` **0.9696** and
+`worth_cross_reference_sweep` 0.8455 (the sweep is worth doing, but the route still put the slice here). Decisive on
+both, so it was taken rather than surveyed first.
+
+**The red case, and how long it had been red.** `ModelDogfoodAndPrefixCacheTests.testWebFetchNoiseAndTemplateStripping`
+went red in every recorded broad run and had been carried in this plan since slice 90 as "Unclassified: stale fixture
+or a missing rule". It is neither stale nor ambiguous once the commit that wrote it is read. `15458b9` ("search tool
+improvements", 2026-09-07) added the stripping rules AND the assertion in the same commit: the comment above the rules
+names the token in BRACED form, `{price.display.smart}`, which is exactly what `\{[A-Za-z0-9_$.]+\}` strips, while the
+fixture puts the SAME token inside a `<div class="pricing">` with a DOLLAR and no braces,
+`{MBN_2026_MAIN}From $price.display.smart or $price.display.perMonth for $price.display.months mo.*`, and asserts it
+disappears. Nothing in `cleanHTMLStructure` has ever touched a dollar-prefixed token, so the assertion could not have
+passed on the day it was written, on any machine. It is the fourth case of this shape in five slices (an assertion and
+a rule written together from two different pictures of one token).
+
+**Which side was wrong, and why production is the side that moves.** The route's `is_a_real_defect` reading is 0.9696,
+and the shape decides it without needing a page: `$name.segment(.segment)*` is template syntax, while a currency amount
+is a dollar sign followed by DIGITS. A rule that demands a letter or underscore immediately after the dollar AND at
+least one dotted segment therefore strips the first and provably cannot match the second. Checked against eight shapes
+before it was written: `$price.display.smart` and `$price.display.perMonth` stripped; `$1,299`, `$599`, `US$1.5`,
+`$(document).ready`, `$.ajax`, `$HOME/.config` and the braced `{MBN_2026_MAIN}` all left alone. The last three matter
+most because they are the shapes a technical page really carries: a filesystem path breaks the dotted chain at the
+slash, and the two jQuery forms fail on their first character after the dollar sign. `any_false_positive_risk` routed
+0.0125 (no), and the braced rules run BEFORE the new one, so a `{$price.display.smart}` is still removed whole and the
+new rule then finds nothing.
+
+**Scope was mid-band and decided by hand.** Between the minimal rule and the same rule plus a `${...}` template-literal
+form, the route answered 0.6294 @ **0.2588**, which is not decisive, so it was decided here: only the minimal form
+ships. No page in evidence showed the `${...}` shape, and the residue it would remove is a single stray character,
+while every rule in this function runs over untrusted page text and deletes SILENTLY, so a rule that nothing can point
+at is surface without a reason. `second_home` routed 0.0561 (no), and a `grep` for `unhydrated`, `template token` and
+`price.display` across the target finds exactly one site: `cleanHTMLStructure` is the only place tokens are stripped, so
+one rule there covers every fetched page.
+
+**What shipped.** `AgentHarness.swift:1749`, one rule with a comment that says which page shape it exists for and why
+it cannot touch currency:
+`\$[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+` .
+
+**Both guards, each proven able to fail in one build apiece.** The fixture gained one line of real content
+(`<p>Starting at $599, or $1,299 fully loaded.</p>`) and one assertion, so the case now brackets the rule from both
+sides instead of only demanding a deletion. With the rule disabled, ONLY
+`Must strip unhydrated template expressions` failed (line 13380) and the price assertion passed. With the rule widened
+to `\$[A-Za-z0-9_.]+`, which eats `$599` whole, ONLY `Must keep a real price that sits beside a template placeholder`
+failed (line 13381) and the strip assertion passed. The shipped rule then passes both.
+
+**Suite.** **Suite.** `/tmp/test102_broad.log`, `-O`, `test-without-building` against the same `/tmp/dd_inkling101` products:
+**3,086 started, 2,881 passed, 2 failed, 203 skipped**, 0 restarts, **4** assertion lines. The baseline is slice 101's
+own re-run (`/tmp/test101c_broad.log`), taken on the same tree with this slice's two-line change absent: 3,086 started,
+2,880 passed, 3 failed, 203 skipped. The started SETS are identical, 3,087 normalised lines each with a clean `diff`, so
+nothing was added, removed or silently skipped. One case moved from red to green and it is this slice's:
+`testWebFetchNoiseAndTemplateStripping` passes in 0.001 s. Two red remain, `testInterAgentMessagingAndListTool` (the
+order-dependent flake, 3 assertion lines) and `testQwen38FlashNextForward` (the model-bound all-zeros diagnostic), both
+pre-existing and neither near the scraper. The wall clock is not comparable between the two runs and should not be
+quoted: the same model-bound Inkling cases take 166-281 s each and their page-cache state varies, which is why 42m33s
+here says nothing about a 41m27s baseline.
+
+**Environment.** The first attempt to run the repaired case wedged in XCTest's own handshake again, app launched, no
+`Test Suite` line, main thread in `-[XCTestDriver _prepareTestConfigurationAndIDESession]` waiting on `XCTFuture`, and
+`/bin/kill -9` on the user-owned `testmanagerd` cleared it, which is the second time this slice pair has needed it and
+is why it sits in `AGENTS.md`. The reboot that preceded this slice also cleared `/tmp`, so the `-O` products had to be
+rebuilt from scratch; every build here passed `SWIFT_OPTIMIZATION_LEVEL=-O` explicitly and every test run was
+`test-without-building` against that tree.
+
+**Files.** `AgentHarness.swift` (+5, one rule), `DynaMoETests.swift` (+2, one fixture line and one assertion),
+`INKLING_2_MINI_SUPPORT_PLAN.md`.
 
 
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
