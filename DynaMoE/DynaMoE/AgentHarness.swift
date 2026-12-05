@@ -6432,17 +6432,33 @@ public final class AgentHarness {
 
     /// Turns a `tools_load` / `tools_unload` result into an explicit context registration notice
     /// so the newly enabled (or disabled) schema is visible to the model before its next response.
+    ///
+    /// The two tools answer in DIFFERENT shapes, because they answer different
+    /// questions: `tools_load` takes a batch of names, so it reports one entry per
+    /// tool under `result.tools[]` with that tool's own `registration` flag and
+    /// keeps the schemas in `result.schemas` keyed by name, while `tools_unload`
+    /// unloads one tool and writes `de_registration` and `tool_name` at the top
+    /// level of `result`. This used to read only the top level, which is a shape
+    /// `tools_load` has never emitted, so a successful load produced NO notice at
+    /// all and the model was left to infer from the payload that the tool it had
+    /// just enabled was callable. The unload half worked the whole time, which is
+    /// exactly what made the asymmetry invisible.
     private static func toolRegistrationNotice(for responseJSON: String) -> String? {
         guard let data = responseJSON.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let result = json["result"] as? [String: Any] else { return nil }
 
-        if result["registration"] as? Bool == true,
-           let name = result["tool_name"] as? String {
-            if let schema = result["schema"] as? String, !schema.isEmpty {
-                return "[TOOL_REGISTRATION] Tool \"\(name)\" is now loaded and may be called directly. Schema:\n\(schema)"
+        if let loaded = result["tools"] as? [[String: Any]] {
+            let schemas = result["schemas"] as? [String: Any] ?? [:]
+            let notices: [String] = loaded.compactMap { entry in
+                guard entry["registration"] as? Bool == true,
+                      let name = entry["tool_name"] as? String, !name.isEmpty else { return nil }
+                if let schema = schemas[name] as? String, !schema.isEmpty {
+                    return "[TOOL_REGISTRATION] Tool \"\(name)\" is now loaded and may be called directly. Schema:\n\(schema)"
+                }
+                return "[TOOL_REGISTRATION] Tool \"\(name)\" is now loaded and may be called directly."
             }
-            return "[TOOL_REGISTRATION] Tool \"\(name)\" is now loaded and may be called directly."
+            if !notices.isEmpty { return notices.joined(separator: "\n") }
         }
         if result["de_registration"] as? Bool == true,
            let name = result["tool_name"] as? String {

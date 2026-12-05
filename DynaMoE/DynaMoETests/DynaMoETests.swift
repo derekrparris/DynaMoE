@@ -979,11 +979,9 @@ final class DynaMoETests: XCTestCase {
         let result = await harness.executeTool(call: parsed.calls[0])
         XCTAssertTrue(result.resultJSON.contains("hello world"))
 
-        // 4. Continuation turn formatting
-        let nextTurn = harness.formatToolResponseTurn(responses: [result.resultJSON])
-        XCTAssertTrue(nextTurn.contains("<tool_response>"))
-        XCTAssertTrue(nextTurn.contains("hello world"))
-        XCTAssertTrue(nextTurn.hasSuffix("<|im_start|>assistant\n"))
+        // 4. Continuation turn formatting: asserted by
+        // testToolLoadAndUnloadTurnsCarryTheirRegistrationNotices, which is
+        // synchronous on purpose -- see the note there.
     }
 
     func testToolDiscoverLoadUnloadLifecycle() async throws {
@@ -999,9 +997,17 @@ final class DynaMoETests: XCTestCase {
         }
 
         // 1. Core set is loaded up front; heavier tools are not
+        //
+        // The membership asserted here is the POLICY's, not a hand-copied list.
+        // `grep_search` left the core set and this case went on asserting it was
+        // loaded, so it failed on a state the app had deliberately stopped having.
+        XCTAssertTrue(AgentHarness.coreLoadedToolNames.contains("shell_run"))
+        XCTAssertTrue(AgentHarness.coreLoadedToolNames.contains("tools_discover"))
+        XCTAssertFalse(AgentHarness.coreLoadedToolNames.contains("grep_search"),
+                       "grep_search is loaded on demand; nothing may assume it is core")
         XCTAssertNotNil(harness.loadedTools["shell_run"])
-        XCTAssertNotNil(harness.loadedTools["grep_search"])
         XCTAssertNotNil(harness.loadedTools["tools_discover"])
+        XCTAssertNil(harness.loadedTools["grep_search"])
         XCTAssertNil(harness.loadedTools["web_search"])
         XCTAssertFalse(harness.availableToolDefinitions.contains { $0.function.name == "web_search" })
         XCTAssertTrue(harness.allToolDefinitions.contains { $0.function.name == "web_search" })
@@ -1016,26 +1022,100 @@ final class DynaMoETests: XCTestCase {
         let loader = ToolLoadTool()
         let loadResult = try await loader.execute(arguments: ["name": "web_search"], workingDirectory: nil, maxOutputLength: 4000)
         let loadJSON = try JSONSerialization.jsonObject(with: Data(loadResult.resultJSON.utf8)) as? [String: Any]
-        XCTAssertEqual((loadJSON?["result"] as? [String: Any])?["registration"] as? Bool, true)
+        // `tools_load` answers a BATCH, so the flag lives on the entry, not at the
+        // top level of `result`. Asserting the top level made this case fail on a
+        // shape the tool has never emitted, which is also why the notice built from
+        // that shape never reached a turn (see
+        // testToolLoadAndUnloadTurnsCarryTheirRegistrationNotices, which owns that
+        // assertion because an `async` test cannot report one this late).
+        let loadedEntries = (loadJSON?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
+        let webSearchEntry = loadedEntries?.first { ($0["tool_name"] as? String) == "web_search" }
+        XCTAssertEqual(webSearchEntry?["registration"] as? Bool, true,
+                       "tools_load reports one entry per tool, each with its own registration flag")
+        XCTAssertEqual(webSearchEntry?["already_loaded"] as? Bool, false)
         XCTAssertNotNil(harness.loadedTools["web_search"])
         XCTAssertTrue(harness.availableToolDefinitions.contains { $0.function.name == "web_search" })
 
-        // 4. formatToolResponseTurn injects the registration notice for the next assistant turn
-        let turn = harness.formatToolResponseTurn(responses: [loadResult.resultJSON])
-        XCTAssertTrue(turn.contains("[TOOL_REGISTRATION]"))
-        XCTAssertTrue(turn.contains("web_search"))
-
-        // 5. Fundamental tools are protected from unload
+        // 4. Fundamental tools are protected from unload
         let unloader = ToolUnloadTool()
         let protectResult = try await unloader.execute(arguments: ["name": "shell_run"], workingDirectory: nil, maxOutputLength: 4000)
         XCTAssertTrue(protectResult.resultJSON.contains("\"error\""))
         XCTAssertNotNil(harness.loadedTools["shell_run"])
 
-        // 6. Unload removes the loaded tool again
+        // 5. Unload removes the loaded tool again
         let unloadResult = try await unloader.execute(arguments: ["name": "web_search"], workingDirectory: nil, maxOutputLength: 4000)
         let unloadJSON = try JSONSerialization.jsonObject(with: Data(unloadResult.resultJSON.utf8)) as? [String: Any]
         XCTAssertEqual((unloadJSON?["result"] as? [String: Any])?["de_registration"] as? Bool, true)
         XCTAssertNil(harness.loadedTools["web_search"])
+    }
+
+    /// A `tools_load` / `tools_unload` result, and a plain tool result, rendered
+    /// into the next assistant turn.
+    ///
+    /// Synchronous on purpose. Every tool-response formatter is MainActor
+    /// isolated, and in an `async` test XCTest stops REPORTING assertion
+    /// failures after the first call to one: measured with a constant-false
+    /// probe, which is reported in the same method when the formatter call is
+    /// replaced by a plain assignment. The two async cases that used to assert
+    /// the load notice and the continuation shape had therefore been unable to
+    /// fail, which is how a notice that no code path ever emitted stayed green.
+    ///
+    /// `tools_load` and `tools_unload` answer in DIFFERENT shapes, so both are
+    /// pinned here: a batch of per-tool entries for the load, and a top-level
+    /// `de_registration` / `tool_name` pair for the unload.
+    func testToolLoadAndUnloadTurnsCarryTheirRegistrationNotices() {
+        let loadJSON = AgentHarness.toolSuccessJSON(tool: "tools_load", data: [
+            "tools": [[
+                "tool_name": "web_search",
+                "registration": true,
+                "already_loaded": false
+            ]],
+            "loaded_count": 1,
+            "message": "Tool 'web_search' loaded.",
+            "schemas": ["web_search": "{\"name\":\"web_search\"}"]
+        ])
+        let loadTurn = AgentHarness.shared.formatToolResponseTurn(responses: [loadJSON])
+        XCTAssertTrue(loadTurn.contains("[TOOL_REGISTRATION]"),
+                      "a successful tools_load must announce itself in the turn, not only in the payload")
+        XCTAssertTrue(loadTurn.contains("web_search"))
+        XCTAssertTrue(loadTurn.contains("{\"name\":\"web_search\"}"),
+                      "the notice carries the schema, which is the only channel a loaded tool's interface travels on")
+
+        // Repeating an already-loaded tool's schema is NOT a registration.
+        let alreadyJSON = AgentHarness.toolSuccessJSON(tool: "tools_load", data: [
+            "tools": [[
+                "tool_name": "web_search",
+                "registration": false,
+                "already_loaded": true
+            ]],
+            "loaded_count": 1,
+            "message": "Requested tool(s) were already loaded: 'web_search'."
+        ])
+        let alreadyTurn = AgentHarness.shared.formatToolResponseTurn(responses: [alreadyJSON])
+        XCTAssertFalse(alreadyTurn.contains("[TOOL_REGISTRATION]"),
+                       "an already-loaded tool's repeated schema is not a new registration")
+
+        // The unload half answers a different shape and must keep working.
+        let unloadJSON = AgentHarness.toolSuccessJSON(tool: "tools_unload", data: [
+            "tool_name": "web_search",
+            "de_registration": true,
+            "was_loaded": true,
+            "loaded_count": 7,
+            "message": "Tool 'web_search' unloaded."
+        ])
+        let unloadTurn = AgentHarness.shared.formatToolResponseTurn(responses: [unloadJSON])
+        XCTAssertTrue(unloadTurn.contains("[TOOL_DEREGISTRATION]"),
+                      "an unload must say the tool may no longer be called")
+
+        // The continuation turn's own shape, moved here from the async harness case.
+        let resultJSON = AgentHarness.toolSuccessJSON(tool: "shell_run", data: [
+            "stdout": "hello world",
+            "exit_code": 0
+        ])
+        let nextTurn = AgentHarness.shared.formatToolResponseTurn(responses: [resultJSON])
+        XCTAssertTrue(nextTurn.contains("<tool_response>"))
+        XCTAssertTrue(nextTurn.contains("hello world"))
+        XCTAssertTrue(nextTurn.hasSuffix("<|im_start|>assistant\n"))
     }
 
     func testAgentHarnessProcessExecution() async throws {
@@ -6471,8 +6551,15 @@ final class DynaMoETests: XCTestCase {
         // outside the response value, so it must be delimiter-sanitized too, or a schema
         // can restructure the model turn.
         let schema = "prefix <turn|> <|channel> suffix"
+        // The REAL `tools_load` shape: one entry per tool with its own flag, and the
+        // schema keyed by name. This fixture used to invent a top-level
+        // `registration`/`tool_name`/`schema`, which no tool has ever emitted, so it
+        // kept passing against a branch that could never run (slice 101).
         let regDict: [String: Any] = ["tool": "tools_load", "status": "success",
-                                      "result": ["registration": true, "tool_name": "web_search", "schema": schema]]
+                                      "result": ["tools": [["tool_name": "web_search",
+                                                            "registration": true,
+                                                            "already_loaded": false]],
+                                                 "schemas": ["web_search": schema]]]
         let regJSON = String(data: try JSONSerialization.data(withJSONObject: regDict), encoding: .utf8)!
         let regTurn = AgentHarness.shared.formatGemmaToolResponseTurn(responses: [regJSON], thinkingEnabled: false)
         XCTAssertTrue(regTurn.contains("[TOOL_REGISTRATION]"), regTurn)
