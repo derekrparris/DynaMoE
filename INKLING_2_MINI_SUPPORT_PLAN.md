@@ -357,18 +357,20 @@ Use the synchronized-group layout so Xcode adds these automatically:
 | `Inkling2/Inkling2Weights.swift` | Exhaustive role catalog, shapes, dtypes, required companions, packed query unpacking |
 | `Inkling2/Inkling2Conformance.swift` | Named numerical gates and their reference provenance |
 | `Inkling2/Inkling2Forward.swift` | Small host reference graph shared by tests and device comparisons |
-| `Inkling2/Inkling2Engine.swift` | Runtime ownership, required pipelines, workspaces, shard buffers, load diagnostics |
+| `Inkling2/Inkling2Engine.swift` (as built: no file of this name) | Runtime ownership, required pipelines, workspaces, shard buffers, load diagnostics -- the executor is `Inkling2MetalForward.swift`, with `Inkling2DevicePosition.swift` carrying the device cross-visit state and `Inkling2ChunkDriver.swift` the chunk scratch |
 | `Inkling2/Inkling2MetalForward.swift` | One numerical graph used by chunked prefill and single-position decode |
 | `Inkling2/Inkling2KVCache.swift` | Visit states, chronological rings, commit/rollback, exact resume arithmetic |
 | `Inkling2/Inkling2Turn.swift` | Cancellable turn loop with injected sampling, constrain, freeze, decoding and progress closures |
 | `Inkling2/Inkling2MemoryPlan.swift` | Weights, arena, KV, convolution, loop-message, vision and workspace budgets |
-| `Inkling2/Inkling2ExpertStreamer.swift` | Packed ranges, residency, pread fills and measured optional policy |
+| `Inkling2/Inkling2ExpertStreamer.swift` (as built: no file of this name) | Packed ranges, residency, pread fills and measured optional policy -- shipped as `Inkling2ExpertArena.swift`, whose `Inkling2ArenaShardReader` is the pread path |
 | `Inkling2/Inkling2Prompt.swift` | Role/history/effort/EOS rendering matching the checkpoint processor |
 | `Inkling2/Inkling2ToolDialect.swift` | Tool schemas, JSON calls, streaming freeze, canonical replay, result rendering |
 | `Inkling2/Inkling2ImagePixels.swift` | EXIF, RGB/grayscale, alpha checkerboard, 40-pixel tiling, normalization |
-| `Inkling2/Inkling2Vision.swift` | Span pricing, tower/reference forward, span binding and digest identity |
-| `Inkling2/Inkling2VisionDevice.swift` | Batched/tiled Metal tower, added only after host parity |
-| `Inkling2/Inkling2DSpark.swift` | Optional draft runtime after the base runtime is stable |
+| `Inkling2/Inkling2Vision.swift` (as built: no file of this name) | Span pricing, tower/reference forward, span binding and digest identity -- shipped as `Inkling2VisionForward.swift` plus `Inkling2ImagePrompt.swift` |
+| `Inkling2/Inkling2VisionDevice.swift` (not built) | Batched/tiled Metal tower, added only after host parity -- the tower runs on the host and no `inkling_vision` kernel exists |
+| `Inkling2/Inkling2DSpark.swift` (not built) | Optional draft runtime after the base runtime is stable -- Phase 8 is not started: no `Inkling2DSpark` type and no `inkling_dspark` kernel exists |
+
+This table is the design map, not the inventory: eleven files shipped under names it did not predict (`Inkling2Primitives`, `Inkling2Profile`, `Inkling2Reply`, `Inkling2ProjectionQuantization`, `Inkling2CheckpointIdentity`, `Inkling2SnapshotWeights`, `Inkling2ExpertArena`, `Inkling2ChunkDriver`, `Inkling2DevicePosition`, `Inkling2ImagePrompt`, `Inkling2VisionForward`), and `ls DynaMoE/DynaMoE/Inkling2/` is what actually exists. `Tools/plan_lint.py` checks the rows above against the tree.
 
 Keep integration adapters thin. Reuse `CompletionTurnRequest`, `TurnImage`, `TurnImageSpan`, the turn-slot ledger, sampling, request logging, the prefix-pin proposal, and the closure-driven turn-loop pattern. Do not make DeepSeek vision, KV internals, or speculative graph a prerequisite for Inkling. Extract a model-neutral turn/vision protocol only where its signature is already identical; avoid another monolithic rewrite inside `CompletionEngine`.
 
@@ -798,7 +800,7 @@ Two things are deliberately separate. The arena owns the BOOKKEEPING only and ta
 
 Pinned with no model: the geometry's arithmetic (`testASlotIsTheSumOfItsFourRanges`, a zero stride refused by name) and the policy's ORDER (`testTheArenaEvictsTheLeastRecentlyUsedPair` -- A touched again before B, so a third pair evicts B, asserted step by step with its counters).
 
-- **Not done yet in item 6:** the arena's wiring into the mixture, and the cold/warm comparison against mmap. The policy question is deliberately still open: the DSV4.1 journal's LRU-vs-frequency result came from a working set that fits, and this family's does not, so it has to be re-asked here with the arena's own counters.
+- **Not done yet in item 6:** the arena's wiring into the mixture, and the cold/warm comparison against mmap. The policy question is deliberately still open: the DSV4.1 journal's LRU-vs-frequency result came from a working set that fits, and this family's does not, so it has to be re-asked here with the arena's own counters. *(Re-asked and CLOSED by slice 36, which replayed the walk's own routing through the shipped arena: the misses were 0.6-1.0% compulsory, LRU sat 2.0x and 1.7x off the clairvoyant floor, frequency eviction measured far worse than recency, and an admission filter beat recency on both arenas and both halves of the walk, so it ships -- 799,498 to 594,352.8 MB read and a position 497.7 to 475.1 ms.)*
 
 **Progress: slice 17, the mixture's slot addressing (2026-11-25).**
 
@@ -907,7 +909,7 @@ Slice 21 measured the host graph with an INT8 cache and left one Phase 7 item op
 
 **What the numbers say.** The device arm reproduces the host arm's INT8 behaviour rather than adding error of its own: the mean agrees to within 5% at every length (and is slightly BETTER at lengths 5 and 9, where the device's own reduction order rounds differently), the p99 to within 0.007, and the greedy token is identical to the FP32 device arm at all five lengths with margins of 0.76-5.27. That is the claim this case can support without an 18-minute host walk in the same run: quantization error is the quantizer's, so an arm that is materially noisier than the host's has a device defect. The pinned bar is therefore three-part, and the third part is the one that names that failure: the greedy token agrees at every length; the mean/p99 stay inside an envelope set from this run with ~2x headroom (mean 0.016/0.032/0.06/0.12/0.28, p99 0.051/0.101/0.192/0.38/0.88 at lengths 1/2/5/9/17); and the device mean stays under **1.5x the host's own measured mean** at each length. Device arithmetic is deterministic, so the ceilings are a fidelity bar rather than a noise estimate -- a dropped value scale, a row-wide scale, a wrong KV-head split or a row staged in the other form each move the mean by far more than the headroom.
 
-- **Not done in this slice:** no device KV *store* kernel is dispatched -- the host still quantizes in `Inkling2VisitState.append`, and `store_kv_cache_fp8` remains the contract's reference. That is the last item in Phase 7's "not done" list. *(Measured in slice 23 and deliberately not built: the quantize is 0.2% of a position and the kernel could not remove the read-back.)*
+- **Not done in this slice:** no device KV *store* kernel is dispatched -- the host still quantizes in `Inkling2VisitState.append`, and `store_kv_cache_fp8` remains the contract's reference. That is the last item in Phase 7's "not done" list. *(Measured in slice 23 and deliberately left unbuilt at the time: the quantize is 0.2% of a position and the kernel could not remove the read-back. Then BUILT by slice 79, which needed it to write the INT8 ring at all: `inkling_kv_store_int8_f32` is `Inkling2MetalForward.swift`'s store dispatch, so the host no longer quantizes an INT8 row.)*
 - **Verified:** `build-for-testing` at `-O`, the new case green twice with identical numbers (26.1 s, then 24.8 s after the envelope was tightened), and no production code touched, so the model-free set is unchanged from slice 21's 188/17/0.
 
 **Progress: slice 23, the device KV store kernel measured -- and not built (2026-11-26).**
@@ -6039,6 +6041,104 @@ own documented contract), `DeepSeekV41TestSupport.swift` (new, the three checkpo
 `DeepSeekV41PreparationWindowTests.swift` (new, two default-run cases), `DeepSeekV41PublishedTurnTests.swift`
 (-70/+8: three private helpers become one-line forwarders), `INKLING_2_MINI_SUPPORT_PLAN.md`, `AGENTS.md`.
 
+### Slice 106: The verification commands this plan printed executed zero tests (Phase 9 item 1)
+
+**What it is.** Routed as `plan_bookkeeping` 0.9026 at 0.8701 confidence, with "is a standalone
+documentation slice a legitimate slice" answered 0.9822 yes. That candidate had risen every time a code
+candidate closed (0.0735 in slice 103, 0.0052 in slice 104, 0.2390 in slice 105), and slice 105 spent four of
+its pointers while doing something else. This slice is the read-through: section 6's verification commands,
+section 7's matrix, section 8's invariants, section 9's order, section 4.2's file table, and every
+`Not done` / `still open` / `next` claim in the phase sections, each checked against the tree rather than
+against the prose.
+
+**The finding: the document's own commands ran ZERO tests and reported success.** Section 6 printed a class filter naming `Inkling2LogicTests`, and `Inkling2LogicTests` is a `.swift` FILE holding about thirty `XCTestCase` classes; no class of that name
+exists anywhere in the target (its only occurrence in Swift is the file's own header comment). Run as printed
+against the slice-105 `-O` products, it answers `Executed 0 tests, with 0 failures`, exits 0 and prints
+`** TEST EXECUTE SUCCEEDED **` (`/tmp/test106_zerotest.log`). That is the silent-zero trap AGENTS.md warns
+about, printed by the plan that warns about it. The single-case example beside it was wrong twice over:
+`Inkling2PublishedTurnTests/testAPublishedTextTurnMatchesReference` names neither an existing class nor an
+existing case, so the case half could never have run either. And the freshness `strings` path named
+`Build/Products/Debug/DynaMoETests.xctest`, which this project never produces: `DynaMoETests` is app-hosted
+(`TEST_HOST`) and the bundle is `Build/Products/Debug/DynaMoE.app/Contents/PlugIns/DynaMoETests.xctest`, so
+the command failed with "No such file" instead of reporting a stale build.
+
+**Fixed, and each fix measured.**
+- The class example is `DynaMoETests/Inkling2ConfigTests`: **10 tests, 0 failures in 0.042 s**
+  (`/tmp/test106_fixed.log`), against the same products the zero-test run used.
+- The single-case example is
+  `DynaMoETests/Inkling2PublishedTensorTests/testEveryPublishedTensorHasARoleAndEveryRequiredRoleIsPresent`:
+  **1 test, passed in 0.077 s** (`/tmp/test106_single.log`), checkpoint-gated and the snapshot is present.
+- The freshness command now names the in-app bundle and prints **1** for the case above.
+- The example is `build-for-testing` then `test-without-building` with `-derivedDataPath` and
+  `SWIFT_OPTIMIZATION_LEVEL=-O`, not a bare `xcodebuild test`, which rebuilds the shared products at Debug's
+  `-Onone` and silently un-optimizes every later `test-without-building` (the 40-minute suite that took 7h50m
+  and the microbenchmark that read 820 us against a 100 us bar, both recorded in AGENTS.md).
+- A note now says the thing that was missing: a class half and a case half must each name something that
+  EXISTS, and a file name is not a class name.
+
+**The instrument, derived from the defects rather than invented.** `Tools/plan_lint.py` checks four claims
+the plan makes about this tree, and each one fires on a defect that had already shipped:
+1. Every `-only-testing:DynaMoETests/<Class>[/<case>]` resolves to a real `XCTestCase` and, when a case is
+   given, to a real case inside it (3 identifiers today). This is the check the zero-test filter fails.
+2. Every `Inkling2*` / `DeepSeekV41*` `.swift` path named resolves under the app, under its `Inkling2/`
+   subdirectory or under the test target, UNLESS the line says `as built` (the responsibility moved, and the
+   line names where) or `not built` (57 paths today). A marker on a line whose paths all exist is itself a
+   finding, so a marker cannot be used to silence a typo.
+3. Every `Tools/` script the document names exists (26 today).
+4. The GLOBAL slice sequence has no duplicate and no gap across its two spellings (`### Slice N:` headings
+   69-105 and bare `**Progress: slice N**` records 1-68, 105 entries today); a `Phase N slice M` record sits
+   inside that phase's section and that phase's own sequence is 1..N (2 records today).
+
+Run against the plan as slice 105 committed it (`git show HEAD:INKLING_2_MINI_SUPPORT_PLAN.md`) it reports
+**8 findings**: the two test identifiers, the five section-4.2 rows, and the `[1, 2]` duplicate. Run against
+this slice's plan, **0**. Each check was also probed with a defect of its own on a scratch copy, and all four
+went red: a case name that does not exist, a removed `(not built)` marker, a reference to a
+`Tools/` script that does not exist, and a `Phase 9 slice 2` label left on a record inside Phase 7's section.
+
+**The rest of what it corrected, each verified before it was touched.**
+- Section 4.2's new-files table named five files that were never created under those names. Three shipped
+  under other ones (`Inkling2MetalForward` + `Inkling2DevicePosition` + `Inkling2ChunkDriver` for the planned
+  engine; `Inkling2ExpertArena`, whose `Inkling2ArenaShardReader` is the pread path, for the planned streamer;
+  `Inkling2VisionForward` + `Inkling2ImagePrompt` for the planned vision) and two are unbuilt: the device
+  vision tower (no `inkling_vision` kernel exists and the tower runs on the host) and DSpark. The table says
+  which, and a note beside it says the table is the design map while `ls DynaMoE/DynaMoE/Inkling2/` is the
+  inventory.
+- Phase 7's own two records -- the INT8 storage contract and the INT8 cache reaching the device attention --
+  were filed under **Phase 8**'s heading and numbered 1 and 2 beside a global sequence already at 68, so a
+  reader following Phase 8 (DSpark) read two KV-cache slices and a counter that restarted. They now sit under
+  Phase 7, labelled `Phase 7 slice 1` and `Phase 7 slice 2`, and Phase 8 has the status paragraph it never had:
+  **not started**, with the reason its own gate is the argument against rushing it (the DeepSeek sibling's
+  drafter accepted 31% of its drafts against a bar of about 47%, and its narrowest form is only 0.83-0.89x a
+  walk per position).
+- Phase 7 item 4 said the remaining lengths "are to be run at INT8" and then, three clauses later in the SAME
+  parenthetical, recorded slices 79 and 80 running them. One clause.
+- Slice 16 left the arena's eviction policy "deliberately still open". Slice 36 re-asked it on the walk's own
+  routing (0.6-1.0% compulsory misses, LRU 2.0x and 1.7x off the clairvoyant floor, an admission filter that
+  ships: 799,498 -> 594,352.8 MB read, position 497.7 -> 475.1 ms). Slice 22, and the phase-local twin that
+  was itself misfiled, said no device KV store kernel was dispatched; slice 79 built
+  `inkling_kv_store_int8_f32` and `Inkling2MetalForward.swift:3789` dispatches it, which the header's own
+  slice-79 sentence already said. Both are annotated WHERE THEY ARE WRITTEN rather than rewritten: a slice
+  record's "what this does not do" is true of that slice.
+- Phase 9 item 1 quoted slice 85's `13 failed`. Slices 97 to 105 closed eleven of them, so the current `-O`
+  run is **3,093 started / 2,889 passed / 1 failed / 203 skipped** with the single red named.
+- Section 9 was titled "Initial implementation order for the next session" and every one of its six steps had
+  landed. It now says so, names where each step lives, keeps its rule, and points at what is actually next
+  (Phase 8 unstarted; then Phase 9's 16 GB envelope, which this machine cannot witness).
+- Section 7's DSpark row promised goldens, scripted turn tests and a width matrix that cannot exist while
+  Phase 8 has no type and no kernel. Marked.
+
+**What this does not do.** It changes no Swift, so slice 105's broad run remains the last measurement of the
+suite and nothing here spends 42 minutes re-proving a markdown edit; the three commands above were run
+instead, which is what a documentation change can be wrong about. It does not rewrite any slice record's
+NUMBERS, only annotates the two forward-looking sentences the tree has contradicted. It does not delete
+section 9's original list or history. And it does not take the layout question it makes visible: 37
+`### Slice N:` records covering Phase 6, Phase 7 and Phase 9 all still live under Phase 6's heading. That is
+named here rather than moved, because those records are read as one chronological run and splitting 3,000
+lines into three sections would break that to satisfy a heading.
+
+**Files.** `INKLING_2_MINI_SUPPORT_PLAN.md` (the corrections above plus this record), `Tools/plan_lint.py`
+(new, 217 lines), `AGENTS.md`. No Swift and no project file changed.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -6046,7 +6146,7 @@ own documented contract), `DeepSeekV41TestSupport.swift` (new, the three checkpo
 1. Ship BF16/FP16 correctness first, then reuse DynaMoE’s existing KV storage contract for local and global caches: `scale = max(abs(x), 1e-7) / 127`, independently per token and KV head for K and V; round and clamp signed stored values to +/-127; store scales as FP16. Read back `stored * scale`. Apply this after K convolution/clipping and V convolution/unweighted RMS normalization. This is not E4M3 and is independent of expert-activation quantization.
 2. Use split-K global decode attention and tiled prefill with relative-distance bias and log scaling beyond 8,192. *(Slice 31 priced the form and prototyped the split; slice 32 SHIPPED it for FP32 and INT8 with a 64-row chunk and up to 256 splits. In place, all 48 visits' attention at 1,032 positions went 172.8 ms -> 14.6 ms per position (11.84x), parity is 1.34e-5 absolute and 1.7e-6 against the host graph in the real visit stack, and a visit now stages 128 score rows at 32,768 rows instead of 131 KB, so the ceiling is gone. The same profile also ended this item's priority: attention is 1.7% of a visit and the expert mixture is 62%, so the tiled PREFILL half of this item stays open while the decode half is no longer the bottleneck.)*
 3. Integrate context precision and prompt/reply budgeting with `KVCacheProvisioning.turnFit`, including image-expanded spans and DSpark only when enabled.
-4. Test 1,024-ring rollover, 8,192-log-scale onset, 32K, 128K, 262K, and an opt-in larger configuration that the machine can actually provision. *(The rollover is RUN: slice 28 walked 1,032 positions on the device in both KV forms, and the ring, the full visits, the staging copy and prefix reuse all hold past the boundary. The remaining lengths are priced by slice 27 and are to be run at INT8. Slice 29 closed the INT8 width question at the boundary: it is per-position noise, not a boundary effect, so a bar there is stated relative to the FP32 row's margin. Slice 30 RAN the 8,192 onset as an INT8 walk of 8,200 positions -- ring, full visits, staging, prefix reuse and the `tau` application on the device all hold -- and priced 32K/128K/262K from the measured cost curve instead of guessing: ~11.5 h, ~4 days and ~13 days of wall time at INT8, so 32K is an overnight run at best here and the longer two are not practical gates on this machine. Slice 78 then RAN the 32K gate on the shipped position path -- 958-963 s, 32.62-32.72 ms a position, and the 11.5 h table 43x stale -- and slice 79 gave INT8 a bindable ring so the SAME length runs on that storage: measured 1763 s and 56.64 ms a position against FP32's 1832 s and 59.79-60.18, i.e. INT8 is now the cheaper form at a quarter of the KV bytes rather than 3.65x dearer, with the greedy token identical at 32,768 -- and slice 80 gave that storage the prefill path too, so the chunk driver fills an int8 slot with the store dispatch and an INT8 prompt batches its projections like FP32's: 1.935x at the median round against FP32's 1.710x, its chunk arm 12.4% cheaper, parity 4.2e-07 on a chunk of one.)*
+4. Test 1,024-ring rollover, 8,192-log-scale onset, 32K, 128K, 262K, and an opt-in larger configuration that the machine can actually provision. *(The rollover is RUN: slice 28 walked 1,032 positions on the device in both KV forms, and the ring, the full visits, the staging copy and prefix reuse all hold past the boundary. The remaining lengths are priced by slice 27 and were then run at INT8 by slices 79 and 80, whose arms follow. Slice 29 closed the INT8 width question at the boundary: it is per-position noise, not a boundary effect, so a bar there is stated relative to the FP32 row's margin. Slice 30 RAN the 8,192 onset as an INT8 walk of 8,200 positions -- ring, full visits, staging, prefix reuse and the `tau` application on the device all hold -- and priced 32K/128K/262K from the measured cost curve instead of guessing: ~11.5 h, ~4 days and ~13 days of wall time at INT8, so 32K is an overnight run at best here and the longer two are not practical gates on this machine. Slice 78 then RAN the 32K gate on the shipped position path -- 958-963 s, 32.62-32.72 ms a position, and the 11.5 h table 43x stale -- and slice 79 gave INT8 a bindable ring so the SAME length runs on that storage: measured 1763 s and 56.64 ms a position against FP32's 1832 s and 59.79-60.18, i.e. INT8 is now the cheaper form at a quarter of the KV bytes rather than 3.65x dearer, with the greedy token identical at 32,768 -- and slice 80 gave that storage the prefill path too, so the chunk driver fills an int8 slot with the store dispatch and an INT8 prompt batches its projections like FP32's: 1.935x at the median round against FP32's 1.710x, its chunk arm 12.4% cheaper, parity 4.2e-07 on a chunk of one.)*
 
 **Exit gates**
 
@@ -6055,6 +6155,34 @@ own documented contract), `DeepSeekV41TestSupport.swift` (new, the three checkpo
 - Memory accounting matches allocated bytes, including two FP16 scales per KV head/token and prefill workspace.
 - A 1M-token configuration is represented by the plan and can run only where its measured budget allows; no blanket 32 GB claim is made.
 - Repeated long conversations preserve prefix correctness and show no unbounded per-turn loop-message or index-state growth.
+
+**Progress: Phase 7 slice 1, the INT8 storage contract in Inkling 2's KV cache (2026-11-25).**
+
+`Inkling2VisitState` now holds its KV rows in either `Inkling2KVStorage.float32` (the default, and every existing path) or `.int8`, which is DynaMoE's KV contract applied per (token, KV head) for K and V independently: `scale = max(abs(x), 1e-7) / 127`, the stored value rounded and clamped to +/-127, the scale kept as FP16, and a read back `stored * scale`. `Inkling2KVQuantization` is the rule in one place, written on the host exactly as `store_kv_cache_fp8` writes it on the device -- a divergence there would make a cache's bytes depend on which path wrote them, and a resumed prefix would then dequantize differently than the turn that produced it.
+
+The stored rows stay private and `keys`/`values` return the dequantized FP32 rows, so every reader (attention, the profile dump, the device staging copy) is unchanged and none of them needs to know the storage. `Inkling2SequenceState.init` threads `storage` and `kvHeads` into every visit, both defaulted so nothing existing moves.
+
+- **Pinned with no model** (`Inkling2KVStorageTests`, 9 cases): hand-computed goldens for the scale and the stored bytes (worked out from the formula, not from the implementation), the clamp on overflow, the one-step round-trip bound, the ring dropping the OLDEST row in both storages, a rollback removing the same rows an append added, a per-head scale (one head's large values must not coarsen another's small ones), and a zero row staying zero.
+- **The zero row is the trap this pins**: a row of zeros gets the FLOORED scale `1e-7/127`, which rounds to zero in FP16, so the byte and the scale multiply to zero only because the byte is zero too. Any nonzero stored value in such a row would vanish -- which is why the scale is floored rather than left to `max(abs)`.
+- **A decoded copy on the side is no memory saved, and the first cut had one.** The INT8 rows were stored AND their FP32 dequantization was kept beside them, which would have made the setting cost more than FP32, not less. The accessors now dequantize on demand (`stored * scale`, per head) and `residentBytes` bills the true representation, pinned by `testInt8HoldsLessThanFloat32` (64 rows of 128 values: FP32 is 65,536 B, INT8 is 18,432 B -- under a third). The device staging copy is the one place a whole window is dequantized once, because that block is transient while the cache's copy would live for every retained position.
+- **The head width is a contract, not a division:** the device kernel takes a `simd_max` over one head's `headDim`, so the host scale must cover exactly `kvWidth / kvHeads`, and `headWidth` says so.
+- **`Fatal access conflict detected` is what an overlapping `inout` access looks like**, not a wrong number: reading `storedKeys` from inside the closure that held `&storedKeys` trapped six of the ten cases. The width is now taken before the closure.
+- **The budget prices the storage now.** `KVCacheProvisioning.turnFit` takes `kvStorage` (default FP32, so every existing caller is unchanged) and prices an INT8 turn at one byte per element plus `2 x kvHeads x 2 B` of FP16 scales per row -- so a turn that FP32 clamps by budget is not clamped in INT8. The scale bytes are why it is not a clean 4x, pinned by `testInt8StorageAffordsMoreContextOnTheSameBudget` (a fixture that asserts it actually clamps first, otherwise it would prove nothing).
+- **INT8 is deliberately not a `KVCachePrecision` case**: that enum is the generic runtime's FP8 (E4M3), a different store rule with different bytes, and folding one into the other would price a cache the kernels do not write.
+- **Not done in this slice:** the device store kernel for the Inkling path (the generic `store_kv_cache_fp8` is the contract's reference, not yet dispatched by Inkling's attention), and the INT8-vs-BF16 logit bound. The storage contract and its pricing are the pieces everything else reads.
+
+**Progress: Phase 7 slice 2, the INT8 cache reaches the device attention (2026-11-25).**
+
+`inkling_attention_int8_f32` is the FP32 kernel over stored rows: `device const char*` keys and values plus one FP16 scale per (row, KV head). A scale covers a whole KV head, so it comes out of the sums -- `score = (q . stored) * kScale * scaling + bias`, the value fold weighted by `softmax(row) * vScale` -- the arithmetic `gqa_attention_decode_fused_fp8` uses, and the same number `Inkling2KVQuantization.load` produces when it dequantizes per element. Everything else (relative bias, sink, threadgroup score staging, the four-accumulator fold) is deliberately a copy of the FP32 kernel.
+
+The workspace is what spends the storage choice on memory. `Inkling2DeviceWorkspace` now carries `stagedStorage`, and its KV staging is laid out for one form: FP32 bytes, or one byte per element plus a per-(row, head) FP16 scale block beside it. `stage(_:)` copies the cache's stored bytes with `memcpy` in INT8 (the host never dequantizes to move a window), and REFUSES a visit whose storage differs from the workspace's -- reading a byte row as floats is a plausible number, not an error the GPU would report. `attention(...)` makes the same check and picks the kernel by `state.storage`.
+
+- **`headsByVisit` is the geometry fix this needed.** A scale covers one KV head, so a sliding visit must be quantized under `swaNumKeyValueHeads`, not the full layers' count -- otherwise its scales sit over the wrong spans while the bytes still look right. `Inkling2SequenceState.init` now takes per-visit counts and `Inkling2CPUForward` derives them from the plan; the shipped checkpoint's two geometries happen to agree, which is exactly why this would have gone unnoticed.
+- **The host graph read the cache per element.** `Inkling2Forward.attention` asked `state.keys[row]` inside the row loop, which in INT8 dequantizes the whole window per row per head -- a quadratic decode of the cache per position. The rows are read once for the stage now.
+- **Reachable at last, and opt-in.** `Inkling2ForwardOptions.kvStorage` threads into the sequence; a turn selects it from `dynamoe_inkling_kv_storage` (`int8`, or the default `float32`), and both the cached forward and the cached device half are keyed by the storage so switching cannot reuse a sequence built for the other form. The memory plan is priced at the storage's real element width, so the INT8 choice buys the context it claims (scales are ~1.5% of an INT8 record and are not re-priced). A dedicated key rather than the generic `dynamoe_kv_cache_precision`, which is E4M3 for another engine's kernels.
+- **The selector came from the decisions API, not from taste**: a dedicated preference scored 0.87 (confidence 0.81) against reusing the global KV precision; the FP32 default scored 0.71 -- mid-band -- so the default stays the reference graph's, with INT8 an explicit opt-in.
+- **Pinned with no model:** the INT8 kernel against the host rule's own dequantization on a fixture where a wrong KV-head mapping, a row-wide scale, a dropped value scale, a short threadgroup or a negative distance each change the answer (`testTheInt8AttentionMatchesTheHostRule`); the staging layout byte-for-byte and scale-for-scale, the 4x buffer ratio, and the refusal of the other storage (`testAnInt8VisitStagesItsCompactRows`); per-visit head counts and the options-to-sequence plumbing (`testEachVisitQuotesItsOwnGeometrysHeadCount`, `testTheForwardOptionsChooseTheSequencesStorage`).
+- **Not done in this slice:** there is no settings UI for the key yet (it is read from `UserDefaults` like `dynamoe_agent_session_floor`); the checkpoint-gated INT8-versus-FP32 device comparison and the Phase 2 elementwise logit bound have not been run; and KV rows still arrive from the host (`Inkling2VisitState.append` quantizes them), so no device *store* kernel is dispatched -- `store_kv_cache_fp8` remains the contract's reference. *(The settings row and the INT8-versus-FP32 host comparison were closed by slice 21; and the device store kernel by slice 79, whose `inkling_kv_store_int8_f32` is the INT8 ring's only writer.)*
 
 ### Phase 8: Optional bundled DSpark
 
@@ -6075,39 +6203,13 @@ own documented contract), `DeepSeekV41TestSupport.swift` (new, the three checkpo
 - A disabled DSpark costs no sidecar memory or target capture overhead.
 - Shipped speedup is reproduced over multiple runs and includes draft, verify, head, and expert-fill costs. Poor acceptance falls back to walking without user-visible failure.
 
-**Progress: slice 1, the INT8 storage contract in Inkling 2's KV cache (2026-11-25).**
-
-`Inkling2VisitState` now holds its KV rows in either `Inkling2KVStorage.float32` (the default, and every existing path) or `.int8`, which is DynaMoE's KV contract applied per (token, KV head) for K and V independently: `scale = max(abs(x), 1e-7) / 127`, the stored value rounded and clamped to +/-127, the scale kept as FP16, and a read back `stored * scale`. `Inkling2KVQuantization` is the rule in one place, written on the host exactly as `store_kv_cache_fp8` writes it on the device -- a divergence there would make a cache's bytes depend on which path wrote them, and a resumed prefix would then dequantize differently than the turn that produced it.
-
-The stored rows stay private and `keys`/`values` return the dequantized FP32 rows, so every reader (attention, the profile dump, the device staging copy) is unchanged and none of them needs to know the storage. `Inkling2SequenceState.init` threads `storage` and `kvHeads` into every visit, both defaulted so nothing existing moves.
-
-- **Pinned with no model** (`Inkling2KVStorageTests`, 9 cases): hand-computed goldens for the scale and the stored bytes (worked out from the formula, not from the implementation), the clamp on overflow, the one-step round-trip bound, the ring dropping the OLDEST row in both storages, a rollback removing the same rows an append added, a per-head scale (one head's large values must not coarsen another's small ones), and a zero row staying zero.
-- **The zero row is the trap this pins**: a row of zeros gets the FLOORED scale `1e-7/127`, which rounds to zero in FP16, so the byte and the scale multiply to zero only because the byte is zero too. Any nonzero stored value in such a row would vanish -- which is why the scale is floored rather than left to `max(abs)`.
-- **A decoded copy on the side is no memory saved, and the first cut had one.** The INT8 rows were stored AND their FP32 dequantization was kept beside them, which would have made the setting cost more than FP32, not less. The accessors now dequantize on demand (`stored * scale`, per head) and `residentBytes` bills the true representation, pinned by `testInt8HoldsLessThanFloat32` (64 rows of 128 values: FP32 is 65,536 B, INT8 is 18,432 B -- under a third). The device staging copy is the one place a whole window is dequantized once, because that block is transient while the cache's copy would live for every retained position.
-- **The head width is a contract, not a division:** the device kernel takes a `simd_max` over one head's `headDim`, so the host scale must cover exactly `kvWidth / kvHeads`, and `headWidth` says so.
-- **`Fatal access conflict detected` is what an overlapping `inout` access looks like**, not a wrong number: reading `storedKeys` from inside the closure that held `&storedKeys` trapped six of the ten cases. The width is now taken before the closure.
-- **The budget prices the storage now.** `KVCacheProvisioning.turnFit` takes `kvStorage` (default FP32, so every existing caller is unchanged) and prices an INT8 turn at one byte per element plus `2 x kvHeads x 2 B` of FP16 scales per row -- so a turn that FP32 clamps by budget is not clamped in INT8. The scale bytes are why it is not a clean 4x, pinned by `testInt8StorageAffordsMoreContextOnTheSameBudget` (a fixture that asserts it actually clamps first, otherwise it would prove nothing).
-- **INT8 is deliberately not a `KVCachePrecision` case**: that enum is the generic runtime's FP8 (E4M3), a different store rule with different bytes, and folding one into the other would price a cache the kernels do not write.
-- **Not done in this slice:** the device store kernel for the Inkling path (the generic `store_kv_cache_fp8` is the contract's reference, not yet dispatched by Inkling's attention), and the INT8-vs-BF16 logit bound. The storage contract and its pricing are the pieces everything else reads.
-
-**Progress: slice 2, the INT8 cache reaches the device attention (2026-11-25).**
-
-`inkling_attention_int8_f32` is the FP32 kernel over stored rows: `device const char*` keys and values plus one FP16 scale per (row, KV head). A scale covers a whole KV head, so it comes out of the sums -- `score = (q . stored) * kScale * scaling + bias`, the value fold weighted by `softmax(row) * vScale` -- the arithmetic `gqa_attention_decode_fused_fp8` uses, and the same number `Inkling2KVQuantization.load` produces when it dequantizes per element. Everything else (relative bias, sink, threadgroup score staging, the four-accumulator fold) is deliberately a copy of the FP32 kernel.
-
-The workspace is what spends the storage choice on memory. `Inkling2DeviceWorkspace` now carries `stagedStorage`, and its KV staging is laid out for one form: FP32 bytes, or one byte per element plus a per-(row, head) FP16 scale block beside it. `stage(_:)` copies the cache's stored bytes with `memcpy` in INT8 (the host never dequantizes to move a window), and REFUSES a visit whose storage differs from the workspace's -- reading a byte row as floats is a plausible number, not an error the GPU would report. `attention(...)` makes the same check and picks the kernel by `state.storage`.
-
-- **`headsByVisit` is the geometry fix this needed.** A scale covers one KV head, so a sliding visit must be quantized under `swaNumKeyValueHeads`, not the full layers' count -- otherwise its scales sit over the wrong spans while the bytes still look right. `Inkling2SequenceState.init` now takes per-visit counts and `Inkling2CPUForward` derives them from the plan; the shipped checkpoint's two geometries happen to agree, which is exactly why this would have gone unnoticed.
-- **The host graph read the cache per element.** `Inkling2Forward.attention` asked `state.keys[row]` inside the row loop, which in INT8 dequantizes the whole window per row per head -- a quadratic decode of the cache per position. The rows are read once for the stage now.
-- **Reachable at last, and opt-in.** `Inkling2ForwardOptions.kvStorage` threads into the sequence; a turn selects it from `dynamoe_inkling_kv_storage` (`int8`, or the default `float32`), and both the cached forward and the cached device half are keyed by the storage so switching cannot reuse a sequence built for the other form. The memory plan is priced at the storage's real element width, so the INT8 choice buys the context it claims (scales are ~1.5% of an INT8 record and are not re-priced). A dedicated key rather than the generic `dynamoe_kv_cache_precision`, which is E4M3 for another engine's kernels.
-- **The selector came from the decisions API, not from taste**: a dedicated preference scored 0.87 (confidence 0.81) against reusing the global KV precision; the FP32 default scored 0.71 -- mid-band -- so the default stays the reference graph's, with INT8 an explicit opt-in.
-- **Pinned with no model:** the INT8 kernel against the host rule's own dequantization on a fixture where a wrong KV-head mapping, a row-wide scale, a dropped value scale, a short threadgroup or a negative distance each change the answer (`testTheInt8AttentionMatchesTheHostRule`); the staging layout byte-for-byte and scale-for-scale, the 4x buffer ratio, and the refusal of the other storage (`testAnInt8VisitStagesItsCompactRows`); per-visit head counts and the options-to-sequence plumbing (`testEachVisitQuotesItsOwnGeometrysHeadCount`, `testTheForwardOptionsChooseTheSequencesStorage`).
-- **Not done in this slice:** there is no settings UI for the key yet (it is read from `UserDefaults` like `dynamoe_agent_session_floor`); the checkpoint-gated INT8-versus-FP32 device comparison and the Phase 2 elementwise logit bound have not been run; and KV rows still arrive from the host (`Inkling2VisitState.append` quantizes them), so no device *store* kernel is dispatched -- `store_kv_cache_fp8` remains the contract's reference. *(The settings row and the INT8-versus-FP32 host comparison were closed by slice 21; the device store kernel is still not dispatched.)*
+**Status: not started** (not built). `Inkling2/Inkling2DSpark.swift` does not exist, no `Inkling2DSpark` type is declared anywhere in the target, and `ComputeShaders.metal` holds no `inkling_dspark` kernel, so every gate above is unmet and the DSpark row of section 7's matrix describes tests that will exist when the work does. Its own history is the argument against rushing it: the DeepSeek sibling's drafter accepts 31% of its drafts against a bar of about 47%, a five-wide chain loses about 30% against just walking, and its narrowest form (width two) is only 0.83-0.89x a walk per position, which is why that port's verify question is closed at widths two, three and five rather than open.
 
 ### Phase 9: Release hardening and sustained dogfood
 
 **Work**
 
-1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements. *(Slice 85 RAN it: the whole `DynaMoETests` target at `-O` on fresh derived data -- 289 classes, 2,819 passed, 13 failed, 206 skipped and 0 failures inside this port -- plus the Rust core (22) and the server smoke class in isolation (29). The Metal debug layer needed four test-harness fixes before it could answer (three unrounded or oversized threadgroup stagings and one missing buffer binding), and it is now clean: 108 passed, 0 violations, 0 restarts. The 13 failures are named with their causes in slice 85's table; none is reachable from this port's turn path.)*
+1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements. *(Slice 85 RAN it: the whole `DynaMoETests` target at `-O` on fresh derived data -- 289 classes, 2,819 passed, 13 failed, 206 skipped and 0 failures inside this port -- plus the Rust core (22) and the server smoke class in isolation (29). The Metal debug layer needed four test-harness fixes before it could answer (three unrounded or oversized threadgroup stagings and one missing buffer binding), and it is now clean: 108 passed, 0 violations, 0 restarts. The 13 failures are named with their causes in slice 85's table; none is reachable from this port's turn path.)* *(Slices 97 to 105 then closed eleven of the thirteen, so a `-O` run today is 3,093 started / 2,889 passed / 1 failed / 203 skipped, and the one failure is `testQwen38FlashNextForward`, which is model- and hardware-bound and outside this port.)*
 2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)* *(Slice 87 took the first and the last of those five, and the last was ALREADY WRONG rather than merely unwitnessed: "this prompt does not fit" had three answers -- the server's token ceiling threw a 400 with no code, the generic KV gate threw `promptTooLong` (400 + `context_length_exceeded`), and this family's own guard threw `engineNotReady`, i.e. a 503 that tells an SDK to retry a prompt only the caller can shorten. The guard now throws `promptTooLong` and the ceiling carries the code, and three default-run cases pin it in 4.99 s: a real turn cancelled on its first frame (1 of 128 tokens, slot returned, `.failedTurn` kind `.cancelled`), the engine's refusal measured at the checkpoint's declared ceiling plus one position (1,048,577 vs a provisioned 1,048,576), and the ceiling over a real listening server on BOTH protocols with the code asserted on the OpenAI envelope. Still unwitnessed: a request queued behind a real turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 88 took the queue: a real turn launched through `CompletionEngine.launchTurn` -- the chat UI's own path -- holds the single-flight slot while real HTTP requests arrive with `dynamoe_server_queue_timeout` lowered to 1.0, and each waits a measured 1.02 s before the answer the queue promises, on both transports: 408 `request_timeout` with a message naming the in-app generation on the non-streaming route, and an error frame plus `[DONE]` inside the already-committed 200 on the streaming one, the latter with its row recording `200` + `streamTermination: .errorFrame` rather than a 408. Two default-run cases, 5.0-5.4 s, and NO production change -- SubQ's `is_a_defect_hunt` predicted a defect at 0.8047 and the queue's wiring, both message strings and the row all matched what slices 83-85 described. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 89 took the long resumed session, and it was WORSE than unwitnessed: turn two of a real conversation reused 182 of 211 prompt rows, i.e. the first prompt plus one token, because the renderer re-wrapped the raw assistant turn in markers it already carried and `isLingModel` (a substring match on `inkling2_loop`) made `assistantTurnCloseTag` answer `<|role_end|>` for a family that never emits it. `Inkling2Prompt.splitRenderedAssistantTurn` reduces a rendered turn to its parts, `isLingModel` now asks `isInkling2Identity` first, and the same turn reports 197 of 209 with the streamed third at 225 of 238. The claim needed a number that did not exist, so `usage.prompt_tokens_details.cached_tokens` and the row's `cachedInputTokens` now carry it on the OpenAI routes (the Anthropic route keeps its exclusive `input_tokens`, so `count_tokens` stays honest). Two default-run cases, 12.0 s, on port 8788. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, and the 16 GB low-memory envelope. That list is the record of where item 2 stood at slice 89 and is kept as such; of it, the request queued behind a real SERVER turn was witnessed by slices 91, 93 and 94, and a model switch mid-preparation by slice 92 and slice 105. The 16 GB low-memory envelope is the one left, and it cannot be witnessed on this machine.)* *(Slice 90 took what the wire's `content` carries, which was slice 89's named next candidate, and it was a DEFECT rather than a gap: `TurnTextSplitter` looks for the reasoning tags every other family emits while this checkpoint writes its own role and block markers, so it answered "no reasoning" and handed the whole raw generation to `responseText` -- reasoning included, `<|message_model|><|content_thinking|>` in front of it and `reasoning_content` null. `Inkling2Reply` is this family's own walker (reasoning blocks, text blocks, call blocks canonicalized, and append-only, so a streaming delta never has to shrink); the engine's Inkling branch splits through it with the generic splitter kept as the fallback for text that is not this family's rendering; and the chat UI's history rebuild now strips a stored call block and renders the call from its record, so a tool turn's call reaches the prompt once instead of twice. Ten weightless cases plus one over a real socket on port 8789 (both of the turn's openings), 17 s. The one thing that had to move was the two-picture device gate's `responseText` assertion, which now reads `rawDecodedText`: with a 24-token budget the model can spend the whole turn in its thinking channel, and an empty answer beside a full reasoning field is the honest report.)*
 3. Update the README/project docs, settings/help, architecture labels, quantization display, conformance ledger, and `Benchmarks/PERF_FINDINGS.md` with final findings and rejected optimizations. *(Slice 81 did this family's half: README, the settings guide's KV card, the availability and load comments, the conformance ledger's log line, and a new `Benchmarks/PERF_FINDINGS.md` section carrying the shipped ladder, the measured negatives and the open items. The ARCHITECTURE label and the quantization display were already correct and are pinned by `testDiscoveryNamesTheFamilyAndItsQuantization`. Item 4 -- the validated-revision contract -- was CLOSED by slice 82
 (`Inkling2CheckpointIdentity`), which is recorded in item 4's own entry below.)*
@@ -6144,26 +6246,41 @@ cd core && cargo test
 
 cd DynaMoE
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-xcodebuild test \
+xcodebuild build-for-testing \
+  -project DynaMoE.xcodeproj \
+  -scheme DynaMoE \
+  -destination 'platform=macOS,arch=arm64' \
+  -derivedDataPath /tmp/dd_dsv41_opt \
+  SWIFT_OPTIMIZATION_LEVEL=-O
+
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+xcodebuild test-without-building \
   -project DynaMoE.xcodeproj \
   -scheme DynaMoE \
   -destination 'platform=macOS,arch=arm64' \
   -parallel-testing-enabled NO \
-  -only-testing:DynaMoETests/Inkling2LogicTests
+  -derivedDataPath /tmp/dd_dsv41_opt \
+  -only-testing:DynaMoETests/Inkling2ConfigTests
 ```
+
+`xcodebuild test` is deliberately not the form above: it rebuilds the derived data at Debug's `-Onone`, so a later `test-without-building` silently runs unoptimized (AGENTS.md records the 40-minute suite that took 7h50m and the microbenchmark that read 820 us against a 100 us bar). Pass `SWIFT_OPTIMIZATION_LEVEL=-O` on every build, or build once and only ever run `test-without-building`.
 
 For a single case:
 
 ```bash
--only-testing:DynaMoETests/Inkling2PublishedTurnTests/testAPublishedTextTurnMatchesReference
+-only-testing:DynaMoETests/Inkling2PublishedTensorTests/testEveryPublishedTensorHasARoleAndEveryRequiredRoleIsPresent
 ```
+
+Both identifiers must name something that EXISTS, which is not the same as naming a file: `Inkling2LogicTests` is a `.swift` file holding about thirty `XCTestCase` classes, and a filter naming `DynaMoETests/Inkling2LogicTests` runs **zero tests** and still exits 0 with `TEST EXECUTE SUCCEEDED` (measured, slice 106). The class half is `DynaMoETests/<ClassName>` and the case half is `DynaMoETests/<ClassName>/<testName>`; `Tools/plan_lint.py` checks every identifier this document prints against the test sources.
 
 Verify test freshness before trusting the run:
 
 ```bash
-strings /path/to/DerivedData/Build/Products/Debug/DynaMoETests.xctest/Contents/MacOS/DynaMoETests \
-  | grep -c testAPublishedTextTurnMatchesReference
+strings /tmp/dd_dsv41_opt/Build/Products/Debug/DynaMoE.app/Contents/PlugIns/DynaMoETests.xctest/Contents/MacOS/DynaMoETests \
+  | grep -c testEveryPublishedTensorHasARoleAndEveryRequiredRoleIsPresent
 ```
+
+The bundle is INSIDE the app, not beside it: `DynaMoETests` is app-hosted (`TEST_HOST`), so `Build/Products/Debug/DynaMoETests.xctest` does not exist on this project and the command above fails with "No such file" rather than reporting a stale build.
 
 Use the same derived-data path for `build-for-testing` and `test-without-building`. Keep real-checkpoint measurements in a separate `-O` derived-data directory so normal Debug products are untouched. Run with Metal validation before binding/layout work is declared complete.
 
@@ -6179,7 +6296,7 @@ Use the same derived-data path for `build-for-testing` and `test-without-buildin
 | Vision | Pixels/alpha/tiles/grid, tower fixtures, span pricing/order | Red/color/text images, multiple images, large-image pricing |
 | API | Both protocols, stream/non-stream, usage/refusals/log retention | Real HTTP image/tool turns and queue behavior |
 | Performance | Synthetic shapes plus parity instrumentation | Cold/warm published-width stage and whole-turn benchmarks |
-| DSpark | Draft/verify/rollback goldens and scripted turn tests | Width/acceptance/cost matrix |
+| DSpark | Draft/verify/rollback goldens and scripted turn tests (none exist: Phase 8 is not started, so there is no `Inkling2DSpark` type or `inkling_dspark` kernel) | Width/acceptance/cost matrix (not built) |
 
 ## 8. Highest-risk invariants
 
@@ -6196,14 +6313,18 @@ Use the same derived-data path for `build-for-testing` and `test-without-buildin
 11. DSpark rollback covers KV, convolution, Markov, and exact committed token counts before it can be enabled.
 12. New tensor roles, quant declarations, loop layouts, dtypes, or processor behavior fail closed until revalidated.
 
-## 9. Initial implementation order for the next session
+## 9. Initial implementation order (session one, and every step of it landed)
 
-1. Implement Phase 0’s reference/golden tooling and synthetic checkpoint.
-2. Land identity, strict config, tensor catalog, preflight, and primitive tests.
-3. Implement the host reference graph and validate all stage goldens.
-4. Build native packed expert GEMV, then the single-position Metal graph.
-5. Compare one whole text turn on the published checkpoint before adding any prefix, image, or speculative optimization.
-6. Continue through the phase exit gates rather than landing isolated kernels without their graph and state contracts.
+This was the order session one was told to take. All six steps shipped; the list is kept because its rule is still the rule.
+
+1. Phase 0's reference/golden tooling and synthetic checkpoint -- the producers the gates name are committed scripts under `Tools/` (`inkling2_goldens.py`, `inkling2_logits_ref.py`, `inkling2_compare_logits.py`, `inkling2_synthetic.py`, `inkling2_synthetic_golden.py`, `inkling2_reference_profile.py`, `inkling2_tool_goldens.py`, `inkling2_vision_goldens.py`); slices 83 and 84 are where the ones the logit gates named became one tool each.
+2. Identity, strict config, tensor catalog, preflight and primitives -- `Inkling2Config.swift`, `Inkling2Weights.swift`, `Inkling2Primitives.swift`, `Inkling2MemoryPlan.swift`, `Inkling2CheckpointIdentity.swift`.
+3. The host reference graph and its stage goldens -- `Inkling2Forward.swift`, `Inkling2Conformance.swift`, and the golden suites spread through `Inkling2LogicTests.swift`.
+4. Native packed expert GEMV, then the single-position Metal graph -- `Inkling2MetalForward.swift` and the `inkling_expert_row_f32` family.
+5. One whole text turn on the published checkpoint -- `Inkling2Turn.swift` plus `Inkling2DogfoodTests`, before any prefix, image or speculative optimization.
+6. Continue through the phase exit gates rather than landing isolated kernels without their graph and state contracts. This is the part still in force.
+
+What is actually next, in the order the records support: Phase 8 is not started, and its own gate says a draft width ships only if it beats ordinary decode after every cost (the DeepSeek sibling measured 31% acceptance against a 47% bar, twice); then Phase 9's one remaining live dimension is the 16 GB low-memory envelope, which this 128 GB machine cannot witness.
 
 ## 10. Primary references used for this analysis
 
