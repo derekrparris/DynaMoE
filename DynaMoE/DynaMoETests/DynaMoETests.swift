@@ -12959,7 +12959,24 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         }
     }
 
+    /// Live-internet cases are opt-in: `touch /tmp/dynamoe_live_web` (or set
+    /// `DYNAMOE_LIVE_WEB=1`) to run them. xcodebuild does not forward the shell
+    /// environment into an app-hosted test, so the marker file is the reliable
+    /// switch. A default run must not depend on the open internet: these two
+    /// cases were red in every recorded broad run from slice 90 through slice
+    /// 98 while the tools themselves worked, and a case that cannot run is not
+    /// a case that passes (`#99`).
+    private func requireLiveWeb() throws {
+        let viaEnvironment = ProcessInfo.processInfo.environment["DYNAMOE_LIVE_WEB"] == "1"
+        let viaMarker = FileManager.default.fileExists(atPath: "/tmp/dynamoe_live_web")
+        guard viaEnvironment || viaMarker else {
+            throw XCTSkip("live internet is opt-in: touch /tmp/dynamoe_live_web or set DYNAMOE_LIVE_WEB=1")
+        }
+    }
+
     func testHeadlessChromeWebSearchToolExecution() async throws {
+        try requireLiveWeb()
+
         let tool = WebSearchTool()
         let result = try await tool.execute(
             arguments: ["query": "Metal framework Apple Developer"],
@@ -12967,33 +12984,96 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
             maxOutputLength: 4000
         )
 
-        XCTAssertTrue(result.isCompleted, "Tool execution should complete")
+        // `isCompleted` is "this result ends the agent run", not "the call
+        // succeeded" (see `AgentTool.execute`). A search is always one more
+        // step, so a SUCCESSFUL search reports false.
+        XCTAssertFalse(result.isCompleted, "web_search must never end the agent run")
         XCTAssertFalse(result.resultJSON.isEmpty, "Result JSON should not be empty")
 
-        if let data = result.resultJSON.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            XCTAssertNotNil(json["query"], "JSON should contain query")
-            let engine = json["engine"] as? String
-            XCTAssertTrue(engine == "headless_chrome" || engine == "brave_search", "Engine should be headless_chrome or brave_search")
-            if let results = json["results"] as? [[String: Any]] {
-                XCTAssertFalse(results.isEmpty, "Should find at least 1 search result")
-                if let first = results.first {
-                    XCTAssertNotNil(first["title"])
-                    XCTAssertNotNil(first["url"])
-                }
-            }
-        }
+        let data = try XCTUnwrap(result.resultJSON.data(using: .utf8), "Result JSON must be UTF-8")
+        let json = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "web_search must answer with a JSON object"
+        )
+        XCTAssertEqual(json["status"] as? String, "success", "a reachable search answers success, not an error envelope")
+
+        let payload = try XCTUnwrap(json["result"] as? [String: Any], "the envelope nests the payload under result")
+        XCTAssertEqual(payload["query"] as? String, "Metal framework Apple Developer")
+
+        let results = try XCTUnwrap(payload["results"] as? [[String: Any]])
+        XCTAssertFalse(results.isEmpty, "a live search for a common query should find at least 1 result")
+
+        // Derive the engine vocabulary from production rather than retyping it.
+        // This case used to assert "headless_chrome"/"brave_search", which
+        // `WebSearchTool` has never emitted; the wire carries the raw values of
+        // `WebSearchTool.Engine`.
+        let engines = Set(WebSearchTool.Engine.allCases.map(\.rawValue))
+        let engine = try XCTUnwrap(payload["search_engine"] as? String, "a search that found results names its engine")
+        XCTAssertTrue(engines.contains(engine), "search_engine must be one of \(engines.sorted()), got \(engine)")
+
+        let first = try XCTUnwrap(results.first)
+        XCTAssertNotNil(first["title"])
+        XCTAssertNotNil(first["url"])
     }
 
     func testHeadlessChromeDOMExtractionFallback() async throws {
+        try requireLiveWeb()
+
         let tool = WebFetchTool()
         let result = try await tool.execute(
             arguments: ["url": "https://example.com"],
             workingDirectory: nil,
             maxOutputLength: 2000
         )
-        XCTAssertTrue(result.isCompleted)
-        XCTAssertTrue(result.resultJSON.contains("Example") || result.resultJSON.contains("Domain"), "Should retrieve page content")
+
+        XCTAssertFalse(result.isCompleted, "web_fetch must never end the agent run")
+
+        let data = try XCTUnwrap(result.resultJSON.data(using: .utf8), "Result JSON must be UTF-8")
+        let json = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "web_fetch must answer with a JSON object"
+        )
+        XCTAssertEqual(json["status"] as? String, "success", "example.com is reachable and is not a soft-404 page")
+
+        let payload = try XCTUnwrap(json["result"] as? [String: Any], "the envelope nests the payload under result")
+        XCTAssertEqual(payload["url"] as? String, "https://example.com")
+        let content = try XCTUnwrap(payload["content"] as? String)
+        XCTAssertTrue(content.contains("Example") || content.contains("Domain"), "Should retrieve page content")
+    }
+
+    func testWebResearchToolsNeverEndTheAgentRun() {
+        // `isCompleted` means "this result ends the agent run", not "the call
+        // succeeded" (`AgentTool.execute`). The two live cases above read it as
+        // a success flag and asserted true against tools whose every path
+        // returns false, so they could not pass on any machine, network or not.
+        // This case holds the meaning against the one function that implements
+        // it, with no network, and pins the key that DOES carry success.
+        for tool in ["web_search", "web_fetch"] {
+            XCTAssertFalse(
+                ToolExecutionStatus.success.endsAgentRun(toolName: tool, isCompleted: false),
+                "\(tool) success must keep the run going"
+            )
+            XCTAssertFalse(
+                ToolExecutionStatus.error.endsAgentRun(toolName: tool, isCompleted: false),
+                "a failed call cannot end the run"
+            )
+        }
+        XCTAssertTrue(
+            ToolExecutionStatus.success.endsAgentRun(toolName: "complete", isCompleted: false),
+            "complete ends the run without flagging isCompleted"
+        )
+        // The flag is the harness's forced-synthesis stop and is deliberately
+        // tool-agnostic: any successful result may end the run when it is set.
+        // That is exactly why every research tool leaves it false.
+        XCTAssertTrue(
+            ToolExecutionStatus.success.endsAgentRun(toolName: "shell_run", isCompleted: true),
+            "the forced-synthesis stop ends the run by flagging isCompleted"
+        )
+
+        let ok = AgentHarness.toolSuccessJSON(tool: "web_fetch", data: ["url": "https://example.com"])
+        XCTAssertTrue(ok.contains("\"status\" : \"success\""), "the success signal is the envelope's status, not isCompleted")
+        let bad = AgentHarness.toolErrorJSON(tool: "web_fetch", error: "nope")
+        XCTAssertTrue(bad.contains("\"status\" : \"error\""), "the failure signal is the envelope's status")
     }
 
     // MARK: - Current Date & Time System Prompt Tests
@@ -13476,6 +13556,41 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
             XCTAssertTrue(chipSection["details"]?.contains("18-core CPU") == true)
             XCTAssertTrue(chipSection["details"]?.contains("32-core GPU") == true)
         }
+    }
+
+    func testTechspecsRowsKeepEveryRowThatPrecedesPrice() {
+        // The Price rule used to open a "row" at any element whose class merely
+        // STARTED with techspecs-row, and a rowheader label inside a row does
+        // exactly that. From there it ran forward to the first "Price" anywhere
+        // below and replaced the whole span, so every row in the gap vanished.
+        // The fixture above puts Finish above Price and lost it silently; this
+        // one is the general form, with two ordinary rows above a Price row, so
+        // the rule is pinned for any table shape rather than one page's (`#99`).
+        let html = """
+        <div class="techspecs-row" role="row">
+            <div class="techspecs-rowheader" role="rowheader">Chip</div>
+            <ul><li>Apple M5 Max chip</li></ul>
+        </div>
+        <div class="techspecs-row" role="row">
+            <div class="techspecs-rowheader" role="rowheader">Finish</div>
+            <div class="techspecs-column" role="cell">Silver</div>
+        </div>
+        <div class="techspecs-row" role="row">
+            <div class="techspecs-rowheader" role="rowheader">Price</div>
+            <div class="techspecs-column" role="cell">$2499</div>
+            <div class="techspecs-column" role="cell">$5499</div>
+        </div>
+        """
+
+        let cleaned = WebFetchTool.cleanHTMLStructure(html)
+
+        XCTAssertTrue(cleaned.contains("## Chip"), "the row above Finish must survive the Price rule")
+        XCTAssertTrue(cleaned.contains("## Finish"), "Finish must survive a following Price row")
+        XCTAssertTrue(cleaned.contains("## Price"), "Price must still be formatted")
+
+        let positions = ["## Chip", "## Finish", "## Price"].compactMap { cleaned.range(of: $0)?.lowerBound }
+        XCTAssertEqual(positions.count, 3, "all three row headings must be present")
+        XCTAssertEqual(positions, positions.sorted(), "rows must keep their document order")
     }
 
     func testAgentHarnessStructuredSectionsAndReleaseCyclePromptGuardrails() {

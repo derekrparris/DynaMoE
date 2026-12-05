@@ -5424,6 +5424,86 @@ byte-identical.
 `DynaMoETests.swift` (+155/-53 across four repaired cases and one new case).
 
 
+### Slice 99: One scraper rule deleted the row above it, and two cases read a run-ending flag as a success signal (Phase 9 item 2)
+
+**Route.** `next_slice` -> `scraper_cases` **0.8920 @ 0.8650** against `mechanical_stale` 0.0704,
+`qwen38_zero` 0.0166, `template_strip` 0.0129 and `completions_witness` 0.0081, with `is_coverage_defect`
+**0.9353 yes** and `scraper_grouping` **0.9688 yes**, so the three scraper cases were taken as one slice. A
+second route fixed the shape of the repair: `live_case_posture` -> `gate_behind_marker` **0.9828 @ 0.9770**
+against `rewrite_offline` 0.0125, `delete_with_record` 0.0038 and `keep_live_always` 0.0010;
+`add_semantic_case` **0.9983 yes**; `extractor_fix_scope` **0.9951 yes**.
+
+**Three red cases, two causes, and neither one was the cause they were filed under.** The three had been red in
+every recorded broad run from slice 90 through slice 98, nine runs, which reads like a fixture nobody had
+touched. Dumping what the tools actually produce showed both tools working: `web_search` returns ten results
+through headless Chrome and `web_fetch` reads `example.com` over the live network. Every failure was an
+assertion about a shape the production code has never had.
+
+**The extractor defect.** `WebFetchTool.cleanHTMLStructure` rewrites an Apple tech-specs table's Price and
+Finish rows into explicit sections. Both rules opened with `class="[^"]*techspecs-row[^"]*"`, which also matches
+`techspecs-rowheader`, the class of the LABEL CELL inside a row, because it begins with the same ten
+characters. From whichever element matched first, the rule then ran `(?s).*?Price` forward to the first "Price"
+ANYWHERE below and replaced the whole span. On a table that lists Finish above Price, that span is the Finish
+row, so the row disappeared: the dumped output held Price, Chip and Size and Weight, and no Finish at all. The
+only symptom in the suite was three assertions, one of them "must extract at least 4 structured sections" at a
+count of 3. This is a live path: a spec page's colour or finish options never reached the model, silently.
+
+**Anchor the row, then forbid crossing one.** The first fix anchored the class token on whitespace boundaries so
+only a real `techspecs-row` container opens a row, and it was still wrong: the case went red again with Chip
+and Finish both missing, because the rule then opened at the CHIP row and ran forward to the Price row's word.
+Anchoring fixed which element opens a row and said nothing about how far the body may travel. What fixes it is a
+negative lookahead over the same row tag inside the body
+(`(?:(?!<div class="techspecs-section)(?!<row tag>).)*?`), so a match cannot cross into a later row on its way to
+`Price` or `Finish`. Both rules are now one builder, `WebFetchTool.techspecsRowPattern(word:)`, over one
+constant, `techspecsRowOpenTag`, so "what a row is" has a single home and the two rules cannot disagree again.
+A spec table that puts Finish above Price simply works: `## Finish` / `Silver` is produced, and the section
+count is 4.
+
+**The flag that means something else.** `AgentTool.execute` returns `(resultJSON, stdout, stderr, isCompleted)`
+and two cases read the last slot as "the call succeeded". It is not: `ToolExecutionStatus.endsAgentRun` uses it
+to decide whether to STOP THE AGENT LOOP, `complete` ends the run, the forced-synthesis stop ends the run, and
+every research tool returns `false` on success and failure alike because a search or a fetch is always one more
+step. `WebSearchTool.execute` and `WebFetchTool.execute` both return `false` on every path, success included, so
+`XCTAssertTrue(result.isCompleted, "Tool execution should complete")` could not pass on any machine, network or
+not. The meaning existed only inside `endsAgentRun`, which is why two cases drifted from it, so it is now
+documented on the protocol requirement that defines the slot, and success is named where it actually lives: the
+envelope's `status` field, written by `toolSuccessJSON` / `toolErrorJSON`.
+
+**The live cases are opt-in now.** A default run must not depend on the open internet, and a case that cannot
+run is not a case that passes. Both are gated on `requireLiveWeb()` (`touch /tmp/dynamoe_live_web`, or
+`DYNAMOE_LIVE_WEB=1`; the marker file is the reliable switch because xcodebuild does not forward the shell
+environment into an app-hosted test), which matches the opt-in convention the measurement suites already use.
+Their assertions were then rewritten against the payload production emits: the envelope's `status`, the nested
+`result` object, `result.query`, `result.search_engine`, and `result.results[].title`/`url`. The search case had
+also asserted the engine was `headless_chrome` or `brave_search`, which `WebSearchTool` has never emitted, so
+the vocabulary now has one home as well: `WebSearchTool.Engine` (`brave`, `yahoo`, `wikipedia`, the same wire
+strings as before) and the case derives its set from `Engine.allCases`. Run with the marker set, both pass:
+ten results through `yahoo`/headless Chrome, and `example.com` with its title and content.
+
+**Two new default-run cases.** `testTechspecsRowsKeepEveryRowThatPrecedesPrice` pins the general form of the
+extractor defect (two ordinary rows above a Price row, all three headings present and in document order) so the
+rule is held for any table shape rather than one page's. `testWebResearchToolsNeverEndTheAgentRun` holds
+`isCompleted`'s meaning against `endsAgentRun` with no network, and pins that the success and failure signals
+are the envelope's `status`. Its first version asserted that a research tool cannot end the run even when a
+handler flags it, which FAILED, and the failure is worth keeping: the flag is deliberately tool-agnostic, any
+successful result ends the run when it is set, which is exactly why every research tool leaves it false.
+
+**Suite.** Broad run: **3,088 started, 2,881 passed, 4 failed, 203 skipped**, 0 restarts, and **5** assertion
+lines against slice 98's 15. A filtered `started`-line diff against `/tmp/test98b_broad.log` shows exactly the two
+new cases added and nothing removed. The repaired structured-sections case passes; the two live cases now skip
+without the marker and were run with it (`touch /tmp/dynamoe_live_web`) to prove they pass, ten results and a real
+`example.com` read. `ServerControllerSmokeTests` in isolation: **30 executed, 1 skipped, 0 failures**.
+
+**One of the eight was not repaired, it just passed.** `testInterAgentMessagingAndListTool` was red in slice 98's
+run and green in this one with no change touching it, so it is order-dependent on whatever an earlier case in the
+shared harness leaves behind, not fixed. The honest count is 8 -> 4 with one of the four being that case's own
+flakiness rather than a repair.
+
+
+**Files.** `AgentHarness.swift` (+62/-4 across the `isCompleted` doc, `WebSearchTool.Engine`, the row-tag
+constant and the pattern builder), `DynaMoETests.swift` (+147/-22 across three repaired cases and two new ones).
+
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
