@@ -15312,11 +15312,11 @@ DeepSeek entries `#58`/`#59` above apply to unchanged.
 - **INT8 without a bindable ring** -- a float ring copied into a quantized cache: 13.03-13.15 ms of staging
   copy at the window, 6.17x the rows a deep position reads, projecting to 121-122 ms/position at 32,768
   against FP32's 33.2-33.3. The ring made INT8 the cheaper form instead.
-- **A speculative verify (DSpark) has not even been started here, and that is a decision.** The checkpoint
+- **A speculative verify (DSpark) will not be started here, and that is a closed decision (slice 107).** The checkpoint
   publishes the three-layer draft block and Phase 8's gate requires widths 2-8 measured against ordinary
   decode before any of it ships. The PRIOR is the sibling port's measurement -- a narrow verify at
   0.83-0.89x a walk per position with 50-55% acceptance at width two, i.e. a round that emits ~2 tokens
-  for the cost of walking them -- and it is quoted as a prior, not as this family's result.
+  for the cost of walking them -- and it is quoted as a prior, not as this family's result. Slice 107 adopted that prior as the decision, on the record that no width was ever measured for this family.
 
 ### Open by decision, named rather than implied
 
@@ -15333,7 +15333,7 @@ DeepSeek entries `#58`/`#59` above apply to unchanged.
 3. **`Tools/inkling2_goldens.py` was never committed**, so the three gates resting on
    `/tmp/inkling2_host_goldens.json` (`blockResidual`, `middleCycle`, `relativeBias`) cannot be re-checked on a
    fresh machine -- the same class of loss as the logit dump `#78` above diagnosed.
-4. **DSpark is unbuilt by decision** (see the rejected list; its gate is unmeasured for this family), and
+4. **DSpark is closed by decision and will not be built** (slice 107; see the rejected list, and its gate stays unmeasured for this family because nothing here will measure it), and
    Phase 7's tiled PREFILL half stays open on purpose: attention is 1.7% of a visit and the mixture is 62%.
 
 ### Reading rules for anything measured here

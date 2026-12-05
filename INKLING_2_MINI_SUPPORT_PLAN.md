@@ -128,6 +128,11 @@ a prefill position goes **15.31 -> 14.29 ms (1.072x, TTFT 15.3 -> 14.3 s per 1,0
 6.7%)**, with the answer gate at **1.370e-06 over 32 positions and 0 greedy tokens moved** and the
 published visit parity unchanged to the digit at 2.2516988e-06 / 2.0398954e-06, and the decode side of that same rail has now been PRICED rather than inferred: the controller gates ride the attention half's own front buffer, so `attentionFront` books no device window on the shipped path and no bucket can hold them -- the slope over a repetition had to price them, and it says **1.512-1.525 ms of a 25.65 ms decoded position (5.9% of it, 6.2% of the 12-position walk it was measured on)**, not the fifth the chunk's 20.5% implied, with the rank-wide projection **0.722-0.764 ms (2.8-3.0%, 10.03-10.61 us a dispatch)** and the apply-plus-norm **0.757-0.783 (3.0-3.1%, 5.26-5.43)** summing to the whole within 1.4% and 0.240 ms of it the dependent launch floor at 1.11 us a dispatch, and the gate's 81 MB a position reading at **56 GB/s** against the 300-400 a coalesced GEMV measures -- so a perfect gate would still be ~0.44 ms, i.e. the whole lever is bounded above at 4.2% and it is NOT the next slice; the gates run on only 24 of the position's 48 visits (the message-building passes), the walk issues **1,938 dispatches a position** of which they are 216 (11.1%), and every arm reproduced the control's 201,024 logits exactly, and the REST of that half has now been priced the same way: six pieces on a repeat-slope mask say **5.204-5.269 ms warm and 6.793-7.039 ms cold of a 25.65 ms decoded position (20.3-20.5% / 26.5-27.4%)**, and **6.72-6.79 ms warm / 8.31-8.56 cold (26.2-33.4%)** with the gates -- the three Q/K/V projections **1.815-1.828 / 2.534-2.541 ms** and the output gate plus grouped output **1.950-1.965 / 2.640-2.655**, i.e. 3.77-5.20 ms of the 6.72-8.56 is TWO weight reads of **1080 and 1296 MB a position at 429-471 GB/s cold (624-697 warm)**, at or above the 300-400 this machine's coalesced GEMVs measure and above the DeepSeek sibling's 352, so the only lever there is fewer BYTES and the projections are already FP8 where `affords` allows; the other four -- the attention kernel, the relative/sink pair, the two input convolutions and the three elementwise norms -- are **1.41-1.86 ms (5.5-7.3%) over 496 dispatches, of which 0.64-0.68 is the dependent launch floor at 1.10-1.17 us a dispatch**; and the kernel is the one piece that GROWS, so it was priced again on a seeded 1,024-row ring: **0.0496-0.0497 ms a visit against 0.0103-0.0106 at twelve rows (4.7-4.8x, 2.38 vs 0.50 ms a position)**, reproducible to 0.2% across two processes on the visit's DEVICE window after a wall-clock first cut read 0.036-0.126 (a 3.5x spread, withdrawn), which lifts the attention half to **7.08-8.79 ms (27.6-34.3%)** before the gates and **8.59-10.31 (33.5-40.2%)** with them -- and 8.59-10.31 plus the mixture's 10.8 already spends 75-82% of the 25.65 ms budget before the MLP front (2.8), the head (1.77) and the final norm, which is how this slice found that the 25.65 ms fixed point is a SHALLOW-context figure and a real decode at a full ring has to be re-budgeted before any percentage against it is trusted; every arm reproduced the control's 201,024 logits exactly, and the 25.65 ms fixed point that clause left as a SHALLOW-context figure has now been read the other way: it was taken on a 1,032-position walk whose sliding rings are full for 1,012 of its positions, so both depths were walked in one process on slice 66's own stream and the twelve-row form is **22.60-22.64 ms** while a full ring is **25.09-25.15 (+2.46-2.52, 10.9-11.2%)**, with the recorded fixed point **0.56 ms from the steady state and 3.01 ms from the shallow arm** -- and slice 76's own control was a BF16-projections walk (no `quantizedProjections`), which is most of why the two numbers could not be subtracted; the depth cost decomposes at **62-63% attention kernel and the rest row traffic**, because a position at the window reads **448.5 MB of KV rows** (190 GB/s for the whole cost, 503 GB/s for the part the kernel does not explain, i.e. the memory system's own limit), the kernel's curve being 0.0225-0.0231 / 0.0232-0.0237 / 0.0273-0.0284 / 0.0293-0.0300 / 0.0325-0.0336 / 0.0384-0.0389 / 0.0499-0.0505 ms a visit at 12 / 32 / 64 / 128 / 256 / 512 / 1,024 rows for a sliding visit and 0.0225-0.0230 / 0.0524-0.0529 / 0.0755-0.0770 at 12 / 1,024 / 2,056 for a full one, and the ONLY term that does not saturate is the full half at **+0.181-0.205 ms per further 1,024 rows** (which makes a 32K-row position ~31-32 ms and Phase 7's recorded ~11.5 h for a 32K arm ~40x stale); the chunk answer gate is unchanged at 1.370e-06 / 0 greedy tokens moved, the published parity at 2.2516988e-06 / 2.0398954e-06, ; and Phase 7's 32K gate has now RUN: a 32,768-position walk on the SHIPPED decode path -- `runPosition` and the shipped projection store, which slice 30's arm had neither of -- takes **958-963 s (16.0 min)** in three processes with a position at that length at **32.62-32.72 ms** (fitted 33.19-33.33), every one of thirty-two timing buckets agreeing within 1%, so the plan's recorded ~11.5 h / ~95 h / ~13 days are **43.0-43.2x / 62.8-63.1x / 74.2-74.6x stale** and the lengths Phase 7 called impractical are 1.51 h and 4.19-4.20 h (even the checkpoint's declared 262,144 is an overnight run); the marginal row is **+0.323-0.341 ms per 1,024 rows to 16,384 and +0.177-0.185 above it**, halving at exactly the length where the 256-split cap widens the attention chunk from 64 rows to 128, which makes slice 77's +0.181-0.205 the HIGH-length slope and not the low one, while the per-visit path the recorded table was fitted to is 1.301-1.313x the shipped one at the window; and Phase 7's INT8 form is **3.65-3.66x SLOWER at length** because only a float32 ring can be bound -- 13.03-13.15 ms of KV staging copy at the window, 6.17x the rows a deep position reads, projecting to **121.2-121.9 ms a position (66-67 min a walk)** at 32,768 against 33.19-33.33 for float32, with `runPosition` REFUSING a copied ring outright, so a bindable INT8 ring is named as the next build (worth ~80 ms of a 32K position) and not built; the chunk answer gate is unchanged at 1.370e-06 / 0 greedy tokens moved, the published parity at 2.2516988e-06 / 2.0398954e-06 (both positions), and the focused set green at 149 tests / 49 skipped**
 
+**Closed by decision (slice 107):** Phase 8 (optional bundled DSpark) will not be built, and Phase 9's
+last remaining testing item, the 16 GB RAM envelope, is closed: that envelope was measured on the
+reference M1 Pro and cannot be re-witnessed on a 128 GB machine. What is left is named in section 9,
+and it is reference-bound plus this document's own layout.
+
 **Checkpoint under analysis:** `thinkingmachines/Inkling-2-Mini`  
 **Pinned checkpoint revision:** `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (the only revision the repository publishes; an earlier `ed40e7da...` pin resolved to nothing and silently skipped every checkpoint case)  
 **Local snapshot:** `~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195`  
@@ -6139,6 +6144,57 @@ lines into three sections would break that to satisfy a heading.
 **Files.** `INKLING_2_MINI_SUPPORT_PLAN.md` (the corrections above plus this record), `Tools/plan_lint.py`
 (new, 217 lines), `AGENTS.md`. No Swift and no project file changed.
 
+### Slice 107: The two open items no amount of work here could close, closed on the record
+
+**What it is.** A user-directed slice, not a routed candidate. Slice 106 closed with Phase 8 still
+"not started" and Phase 9 item 2 still holding "the 16 GB low-memory envelope is the one left, and it
+cannot be witnessed on this machine", and both were left as open work a reader would be expected to pick
+up. Neither is pickable, and the difference between "optional" and "closed" is the whole of this
+slice. Two questions were routed about the SHAPE of the closure rather than about whether to make it:
+"keep the work items and gates as the design record, or delete them" answered 0.9983 at 0.9975 for
+keeping them, and "state the closure as a decision with the evidence that exists, or state it as a proven
+result for this family" answered 0.9981 at 0.9972 for the decision form.
+
+**Phase 8 (DSpark) is closed, not built, and what was NOT proven is the part worth recording.** The
+phase's own gate already said a width ships only if it beats ordinary decode after every cost, and the
+numbers that decide that belong to the DeepSeek V4.1 sibling, which built its drafter and measured it:
+31% acceptance against a bar of about 47%, a five-wide chain losing about 30% against just walking, and a
+narrow (width two) verify costing 0.83-0.89x a walk per position even at 50-55% acceptance. No DSpark
+width was EVER measured for Inkling 2 Mini, so the record says so in as many words rather than letting a
+future reader infer a measurement that never happened. The economic half is this family's own and it
+points the same way: a decoded position here is 22.6-25.2 ms, and the faster the walk, the higher the
+acceptance a draft needs, so there is no width left that can clear the bar. The six work items and four
+exit gates are kept verbatim as the design record, and the section now also says what reopening it would
+take, because "closed" without that is a wall rather than a decision.
+
+**Phase 9's 16 GB item is closed as a TESTING item, and it was never untested.** The envelope was
+measured on the reference M1 Pro, and this phase already carries those measurements: every model-free
+Inkling suite green there, all five published-tensor cases including the 57 s row-reading one, the six
+device cases that are slow at `-Onone` rather than hung, the two 9+ GB bank bindings that returned zeros,
+and the three memory bugs the turn path hid behind each other. What cannot happen is a re-run on a 128 GB
+M5 Max, and an item that only a machine purchase can advance does not belong in a plan of work.
+
+**Also corrected, where the closure made the surrounding prose false.** Section 7's DSpark matrix row
+promised goldens and a width matrix; section 8's invariant 11 still required rollback proof "before it can
+be enabled"; Phase 9's exit gate still asked for support "on the stated hardware/memory envelope" as if
+both halves were live; and section 9 still pointed at these two items as what is next. Each now says what
+was decided. `README.md`'s "Still open, named rather than implied" paragraph moved DSpark to a closed
+decision and left the two reference-bound items where they were, and `Benchmarks/PERF_FINDINGS.md`'s
+rejected list and its "Open by decision" item 4 now say closed rather than unbuilt.
+
+**What this slice does NOT do.** It does not claim a measurement of this family's drafter, does not delete
+the design record, and does not touch the DeepSeek packet's own DSpark row in `README.md`, which describes
+a draft block that WAS built and is deliberately unwired -- a different decision with its own numbers.
+It also does not fix the one defect it found while editing the header: the giant status paragraph at the
+top of this document ends MID-SENTENCE, at "the controller gates ride the attention ", and has done since
+before slice 106. Ending it needs the sentence its author meant, which no record carries, so it is named
+here rather than invented.
+
+**Verification.** `python3 Tools/plan_lint.py` reports 0 findings after the edit (300 test classes, 3 test
+identifiers, 57 paths, 29 scripts, 39 headings, 68 global records, 2 phase-local records), which is what
+keeps the newly added prose honest about paths and numbering. No Swift, no kernel and no test changed, so
+no suite was run: this slice adds no production behaviour to verify.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -6184,7 +6240,7 @@ The workspace is what spends the storage choice on memory. `Inkling2DeviceWorksp
 - **Pinned with no model:** the INT8 kernel against the host rule's own dequantization on a fixture where a wrong KV-head mapping, a row-wide scale, a dropped value scale, a short threadgroup or a negative distance each change the answer (`testTheInt8AttentionMatchesTheHostRule`); the staging layout byte-for-byte and scale-for-scale, the 4x buffer ratio, and the refusal of the other storage (`testAnInt8VisitStagesItsCompactRows`); per-visit head counts and the options-to-sequence plumbing (`testEachVisitQuotesItsOwnGeometrysHeadCount`, `testTheForwardOptionsChooseTheSequencesStorage`).
 - **Not done in this slice:** there is no settings UI for the key yet (it is read from `UserDefaults` like `dynamoe_agent_session_floor`); the checkpoint-gated INT8-versus-FP32 device comparison and the Phase 2 elementwise logit bound have not been run; and KV rows still arrive from the host (`Inkling2VisitState.append` quantizes them), so no device *store* kernel is dispatched -- `store_kv_cache_fp8` remains the contract's reference. *(The settings row and the INT8-versus-FP32 host comparison were closed by slice 21; and the device store kernel by slice 79, whose `inkling_kv_store_int8_f32` is the INT8 ring's only writer.)*
 
-### Phase 8: Optional bundled DSpark
+### Phase 8: Optional bundled DSpark (closed by decision, not built)
 
 **Work**
 
@@ -6203,7 +6259,31 @@ The workspace is what spends the storage choice on memory. `Inkling2DeviceWorksp
 - A disabled DSpark costs no sidecar memory or target capture overhead.
 - Shipped speedup is reproduced over multiple runs and includes draft, verify, head, and expert-fill costs. Poor acceptance falls back to walking without user-visible failure.
 
-**Status: not started** (not built). `Inkling2/Inkling2DSpark.swift` does not exist, no `Inkling2DSpark` type is declared anywhere in the target, and `ComputeShaders.metal` holds no `inkling_dspark` kernel, so every gate above is unmet and the DSpark row of section 7's matrix describes tests that will exist when the work does. Its own history is the argument against rushing it: the DeepSeek sibling's drafter accepts 31% of its drafts against a bar of about 47%, a five-wide chain loses about 30% against just walking, and its narrowest form (width two) is only 0.83-0.89x a walk per position, which is why that port's verify question is closed at widths two, three and five rather than open.
+**Status: CLOSED, not built** (slice 107). This phase will not be built. The six work items and the four
+exit gates above are kept verbatim, because they are the design record a reader would need if that
+decision were ever revisited, not a queue of work. `Inkling2/Inkling2DSpark.swift` is `not built`
+(no such file, and no `Inkling2DSpark` type anywhere in the target), and `ComputeShaders.metal`
+holds no `inkling_dspark` kernel.
+
+**The decision rests on one measurement and one economic argument, and neither is this family's.** No
+DSpark width was ever measured for Inkling 2 Mini, so nothing in this paragraph is this port's result and
+the closure must not be read as one. The measured half belongs to the DeepSeek V4.1 sibling, which did
+build its draft block: its drafter accepts 31% of its drafts against a bar of about 47%, a five-wide
+chain loses about 30% against just walking, and its narrowest form (width two) accepts 50-55% yet still
+costs 0.83-0.89x a walk per position, because verifying n drafts costs n target forwards whatever the
+drafter does. Break-even at width two needs a draft under ~14 ms per round where 56-90 ms was measured,
+and 2x under the best fully-resident projection. The economic half is this family's own: a decoded
+position settles at 22.6-25.2 ms with a 99.4% arena hit rate and three commits, and a draft has to beat
+THAT walk. The general rule is that the faster the walk, the higher the acceptance a draft needs, so the
+gate's last clause has no width that can plausibly clear it. Building three draft layers, a Markov head,
+transactional rollback across 48 visits and a verify path in order to find that out would be the most
+expensive available way to learn what the sibling already paid for.
+
+**What reopening this would take:** a published checkpoint whose greedy walk is slow enough that 45-46%
+acceptance at width two clears the bar (the sibling's own break-even was a walk above ~270 ms per
+position), or a drafter whose round costs under ~14 ms, which on this port would have to come from the
+draft reading experts out of the same arena a decode fills. Neither exists today, and the measurement
+that would price either is a walk, not a drafter.
 
 ### Phase 9: Release hardening and sustained dogfood
 
@@ -6211,6 +6291,17 @@ The workspace is what spends the storage choice on memory. `Inkling2DeviceWorksp
 
 1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements. *(Slice 85 RAN it: the whole `DynaMoETests` target at `-O` on fresh derived data -- 289 classes, 2,819 passed, 13 failed, 206 skipped and 0 failures inside this port -- plus the Rust core (22) and the server smoke class in isolation (29). The Metal debug layer needed four test-harness fixes before it could answer (three unrounded or oversized threadgroup stagings and one missing buffer binding), and it is now clean: 108 passed, 0 violations, 0 restarts. The 13 failures are named with their causes in slice 85's table; none is reachable from this port's turn path.)* *(Slices 97 to 105 then closed eleven of the thirteen, so a `-O` run today is 3,093 started / 2,889 passed / 1 failed / 203 skipped, and the one failure is `testQwen38FlashNextForward`, which is model- and hardware-bound and outside this port.)*
 2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)* *(Slice 87 took the first and the last of those five, and the last was ALREADY WRONG rather than merely unwitnessed: "this prompt does not fit" had three answers -- the server's token ceiling threw a 400 with no code, the generic KV gate threw `promptTooLong` (400 + `context_length_exceeded`), and this family's own guard threw `engineNotReady`, i.e. a 503 that tells an SDK to retry a prompt only the caller can shorten. The guard now throws `promptTooLong` and the ceiling carries the code, and three default-run cases pin it in 4.99 s: a real turn cancelled on its first frame (1 of 128 tokens, slot returned, `.failedTurn` kind `.cancelled`), the engine's refusal measured at the checkpoint's declared ceiling plus one position (1,048,577 vs a provisioned 1,048,576), and the ceiling over a real listening server on BOTH protocols with the code asserted on the OpenAI envelope. Still unwitnessed: a request queued behind a real turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 88 took the queue: a real turn launched through `CompletionEngine.launchTurn` -- the chat UI's own path -- holds the single-flight slot while real HTTP requests arrive with `dynamoe_server_queue_timeout` lowered to 1.0, and each waits a measured 1.02 s before the answer the queue promises, on both transports: 408 `request_timeout` with a message naming the in-app generation on the non-streaming route, and an error frame plus `[DONE]` inside the already-committed 200 on the streaming one, the latter with its row recording `200` + `streamTermination: .errorFrame` rather than a 408. Two default-run cases, 5.0-5.4 s, and NO production change -- SubQ's `is_a_defect_hunt` predicted a defect at 0.8047 and the queue's wiring, both message strings and the row all matched what slices 83-85 described. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 89 took the long resumed session, and it was WORSE than unwitnessed: turn two of a real conversation reused 182 of 211 prompt rows, i.e. the first prompt plus one token, because the renderer re-wrapped the raw assistant turn in markers it already carried and `isLingModel` (a substring match on `inkling2_loop`) made `assistantTurnCloseTag` answer `<|role_end|>` for a family that never emits it. `Inkling2Prompt.splitRenderedAssistantTurn` reduces a rendered turn to its parts, `isLingModel` now asks `isInkling2Identity` first, and the same turn reports 197 of 209 with the streamed third at 225 of 238. The claim needed a number that did not exist, so `usage.prompt_tokens_details.cached_tokens` and the row's `cachedInputTokens` now carry it on the OpenAI routes (the Anthropic route keeps its exclusive `input_tokens`, so `count_tokens` stays honest). Two default-run cases, 12.0 s, on port 8788. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, and the 16 GB low-memory envelope. That list is the record of where item 2 stood at slice 89 and is kept as such; of it, the request queued behind a real SERVER turn was witnessed by slices 91, 93 and 94, and a model switch mid-preparation by slice 92 and slice 105. The 16 GB low-memory envelope is the one left, and it cannot be witnessed on this machine.)* *(Slice 90 took what the wire's `content` carries, which was slice 89's named next candidate, and it was a DEFECT rather than a gap: `TurnTextSplitter` looks for the reasoning tags every other family emits while this checkpoint writes its own role and block markers, so it answered "no reasoning" and handed the whole raw generation to `responseText` -- reasoning included, `<|message_model|><|content_thinking|>` in front of it and `reasoning_content` null. `Inkling2Reply` is this family's own walker (reasoning blocks, text blocks, call blocks canonicalized, and append-only, so a streaming delta never has to shrink); the engine's Inkling branch splits through it with the generic splitter kept as the fallback for text that is not this family's rendering; and the chat UI's history rebuild now strips a stored call block and renders the call from its record, so a tool turn's call reaches the prompt once instead of twice. Ten weightless cases plus one over a real socket on port 8789 (both of the turn's openings), 17 s. The one thing that had to move was the two-picture device gate's `responseText` assertion, which now reads `rawDecodedText`: with a 24-token budget the model can spend the whole turn in its thinking channel, and an empty answer beside a full reasoning field is the honest report.)*
+
+   **The 16 GB envelope is CLOSED as a testing item (slice 107).** It is the one dimension of that gate
+   this machine cannot produce, and it is not an untested dimension: the 2026-11-25 and 2026-11-26
+   progress records later in this phase were measured ON the reference M1 Pro, and they are the
+   envelope's evidence -- every model-free Inkling suite green there (134 tests, 18 skipped), all five
+   published-tensor cases including the 57 s row-reading one, the six device cases that are slow at
+   `-Onone` rather than hung, the two 9+ GB bank bindings that return zeros, and the three memory bugs
+   the turn path hid behind each other (the mixture's two-segment binding, the unpriced device KV
+   staging, and the `unrestricted` budget's 36.6 GB constant). What cannot happen is a re-run: this
+   machine is a 128 GB M5 Max, so the 16 GB arm is a machine purchase rather than a slice, and leaving
+   the item open advertises work that no session on this hardware can do.
 3. Update the README/project docs, settings/help, architecture labels, quantization display, conformance ledger, and `Benchmarks/PERF_FINDINGS.md` with final findings and rejected optimizations. *(Slice 81 did this family's half: README, the settings guide's KV card, the availability and load comments, the conformance ledger's log line, and a new `Benchmarks/PERF_FINDINGS.md` section carrying the shipped ladder, the measured negatives and the open items. The ARCHITECTURE label and the quantization display were already correct and are pinned by `testDiscoveryNamesTheFamilyAndItsQuantization`. Item 4 -- the validated-revision contract -- was CLOSED by slice 82
 (`Inkling2CheckpointIdentity`), which is recorded in item 4's own entry below.)*
 4. Record which reference revision and checkpoint hash was validated, and make new checkpoint/config rev changes fail closed until revalidated. *(Slice 82 CLOSED this for the family: `Inkling2CheckpointIdentity` records the decoded config's structure, the catalog's slot mapping and the digests of `config.json` / `tokenizer.json` / `chat_template.jinja` / `hf_quant_config.json`, refuses a checkpoint whose graph or prompts moved (by name, with the way past it), reports a re-saved file without refusing it, and is computed and logged once per forward build in `CompletionEngine`. It keys on CONTENT rather than the revision id because this machine holds two revisions of this model with identical blobs for every file the port reads -- the test proving that is `testEverySnapshotOfTheSameModelIsTheSameIdentity`, and it is why a revision-keyed gate would have refused `refs/main`. What it cannot see: the weights' values, which no rule here depends on.)*
@@ -6234,7 +6325,7 @@ The reference machine in AGENTS.md is a 16 GB M1 Pro, and running the checkpoint
 
 - All required suites pass with evidence of executed test cases, not zero-test `TEST SUCCEEDED` output.
 - Metal validation finds no binding/threadgroup violations.
-- Live turns and API results are reproducible and supported on the stated hardware/memory envelope.
+- Live turns and API results are reproducible and supported on the stated hardware/memory envelope. *(Slice 107: the 16 GB half is evidenced by this phase's 2026-11-25 and 2026-11-26 progress records, measured on the reference M1 Pro; the 128 GB half is the machine every other measurement in this document was taken on.)*
 - Documentation lists supported modalities, native quant formats, optional DSpark state, context limits, known performance costs, and explicit non-goals.
 
 ## 6. Verification commands
@@ -6296,7 +6387,7 @@ Use the same derived-data path for `build-for-testing` and `test-without-buildin
 | Vision | Pixels/alpha/tiles/grid, tower fixtures, span pricing/order | Red/color/text images, multiple images, large-image pricing |
 | API | Both protocols, stream/non-stream, usage/refusals/log retention | Real HTTP image/tool turns and queue behavior |
 | Performance | Synthetic shapes plus parity instrumentation | Cold/warm published-width stage and whole-turn benchmarks |
-| DSpark | Draft/verify/rollback goldens and scripted turn tests (none exist: Phase 8 is not started, so there is no `Inkling2DSpark` type or `inkling_dspark` kernel) | Width/acceptance/cost matrix (not built) |
+| DSpark | Closed with Phase 8: no test of this row will be written, because there is no `Inkling2DSpark` type and no `inkling_dspark` kernel (the work is `not built`, by decision as of slice 107) | Not built and not planned: the width/acceptance/cost matrix would price a change the gate already rejects |
 
 ## 8. Highest-risk invariants
 
@@ -6310,7 +6401,7 @@ Use the same derived-data path for `build-for-testing` and `test-without-buildin
 8. Prompt rendering, stream freeze, canonical replay, tools, server stops, and prefix identity are one dialect contract.
 9. Executor-owned history proves prefix reuse. A session key or matching id prefix alone is insufficient.
 10. Every optimization needs independent parity plus an in-situ measured win. Reuse kernel forms by measurement, not by family resemblance.
-11. DSpark rollback covers KV, convolution, Markov, and exact committed token counts before it can be enabled.
+11. DSpark rollback covers KV, convolution, Markov, and exact committed token counts before it can be enabled. (Inert: Phase 8 is closed by decision, so nothing can enable it.)
 12. New tensor roles, quant declarations, loop layouts, dtypes, or processor behavior fail closed until revalidated.
 
 ## 9. Initial implementation order (session one, and every step of it landed)
@@ -6324,7 +6415,17 @@ This was the order session one was told to take. All six steps shipped; the list
 5. One whole text turn on the published checkpoint -- `Inkling2Turn.swift` plus `Inkling2DogfoodTests`, before any prefix, image or speculative optimization.
 6. Continue through the phase exit gates rather than landing isolated kernels without their graph and state contracts. This is the part still in force.
 
-What is actually next, in the order the records support: Phase 8 is not started, and its own gate says a draft width ships only if it beats ordinary decode after every cost (the DeepSeek sibling measured 31% acceptance against a 47% bar, twice); then Phase 9's one remaining live dimension is the 16 GB low-memory envelope, which this 128 GB machine cannot witness.
+What is actually next, now that slices 106 and 107 have closed the two items that used to sit here.
+
+- **Reference-bound, and not closable on this machine:** the two activation quantizers (NVFP4's
+  two-candidate scale search and MXFP8's E8M0 scales), the early-position fidelity step, the
+  stage-by-stage tower comparison, and the runs that write the logit dumps. All four need a torch
+  environment and the Transformers source this machine no longer carries. `Tools/inkling2_logits_ref.py`
+  passes its torch-free `--selftest`, and that is exactly as far as it goes without the reference.
+- **Open and NOT reference-bound:** this document's own layout, where 37 historical slice records for
+  Phases 6, 7 and 9 sit under Phase 6's heading (slice 106 named it and deliberately did not move it),
+  and the preparation window of the families that are neither Inkling nor DeepSeek, which is the one
+  branch of the shared turn path slice 105 recorded as never sampled.
 
 ## 10. Primary references used for this analysis
 
