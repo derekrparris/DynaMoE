@@ -76,8 +76,9 @@ generation in markers it already carried. With the rendered turn reduced back to
 `isLingModel` no longer claiming this checkpoint (`inkling2_loop` contains "ling", which made every
 family branch ordered after that predicate unreachable), the same turn reports **cached 197 of 209** in
 1.24 s against 1.90 s, the streamed third turn reports **225 of 238**, and two default-run cases pin it
-in 12.0 s. Model switching mid-preparation and the low-memory envelope remain unwitnessed, and are
-named below.
+in 12.0 s. Model switching mid-preparation has since been witnessed twice, in slice 92 for the Inkling
+branch (232 ms of a 1,065 ms turn) and in slice 105 for the DeepSeek branch (2,887 ms of a 6,247 ms turn);
+the 16 GB low-memory envelope remains unwitnessed, and is named below.
 **Slice-level detail carried below the status line** (the long form of the loaded-port
 records; it was displaced out of the status paragraph by later edits and is kept here
 because the facts in it are the slice records' evidence):
@@ -4954,7 +4955,9 @@ registered). At each end the case asserts three things, which are the load path'
 is true, `hasRegisteredTurnForTesting` is false, and `reserveTurnSlot()` — the call a model load makes — is
 refused. Measured on the same run: **`.preparing` at 0 ms and `.registering` at 233 ms of a 1,065 ms turn**, so
 **232 ms — 22% of that turn's life — is invisible to a task-only wait** (printed, not asserted: it is a property of
-the machine and the checkpoint, and the DeepSeek branch's runtime build is the same window at ~17 s).
+the machine and the checkpoint, and the DeepSeek branch's runtime build is the same window at ~17 s; that
+figure is an ESTIMATE and slice 105 MEASURED it at 2,887 ms of a 6,247 ms turn, so read the number here as
+5.9x too high and the shape as right).
 
 The second case closes the other half: a launch REFUSED for the slot must leave the engine launchable. It holds an
 interactive claim of the shape a model load takes, asserts `launchTurn` names the load as a possible holder (the
@@ -5929,6 +5932,113 @@ model-bound Inkling cases take 166 to 281 s each and their page-cache state vari
 `AGENTS.md`.
 
 
+### Slice 105: The branch slice 92 named as unsampled, and the window it actually pays (Phase 9 item 2)
+
+**Route.** `next_slice` -> `deepseek_preparation_window` **0.6952 @ 0.6190** against `plan_bookkeeping` 0.2390,
+`vacuous_case_scan` 0.0521, `phase9_dogfood` 0.0106 and `scraper_cases_confirm` 0.0031, with
+`bookkeeping_worth_a_slice` **0.9194 yes** and `vacuous_class_tractable` **0.2743 no**. The top choice was
+MID-BAND on probability and above the confidence bar, so it was taken on its own merits rather than on the
+reading: it is the one candidate in the list that witnesses a production path. The second question then
+routed the plan reconciliation to ride along inside this slice's record instead of taking a slice of its own,
+and the third closed the vacuous-case scan before it was attempted. Request `/tmp/subq_route105.json`.
+
+**What slice 92 left, and why its number mattered.** Slice 92 witnessed the Inkling branch's preparation
+window and closed by naming what it had not sampled: "the DeepSeek and generic branches carry the same single
+`defer`, and their registration points are the same, but neither is sampled", with the DeepSeek branch's
+window put at **~17 s** against the Inkling branch's measured 232 ms. Both halves of that were read from
+source. The stake is the one `EngineTurnSlot.swift` exists for: `launchTurn` runs main-actor and synchronous,
+so while a turn prepares the only evidence the slot is spoken for is the `TurnSlotClaim`, and a model load
+that waited on the registered task alone would see a free engine, call `configure`, and replace the shard
+buffers the launch had already captured.
+
+**The window, measured.** `.preparing` at 0 ms and `.registering` at **2,529-2,887 ms** of a **4,003-6,247 ms**
+turn on the published checkpoint, across two runs, i.e. **46-72% of the turn is invisible to a task-only
+wait** against the Inkling branch's 232 ms of 1,065. What fills it is the runtime build: **96,085 tensors over
+48 shards, all 48 segments mapped, 475.25 GB**, plus the cache pricing and (for a turn that has any) the
+picture binding. So the shape slice 92 recorded is right and the number was **5.9x too high**; the estimate is
+left where it was written with a correction beside it, because a recorded number is a claim like any other
+(the lesson slice 104 arrived at, one slice earlier).
+
+**No defect, and the invariant is stronger here than it looked.** The claim is taken in `launchTurn`'s first
+statement and one `defer` gives it back, which matters more on this branch than on the Inkling one because
+this preparation has FIVE ways to leave early after it has started work: the config decode, the two image
+pricing calls, `DeepSeekV41TurnImages.bind`, and `held.commit()` itself. Every one of them is inside the same
+`defer`, and the branch mutates shared state before the commit (`cachedDeepSeekRuntime`, `cachedImageSpans`,
+and `GrammarConstrainedSampler.beginGeneration()`), all of which is either a pure cache keyed on the
+checkpoint's path and length or the generation token the next launch mints anyway. Both hook moments answer
+the load path's three exact questions correctly: `isActive` true, `hasRegisteredTurnForTesting` false,
+`reserveTurnSlot()` refused.
+
+**What shipped.**
+1. `CompletionEngine.swift`: a `.preparing` hook in the DeepSeek branch immediately after its
+   `stateLock.unlock()`, and a `.registering` hook immediately before its registration block, both inside the
+   existing `#if DEBUG`.
+2. The hook's own CONTRACT, documented on `preparationHookForTesting`: it must be called with `stateLock`
+   released. See the third probe below for how that was learned.
+3. `DeepSeekV41TestSupport.swift` (new): `dsv41PublishedSnapshotDirectory`,
+   `dsv41LoadPublishedCheckpointIntoTheSharedEngine` and `dsv41UnloadSharedEngine`, extracted from
+   `DeepSeekV41PublishedTurnTests` so a default-run case can load the checkpoint the app's own way. That file's
+   three private helpers are now one-line forwarders, so the two cannot drift into exercising two graphs. The
+   only visible change is one log tag (`[dsv41 real] live server:` -> `[dsv41 shared]`).
+4. `DeepSeekV41PreparationWindowTests.swift` (new, DEFAULT-RUN, skipped only when the snapshot is absent): two
+   cases. Both are load plus one two-token turn, 6.1 s and 4.4 s, so nothing here is a measurement sweep.
+
+**Both halves proven able to fail, one build.** Probe B' made `isActive` forget the claim, which is exactly
+the defect slice 103 fixed, and the window cases caught it at `DeepSeekV41PreparationWindowTests.swift:185`
+(case 1) and `:245` (case 2). Probe C' moved the `.registering` hook above the claim guard, i.e. outside the
+window, and was caught by case 1's sequence assertion at `:180`, its refusal assertion at `:194`, and case 2's
+silence assertion at `:258`. Logs `/tmp/test105_b.log` (an earlier probe that let the branch release its own
+claim mid-window: `held.commit()` refused the launch at `CompletionEngine.swift:1944`, so that release is
+already guarded twice), `_c.log`, `_d.log`, and the green re-run `_e.log`.
+
+**A third probe found a contract rather than a defect, and its failure mode is a HANG.** The first attempt at
+probe C placed the hook immediately after `launchTurn`'s opening `stateLock.lock()`. The run stopped rather
+than failed: the hook asks the engine `isActive` and `reserveTurnSlot()`, both of which take that same lock,
+so the launch deadlocked against its own test. Both production placements are after `stateLock.unlock()` and
+now say so. This is the one probe in this slice whose symptom was not a red assertion, and it is recorded
+because a future hook placed "wherever it is convenient" in this function will hang a test run instead of
+failing one.
+
+**Bookkeeping carried along, routed in rather than given a slice.** Four forward-looking pointers in this
+plan were stale. Each was verified before it was touched, and slice records were deliberately NOT rewritten:
+a slice record's "what this does not do" is true of THAT slice.
+- The top status paragraph said model switching mid-preparation remained unwitnessed; it was witnessed by
+  slice 92 (Inkling) and this one (DeepSeek), and now says so with both numbers.
+- Phase 9 item 3 said item 4 was still open; slice 82 closed it with `Inkling2CheckpointIdentity`, which item
+  4's own entry records.
+- Phase 9 item 2 carries the slice-89 "Still unwitnessed" list. It is ANNOTATED rather than rewritten: a
+  request queued behind a real SERVER turn was witnessed by slices 91, 93 and 94, and a model switch
+  mid-preparation by slices 92 and 105. Of the three items on it, the 16 GB low-memory envelope is the only
+  one left, and it cannot be witnessed on a 128 GB machine.
+- Slice 92's closing "`models_vision_pricing` ... remain" is superseded by the lettered `#81` and `#82`
+  DeepSeek slices (`/v1/models` capabilities and the picture's price range). Slice numbering and lettered
+  numbering are different schemes in this repository, which is how a stale pointer survived.
+
+**Suite.** `/tmp/test105_broad.log`, `-O`, `test-without-building` against the same `/tmp/dd_inkling101`
+products: **3,093 started, 2,889 passed, 1 failed, 203 skipped**, 0 restarts, **1** assertion line, which tiles
+exactly (2,889 + 1 + 203 = 3,093). The single red is `testQwen38FlashNextForward` again, the model-bound
+all-zeros diagnostic this port does not own. `DynaMoETests` alone is **3,089 started** against slice 104's
+3,087 and the started SETS differ by exactly this slice's two new case names (3,090 normalised lines against
+3,088, one of each being the "Failing tests:" header the normaliser matches, clean `diff`), so nothing was
+added, removed or newly skipped. `DynaMoEUITests` ran again (4 cases, all passed). The neighbours the
+production change touches were run together and are green: **20 cases in 15.2 s, 0 failures**
+(`EngineTurnSlotTests` 16, `Inkling2PreparationWindowTests` 2, `DeepSeekV41PreparationWindowTests` 2),
+`/tmp/test105_e.log`. The broad run's products predate ONE comment-only edit (the wording of the hook's new
+doc paragraph), so the products were rebuilt from the final source and the new class re-run green
+(`/tmp/test105_f.log`). The two window runs are quoted as a range rather than one number: 2,887 ms of 6,247 and
+2,529 ms of 4,003, i.e. the window is reproducible to 0.4 s while the turn that contains it is not.
+
+**What this does not do.** It does not sample the GENERIC branch's window, which slice 92 named in the same
+sentence and which is the fallback every non-Inkling, non-DeepSeek family takes; a case for it needs a third
+checkpoint loaded and its window has none of the runtime build's cost, so it is named here rather than
+assumed to hold. It does not shorten the load path's patience (10 s, then 60 s) and does not change the arena
+wiring. It does not witness the 16 GB low-memory envelope, which this machine cannot exercise.
+
+**Files.** `CompletionEngine.swift` (+26/-1: two `#if DEBUG` hook calls in the DeepSeek branch and the hook's
+own documented contract), `DeepSeekV41TestSupport.swift` (new, the three checkpoint helpers),
+`DeepSeekV41PreparationWindowTests.swift` (new, two default-run cases), `DeepSeekV41PublishedTurnTests.swift`
+(-70/+8: three private helpers become one-line forwarders), `INKLING_2_MINI_SUPPORT_PLAN.md`, `AGENTS.md`.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
@@ -5998,8 +6108,9 @@ The workspace is what spends the storage choice on memory. `Inkling2DeviceWorksp
 **Work**
 
 1. Run full model-independent Swift and Rust suites, all Inkling suites, relevant server suites, and Metal validation/debug-layer runs. Use fresh `-O` derived data for real checkpoint measurements. *(Slice 85 RAN it: the whole `DynaMoETests` target at `-O` on fresh derived data -- 289 classes, 2,819 passed, 13 failed, 206 skipped and 0 failures inside this port -- plus the Rust core (22) and the server smoke class in isolation (29). The Metal debug layer needed four test-harness fixes before it could answer (three unrounded or oversized threadgroup stagings and one missing buffer binding), and it is now clean: 108 passed, 0 violations, 0 restarts. The 13 failures are named with their causes in slice 85's table; none is reachable from this port's turn path.)*
-2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)* *(Slice 87 took the first and the last of those five, and the last was ALREADY WRONG rather than merely unwitnessed: "this prompt does not fit" had three answers -- the server's token ceiling threw a 400 with no code, the generic KV gate threw `promptTooLong` (400 + `context_length_exceeded`), and this family's own guard threw `engineNotReady`, i.e. a 503 that tells an SDK to retry a prompt only the caller can shorten. The guard now throws `promptTooLong` and the ceiling carries the code, and three default-run cases pin it in 4.99 s: a real turn cancelled on its first frame (1 of 128 tokens, slot returned, `.failedTurn` kind `.cancelled`), the engine's refusal measured at the checkpoint's declared ceiling plus one position (1,048,577 vs a provisioned 1,048,576), and the ceiling over a real listening server on BOTH protocols with the code asserted on the OpenAI envelope. Still unwitnessed: a request queued behind a real turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 88 took the queue: a real turn launched through `CompletionEngine.launchTurn` -- the chat UI's own path -- holds the single-flight slot while real HTTP requests arrive with `dynamoe_server_queue_timeout` lowered to 1.0, and each waits a measured 1.02 s before the answer the queue promises, on both transports: 408 `request_timeout` with a message naming the in-app generation on the non-streaming route, and an error frame plus `[DONE]` inside the already-committed 200 on the streaming one, the latter with its row recording `200` + `streamTermination: .errorFrame` rather than a 408. Two default-run cases, 5.0-5.4 s, and NO production change -- SubQ's `is_a_defect_hunt` predicted a defect at 0.8047 and the queue's wiring, both message strings and the row all matched what slices 83-85 described. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 89 took the long resumed session, and it was WORSE than unwitnessed: turn two of a real conversation reused 182 of 211 prompt rows, i.e. the first prompt plus one token, because the renderer re-wrapped the raw assistant turn in markers it already carried and `isLingModel` (a substring match on `inkling2_loop`) made `assistantTurnCloseTag` answer `<|role_end|>` for a family that never emits it. `Inkling2Prompt.splitRenderedAssistantTurn` reduces a rendered turn to its parts, `isLingModel` now asks `isInkling2Identity` first, and the same turn reports 197 of 209 with the streamed third at 225 of 238. The claim needed a number that did not exist, so `usage.prompt_tokens_details.cached_tokens` and the row's `cachedInputTokens` now carry it on the OpenAI routes (the Anthropic route keeps its exclusive `input_tokens`, so `count_tokens` stays honest). Two default-run cases, 12.0 s, on port 8788. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, and the 16 GB low-memory envelope.)* *(Slice 90 took what the wire's `content` carries, which was slice 89's named next candidate, and it was a DEFECT rather than a gap: `TurnTextSplitter` looks for the reasoning tags every other family emits while this checkpoint writes its own role and block markers, so it answered "no reasoning" and handed the whole raw generation to `responseText` -- reasoning included, `<|message_model|><|content_thinking|>` in front of it and `reasoning_content` null. `Inkling2Reply` is this family's own walker (reasoning blocks, text blocks, call blocks canonicalized, and append-only, so a streaming delta never has to shrink); the engine's Inkling branch splits through it with the generic splitter kept as the fallback for text that is not this family's rendering; and the chat UI's history rebuild now strips a stored call block and renders the call from its record, so a tool turn's call reaches the prompt once instead of twice. Ten weightless cases plus one over a real socket on port 8789 (both of the turn's openings), 17 s. The one thing that had to move was the two-picture device gate's `responseText` assertion, which now reads `rawDecodedText`: with a 24-token budget the model can spend the whole turn in its thinking channel, and an empty answer beside a full reasoning field is the honest report.)*
-3. Update the README/project docs, settings/help, architecture labels, quantization display, conformance ledger, and `Benchmarks/PERF_FINDINGS.md` with final findings and rejected optimizations. *(Slice 81 did this family's half: README, the settings guide's KV card, the availability and load comments, the conformance ledger's log line, and a new `Benchmarks/PERF_FINDINGS.md` section carrying the shipped ladder, the measured negatives and the open items. The ARCHITECTURE label and the quantization display were already correct and are pinned by `testDiscoveryNamesTheFamilyAndItsQuantization`. Item 4 -- the validated-revision contract -- is still open.)*
+2. Exercise text, images, tools, API/SDK compatibility, cancellation, queueing, model switching, low-memory refusal, long resumed sessions and local agent dogfooding. *(Slice 86 RAN the half that was already written and had never been switched on: seven live cases behind `/tmp` markers that did not exist were measured at 0.1-64.6 s and their gates retired, so a default `-O` run now carries text through both protocols over a real server, an image turn answering `Red`, an image request moving the prompt 188 -> 192 tokens, two interleaved pictures, and the model's own `read_file` call whose continuation answers from the result it returned -- 2,830 passed / 13 failed / 199 skipped of 3,042, the same thirteen as slice 85. One gate stays, and only because it compares the forced-HOST arm: 373.2 s against the device arm's 1.4 s on one turn. Still without a live witness and named as the next candidates: cancellation through the engine's single-flight slot, queueing a second request behind a real turn, a model switch mid-preparation, a long resumed session through the server, and an over-budget refusal over the wire -- the existing budget case asserts statement ORDER in the source and runs in 0.002 s.)* *(Slice 87 took the first and the last of those five, and the last was ALREADY WRONG rather than merely unwitnessed: "this prompt does not fit" had three answers -- the server's token ceiling threw a 400 with no code, the generic KV gate threw `promptTooLong` (400 + `context_length_exceeded`), and this family's own guard threw `engineNotReady`, i.e. a 503 that tells an SDK to retry a prompt only the caller can shorten. The guard now throws `promptTooLong` and the ceiling carries the code, and three default-run cases pin it in 4.99 s: a real turn cancelled on its first frame (1 of 128 tokens, slot returned, `.failedTurn` kind `.cancelled`), the engine's refusal measured at the checkpoint's declared ceiling plus one position (1,048,577 vs a provisioned 1,048,576), and the ceiling over a real listening server on BOTH protocols with the code asserted on the OpenAI envelope. Still unwitnessed: a request queued behind a real turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 88 took the queue: a real turn launched through `CompletionEngine.launchTurn` -- the chat UI's own path -- holds the single-flight slot while real HTTP requests arrive with `dynamoe_server_queue_timeout` lowered to 1.0, and each waits a measured 1.02 s before the answer the queue promises, on both transports: 408 `request_timeout` with a message naming the in-app generation on the non-streaming route, and an error frame plus `[DONE]` inside the already-committed 200 on the streaming one, the latter with its row recording `200` + `streamTermination: .errorFrame` rather than a 408. Two default-run cases, 5.0-5.4 s, and NO production change -- SubQ's `is_a_defect_hunt` predicted a defect at 0.8047 and the queue's wiring, both message strings and the row all matched what slices 83-85 described. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, a long resumed session through the server, and the 16 GB low-memory envelope.)* *(Slice 89 took the long resumed session, and it was WORSE than unwitnessed: turn two of a real conversation reused 182 of 211 prompt rows, i.e. the first prompt plus one token, because the renderer re-wrapped the raw assistant turn in markers it already carried and `isLingModel` (a substring match on `inkling2_loop`) made `assistantTurnCloseTag` answer `<|role_end|>` for a family that never emits it. `Inkling2Prompt.splitRenderedAssistantTurn` reduces a rendered turn to its parts, `isLingModel` now asks `isInkling2Identity` first, and the same turn reports 197 of 209 with the streamed third at 225 of 238. The claim needed a number that did not exist, so `usage.prompt_tokens_details.cached_tokens` and the row's `cachedInputTokens` now carry it on the OpenAI routes (the Anthropic route keeps its exclusive `input_tokens`, so `count_tokens` stays honest). Two default-run cases, 12.0 s, on port 8788. Still unwitnessed: a request queued behind a real SERVER turn, a model switch mid-preparation, and the 16 GB low-memory envelope. That list is the record of where item 2 stood at slice 89 and is kept as such; of it, the request queued behind a real SERVER turn was witnessed by slices 91, 93 and 94, and a model switch mid-preparation by slice 92 and slice 105. The 16 GB low-memory envelope is the one left, and it cannot be witnessed on this machine.)* *(Slice 90 took what the wire's `content` carries, which was slice 89's named next candidate, and it was a DEFECT rather than a gap: `TurnTextSplitter` looks for the reasoning tags every other family emits while this checkpoint writes its own role and block markers, so it answered "no reasoning" and handed the whole raw generation to `responseText` -- reasoning included, `<|message_model|><|content_thinking|>` in front of it and `reasoning_content` null. `Inkling2Reply` is this family's own walker (reasoning blocks, text blocks, call blocks canonicalized, and append-only, so a streaming delta never has to shrink); the engine's Inkling branch splits through it with the generic splitter kept as the fallback for text that is not this family's rendering; and the chat UI's history rebuild now strips a stored call block and renders the call from its record, so a tool turn's call reaches the prompt once instead of twice. Ten weightless cases plus one over a real socket on port 8789 (both of the turn's openings), 17 s. The one thing that had to move was the two-picture device gate's `responseText` assertion, which now reads `rawDecodedText`: with a 24-token budget the model can spend the whole turn in its thinking channel, and an empty answer beside a full reasoning field is the honest report.)*
+3. Update the README/project docs, settings/help, architecture labels, quantization display, conformance ledger, and `Benchmarks/PERF_FINDINGS.md` with final findings and rejected optimizations. *(Slice 81 did this family's half: README, the settings guide's KV card, the availability and load comments, the conformance ledger's log line, and a new `Benchmarks/PERF_FINDINGS.md` section carrying the shipped ladder, the measured negatives and the open items. The ARCHITECTURE label and the quantization display were already correct and are pinned by `testDiscoveryNamesTheFamilyAndItsQuantization`. Item 4 -- the validated-revision contract -- was CLOSED by slice 82
+(`Inkling2CheckpointIdentity`), which is recorded in item 4's own entry below.)*
 4. Record which reference revision and checkpoint hash was validated, and make new checkpoint/config rev changes fail closed until revalidated. *(Slice 82 CLOSED this for the family: `Inkling2CheckpointIdentity` records the decoded config's structure, the catalog's slot mapping and the digests of `config.json` / `tokenizer.json` / `chat_template.jinja` / `hf_quant_config.json`, refuses a checkpoint whose graph or prompts moved (by name, with the way past it), reports a re-saved file without refusing it, and is computed and logged once per forward build in `CompletionEngine`. It keys on CONTENT rather than the revision id because this machine holds two revisions of this model with identical blobs for every file the port reads -- the test proving that is `testEverySnapshotOfTheSameModelIsTheSameIdentity`, and it is why a revision-keyed gate would have refused `refs/main`. What it cannot see: the weights' values, which no rule here depends on.)*
 
 **Progress: the 16 GB M1 Pro environment (2026-11-25).**

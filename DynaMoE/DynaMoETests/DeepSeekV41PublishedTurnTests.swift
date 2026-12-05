@@ -168,26 +168,9 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
         )
     }
 
+    /// The snapshot resolver the V4.1 cases share (`DeepSeekV41TestSupport.swift`).
     private func snapshotDirectory() throws -> URL {
-        let hub = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(
-                ".cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots"
-            )
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: hub, includingPropertiesForKeys: nil
-        ) else {
-            throw XCTSkip("the DeepSeek-V4.1 hub directory is missing")
-        }
-        guard let snapshot = entries.first(where: {
-            FileManager.default.fileExists(
-                atPath: $0.appendingPathComponent("config.json").path
-            ) && FileManager.default.fileExists(
-                atPath: $0.appendingPathComponent("model.safetensors.index.json").path
-            )
-        }) else {
-            throw XCTSkip("the DeepSeek-V4.1 snapshot is not downloaded")
-        }
-        return snapshot
+        try dsv41PublishedSnapshotDirectory()
     }
 
     /// The same loading sequence the app performs: index the checkpoint, split any
@@ -5149,61 +5132,12 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
     private func loadPublishedCheckpointIntoTheSharedEngine(
         _ snapshot: URL
     ) throws -> DynaMoeEngine {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw XCTSkip("no Metal device")
-        }
-        guard let tokenizer = try? DynaMoeTokenizer(
-            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
-        ) else {
-            throw XCTSkip("the checkpoint's tokenizer could not be opened")
-        }
-        let modelConfig = try XCTUnwrap(
-            ModelConfig.load(from: snapshot),
-            "the checkpoint's config.json did not decode as a ModelConfig"
-        )
-        let engine = try DynaMoeEngine(filePath: snapshot.path)
-        let indexed = try engine.getSummary()
-        let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength)
-        )
-        var buffers: [UInt32: MTLBuffer] = [:]
-        for shard in summary.shards {
-            let length = Int(shard.length)
-            guard length > 0, length <= Int(device.maxBufferLength),
-                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
-                  let buffer = device.makeBuffer(
-                      bytesNoCopy: pointer,
-                      length: length,
-                      options: .storageModeShared,
-                      deallocator: nil
-                  )
-            else { continue }
-            buffers[shard.index] = buffer
-        }
-        print(
-            "🔎 [dsv41 real] live server: \(indexed.tensors.count) tensors in "
-                + "\(indexed.shards.count) shard(s), mapped \(buffers.count)/"
-                + "\(summary.shards.count) segment(s), \(indexed.sizeGb) GB"
-        )
-        CompletionEngine.shared.configure(
-            summary: summary,
-            modelConfig: modelConfig,
-            tokenizer: tokenizer,
-            shardBuffers: buffers,
-            activeLoadedModelPath: snapshot.path
-        )
-        return engine
+        try dsv41LoadPublishedCheckpointIntoTheSharedEngine(snapshot)
     }
 
     /// Retires whatever the shared engine was serving.
     private func unloadSharedEngine() {
-        CompletionEngine.shared.configure(
-            summary: nil,
-            modelConfig: nil,
-            tokenizer: nil,
-            shardBuffers: [:],
-            activeLoadedModelPath: nil
-        )
+        dsv41UnloadSharedEngine()
     }
 
     /// One real LOCAL subagent turn, through `LocalAgentBackend`.
