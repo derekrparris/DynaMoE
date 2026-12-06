@@ -1547,9 +1547,12 @@ enum OpenAIAdapter {
                 let body = lines.joined(separator: "\n\n")
                 split.turns.append(.init(role: .assistant, text: body.isEmpty ? "(no content)" : body))
             case "tool", "function":
-                let label = message.name
+                // Same guard as the Anthropic route: an empty `name`, an empty id
+                // or an empty resolved name would render `Function result ():`.
+                let resolved = message.name
                     ?? message.toolCallId.flatMap { toolNamesByID[$0] }
-                    ?? message.toolCallId ?? "tool"
+                    ?? message.toolCallId ?? ""
+                let label = resolved.isEmpty ? "tool" : resolved
                 let args = message.contentText ?? "(no result)"
                 // A TOOL RESULT, not an ordinary user turn: the family decides how
                 // one is rendered (Nanbeige wraps it in `<tool_response>` inside a

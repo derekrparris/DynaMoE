@@ -1025,9 +1025,20 @@ nonisolated public final class Inkling2VisitState {
     private func ensureRingCapacity(_ needed: Int) throws {
         guard needed > ringCapacity else { return }
         let geometric = max(needed, ringCapacity + max(ringCapacity / 2, 16))
-        try relayoutRing(
-            to: isFullAttention ? min(geometric, max(1, maxRows ?? geometric)) : geometric
-        )
+        if isFullAttention {
+            // A full ring grows as its positions arrive, so the geometric step is
+            // what keeps a fine-grained walk from re-laying out every position.
+            try relayoutRing(to: min(geometric, max(1, maxRows ?? geometric)))
+            return
+        }
+        // A LOCAL ring never holds more than its window, and its allocation is
+        // priced as the window plus one chunk (`Inkling2MemoryPlan.ringReserveRows`),
+        // so it is capped there instead of taking the geometric step. That step
+        // used to allocate up to half again the window for a ring that can never
+        // hold it, and the plan charged only the window. `max(needed, ...)` keeps
+        // a caller that reserves a wider chunk correct rather than silently
+        // short.
+        try relayoutRing(to: min(geometric, max(needed, window + Inkling2MemoryPlan.ringReserveRows)))
     }
 
     /// Re-lays the ring out chronologically into a new buffer of `capacity`
@@ -1289,7 +1300,21 @@ nonisolated public final class Inkling2SequenceState {
     /// history on its own. The cost is a re-prefill on the next turn, which is
     /// why this belongs on failure paths and nowhere else.
     public func rollbackOrReset(to positions: Int) {
-        guard positions < committedPositions else { return }
+        // The guard is "does anything still hold rows past the target", and the
+        // obvious spelling of that (`committedPositions`, the MINIMUM over the
+        // visits) answers "no" on the one path this exists for: a run that throws
+        // at visit k leaves THAT visit exactly at the target, because it never
+        // appended, while every visit before it ran ahead. `isConsistent` absorbs
+        // the resulting disagreement on the next turn, since a resume refuses a
+        // sequence whose visits disagree, so nothing answered wrongly; the repair
+        // just never ran, which is what both drivers' comments promise it does.
+        //
+        // The token history belongs to the same question. It is the third counter
+        // a cut has to trim, and the one `isConsistent` compares against the
+        // visits, so a history past the target is a repair even when no visit is
+        // ahead of it.
+        guard visits.contains(where: { $0.committedPositions > positions })
+                || tokenHistory.count > positions else { return }
         guard rollbackIsExact(to: positions) else {
             reset()
             return

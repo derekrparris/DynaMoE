@@ -775,11 +775,12 @@ final class Inkling2VisitProfileTests: XCTestCase {
     /// reassociation -- so a bar on the drift would be a bar on the model's own
     /// noise. The honest gate is the DECISION, taken over a greedy
     /// CONTINUATION: each arm walks the prompt and then feeds its OWN choice
-    /// back for `steps` tokens. Every prompt position must agree, and a
-    /// continuation that diverges may only do so at a position whose BF16
-    /// top-two margin was inside the drift the quantization caused -- so the
-    /// agreement is a decision and not a coin flip, and the margin and the
-    /// drift are printed beside it.
+    /// back for `steps` tokens. Every prompt position must agree, and EVERY
+    /// diverging continuation position (not just the first) may only diverge
+    /// where its BF16 top-two margin was within twice the largest per-logit
+    /// move the quantization made at that position, which is the derived
+    /// necessary condition for a flip. The margin, the perturbation and the
+    /// global drift are printed beside the count.
     func testTheQuantizedProjectionsKeepTheGreedyTokens() throws {
         let harness = try harness(stagedPositions: 32)
         let directory = try snapshot()
@@ -801,44 +802,61 @@ final class Inkling2VisitProfileTests: XCTestCase {
         let on = try projectionArm(harness, store: store, ids: ids, steps: steps)
         XCTAssertEqual(off.tokens.count, on.tokens.count)
 
-        // The drift that matters: the logits the DECISION was taken between,
-        // absolute (they are the same scale in both arms).
+        // The perturbation, measured over EVERY logit rather than over the two
+        // that won. Those two are the largest movers whenever a token swapped, so
+        // a drift measured on them tracked the symptom it was meant to bound.
         var drift = 0.0
-        for (position, row) in off.logits.enumerated() {
-            var bf16Best = 0, fp8Best = 0
+        for (position, row) in off.logits.enumerated() where position < on.logits.count {
             for index in row.indices {
-                if row[index] > row[bf16Best] { bf16Best = index }
-                if on.logits[position][index] > on.logits[position][fp8Best] { fp8Best = index }
-            }
-            for index in [bf16Best, fp8Best] {
                 drift = max(drift, abs(Double(on.logits[position][index] - row[index])))
             }
         }
 
         // The prompt must agree in FULL. Its continuation may diverge, but only
-        // at a position whose BF16 margin was inside the drift the quantization
-        // caused -- otherwise the token was a decision and it moved.
+        // at a position whose BF16 margin was small enough that the quantization
+        // could have decided it rather than the model.
+        //
+        // That bound is DERIVED, not tuned: every logit at a position moved by at
+        // most `d`, so the top-two GAP moved by at most `2d`, and a margin wider
+        // than `2d` cannot have flipped. The bar used to be `max(0.1, 3 * drift)`
+        // with the drift taken over the winning ids, which was unfalsifiable: a
+        // decisive 100-versus-1 swap gave a drift of 99, a bound of 297 and a
+        // margin of 99, so it passed on exactly the event it exists to catch. The
+        // loop also stopped at the first divergence, so only the prefix was
+        // examined and the rest of the continuation was never checked.
         var compared = 0
-        for position in 0..<off.tokens.count {
+        var divergences = 0
+        for position in 0..<off.tokens.count where position < on.logits.count {
+            var perturbation = 0.0
+            for index in off.logits[position].indices {
+                perturbation = max(
+                    perturbation,
+                    abs(Double(on.logits[position][index] - off.logits[position][index]))
+                )
+            }
             guard off.tokens[position] == on.tokens[position] else {
+                divergences += 1
                 print(
                     "🔎 [inkling2 fp8] diverged at position \(position): bf16 \(off.tokens[position]) "
                         + String(format: "(margin %.3f)", off.margins[position])
                         + " fp8 \(on.tokens[position]) "
                         + String(format: "(margin %.3f)", on.margins[position])
+                        + String(format: ", every logit moved by at most %.3f", perturbation)
                 )
                 XCTAssertLessThanOrEqual(
-                    off.margins[position], max(0.1, Float(3 * drift)),
+                    off.margins[position], Float(2 * perturbation),
                     "position \(position) moved a token its BF16 margin had decided "
-                        + "(margin \(off.margins[position]), drift \(drift))"
+                        + "(margin \(off.margins[position]), every logit moved by at most "
+                        + "\(perturbation))"
                 )
-                break
+                continue
             }
-            compared += 1
+            if divergences == 0 { compared += 1 }
         }
         print(
             "🔎 [inkling2 fp8] agreed on \(compared) of \(off.tokens.count) position(s), "
-                + "top-logit drift " + String(format: "%.4f", drift)
+                + "\(divergences) divergence(s), top-logit drift "
+                + String(format: "%.4f", drift)
         )
         XCTAssertGreaterThanOrEqual(
             compared, ids.count, "the prompt's own greedy tokens must all agree"

@@ -552,11 +552,22 @@ final class Inkling2VisionTests: XCTestCase {
         let launch = try CompletionEngine.shared.launchTurn(request)
         let status = CompletionEngine.shared.inklingDeviceHalfStatus
         print("🔎 [inkling2 device runner] \(status) for \(directory.lastPathComponent)")
+        // The status has to NAME an INSTALLED half. Four negative assertions lived
+        // here ("not attempted", "failed", "no Metal device", "disabled by") and
+        // every one of them passed for a turn that fell back to the host graph,
+        // which is the silent fallback this case exists to catch: the only two
+        // statuses an installed half reports are `cached` and `built at N
+        // positions`.
+        XCTAssertTrue(
+            status == "cached" || status.hasPrefix("built at "),
+            "the engine has to INSTALL the Metal visit runner, not merely attempt it: \(status)"
+        )
+        // Cancelled and then WAITED for: `configure` re-binds the shard buffers
+        // under the turn, so tearing down while it still runs is a use-after-free
+        // that only a slower machine would show.
         launch.handle.task.cancel()
-        XCTAssertNotEqual(status, "not attempted", "launchTurn never reached the device-half decision")
-        XCTAssertFalse(status.hasPrefix("failed"), status)
-        XCTAssertNotEqual(status, "no Metal device, queue or library", status)
-        XCTAssertNotEqual(status, "disabled by dynamoe_inkling2_device_off", status)
+        let drained = await CompletionEngine.shared.awaitIdle(boundedBy: 60)
+        XCTAssertTrue(drained, "the cancelled turn has to release the engine")
     }
 
     /// The engine's own device-half construction, with the engine's own

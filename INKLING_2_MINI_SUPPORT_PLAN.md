@@ -582,7 +582,7 @@ Six defects the stage-by-stage comparison found and no end-to-end number would h
 - **An attachment carries its cell grid, and one placeholder expands to one marker per cell AFTER tokenization.** The template writes ONE `<|content_image|><|unused_200054|>` per image and the released processor then replaces that single placeholder with `rows * columns` copies, so the grid belongs to the part (`Inkling2ContentPart.image(Inkling2ImageGrid)`, priced by `Inkling2VisionSpec.languagePositions(width:height:)`) rather than to a caller's side array; routed through SubQ as `grid_on_part` 0.995 @ 0.992 against a pixels-carrying part and a bare-part-plus-side-array. The expansion is `Inkling2ImagePrompt.expand(tokenIds:spans:imageTokenID:rowWidth:)`, which returns expanded ids, a position-to-row map and one `Range<Int>` per image, and it runs on TOKEN IDS rather than on the rendered string (`token_like_dsv41` 0.894 @ 0.787): the rendered prompt therefore still matches the template byte for byte, which is what keeps its goldens and its digest stable, while the ids the cache and the sampler see are the expanded ones. The two produce the same ids because the placeholder is a `normalized: false` added token. The marker id resolves through the top-level config's `image_token_id`, which the checkpoint does NOT publish (its `config.json` has only `eos_token_id`), so the decoder's 200054 fallback is the tokenizer's own added token, pinned by `testTheSpecPricesTheSameCellsThePixelsProduce`. **A count mismatch is refused, not reconciled**: an extra placeholder has no rows and a missing one has nowhere to put them, and either silently shifts every later position; that is also why the reference raises `ValueError` there, and it is a deliberate divergence from DSV4.1's expand, which passes an unfilled placeholder through and reports it. A span whose row count disagrees with its grid, a row that is not `textHiddenSize` wide, a grid with no cells and an out-of-range marker id are all named refusals. Pinned with no model by `testOneAttachmentBecomesOneMarkerPerCell`, `testTwoInterleavedImagesKeepContentOrder`, `testAPlaceholderCountThatDisagreesWithThePicturesIsRefused`, `testASpanThatDisagreesWithItsGridIsRefused` and `testTheGridsAreCollectedInRenderOrder`; `Inkling2Prompt.imageGrids(in:)` is the render-order list a caller zips encoded spans against, so a picture cannot land on another picture's markers.
 - **The tower's rows reach the graph through a seam of their own, and a supplied row is NOT embedding-normed.** The reference `masked_scatter`s the image rows into `inputs_embeds` AFTER `embed_tokens`, and `embed_tokens` here is `embed_norm(embedding)`, so `Inkling2CPUForward.forwardRow` calls `forwardHidden(row, position:)` directly and records the marker id in history rather than normalizing the row; `Inkling2PositionForward.forwardRow` defaults to refusing by name so a partial executor cannot silently substitute the token embedding, and `Inkling2TurnRunner.run(imageRows:)` refuses a row outside the prompt and forwards `forwardRow` at its mapped positions and `forwardToken` everywhere else (pinned by `testImageRowsRunAtTheirOwnPositions`, `testAnImageRowOutsideThePromptIsRefused`, `testAnExecutorWithNoImageSeamRefusesARowByName`). **An image-bearing prompt never resumes a prefix** (`proposed = 0` when rows are present, `testAnImagePromptNeverResumesAPrefix`) because the recorded ids cannot distinguish two same-sized pictures, and a continuation re-places rows from `Inkling2ImagePrompt.place`, which checks span/range order, bounds, that every position in a range is the marker and that each range length equals the grid's cell count, and refuses a digest that disagrees with the recorded span. `CompletionEngine` prices the expansion BEFORE the tower (the cache must be sized for `count - placeholders + sum(languagePositions)`, not the placeholder count), keeps the tower per checkpoint path and a 4-entry span cache keyed `snapshot path|sha256` (so a stateless re-render does not re-encode), asserts the bound length equals the priced one, and hands the expanded ids to the prefix pin and the sampler; `TurnResult.imageSpans` carries them forward. **Measured on the published checkpoint at `-Onone`: a 50x40 red rectangle is 1x2 cells, the tower encodes 9 tower tokens (1 class + 8 patches) in about 4 minutes, and the turn took 3136.084 s (52 min) for a 6-token budget** whose whole allowance went to the reasoning opener (`<|message_model|><|content_thinking|>The user is asking`), because the checkpoint opens `content_thinking` itself at effort 0; every structural check held (one placeholder became two markers, `plan.spans == [1..<7]`, rows placed, device path exercised) and only the colour assertion failed, which is why the case asks for 64 tokens and asserts on the CONTENT channel rather than the whole transcript. Two operational lessons came with it: `try? Inkling2MetalForward(...)` hid a silent fall back to the host graph for 57 minutes, so the engine now records `inklingDeviceHalfStatus` ("not attempted" / "cached" / "built at N positions" / "failed: ..." / "no Metal device, queue or library" / "disabled by dynamoe_inkling2_device_off") and logs a `DiagLog.warning`, pinned by `testTheEngineInstallsTheMetalVisitRunner`; and sampling the live process named the `-Onone` cost that governs a real image test — every `runVisit` call re-DECODES its control matrices out of the shard (`Inkling2SnapshotWeights.matrix` -> `decode` -> the BF16 loop) and the final head is 200058x2304 scalar dot products (`Inkling2Forward.swift:290`), both Phase 6 candidates rather than Phase 5 defects. The engine-level image case therefore stays opt-in (`/tmp/dynamoe_inkling2_image_turn`), and at `-O` the same case closes the semantic gate: **52.297 s** and the model writes `<|content_text|>Red<|end_message|>` after its own reasoning channel, i.e. 60x the `-Onone` wall on identical work, so a 52-minute Debug figure is the debug cost and not the port's.
 - **A picture reaches the app and the server as a typed content block, and the gate that offers the button is the snapshot's own files.** `ChatPromptFormatter.ConversationTurn` gained `imageGrids`, and the Inkling branch of `formatConversation` turns each into its own `.image` part (`conversation_turn_grids` 0.976 @ 0.965, against splicing `<|content_image|><|unused_200054|>` into the turn's text, which would nest the image pair inside a text block and bypass the renderer's grid check). The API server keeps a message's content ORDER as one `U+FFFC` sentinel per picture, so `inklingContentParts(text:grids:)` splits on the sentinel and interleaves text and image parts (`split_into_parts` 0.997 @ 0.995) rather than moving every picture in front; a turn with pictures but no sentinel still puts them first, which is the order the composer writes. **A count mismatch renders NOTHING**, so the prompt is left without the placeholders the pictures need and the engine's own expansion refuses the turn by name -- the same fail-closed rule as the expansion itself, one layer earlier. `ServerController.attachImageGrids` is Inkling's half of the image gate (decode with `Inkling2ImagePixels`, one grid per part, sentinels left in place for the renderer), `imagePartBytes` is the refusal shared with the DeepSeek V4.1 path so the two cannot word an unfetchable URL differently, and `inklingPromptTokenCount` prices the EXPANDED prompt from the same grids the engine expands, so the usage a turn reports is the prompt it ran. Two silent drops came with wiring it: the server's single-turn fast path takes a STRING, so a turn carrying grids or a sentinel now goes through `formatConversation` (otherwise a one-message image request would have tokenized the sentinel and lost the picture), and `resolveTurnImages` had to branch on the family before `visionMarker`, which is DeepSeek V4.1's spelling and stays that way (`prompt_markers` 0.877 @ 0.816 -- the Inkling pair is the prompt renderer's own, so no second marker type was added). `ModelConfig.supportsVision` gained the Inkling branch and reads `Inkling2Preflight.visionTowerIsPresent` (already the loader's own anchor list), so a config that promises a tower the snapshot has not shipped keeps the composer closed (`tower_presence_gate` 0.999) and a finished download opens it; `GET /v1/models` therefore advertises `vision: true` with NO `vision_cost`, because the one measured cost model belongs to another checkpoint's resize plan (omit 0.029). Pinned with no model by `Inkling2VisionPlumbingTests` (7 cases: the parts split with two interleaved pictures, the mismatch refusal, the rendered block's exact markers and the sentinel never reaching them, the server's grids/decoded pixels/sentinel survival, the missing-turn refusal, the expanded price and its mismatch refusal, and the gate's three snapshot states), plus the published checkpoint asserting its own `supportsVision`; 199 fast tests green across the Inkling, adapter, formatter and server-logic suites.
-- **Phase 5 is CLOSED (2026-11-23), with two opt-in limits recorded rather than hidden.** Every exit gate now has a passing run, and the run that closes them is the `-O` one: at `-Onone` the image turn spent its whole 1800 s request budget and *that* is what "stuck" looked like -- two cases after it then failed with `engineNotReady("A generation is already active")` because the timed-out turn still held the single-flight slot. The same case answers in **399.886 s** at `-O` (plain 188 / pictured 192 prompt tokens, delta 184 = `2 + cells`, the tower's 1x2 grid), the in-app turn in **51.765 s** with `<|content_text|>Red<|end_message|>`, the two-picture turn in **41.636 s** ("first appears to be a red square, second a blue square", spans `1..<2` then `3..<5` -- each picture's own cell count, in order, on disjoint ranges), and the 23-layer tower fixture in **4.768 s** (opt-in `/tmp/dynamoe_inkling2_vision`). The pipeline gates were re-run in the same pass: device visit parity **7.4e-07** relative, follow-up prefix resume, cancelled-prefix resume and visit-runner replacement all pass, the host turn answers after 18 prompt tokens, both protocols answer over the local server (OpenAI 200 non-streaming, Anthropic SSE with 48 pings and no error frame), and the synthetic checkpoint's three reference-golden cases pass against goldens regenerated from `Tools/inkling2_synthetic.py` + `Tools/inkling2_synthetic_golden.py`. **The red-square image is proven end to end; a text-rich image is NOT** (the tower and the prompt path are pinned on fixtures, but no real-weights turn has been run on one), and the plan's own processor has a 4,096-pixel-a-side ceiling, so "very large" here means 102 grid cells / 10,240 tower tokens, not an unbounded span. The remaining gates were closed by `Inkling2PhaseFiveTests.swift` (no model): the `count_tokens` route prices through the messages route's own `buildTurnPlan` and both reply writers report `plan.promptTokenCount`, which is the expanded count; the prompt cap is checked AFTER the picture expands and the engine's budget check precedes the cache allocation, so a refusal happens before overflow; and `Inkling2ImagePromptBudgetTests` pins the wiring that keeps a refusal before overflow -- the cap checked after the expansion, the engine's budget check before the cache allocation -- while the span arithmetic itself is already pinned by `testTheSpecPricesTheSameCellsThePixelsProduce`, `testOneAttachmentBecomesOneMarkerPerCell` and `testAPlaceholderCountThatDisagreesWithThePicturesIsRefused` (attention is per-visit over a window plus the compressed rows, so no prompt length allocates an unbounded score matrix).
+- **Phase 5 is CLOSED (2026-11-23), with two opt-in limits recorded rather than hidden.** Every exit gate now has a passing run, and the run that closes them is the `-O` one: at `-Onone` the image turn spent its whole 1800 s request budget and *that* is what "stuck" looked like -- two cases after it then failed with `engineNotReady("A generation is already active")` because the timed-out turn still held the single-flight slot. The same case answers in **399.886 s** at `-O` (plain 188 / pictured 192 prompt tokens, delta 184 = `2 + cells`, the tower's 1x2 grid), the in-app turn in **51.765 s** with `<|content_text|>Red<|end_message|>`, the two-picture turn in **41.636 s** ("first appears to be a red square, second a blue square", spans `1..<2` then `3..<5` -- each picture's own cell count, in order, on disjoint ranges), and the 23-layer tower fixture in **4.768 s** (opt-in `/tmp/dynamoe_inkling2_vision`). The pipeline gates were re-run in the same pass: device visit parity **7.4e-07** relative, follow-up prefix resume, cancelled-prefix resume and visit-runner replacement all pass, the host turn answers after 18 prompt tokens, both protocols answer over the local server (OpenAI 200 non-streaming, Anthropic SSE with 48 pings and no error frame), and the synthetic checkpoint's three reference-golden cases pass against goldens regenerated from `Tools/inkling2_synthetic.py` + `Tools/inkling2_synthetic_golden.py`. **The red-square image is proven end to end; a text-rich image is NOT** (the tower and the prompt path are pinned on fixtures, but no real-weights turn has been run on one), and the plan's own processor has a 4,096-pixel-a-side ceiling, so "very large" here means 102 grid cells / 10,240 tower tokens, not an unbounded span. The remaining gates were closed by `Inkling2PhaseFiveTests.swift` (no model): the `count_tokens` route prices through the messages route's own `buildTurnPlan` and both reply writers report `plan.promptTokenCount`, which is the expanded count; the prompt cap is checked AFTER the picture expands and the engine's budget check precedes the cache allocation, so a refusal happens before overflow; and `Inkling2ImagePromptBudgetTests` pins the wiring that keeps a refusal before overflow -- the cap checked after the expansion, the engine's budget check before the cache allocation -- while the span arithmetic itself is already pinned, in `Inkling2VisionTests.swift` rather than here, by `testTheSpecPricesTheSameCellsThePixelsProduce`, `testOneAttachmentBecomesOneMarkerPerCell` and `testAPlaceholderCountThatDisagreesWithThePicturesIsRefused` (attention is per-visit over a window plus the compressed rows, so no prompt length allocates an unbounded score matrix).
 
 ### Phase 6: Decode/prefill optimization and packed-expert policy
 
@@ -637,7 +637,7 @@ Slice 1 could only say "the 48 visits are the position". `Inkling2Profile.swift`
 - **The mixture's eight buffers are seven commits that need not exist.** The expert chain is gate/up, the softcapped SwiGLU, the down projection and a weighted fold into a DEVICE accumulator, and nothing is read back between experts, so the eight chains could share one command buffer and one wait without changing a single arithmetic order (the queue already serializes them). What that is worth, measured: of the mixture's 0.59 queue wait, 0.44 wake-up and 0.30 encode per visit, folding eight into one removes seven eighths of the first two and most of the third -- **~1.17 ms of a 5.12 ms visit, ~23%, ~56 ms per position** -- and it is the next slice, not something this one did.
 - **A Debug figure is the compiler, not the port.** At `-Onone` the same position reads **14.5 s** and **93% host** (`hostPrep` 154 ms per visit, `attentionState` 75, `mlpRead` 53 against 6 ms of device), which is the ratio to remember when a Debug run looks healthy or catastrophic.
 - **What this family still cannot measure, stated rather than faked.** Expert misses/hits/evictions and pread time need an expert ARENA, and Inkling 2 has none: its banks are the shard mmap, so the profile records the bytes those banks occupy (a function of the published strides) and nothing about residency -- that is Phase 6 item 6's instrument. Prefill shape and KV precision are turn-level facts with no meaning inside a visit; the turn's prompt length travels in the log line's label and the precision in `TurnPrepInfo` (`.fp32` for this family), and neither is invented as a visit field.
-- **Coverage.** `Inkling2ProfileTests.swift`: six model-free cases (the host residue, a residue that answers zero rather than wrapping, per-buffer billing, accumulator/reset semantics, the summary's per-visit arithmetic and its omission of unmeasured stages, and the commit table), two GPU cases (`Inkling2BufferClock` against a real `inkling_sigmoid_inplace_f32` dispatch -- the window is non-empty and every bucket is inside the interval that contained it -- and a buffer that never ran reporting no window rather than a zero), and two published-checkpoint cases: one asserts the instrument is INERT until it is switched on and then bills exactly one record set per visit, 13 commits per visit, exactly `topK` expert commits, and stage walls tiling **98.66%** of the visit wall; the other measures the table above and is opt-in (`/tmp/dynamoe_inkling2_profile`). **A trap worth keeping:** `onVisitComplete` lives in the host `runVisit`, so an installed device runner -- the very substitution under test -- never fires it, and both published cases count visits at the runner instead. That mistake cost one red run whose only symptom was a visit count of zero beside a fully populated table.
+- **Coverage.** `Inkling2ProfileTests.swift`: six model-free cases (the host residue, a residue that answers zero rather than wrapping, per-buffer billing, accumulator/reset semantics, the summary's per-visit arithmetic and its omission of unmeasured stages, and the commit table), two GPU cases (`Inkling2BufferClock` against a real `inkling_sigmoid_inplace_f32` dispatch -- the window is non-empty and every bucket is inside the interval that contained it -- and a buffer that never ran reporting no window rather than a zero), and two published-checkpoint cases: one asserts the instrument is INERT until it is switched on and then bills exactly one record set per visit, ONE commit per billable stage (the whole mixture is one buffer whatever the routed expert count, and the attention tail one per visit), exactly `topK` expert slices inside the mixture's single commit, and stage walls tiling **at least 90%** of the visit wall -- the coarse backstop, not a 95% target, because the two convolution folds took it from >=95% to a measured 94.4% and the per-stage assertions are what prove no stage stopped billing itself; the other measures the table above and is opt-in (`/tmp/dynamoe_inkling2_profile`). **A trap worth keeping:** `onVisitComplete` lives in the host `runVisit`, so an installed device runner -- the very substitution under test -- never fires it, and both published cases count visits at the runner instead. That mistake cost one red run whose only symptom was a visit count of zero beside a fully populated table.
 
 **Progress: slice 3, one command buffer for the whole mixture (2026-11-24).**
 
@@ -7180,6 +7180,153 @@ The reference machine in AGENTS.md is a 16 GB M1 Pro, and running the checkpoint
 - Metal validation finds no binding/threadgroup violations.
 - Live turns and API results are reproducible and supported on the stated hardware/memory envelope. *(Slice 107: the 16 GB half is evidenced by this phase's 2026-11-25 and 2026-11-26 progress records, measured on the reference M1 Pro; the 128 GB half is the machine every other measurement in this document was taken on.)*
 - Documentation lists supported modalities, native quant formats, optional DSpark state, context limits, known performance costs, and explicit non-goals.
+
+### Slice 118: The seventh PR review, the dumps no gate could read, and a config field that was load-bearing for being unread
+
+**What it is.** A seventh consolidated review of this PR (one HIGH, nine MEDIUM, a page of LOW). The HIGH is
+not in the port: it is in the VERIFICATION apparatus, which is worse, because three gates read a reference
+file that their own gate then refused on every machine. The rest are one prompt asymmetry per family arm,
+two guards that asked the wrong counter, and four arithmetic bounds that could not fail. The code changes
+are in this branch; the reference dumps still need regenerating on a machine with the pinned
+`transformers`, which is the one thing here that a clean checkout cannot do.
+
+**Every reference dump was rejected by the gate that reads it, so three "verified" gates could never run
+(HIGH).** `Tools/inkling2_goldens.py` wrote `provenance.snapshot` as the ABSOLUTE path (`:840`) and wrote
+the bias dump with no provenance at all (`:887`), while `inkling2RequireReferenceSnapshot` compares it with
+`inkling2SnapshotDirectory().lastPathComponent`. So all four consumers (`Inkling2LogicTests:5998`,
+`:6242`, `Inkling2DeviceKernelTests:8460`, `:8548`) skipped on every machine, including the one that
+produced the dump, and `blockResidual`, `middleCycle` and `relativeBias` stayed `.verifiedAgainstLocalDump`
+with nothing behind them. The producers now write the directory NAME (the only part that is stable between
+machines), the bias payload carries its own provenance, and the READER reduces the recorded value to its
+last path component so a dump already on disk is not thrown away. The contract checks that were supposed to
+catch this (`prompt_problems`, `tail_problems`, `greedy_problems`, `contract_problems`) cross-checked key
+SETS and never this value; all four now call a shared `provenance_problems`, and each script's selftest
+rejects the absolute-path payload, the empty one and (on the bias side) a payload with none: 13 broken
+variants in `inkling2_logits_ref.py`'s self-test, 12 in `inkling2_goldens.py`'s, up from 11 and 9.
+
+**The vision tower's only golden producer could not run either.** `Tools/inkling2_vision_goldens.py` read
+`config.spatial_merge_size`, `config.patch_size` and `config.num_channels`; the published `vision_config`
+declares `adapter_merge_size: 2`, `native_patch_size: 20` and NO channel key at all, so every
+`Inkling2VisionTests` case that reads `/tmp/inkling2_vision_goldens.json` skipped. It reads the checkpoint's
+own spellings now, hardcodes the 3 channels the port's `Inkling2VisionLayout` also assumes, and asserts
+`adapter_merge_size * native_patch_size == 40`, because the 40-pixel cell is one arithmetic across the two
+fields and a checkpoint that changed either must change both sides of it.
+
+**One branch of every pair was stricter than the other, and both were reachable.** (1) Inkling's
+"already templated" probe was `prompt.contains(<|message_user|>)`, so a user message that QUOTED a role
+marker (a pasted transcript, a question about the template) was injected verbatim with no system prompt, no
+effort line and no `tool_declare` -- the exact defect `isAlreadyDeepSeekTemplated` was hardened against 700
+lines below. It is a PREFIX test over the markers a rendering can start with now, with two cases (a quoted
+marker still templates, a real rendering still passes through). (2) The in-app chat never passed
+`inklingTools`, so the chat window's prompt and the same conversation's `/v1/chat/completions` prompt were
+different shapes; `ContentView` now passes the registry's definitions the way `ServerController` and
+`LocalAgentBackend` already did. The `<tools>` block stays, and the comment says why: it is what
+`refreshingLoadedToolsSection` rewrites and what the grammar mask is built from, so the schemas appear
+twice rather than breaking dynamic tool loading. (3) Inkling's KV budget took `request.memory.budgetMode`
+at face value while the generic path resolves `autoDetect` through `resolveEffectiveMode` first, so on a
+machine with room every other family got three quarters of RAM and this one got `balanced16GB`'s 11.5 GB
+constant. (4) The NARROW sanitizer (the pass a `file_read` gets) held six ChatML entries and none of
+Inkling's, so a tool payload could close its block with `<|end_message|>` or ask for a picture nobody
+attached with `<|unused_200054|>`; the family's markers are in that table now, from the marker struct, with
+a case that walks all fourteen.
+
+**Two guards asked the wrong counter, and one of them made a repair unreachable.** `rollbackOrReset` guarded
+on `committedPositions` -- the MINIMUM over the visits -- so a throw at visit k left THAT visit exactly at
+the target while every visit before it ran ahead, and the guard read "nothing to do" on the one path it
+exists for. `isConsistent` absorbed the state on the next turn, so nothing answered wrongly; the repair just
+never ran, which is what both drivers' comments promise it does. It is the maximum now, the token history is
+part of the same question, and the case commits two positions to every visit and a third to all but one.
+`Inkling2TestSupport.inkling2RequireReferenceSnapshot` was the other half of the HIGH above.
+
+**Four bounds could not fail, and one of them was the accuracy gate.** (1) The FP8 parity bar was
+`max(0.1, 3 * drift)` with `drift` measured over the winning ids: a decisive 100-versus-1 swap gave a drift
+of 99, a bound of 297 and a margin of 99, so it passed on exactly the event it exists to catch, and the loop
+stopped at the first divergence so only the prefix was examined. The bar is now `2 * d` where `d` is the
+largest per-logit move AT that position, which is the derived necessary condition for a flip (each logit
+moves by at most d, so the top-two gap moves by at most 2d), every divergence is checked, and the drift is
+measured over every logit. Measured on the published checkpoint: **17 of 17 positions agree, 0 divergences,
+top-logit drift 1.89**. (2) `wholeHits < 100 us` at the arena size this port ships is a `-O` number (10.30
+us optimized, 758.04 at `-Onone`, 841.85 in this run); the absolute bar is now behind
+`_isDebugAssertConfiguration()` and the SHAPE claim (the lookup is linear in the population, 8.3x here) is
+asserted unconditionally, which is what made the default Cmd+U run red for a number this document already
+called `-O`-only. (3) The cancellation case asserted `< 100` of a 100-token cap; the count is EXACT now (one
+prefill chunk plus three draws is four questions, two tokens). (4) A 25% tolerance on a reconstruction that
+is exact to FP32 rounding is 1e-4.
+
+**Three test witnesses were weaker than their names.** `testTheEngineInstallsTheMetalVisitRunner` asserted
+four NEGATIVES, every one of which passed for a turn that fell back to the host graph -- the silent fallback
+it exists to catch; it now requires the status to name an installed half (`cached` or `built at N
+positions`) and drains the cancelled turn before the `defer` unbinds the shard buffers under it.
+`testEverySnapshotOfTheSameModelIsTheSameIdentity` guarded on the DIRECTORY count and then skipped every
+entry without an index, so with one comparable snapshot it asserted nothing; the guard is the count of
+comparable snapshots. `Inkling2LogicTests`' `stringAnswer` restored `usesSlotTable` to a hardcoded `true`
+while its sibling restored the found value, so one helper's contract depended on run order.
+`GenericPreparationWindowTests`' 60 ms bound is now a ratio against a fresh descriptor build measured in the
+same process, which is what the cache is a claim about.
+
+**The budget witness was pinned to source text that had moved.** `testTheEngineChecksTheBudgetAgainstTheExpandedPrompt`
+grepped for `guard pricedPromptTokens <= contextLength`, which now lives in `Inkling2Preflight.check`, so a
+correct branch failed the case. It asserts the ORDER and the ARGUMENT now (the expansion is priced, that
+price is what the preflight is given, nothing is allocated before the refusal), and the arithmetic is the
+preflight's own cases.
+
+**A config field that nothing read was load-bearing for being unread.** `quantizationMethod` and `padTokenID`
+have no reader, and deleting them looked like a tidy-up. It is not: `Inkling2CheckpointIdentity` fingerprints
+`Inkling2Config` by REFLECTION, so removing a field changes `configStructure`, and the published checkpoint
+stopped being the validated one -- the engine refused it with `engineNotReady` on the identity sentence until
+both fields were restored. That experiment is the reason the doc comment on `quantizationMethod` now says
+so; the same file's header also stopped claiming that an unknown key ANYWHERE is refused, because
+`quantization_config` is deliberately opaque (its keys are the quantizer's bookkeeping, and what the port
+depends on is checked through `hf_quant_config.json` and the stored shapes).
+
+**Two more unpriced terms, and the doc that claimed a guard nobody had.** The plan prices a LOCAL visit's
+ring as `min(context, window)` rows, while both drivers reserve `window + appends` and `append` asks for
+`ringCount + 1` before the post-push trim, so the ring is `window + one chunk` (`ringReserveRows`, 8) and
+`ensureRingCapacity` now CAPS a local ring there instead of taking the 1.5x geometric step that could
+allocate half again the window. The expert arena allocates one scratch slot per expert of a visit's routing
+PER LAYOUT, which the plan never charged; `expertScratchSlots` prices it (`numExpertsPerToken x layouts`).
+`Inkling2MemoryPlan.visionTowerIsPresent`'s "renamed block prefix" fallback searched TENSOR names and handed
+the sibling's own name to `appendingPathComponent` as a SHARD FILE, so it answered false every time: it is
+deleted and the exact name is the rule, because a real fallback would have to resolve the sibling's shard
+through the weight map. `expertLayout`'s doc claimed the catalog's per-layer stride checks caught a moved
+NVFP4/MXFP8 split, and nothing checked it at all; `installInklingExpertArenas` now reads EVERY layer in a
+bucket and refuses the arena by name when one disagrees with the layer the slot was sized from (a refusal is
+the host graph, never a wrong slot width).
+
+**Four latent kernel inputs now say what they are.** No Inkling file read
+`device.maxThreadgroupMemoryLength`, and the router's dispatch asks for `32 + ceil(E/64)*64 + 80` floats --
+past the device's 32,768 bytes from about 8,064 experts. The router now refuses by name on both limits
+(threadgroup memory, and the kernel's fixed 32-entry selection, which a top-k above 32 would overrun), and
+`Inkling2AttentionSplit.plan`'s `precondition` on a config-controlled chunk is a named refusal at its caller
+instead of a trap inside a budget calculation.
+
+**`plan_lint` passed documents it should reject.** Demoting all 49 `### Slice` headings to `####` printed
+`0 slice heading(s) ... 0 finding(s)` and exited 0; a duplicate global record written as a list item, or
+ending in a period, was invisible to the duplicate and gap scans; a `Tools/` path printed inside a code fence
+was not matched (the pattern required backticks) and an `-only-testing:` argument separated from its
+`DynaMoETests/<Class>` by a space was not either. All four are fixed and each was PROVEN by mutating the plan: the demoted headings, a duplicate as
+`> - **Progress: slice 3,**`, a duplicate ending in a period, a duplicate with no terminator, an unquoted
+`Tools/<script>.py` inside a fence and a spaced identifier each turn into a finding.
+
+**Two statements this document made that the code had moved past.** `ServerController.runTurn`'s doc said a
+queue cancellation answers 503 while the code answers 409 (`cancelled` on OpenAI, `api_error` on Anthropic)
+since slice 114; and the profile-coverage line claimed 13 commits per visit and 98.66% tiling where the case
+asserts ONE commit per billable stage and at least 90%, with a span-arithmetic case attributed to the wrong
+file corrected too.
+
+**Verification (this machine, `-O`).** 145 pure-logic Inkling/server/adapter cases across the ten suites this
+slice touched (0 failures), 106 adapter and image-part cases, 27 sanitizer cases, the two published-checkpoint
+profile cases (`Inkling2VisitProfileTests`, 0.352 s and 2.747 s), `testTheEngineInstallsTheMetalVisitRunner`
+(4.454 s, which is the case the identity experiment broke and this slice repaired), and the
+`-Onone` build run of the arena-lookup case that proves the gate. `python3 Tools/plan_lint.py` reports 0
+findings, and both golden producers' `--selftest` runs pass.
+
+**One pre-existing red, not this slice's.** `Inkling2HostForwardTests.testAFollowUpTurnResumesItsPrefixAndMatchesAFreshPrefill`
+fails "the follow-up must resume a prefix" (0 reused) in **277.8 s in isolation on a build of this branch
+with every change here stashed**, so it is not a regression and it is not order-dependent: the executor's
+`reusablePrefix` answers zero, which re-prefills every follow-up. It is recorded here rather than fixed
+because it is a four-minute-per-iteration investigation of its own and the review that produced this slice
+did not name it.
 
 ## 6. Verification commands
 

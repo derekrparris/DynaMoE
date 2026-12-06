@@ -126,14 +126,23 @@ func inkling2SnapshotRelativePath() -> String? {
 /// A mismatch SKIPS rather than fails: the dump is not an assertion about this
 /// machine, it is a reference that has to be regenerated, and the message says
 /// which script produces it.
+///
+/// The recorded value is reduced to its LAST PATH COMPONENT before it is
+/// compared, because the producers wrote `SNAPSHOT`, the absolute path, until
+/// the mismatch was found -- so a dump that says `/Users/…/snapshots/<hash>` is
+/// describing this machine's snapshot just as plainly as one that says `<hash>`.
+/// Resolving it here rather than refusing it is also the only form that is
+/// portable: a dump regenerated on one machine and carried to another differs in
+/// its prefix and in nothing that decides identity.
 func inkling2RequireReferenceSnapshot(_ object: [String: Any]) throws {
     guard let provenance = object["provenance"] as? [String: Any],
-          let recorded = provenance["snapshot"] as? String, !recorded.isEmpty else {
+          let raw = provenance["snapshot"] as? String, !raw.isEmpty else {
         throw XCTSkip(
             "the reference dump carries no provenance.snapshot; regenerate it so it says "
                 + "which checkpoint produced its numbers"
         )
     }
+    let recorded = (raw as NSString).lastPathComponent
     let expected = try inkling2SnapshotDirectory().lastPathComponent
     guard recorded == expected else {
         throw XCTSkip(

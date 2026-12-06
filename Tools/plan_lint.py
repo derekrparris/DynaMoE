@@ -92,7 +92,12 @@ def check_test_identifiers(plan, classes):
     """Every -only-testing:DynaMoETests/<Class>[/<case>] must resolve."""
     findings = []
     seen = []
-    for match in re.finditer(r"-only-testing:DynaMoETests/([A-Za-z0-9_]+)(?:/([A-Za-z0-9_]+))?", plan):
+    # A space after the colon is shell-legal and was not matched, so
+    # `-only-testing: DynaMoETests/Foo` (the form a reader gets when they paste a
+    # command with the argument separated) named nothing and checked nothing.
+    for match in re.finditer(
+        r"-only-testing:\s*DynaMoETests/([A-Za-z0-9_]+)(?:/([A-Za-z0-9_]+))?", plan
+    ):
         seen.append(match.group(0))
         klass, case = match.group(1), match.group(2)
         if klass not in classes:
@@ -139,10 +144,15 @@ def check_paths(plan, root):
 def check_tools(plan, root):
     findings = []
     checked = 0
+    # Backticks are how the prose names a script; a fenced usage block prints the
+    # same path without them, and those were not checked at all. Both spellings are
+    # accepted, and the pattern requires a real extension so an inline path in a
+    # URL or a directory listing cannot claim a script.
+    pattern = re.compile(r"\b(Tools/[A-Za-z0-9_.\-]+\.(?:py|sh))")
     for number, line in enumerate(plan.split("\n"), start=1):
-        for name in set(re.findall(r"`(Tools/[A-Za-z0-9_.\-]+)`", line)):
+        for name in sorted(set(pattern.findall(line))):
             checked += 1
-            if not os.path.exists(os.path.join(root, name.rstrip("/"))):
+            if not os.path.exists(os.path.join(root, name)):
                 findings.append(f"line {number}: `{name}` does not exist")
     return findings, checked
 
@@ -159,6 +169,21 @@ def check_numbering(plan):
     """
     findings = []
     headings = [int(n) for n in re.findall(r"^### Slice (\d+):", plan, re.M)]
+    # A document whose slice headings were demoted (or never written) makes the
+    # whole check vacuous: it printed `0 slice heading(s) ... 0 finding(s)` and
+    # exited 0 with every heading at `####`, which is the same silent-zero shape
+    # the plan's own section 6 warns about for a test filter.
+    if not headings:
+        findings.append(
+            "no `### Slice N:` headings: the global slice sequence cannot be checked at all"
+        )
+    demoted = re.findall(r"^#{4,} Slice (\d+):", plan, re.M)
+    if demoted:
+        findings.append(
+            f"slice heading(s) below `###`: {demoted[:8]}"
+            f"{'...' if len(demoted) > 8 else ''}. A demoted heading is invisible to the "
+            "sequence check, so the records it owns stop being numbered against anything"
+        )
     if headings != sorted(headings):
         findings.append(f"`### Slice N:` headings are not ascending: {headings}")
     repeated = sorted({n for n in headings if headings.count(n) > 1})
@@ -177,8 +202,17 @@ def check_numbering(plan):
                 return number
         return None
 
+    # The record's spelling varies: it may sit in a list item, and its number may
+    # be terminated by a comma, a period, the closing `**`, or nothing. Requiring
+    # a column-zero `**` and a trailing comma meant a duplicate written as
+    # `- **Progress: slice 41,**` was invisible to the duplicate and gap scans.
+    record = re.compile(
+        r"^[\s>]*(?:[-*+]\s+|\d+\.\s+)?\*\*(Progress|Status): ([A-Za-z0-9 ]*?)slice "
+        r"(\d+)(?=\s*(?:[,.)]|\*\*|$))",
+        re.M,
+    )
     global_numbers, scoped = [], {}
-    for match in re.finditer(r"^\*\*(Progress|Status): ([A-Za-z0-9 ]*?)slice (\d+),", plan, re.M):
+    for match in record.finditer(plan):
         scope, number = match.group(2).strip(), int(match.group(3))
         if not scope:
             global_numbers.append(number)
@@ -195,6 +229,8 @@ def check_numbering(plan):
         scoped.setdefault(int(phase.group(1)), []).append(number)
 
     merged = sorted(headings + global_numbers)
+    if not merged:
+        findings.append("the plan carries no slice record at all (no heading, no `**Progress:` record)")
     repeated = sorted({n for n in merged if merged.count(n) > 1})
     if repeated:
         findings.append(

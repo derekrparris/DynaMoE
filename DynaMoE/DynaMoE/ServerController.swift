@@ -2504,13 +2504,19 @@ final class ServerController: ObservableObject {
     /// both adapters' non-streaming paths. The slot-open signal stamps the
     /// box's queue wait so it can be split from generation time.
     ///
-    /// A turn the queue cancels before it runs answers **503**, not a 500. The
-    /// queue's own contract is that a cancellation stays a `CancellationError`
-    /// (`ServerQueueLogicTests` pins that on both of its arms), so the sentence a
-    /// CLIENT is told belongs here, where the protocol is known: unmapped, the
-    /// cancellation reached the wire as a bodiless 500 on a request that never
-    /// generated a token, which tells a client this server is broken rather than
-    /// that an operator stopped it.
+    /// A turn the queue cancels before it runs answers **409** (`cancelled` on
+    /// OpenAI, `api_error` on Anthropic), not a 500. The queue's own contract is
+    /// that a cancellation stays a `CancellationError` (`ServerQueueLogicTests`
+    /// pins that on both of its arms), so the sentence a CLIENT is told belongs
+    /// here, where the protocol is known: unmapped, the cancellation reached the
+    /// wire as a bodiless 500 on a request that never generated a token, which
+    /// tells a client this server is broken rather than that an operator stopped
+    /// it.
+    ///
+    /// The status was 503 with `overloaded_error` until slice 114. Both are
+    /// statuses every SDK RETRIES, so a stopped request was re-sent by clients
+    /// that never saw the answer, and the operator's stop became a loop. See
+    /// `ServerAPIError.cancelled` for the wire shape.
     nonisolated private static func runTurn(
         plan: TurnPlan,
         queue: TurnExecutionQueue,

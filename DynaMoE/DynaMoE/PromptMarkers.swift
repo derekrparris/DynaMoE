@@ -118,9 +118,9 @@ public nonisolated enum PromptMarkers {
     ]
 
     /// The subset that is control syntax for THIS app's own templates: the
-    /// ChatML pair and the in-app tool tags. Everything else in
-    /// `substitutions` belongs to a model family whose markers are inert
-    /// unless that family is the one rendering.
+    /// ChatML pair, the in-app tool tags and every marker of a family the app
+    /// renders a tool result INTO. Everything else in `substitutions` belongs to
+    /// a family whose markers are inert unless that family is the one rendering.
     ///
     /// Local file content gets this pass and not the broad one. A file the
     /// model is asked to edit must come back byte-faithful: `ChatPromptFormatter`
@@ -128,6 +128,17 @@ public nonisolated enum PromptMarkers {
     /// meant a `file_read` of this repository returned different text than the
     /// file holds, so a `file_edit` anchor copied from that view could never
     /// match. The broad pass stays on text whose author is not the operator.
+    ///
+    /// Inkling 2 is the family that made "the app's own templates" more than one
+    /// template, and leaving it out of this table was a hole rather than
+    /// fidelity: its tool result is rendered INTO `<|message_tool|>...`, so a
+    /// `file_read` of a file containing `<|end_message|>` closed the block it
+    /// landed in and let the rest of the file speak as the model, and one
+    /// containing `<|unused_200054|>` asked the engine for a picture nobody
+    /// attached. The cost is confined to a file that literally contains one of
+    /// these markers (this table and the marker struct are the only such files
+    /// in the repository, which is the same trade the ChatML pair already made),
+    /// and it is a rewrite the model can see rather than a boundary it can cross.
     private static let localFileSubstitutions: [(String, String)] = [
         ("<|im_start|>", "[im_start]"),
         ("<|im_end|>", "[im_end]"),
@@ -135,6 +146,22 @@ public nonisolated enum PromptMarkers {
         ("</tool_call>", "[/tool_call]"),
         ("<tool_response>", "[tool_response]"),
         ("</tool_response>", "[/tool_response]"),
+        // Inkling 2's message and content blocks, from the marker struct so no
+        // literal is retyped here.
+        (Inkling2PromptMarkers.familyDefault.system, "[message_system]"),
+        (Inkling2PromptMarkers.familyDefault.user, "[message_user]"),
+        (Inkling2PromptMarkers.familyDefault.model, "[message_model]"),
+        (Inkling2PromptMarkers.familyDefault.tool, "[message_tool]"),
+        (Inkling2PromptMarkers.familyDefault.contentText, "[content_text]"),
+        (Inkling2PromptMarkers.familyDefault.contentImage, "[content_image]"),
+        (Inkling2PromptMarkers.familyDefault.contentThinking, "[content_thinking]"),
+        (Inkling2PromptMarkers.familyDefault.contentModelEndSampling, "[content_model_end_sampling]"),
+        (Inkling2PromptMarkers.familyDefault.endMessage, "[end_message]"),
+        (Inkling2PromptMarkers.familyDefault.imagePlaceholder, "[image_placeholder]"),
+        (Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON, "[content_invoke_tool_json]"),
+        (Inkling2PromptMarkers.familyDefault.contentInvokeToolText, "[content_invoke_tool_text]"),
+        (Inkling2PromptMarkers.familyDefault.contentXML, "[content_xml]"),
+        (Inkling2PromptMarkers.familyDefault.contentToolError, "[content_tool_error]"),
     ]
 
     /// Replaces any chat-template control marker so interpolated text cannot

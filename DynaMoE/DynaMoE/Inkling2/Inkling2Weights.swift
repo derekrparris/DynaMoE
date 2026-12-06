@@ -670,9 +670,13 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
             // that merely looks split, and fusing it would invent an offset.
             let uniform = entries.allSatisfy { $0.subshape == subshape }
             let firstOffset = entries.first?.ref.byteOffset ?? 0
-            let perExpert = entries.first?.ref.elementCount ?? 0
+            // The bank's byte width, not its element count times a width literal:
+            // `byteCount` saturates, so a corrupt header cannot turn this stride
+            // into a trap on a count that already saturated.
+            let perExpertBytes = entries.first.map { Self.byteCount($0.ref) } ?? 0
             let stridesAgree = entries.allSatisfy { entry in
-                (entry.ref.byteOffset ?? 0) == firstOffset + UInt64(entry.index) * UInt64(perExpert * Self.storageWidth(entry.ref.dtype))
+                (entry.ref.byteOffset ?? 0)
+                    == firstOffset + UInt64(entry.index) * UInt64(perExpertBytes)
             }
             guard contiguous, uniform, stridesAgree, !subshape.isEmpty else {
                 passthrough.append(contentsOf: entries.map(\.ref))
@@ -797,13 +801,21 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
     }
 
     /// Bytes of one tensor, at the width its dtype stores.
+    ///
+    /// The width is applied with an overflow check, because `elementCount`
+    /// SATURATES rather than trapping by design: a corrupt header can name digits
+    /// that multiply past `Int.max`, and `Int.max * 2` traps in exactly the load
+    /// the saturation exists to make survivable. A saturated byte count fails the
+    /// shard-bounds check in `Inkling2SnapshotWeights`, which is where a wrong
+    /// shape belongs, instead of killing the process on a number no plan can use.
+    ///
+    /// `storageWidth` is the same rule, so the two cannot disagree about what a
+    /// dtype costs.
     public static func byteCount(_ ref: Inkling2TensorRef) -> Int {
         let values = ref.elementCount
-        let upper = ref.dtype.uppercased()
-        if upper == "U8" || upper.contains("F8") { return values }
-        if upper.contains("BF16") || upper.contains("F16") { return values * 2 }
-        if upper.contains("F32") { return values * 4 }
-        return values * 2
+        let width = storageWidth(ref.dtype)
+        let (bytes, overflow) = values.multipliedReportingOverflow(by: width)
+        return overflow ? Int.max : bytes
     }
 
     // MARK: Classification

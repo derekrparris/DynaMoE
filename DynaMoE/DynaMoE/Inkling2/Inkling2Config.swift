@@ -29,11 +29,20 @@
 //  decode to the same plan and a checkpoint that publishes neither still gets
 //  the checkpoint's own answer.
 //
-//  Strictness: an unknown key anywhere in the tree is refused rather than
-//  ignored. `hf_quant_config.json`'s parameter groups and this config are the
-//  only description of what the checkpoint contains, and a silently-ignored key
-//  is how a new architecture feature (a new tensor role, a new loop knob) turns
-//  into a graph that runs at full speed and computes something else.
+//  Strictness: an unknown key anywhere in a config this decoder READS is refused
+//  rather than ignored. `hf_quant_config.json`'s parameter groups and this config
+//  are the only description of what the checkpoint contains, and a silently-
+//  ignored key is how a new architecture feature (a new tensor role, a new loop
+//  knob) turns into a graph that runs at full speed and computes something else.
+//
+//  One object is deliberately OPAQUE: `quantization_config`. Its keys are the
+//  quantizer's own bookkeeping (`quant_method`, `quant_algo`, and whatever the
+//  installed modelopt version adds), so a key allow-list there would refuse a
+//  checkpoint that stores exactly the tensors this port reads. What the port
+//  actually depends on is checked two other ways: the parameter groups in
+//  `hf_quant_config.json` (which the model row and the arena's per-layer geometry
+//  check both read) and the stored SHAPES, which `Inkling2WeightCatalog` and
+//  `Inkling2SnapshotWeights` refuse when they disagree.
 //
 
 import Foundation
@@ -193,6 +202,15 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
     public var modelType: String
     public var textModelType: String
     public var dtype: String
+    /// The quantizer's own recipe name, from `quantization_config.quant_method`.
+    ///
+    /// Nothing reads it, and it stays anyway: `Inkling2CheckpointIdentity`
+    /// fingerprints this struct by REFLECTION, so removing a field changes
+    /// `configStructure` and silently un-validates every checkout of the
+    /// published checkpoint (the engine then refuses to load it until
+    /// `dynamoe_inkling2_accept_unvalidated_checkpoint` is set). Deleting an
+    /// unread field is therefore a change to the gate, not a tidy-up, and the
+    /// same is true of `padTokenID` below.
     public var quantizationMethod: String?
 
     // Text geometry
@@ -263,6 +281,12 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
     public var finalLogitSoftcapping: Float
 
     // Tokenizer
+    //
+    // `eos_token_id` and `image_token_id` are the two the graph needs: the first
+    // ends a turn, the second is the placeholder the vision expansion replaces.
+    // `pad_token_id` has no reader in this port and is kept for the reason
+    // `quantizationMethod` documents: it is part of the config fingerprint, so
+    // dropping it moves the identity of the validated checkpoint.
     public var eosTokenID: Int
     public var padTokenID: Int
     public var imageTokenID: Int
@@ -531,9 +555,15 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             ) ?? 0,
             vocabSize: vocabSize,
             unpaddedVocabSize: text.int("unpadded_vocab_size") ?? vocabSize,
-            maxPositionEmbeddings: try Self.agreed(
-                text, "max_position_embeddings", text, "model_max_length", { $0.int($1) }
-            ) ?? 0,
+            // NOT `agreed`. `max_position_embeddings` is a MODEL field and
+            // `model_max_length` is a TOKENIZER field, so a checkpoint may publish
+            // both with different values (trained at 131072 with a tokenizer that
+            // reports 1048576) and refusing that pair as contradictory was wrong.
+            // The model's own declaration wins; the tokenizer's is the fallback
+            // because it is the only context a flat `inference/config.json` may
+            // carry (the published checkpoint is exactly that case).
+            maxPositionEmbeddings: text.int("max_position_embeddings")
+                ?? text.int("model_max_length") ?? 0,
             rmsNormEps: text.float("rms_norm_eps") ?? 1e-6,
             convKernelSize: try Self.agreed(
                 text, "conv_kernel_size", text, "sconv_kernel_size", { $0.int($1) }
@@ -628,6 +658,36 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         guard nLayersPerAttnResBlock >= 1 else {
             throw Inkling2ConfigError.invalidField(
                 "n_layers_per_attn_res_block", "must be at least 1"
+            )
+        }
+        // The context the plan prices and the cache is provisioned for, so it has
+        // to be a STATED number, and one a plan can represent. A config declaring
+        // neither spelling decodes to 0, and `affordableContextLength` clamps that
+        // to ONE position: every turn is then refused with "shorten the prompt or
+        // the attachments", advice that cannot help and names the wrong cause.
+        guard maxPositionEmbeddings >= 1 else {
+            throw Inkling2ConfigError.invalidField(
+                "max_position_embeddings / model_max_length",
+                "the checkpoint states neither, so no context length can be provisioned"
+            )
+        }
+        // A declared context is multiplied by the visit count and a per-token
+        // record before anything is allocated, and a value near `Int.max` trapped
+        // inside `Inkling2MemoryPlan.make` rather than refusing. The bound is the
+        // arithmetic: with the widest storage the plan prices (4 bytes an element)
+        // and eight times headroom for the terms that are linear in the same
+        // number (staging, rings, one chunk's messages) and for the fixed terms
+        // added to them, a context that passes here cannot overflow that sum.
+        let widestRecord = 2 * max(1, numKeyValueHeads) * max(1, headDim)
+            * MemoryLayout<Float>.stride
+        let (perVisit, perVisitOverflow) = maxPositionEmbeddings
+            .multipliedReportingOverflow(by: widestRecord)
+        let (growing, growingOverflow) = perVisit
+            .multipliedReportingOverflow(by: max(1, executedVisitCount))
+        guard !perVisitOverflow, !growingOverflow, growing <= Int.max / 8 else {
+            throw Inkling2ConfigError.invalidField(
+                "max_position_embeddings",
+                "\(maxPositionEmbeddings) positions price past what a memory plan can represent"
             )
         }
         guard headDim > 0, numAttentionHeads > 0, numKeyValueHeads > 0,

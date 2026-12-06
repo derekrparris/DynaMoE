@@ -225,6 +225,11 @@ nonisolated public enum Inkling2ArenaError: Error, Equatable, CustomStringConver
     case cannotOpen(String)
     case shortRead(path: String, offset: Int, wanted: Int, got: Int)
     case rangeOutsideTheShard(path: String, offset: Int, length: Int, fileSize: Int)
+    /// Two layers assigned to ONE quantized layout publish different expert
+    /// strides, so a slot sized from the first is the wrong width for the second.
+    /// The bucket is chosen positionally (`Inkling2MemoryPlan.expertLayout`), so
+    /// this is what a checkpoint that moved the NVFP4/MXFP8 split looks like.
+    case geometryDisagrees(layout: String, first: Int, other: Int)
 
     public var description: String {
         switch self {
@@ -234,6 +239,9 @@ nonisolated public enum Inkling2ArenaError: Error, Equatable, CustomStringConver
             return "expert read (\(path)) at \(offset) returned \(got) of \(wanted) bytes"
         case let .rangeOutsideTheShard(path, offset, length, fileSize):
             return "expert read (\(path)) at \(offset) for \(length) bytes runs past the \(fileSize)-byte shard"
+        case let .geometryDisagrees(layout, first, other):
+            return "\(layout) experts of layer \(other) do not match layer \(first)'s slot "
+                + "geometry, so one arena cannot hold both"
         }
     }
 }

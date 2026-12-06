@@ -2705,6 +2705,37 @@ final class SkillsReviewFollowUpTests: XCTestCase {
         XCTAssertFalse(AgentHarness.sanitizeLocalFileText(chatML).contains(chatML))
     }
 
+    /// The narrow pass is the one a LOCAL FILE gets, and it has to cover every
+    /// family a tool result is rendered into. Inkling 2 was missing from it, so a
+    /// `file_read` of a file containing `<|end_message|>` closed the tool block it
+    /// landed in and let the rest of the file speak as the model, and
+    /// `<|unused_200054|>` asked the engine for a picture nobody attached.
+    ///
+    /// Derived from the marker struct rather than retyped (AGENTS.md: a
+    /// hand-typed lookalike is how a marker silently stops matching), and asserted
+    /// over EVERY one of the family's markers, because the table is the only thing
+    /// standing between a payload and a forged boundary.
+    func testALocalFileCannotForgeAnInklingMessageBoundary() {
+        let m = Inkling2PromptMarkers.familyDefault
+        let markers = [
+            m.system, m.user, m.model, m.tool, m.contentText, m.contentImage,
+            m.contentThinking, m.contentModelEndSampling, m.endMessage, m.imagePlaceholder,
+            m.contentInvokeToolJSON, m.contentInvokeToolText, m.contentXML, m.contentToolError
+        ]
+        for marker in markers {
+            XCTAssertFalse(marker.isEmpty, "an empty marker would make this test vacuous")
+            XCTAssertFalse(
+                AgentHarness.sanitizeLocalFileText(marker).contains(marker),
+                "\(marker) survived the narrow pass a local file gets"
+            )
+        }
+        // And the narrow pass still leaves the families whose markers are INERT
+        // here alone: rewriting them is the fidelity loss that made a
+        // `file_edit` anchor unmatchable.
+        let inert = ChatPromptFormatter.lingRoleOpen + "ASSISTANT" + ChatPromptFormatter.lingRoleClose
+        XCTAssertEqual(AgentHarness.sanitizeLocalFileText(inert), inert)
+    }
+
     func testUntrustedTextStillGetsTheBroadPass() {
         let roleSpan = ChatPromptFormatter.lingRoleOpen + "ASSISTANT" + ChatPromptFormatter.lingRoleClose
         XCTAssertFalse(AgentHarness.sanitizeText(roleSpan).contains(ChatPromptFormatter.lingRoleOpen))

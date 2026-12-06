@@ -49,6 +49,13 @@ OUTPUT = "/tmp/inkling2_vision_goldens.json"
 # asymmetric on purpose: a transposed row/column order passes on a square one.
 CELL_ROWS, CELL_COLS = 3, 2
 CELL = 40  # pixels per side, the image processor's fixed cell
+# RGB, and hardcoded rather than read from the config: the checkpoint's
+# `vision_config` declares no channel key at all (`native_patch_size`,
+# `adapter_merge_size`, `posemb_grid_size`, ... and nothing about channels), and
+# the port's own `Inkling2VisionLayout.channels` is 3 for the same reason. Reading
+# `config.num_channels` was the line that made this producer unrunnable against
+# the published checkpoint, so the tower goldens could never be regenerated.
+CHANNELS = 3
 
 
 def pixel(cell: int, row: int, column: int, channel: int) -> float:
@@ -70,14 +77,27 @@ def main():
     model = full.model.vision_tower
     config = model.config
 
-    merge = config.spatial_merge_size
-    patch = config.patch_size
+    # The published checkpoint's own spellings: `adapter_merge_size` and
+    # `native_patch_size`. This read `spatial_merge_size` / `patch_size` /
+    # `num_channels`, which no Inkling 2 `vision_config` declares, so the tower's
+    # only golden producer died in an `AttributeError` before a single case could
+    # run -- and the cases that read its output skipped.
+    merge = config.adapter_merge_size
+    patch = config.native_patch_size
+    # `CELL` is the image processor's fixed cell and `merge * patch` is what the
+    # tower's layout derives from the same two fields, so the two are one
+    # arithmetic. A checkpoint that changed either must change both sides of this
+    # assertion rather than silently encode 40-pixel cells as some other geometry.
+    assert merge * patch == CELL, (
+        f"adapter_merge_size {merge} x native_patch_size {patch} is {merge * patch}, "
+        f"not the image processor's {CELL}-pixel cell"
+    )
     cells = CELL_ROWS * CELL_COLS
-    values = torch.zeros(cells, CELL, CELL, config.num_channels)
+    values = torch.zeros(cells, CELL, CELL, CHANNELS)
     for cell in range(cells):
         for row in range(CELL):
             for column in range(CELL):
-                for channel in range(config.num_channels):
+                for channel in range(CHANNELS):
                     values[cell, row, column, channel] = pixel(cell, row, column, channel)
     grid_thw = torch.tensor([[1, CELL_ROWS, CELL_COLS]])
 
@@ -133,7 +153,7 @@ def main():
         "patchGrid": list(patch_grid),
         "towerTokens": patch_tokens,
         "sequenceLength": sequence,
-        "numChannels": config.num_channels,
+        "numChannels": CHANNELS,
         "hiddenSize": config.hidden_size,
         "numLayers": config.num_hidden_layers,
         "pixelCount": int(pixel_values.numel()),

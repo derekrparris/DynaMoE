@@ -502,7 +502,13 @@ nonisolated public enum Inkling2AttentionSplit {
         if (splits - 1) * chunk >= rows {
             splits = (rows + chunk - 1) / chunk
         }
-        precondition(chunk <= maximumChunk, "a chunk of \(chunk) rows cannot be staged")
+        // No `precondition` here. `chunk` is the caller's row count over the split
+        // count, so it grows with a checkpoint's window, and trapping on it killed
+        // the process inside a budget calculation rather than naming the
+        // configuration. The CEILING is `attention`'s to enforce, because only the
+        // caller knows how many rows its threadgroup stages per chunk row, and it
+        // does: `threadgroupFloats = 32 + plan.chunk` for the per-head form and
+        // `maximumChunk(stagedRowsPerChunk:)` for the grouped one.
         return (splits, chunk)
     }
 }
@@ -4001,6 +4007,18 @@ nonisolated public final class Inkling2MetalForward {
         // against -- 24 threadgroups of 32 lanes, a reduction and three
         // barriers per row.
         let plan = Inkling2AttentionSplit.plan(rowCount: rows)
+        // The staging ceiling, for the form that actually runs. The per-head form
+        // stages one row per chunk row and the grouped form three, so the ceiling
+        // is asked per form rather than once: a run past the device's 32,768 bytes
+        // is a validation failure at encode time, and a checkpoint whose window is
+        // long enough to reach it deserves a sentence instead.
+        guard plan.chunk <= Inkling2AttentionSplit.maximumChunk else {
+            throw Inkling2ForwardError.unsupported(
+                "this visit attends over \(rows) row(s), which the split kernel stages as chunks "
+                    + "of \(plan.chunk) -- past the \(Inkling2AttentionSplit.maximumChunk)-row "
+                    + "threadgroup-memory ceiling"
+            )
+        }
         // The grouped form stages one row per (query head in the group), so its
         // threadgroup-memory budget is a THIRD of the per-head form's. The chunk
         // is chosen before the grouping is, so the ceiling is asked here: a
@@ -5559,14 +5577,31 @@ nonisolated public final class Inkling2MetalForward {
         // The bias binds at zero with its offset as a constant: a tensor's
         // offset inside its shard is not buffer-aligned.
         arena.bind(UInt64(biasOffset), to: encoder, index: 7)
-        encoder.setThreadgroupMemoryLength(
-            // 32 warp sums, the steered ranks padded to a threadgroup stride,
-            // the chosen ids, then one (rank, id) pair per warp for the
-            // cross-warp merge. 64 threads is two warps; the merge reads up to
-            // sixteen slots.
-            (32 + ((numExperts + 63) / 64) * 64 + 32 + 16 + 16) * MemoryLayout<Float>.stride,
-            index: 0
-        )
+        // 32 warp sums, the steered ranks padded to a threadgroup stride, the
+        // chosen ids, then one (rank, id) pair per warp for the cross-warp merge.
+        // 64 threads is two warps; the merge reads up to sixteen slots.
+        let threadgroupBytes = (32 + ((numExperts + 63) / 64) * 64 + 32 + 16 + 16)
+            * MemoryLayout<Float>.stride
+        // Two limits this dispatch sits under, neither of which any Inkling file
+        // used to read. `setThreadgroupMemoryLength` past what the device has is a
+        // validation failure at encode time, and the chosen-id scratch is a fixed
+        // 32 entries, so a checkpoint with enough routed experts or a top-k wider
+        // than 32 would fail inside the kernel instead of telling a reader what
+        // it is. The published shape is 128 experts and top-k 8.
+        guard topK <= 32, numExperts >= topK else {
+            throw Inkling2ForwardError.unsupported(
+                "the router's top-k of \(topK) over \(numExperts) experts does not fit the "
+                    + "kernel's 32-entry selection"
+            )
+        }
+        guard threadgroupBytes <= device.maxThreadgroupMemoryLength else {
+            throw Inkling2ForwardError.unsupported(
+                "the router needs \(threadgroupBytes) bytes of threadgroup memory for "
+                    + "\(numExperts) experts and this device has "
+                    + "\(device.maxThreadgroupMemoryLength)"
+            )
+        }
+        encoder.setThreadgroupMemoryLength(threadgroupBytes, index: 0)
         Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: 1, height: 1, depth: 1),

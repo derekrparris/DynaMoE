@@ -167,6 +167,14 @@ SNAPSHOT = _resolve_snapshot(os.environ.get(
     ),
 ))
 
+# What a dump records as its provenance, which is the DIRECTORY NAME and not the
+# path: the Swift reader (`inkling2RequireReferenceSnapshot`) compares it with
+# `inkling2SnapshotDirectory().lastPathComponent`, so an absolute path recorded
+# here disagreed with a dump produced on this very machine and skipped every gate
+# that read it. The name is also the only part that is stable between machines --
+# a home directory is not.
+SNAPSHOT_NAME = os.path.basename(os.path.normpath(SNAPSHOT))
+
 PROMPT_JSON = "/tmp/inkling2_tool_logits_ref.json"
 PROMPT_FULL = "/tmp/inkling2_tool_logits_full.npy"
 TAIL_JSON = "/tmp/inkling2_tool_logits_tail.json"
@@ -420,7 +428,7 @@ def prompt_payload(ref, ids, source_text=None):
         "positions": positions,
         "vocabulary": width,
         "provenance": {
-            "snapshot": SNAPSHOT,
+            "snapshot": SNAPSHOT_NAME,
             "dtype": ref.dtype,
             "prompt": source_text,
             "positionCount": len(ids),
@@ -502,7 +510,7 @@ def tail_payload(ref, ids, count=DEFAULT_CONTINUATION):
         "positions": positions,
         "vocabulary": width,
         "provenance": {
-            "snapshot": SNAPSHOT,
+            "snapshot": SNAPSHOT_NAME,
             "dtype": ref.dtype,
             "promptCount": prompt_count,
             "continuationCount": len(continuation),
@@ -545,7 +553,7 @@ def greedy_payload(ref, cases, length=DEFAULT_CONTINUATION, effort=0.0):
     return {
         "cases": entries,
         "provenance": {
-            "snapshot": SNAPSHOT,
+            "snapshot": SNAPSHOT_NAME,
             "dtype": ref.dtype,
             "effort": effort,
             "maxTokens": length,
@@ -655,6 +663,34 @@ def _int_list(value, label, problems, non_empty=True):
     return True
 
 
+def provenance_problems(payload, problems):
+    """The dump's own identity, which every gate reads before a number.
+
+    `inkling2RequireReferenceSnapshot` compares `provenance.snapshot` with a
+    directory's LAST PATH COMPONENT, so a dump that records the absolute path is
+    refused by the gate that reads it -- on every machine, including the one that
+    produced it, which is exactly how three `verifiedAgainstReference` gates sat
+    unverified while every check below still passed. A value carrying a separator
+    is a defect of the producer, not of the reader.
+    """
+    provenance = payload.get("provenance")
+    if not isinstance(provenance, dict):
+        problems.append(
+            "provenance must be an object: the gate refuses a dump that does not say which "
+            "checkpoint produced its numbers"
+        )
+        return
+    recorded = provenance.get("snapshot")
+    if not isinstance(recorded, str) or not recorded:
+        problems.append("provenance.snapshot is missing; the gate has nothing to compare")
+        return
+    if recorded != SNAPSHOT_NAME or "/" in recorded:
+        problems.append(
+            f"provenance.snapshot is {recorded!r}; the gate compares the directory NAME "
+            f"({SNAPSHOT_NAME!r}) and skips a dump recorded against something else"
+        )
+
+
 def _ranking_problems(entry, label, width, problems):
     """One `{position, ids, logits}` row: ints, unique, descending, in range."""
     if not isinstance(entry, dict):
@@ -691,6 +727,7 @@ def _ranking_problems(entry, label, width, problems):
 
 def prompt_problems(payload, width, positions=None):
     problems = []
+    provenance_problems(payload, problems)
     if not _int_list(payload.get("promptIds"), "promptIds", problems):
         return problems
     ids = payload["promptIds"]
@@ -719,6 +756,7 @@ def prompt_problems(payload, width, positions=None):
 
 def tail_problems(payload, width, count=None):
     problems = []
+    provenance_problems(payload, problems)
     if not _int_list(payload.get("promptIds"), "promptIds", problems):
         return problems
     if not _int_list(payload.get("continuation"), "continuation", problems):
@@ -755,6 +793,7 @@ def tail_problems(payload, width, count=None):
 
 def greedy_problems(payload, length=None):
     problems = []
+    provenance_problems(payload, problems)
     cases = payload.get("cases")
     if not isinstance(cases, list) or not cases:
         problems.append("cases must be a non-empty list")
@@ -1030,9 +1069,26 @@ def selftest():
         f"tokens: {stopped['cases'][0]['continuation']}"
     )
 
+    # The provenance every gate reads first. It is the directory NAME, not the
+    # path: recording the absolute path made all four consumers skip on every
+    # machine, including the one that wrote the dump, and nothing here checked
+    # it. All three payloads carry it, so all three are asked.
+    for label, payload in (("prompt", prompt), ("tail", tail), ("greedy", greedy)):
+        assert not provenance_problems(payload, []), (
+            f"the {label} dump's provenance would be refused by its gate: "
+            + "; ".join(provenance_problems(payload, []))
+        )
+
     # Every check must reject the defect it exists for: a checker that accepts
     # these is testing nothing.
     broken = []
+
+    # The provenance defect, in the shape it was actually shipped: the absolute
+    # path the producers recorded until it was found.
+    absolute = {**prompt, "provenance": {**prompt["provenance"], "snapshot": SNAPSHOT}}
+    broken.append(("a dump recording the snapshot PATH", prompt_problems(absolute, 24)))
+    missing = {**prompt, "provenance": {}}
+    broken.append(("a dump with no recorded snapshot", prompt_problems(missing, 24)))
 
     # The padded width: the payload says 41, the plate says 24. This is the one
     # defect whose only other symptom is a gate failing on a number that reads

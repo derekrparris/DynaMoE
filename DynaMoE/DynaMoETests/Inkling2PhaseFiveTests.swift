@@ -105,6 +105,14 @@ final class Inkling2ImagePromptBudgetTests: XCTestCase {
     /// The cache budget is checked against the expansion, not the placeholders:
     /// the engine's Inkling branch prices the picture and then refuses a prompt
     /// past the provisioned context, which a placeholder count would pass.
+    ///
+    /// The comparison itself lives in `Inkling2Preflight.check`, whose own cases
+    /// pin the arithmetic, so what this asks is the ORDER and the ARGUMENT: the
+    /// expansion is priced, that price is the number the preflight is given, and
+    /// nothing is allocated before the refusal. It used to grep for a literal
+    /// `guard pricedPromptTokens <= contextLength` that had moved into the
+    /// preflight, so a correct branch failed the case -- a witness pinned to
+    /// source text instead of to the rule.
     func testTheEngineChecksTheBudgetAgainstTheExpandedPrompt() throws {
         let source = try String(
             contentsOf: URL(fileURLWithPath: #filePath)
@@ -117,13 +125,25 @@ final class Inkling2ImagePromptBudgetTests: XCTestCase {
             source.range(of: "pricedPromptTokens = request.promptTokenIds.count - placeholders")
         )
         let budget = try XCTUnwrap(
-            source.range(of: "guard pricedPromptTokens <= contextLength", range: pricing.upperBound..<source.endIndex)
+            source.range(
+                of: "inklingReplyBudget = try Inkling2Preflight.check(",
+                range: pricing.upperBound..<source.endIndex
+            )
         )
         XCTAssertLessThan(pricing.lowerBound, budget.lowerBound, "price before the budget check")
         let forward = try XCTUnwrap(
             source.range(of: "var forward: Inkling2CPUForward?", range: budget.upperBound..<source.endIndex)
         )
         XCTAssertLessThan(budget.lowerBound, forward.lowerBound, "refuse before allocating")
+        // The expansion is the ARGUMENT, not a neighbouring number: the branch also
+        // holds the placeholder count and the raw token count, either of which
+        // would satisfy the ordering above while asking the wrong question.
+        XCTAssertTrue(
+            source[budget.lowerBound..<forward.lowerBound].contains(
+                "promptTokens: pricedPromptTokens"
+            ),
+            "the preflight is given the expanded count"
+        )
     }
 }
 

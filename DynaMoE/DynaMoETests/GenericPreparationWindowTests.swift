@@ -357,13 +357,32 @@ final class GenericPreparationWindowTests: XCTestCase {
             XCTAssertTrue(drained, "the engine must be idle before the next launch")
         }
 
-        let printed = windows.map { String(format: "%.1f ms", $0) }.joined(separator: ", ")
-        print("generic preparation window with the descriptor cache: \(printed)")
+        // The BOUND is a ratio of a fresh build measured in the same process on
+        // the same checkpoint, not an absolute millisecond count: the whole point
+        // of the cache is that a launch stops paying for a build it does not
+        // need, and the build itself is what this machine's speed is measured
+        // against. An absolute 60 ms bound said the same thing on this machine and
+        // would fail on a slower one with nothing wrong.
+        var fresh: [Double] = []
+        for _ in 0..<2 {
+            let buildStarted = Date()
+            _ = InferenceEngine.shared.buildCachedLayers(
+                summary: loaded.summary, config: loaded.modelConfig
+            )
+            fresh.append(Date().timeIntervalSince(buildStarted) * 1000)
+        }
+        let printing = windows.map { String(format: "%.1f ms", $0) }.joined(separator: ", ")
+        let builds = fresh.map { String(format: "%.1f ms", $0) }.joined(separator: ", ")
+        print("generic preparation window with the descriptor cache: \(printing)")
+        print("a fresh descriptor build of the same checkpoint: \(builds)")
+        let fastestBuild = fresh.min() ?? 0
+        XCTAssertGreaterThan(fastestBuild, 0, "the build has to cost something to be a bound")
         for (index, window) in windows.enumerated() {
             XCTAssertLessThan(
-                window, 60,
-                "launch \(index + 1) rebuilt the descriptor list: \(printed). It is a pure "
-                    + "function of the loaded checkpoint and `configure` builds it once."
+                window, fastestBuild,
+                "launch \(index + 1) rebuilt the descriptor list: window \(printing) against a "
+                    + "fresh build of \(builds). It is a pure function of the loaded checkpoint "
+                    + "and `configure` builds it once."
             )
         }
     }

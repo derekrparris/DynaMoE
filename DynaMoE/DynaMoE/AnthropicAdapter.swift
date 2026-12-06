@@ -956,8 +956,12 @@ enum AnthropicAdapter {
                 // made the same conversation render differently from the in-app
                 // path and from `/v1/chat/completions`.
                 for result in results {
-                    let label = result.toolUseId.flatMap { toolNamesByID[$0] }
-                        ?? result.toolUseId ?? "tool"
+                    // An EMPTY id or an empty resolved name renders
+                    // `Tool result ():`, which reads as a tool named "" rather
+                    // than as the one piece of context this turn lost.
+                    let resolved = result.toolUseId.flatMap { toolNamesByID[$0] }
+                        ?? result.toolUseId ?? ""
+                    let label = resolved.isEmpty ? "tool" : resolved
                     split.turns.append(.init(
                         role: .user,
                         text: "Tool result (\(label)):\n\(result.content ?? "(no result)")",

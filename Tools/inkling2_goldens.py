@@ -120,6 +120,14 @@ SNAPSHOT = _resolve_snapshot(os.environ.get(
     ),
 ))
 
+# What a dump records as its provenance, which is the DIRECTORY NAME and not the
+# path: `inkling2RequireReferenceSnapshot` compares it with
+# `inkling2SnapshotDirectory().lastPathComponent`, so the absolute path recorded
+# here made every gate that reads this dump skip -- on every machine, including
+# the one that produced it. The name is also the only part stable between
+# machines.
+SNAPSHOT_NAME = os.path.basename(os.path.normpath(SNAPSHOT))
+
 OUT_PATH = "/tmp/inkling2_host_goldens.json"
 BIAS_PATH = "/tmp/inkling2_bias_ref.json"
 DEFAULT_PROMPT = "The capital of France is"
@@ -538,6 +546,34 @@ def trim_logits(logits, width):
     return logits[:width]
 
 
+def provenance_problems(payload, problems):
+    """The dump's own identity, which every gate reads before a number.
+
+    `inkling2RequireReferenceSnapshot` compares `provenance.snapshot` with a
+    directory's LAST PATH COMPONENT, so a dump recording the absolute path (or no
+    provenance at all) is refused by the gate that reads it -- on every machine,
+    including the one that produced it. Three `verifiedAgainstReference` gates sat
+    unverified in exactly that shape, and the contract check below could not see
+    it because it cross-checked key SETS and never this value.
+    """
+    provenance = payload.get("provenance")
+    if not isinstance(provenance, dict):
+        problems.append(
+            "provenance must be an object: the gate refuses a dump that does not say which "
+            "checkpoint produced its numbers"
+        )
+        return
+    recorded = provenance.get("snapshot")
+    if not isinstance(recorded, str) or not recorded:
+        problems.append("provenance.snapshot is missing; the gate has nothing to compare")
+        return
+    if recorded != SNAPSHOT_NAME or "/" in recorded:
+        problems.append(
+            f"provenance.snapshot is {recorded!r}; the gate compares the directory NAME "
+            f"({SNAPSHOT_NAME!r}) and skips a dump recorded against something else"
+        )
+
+
 def contract_problems(payload, bias_payload=None, vocabulary=None,
                       visits=48, expected_layers=24, core_layers=12, passes=3,
                       require_captures=True):
@@ -551,6 +587,7 @@ def contract_problems(payload, bias_payload=None, vocabulary=None,
     it off is `--diagnostics-only`, and the caller prints what was skipped.
     """
     problems = []
+    provenance_problems(payload, problems)
 
     ids = payload.get("ids")
     if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids):
@@ -623,6 +660,10 @@ def contract_problems(payload, bias_payload=None, vocabulary=None,
         if require_captures:
             problems.append("the bias capture is missing: `relativeBias` is checked against it")
     else:
+        # The bias file is its OWN gate input, so it carries its own provenance --
+        # it was written without one, and `relativeBias` therefore skipped on
+        # every machine that ever ran it.
+        provenance_problems(bias_payload, problems)
         bias_visits = bias_payload.get("visits")
         if not isinstance(bias_visits, list) or not bias_visits:
             problems.append("bias visits must be a non-empty list")
@@ -837,7 +878,7 @@ def run_reference(argv):
         "messages": capture.messages,
         "finalRead": capture.final_read if capture.final_read is not None else [],
         "provenance": {
-            "snapshot": SNAPSHOT,
+            "snapshot": SNAPSHOT_NAME,
             "dtype": args.dtype,
             "prompt": text,
             "bound": capture.bound,
@@ -884,7 +925,23 @@ def run_reference(argv):
 
     if capture.bias:
         with open(args.bias_out, "w") as handle:
-            json.dump({"visits": capture.bias}, handle)
+            # The provenance is not decoration: `relativeBias`'s gate asks this
+            # file the same question it asks the logits dump before comparing a
+            # number, and a bias dump with none was skipped by every reader --
+            # leaving the gate reading `verifiedAgainstLocalDump` while asserting
+            # nothing. `dtype` and `prompt` are recorded for parity with the
+            # other artifact from the same run.
+            json.dump(
+                {
+                    "visits": capture.bias,
+                    "provenance": {
+                        "snapshot": SNAPSHOT_NAME,
+                        "dtype": args.dtype,
+                        "prompt": text,
+                    },
+                },
+                handle,
+            )
         print(f"wrote {args.bias_out}: {len(capture.bias)} bias row(s)")
     else:
         print(f"no bias capture, so {args.bias_out} was not written")
@@ -1164,14 +1221,16 @@ def selftest():
     assert "middle_cycle_scratch" not in capture.bound["messages"], capture.bound
     assert "attn_res_notes" not in capture.bound["finalRead"], capture.bound
 
+    provenance = {"snapshot": SNAPSHOT_NAME, "dtype": "float32", "prompt": "selftest"}
     payload = {
         "ids": [1, 2, 3],
         "logits": [0.5] * 1024,
         "visits": capture.visits,
         "messages": capture.messages,
         "finalRead": capture.final_read,
+        "provenance": provenance,
     }
-    bias_payload = {"visits": capture.bias}
+    bias_payload = {"visits": capture.bias, "provenance": provenance}
 
     problems = contract_problems(
         payload, bias_payload=bias_payload, vocabulary=1024,
@@ -1201,7 +1260,8 @@ def selftest():
         ("a message that is not four channels",
          {**payload, "messages": [[[0.0]] * 3] * len(payload["messages"])}, bias_payload, 1024),
         ("a bias visit with no head",
-         payload, {"visits": [{"physicalLayer": 0, "bias": []}]}, 1024),
+         payload, {"visits": [{"physicalLayer": 0, "bias": []}], "provenance": provenance},
+         1024),
         ("empty ids", {**payload, "ids": []}, bias_payload, 1024),
         ("a core layer that lost a loop pass",
          {**payload, "visits": _drop_last_call(payload["visits"], core[0])},
@@ -1212,6 +1272,13 @@ def selftest():
         ("a dump with no message capture", {**payload, "messages": []}, bias_payload, 1024),
         ("a dump with no final read", {**payload, "finalRead": []}, bias_payload, 1024),
         ("a dump with no bias capture", payload, None, 1024),
+        # Provenance, which every gate reads before a number: the producers wrote
+        # the absolute snapshot PATH (and, for the bias file, nothing at all), so
+        # all four consumers skipped on every machine while this check passed.
+        ("a dump recording the snapshot path",
+         {**payload, "provenance": {**provenance, "snapshot": SNAPSHOT}}, bias_payload, 1024),
+        ("a dump with no provenance", {**payload, "provenance": {}}, bias_payload, 1024),
+        ("a bias dump with no provenance", payload, {"visits": capture.bias}, 1024),
     ]
     # The padding rule itself, which `contract_problems` can only see if it is
     # told the port's width: the padded row is trimmed, a zero width is a

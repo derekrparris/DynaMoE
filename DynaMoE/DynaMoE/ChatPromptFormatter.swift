@@ -46,7 +46,7 @@ public enum ChatPromptFormatter {
             // line as its own system message. The template has no assistant
             // prefix -- generation begins after the last message's end marker --
             // so `thinkingEnabled` moves the EFFORT value, not a suffix.
-            if prompt.contains(Inkling2PromptMarkers.familyDefault.user) {
+            if isAlreadyInklingTemplated(prompt) {
                 formattedPrompt = prompt
             } else {
                 var turns: [Inkling2Turn] = []
@@ -792,6 +792,31 @@ public enum ChatPromptFormatter {
         let m = markers
         let trimmed = prompt.drop { $0.isWhitespace }
         return [m.beginOfSentence, m.system, m.user, m.assistant]
+            .filter { !$0.isEmpty }
+            .contains { trimmed.hasPrefix($0) }
+    }
+
+    /// Whether a prompt is already a rendering of this family's template.
+    ///
+    /// Every rendering begins with a ROLE marker: the tool declarations and the
+    /// effort line are their own system messages, so a prompt with no system turn
+    /// still opens `<|message_system|>`, and one carrying nothing but a user turn
+    /// opens `<|message_user|>`. So this is a PREFIX test over those markers, the
+    /// same shape `isAlreadyDeepSeekTemplated` above was hardened to.
+    ///
+    /// It used to be `contains(user marker)`, which made any user text that
+    /// QUOTES a role marker (a pasted transcript, a question about the template)
+    /// look like a rendered prompt and get injected verbatim, dropping the system
+    /// prompt, the effort line and every `tool_declare` message. Reachable from
+    /// `/v1/chat/completions` and from the in-app send path, because both route a
+    /// plain turn through `formatPrompt`.
+    static func isAlreadyInklingTemplated(
+        _ prompt: String,
+        markers: Inkling2PromptMarkers = .familyDefault
+    ) -> Bool {
+        let m = markers
+        let trimmed = prompt.drop { $0.isWhitespace }
+        return [m.beginOfText, m.system, m.user]
             .filter { !$0.isEmpty }
             .contains { trimmed.hasPrefix($0) }
     }

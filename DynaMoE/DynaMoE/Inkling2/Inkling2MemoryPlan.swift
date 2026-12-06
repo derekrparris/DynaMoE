@@ -45,7 +45,8 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     public let kvStagingBytesPerPosition: Int
     /// Growing full-attention caches: eight visits x K+V x head_dim x kv heads.
     public let fullAttentionCacheBytes: Int
-    /// Bounded rings: forty visits x K+V x head_dim x kv heads x window.
+    /// Bounded rings: forty visits x K+V x head_dim x kv heads x (window + one
+    /// chunk of reserve, see `ringReserveRows`).
     public let localRingBytes: Int
     /// Four FP32 convolution states per visit.
     public let convolutionStateBytes: Int
@@ -59,6 +60,13 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// quantized layouts differ by a few percent). The per-expert amax is not
     /// here -- it is one scalar read into a route entry, never stored in a slot.
     public let bytesPerExpertSlot: Int
+    /// Expert slots the streamer allocates BESIDE the residents: one PER LAYOUT
+    /// per expert of a visit's routing, read through on an admission bypass.
+    /// They are real buffers, and `installInklingExpertArenas` allocates them on
+    /// top of the count this plan returns, so a plan that priced only the
+    /// residents left the arenas' scratch outside the budget it was sized
+    /// against.
+    public let expertScratchSlots: Int
     /// Vision tower bytes, counted separately from the text budget.
     public let visionWeightBytes: Int
     /// DSpark sidecar bytes, counted separately again.
@@ -95,12 +103,23 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     public func requiredBytes(expertSlots: Int, chunkPositions: Int = 1) -> Int {
         let slots = max(1, expertSlots)
         let extraMessages = loopMessageBytesPerPosition * (max(1, chunkPositions) - 1)
-        return fixedBytes + extraMessages + slots * bytesPerExpertSlot
+        return fixedBytes + extraMessages
+            + (slots + max(0, expertScratchSlots)) * bytesPerExpertSlot
     }
 
     /// One position's cross-pass message storage: four messages per core
     /// layer, each `hidden` FP32 values.
     public var loopMessageBytesPerPosition: Int { loopMessageBytes }
+
+    /// Rows of slack a LOCAL visit's ring is allocated and priced with, on top of
+    /// its window: one chunk of positions.
+    ///
+    /// Both device drivers reserve `window + appends` before a chunk encodes
+    /// (`Inkling2ChunkDriver`, `Inkling2MetalForward`), and `append` asks for
+    /// `ringCount + 1` rows before the post-push trim, so a ring that held exactly
+    /// `window` rows would be a row short on every push. 8 is the turn runner's
+    /// default `prefillChunk`.
+    public static let ringReserveRows = 8
 
     /// Expert slots this machine can hold resident, with the plan's own fixed
     /// terms taken out of `fraction` of RAM. Routed experts are streamed, so
@@ -166,26 +185,49 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         func mb(_ bytes: Int) -> String {
             String(format: "%.2f MB", Double(bytes) / 1_048_576.0)
         }
-        return [
+        var parts = [
             "dense \(gb(denseWeightBytes))",
             "experts \(expertSlots)×\(mb(bytesPerExpertSlot))",
             "kv \(gb(cacheBytes)) @\(contextLength) tok (\(kvElementBytes)-byte)",
             "conv \(gb(convolutionStateBytes))",
             "loop msgs \(gb(loopMessageBytes))/position",
             "total \(gb(requiredBytes(expertSlots: expertSlots)))"
-        ].joined(separator: ", ")
+        ]
+        // A tower is not part of a text turn's budget and the sidecar is its own,
+        // which is why neither is in `total` -- but a field that is computed and
+        // never printed is a residency decision nobody can make. Printed with the
+        // word OUTSIDE so a reader cannot add it up and wonder why the numbers do
+        // not meet.
+        if visionWeightBytes > 0 { parts.append("outside: vision \(gb(visionWeightBytes))") }
+        if sidecarWeightBytes > 0 { parts.append("outside: sidecar \(gb(sidecarWeightBytes))") }
+        return parts.joined(separator: ", ")
     }
 
     // MARK: Building
+
+    /// How many arenas `installInklingExpertArenas` will build for this config:
+    /// one per distinct layout its positional rule assigns.
+    public static func layoutCount(config: Inkling2Config) -> Int {
+        guard config.numHiddenLayers > 0 else { return 0 }
+        return Set((0..<config.numHiddenLayers).map {
+            expertLayout(forLayer: $0, config: config)
+        }).count
+    }
 
     /// The published checkpoint's layout, as a testable constant rather than a
     /// number quoted in prose: 20 layers of NVFP4 experts and 4 of MXFP8.
     public static func expertLayout(forLayer layer: Int, config: Inkling2Config) -> Inkling2ExpertQuantLayout {
         // The checkpoint's own split (layers 0...19 NVFP4, 20...23 MXFP8) is
         // what `hf_quant_config.json` declares and what every stored shape
-        // agrees with. A checkpoint that moved it would be caught by the
-        // catalog's per-layer stride checks, so this only has to be the
-        // default a plan is built with.
+        // agrees with. This is a BUCKET assignment and nothing more: it decides
+        // which layout a layer's experts are charged to, and each bucket's slot
+        // is sized from that bucket's FIRST layer.
+        //
+        // So a moved split is NOT caught here, and the sentence that used to say
+        // the catalog's per-layer stride checks caught it was wrong. What catches
+        // it is `installInklingExpertArenas`, which now reads every layer in a
+        // bucket and refuses the arena by name when one disagrees with the first
+        // (a refusal is a host fallback, never a wrong slot).
         layer < max(0, config.numHiddenLayers - 4) ? .nvfp4 : .mxfp8
     }
 
@@ -233,8 +275,18 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         let localVisitCount = plan.isEmpty
             ? 0
             : plan.filter { !$0.isFullAttention }.count
-        let rings = localVisitCount * min(context, config.slidingWindowSize) * localRecordPerToken
-        let visitCount = plan.isEmpty ? config.executedVisitCount : plan.count
+        // A LOCAL visit's ring is allocated with slack, and pricing only the
+        // window under-counted it TWO ways. `append` asks for `ringCount + 1`
+        // rows before the post-push trim, and a chunked prefill books a whole
+        // chunk ahead (`reserveRing(width:rows:)` takes `window + appends`), so
+        // the ring has to hold the window plus one chunk; before that reservation
+        // existed the capacity came from a 1.5x geometric step, which allocated
+        // up to half again the window for nothing. `Self.ringReserveRows` is that
+        // chunk, and `Inkling2VisitState.ensureRingCapacity` caps a local ring
+        // there rather than taking the geometric step.
+        let rings = localVisitCount
+            * (min(context, config.slidingWindowSize) + Self.ringReserveRows)
+            * localRecordPerToken
         // Four states per visit, one value per convolution TAP, FP32:
         //   K and V are `kvHeads * headDim` wide, the post-attention and post-MLP
         //   convolutions are `hidden` wide. The depth is the kernel's own
@@ -316,6 +368,13 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             // costs, and the checkpoint's two quantized layouts differ by only a
             // few percent.
             bytesPerExpertSlot: expertLayers.isEmpty ? 0 : expertSlot / expertLayers.count,
+            // Per LAYOUT, because `installInklingExpertArenas` builds one arena
+            // per quantized layout and gives each its own scratch slots. Pricing
+            // one visit's routing in total left the second layout's allocation
+            // outside the budget.
+            expertScratchSlots: config.numRoutedExperts > 0
+                ? max(1, config.numExpertsPerToken) * layoutCount(config: config)
+                : 0,
             visionWeightBytes: vision,
             sidecarWeightBytes: sidecar
         )
@@ -489,7 +548,6 @@ nonisolated public struct Inkling2Preflight: Sendable, Equatable {
               let weightMap = object["weight_map"] as? [String: String] else {
             return false
         }
-        let names = Set(weightMap.keys)
         // The tower's anchors: one per stage the catalog cannot run without.
         let required: [String] = [
             "model.visual.backbone.embeddings.patch_embedding.weight",
@@ -501,18 +559,21 @@ nonisolated public struct Inkling2Preflight: Sendable, Equatable {
             "model.visual.proj_in.weight",
             "model.visual.proj_out.weight"
         ]
+        // The names are EXACT, so a checkpoint that renamed a block keeps the
+        // composer closed. There used to be a "renamed block prefix" fallback here
+        // and it could not work: it searched the TENSOR names for a sibling and
+        // then handed the sibling's own name to `appendingPathComponent` as a
+        // SHARD FILE, which no snapshot has. It answered false every time, so the
+        // outcome (fail closed) was right and the reason was a name that could
+        // never be a file. A real fallback would have to resolve the sibling's
+        // shard through `weightMap`, and a checkpoint nobody has published is not
+        // worth guessing at from the one that is.
         for name in required {
-            guard let shard = weightMap[name] ?? firstMatch(of: name, in: names) else { return false }
+            guard let shard = weightMap[name] else { return false }
             let shardURL = snapshotDir.appendingPathComponent(shard)
             guard FileManager.default.fileExists(atPath: shardURL.path) else { return false }
         }
         return true
-    }
-
-    static func firstMatch(of name: String, in names: Set<String>) -> String? {
-        // A block's tensors are named `layers.N.`, so an anchor on block 0 is an
-        // exact name; this only exists so a renamed block prefix fails closed.
-        names.first { $0.hasPrefix(name.split(separator: ".").dropLast().joined(separator: ".")) }
     }
 
     /// Bytes of the file a shard path resolves to, following symlinks: a

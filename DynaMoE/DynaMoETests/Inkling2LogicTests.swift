@@ -32,6 +32,12 @@ final class Inkling2ConfigTests: XCTestCase {
     /// A small but structurally complete text tower: 12 layers, a 6-layer core
     /// looped three times, one full layer per six, two experts. The widths are
     /// not the model's; the RELATIONS are.
+    ///
+    /// `model_max_length` is declared because a config that states NO context is
+    /// refused by name (`validate`): an absent declaration used to decode to 0,
+    /// which `affordableContextLength` clamped to ONE position, so every turn was
+    /// refused as prompt-too-long. The field is the tokenizer's spelling, which is
+    /// what the published checkpoint carries.
     static let smallJSON = """
     {
       "architectures": ["Inkling2LoopForConditionalGeneration"],
@@ -42,6 +48,7 @@ final class Inkling2ConfigTests: XCTestCase {
       "quantization_config": {"quant_method": "modelopt"},
       "text_config": {
         "model_type": "inkling2_loop_text",
+        "model_max_length": 4096,
         "hidden_size": 64,
         "num_hidden_layers": 12,
         "vocab_size": 32,
@@ -100,7 +107,11 @@ final class Inkling2ConfigTests: XCTestCase {
         XCTAssertEqual(config.loopCoreEnd, 12)
         XCTAssertEqual(config.eosTokenID, 17)
         XCTAssertEqual(config.imageTokenID, 15)
-        XCTAssertEqual(config.quantizationMethod, "modelopt")
+        // `quantization_config` is deliberately OPAQUE (its keys are the
+        // quantizer's bookkeeping), so nothing about it is decoded here; what the
+        // port depends on is the parameter groups in `hf_quant_config.json` and the
+        // stored shapes. The root key is still allow-listed, which this fixture
+        // carrying it proves.
         XCTAssertEqual(config.executedVisitCount, 12 + 2 * 6)
         XCTAssertNil(config.vision, "no vision_config means no tower")
         XCTAssertNil(config.mtp, "no mtp_config means no sidecar")
@@ -141,6 +152,62 @@ final class Inkling2ConfigTests: XCTestCase {
             }
             XCTAssertEqual(field, "loop_config.is_varloop")
             XCTAssertTrue(detail.contains("variable-loop"), detail)
+        }
+    }
+
+    /// The context is what every plan and every cache is priced against, so a
+    /// config that states NONE has to be refused by name.
+    ///
+    /// It decoded to 0, and `affordableContextLength` clamps a zero budget to ONE
+    /// position, so the model loaded and then refused every turn with "shorten the
+    /// prompt or the attachments"; advice that cannot help, naming a cause that is
+    /// not the problem.
+    func testAConfigThatStatesNoContextLengthIsRefusedByName() throws {
+        let json = Self.smallJSON.replacingOccurrences(
+            of: "\"model_max_length\": 4096,\n", with: ""
+        )
+        XCTAssertFalse(json.contains("model_max_length"), "the fixture still declares a context")
+        XCTAssertThrowsError(try config(json)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, let detail) = error else {
+                return XCTFail("expected a named field refusal, got \(error)")
+            }
+            XCTAssertTrue(field.contains("max_position_embeddings"), field)
+            XCTAssertTrue(detail.contains("neither"), detail)
+        }
+    }
+
+    /// `max_position_embeddings` is the MODEL's window and `model_max_length` is
+    /// the TOKENIZER's, so a checkpoint may publish both with different values
+    /// (trained at 131072, a tokenizer that reports 1048576). They are not two
+    /// spellings of one field, and refusing the pair as "the checkpoint states
+    /// both" refused a legitimate config. The model's own declaration wins.
+    func testTheModelsContextWinsOverTheTokenizersSpelling() throws {
+        let json = Self.smallJSON.replacingOccurrences(
+            of: "\"model_max_length\": 4096,\n",
+            with: "\"model_max_length\": 1048576,\n        \"max_position_embeddings\": 131072,\n"
+        )
+        let decoded = try config(json)
+        XCTAssertEqual(decoded.maxPositionEmbeddings, 131072)
+        // The tokenizer's spelling alone is still honoured, which is the shape the
+        // published checkpoint carries.
+        XCTAssertEqual(try config(Self.smallJSON).maxPositionEmbeddings, 4096)
+    }
+
+    /// A context whose cache arithmetic cannot be represented is refused here
+    /// rather than trapping inside `Inkling2MemoryPlan.make`, which multiplies the
+    /// context by the visit count and a per-token record before anything is
+    /// allocated.
+    func testAContextPastWhatAPlanCanPriceIsRefused() throws {
+        let json = Self.smallJSON.replacingOccurrences(
+            of: "\"model_max_length\": 4096,",
+            with: "\"model_max_length\": 4611686018427387904,"
+        )
+        XCTAssertThrowsError(try config(json)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, let detail) = error else {
+                return XCTFail("expected a named field refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "max_position_embeddings")
+            XCTAssertTrue(detail.contains("past what a memory plan can represent"), detail)
         }
     }
 
@@ -1036,6 +1103,44 @@ final class Inkling2KVStorageTests: XCTestCase {
         XCTAssertEqual(taps(resumed), [7], "the shallow rollback still dropped a tap")
     }
 
+    /// The failed-run repair has to fire when the visits DISAGREE, because that
+    /// is the shape a mid-visit throw leaves: the visit that threw is exactly at
+    /// the target (it never appended) and every visit before it ran ahead.
+    ///
+    /// `rollbackOrReset` guarded on `committedPositions`, which is the MINIMUM
+    /// over the visits, so it read "nothing to do" precisely then and the
+    /// advanced visits kept the rejected rows. `isConsistent` absorbed the state
+    /// on the next turn, so no answer was wrong, but the repair the drivers'
+    /// comments promise never ran.
+    func testAFailingVisitAtTheTargetDoesNotDisableTheRepair() throws {
+        let config = try Inkling2Config.decode(jsonData: Data(Inkling2ConfigTests.smallJSON.utf8))
+        let plan = try config.makeVisitPlan()
+        let state = Inkling2SequenceState(
+            plan: plan, window: 4, kvWidth: 4, hidden: 4, historyDepth: 4, maxPositions: 32
+        )
+        XCTAssertGreaterThan(state.visits.count, 2, "the fixture needs a visit to fall behind")
+        // Two positions committed by every visit, then a third by all but the
+        // third: that visit is the one that THREW, so it sits exactly at the
+        // target the repair is asked for while the others ran ahead. The token
+        // history records all three, as the driver's own bookkeeping does.
+        for position in 0..<3 {
+            for (index, visit) in state.visits.enumerated() where index < 2 || position < 2 {
+                _ = try visit.append(key: [Float(position), 0, 0, 0], value: [0, 0, 0, 0])
+            }
+            state.record(token: position)
+        }
+        XCTAssertEqual(state.visits[0].committedPositions, 3)
+        XCTAssertEqual(state.visits[2].committedPositions, 2)
+        XCTAssertEqual(state.committedPositions, 2, "the minimum is the visit that threw")
+        XCTAssertFalse(state.isConsistent, "three recorded tokens against two positions")
+
+        state.rollbackOrReset(to: 2)
+        XCTAssertEqual(state.visits[0].committedPositions, 2, "the repair has to run")
+        XCTAssertEqual(state.visits[1].committedPositions, 2)
+        XCTAssertEqual(state.tokenHistory.count, 2)
+        XCTAssertTrue(state.isConsistent)
+    }
+
     /// One wrapped visit makes the whole sequence inexact: the visits are cut
     /// together, so the answer is the conjunction and not any one of them.
     func testASequenceIsExactOnlyWhenEveryVisitIs() throws {
@@ -1721,10 +1826,12 @@ final class Inkling2ActivationQuantizerTests: XCTestCase {
         let values = result.dequantized(format: .e2m1)
         XCTAssertEqual(values.count, Self.nvfp4Probe.count)
         // The 7.0 entry is the row maximum, so it lands on the top code of the
-        // third block scaled to nearly itself: the reconstruction is within one
-        // E2M1 step of the original.
+        // third block scaled to nearly itself: the reconstruction is the original
+        // to FP32 rounding. The bar used to be a QUARTER of the value (`7.0 *
+        // 0.25`), which one E2M1 step at that magnitude satisfies and which a
+        // wrong block scale would also satisfy.
         let maxIndex = 32
-        XCTAssertEqual(values[maxIndex], 7.0, accuracy: 7.0 * 0.25)
+        XCTAssertEqual(values[maxIndex], 7.0, accuracy: 1e-4)
         // A zero stays zero.
         XCTAssertEqual(values[0], 0)
     }
@@ -2690,16 +2797,32 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         // The number to remember is the ratio: a form that made this quadratic
         // (an O(n) scan per resident rather than one per lookup) would be three
         // orders of magnitude out, not 5x.
-        XCTAssertLessThan(
-            wholeHits, 100,
-            "the whole-set lookup must stay tens of microseconds a visit: \(wholeHits) us"
-        )
+        // The claim that survives any optimization level is the SHAPE: the
+        // lookup walks the recency array, so it is linear in the arena's
+        // population (~5-7x from 352 to 2,568 slots). That is what is asserted
+        // unconditionally.
         XCTAssertGreaterThan(
             wholeHits, workingHits,
             "the shipped lookup is linear in the arena's population, and the probe is "
                 + "only honest if it says so: \(wholeHits) us at \(wholeSet) slots against "
                 + "\(workingHits) us at \(workingSet)"
         )
+        // The ABSOLUTE bar is a regression bar and only means anything at -O:
+        // measured 10.30 us a visit optimized and 758.04 us at -Onone, where a
+        // `DispatchTime` pair around a loop that inlines nothing is mostly the
+        // instrumentation. Asserting it under Cmd+U made the default run red for
+        // a number the plan documents as `-O` only, so it is gated here instead.
+        if _isDebugAssertConfiguration() {
+            print(
+                "\u{1F50E} [inkling2 policy] the absolute lookup bar needs -O; "
+                    + "measured \(wholeHits) us at -Onone and not asserted"
+            )
+        } else {
+            XCTAssertLessThan(
+                wholeHits, 100,
+                "the whole-set lookup must stay tens of microseconds a visit: \(wholeHits) us"
+            )
+        }
     }
 
     /// An arena smaller than one visit's routing ALIASES two experts onto one
@@ -3235,6 +3358,71 @@ final class Inkling2PromptTests: XCTestCase {
             "<|message_system|><|content_text|>You are helpful.<|end_message|>"
                 + "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
                 + "<|message_user|><|content_text|>Hi<|end_message|>"
+        )
+    }
+
+    /// An Inkling `ModelConfig`, selected the way `ChatPromptFormatter` selects
+    /// the family: by the checkpoint's own `model_type`.
+    private func inklingConfig() throws -> ModelConfig {
+        try JSONDecoder().decode(
+            ModelConfig.self, from: Data(#"{"model_type":"inkling2_loop"}"#.utf8)
+        )
+    }
+
+    /// A user message that merely QUOTES a role marker is not a rendered prompt.
+    ///
+    /// The passthrough probe was `prompt.contains(<|message_user|>)`, so this text
+    /// was handed to the model VERBATIM: no system prompt, no effort line, no
+    /// `tool_declare`. Both front doors route a plain turn through
+    /// `formatPrompt` (`/v1/chat/completions` and the in-app send path), so a
+    /// pasted transcript or a question about the template lost all of it.
+    func testAQuotedRoleMarkerIsNotAnAlreadyTemplatedPrompt() throws {
+        let markers = Inkling2PromptMarkers.familyDefault
+        let quoted = "why does " + markers.user + " appear before every message?"
+        let rendered = ChatPromptFormatter.formatPrompt(
+            prompt: quoted,
+            cleanSystem: "You are helpful.",
+            thinkingEnabled: true,
+            modelSupportsThinking: true,
+            modelConfig: try inklingConfig(),
+            thinkingEffort: .high
+        )
+        XCTAssertTrue(rendered.hasPrefix(markers.system), rendered)
+        XCTAssertTrue(rendered.contains("You are helpful."), rendered)
+        XCTAssertTrue(rendered.contains("Thinking effort level: 0.9"), rendered)
+        XCTAssertTrue(rendered.contains(quoted), "the question itself must survive")
+        XCTAssertNotEqual(rendered, quoted, "a quoted marker disabled the template")
+    }
+
+    /// A real rendering still passes through verbatim, or a continuation (and
+    /// every API request whose prompt the caller already rendered) would be
+    /// wrapped a second time.
+    func testARenderedPromptIsPassedThroughVerbatim() throws {
+        let markers = Inkling2PromptMarkers.familyDefault
+        let rendered = try prompt.render(turns: [.system("sys"), .user([.text("hi")])])
+        let tools = [Inkling2ToolDeclaration(name: "read_file", description: "Read a file.")]
+        XCTAssertEqual(
+            ChatPromptFormatter.formatPrompt(
+                prompt: rendered, cleanSystem: "sys", thinkingEnabled: true,
+                modelSupportsThinking: true, modelConfig: try inklingConfig(),
+                thinkingEffort: .high, inklingTools: tools
+            ),
+            rendered
+        )
+        // The declaration line is a system message of its own, so a prompt that
+        // begins with it is recognized too.
+        XCTAssertTrue(
+            ChatPromptFormatter.isAlreadyInklingTemplated(
+                try prompt.toolDeclarationLine(tools) + rendered
+            )
+        )
+        XCTAssertTrue(ChatPromptFormatter.isAlreadyInklingTemplated(markers.user + "hi"))
+        XCTAssertFalse(
+            ChatPromptFormatter.isAlreadyInklingTemplated("about " + markers.user + ": hi")
+        )
+        XCTAssertFalse(
+            ChatPromptFormatter.isAlreadyInklingTemplated(markers.model + "a reply"),
+            "an assistant-only fragment is not a prompt the template produced"
         )
     }
 
@@ -4163,8 +4351,15 @@ final class Inkling2PublishedConfigTests: XCTestCase {
         let record = 2 * config.numKeyValueHeads * config.headDim * 2
         XCTAssertEqual(plan.fullAttentionCacheBytes, 8 * 32_768 * record)
         XCTAssertEqual(plan.fullAttentionCacheBytes, 1_073_741_824)
-        // The rings: 40 visits x 1,024 x 4,096.
-        XCTAssertEqual(plan.localRingBytes, 40 * 1024 * record)
+        // The rings: 40 visits x (1,024 + one chunk of reserve) x 4,096. The
+        // reserve is what both drivers actually allocate (`reserveRing` takes
+        // `window + appends`) and what a push needs before the post-push trim,
+        // so the plan prices it rather than the window alone; it is +1.3 MB of
+        // 34.5 GB and does not move the table's decimal figures.
+        XCTAssertEqual(
+            plan.localRingBytes,
+            40 * (1024 + Inkling2MemoryPlan.ringReserveRows) * record
+        )
         // The loop messages: 12 core layers x 4 messages x 2304 x 4 bytes.
         XCTAssertEqual(plan.loopMessageBytesPerPosition, 12 * 4 * 2304 * 4)
         // The plan's table quotes decimal GB and excludes convolution state:
@@ -4287,6 +4482,9 @@ final class Inkling2PublishedConfigTests: XCTestCase {
             loopMessageBytes: 442_368,
             denseWeightBytes: 2_000_000_000,
             bytesPerExpertSlot: 4_270_000,
+            // A visit's routing, one scratch slot per expert: the arena allocates
+            // them beside the residents, so the plan prices them.
+            expertScratchSlots: 8,
             visionWeightBytes: 0,
             sidecarWeightBytes: 0
         )
@@ -4934,8 +5132,12 @@ final class Inkling2TensorTableTests: XCTestCase {
         func stringAnswer(
             _ role: Inkling2TensorRole, _ scope: Inkling2TensorScope, _ layer: Int?
         ) -> String? {
+            // The FOUND value, exactly as `answers` above restores it. Hardcoding
+            // `true` was right only while nothing in the suite had switched the
+            // global off, so it made this helper's contract depend on run order.
+            let packed = Inkling2WeightCatalog.usesSlotTable
             Inkling2WeightCatalog.usesSlotTable = false
-            defer { Inkling2WeightCatalog.usesSlotTable = true }
+            defer { Inkling2WeightCatalog.usesSlotTable = packed }
             return catalog.tensor(role, scope: scope, layer: layer)?.name
         }
 
@@ -6845,7 +7047,14 @@ final class Inkling2TurnTests: XCTestCase {
         )
         XCTAssertTrue(output.cancelled)
         XCTAssertEqual(output.finishReason, .stopped)
-        XCTAssertLessThan(output.tokensGenerated, 100)
+        // The EXACT count, not a bound: `isCancelled` is asked once per prefill
+        // chunk (one here) and once before every draw, so the fourth question is
+        // the one that answers true and two tokens precede it. `< 100` agreed
+        // with a turn that stopped at 99, and the cap was 100.
+        XCTAssertEqual(
+            count, 4, "one prefill chunk plus three draws is four questions"
+        )
+        XCTAssertEqual(output.tokensGenerated, 2)
     }
 
     func testAStopSequenceEndsTheTurn() throws {
@@ -8967,9 +9176,6 @@ final class Inkling2CheckpointIdentityTests: XCTestCase {
         let names = try FileManager.default
             .contentsOfDirectory(atPath: snapshots.path)
             .sorted()
-        guard names.count > 1 else {
-            throw XCTSkip("only one snapshot is checked out here, so there is nothing to compare")
-        }
         var identities: [(name: String, identity: Inkling2CheckpointIdentity)] = []
         for name in names {
             let directory = snapshots.appendingPathComponent(name)
@@ -8989,6 +9195,17 @@ final class Inkling2CheckpointIdentityTests: XCTestCase {
                 (name, try Inkling2CheckpointIdentity.compute(
                     snapshot: directory, config: config, catalog: catalog
                 ))
+            )
+        }
+        // The guard is the count of COMPARABLE snapshots, not of directories. A
+        // hub directory holding one checkpoint plus a ref or a partially
+        // downloaded snapshot passed the old `names.count > 1` guard and then
+        // skipped every entry without an index, so the loop below asserted
+        // nothing at all -- a case that reports success while comparing one model
+        // to itself.
+        guard identities.count > 1 else {
+            throw XCTSkip(
+                "only \(identities.count) comparable snapshot(s) here, so there is nothing to compare"
             )
         }
         let first = try XCTUnwrap(identities.first)

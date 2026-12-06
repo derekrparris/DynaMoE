@@ -888,9 +888,25 @@ public final class CompletionEngine: @unchecked Sendable {
             // backbone the plan measured, not the checkpoint's file size.
             let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
             let denseGB = Double(memoryPlan.denseWeightBytes) / 1_073_741_824
+            // `autoDetect` is the ABSENCE of a budget choice, not a budget, and
+            // `budgetGB` read it as `balanced16GB`'s 11.5 GB constant. The generic
+            // path resolves it first (`resolveEffectiveMode`), so on a machine with
+            // room every other family is priced at three quarters of RAM while this
+            // one got the 16 GB number: a conversation that fits for Nanbeige was a
+            // hard 400 here, and Settings' "fits on this machine" promise was false.
+            //
+            // The footprint the mode is resolved against is the dense backbone,
+            // which is what this family keeps resident; its experts stream, so
+            // charging the checkpoint's file size would call every machine
+            // constrained and change nothing.
+            let inklingEffectiveMode = request.memory.executionMode
+                .resolveEffectiveMode(modelFootprintGB: denseGB)
+            let inklingBudgetMode: MemoryBudgetMode =
+                (inklingEffectiveMode == .residentRAM || request.memory.budgetMode == .unrestricted)
+                ? .unrestricted : request.memory.budgetMode
             let budgetGB = KVCacheProvisioning.budgetGB(
                 physicalGB: physicalGB, modelFootprintGB: denseGB,
-                budgetMode: request.memory.budgetMode, residentFootprintGB: denseGB
+                budgetMode: inklingBudgetMode, residentFootprintGB: denseGB
             )
             let contextLength = memoryPlan.affordableContextLength(budgetGB: budgetGB)
 
@@ -13505,6 +13521,26 @@ extension CompletionEngine {
             do {
                 let gateUp = try weights.expertBank(.expertW13, layer: layer, expert: 0)
                 let down = try weights.expertBank(.expertW2, layer: layer, expert: 0)
+                // Every layer in this bucket has to agree with the one the slot is
+                // sized from, and nothing checked that: the bucket is chosen by
+                // `Inkling2MemoryPlan.expertLayout`'s positional rule, so a
+                // checkpoint that moved the NVFP4/MXFP8 split would price a slot
+                // from another layout's strides and every read through it would be
+                // off by the difference. A disagreement is a REFUSAL by name here,
+                // which costs the device arena and leaves the host graph, rather
+                // than a slot width that is merely wrong.
+                for other in (layersPerLayout[layout] ?? []).sorted() where other != layer {
+                    let otherUp = try weights.expertBank(.expertW13, layer: other, expert: 0)
+                    let otherDown = try weights.expertBank(.expertW2, layer: other, expert: 0)
+                    guard otherUp.rowStride == gateUp.rowStride,
+                          otherUp.scaleRowStride == gateUp.scaleRowStride,
+                          otherDown.rowStride == down.rowStride,
+                          otherDown.scaleRowStride == down.scaleRowStride else {
+                        throw Inkling2ArenaError.geometryDisagrees(
+                            layout: layout.rawValue, first: layer, other: other
+                        )
+                    }
+                }
                 guard let geometry = Inkling2ExpertSlotGeometry.make(
                     gateUpRows: 2 * config.moeIntermediateSize,
                     gateUpRowStride: gateUp.rowStride,

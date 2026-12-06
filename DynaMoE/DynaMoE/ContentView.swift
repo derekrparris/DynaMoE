@@ -4763,13 +4763,34 @@ struct ContentView: View {
                     }
                 }
             }
+            // The checkpoint's tools ride the template, as `tool_declare`
+            // messages, and the API routes (`ServerController`) and the subagent
+            // backend (`LocalAgentBackend`) both pass this set. The in-app chat
+            // did not, so the SAME conversation had two prompt shapes: the chat
+            // window advertised its tools only through the `<tools>` block in the
+            // system prompt, while a request over `/v1/chat/completions` also
+            // declared them the way this template was trained to read.
+            //
+            // Both are deliberately present here. `<tools>` is the harness's own
+            // contract (`refreshingLoadedToolsSection` rewrites it when
+            // `tools_load`/`tools_unload` changes the registry, and the grammar
+            // mask is built from the same list), so removing it would break
+            // dynamic tool loading in the chat UI; `tool_declare` is the
+            // checkpoint's. Duplicating the schemas costs prefill tokens, and the
+            // alternative was a conversation whose prompt depends on which door
+            // it came through.
+            let inklingTools: [Inkling2ToolDeclaration] = agentToolsEnabled
+                ? AgentHarness.shared.availableToolDefinitions(mode: sessionMode)
+                    .map { Inkling2ToolDeclaration($0) }
+                : []
             promptString = ChatPromptFormatter.formatConversation(
                 turns: turns,
                 cleanSystem: effectiveSystem,
                 thinkingEnabled: thinkingEnabled,
                 modelSupportsThinking: modelSupportsThinking,
                 modelConfig: modelConfig,
-                thinkingEffort: thinkingEffortLevel
+                thinkingEffort: thinkingEffortLevel,
+                inklingTools: inklingTools
             )
         } else if isLing {
             let thinkingOption = thinkingEnabled ? "on" : "off"
