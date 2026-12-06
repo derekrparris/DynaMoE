@@ -142,15 +142,40 @@ nonisolated public enum Inkling2Reply {
             if isThinking || isText {
                 let marker = isThinking ? markers.contentThinking : markers.contentText
                 let bodyStart = text.index(cursor, offsetBy: marker.count)
-                if let close = text.range(of: markers.endMessage, range: bodyStart..<text.endIndex) {
-                    let body = String(text[bodyStart..<close.lowerBound])
+                // Where this block really ends: its own closer, or -- when the
+                // model never wrote one -- the next structural marker, which
+                // opens another block. Searching only for the closer let a
+                // missing thinking `<|end_message|>` swallow the following text
+                // block into `reasoning`, i.e. put the family's control syntax
+                // on the wire.
+                let openers = [
+                    markers.endMessage, markers.model, markers.contentText,
+                    markers.contentThinking, markers.contentModelEndSampling,
+                    markers.beginOfText
+                ]
+                var boundary: Range<String.Index>?
+                var boundaryIsCloser = false
+                for opener in openers {
+                    guard let found = text.range(of: opener, range: bodyStart..<text.endIndex)
+                    else { continue }
+                    if boundary == nil || found.lowerBound < boundary!.lowerBound {
+                        boundary = found
+                        boundaryIsCloser = opener == markers.endMessage
+                    }
+                }
+                if let boundary {
+                    let body = String(text[bodyStart..<boundary.lowerBound])
                     if isThinking { reasoning += body } else { content += body }
-                    cursor = close.upperBound
+                    // A closer is consumed; another opener is left for the loop
+                    // top, which knows what it means.
+                    cursor = boundaryIsCloser ? boundary.upperBound : boundary.lowerBound
                 } else {
                     // Still being written. Everything except a suffix that could
-                    // still become this block's closer is settled text.
+                    // still become one of those markers is settled text.
                     let body = String(text[bodyStart...])
-                    let held = trailingMarkerPrefixLength(body, marker: markers.endMessage)
+                    let held = openers.map {
+                        trailingMarkerPrefixLength(body, marker: $0)
+                    }.max() ?? 0
                     let settled = String(body.dropLast(held))
                     if isThinking { reasoning += settled } else { content += settled }
                     break

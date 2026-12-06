@@ -123,7 +123,11 @@ final class AnthropicAdapterLogicTests: XCTestCase {
         XCTAssertEqual(turns[0].text, "run the tests")
         XCTAssertTrue(turns[1].text.contains("shell_run"))
         XCTAssertTrue(turns[1].text.contains("make test"))
-        XCTAssertTrue(turns[2].text.contains("Tool result (toolu_1)"))
+        // The result names the TOOL, not the opaque id: the family templates
+        // (Inkling 2's tool message header) render the name, and the id only
+        // ties the result to its call.
+        XCTAssertEqual(turns[2].kind, .toolResult(name: "shell_run"))
+        XCTAssertTrue(turns[2].text.contains("Tool result (shell_run)"))
         XCTAssertTrue(turns[2].text.contains("all green"))
     }
 

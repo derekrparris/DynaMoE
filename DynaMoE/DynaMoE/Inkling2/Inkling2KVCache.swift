@@ -723,9 +723,17 @@ nonisolated public final class Inkling2VisitState {
     /// re-prefill: a cache cut to a target it cannot reconstruct makes the next
     /// position attend over history the model never had, and nothing downstream
     /// can tell that apart from a correct answer.
+    ///
+    /// A DEVICE-owned history is also `false`. The host's convolution rows are
+    /// then behind the device's mirror, so a cut cannot be shown to reproduce
+    /// the target -- and `rollback` hands ownership back, which makes the next
+    /// position re-upload those stale rows over the mirror. The question is
+    /// asked here rather than at each caller because a caller that forgets it
+    /// (the resume path did) mixes two sequences with no error anywhere.
     public func rollbackIsExact(to positions: Int) -> Bool {
         // Removing no row is always exact: a count is not a value.
         guard positions < committedPositions else { return true }
+        guard !historiesAreDeviceOwned else { return false }
         // The four histories take one row per append and are trimmed to
         // `historyDepth`, so an untrimmed visit holds every committed row and a
         // shallower target's taps are all inside it. The count itself is not
@@ -780,13 +788,13 @@ nonisolated public final class Inkling2VisitState {
     }
 
     /// The visit's half of `Inkling2SequenceState.rollbackOrReset`, with the same
-    /// rule: a cut that is not provably exact -- or one taken while a DEVICE owns
-    /// the histories, whose rows this visit's host copy is behind -- is a
+    /// rule: a cut that is not provably exact -- which includes one taken while
+    /// a DEVICE owns the histories, since `rollbackIsExact` answers that -- is a
     /// `reset()`, because a truncation cannot reproduce it and a re-upload would
     /// overwrite the mirror with taps the model already moved past.
     public func rollbackOrReset(to positions: Int) {
         guard positions < committedPositions else { return }
-        guard rollbackIsExact(to: positions), !historiesAreDeviceOwned else {
+        guard rollbackIsExact(to: positions) else {
             reset()
             return
         }
@@ -1003,15 +1011,23 @@ nonisolated public final class Inkling2VisitState {
     ///
     /// Geometric growth (1.5x) rather than a reserve of the whole window: a
     /// reserve would cost every visit 8 MB the moment it took its first row,
-    /// and the growth copies are amortised to a few KB per position. It also
-    /// keeps a half-full ring's slack bounded, which is what `residentBytes`
-    /// reports against.
+    /// and the growth copies are amortised to a few KB per position.
+    ///
+    /// A full-attention visit's growth is BOUNDED by `maxRows`, the KV budget's
+    /// cap -- the number `Inkling2MemoryPlan` prices per visit. Unbounded, a
+    /// context chosen to just fit could allocate half again as much at its last
+    /// growth, memory the budget never granted. A ring visit needs no such cap:
+    /// it holds at most its window, so its slack is a constant the plan's
+    /// window term already covers.
     ///
     /// Throws when the ring's factory refuses the new allocation, because a
     /// ring that silently stayed at the old capacity would drop a position.
     private func ensureRingCapacity(_ needed: Int) throws {
         guard needed > ringCapacity else { return }
-        try relayoutRing(to: max(needed, ringCapacity + max(ringCapacity / 2, 16)))
+        let geometric = max(needed, ringCapacity + max(ringCapacity / 2, 16))
+        try relayoutRing(
+            to: isFullAttention ? min(geometric, max(1, maxRows ?? geometric)) : geometric
+        )
     }
 
     /// Re-lays the ring out chronologically into a new buffer of `capacity`
@@ -1268,13 +1284,13 @@ nonisolated public final class Inkling2SequenceState {
     ///   re-upload those stale rows over the mirror.
     ///
     /// So the only exit that leaves both sides agreeing is `reset()` unless the
-    /// cut is provably exact AND nobody owns the histories. The cost is a
-    /// re-prefill on the next turn, which is why this belongs on failure paths
-    /// and nowhere else.
+    /// cut is provably exact AND nobody owns the histories -- both of which
+    /// `rollbackIsExact(to:)` answers, because it refuses a device-owned
+    /// history on its own. The cost is a re-prefill on the next turn, which is
+    /// why this belongs on failure paths and nowhere else.
     public func rollbackOrReset(to positions: Int) {
         guard positions < committedPositions else { return }
-        guard rollbackIsExact(to: positions),
-              !visits.contains(where: { $0.historiesAreDeviceOwned }) else {
+        guard rollbackIsExact(to: positions) else {
             reset()
             return
         }

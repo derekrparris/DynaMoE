@@ -238,13 +238,22 @@ public enum ChatPromptFormatter {
     /// change this string; otherwise a recorded raw turn stays trusted under a
     /// system prompt it was never generated with. A family with no graded level
     /// contributes the caller's text unchanged.
+    ///
+    /// Inkling 2 is the exception that makes the rule visible: its template
+    /// renders the tool declarations and the effort line as messages of their
+    /// own ahead of the conversation rather than folding them into the system
+    /// text, so this returns that whole header. A digest over `cleanSystem`
+    /// alone would be shared by two requests whose tools, effort or thinking
+    /// differ, and a follow-up would splice a generation produced against a
+    /// different header into its prompt.
     public static func renderedSystemBody(
         cleanSystem: String,
         thinkingEnabled: Bool,
         thinkingEffort: ThinkingEffort?,
         modelConfig: ModelConfig?,
-        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
-    ) -> String {
+        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
+        inklingTools: [Inkling2ToolDeclaration] = []
+    ) throws -> String {
         if modelConfig?.isSparkModel == true {
             return sparkSystemBody(
                 cleanSystem: cleanSystem,
@@ -258,6 +267,17 @@ public enum ChatPromptFormatter {
                 thinkingEnabled: thinkingEnabled,
                 effort: thinkingEffort
             )
+        }
+        if modelConfig?.isInkling2Model == true {
+            let prompt = Inkling2Prompt()
+            var header = cleanSystem
+            if !inklingTools.isEmpty {
+                header += try prompt.toolDeclarationLine(inklingTools)
+            }
+            header += try prompt.effortLine(
+                inkling2Effort(thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort)
+            )
+            return header
         }
         return cleanSystem
     }

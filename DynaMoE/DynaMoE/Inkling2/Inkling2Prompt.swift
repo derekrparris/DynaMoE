@@ -253,6 +253,300 @@ nonisolated enum Inkling2TemplateJSON {
         }
         return output + "\""
     }
+
+    /// The template's `args` object for a call payload
+    /// `{"name":…,"args":{…}}`, whose text is known.
+    ///
+    /// The template sorts only the TOP level (`args | dictsort`) and writes
+    /// each value with `tojson(separators=(",", ":"))`, whose default is
+    /// `sort_keys=false`: a nested object keeps the order the model wrote and a
+    /// float keeps its spelling (`3.0` is not `3`). Re-encoding the parsed
+    /// arguments cannot reproduce either -- a Swift dictionary has no order and
+    /// an integral double decodes as an Int -- so the payload is re-read with
+    /// its own order and number lexemes kept, and only the top level is
+    /// re-sorted.
+    static func callArguments(fromPayload payload: String) -> String? {
+        guard case .object(let members)? = Inkling2RawJSON.parse(payload[...]),
+              case .object(let fields)? = members.first(where: { $0.key == "args" })?.value
+        else { return nil }
+        let sorted = fields.sorted { keyOrder($0.key, $1.key) }
+        return "{" + sorted.map { quoted($0.key) + ":" + Inkling2RawJSON.pythonJSON($0.value) }
+            .joined(separator: ",") + "}"
+    }
+}
+
+// MARK: - Raw JSON
+
+/// A JSON value that remembers the text it was parsed from: object members in
+/// their written order and every number's own lexeme.
+///
+/// `MCPJSONValue` is what the rest of the app wants -- a Swift dictionary and a
+/// collapsed number -- and it is exactly what a template re-render cannot use,
+/// because Python's `json.dumps` keeps a dict's insertion order and prints a
+/// float as a float. This type exists only to carry a tool-call payload back
+/// out the way the checkpoint's template would have written it.
+nonisolated indirect enum Inkling2RawJSON {
+    case null
+    case bool(Bool)
+    case number(String)
+    case string(String)
+    case array([Inkling2RawJSON])
+    case object([Member])
+
+    struct Member {
+        let key: String
+        let value: Inkling2RawJSON
+    }
+
+    /// One JSON value, or nil when the text is not exactly one.
+    ///
+    /// Whitespace between tokens is skipped and everything else is strict:
+    /// this reads text the model wrote, and a lenient parse of a truncated
+    /// payload would carry a half-written object into a prompt.
+    static func parse(_ text: Substring) -> Inkling2RawJSON? {
+        var cursor = text.startIndex
+        func skipSpace() {
+            while cursor < text.endIndex, " \t\n\r".contains(text[cursor]) {
+                cursor = text.index(after: cursor)
+            }
+        }
+        func parseString() -> String? {
+            guard cursor < text.endIndex, text[cursor] == "\"" else { return nil }
+            cursor = text.index(after: cursor)
+            var output = ""
+            while cursor < text.endIndex {
+                let character = text[cursor]
+                cursor = text.index(after: cursor)
+                if character == "\"" { return output }
+                guard character == "\\" else {
+                    output.append(character)
+                    continue
+                }
+                guard cursor < text.endIndex else { return nil }
+                let escape = text[cursor]
+                cursor = text.index(after: cursor)
+                switch escape {
+                case "\"": output.append("\"")
+                case "\\": output.append("\\")
+                case "/": output.append("/")
+                case "b": output.append("\u{08}")
+                case "f": output.append("\u{0C}")
+                case "n": output.append("\n")
+                case "r": output.append("\r")
+                case "t": output.append("\t")
+                case "u":
+                    func hex4() -> UInt32? {
+                        let hexEnd = text.index(cursor, offsetBy: 4, limitedBy: text.endIndex)
+                        guard let hexEnd, let code = UInt32(text[cursor..<hexEnd], radix: 16)
+                        else { return nil }
+                        cursor = hexEnd
+                        return code
+                    }
+                    guard let code = hex4() else { return nil }
+                    if code >= 0xD800, code <= 0xDBFF {
+                        // An astral scalar is written as a surrogate PAIR;
+                        // a lone surrogate is not a Swift scalar, so the
+                        // caller falls back to its own re-encode.
+                        guard cursor < text.endIndex, text[cursor] == "\\" else { return nil }
+                        cursor = text.index(after: cursor)
+                        guard cursor < text.endIndex, text[cursor] == "u" else { return nil }
+                        cursor = text.index(after: cursor)
+                        guard let low = hex4(), low >= 0xDC00, low <= 0xDFFF else { return nil }
+                        let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                        guard let scalar = Unicode.Scalar(combined) else { return nil }
+                        output.unicodeScalars.append(scalar)
+                    } else {
+                        guard let scalar = Unicode.Scalar(code) else { return nil }
+                        output.unicodeScalars.append(scalar)
+                    }
+                default: return nil
+                }
+            }
+            return nil
+        }
+        func parseValue(depth: Int = 0) -> Inkling2RawJSON? {
+            // A payload a client controls nests, and this walk is recursive:
+            // past this depth the caller falls back to its own re-encode
+            // rather than the process running out of stack.
+            guard depth < 256 else { return nil }
+            skipSpace()
+            guard cursor < text.endIndex else { return nil }
+            switch text[cursor] {
+            case "\"": return parseString().map { .string($0) }
+            case "{":
+                cursor = text.index(after: cursor)
+                var members: [Member] = []
+                skipSpace()
+                if cursor < text.endIndex, text[cursor] == "}" {
+                    cursor = text.index(after: cursor)
+                    return .object(members)
+                }
+                while true {
+                    skipSpace()
+                    guard let key = parseString() else { return nil }
+                    skipSpace()
+                    guard cursor < text.endIndex, text[cursor] == ":" else { return nil }
+                    cursor = text.index(after: cursor)
+                    guard let value = parseValue(depth: depth + 1) else { return nil }
+                    members.append(Member(key: key, value: value))
+                    skipSpace()
+                    guard cursor < text.endIndex else { return nil }
+                    let separator = text[cursor]
+                    cursor = text.index(after: cursor)
+                    if separator == "}" { return .object(members) }
+                    guard separator == "," else { return nil }
+                }
+            case "[":
+                cursor = text.index(after: cursor)
+                var items: [Inkling2RawJSON] = []
+                skipSpace()
+                if cursor < text.endIndex, text[cursor] == "]" {
+                    cursor = text.index(after: cursor)
+                    return .array(items)
+                }
+                while true {
+                    guard let value = parseValue(depth: depth + 1) else { return nil }
+                    items.append(value)
+                    skipSpace()
+                    guard cursor < text.endIndex else { return nil }
+                    let separator = text[cursor]
+                    cursor = text.index(after: cursor)
+                    if separator == "]" { return .array(items) }
+                    guard separator == "," else { return nil }
+                }
+            default:
+                for literal in ["true", "false", "null"] {
+                    if text[cursor...].hasPrefix(literal) {
+                        cursor = text.index(cursor, offsetBy: literal.count)
+                        switch literal {
+                        case "true": return .bool(true)
+                        case "false": return .bool(false)
+                        default: return .null
+                        }
+                    }
+                }
+                // A number: the lexeme is kept as written, because which of
+                // `3` and `3.0` it was decides how Python prints it back.
+                let start = cursor
+                while cursor < text.endIndex,
+                      text[cursor].isNumber || "+-.eE".contains(text[cursor]) {
+                    cursor = text.index(after: cursor)
+                }
+                let lexeme = String(text[start..<cursor])
+                guard Double(lexeme) != nil else { return nil }
+                return .number(lexeme)
+            }
+        }
+        guard let value = parseValue() else { return nil }
+        skipSpace()
+        return cursor == text.endIndex ? value : nil
+    }
+
+    /// Python's `json.dumps` of this value with compact separators: object
+    /// order as written, numbers as Python prints them.
+    static func pythonJSON(_ value: Inkling2RawJSON) -> String {
+        switch value {
+        case .null: return "null"
+        case .bool(let flag): return flag ? "true" : "false"
+        case .number(let lexeme): return pythonNumber(lexeme)
+        case .string(let text): return Inkling2TemplateJSON.quoted(text)
+        case .array(let items):
+            return "[" + items.map(pythonJSON).joined(separator: ",") + "]"
+        case .object(let members):
+            return "{" + members.map {
+                Inkling2TemplateJSON.quoted($0.key) + ":" + pythonJSON($0.value)
+            }.joined(separator: ",") + "}"
+        }
+    }
+
+    /// One JSON number as Python prints the value it parsed to: an integer
+    /// literal is an `int` (printed exactly), anything with a fraction or an
+    /// exponent is a `float` (printed by `repr`).
+    static func pythonNumber(_ lexeme: String) -> String {
+        let isFloat = lexeme.contains { $0 == "." || $0 == "e" || $0 == "E" }
+        guard isFloat, let value = Double(lexeme) else {
+            // `-0` is the integer zero in Python, and JSON has no other
+            // spelling an int would normalize.
+            return lexeme == "-0" ? "0" : lexeme
+        }
+        return pythonFloat(value)
+    }
+
+    /// Python's `repr` of a float, which is what `json.dumps` writes.
+    ///
+    /// Rules that differ from Swift's own description: a fixed form until the
+    /// decimal exponent reaches 16 (so `1e10` prints `10000000000.0`), an
+    /// always-signed two-digit exponent past that, and an integral value in
+    /// fixed form keeps its `.0`.
+    static func pythonFloat(_ value: Double) -> String {
+        if value.isNaN { return "NaN" }
+        if value.isInfinite { return value < 0 ? "-Infinity" : "Infinity" }
+        // The shortest `%g` that round-trips, which is the same digit string
+        // Python's repr uses (both are shortest-round-trip).
+        var shortest = ""
+        for precision in 1...17 {
+            // POSIX locale: a decimal comma would make the round-trip parse
+            // read a different number.
+            let candidate = String(
+                format: "%.\(precision)g", locale: Locale(identifier: "en_US_POSIX"), value
+            )
+            if Double(candidate) == value {
+                shortest = candidate
+                break
+            }
+        }
+        if shortest.isEmpty {
+            shortest = String(format: "%.17g", locale: Locale(identifier: "en_US_POSIX"), value)
+        }
+        var sign = ""
+        var body = shortest
+        if body.hasPrefix("-") {
+            sign = "-"
+            body.removeFirst()
+        }
+        // Split into digits and a decimal exponent.
+        var digits = ""
+        var exponent = 0
+        if let e = body.firstIndex(where: { $0 == "e" || $0 == "E" }) {
+            digits = String(body[body.startIndex..<e]).replacingOccurrences(of: ".", with: "")
+            // `%g`'s exponent is already the leading digit's.
+            exponent = Int(body[body.index(after: e)...]) ?? 0
+        } else if let dot = body.firstIndex(of: ".") {
+            let whole = body[body.startIndex..<dot]
+            let fraction = body[body.index(after: dot)...]
+            digits = String(whole) + fraction
+            exponent = whole.count - 1
+        } else {
+            digits = body
+            exponent = body.count - 1
+        }
+        while digits.count > 1, digits.hasPrefix("0") {
+            digits.removeFirst()
+            exponent -= 1
+        }
+        while digits.count > 1, digits.hasSuffix("0") {
+            digits.removeLast()
+        }
+        if digits == "0" {
+            return sign + "0.0"
+        }
+        if exponent >= -4, exponent < 16 {
+            if exponent >= 0 {
+                if digits.count <= exponent + 1 {
+                    return sign + digits + String(repeating: "0", count: exponent + 1 - digits.count) + ".0"
+                }
+                let split = digits.index(digits.startIndex, offsetBy: exponent + 1)
+                return sign + digits[..<split] + "." + digits[split...]
+            }
+            return sign + "0." + String(repeating: "0", count: -exponent - 1) + digits
+        }
+        let head = digits.first.map(String.init) ?? "0"
+        let tail = String(digits.dropFirst())
+        let magnitude = abs(exponent)
+        let exponentText = (magnitude < 10 ? "0" : "") + String(magnitude)
+        return sign + head + (tail.isEmpty ? "" : "." + tail) + "e" + (exponent < 0 ? "-" : "+")
+            + exponentText
+    }
 }
 
 // MARK: - Errors
@@ -307,10 +601,21 @@ nonisolated public struct Inkling2ToolCall: Sendable, Equatable {
     /// The template iterates this with `dictsort`, so insertion order is not
     /// meaningful; `sortedKeys` at encode time is what the golden compares.
     public let arguments: [String: MCPJSONValue]
+    /// The payload text this call was parsed from, when it still exists.
+    ///
+    /// The template re-serializes the arguments with Python's `json`, which
+    /// keeps a NESTED object's written order and a float's spelling; neither
+    /// survives the parsed form above. A replay that has the original text
+    /// therefore renders from it, and a call rebuilt from a record (which has
+    /// only typed arguments) falls back to the sorted re-encode.
+    public let rawArguments: String?
 
-    public init(name: String, arguments: [String: MCPJSONValue]) {
+    public init(
+        name: String, arguments: [String: MCPJSONValue], rawArguments: String? = nil
+    ) {
         self.name = name
         self.arguments = arguments
+        self.rawArguments = rawArguments
     }
 }
 
@@ -409,18 +714,16 @@ nonisolated public struct Inkling2Prompt: Sendable {
 
     /// One turn, without the effort line.
     ///
-    /// The template writes `<|end_message|>` after EVERY content block and no
-    /// marker after the role itself, so a turn's text ends with its last
-    /// block's marker and there is nothing else to close.
+    /// The template writes the role marker before EVERY content block and
+    /// `<|end_message|>` after it, so a turn's text ends with its last block's
+    /// marker and there is nothing else to close.
     public func render(turn: Inkling2Turn) throws -> String {
         switch turn {
         case .system(let content):
-            let body = try render(parts: [.text(content)], role: "system")
-            return markers.system + body
+            return try render(parts: [.text(content)], role: "system")
 
         case .user(let parts):
-            let body = try render(parts: parts, role: "user")
-            return markers.user + body
+            return try render(parts: parts, role: "user")
 
         case .assistant(let reasoning, let content, let calls):
             var output = ""
@@ -437,20 +740,31 @@ nonisolated public struct Inkling2Prompt: Sendable {
                 output += markers.model + markers.contentText + content + markers.endMessage
             }
             // One call block per call, each opening its own model message with
-            // the tool's name. The arguments are re-encoded rather than
-            // echoed: the template renders `{"name": <json>, "args": {<sorted
-            // key>: <json>}}`, so a caller's own formatting never survives.
+            // the tool's name. The template renders `{"name": <json>,
+            // "args": {<sorted key>: <json>}}`, where only the TOP level is
+            // sorted: a value is Python's `tojson`, which keeps a nested
+            // object's order and a float's spelling. A call that still carries
+            // its payload text is rendered from it; one rebuilt from a record
+            // has only typed arguments, so it is re-encoded (the documented
+            // approximation).
             for call in calls {
                 let name = Inkling2TemplateJSON.compact(.string(call.name))
-                var fields: [String] = []
-                for key in call.arguments.keys.sorted(by: Inkling2TemplateJSON.keyOrder) {
-                    fields.append(
-                        Inkling2TemplateJSON.compact(.string(key)) + ":"
-                            + Inkling2TemplateJSON.compact(call.arguments[key] ?? .null)
-                    )
+                let arguments: String
+                if let raw = call.rawArguments,
+                   let faithful = Inkling2TemplateJSON.callArguments(fromPayload: raw) {
+                    arguments = faithful
+                } else {
+                    var fields: [String] = []
+                    for key in call.arguments.keys.sorted(by: Inkling2TemplateJSON.keyOrder) {
+                        fields.append(
+                            Inkling2TemplateJSON.compact(.string(key)) + ":"
+                                + Inkling2TemplateJSON.compact(call.arguments[key] ?? .null)
+                        )
+                    }
+                    arguments = "{" + fields.joined(separator: ",") + "}"
                 }
                 output += markers.model + call.name + markers.contentInvokeToolJSON
-                    + "{\"name\":" + name + ",\"args\":{" + fields.joined(separator: ",") + "}}"
+                    + "{\"name\":" + name + ",\"args\":" + arguments + "}"
                     + markers.endMessage
             }
             output += markers.contentModelEndSampling
@@ -458,8 +772,7 @@ nonisolated public struct Inkling2Prompt: Sendable {
 
         case .tool(let name, let parts):
             guard !name.isEmpty else { throw Inkling2PromptError.emptyToolName }
-            let body = try render(parts: parts, role: "tool")
-            return markers.tool + name + body
+            return try render(parts: parts, role: "tool", toolName: name)
         }
     }
 
@@ -617,10 +930,17 @@ nonisolated public struct Inkling2Prompt: Sendable {
                 guard let (body, after) = blockBody(rest),
                       let call = Inkling2ToolDialect.callBlock(in: body[...], markers: markers)
                 else { return nil }
+                // The payload text travels beside the parsed arguments: the
+                // template's own re-render keeps a nested object's order and a
+                // float's spelling, which the parsed form has already lost.
+                let payload = body.range(of: markers.contentInvokeToolJSON).map {
+                    String(body[$0.upperBound...])
+                }
                 calls.append(
                     Inkling2ToolCall(
                         name: call.name,
-                        arguments: call.arguments.mapValues { MCPJSONValue(any: $0) }
+                        arguments: call.arguments.mapValues { MCPJSONValue(any: $0) },
+                        rawArguments: payload
                     )
                 )
                 rest = after
@@ -643,15 +963,32 @@ nonisolated public struct Inkling2Prompt: Sendable {
         return (String(rest[rest.startIndex..<end.lowerBound]), rest[end.upperBound...])
     }
 
-    /// The typed content blocks of one message. Internal rather than private so
-    /// the image-placement refusal can be exercised on a role the turn enum
-    /// cannot express (an assistant turn carrying a picture).
-    func render(parts: [Inkling2ContentPart], role: String) throws -> String {
+    /// The role marker the template writes before every block of a message.
+    ///
+    /// A tool message's marker carries the tool's name; every other role is one
+    /// token. The template emits this inside its per-part loop, so a multi-part
+    /// turn is several role markers rather than one.
+    func roleMarker(_ role: String, toolName: String = "") -> String {
+        switch role {
+        case "system": return markers.system
+        case "user": return markers.user
+        case "assistant", "model": return markers.model
+        case "tool": return markers.tool + toolName
+        default: return ""
+        }
+    }
+
+    /// The typed content blocks of one message, each preceded by its role
+    /// marker. Internal rather than private so the image-placement refusal can
+    /// be exercised on a role the turn enum cannot express (an assistant turn
+    /// carrying a picture).
+    func render(parts: [Inkling2ContentPart], role: String, toolName: String = "") throws -> String {
+        let rtok = roleMarker(role, toolName: toolName)
         var output = ""
         for part in parts {
             switch part {
             case .text(let text):
-                output += markers.contentText + text + markers.endMessage
+                output += rtok + markers.contentText + text + markers.endMessage
             case .image(let grid):
                 guard role == "user" || role == "tool" else {
                     throw Inkling2PromptError.imageNotSupportedHere(role)
@@ -665,7 +1002,8 @@ nonisolated public struct Inkling2Prompt: Sendable {
                         rows: grid.cellRows, columns: grid.cellColumns
                     )
                 }
-                output += markers.contentImage + markers.imagePlaceholder + markers.endMessage
+                output += rtok + markers.contentImage + markers.imagePlaceholder
+                    + markers.endMessage
             }
         }
         return output

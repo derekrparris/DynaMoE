@@ -1896,6 +1896,23 @@ final class ServerController: ObservableObject {
             }
             turns[index].imageGrids = grids
         }
+        // Per TURN, not just over the whole prompt. The renderer writes nothing
+        // for a turn whose sentinel and picture counts disagree, and the union
+        // check downstream counts the WHOLE prompt -- so a turn with two
+        // sentinels and no picture plus a neighbour with no sentinel and two
+        // pictures balances, drops the first turn's text and moves its rows onto
+        // the second. A turn with pictures and no sentinel is legal (they go in
+        // front), which is the only mismatch allowed.
+        for (index, turn) in turns.enumerated() where !turn.imageGrids.isEmpty {
+            let sentinels = turn.text
+                .components(separatedBy: ServerImageParts.imagePlaceholder).count - 1
+            guard sentinels == 0 || sentinels == turn.imageGrids.count else {
+                throw ServerAPIError.badRequest(
+                    "Turn \(index) carries \(turn.imageGrids.count) picture(s) but its text "
+                        + "has \(sentinels) image placeholder(s); they have to agree."
+                )
+            }
+        }
         return ResolvedTurnImages(turns: turns, images: decoded)
     }
 
@@ -2036,13 +2053,17 @@ final class ServerController: ObservableObject {
         // The digest must cover the system text the model actually sees: changing
         // the level between turns has to invalidate a recorded raw turn, just as
         // changing the system does. Both graded-effort families render the level
-        // into the System block, so `renderedSystemBody` is the authority here.
-        let memorySystem = ChatPromptFormatter.renderedSystemBody(
+        // into the System block, so `renderedSystemBody` is the authority here --
+        // and for a template-declared family it also carries the tool
+        // declarations and the effort line, which the template renders as
+        // messages of their own rather than inside `cleanSystem`.
+        let memorySystem = try ChatPromptFormatter.renderedSystemBody(
             cleanSystem: cleanSystem,
             thinkingEnabled: thinkingEnabled,
             thinkingEffort: thinkingEffort,
             modelConfig: engine.promptModelConfig,
-            promptDialect: engine.promptDialect
+            promptDialect: engine.promptDialect,
+            inklingTools: inklingTools
         )
         // What a follow-up request has to reproduce before its own raw turn can
         // be trusted: the leading history as the client sent it, plus the system

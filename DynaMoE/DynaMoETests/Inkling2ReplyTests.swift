@@ -92,6 +92,31 @@ final class Inkling2ReplyTests: XCTestCase {
         XCTAssertEqual(parts.content, "Red, blue and")
     }
 
+    /// A thinking block the model never closed must not swallow the answer
+    /// after it. The body ends at the next block's opener, which is what keeps
+    /// `reasoning` free of control syntax -- and this has to hold at every
+    /// prefix, because the streaming consumer only sends what extends what it
+    /// already sent.
+    func testAnUnclosedThinkingBlockDoesNotSwallowTheAnswer() {
+        let text = markers.model + markers.contentThinking + "thinking about it"
+            + markers.model + markers.contentText + "Red, blue and yellow."
+            + markers.endMessage
+        let full = Inkling2Reply.split(text, markers: markers)
+        XCTAssertEqual(full.reasoning, "thinking about it")
+        XCTAssertEqual(full.content, "Red, blue and yellow.")
+        for offset in markers.model.count...text.count {
+            let parts = Inkling2Reply.split(String(text.prefix(offset)), markers: markers)
+            XCTAssertTrue(
+                full.reasoning.hasPrefix(parts.reasoning),
+                "offset \(offset): reasoning \(parts.reasoning.debugDescription)"
+            )
+            XCTAssertTrue(
+                full.content.hasPrefix(parts.content),
+                "offset \(offset): content \(parts.content.debugDescription)"
+            )
+        }
+    }
+
     /// Nothing after the end-sampling marker is this turn's text.
     func testNothingAfterTheEndSamplingMarkerIsShown() {
         let text = reply(reasoning: "r", answer: "a") + "A second turn the model started."

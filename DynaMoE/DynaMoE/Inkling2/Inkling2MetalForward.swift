@@ -3090,6 +3090,16 @@ nonisolated public final class Inkling2MetalForward {
                     + "rows back on the host between the two commits"
             )
         }
+        // The other host read: this visit's own rows, at the end. They are
+        // written by the shared buffer, which its owner commits later, so a
+        // read now is the PREVIOUS position's rows with no error anywhere.
+        // Nothing can want that, so it is refused rather than answered.
+        if sharedBuffer != nil, returnsHostOutput {
+            throw Inkling2ForwardError.unsupported(
+                "a shared command buffer is committed by its owner, so this visit cannot read "
+                    + "its own rows back before that (pass returnsHostOutput: false)"
+            )
+        }
 
         let encodeStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         let (commandBuffer, encoder) = try commandComponents(shared: sharedBuffer)
@@ -3099,7 +3109,13 @@ nonisolated public final class Inkling2MetalForward {
         // must outlive the commit.
         let arena = sharedArena ?? scalarArena()
         let clearsArena = sharedArena == nil
-        defer { if clearsArena { arena.clear() } }
+        defer {
+            // Recycled only when this visit committed its own buffer. A shared
+            // one is committed later by its owner, so the GPU has not read
+            // these buffers yet and handing them back to the pool would let the
+            // next visit overwrite them mid-flight.
+            if clearsArena { arena.clear(recycles: sharedBuffer == nil) }
+        }
         // Every early throw below must still close the encoder: Metal asserts on
         // release, and that assertion is a process abort rather than an error a
         // caller can read (the same rule the vision kernels recorded).
@@ -3467,7 +3483,10 @@ nonisolated public final class Inkling2MetalForward {
         }
         let tailArena = sharedArena ?? scalarArena()
         let clearsTailArena = sharedArena == nil
-        defer { if clearsTailArena { tailArena.clear() } }
+        // The tail is the half that runs LAST, so a shared buffer is still
+        // uncommitted when this scope ends: drop its staging rather than
+        // recycle it (see the front half's clear).
+        defer { if clearsTailArena { tailArena.clear(recycles: sharedBuffer == nil) } }
         var tailEncoded = false
         defer { if !tailEncoded { tailEncoder.endEncoding() } }
 

@@ -888,8 +888,10 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
         let rendered = try Inkling2Prompt().render(parts: parts, role: "user")
         XCTAssertEqual(
             rendered,
-            marker.contentText + "Which colour? " + marker.endMessage
-                + marker.contentImage + marker.imagePlaceholder + marker.endMessage
+            marker.user + marker.contentText + "Which colour? " + marker.endMessage
+                + marker.user + marker.contentImage + marker.imagePlaceholder
+                + marker.endMessage,
+            "the template repeats the role marker before every part"
         )
         XCTAssertFalse(rendered.contains(sentinel), "the sentinel is a caller's, not the model's")
     }
@@ -952,6 +954,34 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
             try ServerController.attachImageGrids(
                 turns: [ChatPromptFormatter.ConversationTurn(role: .user, text: "hi")],
                 images: [3: [ServerImagePart(payload: .inline(png, mediaType: "image/png"))]]
+            )
+        )
+    }
+
+    /// The sentinel check is per TURN. A mismatch in one turn cannot be
+    /// balanced by another's, because the renderer writes nothing for the
+    /// mismatched turn while the union check downstream sees the totals agree
+    /// -- dropping one turn's text and moving its rows onto the next.
+    func testATurnsSentinelsMustMatchItsOwnPictures() throws {
+        let png = try inklingTestPNG(width: 40, height: 40)
+        let part = ServerImagePart(payload: .inline(png, mediaType: "image/png"))
+        let sentinel = ServerImageParts.imagePlaceholder
+        let balanced = [
+            ChatPromptFormatter.ConversationTurn(role: .user, text: "two \(sentinel)\(sentinel)"),
+            ChatPromptFormatter.ConversationTurn(role: .user, text: "none")
+        ]
+        XCTAssertThrowsError(
+            try ServerController.attachImageGrids(
+                turns: balanced, images: [0: [part], 1: [part]]
+            )
+        ) { error in
+            XCTAssertTrue("\(error)".contains("placeholder"), "\(error)")
+        }
+        // No sentinel at all is legal: the pictures go in front.
+        XCTAssertNoThrow(
+            try ServerController.attachImageGrids(
+                turns: [ChatPromptFormatter.ConversationTurn(role: .user, text: "none")],
+                images: [0: [part]]
             )
         )
     }
@@ -1085,9 +1115,10 @@ extension Inkling2VisionTests {
     /// request is the only thing that can prove the whole path.
     ///
     /// The picture's cost is checked as a DELTA against the same question sent
-    /// plain: the block is three tokens (`<|content_image|>`, the placeholder
-    /// and `<|end_message|>`) and the placeholder then expands to one marker per
-    /// cell, so the difference is `2 + cells` with no renderer detail assumed.
+    /// plain: the image block is three tokens (`<|content_image|>`, the
+    /// placeholder and `<|end_message|>`), the placeholder then expands to one
+    /// marker per cell, and a two-part turn repeats the role marker before its
+    /// second part -- so the difference is `3 + cells`.
     /// Not opt-in: 26.5 s measured (slice 86), both turns included.
     func testAnAPIRequestWithAnImageAnswersOnThePublishedCheckpoint() async throws {
         let (directory, _, _) = try configureAppOrderEngine()
@@ -1129,8 +1160,9 @@ extension Inkling2VisionTests {
             )
             XCTAssertEqual(
                 pictured.promptTokens - plain.promptTokens,
-                2 + grid.languagePositions,
-                "the block is three tokens and its placeholder expands to one per cell"
+                3 + grid.languagePositions,
+                "the image block is three tokens, its placeholder expands to one per "
+                    + "cell, and the second content part repeats the role marker"
             )
             XCTAssertTrue(
                 pictured.content.lowercased().contains("red"),

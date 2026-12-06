@@ -3735,6 +3735,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             // same 2.83e-2 on the head's real values, so the bar is the form's
             // rounding and not a claim about the model.
             XCTAssertLessThan(precisionDrift, 5e-2, "the store's E4M3 rounding, at a 32x32 block")
+            // And it is NONZERO: an FP8 arm that equals BF16 exactly is an arm
+            // where `quantizedProjections` was never consulted, and every
+            // parity assertion above would pass just as happily.
+            XCTAssertGreaterThan(
+                precisionDrift, 1e-3,
+                "the store must be read: the FP8 arm is identical to the shard's BF16 bytes"
+            )
 
             let weightBytes = Double(shape.rows * shape.columns)
             func rate(_ arm: Arm, bytes: Double) -> String {

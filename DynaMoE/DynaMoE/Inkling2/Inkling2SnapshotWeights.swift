@@ -134,9 +134,39 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         return 2
     }
 
-    private static func rawValues(_ pointer: UnsafeRawPointer, count: Int, dtype: String) -> [UInt8] {
+    /// A product of checkpoint-controlled factors.
+    ///
+    /// Every factor here comes from a shard header, which a corrupt file
+    /// controls: an unchecked multiply is a trap (a signal), while what a bad
+    /// header deserves is a refusal that names the tensor.
+    static func checkedProduct(_ factors: Int..., what: String) throws -> Int {
+        var total = 1
+        for factor in factors {
+            // A negative factor is refused rather than clamped: a shape
+            // dimension below zero is a corrupt header, and clamping it to zero
+            // would quietly describe a zero-byte tensor.
+            guard factor >= 0 else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "\(what): \(factors) has a negative dimension"
+                )
+            }
+            let (next, overflow) = total.multipliedReportingOverflow(by: factor)
+            guard !overflow else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "\(what): \(factors) cannot describe a tensor on this machine"
+                )
+            }
+            total = next
+        }
+        return total
+    }
+
+    private static func rawValues(
+        _ pointer: UnsafeRawPointer, count: Int, dtype: String
+    ) throws -> [UInt8] {
         let width = elementWidth(dtype)
-        let buffer = UnsafeRawBufferPointer(start: pointer, count: count * width)
+        let byteCount = try checkedProduct(count, width, what: "\(count) raw values")
+        let buffer = UnsafeRawBufferPointer(start: pointer, count: byteCount)
         return Array(buffer)
     }
 
@@ -228,8 +258,11 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
     public func matrix(_ role: Inkling2TensorRole, layer: Int?) throws -> [Float] {
         let ref = try tensor(role, layer: layer)
         let key = "\(role.rawValue)|\(layer.map(String.init) ?? "-")"
-        // A tensor too large to keep is decoded and handed back uncached.
-        let cacheable = ref.elementCount * MemoryLayout<Float>.stride <= Self.matrixCacheByteLimit
+        // A tensor too large to keep is decoded and handed back uncached. The
+        // division is the overflow-free spelling of `elementCount * stride <=
+        // limit`: the element count is header-controlled and the multiply traps.
+        let cacheable = ref.elementCount
+            <= Self.matrixCacheByteLimit / MemoryLayout<Float>.stride
         if cacheable {
             matrixCacheLock.lock()
             let cached = matrixCache[key]
@@ -237,7 +270,7 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
             if let cached { return cached }
         }
         let pointer = try bytes(of: ref)
-        let raw = Self.rawValues(pointer, count: ref.elementCount, dtype: ref.dtype)
+        let raw = try Self.rawValues(pointer, count: ref.elementCount, dtype: ref.dtype)
         let decoded = Self.decode(raw, dtype: ref.dtype, count: ref.elementCount)
         if cacheable {
             matrixCacheLock.lock()
@@ -331,13 +364,17 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         let width = elementWidth(dtype)
         var logits = [Float](repeating: 0, count: rows)
         let chunk = min(rows, chunkRows)
-        var scratch = [Float](repeating: 0, count: chunk * hiddenSize)
+        var scratch = [Float](
+            repeating: 0, count: try checkedProduct(chunk, hiddenSize, what: "head scratch")
+        )
         var start = 0
         while start < rows {
             let count = min(chunk, rows - start)
-            let elements = count * hiddenSize
+            let elements = try checkedProduct(count, hiddenSize, what: "head chunk")
             decode(
-                pointer.advanced(by: start * hiddenSize * width),
+                pointer.advanced(
+                    by: try checkedProduct(start, hiddenSize, width, what: "head offset")
+                ),
                 dtype: dtype, count: elements, into: &scratch
             )
             for row in 0..<count {
@@ -363,8 +400,10 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         }
         let width = ref.shape[1]
         let elementWidth = Self.elementWidth(ref.dtype)
-        let pointer = try bytes(of: ref).advanced(by: index * width * elementWidth)
-        let raw = Self.rawValues(pointer, count: width, dtype: ref.dtype)
+        let pointer = try bytes(of: ref).advanced(
+            by: try Self.checkedProduct(index, width, elementWidth, what: "embedding row offset")
+        )
+        let raw = try Self.rawValues(pointer, count: width, dtype: ref.dtype)
         return Self.decode(raw, dtype: ref.dtype, count: width)
     }
 
@@ -384,8 +423,10 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         let rows = ref.shape[1]
         let columns = ref.shape[2]
         let width = Self.elementWidth(ref.dtype)
-        let expertStride = rows * columns * width
-        let pointer = try bytes(of: ref).advanced(by: expert * expertStride)
+        let expertStride = try Self.checkedProduct(rows, columns, width, what: "expert stride")
+        let pointer = try bytes(of: ref).advanced(
+            by: try Self.checkedProduct(expert, expertStride, what: "expert offset")
+        )
 
         let scaleRef = try tensor(
             role == .expertW13 ? .expertW13Scale : .expertW2Scale, layer: layer
@@ -409,8 +450,12 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         let scaleWidth = Self.elementWidth(scaleRef.dtype)
         let scaleRows = scaleRef.shape[1]
         let scaleColumns = scaleRef.shape[2]
-        let scaleStride = scaleRows * scaleColumns * scaleWidth
-        let scalePointer = try bytes(of: scaleRef).advanced(by: expert * scaleStride)
+        let scaleStride = try Self.checkedProduct(
+            scaleRows, scaleColumns, scaleWidth, what: "expert scale stride"
+        )
+        let scalePointer = try bytes(of: scaleRef).advanced(
+            by: try Self.checkedProduct(expert, scaleStride, what: "expert scale offset")
+        )
 
         let layout = try Inkling2ExpertQuantLayout.infer(
             w13: role == .expertW13 ? ref : try tensor(.expertW13, layer: layer),
@@ -425,7 +470,7 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         if layout == .nvfp4 {
             let amaxRef = try tensor(role == .expertW13 ? .expertW13Amax : .expertW2Amax, layer: layer)
             let amaxValues = Self.decode(
-                Self.rawValues(try bytes(of: amaxRef), count: amaxRef.elementCount, dtype: amaxRef.dtype),
+                try Self.rawValues(try bytes(of: amaxRef), count: amaxRef.elementCount, dtype: amaxRef.dtype),
                 dtype: amaxRef.dtype, count: amaxRef.elementCount
             )
             guard expert < amaxValues.count else {
@@ -439,7 +484,7 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
                 layer: layer
             )
             let denominators = Self.decode(
-                Self.rawValues(try bytes(of: denominatorRef), count: 1, dtype: denominatorRef.dtype),
+                try Self.rawValues(try bytes(of: denominatorRef), count: 1, dtype: denominatorRef.dtype),
                 dtype: denominatorRef.dtype, count: 1
             )
             guard let first = denominators.first, first > 0 else {
@@ -460,9 +505,9 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         }
         return Inkling2PackedExpertMatrix(
             layout: layout,
-            weight: Self.rawValues(pointer, count: rows * columns, dtype: ref.dtype),
+            weight: try Self.rawValues(pointer, count: try Self.checkedProduct(rows, columns, what: "expert weight"), dtype: ref.dtype),
             weightRowStride: columns,
-            scales: Self.rawValues(scalePointer, count: scaleRows * scaleColumns, dtype: scaleRef.dtype),
+            scales: try Self.rawValues(scalePointer, count: try Self.checkedProduct(scaleRows, scaleColumns, what: "expert scales"), dtype: scaleRef.dtype),
             scaleRowStride: scaleColumns,
             rows: rows,
             logicalColumns: logicalColumns,

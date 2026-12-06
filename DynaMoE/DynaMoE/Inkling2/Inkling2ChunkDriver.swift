@@ -679,14 +679,15 @@ extension Inkling2MetalForward {
                 try guardDenseBinding(
                     "attention tail", roles: [.attnGate, .attnWoUd], layer: layer
                 )
-                guard let blit = command.makeBlitCommandEncoder() else {
-                    throw Inkling2ForwardError.unsupported("could not make a blit encoder")
-                }
                 // The block's controller messages, staged ONCE for the visit
                 // when the gate rail is batched: the arena's own staging keeps
                 // them alive until this segment's wait, and one copy of
                 // `slots x 3` rows replaces eight private stagings and eight
                 // scalar fill loops.
+                //
+                // Staged BEFORE the blit encoder exists, because this can throw
+                // (a short message, a refused staging) and an encoder left open
+                // by a throw blocks every later one on the command buffer.
                 var blockMessages: MTLBuffer?
                 if Self.batchesChunkGates, step.buildsMessages, count > 0,
                    let first = messages.first, let firstVisit = first[safe: layer - coreStart],
@@ -717,6 +718,9 @@ extension Inkling2MetalForward {
                         )
                     }
                     blockMessages = staged
+                }
+                guard let blit = command.makeBlitCommandEncoder() else {
+                    throw Inkling2ForwardError.unsupported("could not make a blit encoder")
                 }
                 for index in 0..<count {
                     pendingSeed[index] = !step.appendsBoundary
@@ -1054,7 +1058,13 @@ extension Inkling2MetalForward {
                         )
                     }
                 }
+                // Nil, not just ended: the `defer` above ends whatever is
+                // still open at exit, so leaving the ended encoder in place
+                // would end it a second time on any throw below -- and a
+                // double-ended encoder is a Metal assertion abort, not a
+                // Swift error a caller could recover from.
                 open?.endEncoding()
+                open = nil
 
                 // 3b. The new KV rows, into the slot the reservation named. A row
                 //     staged before the write would be the previous position's,
@@ -1069,19 +1079,28 @@ extension Inkling2MetalForward {
                 //     attention by the encoder that carries it. Quantizing on
                 //     the host instead would read the row back and re-upload it,
                 //     which is the copy the ring exists to remove.
+                //
+                //     Both arms resolve everything they can REFUSE before they
+                //     make an encoder: an encoder left open by a throw blocks
+                //     every later one on the command buffer, and the failure
+                //     then surfaces as a Metal assertion somewhere else.
                 let kvRowBytes = layerKvBytes
                 switch storage {
                 case .float32:
-                    guard let blit = command.makeBlitCommandEncoder() else {
-                        throw Inkling2ForwardError.unsupported("could not make a blit encoder")
-                    }
-                    for index in 0..<count {
+                    let deviceRings = try (0..<count).map { index -> Inkling2DeviceRingOwner in
                         guard let deviceRing =
                                 attentionRings[index]?.owner as? Inkling2DeviceRingOwner else {
                             throw Inkling2ForwardError.unsupported(
                                 "the reserved KV row has no Metal ring to write it into"
                             )
                         }
+                        return deviceRing
+                    }
+                    guard let blit = command.makeBlitCommandEncoder() else {
+                        throw Inkling2ForwardError.unsupported("could not make a blit encoder")
+                    }
+                    for index in 0..<count {
+                        let deviceRing = deviceRings[index]
                         blit.copy(
                             from: workspaces[index].convolvedKey, sourceOffset: 0,
                             to: deviceRing.keys,
@@ -1097,25 +1116,31 @@ extension Inkling2MetalForward {
                     }
                     blit.endEncoding()
                 case .int8:
-                    guard let store = command.makeComputeCommandEncoder() else {
-                        throw Inkling2ForwardError.unsupported(
-                            "could not make a compute encoder"
-                        )
-                    }
-                    for index in 0..<count {
+                    let rings = try (0..<count).map { index -> Inkling2INT8Ring in
                         guard let ring = attentionInt8Rings[index] else {
                             throw Inkling2ForwardError.unsupported(
                                 "the reserved INT8 KV row has no Metal ring to store it into"
                             )
                         }
+                        return ring
+                    }
+                    guard let store = command.makeComputeCommandEncoder() else {
+                        throw Inkling2ForwardError.unsupported(
+                            "could not make a compute encoder"
+                        )
+                    }
+                    // The store can still throw inside the loop (a staging
+                    // refusal), so the encoder is ended by scope rather than by
+                    // the last statement.
+                    defer { store.endEncoding() }
+                    for index in 0..<count {
                         try encodeInt8KVStore(
                             encoder: store,
                             convolvedKey: workspaces[index].convolvedKey,
                             convolvedValue: workspaces[index].convolvedValue,
-                            ring: ring, slot: reservations[index].slot, arena: arena
+                            ring: rings[index], slot: reservations[index].slot, arena: arena
                         )
                     }
-                    store.endEncoding()
                 }
 
                 open = command.makeComputeCommandEncoder()
@@ -1282,29 +1307,33 @@ extension Inkling2MetalForward {
                 "the chunk loop lost its command buffer"
             )
         }
+        // Resolved before the encoder exists: both can throw, and an encoder
+        // left open by a throw blocks every later one on the command buffer.
+        let finalGain = try weights.tensor(.finalNorm, layer: nil)
+        let outputQueries = try outputQuery()
         guard let encoder = finalCommand.makeComputeCommandEncoder() else {
             throw Inkling2ForwardError.unsupported("could not make a compute encoder")
         }
-        let finalGain = try weights.tensor(.finalNorm, layer: nil)
-        let outputQueries = try outputQuery()
-        for index in 0..<count {
-            try blockRead(
-                encoder: encoder, stack: mirrors[index].blocks,
-                stackRows: mirrors[index].blocksCount,
-                partial: workspaces[index].hidden, partialOffset: 0,
-                queries: outputQueries, queryCount: 1,
-                output: workspaces[index].attentionInput, outputOffset: 0,
-                arena: finalArena
-            )
-            try rmsNorm(
-                encoder: encoder, input: workspaces[index].attentionInput,
-                inputOffset: 0,
-                gain: finalGain.buffer, gainOffset: Int(finalGain.offset),
-                output: workspaces[index].projectionOutput, outputOffset: 0,
-                width: hiddenWidth, arena: finalArena
-            )
+        do {
+            defer { encoder.endEncoding() }
+            for index in 0..<count {
+                try blockRead(
+                    encoder: encoder, stack: mirrors[index].blocks,
+                    stackRows: mirrors[index].blocksCount,
+                    partial: workspaces[index].hidden, partialOffset: 0,
+                    queries: outputQueries, queryCount: 1,
+                    output: workspaces[index].attentionInput, outputOffset: 0,
+                    arena: finalArena
+                )
+                try rmsNorm(
+                    encoder: encoder, input: workspaces[index].attentionInput,
+                    inputOffset: 0,
+                    gain: finalGain.buffer, gainOffset: Int(finalGain.offset),
+                    output: workspaces[index].projectionOutput, outputOffset: 0,
+                    width: hiddenWidth, arena: finalArena
+                )
+            }
         }
-        encoder.endEncoding()
         try closeSegment()
         for index in 0..<count where wantsOutput(index) {
             results[index] = readBack(workspaces[index].projectionOutput, count: hiddenWidth)

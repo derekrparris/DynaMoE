@@ -81,13 +81,13 @@ final class ChatPromptFormatterConversationTests: XCTestCase {
         // string a recorded turn's digest is compared against, or the server keeps
         // trusting a raw generation produced under a different system prompt.
         let v41 = try config("deepseek_v41")
-        let high = ChatPromptFormatter.renderedSystemBody(
+        let high = try ChatPromptFormatter.renderedSystemBody(
             cleanSystem: system,
             thinkingEnabled: true,
             thinkingEffort: .high,
             modelConfig: v41
         )
-        let low = ChatPromptFormatter.renderedSystemBody(
+        let low = try ChatPromptFormatter.renderedSystemBody(
             cleanSystem: system,
             thinkingEnabled: true,
             thinkingEffort: .low,
@@ -112,7 +112,7 @@ final class ChatPromptFormatterConversationTests: XCTestCase {
         // Thinking off emits no level, and a family with no graded level is the
         // caller's text exactly.
         XCTAssertEqual(
-            ChatPromptFormatter.renderedSystemBody(
+            try ChatPromptFormatter.renderedSystemBody(
                 cleanSystem: system,
                 thinkingEnabled: false,
                 thinkingEffort: .high,
@@ -121,7 +121,7 @@ final class ChatPromptFormatterConversationTests: XCTestCase {
             system
         )
         XCTAssertEqual(
-            ChatPromptFormatter.renderedSystemBody(
+            try ChatPromptFormatter.renderedSystemBody(
                 cleanSystem: system,
                 thinkingEnabled: true,
                 thinkingEffort: .high,
@@ -133,7 +133,7 @@ final class ChatPromptFormatterConversationTests: XCTestCase {
         // Spark's block is unchanged by the extraction: the effort line still
         // lands inside the rendered body, before the caller's system text.
         XCTAssertEqual(
-            ChatPromptFormatter.renderedSystemBody(
+            try ChatPromptFormatter.renderedSystemBody(
                 cleanSystem: system,
                 thinkingEnabled: true,
                 thinkingEffort: .low,
@@ -144,6 +144,36 @@ final class ChatPromptFormatterConversationTests: XCTestCase {
                 thinkingEnabled: true,
                 thinkingEffort: .low
             )
+        )
+    }
+
+    /// Inkling 2's header is tools + effort line + system text, not the system
+    /// text alone: the template renders the first two as messages of their own,
+    /// so a digest over `cleanSystem` would be shared by requests that differ in
+    /// exactly the things that change the prompt.
+    func testTheInklingDigestHeaderCoversToolsEffortAndThinking() throws {
+        let inkling = try config("inkling2_loop")
+        let tools = [Inkling2ToolDeclaration(name: "shell_run", description: "Run a command")]
+        func header(
+            tools: [Inkling2ToolDeclaration], thinking: Bool, effort: ThinkingEffort?
+        ) throws -> String {
+            try ChatPromptFormatter.renderedSystemBody(
+                cleanSystem: system,
+                thinkingEnabled: thinking,
+                thinkingEffort: effort,
+                modelConfig: inkling,
+                inklingTools: tools
+            )
+        }
+        let base = try header(tools: [], thinking: true, effort: .high)
+        XCTAssertTrue(base.hasPrefix(system))
+        XCTAssertNotEqual(base, try header(tools: tools, thinking: true, effort: .high))
+        XCTAssertNotEqual(base, try header(tools: [], thinking: true, effort: .low))
+        XCTAssertNotEqual(base, try header(tools: [], thinking: false, effort: .high))
+        XCTAssertEqual(
+            try header(tools: [], thinking: false, effort: .high),
+            system + (try Inkling2Prompt().effortLine(0)),
+            "thinking off is the template's zero effort, and it is in the digest"
         )
     }
 

@@ -15791,6 +15791,9 @@ kernel void inkling_route_plan_f32(
 // against MXFP8 (one byte per value, 32-value blocks with E8M0 scales). The
 // outer scale (`amax / denominator`) is folded into the block scale for NVFP4,
 // exactly as the host does.
+// Declared here because this kernel decodes an E8M0 scale as well; the
+// definition is beside its bit-pattern siblings below.
+inline float inkling_e8m0_bits(uint byte);
 kernel void inkling_expert_row_f32(
     device const uchar* weight [[buffer(0)]],
     device const uchar* scales [[buffer(1)]],
@@ -15818,7 +15821,7 @@ kernel void inkling_expert_row_f32(
     for (uint column = tid; column < logicalColumns; column += tgSize) {
         uint block = column / blockSize;
         float scale = layoutIsNVFP4 ? inkling_e4m3(scales[scaleBase + block]) * outerScale
-                                    : exp2((float)scales[scaleBase + block] - 127.0f);
+                                    : inkling_e8m0_bits(scales[scaleBase + block]);
         float value;
         if (layoutIsNVFP4) {
             uchar byte = weight[weightBase + column / 2];

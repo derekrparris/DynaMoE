@@ -108,7 +108,9 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         XCTAssertEqual(turns[0].text, "run the tests")
         XCTAssertTrue(turns[1].text.contains("shell_run"))
         XCTAssertTrue(turns[1].text.contains("make test"))
-        XCTAssertTrue(turns[2].text.contains("Function result (call_1)"))
+        // The result names the TOOL its call declared, not the opaque id.
+        XCTAssertEqual(turns[2].kind, .toolResult(name: "shell_run"))
+        XCTAssertTrue(turns[2].text.contains("Function result (shell_run)"))
         XCTAssertTrue(turns[2].text.contains("all green"))
     }
 

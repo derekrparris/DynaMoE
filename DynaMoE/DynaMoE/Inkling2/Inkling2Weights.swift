@@ -609,7 +609,15 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
         }
         for slot in collected {
             guard let index = firstIndex[slot.key], index >= 0 else { continue }
-            let code = (slot.layer.map { $0 + 1 }) ?? 0
+            // `layer` comes from a tensor NAME, so it is checkpoint-controlled:
+            // `layer + 1` on `Int.max` traps, and a corrupt name must be a miss.
+            let code: Int
+            if let layer = slot.layer {
+                guard layer >= 0, layer < layers - 1 else { continue }
+                code = layer + 1
+            } else {
+                code = 0
+            }
             guard code >= 0, code < layers else { continue }
             let packed = (slot.scope.ordinal * roles + slot.role.ordinal) * layers + code
             if table[packed] < 0 { table[packed] = index }
@@ -737,10 +745,11 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
         }
         // `layer < 0` is a miss, not the layerless slot: the string path
         // answered `"…|-1"` and nothing else, and a caller that computed a
-        // negative layer must not be handed the embedding.
+        // negative layer must not be handed the embedding. The upper bound is
+        // checked BEFORE the add, because `Int.max + 1` traps.
         let code: Int
         if let layer {
-            guard layer >= 0 else { return nil }
+            guard layer >= 0, layer < layerStride - 1 else { return nil }
             code = layer + 1
         } else {
             code = 0
@@ -1097,8 +1106,14 @@ extension Inkling2WeightCatalog {
         for layer in 0..<config.numHiddenLayers where tensor(.attnResMlpQuery, layer: layer) == nil {
             problems.append("missing attn_res.mlp_queries.\(layer)")
         }
+        // The output query collapses the streams after the last sub-layer on
+        // every turn, so it is required at any pass count; the cross-pass pair
+        // is only read when a layer runs more than once.
+        if tensor(.attnResOutputQuery) == nil {
+            problems.append("missing \(checkpointLabel(.attnResOutputQuery))")
+        }
         if config.numPasses > 1 {
-            for role in [Inkling2TensorRole.attnResOutputQuery, .crossPassQuery, .crossPassKVQuery]
+            for role in [Inkling2TensorRole.crossPassQuery, .crossPassKVQuery]
             where tensor(role) == nil {
                 problems.append("missing \(checkpointLabel(role))")
             }

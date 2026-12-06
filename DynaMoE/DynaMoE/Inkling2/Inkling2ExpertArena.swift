@@ -974,14 +974,22 @@ nonisolated public struct Inkling2CanonicalSlots: Sendable, Equatable {
         self.experts = max(0, experts)
     }
 
-    public var pairCount: Int { layers.count * experts }
+    public var pairCount: Int {
+        // A layer list and an expert count are both caller-supplied, and this
+        // product sizes every slot index and buffer: saturating is a count that
+        // can only fail `<= capacity` downstream, where a trap would be a signal.
+        let (count, overflow) = layers.count.multipliedReportingOverflow(by: experts)
+        return overflow ? Int.max : count
+    }
 
     /// The whole-set map for `layers`, or nil when the arena is not big enough
     /// to give every pair a slot of its own.
     public static func slots(
         for layers: [Int], experts: Int, capacity: Int
     ) -> Inkling2CanonicalSlots? {
-        guard !layers.isEmpty, experts > 0, layers.count * experts <= capacity else { return nil }
+        guard !layers.isEmpty, experts > 0 else { return nil }
+        let (pairs, overflow) = layers.count.multipliedReportingOverflow(by: experts)
+        guard !overflow, pairs <= capacity else { return nil }
         return Inkling2CanonicalSlots(layers: layers, experts: experts)
     }
 }
@@ -1087,7 +1095,12 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     public func canonicalSlot(layer: Int, expert: Int) -> Int? {
         guard let canonical, let ordinal = canonicalOrdinals[layer],
               expert >= 0, expert < canonical.experts else { return nil }
-        let slot = ordinal * canonical.experts + expert
+        // Checked, not trusted: `pairCount` saturates on overflow, so a huge
+        // layer list can still reach here and `ordinal * experts` would trap.
+        let (base, overflow) = ordinal.multipliedReportingOverflow(by: canonical.experts)
+        guard !overflow else { return nil }
+        let (slot, addOverflow) = base.addingReportingOverflow(expert)
+        guard !addOverflow else { return nil }
         return slot < capacity ? slot : nil
     }
 

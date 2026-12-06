@@ -1490,6 +1490,10 @@ enum OpenAIAdapter {
         }
 
         var split = ServerPromptSplit(systemPrompt: systemPrompt)
+        // A tool result names its call by id, and the family templates want the
+        // TOOL'S NAME (Inkling 2's tool message header is the name). The id is
+        // resolved against the calls earlier assistant turns declared.
+        var toolNamesByID: [String: String] = [:]
         for message in conversation {
             // A picture belongs to the turn it was sent with. Only a user turn can
             // carry one: an image on an assistant or tool message has no position
@@ -1516,6 +1520,9 @@ enum OpenAIAdapter {
                     lines.append("\(content)")
                 }
                 if let calls = message.toolCalls, !calls.isEmpty {
+                    for call in calls {
+                        if let id = call.id, !id.isEmpty { toolNamesByID[id] = call.function.name }
+                    }
                     let rendered = calls.map { call in
                         var obj: [String: String] = ["name": call.function.name]
                         // Keep the call id: the tool-result turns below
@@ -1540,7 +1547,9 @@ enum OpenAIAdapter {
                 let body = lines.joined(separator: "\n\n")
                 split.turns.append(.init(role: .assistant, text: body.isEmpty ? "(no content)" : body))
             case "tool", "function":
-                let label = message.name ?? message.toolCallId ?? "tool"
+                let label = message.name
+                    ?? message.toolCallId.flatMap { toolNamesByID[$0] }
+                    ?? message.toolCallId ?? "tool"
                 let args = message.contentText ?? "(no result)"
                 // A TOOL RESULT, not an ordinary user turn: the family decides how
                 // one is rendered (Nanbeige wraps it in `<tool_response>` inside a

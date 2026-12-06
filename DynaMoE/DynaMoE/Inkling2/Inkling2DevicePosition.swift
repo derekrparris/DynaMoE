@@ -171,10 +171,6 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
         mirrored[visit] = true
     }
 
-    /// The mirror no longer holds this visit's histories: a host-side mutation
-    /// (a push, a reset, a rollback) moved them.
-    public func invalidate(visit: Int) { mirrored[visit] = false }
-
     /// Copies the mirror back into the host state's arrays, oldest row first, so
     /// a host turn that follows a device turn reads what the device wrote.
     public func syncHistoryToHost(visit: Int, state: Inkling2VisitState) {
@@ -325,8 +321,6 @@ nonisolated public final class Inkling2DevicePositionState {
     public func noteUploaded(visit: Int, state: Inkling2VisitState) {
         sequence.noteUploaded(visit: visit, state: state)
     }
-
-    public func invalidate(visit: Int) { sequence.invalidate(visit: visit) }
 
     public func syncHistoryToHost(visit: Int, state: Inkling2VisitState) {
         sequence.syncHistoryToHost(visit: visit, state: state)

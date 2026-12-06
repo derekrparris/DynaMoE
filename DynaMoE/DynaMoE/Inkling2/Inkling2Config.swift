@@ -466,15 +466,50 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         let blockSize = text.int("n_layers_per_attn_res_block") ?? 6
         let layerTypes = text.strings("layer_types")
             ?? (0..<numHiddenLayers).map { (($0 + 1) % max(1, blockSize) == 0) ? "hybrid" : "hybrid_sliding" }
+        // Two fields can say which layers are local, and `isLocalLayer` prefers
+        // `local_layer_ids`. Only checked when BOTH were published: the derived
+        // default above is not a statement about the checkpoint, so a config
+        // carrying only ids must not be refused against a guess.
+        if text.has("layer_types"), let ids = text.ints("local_layer_ids"), !ids.isEmpty {
+            let local = Set(ids)
+            for (layer, type) in layerTypes.enumerated() {
+                guard let sliding = Self.isSlidingLayerType(type) else { continue }
+                if sliding != local.contains(layer) {
+                    throw Inkling2ConfigError.inconsistentLayout(
+                        "layer_types says layer \(layer) is \(type) but local_layer_ids "
+                            + "says it is \(local.contains(layer) ? "local" : "full")"
+                    )
+                }
+            }
+        }
 
         var visionSpec: Inkling2VisionSpec?
         if let visionJSON = root.object("vision_config") {
             visionSpec = try Inkling2VisionSpec.decode(visionJSON, textHiddenSize: hiddenSize)
         }
 
+        // The loop's bounds, resolved ONCE: they are the schedule's own numbers
+        // and the sidecar's target ids are visit indices, so the two have to be
+        // read from the same values.
+        let coreStart = try Self.agreed(
+            loop, "core_start", text, "loop_layer_index_start", { $0.int($1) }
+        ) ?? 0
+        let coreEnd = try Self.agreed(
+            loop, "core_end", text, "loop_layer_index_end", { $0.int($1) }
+        ) ?? numHiddenLayers
+        let passes = try Self.agreed(
+            loop, "num_passes", text, "loop_num_passes", { $0.int($1) }
+        ) ?? 1
+        let gateRank = try Self.agreed(
+            loop, "gate_rank", text, "loop_gate_rank", { $0.int($1) }
+        ) ?? 0
+        let executedVisits = max(0, coreStart)
+            + max(0, coreEnd - coreStart) * max(1, passes)
+            + max(0, numHiddenLayers - coreEnd)
+
         var mtpSpec: Inkling2MTPSpec?
         if let mtpJSON = root.object("mtp_config") {
-            mtpSpec = try Inkling2MTPSpec.decode(mtpJSON)
+            mtpSpec = try Inkling2MTPSpec.decode(mtpJSON, textVisits: executedVisits)
         }
 
         let config = Inkling2Config(
@@ -491,12 +526,18 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             swaNumAttentionHeads: text.int("swa_num_attention_heads") ?? numAttentionHeads,
             swaNumKeyValueHeads: text.int("swa_num_key_value_heads") ?? numKeyValueHeads,
             swaHeadDim: text.int("swa_head_dim") ?? headDim,
-            slidingWindowSize: text.int("sliding_window_size") ?? text.int("sliding_window") ?? 0,
+            slidingWindowSize: try Self.agreed(
+                text, "sliding_window_size", text, "sliding_window", { $0.int($1) }
+            ) ?? 0,
             vocabSize: vocabSize,
             unpaddedVocabSize: text.int("unpadded_vocab_size") ?? vocabSize,
-            maxPositionEmbeddings: text.int("max_position_embeddings") ?? text.int("model_max_length") ?? 0,
+            maxPositionEmbeddings: try Self.agreed(
+                text, "max_position_embeddings", text, "model_max_length", { $0.int($1) }
+            ) ?? 0,
             rmsNormEps: text.float("rms_norm_eps") ?? 1e-6,
-            convKernelSize: text.int("conv_kernel_size") ?? text.int("sconv_kernel_size") ?? 4,
+            convKernelSize: try Self.agreed(
+                text, "conv_kernel_size", text, "sconv_kernel_size", { $0.int($1) }
+            ) ?? 4,
             numberOfConvStates: text.int("number_of_conv_states") ?? 4,
             qBias: text.bool("q_bias") ?? false,
             oBias: text.bool("o_bias") ?? false,
@@ -511,12 +552,14 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             localLayerIDs: text.ints("local_layer_ids") ?? [],
             nLayersPerAttnResBlock: blockSize,
             attnResNormalizeValues: text.bool("attn_res_normalize_values") ?? true,
-            loopCoreStart: loop.int("core_start") ?? text.int("loop_layer_index_start") ?? 0,
-            loopCoreEnd: loop.int("core_end") ?? text.int("loop_layer_index_end") ?? numHiddenLayers,
-            numPasses: loop.int("num_passes") ?? text.int("loop_num_passes") ?? 1,
-            gateRank: loop.int("gate_rank") ?? text.int("loop_gate_rank") ?? 0,
+            loopCoreStart: coreStart,
+            loopCoreEnd: coreEnd,
+            numPasses: passes,
+            gateRank: gateRank,
             isVariableLoop: loop.bool("is_varloop") ?? false,
-            numRoutedExperts: text.int("n_routed_experts") ?? text.int("num_local_experts") ?? 0,
+            numRoutedExperts: try Self.agreed(
+                text, "n_routed_experts", text, "num_local_experts", { $0.int($1) }
+            ) ?? 0,
             numExpertsPerToken: text.int("num_experts_per_tok") ?? 0,
             numSharedExperts: text.int("n_shared_experts") ?? 0,
             moeIntermediateSize: text.int("intermediate_size") ?? text.int("moe_intermediate_size") ?? 0,
@@ -546,6 +589,29 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         if let first = unknown.first {
             throw Inkling2ConfigError.unknownField(first, where_)
         }
+    }
+
+    /// One value under two spellings.
+    ///
+    /// A checkpoint publishes either the family's name or the HF-style alias
+    /// for several fields. Taking the first present spelling silently answered
+    /// one of two stated values when both were there, so two that DISAGREE are
+    /// refused: whichever the decoder picked would be a number the checkpoint
+    /// did not unambiguously state.
+    static func agreed<T: Equatable>(
+        _ first: Inkling2JSON, _ firstKey: String,
+        _ second: Inkling2JSON, _ secondKey: String,
+        _ read: (Inkling2JSON, String) -> T?
+    ) throws -> T? {
+        let a = read(first, firstKey)
+        let b = read(second, secondKey)
+        if let a, let b, a != b {
+            throw Inkling2ConfigError.invalidField(
+                "\(firstKey)/\(secondKey)",
+                "the checkpoint states both \(firstKey)=\(a) and \(secondKey)=\(b); one value is expected"
+            )
+        }
+        return a ?? b
     }
 
     /// Hard invariants: anything failing here means no plan can be built.
@@ -621,6 +687,28 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             throw Inkling2ConfigError.invalidField(
                 "use_value_norm_no_gamma",
                 "false: a learned value-norm gamma is not in this checkpoint's tensor set"
+            )
+        }
+        // Three allow-listed fields the graph has exactly one answer for. They
+        // are decoded because a real checkpoint publishes them, and checked
+        // here because a non-default value would otherwise load clean and be
+        // answered by the fixed rule this decoder happens to implement.
+        guard scoringFunction.lowercased() == "sigmoid" else {
+            throw Inkling2ConfigError.invalidField(
+                "scoring_func",
+                "'\(scoringFunction)' is not the sigmoid router this decoder implements"
+            )
+        }
+        guard useGateBias else {
+            throw Inkling2ConfigError.invalidField(
+                "use_gate_bias",
+                "false: the router always applies its bias tensor in this graph"
+            )
+        }
+        guard attnResNormalizeValues else {
+            throw Inkling2ConfigError.invalidField(
+                "attn_res_normalize_values",
+                "false: the attention-residual read always RMS-normalizes its rows"
             )
         }
         guard numberOfConvStates == 4 else {
@@ -857,6 +945,13 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
                 "vision_config.num_attention_heads", "\(heads) must divide \(hidden)"
             )
         }
+        // The learned position table is square, so the side is both a dimension
+        // and a divisor of the bilinear resample: a zero grid traps there.
+        guard spec.posembGridSize > 0 else {
+            throw Inkling2ConfigError.invalidField(
+                "vision_config.posemb_grid_size", "\(spec.posembGridSize) must be positive"
+            )
+        }
         return spec
     }
 }
@@ -882,7 +977,7 @@ nonisolated public struct Inkling2MTPSpec: Sendable, Equatable {
     public var markovHeadType: String
     public var targetLayerIDs: [Int]
 
-    static func decode(_ json: Inkling2JSON) throws -> Inkling2MTPSpec {
+    static func decode(_ json: Inkling2JSON, textVisits: Int) throws -> Inkling2MTPSpec {
         try Inkling2Config.refuseUnknownKeys(
             in: json,
             allowing: [
@@ -946,6 +1041,24 @@ nonisolated public struct Inkling2MTPSpec: Sendable, Equatable {
             throw Inkling2ConfigError.invalidField(
                 "mtp_config.target_layer_ids",
                 "\(spec.targetLayerIDs.count) entries; the draft captures at three visits plus final hidden state"
+            )
+        }
+        // The ids are POSITIONS and are indexed with: `local_layer_ids` into
+        // the sidecar's own blocks, `target_layer_ids` into the text tower's
+        // VISITS (not its physical layers -- the core repeats, and the published
+        // ids reach past 24 on a 24-layer tower), where `textVisits` itself is
+        // legal because it is the final hidden state after the last visit. An
+        // unchecked id is an out-of-range read the moment the draft runs.
+        if let bad = spec.localLayerIDs.first(where: { $0 < 0 || $0 >= layers }) {
+            throw Inkling2ConfigError.invalidField(
+                "mtp_config.local_layer_ids",
+                "\(bad) is outside 0..<\(layers), the sidecar's own layer count"
+            )
+        }
+        if let bad = spec.targetLayerIDs.first(where: { $0 < 0 || $0 > textVisits }) {
+            throw Inkling2ConfigError.invalidField(
+                "mtp_config.target_layer_ids",
+                "\(bad) is outside 0...\(textVisits) (the tower's visits plus the final state)"
             )
         }
         return spec

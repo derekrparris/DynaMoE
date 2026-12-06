@@ -915,6 +915,10 @@ enum AnthropicAdapter {
         try rejectUnsupportedPrefill(messages)
 
         var split = ServerPromptSplit()
+        // A tool_result names its call by id, and the family templates want the
+        // TOOL'S NAME (Inkling 2's tool message header is the name). The id is
+        // resolved against the tool_use blocks earlier assistant turns sent.
+        var toolNamesByID: [String: String] = [:]
         for message in messages {
             // A picture belongs to the turn it was sent with, and only a user turn
             // has a place to put one. An image inside a tool result is legal on the
@@ -952,7 +956,8 @@ enum AnthropicAdapter {
                 // made the same conversation render differently from the in-app
                 // path and from `/v1/chat/completions`.
                 for result in results {
-                    let label = result.toolUseId ?? "tool"
+                    let label = result.toolUseId.flatMap { toolNamesByID[$0] }
+                        ?? result.toolUseId ?? "tool"
                     split.turns.append(.init(
                         role: .user,
                         text: "Tool result (\(label)):\n\(result.content ?? "(no result)")",
@@ -972,6 +977,9 @@ enum AnthropicAdapter {
                     parts.append(text)
                 }
                 if let uses = message.toolUses, !uses.isEmpty {
+                    for use in uses {
+                        if let id = use.id, !id.isEmpty { toolNamesByID[id] = use.name }
+                    }
                     let rendered = uses.map { use in
                         var obj: [String: String] = ["name": use.name]
                         // Keep the opaque tool_use id: the tool_result turns

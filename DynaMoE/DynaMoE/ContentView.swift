@@ -4380,9 +4380,13 @@ struct ContentView: View {
                 return Self.localAttachmentNotice(for: message)
             }
             var fragment = ""
+            var unreadable = 0
             for ref in refs {
                 guard let data = ImageAttachmentStore.shared.data(for: ref),
-                      let pixels = try? DeepSeekV41ImagePixels.decode(data) else { continue }
+                      let pixels = try? DeepSeekV41ImagePixels.decode(data) else {
+                    unreadable += 1
+                    continue
+                }
                 // The picture goes FIRST inside the turn, the way the reference's
                 // prompts place an image before the question about it.
                 fragment += visionMarkers.imagePlaceholder + "\n"
@@ -4397,8 +4401,17 @@ struct ContentView: View {
             }
             // A decode failure leaves the notice rather than an empty turn: the
             // turn still answers about something, and the user's picture is not
-            // silently claimed to have been seen.
-            return fragment.isEmpty ? Self.localAttachmentNotice(for: message) : fragment
+            // silently claimed to have been seen. A MIXED turn -- one picture
+            // read, one not -- keeps its read markers and still says what was
+            // lost, because dropping the notice because something succeeded is
+            // the silent case again.
+            if fragment.isEmpty { return Self.localAttachmentNotice(for: message) }
+            if unreadable > 0 {
+                return fragment + "\n" + CloudMessageAssembler.omittedImagesNotice(
+                    count: unreadable, reason: "could not be read"
+                )
+            }
+            return fragment
         }
         // Inkling 2 gives a picture its own typed content block, so a picture is
         // attached to the turn rather than spliced into its text, and this is the
@@ -4406,13 +4419,19 @@ struct ContentView: View {
         // pixels produce, which is what the renderer writes and what the engine's
         // placeholder expansion prices, so the three cannot disagree about how
         // many cells the picture became.
-        func inklingImageGrids(for message: ChatMessage) -> [Inkling2ImageGrid] {
-            guard inklingVision, let refs = message.attachments, !refs.isEmpty else { return [] }
+        func inklingImageGrids(for message: ChatMessage) -> (grids: [Inkling2ImageGrid], unreadable: Int) {
+            guard inklingVision, let refs = message.attachments, !refs.isEmpty else {
+                return ([], 0)
+            }
             var grids: [Inkling2ImageGrid] = []
+            var unreadable = 0
             for ref in refs {
                 guard let data = ImageAttachmentStore.shared.data(for: ref),
                       let pixels = try? Inkling2ImagePixels.decode(data),
-                      let cells = try? Inkling2ImagePixels.cells(pixels) else { continue }
+                      let cells = try? Inkling2ImagePixels.cells(pixels) else {
+                    unreadable += 1
+                    continue
+                }
                 grids.append(cells.grid)
                 turnImages.append(
                     TurnImage(
@@ -4423,7 +4442,7 @@ struct ContentView: View {
                     )
                 )
             }
-            return grids
+            return (grids, unreadable)
         }
         if isDeepSeekV41 {
             // The checkpoint's own turn structure, rendered by the same function
@@ -4676,15 +4695,25 @@ struct ContentView: View {
                 let cleanMsg = storedTurnText(msg.content, isAssistant: msg.role == .assistant)
                 let hasTools = (msg.toolCalls != nil && !msg.toolCalls!.isEmpty)
                 let hasReasoning = !(msg.thinkingContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                let grids = msg.role == .user ? inklingImageGrids(for: msg) : []
+                let (grids, unreadablePictures) = msg.role == .user
+                    ? inklingImageGrids(for: msg) : ([], 0)
                 // A picture that did not become a grid -- a decode failure, or a
                 // snapshot whose tower is not installed -- must not vanish from
                 // the turn: the model would then be asked about a picture it was
                 // never sent, and nothing in the prompt would say so. Every
                 // other family appends the notice; this branch has to as well,
                 // because its grids are built before the render rather than by
-                // `attachmentFragment`.
-                let attachmentNotice = grids.isEmpty ? Self.localAttachmentNotice(for: msg) : ""
+                // `attachmentFragment`. A MIXED turn names only the pictures it
+                // lost: "no vision support" would be false when one was read.
+                let attachmentNotice: String
+                if unreadablePictures > 0 {
+                    attachmentNotice = "\n\n" + CloudMessageAssembler.omittedImagesNotice(
+                        count: unreadablePictures, reason: "could not be read"
+                    )
+                } else {
+                    attachmentNotice = grids.isEmpty
+                        ? Self.localAttachmentNotice(for: msg) : ""
+                }
                 guard !cleanMsg.isEmpty || hasReasoning || hasTools
                         || !grids.isEmpty || !attachmentNotice.isEmpty else { continue }
                 if msg.role == .user {

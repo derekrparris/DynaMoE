@@ -201,6 +201,146 @@ final class Inkling2ConfigTests: XCTestCase {
         }
     }
 
+    /// A published `layer_types` and `local_layer_ids` are two statements about
+    /// the same layers: one that disagrees with the other is refused rather than
+    /// silently resolved in the ids' favour. A config carrying only one of them
+    /// is unaffected -- the derived default is not a statement about the model.
+    func testLayerTypesAndLocalIDsMustAgreeWhenBothArePublished() throws {
+        let types = (0..<12).map { ($0 + 1) % 6 == 0 ? "hybrid" : "hybrid_sliding" }
+        let ids = (0..<12).filter { ($0 + 1) % 6 != 0 }
+        func json(_ values: [String]) -> String {
+            "[" + values.map { "\"\($0)\"" }.joined(separator: ",") + "]"
+        }
+        let agree = Self.smallJSON.replacingOccurrences(
+            of: "\"n_layers_per_attn_res_block\": 6,",
+            with: "\"n_layers_per_attn_res_block\": 6,"
+                + " \"local_layer_ids\": [\(ids.map(String.init).joined(separator: ","))],"
+                + " \"layer_types\": \(json(types)),"
+        )
+        XCTAssertNoThrow(try config(agree))
+        var flipped = types
+        flipped[0] = "hybrid"
+        let disagree = agree.replacingOccurrences(
+            of: json(types), with: json(flipped)
+        )
+        XCTAssertThrowsError(try config(disagree)) { error in
+            guard case Inkling2ConfigError.inconsistentLayout(let detail) = error else {
+                return XCTFail("expected a layout refusal, got \(error)")
+            }
+            XCTAssertTrue(detail.contains("layer 0"), detail)
+        }
+    }
+
+    /// Two spellings of one number: agreeing decodes, disagreeing is refused.
+    func testTwoSpellingsOfOneFieldMustAgree() throws {
+        let agreed = Self.smallJSON.replacingOccurrences(
+            of: "\"sliding_window_size\": 8,",
+            with: "\"sliding_window_size\": 8, \"sliding_window\": 8,"
+        )
+        XCTAssertEqual(try config(agreed).slidingWindowSize, 8)
+        let conflicted = Self.smallJSON.replacingOccurrences(
+            of: "\"sliding_window_size\": 8,",
+            with: "\"sliding_window_size\": 8, \"sliding_window\": 9,"
+        )
+        XCTAssertThrowsError(try config(conflicted)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, _) = error else {
+                return XCTFail("expected a named refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "sliding_window_size/sliding_window")
+        }
+        // The loop's spellings live in two different objects, and the pair is
+        // what sizes the schedule.
+        let loopConflict = Self.smallJSON.replacingOccurrences(
+            of: "\"rms_norm_eps\": 1e-06,",
+            with: "\"rms_norm_eps\": 1e-06, \"loop_num_passes\": 2,"
+        )
+        XCTAssertThrowsError(try config(loopConflict)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, _) = error else {
+                return XCTFail("expected a named refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "num_passes/loop_num_passes")
+        }
+    }
+
+    /// The fields this decoder has exactly one answer for are checked, not just
+    /// allow-listed: a checkpoint stating another value would otherwise load
+    /// clean and be answered by the fixed rule.
+    func testAFixedGraphKnobIsRefusedAtANonDefaultValue() throws {
+        let cases: [(key: String, value: String)] = [
+            ("scoring_func", "\"softmax\""),
+            ("use_gate_bias", "false"),
+            ("attn_res_normalize_values", "false")
+        ]
+        for testCase in cases {
+            let json = Self.smallJSON.replacingOccurrences(
+                of: "\"route_scale\": 8.0,",
+                with: "\"route_scale\": 8.0, \"\(testCase.key)\": \(testCase.value),"
+            )
+            XCTAssertThrowsError(try config(json), testCase.key) { error in
+                guard case Inkling2ConfigError.invalidField(let field, _) = error else {
+                    return XCTFail("expected a named refusal for \(testCase.key), got \(error)")
+                }
+                XCTAssertEqual(field, testCase.key)
+            }
+        }
+        let published = Self.smallJSON.replacingOccurrences(
+            of: "\"route_scale\": 8.0,",
+            with: "\"route_scale\": 8.0, \"scoring_func\": \"sigmoid\","
+                + " \"use_gate_bias\": true, \"attn_res_normalize_values\": true,"
+        )
+        XCTAssertNoThrow(try config(published))
+    }
+
+    /// The learned position table is square and the bilinear resample divides
+    /// by its side, so a zero grid traps. It is refused by name at decode.
+    func testAZeroPositionGridIsRefused() throws {
+        let json = Inkling2JSON([
+            "hidden_size": 16, "num_hidden_layers": 1, "num_attention_heads": 2,
+            "posemb_grid_size": 0
+        ])
+        XCTAssertThrowsError(try Inkling2VisionSpec.decode(json, textHiddenSize: 32)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, _) = error else {
+                return XCTFail("expected a named refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "vision_config.posemb_grid_size")
+        }
+    }
+
+    /// The sidecar's ids are indexed with, and `target_layer_ids` counts VISITS
+    /// -- the core repeats -- so `textVisits` itself is legal (the final hidden
+    /// state). An id past either bound is refused at decode.
+    func testSidecarLayerIDsAreRangeChecked() throws {
+        func decode(_ json: String, visits: Int = 4) throws -> Inkling2MTPSpec {
+            let object = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+            )
+            return try Inkling2MTPSpec.decode(Inkling2JSON(object), textVisits: visits)
+        }
+        let base = """
+        {"hidden_size": 32, "num_hidden_layers": 2, "num_attention_heads": 4,
+         "num_key_value_heads": 2, "head_dim": 8, "block_size": 4,
+         "markov_rank": 8, "local_layer_ids": [0, 1],
+         "target_layer_ids": [1, 2, 3, 4]}
+        """
+        XCTAssertNoThrow(try decode(base), "4 is the final state of 4 visits")
+        XCTAssertThrowsError(
+            try decode(base.replacingOccurrences(of: "[0, 1]", with: "[0, 2]"))
+        ) { error in
+            guard case Inkling2ConfigError.invalidField(let field, _) = error else {
+                return XCTFail("expected a named refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "mtp_config.local_layer_ids")
+        }
+        XCTAssertThrowsError(
+            try decode(base.replacingOccurrences(of: "[1, 2, 3, 4]", with: "[1, 2, 3, 5]"))
+        ) { error in
+            guard case Inkling2ConfigError.invalidField(let field, _) = error else {
+                return XCTFail("expected a named refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "mtp_config.target_layer_ids")
+        }
+    }
+
     func testAPaddedUnembeddingMustFitInsideTheVocabulary() throws {
         let json = Self.smallJSON.replacingOccurrences(of: "\"unpadded_vocab_size\": 30", with: "\"unpadded_vocab_size\": 40")
         XCTAssertThrowsError(try config(json)) { error in
@@ -1266,6 +1406,24 @@ final class Inkling2KVStorageTests: XCTestCase {
         _ = try state.append(key: [0, 0, 0, 0], value: [0, 0, 0, 0])
         XCTAssertEqual(state.keys[0], [0, 0, 0, 0])
         XCTAssertEqual(state.values[0], [0, 0, 0, 0])
+    }
+
+    /// Geometric growth stops at the KV budget's row cap, which is what the
+    /// memory plan prices: a context chosen to just fit must not allocate half
+    /// again as much at its last growth.
+    func testAFullVisitNeverGrowsPastItsRowCap() throws {
+        let cap = 20
+        let state = Inkling2VisitState(
+            isFullAttention: true, window: 4,
+            stateWidths: [2, 2, 2, 2], historyDepth: 2,
+            maxRows: cap, storage: .float32, heads: 1
+        )
+        for position in 0..<cap {
+            _ = try state.append(key: [1, 2], value: [3, 4])
+            XCTAssertLessThanOrEqual(state.ringSlots, cap, "position \(position)")
+        }
+        XCTAssertEqual(state.ringSlots, cap, "growth reached the cap and stopped there")
+        XCTAssertEqual(state.rowCount, cap)
     }
 
     /// The sequence's choice reaches every visit, and the default stays FP32.
@@ -3080,6 +3238,73 @@ final class Inkling2PromptTests: XCTestCase {
         )
     }
 
+    /// The template sorts only the TOP level of a call's arguments and writes
+    /// each value with `tojson`, which keeps a nested object's order and a
+    /// float's spelling. Every expected string here is what Python printed for
+    /// the same payload:
+    ///
+    ///     args = json.loads(payload)
+    ///     "{" + ",".join(json.dumps(k) + ":" + json.dumps(v, separators=(",", ":"))
+    ///                    for k, v in sorted(args.items())) + "}"
+    func testACallsArgumentsReRenderAsPythonsJSON() {
+        let cases: [(payload: String, expected: String?)] = [
+            (#"{"name":"read_file","args":{"b": 1, "a": {"z": 3.0, "y": [1, 2.5]}}}"#,
+             #"{"a":{"z":3.0,"y":[1,2.5]},"b":1}"#),
+            (#"{"name":"f","args":{"n": 3.0, "m": 3, "e": 1e10, "tiny": 1.5e-7}}"#,
+             #"{"e":10000000000.0,"m":3,"n":3.0,"tiny":1.5e-07}"#),
+            (#"{"name":"f","args":{"x": 0.1, "y": -0.0, "z": 1e16, "w": 123456789012345678901}}"#,
+             #"{"w":123456789012345678901,"x":0.1,"y":-0.0,"z":1e+16}"#),
+            // `args` is missing, not an object, or not JSON: the caller falls
+            // back to its own re-encode rather than rendering half a call.
+            (#"{"name":"f","args":[1, 2]}"#, nil),
+            (#"{"name":"f","args":{"a": }}"#, nil),
+            (#"{"name":"f"}"#, nil),
+        ]
+        for (payload, expected) in cases {
+            XCTAssertEqual(
+                Inkling2TemplateJSON.callArguments(fromPayload: payload), expected, payload
+            )
+        }
+    }
+
+    /// And the payload travels from a stored turn's own text into the render:
+    /// a nested object keeps its order and `3.0` stays a float.
+    func testAReplayedCallKeepsItsNestedArguments() throws {
+        let markers = Inkling2PromptMarkers.familyDefault
+        let payload = #"{"name":"read_file","args":{"b":1,"a":{"z":3.0,"y":[1,2.5]}}}"#
+        let text = markers.model + "read_file" + markers.contentInvokeToolJSON
+            + payload + markers.endMessage
+        let parts = try XCTUnwrap(prompt.splitRenderedAssistantTurn(text))
+        XCTAssertEqual(parts.calls.first?.rawArguments, payload)
+        XCTAssertEqual(
+            try prompt.render(turn: .assistant(
+                reasoning: nil, content: "", calls: parts.calls
+            )),
+            markers.model + "read_file" + markers.contentInvokeToolJSON
+                + #"{"name":"read_file","args":{"a":{"z":3.0,"y":[1,2.5]},"b":1}}"#
+                + markers.endMessage + markers.contentModelEndSampling
+        )
+    }
+
+    /// The template emits its role marker inside the per-part loop, so a turn
+    /// with two parts carries two markers. A single-part golden cannot see it.
+    func testAMultiPartTurnRepeatsItsRoleMarker() throws {
+        XCTAssertEqual(
+            try prompt.render(turns: [
+                .user([.text("Look:"), .image(Inkling2ImageGrid(cellRows: 1, cellColumns: 2))])
+            ]),
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+                + "<|message_user|><|content_text|>Look:<|end_message|>"
+                + "<|message_user|><|content_image|><|unused_200054|><|end_message|>"
+        )
+        XCTAssertEqual(
+            try prompt.render(turns: [.tool(name: "shell_run", content: [.text("out"), .text("err")])]),
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+                + "<|message_tool|>shell_run<|content_text|>out<|end_message|>"
+                + "<|message_tool|>shell_run<|content_text|>err<|end_message|>"
+        )
+    }
+
     func testACompletedAssistantTurnClosesWithTheEndOfSamplingToken() throws {
         XCTAssertEqual(
             try prompt.render(turns: [
@@ -3157,7 +3382,7 @@ final class Inkling2PromptTests: XCTestCase {
             try prompt.render(turns: [.user([.image(grid), .text("What is this?")])]),
             "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
                 + "<|message_user|><|content_image|><|unused_200054|><|end_message|>"
-                + "<|content_text|>What is this?<|end_message|>"
+                + "<|message_user|><|content_text|>What is this?<|end_message|>"
         )
         XCTAssertThrowsError(try prompt.render(parts: [.image(grid)], role: "assistant")) { error in
             XCTAssertEqual(error as? Inkling2PromptError, .imageNotSupportedHere("assistant"))
@@ -3234,7 +3459,11 @@ final class Inkling2RenderedTurnSplitTests: XCTestCase {
         let parts = try XCTUnwrap(prompt.splitRenderedAssistantTurn(body))
         XCTAssertEqual(parts.reasoning, "thinking")
         XCTAssertEqual(parts.content, "answer")
-        XCTAssertEqual(parts.calls, calls)
+        // The payload text is kept beside the parsed arguments (it is what
+        // renders nested arguments faithfully), so the comparison is on what a
+        // caller means by the call rather than on that internal copy.
+        XCTAssertEqual(parts.calls.map(\.name), calls.map(\.name))
+        XCTAssertEqual(parts.calls.map(\.arguments), calls.map(\.arguments))
         // Re-rendering from the reduction reproduces the body byte for byte.
         let again = try prompt.render(turns: [
             .assistant(reasoning: parts.reasoning, content: parts.content, calls: parts.calls)
@@ -7001,7 +7230,10 @@ final class Inkling2SyntheticForwardTests: XCTestCase {
         // the loop core's later passes after the post-loop layers.
         let visits = actualVisits
         let goldenAttention = try XCTUnwrap(golden["postAttention"] as? [[NSNumber]])
-        for index in 0..<min(visits.count, goldenVisits.count) {
+        // The counts are asserted, not just avoided: a `min` loop compares
+        // whatever both sides happen to have, so an empty dump would pass.
+        XCTAssertEqual(visits.count, goldenVisits.count, "the visit count is the plan's")
+        for index in 0..<visits.count {
             let error = rel(visits[index], goldenVisits[index])
             if error > 2e-2 {
                 XCTFail("visit \(index) is \(error) relative from the reference")
@@ -7009,7 +7241,7 @@ final class Inkling2SyntheticForwardTests: XCTestCase {
             }
         }
         XCTAssertEqual(postAttention.count, goldenAttention.count)
-        for index in 0..<min(postAttention.count, goldenAttention.count) {
+        for index in 0..<postAttention.count {
             let error = rel(postAttention[index], goldenAttention[index])
             if error > 2e-2 {
                 XCTFail("visit \(index) post-attention is \(error) relative from the reference")
@@ -8529,7 +8761,13 @@ final class Inkling2CheckpointIdentityTests: XCTestCase {
         XCTAssertNotEqual(form(1), form("1"))
         XCTAssertNotEqual(form(true), form(1))
         XCTAssertNotEqual(form(0.5 as Float), form(0.25 as Float))
-        XCTAssertEqual(form(12), form(12))
+        // Not `form(12) == form(12)`, which a pure function cannot fail: the
+        // property that matters is that a dictionary's per-process iteration
+        // order never reaches the digest, or one checkpoint hashes two ways.
+        XCTAssertEqual(
+            form(["a": 1, "b": 2]), form(["b": 2, "a": 1]),
+            "dictionary order must not leak into the canonical form"
+        )
         XCTAssertTrue(form(["a", "b"]).contains("s'a'"), form(["a", "b"]))
         XCTAssertNotEqual(form(["a", "b"]), form(["b", "a"]), "array order is the plan's order")
     }
