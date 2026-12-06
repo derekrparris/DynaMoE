@@ -866,4 +866,60 @@ public enum ChatPromptFormatter {
         if modelConfig?.isSparkModel == true { return sparkEndOfSentence }
         return assistantTurnCloseTag(modelConfig: modelConfig, promptDialect: promptDialect) ?? ""
     }
+
+    /// Where a harness-authored instruction lands relative to the turn before it.
+    public enum HarnessInstructionPosition: Sendable {
+        /// After a SEALED assistant turn, with no assistant prefix: the family's
+        /// next message is the model's own to open. A synthesis directive is this
+        /// one -- it asks for prose, not for a resumed turn.
+        case afterSealedTurn
+        /// Also after a sealed turn, but the instruction asks the model to
+        /// CONTINUE the turn that just ended (re-emit a cut-off call, or take an
+        /// action), so the ChatML families get `<|im_start|>assistant` written
+        /// for them.
+        case insideAssistantTurn
+    }
+
+    /// A harness-authored instruction appended to a sealed turn, in the family's
+    /// OWN frame: the three synthesis directives, the truncated-call nudge and
+    /// the action-continuation nudge all append this.
+    ///
+    /// It exists because those five sites hand-wrote ChatML. For every family
+    /// that is not Inkling 2, ChatML is what its template speaks, so this is the
+    /// same bytes under one name. For Inkling 2 it is neither: its markers are
+    /// `<|message_system|>` and `<|content_text|>`, and `<|im_start|>` is not one
+    /// of the checkpoint's added tokens at all -- so a family-agnostic frame was
+    /// splicing foreign text into a PINNED prompt prefix, and the `\n\n` the
+    /// other families want is whitespace this template never writes.
+    ///
+    /// The suffix carries its own SEPARATOR, because "how a family glues a
+    /// message onto the previous one" is exactly the family knowledge this
+    /// function owns: two newlines before a `<system>` frame, one before a
+    /// ChatML role marker, and NONE at all between this template's messages.
+    public static func harnessInstructionSuffix(
+        _ text: String,
+        modelConfig: ModelConfig?,
+        in position: HarnessInstructionPosition,
+        thinkingEnabled: Bool = false
+    ) -> String {
+        if modelConfig?.isInkling2Model == true {
+            // The checkpoint's template gives every message its own role marker
+            // and closes it with `<|end_message|>`, writes no whitespace between
+            // messages, and has NO assistant prefix: generation starts after the
+            // last message's end marker, so this system turn IS the whole suffix.
+            let markers = Inkling2PromptMarkers.familyDefault
+            return markers.system + markers.contentText + text + markers.endMessage
+        }
+        switch position {
+        case .afterSealedTurn:
+            return "\n\n<system>\n" + text + "\n</system>"
+        case .insideAssistantTurn:
+            return "\n<|im_start|>system\n" + text + "\n<|im_end|>\n<|im_start|>assistant\n"
+                // Built, never typed: this repository's own tooling strips tag-like
+                // text, and a reasoning opener typed literally has already arrived as
+                // the word "thinking". This is the same constant the send path uses for
+                // the turn's reasoning suffix, so the two cannot differ.
+                + (thinkingEnabled ? TurnTextSplitter.canonicalReasoningOpenTag + "\n" : "")
+        }
+    }
 }

@@ -105,6 +105,26 @@ nonisolated public enum Inkling2Element {
         }
     }
 
+    /// A STORED scale byte, which is a different question from decoding a value.
+    ///
+    /// The format's own meaning of an E8M0 byte 0 is `2^-127`, and `decode` above
+    /// answers that -- correctly, because that is what the format says. A STORE
+    /// writes byte 0 for a block whose scale came out at or below the exponent
+    /// floor (`Inkling2ProjectionQuantization.scaleByte` answers 0 there) and for
+    /// an all-zero block, and BOTH device GEMV families read a scale byte as
+    /// `as_type<float>(byte << 23)`, which is +0.0 at byte 0.
+    ///
+    /// So a host reader that used the format's meaning disagreed with the kernel
+    /// on exactly those blocks: real numbers on the host, an all-zero projection
+    /// on the device. The dense projection store got this rule in slice 113 and
+    /// the packed expert matrix kept using `decode` until the eighth review --
+    /// the same defect, in a second place, which is why the rule lives here now
+    /// with both callers on it.
+    public static func decodeScale(_ byte: UInt8, as format: Inkling2ElementFormat) -> Float {
+        if format == .e8m0, byte == 0 { return 0 }
+        return decode(byte, as: format)
+    }
+
     /// One E2M1 nibble. 0x0/0x8 are +0/-0; there is no inf or NaN.
     public static func decodeE2M1(_ nibble: UInt8) -> Float {
         let code = nibble & 0xF

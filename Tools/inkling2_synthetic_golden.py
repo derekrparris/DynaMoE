@@ -9,6 +9,17 @@ Runs the PINNED Transformers implementation over the fixture that
   * the post-attention convolution of each visit,
   * the final logits.
 
+It does NOT record the block stack's final read (`attnResOutputQuery`). That
+vector is captured by the PUBLISHED-checkpoint producer, `inkling2_goldens.py`,
+and compared by `Inkling2HostForwardTests`, which requires it. This dump never
+carried a `finalRead` key at all, while the fixture's Swift case guarded a
+comparison on one -- so that branch could never run on any machine. The fixture case now asserts
+only what this dump can support (that the host emitted a final read, at the
+model's width), and the reference comparison stays where a reference exists.
+
+`visitLayers` was emitted and read by nothing -- the visit list IS call order --
+so it is gone rather than maintained for a reader that does not exist.
+
 The per-visit captures come from forward hooks on the layer modules, so they are
 the reference's own arithmetic rather than a second written model.
 
@@ -44,7 +55,6 @@ with torch.no_grad():
 payload = {
     "ids": ids,
     "visits": [entry["output"] for entry in visits],
-    "visitLayers": [entry["physicalLayer"] for entry in visits],
     "postAttention": [entry["output"] for entry in post_attention],
     "logits": out.logits[0, -1].float().tolist(),
 }

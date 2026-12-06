@@ -83,14 +83,23 @@ import sys
 from collections import Counter
 
 def _resolve_snapshot(pinned):
-    """The pinned directory, or the one snapshot this repository actually has.
+    """The pinned directory, or a REFUSAL when only a different revision is here.
 
     A pin names a DIRECTORY, and a directory only exists once that revision has
     been downloaded -- which is how a pin to an unpublished revision turned every
     checkpoint-gated case into a silent skip (slice 82). The pin is still the
     first choice, because a machine with both revisions present should measure
-    the validated one; the fallback exists so a machine whose hub carried only a
-    later hash runs the tool instead of failing on a path.
+    the validated one.
+
+    It used to fall back to "the one snapshot here" with a `note:` line. That is
+    the substitution the sibling producer, `inkling2_logits_ref.py`, stopped
+    making in slice 115, and the reason applies here at least as strongly: this
+    tool's dumps are what the `blockResidual`, `middleCycle`, `relativeBias`,
+    `toolDialect` and `vision` gates read, and NOTHING in a dump says which
+    revision produced it beyond `provenance.snapshot` -- which a substitution
+    fills with the other directory's name, i.e. with a claim that the numbers came
+    from a checkpoint they did not. So it refuses unless the operator says
+    otherwise, and says what it is running against when they do.
     """
     if os.path.isdir(pinned):
         return pinned
@@ -101,7 +110,23 @@ def _resolve_snapshot(pinned):
             if os.path.isdir(os.path.join(root, name))
         )
         if len(candidates) == 1:
-            print(f"note: {pinned} is absent; using the one snapshot here, {candidates[0]}")
+            if os.environ.get("INKLING_ALLOW_OTHER_SNAPSHOT") != "1":
+                raise SystemExit(
+                    f"ERROR: {pinned} is absent, and the only snapshot here is\n"
+                    f"       {candidates[0]}\n"
+                    "       which is NOT the pinned revision. A reference dump taken "
+                    "from it is not the\n"
+                    "       validated checkpoint's numbers, and nothing in the dump "
+                    "says so.\n"
+                    "       Download the pinned revision, or set "
+                    "INKLING_ALLOW_OTHER_SNAPSHOT=1 to\n"
+                    "       run against this one and label the result as "
+                    "unvalidated."
+                )
+            print(
+                f"WARNING: {pinned} is absent; running against {candidates[0]}, which is "
+                "NOT the validated pin -- label any dump from this run as such."
+            )
             return candidates[0]
     return pinned
 
@@ -945,6 +970,16 @@ def run_reference(argv):
         print(f"wrote {args.bias_out}: {len(capture.bias)} bias row(s)")
     else:
         print(f"no bias capture, so {args.bias_out} was not written")
+        # ... and the PREVIOUS run's file is removed. It is another run's numbers
+        # under the name this run's gate reads, so leaving it made a MISSING
+        # capture fail as a numeric mismatch (`XCTUnwrap` succeeded on the stale
+        # file and the comparison then disagreed) -- the failure pointing at the
+        # arithmetic when the capture was the problem.
+        try:
+            os.remove(args.bias_out)
+            print(f"removed the stale {args.bias_out} from an earlier run")
+        except OSError:
+            pass
     return 1 if problems and not args.diagnostics_only else 0
 
 

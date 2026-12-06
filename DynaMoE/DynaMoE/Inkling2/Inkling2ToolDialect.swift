@@ -68,6 +68,44 @@ nonisolated public enum Inkling2ToolDialect {
         """
     }
 
+    // MARK: - What the harness says when a turn owes the model a call
+
+    /// The sentence a truncated-call recovery turn carries for this family.
+    ///
+    /// Every other family's version names ChatML's own tags (`<tool_call>`,
+    /// `<function=name>`, `<parameter=…>`). Those are not this vocabulary's
+    /// tokens, so that nudge was teaching a dialect the model cannot emit --
+    /// while the same turn also framed itself in `<|im_start|>`. Both spellings
+    /// come from the markers here.
+    public static func truncatedCallInstruction(
+        markers: Inkling2PromptMarkers = .familyDefault
+    ) -> String {
+        let model = markers.model
+        let invoke = markers.contentInvokeToolJSON
+        let end = markers.endMessage
+        return "Your previous tool call was cut off before it could be parsed. Re-emit the "
+            + "ENTIRE call now, complete and correctly formatted: one model message carrying "
+            + "the tool's exact name, then \(invoke) and a JSON object holding `name` and "
+            + "`args`, then \(end). Do not echo the schema template itself."
+    }
+
+    /// The sentence the recovered-action nudge carries for this family: one
+    /// complete call block in its own shape, spelled with the markers so the
+    /// example is a call the tokenizer can actually produce.
+    public static func actionContinuationInstruction(
+        markers: Inkling2PromptMarkers = .familyDefault
+    ) -> String {
+        let example = markers.model + "file_read" + markers.contentInvokeToolJSON
+            + Inkling2TemplateJSON.compact(.object([
+                "name": .string("file_read"),
+                "args": .object(["path": .string("/Users/example.txt")])
+            ]))
+            + markers.endMessage
+        return "If you intended to take an action, execute it now by emitting one complete "
+            + "call block like \(example). Do not echo the schema template itself. Otherwise, "
+            + "just reply to the user and end your turn."
+    }
+
     // MARK: - Parsing what the model writes
 
     /// One call block: `<|message_model|>NAME<|content_invoke_tool_json|>JSON<|end_message|>`.

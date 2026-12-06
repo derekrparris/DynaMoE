@@ -147,7 +147,16 @@ extension Inkling2CPUForward: Inkling2PositionForward {
     /// later.
     public var positionLimit: Int { options.maxPositions ?? config.maxPositionEmbeddings }
 
-    public var storedPositions: Int { states.first?.committedPositions ?? 0 }
+    /// What the sequence provably holds: the MINIMUM over its visits.
+    ///
+    /// It used to report the FIRST visit's count. The two agree today -- the read
+    /// path is preceded by an `isConsistent` guard, and a visit that ran ahead of
+    /// the others is absorbed before a turn reads them -- but the contract is the
+    /// sequence's, not one visit's, and a turn that trusted the first visit while
+    /// the others lagged would pin a prefix the cache cannot answer for. The
+    /// sequence already answers this question (`committedPositions` is a `min()`),
+    /// so this asks it instead of re-deriving it.
+    public var storedPositions: Int { sequence.committedPositions }
 
     /// What the cache provably holds: the sequence's own token history against
     /// the prompt, capped by the proposal and by the committed positions. A

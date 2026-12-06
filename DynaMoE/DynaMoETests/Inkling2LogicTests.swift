@@ -785,6 +785,53 @@ final class Inkling2ProjectionQuantizationTests: XCTestCase {
             Inkling2Element.decode(0, as: .e8m0) * 2, Inkling2Element.decode(1, as: .e8m0)
         )
     }
+
+    /// And the PACKED EXPERT MATRIX reads that byte the same way.
+    ///
+    /// It did not: `Inkling2PackedExpertMatrix.value` went through
+    /// `Inkling2Element.decode(_, .e8m0)`, so a block whose stored scale byte is
+    /// 0 came out as `code x 2^-127` on the host and as an all-zero block on the
+    /// device (both GEMV families decode the byte as `as_type<float>(byte << 23)`,
+    /// i.e. +0.0). The dense projection store got the zero rule in slice 113 and
+    /// this reader kept the format's meaning until the eighth review.
+    ///
+    /// The fixture is the smallest one that can see it: one MXFP8 row, two
+    /// 32-wide blocks, a value of exactly 1.0 in every column, and scale bytes
+    /// `[0, 127]`. Only the first block can answer differently between the two
+    /// readings, so the second is the control.
+    func testAPackedExpertMatrixReadsAZeroScaleByteAsZero() {
+        let one: UInt8 = 0x38   // E4M3 1.0
+        let matrix = Inkling2PackedExpertMatrix(
+            layout: .mxfp8,
+            weight: [UInt8](repeating: one, count: 64),
+            weightRowStride: 64,
+            scales: [0, 127],
+            scaleRowStride: 2,
+            rows: 1,
+            logicalColumns: 64
+        )
+        XCTAssertEqual(matrix.value(row: 0, column: 0), 0, "byte 0 is a zero scale")
+        XCTAssertEqual(matrix.value(row: 0, column: 31), 0, "the whole block is zeros")
+        XCTAssertEqual(matrix.value(row: 0, column: 32), 1, "byte 127 is 2^0")
+        XCTAssertEqual(matrix.value(row: 0, column: 63), 1)
+        // The rule is the STORE's, not a changed format: the decoder still answers
+        // what the format means, which is what an MXFP8 checkpoint's scales are
+        // read with.
+        XCTAssertEqual(
+            Inkling2Element.decode(0, as: .e8m0),
+            Float(sign: .plus, exponent: -127, significand: 1),
+            "the FORMAT means 2^-127 by byte 0, which is why the store needs its own rule"
+        )
+        XCTAssertEqual(Inkling2Element.decodeScale(128, as: .e8m0), 2)
+        // A nonzero byte keeps the format's meaning through the same function.
+        XCTAssertEqual(
+            Inkling2Element.decodeScale(200, as: .e8m0),
+            Inkling2Element.decode(200, as: .e8m0)
+        )
+        // ... and an NVFP4 matrix, whose scales are E4M3, is untouched by the rule.
+        XCTAssertEqual(Inkling2Element.decodeScale(0, as: .e4m3), 0)
+        XCTAssertEqual(Inkling2Element.decodeScale(0x38, as: .e4m3), 1)
+    }
 }
 
 final class Inkling2KVStorageTests: XCTestCase {
@@ -856,6 +903,68 @@ final class Inkling2KVStorageTests: XCTestCase {
             stateWidths: [width, width, width, width], historyDepth: 2,
             storage: storage, heads: heads
         )
+    }
+
+    /// A TAIL cut on a wrapped ring keeps the window its retained rows are in.
+    ///
+    /// The eighth review read `truncateRing`'s `windowStart = committed - ringCount`
+    /// as wrong for a wrapped ring, on the theory that the retained rows are the
+    /// newest `ringCount` positions while the window it re-derives is something
+    /// else. It is not: a ring holds exactly `min(committed, window)` rows, so
+    /// `committed - rowCount` IS the first position it holds, before the cut and
+    /// after it -- cutting the TAIL cannot move the start. This case is the
+    /// witness, because every caller is `ringCutIsExact`-gated and a wrapped cut
+    /// therefore cannot reach production: it drives `rollback(to:)` directly, which
+    /// is the one entry point that documents it may be inexact.
+    ///
+    /// Each position's row is its own 4-bit code, so a retained row SAYS which
+    /// position it is (INT8 storage keeps the sign: ±1 -> ±127).
+    func testATailCutOnAWrappedRingKeepsTheWindowItsRowsAreIn() throws {
+        func key(_ position: Int) -> [Float] {
+            (0..<4).map { bit in (position >> bit) & 1 == 1 ? 1 : -1 }
+        }
+        func position(ofRow row: Int, in state: Inkling2VisitState) throws -> Int {
+            let stored = try XCTUnwrap(state.quantizedKey(row), "no stored row \(row)")
+            var value = 0
+            for (bit, byte) in stored.stored.enumerated() where byte > 0 { value |= (1 << bit) }
+            return value
+        }
+        let ring = visit(storage: .int8, window: 4, full: false, width: 4)
+        for position in 0..<9 { _ = try ring.append(key: key(position), value: key(position)) }
+        XCTAssertEqual(ring.committedPositions, 9)
+        XCTAssertEqual(ring.rowCount, 4, "a ring holds its window")
+        XCTAssertEqual(ring.windowStart, 5, "the rows before the cut are 5...8")
+        for row in 0..<4 {
+            XCTAssertEqual(try position(ofRow: row, in: ring), ring.windowStart + row)
+        }
+
+        // The cut the callers refuse, and what it does to the window.
+        XCTAssertFalse(ring.ringCutIsExact(to: 8), "a wrapped ring cannot be cut back exactly")
+        XCTAssertEqual(ring.rollback(to: 8), 1)
+        XCTAssertEqual(ring.committedPositions, 8)
+        XCTAssertEqual(ring.rowCount, 3, "the newest three rows survive")
+        XCTAssertEqual(ring.windowStart, 5, "cutting the tail does not move the window")
+        for row in 0..<3 {
+            XCTAssertEqual(
+                try position(ofRow: row, in: ring), ring.windowStart + row,
+                "row \(row) must be position \(ring.windowStart + row), i.e. the row the window names"
+            )
+        }
+
+        // Which is NOT the state a fresh run to 8 holds (its window is 4...7),
+        // and that difference is the whole reason `ringCutIsExact` says no.
+        let fresh = visit(storage: .int8, window: 4, full: false, width: 4)
+        for position in 0..<8 { _ = try fresh.append(key: key(position), value: key(position)) }
+        XCTAssertEqual(fresh.windowStart, 4)
+        XCTAssertEqual(try position(ofRow: 0, in: fresh), 4)
+        XCTAssertEqual(try position(ofRow: 3, in: fresh), 7)
+
+        // The GATED path, which is what production reaches: a reset, not a cut.
+        let gated = visit(storage: .int8, window: 4, full: false, width: 4)
+        for position in 0..<9 { _ = try gated.append(key: key(position), value: key(position)) }
+        gated.cancelRingReservation(to: 8)
+        XCTAssertEqual(gated.committedPositions, 0, "an inexact cut is a reset")
+        XCTAssertEqual(gated.rowCount, 0)
     }
 
     /// The scale is the row's largest magnitude over 127, floored at 1e-7/127.
@@ -4940,11 +5049,23 @@ final class Inkling2IdentityTests: XCTestCase {
         XCTAssertTrue(Inkling2Conformance.expertLayout.isVerified)
         XCTAssertTrue(Inkling2Conformance.softcappedSwiGLU.isVerified)
         XCTAssertTrue(Inkling2Conformance.loopSchedule.isVerified)
-        // ...and the three matched against a DUMP beside the snapshot say so,
-        // rather than claiming a comparison a clean checkout re-runs.
+        // The tool half of the prompt template and the vision tower had no gate
+        // at all: both shipped and both are golden-tested, so the ledger's
+        // promise ("every rule matched against the reference carries a gate")
+        // was false for the contract an agent turn and an image depend on.
+        XCTAssertTrue(Inkling2Conformance.toolDialect.isVerified)
+        XCTAssertTrue(Inkling2Conformance.vision.isVerified)
+        // ...and the gates matched against a DUMP beside the snapshot say so,
+        // rather than claiming a comparison a clean checkout re-runs. The set is
+        // EXACT: a new dump-backed gate is a new entry here, which is what keeps
+        // this count from drifting silently.
         XCTAssertEqual(
             Set(Inkling2Conformance.localDumpSummary),
-            ["blockResidual", "middleCycle", "relativeBias"]
+            ["blockResidual", "middleCycle", "relativeBias", "toolDialect", "vision"]
+        )
+        XCTAssertEqual(
+            Inkling2Conformance.all.count, 13,
+            "a gate that is neither in `all` nor here is invisible to the summary"
         )
     }
 
@@ -6172,7 +6293,9 @@ final class Inkling2HostForwardTests: XCTestCase {
         )
 
         // The relative-position bias, head by head-0 row, against the
-        // reference's OWN captured bias (`/tmp/dump_bias.py`, written in FP32).
+        // reference's OWN captured bias (`Tools/inkling2_goldens.py`, written in
+        // FP32). The producer moved into this repo in slice 84; the comment kept
+        // naming the `/tmp/dump_bias.py` that came before it.
         // It is the one intermediate both sides can name exactly, and it is
         // what the `relativeBias` gate is closed on: the bank mix, the distance
         // gather and the out-of-extent zeroing all show up in this vector, and
@@ -7490,20 +7613,33 @@ final class Inkling2SyntheticForwardTests: XCTestCase {
                 return
             }
         }
-        // The final read over the whole stack: the reference's own
-        // `attnResOutputQuery` output. Its length is the stack's length plus
-        // one, so this is also the check that the stack has the right NUMBER of
-        // entries (a boundary layer appended twice in the wrong place still
-        // changes this vector's values, but a missed append changes its sum).
-        if let goldenFinalRead = golden["finalRead"] as? [NSNumber] {
-            let mineFinalRead = try XCTUnwrap(
-                lastPositionInternals["0.finalRead"],
-                "the final read was not captured"
-            )
-            let finalReadError = rel(mineFinalRead, goldenFinalRead)
-            print("🔎 [inkling2 fixture] final read: \(finalReadError) relative")
-            XCTAssertLessThanOrEqual(finalReadError, 2e-2, "the final block read over the stack")
-        }
+        // The final read over the whole stack -- as a LIVE check, because the
+        // reference comparison this used to guard could never run.
+        //
+        // It read `golden["finalRead"]`, and this fixture's producer
+        // (`Tools/inkling2_synthetic_golden.py`) never wrote that key: the branch,
+        // its comment and its assertion were dead, which is the shape this
+        // repository treats as a defect rather than as harmless. The README of the
+        // dump says the synthetic fixture records each visit's output, each visit's
+        // post-attention convolution and the final logits, and nothing else, so the
+        // honest repair is to stop pretending to compare this vector here.
+        //
+        // The REFERENCE comparison does exist, against the published checkpoint:
+        // `Inkling2HostForwardTests` REQUIRES a `finalRead` from
+        // `/tmp/inkling2_host_goldens.json` and compares it at 5e-2. What is
+        // asserted here is the half this fixture can see -- that the host emitted
+        // one at all, at the model's width, finite -- because a graph that stopped
+        // emitting it would leave that published gate skipping and nothing else
+        // would notice.
+        let mineFinalRead = try XCTUnwrap(
+            lastPositionInternals["0.finalRead"],
+            "the final read was not captured"
+        )
+        XCTAssertEqual(
+            mineFinalRead.count, config.hiddenSize,
+            "the final read is ONE vector at the model's width, not one entry per stack row"
+        )
+        XCTAssertTrue(mineFinalRead.allSatisfy { $0.isFinite }, "the final read is finite")
         let expected = try XCTUnwrap(golden["logits"] as? [NSNumber])
         let worst = rel(logits, expected)
         XCTAssertLessThanOrEqual(worst, 2e-2, "final logits")
@@ -9294,5 +9430,175 @@ extension Inkling2CheckpointIdentityTests {
         }
         XCTAssertEqual(reasons.count, 1, "\(reasons)")
         XCTAssertTrue(reasons[0].contains("tokenizer.json"), reasons[0])
+    }
+}
+
+/// What the harness APPENDS to a sealed turn, per family, and whether the
+/// truncated-call recovery can see this family's calls at all.
+///
+/// Two defects met here. The five sites that append a harness instruction (three
+/// synthesis directives, the truncated-call nudge, the action-continuation nudge)
+/// hand-wrote ChatML, so an Inkling 2 turn spliced `<|im_start|>` -- not one of its
+/// added tokens -- into a PINNED prompt, and asked for `<tool_call>`/
+/// `<function=name>`, a dialect its vocabulary does not contain. And
+/// `hasToolCallMarkup` did not know the family's invoke marker, so a call cut off
+/// inside its payload matched nothing and the recovery branch was unreachable:
+/// the model attempted an action and the run ended as prose.
+final class Inkling2HarnessInstructionTests: XCTestCase {
+
+    private var inklingConfig: ModelConfig? {
+        get throws {
+            try JSONDecoder().decode(
+                ModelConfig.self, from: Data(#"{"model_type":"inkling2_loop"}"#.utf8)
+            )
+        }
+    }
+
+    private var chatMLMarkers: (systemOpen: String, systemClose: String, assistantOpen: String) {
+        ("<" + "system>", "<" + "/system>", "<|im_start|>assistant\n")
+    }
+
+    /// The ChatML families keep the FRAME they had: the separator, the system
+    /// wrapper, and the assistant opener (which is what makes an action
+    /// continuation the same turn). Those bytes were written by hand at five
+    /// sites, so this is the assertion that the shared suffix did not move them.
+    ///
+    /// The two public builders are compared against the same suffix rather than
+    /// against a copy of their sentences: the point is that a builder and a site
+    /// cannot frame one instruction two ways, and both take their sentence from
+    /// the one function that owns it.
+    func testTheChatMLFamiliesKeepTheBytesTheyHad() throws {
+        let markers = chatMLMarkers
+        let synthesis = ChatPromptFormatter.harnessInstructionSuffix(
+            "answer now", modelConfig: nil, in: .afterSealedTurn
+        )
+        XCTAssertEqual(
+            synthesis,
+            "\n\n" + markers.systemOpen + "\nanswer now\n" + markers.systemClose
+        )
+        let nudge = ChatPromptFormatter.harnessInstructionSuffix(
+            "re-emit it", modelConfig: nil, in: .insideAssistantTurn
+        )
+        XCTAssertEqual(
+            nudge,
+            "\n<|im_start|>system\nre-emit it\n<|im_end|>\n" + markers.assistantOpen
+        )
+        let reasoningOpen = TurnTextSplitter.canonicalReasoningOpenTag + "\n"
+        XCTAssertEqual(reasoningOpen, ChatPromptFormatter.openReasoningSuffix)
+        let thinking = ChatPromptFormatter.harnessInstructionSuffix(
+            "re-emit it", modelConfig: nil, in: .insideAssistantTurn, thinkingEnabled: true
+        )
+        XCTAssertEqual(thinking, nudge + reasoningOpen)
+
+        // The two public builders ARE this frame, so their callers cannot drift
+        // from the sites that use the suffix directly.
+        let harness = AgentHarness.shared
+        XCTAssertEqual(
+            harness.formatTruncatedToolCallTurn(),
+            ChatPromptFormatter.harnessInstructionSuffix(
+                AgentHarness.truncatedToolCallInstruction(modelConfig: nil),
+                modelConfig: nil,
+                in: .insideAssistantTurn
+            )
+        )
+        XCTAssertEqual(
+            harness.formatActionContinuationTurn(),
+            ChatPromptFormatter.harnessInstructionSuffix(
+                AgentHarness.actionContinuationInstruction(modelConfig: nil),
+                modelConfig: nil,
+                in: .insideAssistantTurn
+            )
+        )
+    }
+
+    /// Inkling 2 gets ONE system message in its own markers: no ChatML, no
+    /// `<system>` tag, and no assistant prefix (this template has none).
+    func testInklingGetsItsOwnSystemFrameAndNoAssistantPrefix() throws {
+        let config = try inklingConfig
+        let markers = Inkling2PromptMarkers.familyDefault
+        for position in [
+            ChatPromptFormatter.HarnessInstructionPosition.afterSealedTurn,
+            ChatPromptFormatter.HarnessInstructionPosition.insideAssistantTurn
+        ] {
+            let suffix = ChatPromptFormatter.harnessInstructionSuffix(
+                "answer now", modelConfig: config, in: position, thinkingEnabled: true
+            )
+            XCTAssertEqual(
+                suffix, markers.system + markers.contentText + "answer now" + markers.endMessage
+            )
+            XCTAssertFalse(suffix.contains("<|im_start|>"), "ChatML is not this vocabulary")
+            XCTAssertFalse(suffix.contains("<|im_end|>"), "ChatML is not this vocabulary")
+            XCTAssertFalse(suffix.contains(chatMLMarkers.systemOpen), "not a bare system tag")
+            XCTAssertFalse(
+                suffix.contains(markers.model),
+                "the template writes no assistant prefix: the model opens its own message"
+            )
+            XCTAssertFalse(suffix.hasPrefix("\n"), "this template writes no whitespace between messages")
+        }
+    }
+
+    /// The instruction TEXT is the family's dialect too: naming ChatML's tags at
+    /// an Inkling turn asks for bytes the model cannot emit.
+    func testTheRecoverySentencesTeachThisFamilysDialect() throws {
+        let config = try inklingConfig
+        let markers = Inkling2PromptMarkers.familyDefault
+        for sentence in [
+            AgentHarness.truncatedToolCallInstruction(modelConfig: config),
+            AgentHarness.actionContinuationInstruction(modelConfig: config)
+        ] {
+            XCTAssertTrue(sentence.contains(markers.contentInvokeToolJSON), sentence)
+            XCTAssertFalse(sentence.contains("<tool_call>"), "not this dialect: \(sentence)")
+            XCTAssertFalse(sentence.contains("<function="), "not this dialect: \(sentence)")
+        }
+        // The action nudge spells a complete call, and it is one the parser reads
+        // back: an example the dialect cannot parse is an example that teaches the
+        // wrong shape.
+        let action = AgentHarness.actionContinuationInstruction(modelConfig: config)
+        let example = try XCTUnwrap(
+            action.range(of: markers.model).map { action[$0.lowerBound...] }
+        )
+        let parsed = Inkling2ToolDialect.callBlocks(in: String(example), markers: markers)
+        XCTAssertEqual(parsed.count, 1, "the example is one call block: \(action)")
+        XCTAssertEqual(parsed.first?.name, "file_read")
+        XCTAssertEqual((parsed.first?.arguments["path"] as? String), "/Users/example.txt")
+        // ... and the generic families keep the sentence they always had.
+        let generic = AgentHarness.truncatedToolCallInstruction(modelConfig: nil)
+        XCTAssertTrue(generic.contains("<tool_call>"), generic)
+    }
+
+    /// A call cut off INSIDE its payload is prose to the parser and a call attempt
+    /// to the harness, and the recovery branch only ever asked the second.
+    func testATruncatedCallIsProseToTheParserAndMarkupToTheHarness() {
+        let markers = Inkling2PromptMarkers.familyDefault
+        let whole = markers.model + "file_read" + markers.contentInvokeToolJSON
+            + #"{"name":"file_read","args":{"path":"/tmp/a.txt"}}"# + markers.endMessage
+        let truncated = markers.model + "file_read" + markers.contentInvokeToolJSON
+            + #"{"name":"file_read","args":{"pa"#
+        let harness = AgentHarness.shared
+
+        XCTAssertEqual(Inkling2ToolDialect.callBlocks(in: whole, markers: markers).count, 1)
+        XCTAssertTrue(Inkling2ToolDialect.shouldFreeze(whole, markers: markers))
+        XCTAssertTrue(harness.hasToolCallMarkup(in: whole))
+
+        XCTAssertTrue(
+            Inkling2ToolDialect.callBlocks(in: truncated, markers: markers).isEmpty,
+            "an incomplete payload is not a call"
+        )
+        XCTAssertFalse(Inkling2ToolDialect.shouldFreeze(truncated, markers: markers))
+        XCTAssertEqual(
+            Inkling2ToolDialect.canonicalized(truncated, markers: markers), truncated,
+            "the parser leaves it as prose, which is why the recovery branch exists"
+        )
+        XCTAssertTrue(
+            harness.hasToolCallMarkup(in: truncated),
+            "and this is the predicate that puts a recovery turn after it"
+        )
+        // A control: the role marker alone is prose, so the marker that fires is
+        // the INVOKE one, not every turn this family writes.
+        XCTAssertFalse(
+            harness.hasToolCallMarkup(
+                in: markers.model + markers.contentText + "no call here" + markers.endMessage
+            )
+        )
     }
 }

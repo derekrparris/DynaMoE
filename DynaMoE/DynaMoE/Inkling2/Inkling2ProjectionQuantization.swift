@@ -70,7 +70,9 @@ nonisolated public enum Inkling2ProjectionQuantization {
     /// real numbers on the host and as an all-zero projection on the device.
     /// The difference is a whole block, not a rounding step.
     public static func scale(for byte: UInt8) -> Float {
-        byte == 0 ? 0 : Inkling2Element.decode(byte, as: .e8m0)
+        // One copy of the rule, on `Inkling2Element`, so the dense store and the
+        // packed expert matrix cannot answer a stored scale byte two ways.
+        Inkling2Element.decodeScale(byte, as: .e8m0)
     }
 
     /// A matrix quantized block by block.

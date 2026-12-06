@@ -1199,9 +1199,20 @@ def selftest():
         except OSError:
             pass
 
+    # The EXIT CODE is part of the contract. A run that admits its own dump will
+    # not satisfy its gate must not report success -- it did exactly that until
+    # the eighth review, and every caller (a shell `&&` chain included) read it as
+    # a clean run and then measured against the dump.
+    assert report([], "/dev/null") == 0
+    assert report(["selftest: a deliberately broken payload"], "/dev/null") == 1
+    assert report(
+        ["selftest: a deliberately broken payload"], "/dev/null", diagnostics_only=True
+    ) == 0
+
     print(
         "selftest: every payload satisfies its gate's contract; "
-        f"{len(broken)} broken variants and a padded row were rejected"
+        f"{len(broken)} broken variants and a padded row were rejected; a contract "
+        "problem exits 1 and --diagnostics-only exits 0"
     )
     return 0
 
@@ -1209,14 +1220,33 @@ def selftest():
 # MARK: - The reference run
 
 
-def report(problems, out_path):
+def report(problems, out_path, diagnostics_only=False):
+    """Say what is wrong with a payload and answer the exit code for it.
+
+    A CONTRACT problem means the dump will not satisfy the gate that reads it, so
+    the run FAILS (exit 1) the way `inkling2_goldens.py` does -- the dump is still
+    written, because the numbers are the expensive part and a refusal should not
+    destroy them, and `--diagnostics-only` is the explicit way to accept a partial
+    artifact on purpose. It used to print the same sentences and exit 0, so a run
+    that admitted its own dump was unusable read as success to every caller
+    (including a shell `&&` chain that then ran a gate on it).
+    """
     for problem in problems:
         print(f"CONTRACT: {problem}")
-    if problems:
+    if not problems:
+        return 0
+    if diagnostics_only:
         print(
-            f"the dump above will not satisfy its gate; writing {out_path} anyway so "
-            "the numbers are kept"
+            "--diagnostics-only: the problems above are reported, not refused. This dump "
+            "is a diagnostic and must not be offered to a gate case as a conformance one."
         )
+        return 0
+    print(
+        f"REFUSING: the dump above will not satisfy its gate; writing {out_path} anyway so "
+        "the numbers are kept. Re-run with --diagnostics-only to accept a partial artifact "
+        "on purpose."
+    )
+    return 1
 
 
 def run(argv):
@@ -1231,6 +1261,11 @@ def run(argv):
                          help="float32 is the yardstick; bfloat16 reproduces the shipped dtype")
         sub.add_argument("--width", type=int, default=None,
                          help="override the logit width, if the config does not declare one")
+        sub.add_argument(
+            "--diagnostics-only", action="store_true",
+            help="report CONTRACT problems without failing; the artifact is a diagnostic "
+                 "and must not be offered to a gate case"
+        )
 
     prompt = subparsers.add_parser(
         "prompt", help="every prompt position's top-8 and full rows"
@@ -1317,7 +1352,7 @@ def run(argv):
         # or it is invisible to the gate it exists for.
         out_path = suffixed(args.out, args.dtype)
         problems = prompt_problems(payload, ref.width, positions=len(ids))
-        report(problems, out_path)
+        status = report(problems, out_path, args.diagnostics_only)
         json.dump(payload, open(out_path, "w"))
         full = suffixed(args.full_out, args.dtype)
         write_npy_f32(full, rows, ref.width)
@@ -1326,7 +1361,7 @@ def run(argv):
             f"{ref.width}-wide"
         )
         print(f"wrote {full}: {len(rows)} row(s) of {ref.width} float(s)")
-        return 0
+        return status
 
     if args.command == "tail":
         ids = resolve_ids()
@@ -1334,7 +1369,7 @@ def run(argv):
         payload, rows = tail_payload(ref, ids, count=args.continuation)
         out_path = suffixed(args.out, args.dtype)
         problems = tail_problems(payload, ref.width, count=args.continuation)
-        report(problems, out_path)
+        status = report(problems, out_path, args.diagnostics_only)
         json.dump(payload, open(out_path, "w"))
         index_path, bin_path = write_rows(
             out_path, suffixed(args.bin_out, args.dtype), payload, rows, ref.width
@@ -1344,13 +1379,13 @@ def run(argv):
             f"{len(payload['positions'])} position row(s)"
         )
         print(f"wrote {index_path} and {bin_path}: {len(rows)} row(s) of {ref.width}")
-        return 0
+        return status
 
     if args.command == "greedy":
         cases = args.case or DEFAULT_CASES
         payload = greedy_payload(ref, cases, length=args.length, effort=args.effort)
         problems = greedy_problems(payload, length=args.length)
-        report(problems, args.out)
+        status = report(problems, args.out, args.diagnostics_only)
         json.dump(payload, open(args.out, "w"), indent=1, ensure_ascii=False)
         for entry in payload["cases"]:
             print(
@@ -1358,7 +1393,7 @@ def run(argv):
                 f"{len(entry['continuation'])} greedy token(s) {entry['continuation']}"
             )
         print(f"wrote {args.out}: {len(payload['cases'])} case(s)")
-        return 0
+        return status
 
     raise SystemExit(f"unknown command {args.command}")
 

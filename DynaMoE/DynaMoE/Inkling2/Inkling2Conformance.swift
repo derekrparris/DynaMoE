@@ -194,12 +194,45 @@ nonisolated public enum Inkling2Conformance {
     /// `tanh(gate/4)*4 * sigmoid(gate) * tanh(up/25)*25`.
     public static let softcappedSwiGLU: Gate = .verifiedAgainstReference
 
-    /// The prompt dialect, against the checkpoint's `chat_template.jinja`.
+    /// The TEXT half of the prompt dialect, against the checkpoint's
+    /// `chat_template.jinja`.
     ///
-    /// Rendered by jinja2 itself (a pinned Python environment) for the text
-    /// cases the Phase 1 renderer covers, and pinned by exact-string goldens.
-    /// Tool declarations are rendered by the same template but are Phase 4.
+    /// Rendered by jinja2 itself (a pinned Python environment) and pinned by
+    /// exact-string goldens that are LITERALS in the suite
+    /// (`Inkling2LogicTests.testAUserTurnMatchesTheTemplate` and its siblings),
+    /// so this half re-runs on a clean checkout.
     public static let promptText: Gate = .verifiedAgainstReference
+
+    /// The TOOL half of the same template: declarations, call turns, results and
+    /// the repeated role marker of a multi-part turn.
+    ///
+    /// `Tools/inkling2_tool_goldens.py` renders those cases through
+    /// `transformers`' own `render_jinja_template` against the checkpoint's
+    /// `chat_template.jinja`, and `Inkling2LogicTests`
+    /// (`testToolDeclarationsMatchTheTemplate`, `testToolCallTurnsMatchTheTemplate`,
+    /// `testToolResultsMatchTheTemplate`,
+    /// `testMultiPartTurnsRepeatTheirRoleMarkerLikeTheTemplate`) compares the port
+    /// against it. The goldens land in `/tmp/inkling2_tool_goldens.json`, so the
+    /// cases SKIP without one -- `.verifiedAgainstLocalDump`.
+    ///
+    /// This gate did not exist until the eighth review, and the entry above
+    /// claimed the tool half was "Phase 4" (i.e. unbuilt) while it had been
+    /// shipping and golden-tested for several phases. `unverifiedSummary` could
+    /// therefore say nothing about it in either direction, and the ledger's own
+    /// promise -- that every rule matched against the reference carries a gate --
+    /// was false for the one contract an agent turn depends on.
+    public static let toolDialect: Gate = .verifiedAgainstLocalDump
+
+    /// The vision tower, against the checkpoint's own `ViT` and `Aligner`.
+    ///
+    /// `Tools/inkling2_vision_goldens.py` runs the reference tower and writes
+    /// `/tmp/inkling2_vision_goldens.json`; `Inkling2VisionTests` compares the
+    /// port's patch projection, attention branch, chunk-gated MLP, block output,
+    /// final norm, pixel-unshuffle and aligner rows against it, and
+    /// `Inkling2VisionGoldenTests` pins the image marker's spelling against the
+    /// tokenizer. Same dump rule as `toolDialect`: the comparison is real and was
+    /// run, and it SKIPS on a machine without the dump -- `.verifiedAgainstLocalDump`.
+    public static let vision: Gate = .verifiedAgainstLocalDump
 
     /// The expert layouts, inferred from stored shapes and dtypes.
     ///
@@ -221,6 +254,8 @@ nonisolated public enum Inkling2Conformance {
         ("router", router),
         ("softcappedSwiGLU", softcappedSwiGLU),
         ("promptText", promptText),
+        ("toolDialect", toolDialect),
+        ("vision", vision),
         ("expertLayout", expertLayout)
     ]
 

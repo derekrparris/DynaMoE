@@ -1614,7 +1614,7 @@ nonisolated public struct Inkling2PackedExpertMatrix: Sendable, Equatable {
         guard row >= 0, row < rows, column >= 0, column < logicalColumns else { return 0 }
         let block = column / layout.blockSize
         guard block < scaleRowStride else { return 0 }
-        let scale = Inkling2Element.decode(scales[row * scaleRowStride + block], as: layout.scaleFormat)
+        let scale = Inkling2Element.decodeScale(scales[row * scaleRowStride + block], as: layout.scaleFormat)
         let outerScale = layout.requiresAmaxDenominator && outerScaleDenominator > 0
             ? expertAmax / outerScaleDenominator
             : 1
@@ -1679,7 +1679,7 @@ nonisolated public struct Inkling2PackedExpertMatrix: Sendable, Equatable {
         while column < count {
             let block = column / layout.blockSize
             let scale = block < scaleRowStride
-                ? Inkling2Element.decode(scales[scaleBase + block], as: layout.scaleFormat) * outerScale
+                ? Inkling2Element.decodeScale(scales[scaleBase + block], as: layout.scaleFormat) * outerScale
                 : 0
             let end = min(count, (block + 1) * layout.blockSize)
             switch layout {

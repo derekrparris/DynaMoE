@@ -8477,11 +8477,20 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let source = Inkling2SnapshotWeights(config: config, catalog: catalog, shardBuffers: shardBuffers)
         let forward = try Inkling2CPUForward(config: config, weights: source)
         var logits: [Float] = []
+        // Counted, and a MISSING row is a failure rather than the end of the
+        // walk. `else { break }` compared whatever both sides happened to have:
+        // a dump that named one position, or none, left this case asserting a
+        // prefix (or nothing at all) and green. The producer refuses a dump
+        // without a row per position, so a missing one here is a broken artifact.
+        var compared = 0
         for (position, id) in promptIds.enumerated() {
             logits = try forward.forwardToken(token: UInt32(id), position: position)
             guard let entry = positions.first(where: { ($0["position"] as? Int) == position }),
                   let expectedIds = entry["ids"] as? [Int],
-                  let expectedLogits = entry["logits"] as? [Double] else { break }
+                  let expectedLogits = entry["logits"] as? [Double] else {
+                XCTFail("the reference dump names no comparable row for position \(position)")
+                return
+            }
             let ranking = logits.indices.sorted { logits[$0] > logits[$1] }.prefix(expectedIds.count)
             let mine = Array(ranking)
             // What is asserted is what the evidence supports: the argmax, and the
@@ -8500,7 +8509,10 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             }
             XCTAssertEqual(mine.first, expectedIds.first, "argmax at position \(position)")
             XCTAssertEqual(mineTop4, expectedTop4, "top-4 set at position \(position)")
+            compared += 1
         }
+        XCTAssertGreaterThan(compared, 0, "no position was compared")
+        XCTAssertEqual(compared, promptIds.count, "every prompt position must be compared")
         withExtendedLifetime(engine) {}
     }
 

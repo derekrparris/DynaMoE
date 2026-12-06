@@ -6537,23 +6537,62 @@ public final class AgentHarness {
         return false
     }
 
-    /// A recovered-action nudge. Framed as a `<|im_start|>system` directive, not
-    /// a user turn: injecting `<|im_start|>user` made the model answer the harness
-    /// as if the user had spoken, producing a second assistant bubble about
-    /// whether it had intended an action.
-    public func formatActionContinuationTurn(includeThinkSuffix: Bool = false) -> String {
-        var turn = "<|im_start|>system\n"
-        turn += "If you intended to take an action, execute it now by emitting a complete tool call like <tool_call><function=file_read><parameter=path>/Users/example.txt</parameter></function></tool_call>. Do not echo the schema template itself. Otherwise, just reply to the user and end your turn.\n"
-        turn += "<|im_end|>\n<|im_start|>assistant\n"
-        if includeThinkSuffix {
-            turn += "<think>\n"
+    // MARK: - What a recovery turn tells the model
+
+    /// The sentence a truncated-call recovery turn carries, in the family's own
+    /// spelling of a call.
+    ///
+    /// The generic sentence names ChatML's tags. Inkling 2's vocabulary has none
+    /// of them -- it writes a call as a model message plus
+    /// `<|content_invoke_tool_json|>` -- so handing it the ChatML sentence asks
+    /// for bytes it cannot produce, which is a recovery turn that recovers
+    /// nothing. `nil` is the ChatML families, the shape this sentence has always
+    /// been.
+    public static func truncatedToolCallInstruction(modelConfig: ModelConfig?) -> String {
+        if modelConfig?.isInkling2Model == true {
+            return Inkling2ToolDialect.truncatedCallInstruction()
         }
-        return turn
+        return "Your previous tool call was cut off before it could be parsed. Re-emit the "
+            + "ENTIRE call now, complete and correctly formatted: the <tool_call> opener, "
+            + "<function=name> with every needed <parameter=key>value</parameter> block, then "
+            + "</function> and the </tool_call> closer. Do not echo the schema template itself."
+    }
+
+    /// The sentence the recovered-action nudge carries, in the family's own
+    /// spelling of a call. Same rule as `truncatedToolCallInstruction`.
+    public static func actionContinuationInstruction(modelConfig: ModelConfig?) -> String {
+        if modelConfig?.isInkling2Model == true {
+            return Inkling2ToolDialect.actionContinuationInstruction()
+        }
+        return "If you intended to take an action, execute it now by emitting a complete tool "
+            + "call like <tool_call><function=file_read><parameter=path>/Users/example.txt"
+            + "</parameter></function></tool_call>. Do not echo the schema template itself. "
+            + "Otherwise, just reply to the user and end your turn."
+    }
+
+    /// A recovered-action nudge. Framed as a SYSTEM directive, not a user turn:
+    /// injecting a user turn made the model answer the harness as if the user had
+    /// spoken, producing a second assistant bubble about whether it had intended
+    /// an action.
+    ///
+    /// The FRAME is `ChatPromptFormatter.harnessInstructionSuffix`'s, which is per
+    /// family; `nil` here means the ChatML families. The SENTENCE is
+    /// `actionContinuationInstruction(modelConfig:)`'s for the same reason: it
+    /// names `<tool_call>`/`<function=name>` to a family whose vocabulary does not
+    /// contain them, which teaches a dialect the model cannot emit.
+    public func formatActionContinuationTurn(includeThinkSuffix: Bool = false) -> String {
+        ChatPromptFormatter.harnessInstructionSuffix(
+            Self.actionContinuationInstruction(modelConfig: nil),
+            modelConfig: nil,
+            in: .insideAssistantTurn,
+            thinkingEnabled: includeThinkSuffix
+        )
     }
 
     /// True when the text carries tool-call markup from ANY dialect the parser accepts:
     /// Qwen XML (`<tool_call>` / `<function=`), the hermetic/Ling JSON bodies that also sit
-    /// inside `<tool_call>`, and Llama 3's `<|python_tag|>` opener. Used to recover a turn
+    /// inside `<tool_call>`, Llama 3's `<|python_tag|>` opener, and Inkling 2's
+    /// `<|content_invoke_tool_json|>`. Used to recover a turn
     /// where the model ATTEMPTED a call that the parser could not turn into a single
     /// actionable call: a truncated fragment, a wrong dialect, or a body with no usable
     /// parameter, INCLUDING one whose opener closed and whose body was then cut.
@@ -6562,11 +6601,21 @@ public final class AgentHarness {
     /// why the recovery path asks this broader question instead. Without it the
     /// agent run ended silently mid-task; the recovery branch was also gated to
     /// the first step only.
+    ///
+    /// Inkling 2's marker was the one missing, and for it the branch was
+    /// UNREACHABLE: that family's raw decode is `<|message_model|>NAME
+    /// <|content_invoke_tool_json|>{…`, which it only rewrites into the canonical
+    /// block once the payload PARSES -- so a call cut off inside the payload
+    /// matched none of the four markers, and the turn ended as prose with the
+    /// action never taken. The marker is one added token no other family emits,
+    /// so asking unconditionally costs nothing.
     public func hasToolCallMarkup(in text: String) -> Bool {
         text.contains(StreamingToolParser.qwenToolCallOpen)
             || text.contains(StreamingToolParser.qwenFunctionOpen)
             || text.contains(StreamingToolParser.llamaTagOpen)
             || text.contains(StreamingToolParser.gemmaToolCallOpen)
+            || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON)
+            || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolText)
     }
 
     /// Response text with every `<tool_call>…</tool_call>` block removed, so callers can
@@ -6590,13 +6639,12 @@ public final class AgentHarness {
     /// reason as formatActionContinuationTurn: the harness, not the user, is
     /// asking for the call to be re-issued.
     public func formatTruncatedToolCallTurn(includeThinkSuffix: Bool = false) -> String {
-        var turn = "<|im_start|>system\n"
-        turn += "Your previous tool call was cut off before it could be parsed. Re-emit the ENTIRE call now, complete and correctly formatted: the <tool_call> opener, <function=name> with every needed <parameter=key>value</parameter> block, then </function> and the </tool_call> closer. Do not echo the schema template itself.\n"
-        turn += "<|im_end|>\n<|im_start|>assistant\n"
-        if includeThinkSuffix {
-            turn += "<think>\n"
-        }
-        return turn
+        ChatPromptFormatter.harnessInstructionSuffix(
+            Self.truncatedToolCallInstruction(modelConfig: nil),
+            modelConfig: nil,
+            in: .insideAssistantTurn,
+            thinkingEnabled: includeThinkSuffix
+        )
     }
 
     /// Ling mirror of formatTruncatedToolCallTurn.

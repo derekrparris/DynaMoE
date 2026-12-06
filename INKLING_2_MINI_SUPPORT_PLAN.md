@@ -7328,6 +7328,143 @@ with every change here stashed**, so it is not a regression and it is not order-
 because it is a four-minute-per-iteration investigation of its own and the review that produced this slice
 did not name it.
 
+### Slice 119: The eighth PR review, the frame a pinned prompt could not read, and a recovery branch that could never fire
+
+**What it is.** An eighth consolidated review of this PR (four reviews spot-checked against the tree),
+which confirmed the six findings slice 114/118 fixed and then found one real defect class in the
+test/tooling layer (a DEAD gate and two producers that did not refuse), one real integration gap (this
+family's continuation suffixes), and a page of low-severity contract and hygiene items. Nothing here
+reopens a measured decision; no kernel is touched and no numeric rule moves except one.
+
+**Five continuation sites put ChatML inside a PINNED Inkling prompt, and the recovery branch was
+unreachable (MEDIUM, the only live behaviour defect).** `ContentView` hand-wrote the harness's own
+instructions in ChatML: three synthesis directives (`\n\n<system>…</system>`) and two nudges (the
+truncated-call and action-continuation turns, `<|im_start|>system … <|im_end|>` plus
+`<|im_start|>assistant`). `<|im_start|>` is not one of this checkpoint's added tokens at all, the
+template writes NO whitespace between messages and NO assistant prefix, so each of those suffixes was
+foreign bytes spliced into the pinned prefix -- and the two nudges also asked for `<tool_call>` /
+`<function=name>`, a dialect this vocabulary cannot spell.
+
+The second half is worse because it was silent: `finalDecoded` for this family is the RAW decode
+(`<|message_model|>NAME<|content_invoke_tool_json|>{…`) and only becomes the canonical block once the
+payload PARSES, so a call cut off inside its payload matched none of `hasToolCallMarkup`'s four markers.
+The truncated-call recovery branch therefore never ran for Inkling 2: the model attempted an action and
+the run ended as prose.
+
+What ships: `ChatPromptFormatter.harnessInstructionSuffix(_:modelConfig:in:thinkingEnabled:)` is the one
+answer to "how does this family take a harness-authored instruction", with
+`HarnessInstructionPosition` (`.afterSealedTurn` for the directives, `.insideAssistantTurn` for the
+nudges) and the SEPARATOR inside it, because that is family knowledge too (two newlines before a
+`<system>` frame, one before a ChatML role marker, none at all between this template's messages). Inkling
+gets `<|message_system|><|content_text|>TEXT<|end_message|>` and nothing else -- no assistant prefix, no
+reasoning opener, because generation starts after the last message's end marker and the model opens its
+own. `Inkling2ToolDialect.truncatedCallInstruction` / `actionContinuationInstruction` are the sentences,
+built from the marker constants (the action one spells a complete example block that the parser reads
+back, asserted), and `AgentHarness.truncatedToolCallInstruction(modelConfig:)` /
+`actionContinuationInstruction(modelConfig:)` pick them per family -- the two public builders now DELEGATE
+to the same suffix, so nothing changed for the other families (a case asserts the FRAME against the literals
+the sites used to write, and both builders against that suffix) and a builder cannot drift from a site. `hasToolCallMarkup` gained the two invoke markers: one
+added token no other family emits, so the predicate stays family-agnostic and the branch now fires.
+`Inkling2HarnessInstructionTests` (4 cases, no model) pins the ChatML bytes, the Inkling frame's absence
+of ChatML/prefix/whitespace, both sentences against this dialect's own parser, and the exact
+prose-vs-markup split for a truncated call. The reasoning opener is taken from
+`TurnTextSplitter.canonicalReasoningOpenTag` rather than typed: a literal opener in this slice's own edit
+arrived as the word `thinking` (this repository's tooling strips tag-like text), which is the same hazard
+AGENTS.md records for file VIEWS -- it applies to what an agent writes, too.
+
+**A dead gate: a fixture test compared a vector its producer never wrote (MEDIUM).** The synthetic
+fixture case guarded `if let golden["finalRead"]`, and `Tools/inkling2_synthetic_golden.py` never emitted
+that key -- so the branch, its comment ("the check that the stack has the right NUMBER of entries") and
+its assertion never ran on any machine. The branch is GONE rather than made to look alive: the reference
+comparison for that vector is the published-checkpoint gate (`Inkling2HostForwardTests` requires the
+dump's capture and compares it at 5e-2), and what the fixture asserts now is what it can support -- that
+the host emitted a final read at all, at the model's width, finite (a graph that stopped emitting it
+would leave the published gate skipping). The producer's docstring says it does not record the stack's
+final read and why, so the next reader does not "restore" the branch. `visitLayers` was emitted there and
+read by NOTHING (the visit list IS call order) and is gone too.
+
+**Two producers disagreed with their own refusal (MEDIUM).** `Tools/inkling2_logits_ref.py` printed its
+`CONTRACT:` problems and exited **0**, so a run that admitted its dump would not satisfy its gate read as
+success to every caller (a shell `&&` chain included); `report()` now answers the exit code, `1` for a
+contract problem with the dump still written, `0` under the explicit `--diagnostics-only` partial mode
+the sibling producer already had, and its selftest asserts all three arms. `Tools/inkling2_goldens.py`
+still substituted "the one snapshot here" for a missing pin with a `note:` line -- the exact substitution
+`inkling2_logits_ref.py` stopped making in slice 115 -- so it now refuses with the same sentence unless
+`INKLING_ALLOW_OTHER_SNAPSHOT=1`, because this tool's dumps are what five gates read and
+`provenance.snapshot` is the only thing that says which revision produced them. And that producer left a
+PREVIOUS run's bias dump on disk when its own run had no bias capture, so the reader's `XCTUnwrap`
+succeeded on a stale file and the failure then read as a numeric mismatch instead of as the missing
+capture; the file is removed when there is nothing to write.
+
+**The ledger said the tool half was unbuilt, and the tool half and the tower had no gate at all (LOW).**
+`promptText`'s comment claimed tool declarations were "Phase 4" while they had been shipping and
+golden-tested for several phases, and `all` carried no entry for the tool dialect or for vision -- so the
+ledger's promise ("every rule matched against the reference carries a gate") was false for the two
+contracts an agent turn and an image depend on. `toolDialect` and `vision` are gates now, both
+`.verifiedAgainstLocalDump` for the documented reason (their goldens are `/tmp` dumps and their cases
+SKIP without one), `promptText` is rewritten as the TEXT half with its literal goldens named, and
+`Inkling2IdentityTests.testTheRuntimeServesTextTurns` pins the dump-backed set EXACTLY (five names) plus
+`all.count == 13`, so a new gate cannot slip in unsummarised.
+
+**One E8M0 rule per store, and the packed expert matrix was on the other answer (LOW).**
+`Inkling2PackedExpertMatrix.value` decoded its stored scale byte with
+`Inkling2Element.decode(_, .e8m0)`, which answers the FORMAT's `2^-127` for byte 0, while both device
+GEMV families read that byte as `as_type<float>(byte << 23)` = `+0.0` -- the dense projection store's
+defect from slice 113, in a second place, one whole block wide rather than a rounding step.
+`Inkling2Element.decodeScale(_:as:)` is the one rule (byte 0 of an E8M0 store is a ZERO scale, every
+other byte keeps the format's meaning), both packed readers and
+`Inkling2ProjectionQuantization.scale(for:)` call it, and a case drives an MXFP8 matrix whose scale bytes
+are `[0, 127]` with a control block. It is not live: only an external quantizer publishes byte 0.
+
+**`storedPositions` reported one visit where the sequence answers a minimum (LOW).** It was
+`states.first?.committedPositions`; the two agree today because the read path is preceded by an
+`isConsistent` guard, but the contract is the sequence's (a `min()` over the visits) and a turn that
+trusted a visit which ran ahead would pin a prefix the cache cannot answer for. It asks the sequence now.
+
+**`truncateRing`'s wrapped-ring window: the review's claim, and the test that says it is FALSE.** The
+review read `windowStart = committedPositions - ringCount` as naming the wrong window for a wrapped ring.
+It is the right window: a ring holds exactly `min(committed, window)` rows, so `committed - rowCount` IS
+the first position it holds, before AND after a tail cut (removing rows from the END cannot move the
+start), and an over-cut -- which no caller may make, `ringCutIsExact` refuses it -- leaves an empty ring
+whose window starts at the target. `testATailCutOnAWrappedRingKeepsTheWindowItsRowsAreIn` is the witness,
+because every production caller is gated and a wrapped cut cannot be reached through them: it drives the
+UNGATED `rollback(to:)` on a nine-row walk over a four-row window with each position's row carrying its
+own 4-bit code, and asserts the rows a fresh run would NOT hold (5,6,7 against 4,5,6,7), which is exactly
+why the gate says no, and that the gated path resets instead. No production code changed for this item.
+
+**Two test witnesses were weaker than their names.** `testTheHostRankingMatchesTheReferencePositionByPosition`
+broke out of its loop when the dump named no comparable row, so a misaligned or single-row dump compared
+a PREFIX and passed; it fails on a missing row and asserts `compared == promptIds.count`. And the stale
+producer name in the bias comment (`/tmp/dump_bias.py`, deleted in slice 84) now says
+`Tools/inkling2_goldens.py`.
+
+**What this slice did NOT do.** `LocalSubagentRelay`'s `<system>` block stays: it is a HIDDEN USER TURN's
+payload (the file documents that every template renders a user turn), not a continuation suffix, and the
+cloud path has its own frames. The two device-review "findings" the review itself verified as false (a
+host memset racing in-flight GPU work, a `scoreDump` overflow) are untouched, as is the in-app image-span
+cache. The reference dumps these producers write still need regenerating on a machine with the pinned
+`transformers`; nothing in this slice could run one.
+
+**Verification (this machine, `-O`, `-derivedDataPath /tmp/dd_inkling_119`).** `** TEST BUILD SUCCEEDED **`
+with the project's existing MainActor warning categories and no new kind. **106 cases, 0 failures**:
+eleven pure-logic suites (`Inkling2HarnessInstructionTests` 4 — new, `Inkling2KVStorageTests` 32,
+`Inkling2ProjectionQuantizationTests` 5, `Inkling2PromptTests` 14, `Inkling2ReplyTests` 15,
+`Inkling2ToolPromptTests` 11, `Inkling2RenderedTurnSplitTests` 6, `Inkling2SubagentPromptTests` 2,
+`Inkling2IdentityTests` 6, `Inkling2HeadRuleTests` and `Inkling2HeadSeamTests`) plus the three
+`DynaMoETests` cases that assert the nudge builders' shapes and the slice-97 predicate oracle.
+`Inkling2VisionTests` ran green beside them (19 + 1 skipped) in an earlier round.
+`python3 Tools/plan_lint.py` reports **0 findings**; both producers' `--selftest` runs pass, and
+`inkling2_logits_ref.py`'s now asserts the exit code (a contract problem 1, `--diagnostics-only` 0).
+`testTheChatMLFamiliesKeepTheBytesTheyHad` is the reason to believe no other family's prompt moved: it
+compares the shared suffix against the exact FRAME literals five sites wrote by hand, and both public
+builders against that same suffix.
+
+**Not run, and why.** No published-checkpoint suite: nothing numeric moves here (the one arithmetic
+change is a scale byte that only an external quantizer publishes), the changed surfaces are prompt
+framing, the ledger and the tooling, and the reference dumps those gates read cannot be regenerated on
+this machine. `Inkling2HostForwardTests`' known red from slice 118 stands unchanged and unmeasured by this
+slice.
+
 ## 6. Verification commands
 
 Use fully qualified destinations and three-part test identifiers. On this machine prefix with `DEVELOPER_DIR` if `xcode-select` points to Command Line Tools. Always inspect per-case passed lines.
@@ -7383,7 +7520,7 @@ Use the same derived-data path for `build-for-testing` and `test-without-buildin
 | Quantization | Exhaustive small-value rounding, candidate ties, partial groups, odd routes | Native layer outputs against reference |
 | Graph | Synthetic all visits, residual blocks, cross-pass gates, chunk/ring boundaries | Stage logits, greedy continuations, long prompts |
 | State | Same commit count everywhere, prefix/delta/cancel/rollback | Follow-up and long resumed conversations |
-| Prompt/tools | Exact string/codepoint goldens, escaping, truncation, replay | Model-generated calls and multi-step agent turns |
+| Prompt/tools | Exact string/codepoint goldens, escaping, truncation, replay, the harness's own continuation suffixes per family, and the prose-vs-markup split that decides whether a cut-off call is recovered | Model-generated calls and multi-step agent turns |
 | Vision | Pixels/alpha/tiles/grid, tower fixtures, span pricing/order | Red/color/text images, multiple images, large-image pricing |
 | API | Both protocols, stream/non-stream, usage/refusals/log retention | Real HTTP image/tool turns and queue behavior |
 | Performance | Synthetic shapes plus parity instrumentation | Cold/warm published-width stage and whole-turn benchmarks |
@@ -7395,7 +7532,7 @@ Use the same derived-data path for `build-for-testing` and `test-without-buildin
 2. Weights are shared across core passes; KV and all four convolution states are not.
 3. Preserve exact block residual behavior at 0/6/12/18 and restart from the same post-layer-5 state on each core pass.
 4. Relative attention uses chronological distance and no ordinary RoPE. Local rings must read chronologically.
-5. Keep HF dense-activation and trained quantized-activation arithmetic as distinct named profiles. Preserve scale/auxiliary layouts, interleaved gate/up rows, and reference-precision routing/mixtures/final logits in both. One E8M0 rule per store: in the dense projections' scale grid byte 0 means a ZERO scale on both backends, because the quantizer emits it for a block below the exponent floor that is not all zeros.
+5. Keep HF dense-activation and trained quantized-activation arithmetic as distinct named profiles. Preserve scale/auxiliary layouts, interleaved gate/up rows, and reference-precision routing/mixtures/final logits in both. One E8M0 rule per store: in the dense projections' scale grid byte 0 means a ZERO scale on both backends, because the quantizer emits it for a block below the exponent floor that is not all zeros -- and the packed expert matrix reads its stored scale byte through the same rule (`Inkling2Element.decodeScale`), not through the format's `2^-127`.
 6. Process bounded chunks through the entire visit schedule; never retain loop messages for the whole prompt by default.
 7. Price image-expanded positions before provisioning. Inkling uses 40-pixel cells, no DeepSeek cap, ViT subpatches, and RGBA checkerboard semantics.
 8. Prompt rendering, stream freeze, canonical replay, tools, server stops, and prefix identity are one dialect contract.
