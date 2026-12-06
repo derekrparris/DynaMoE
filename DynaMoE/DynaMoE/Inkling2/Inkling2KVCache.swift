@@ -724,10 +724,8 @@ nonisolated public final class Inkling2VisitState {
     /// position attend over history the model never had, and nothing downstream
     /// can tell that apart from a correct answer.
     public func rollbackIsExact(to positions: Int) -> Bool {
-        let target = max(0, min(positions, committedPositions))
         // Removing no row is always exact: a count is not a value.
-        guard target < committedPositions else { return true }
-        let ringHoldsTarget = isFullAttention || committedPositions <= window
+        guard positions < committedPositions else { return true }
         // The four histories take one row per append and are trimmed to
         // `historyDepth`, so an untrimmed visit holds every committed row and a
         // shallower target's taps are all inside it. The count itself is not
@@ -736,7 +734,23 @@ nonisolated public final class Inkling2VisitState {
         // rollback cannot restore is a row a TRIM removed, which is exactly the
         // `committedPositions > historyDepth` case.
         let historiesHoldTarget = committedPositions <= historyDepth
-        return ringHoldsTarget && historiesHoldTarget
+        return ringCutIsExact(to: positions) && historiesHoldTarget
+    }
+
+    /// Whether the KV RING alone can be cut back to `positions` without
+    /// inventing a window.
+    ///
+    /// The convolution histories are deliberately not consulted. A ring
+    /// RESERVATION pushes none (see `reserveRingAppend`), so undoing one has to
+    /// leave them where they are -- which is why `cancelRingReservation` asks
+    /// this and not `rollbackIsExact`, whose history half would answer "no" for
+    /// every position past `historyDepth` and reset a cache nothing was wrong
+    /// with.
+    public func ringCutIsExact(to positions: Int) -> Bool {
+        let target = max(0, min(positions, committedPositions))
+        // Removing no row is always exact: a count is not a value.
+        guard target < committedPositions else { return true }
+        return isFullAttention || committedPositions <= window
     }
 
     /// Drops every row at or after `positions`: the rollback a rejected
@@ -760,13 +774,60 @@ nonisolated public final class Inkling2VisitState {
     @discardableResult
     public func rollback(to positions: Int) -> Int {
         let target = max(0, min(positions, committedPositions))
+        let removed = truncateRing(to: target)
+        historiesAreDeviceOwned = false
+        return removed
+    }
+
+    /// The visit's half of `Inkling2SequenceState.rollbackOrReset`, with the same
+    /// rule: a cut that is not provably exact -- or one taken while a DEVICE owns
+    /// the histories, whose rows this visit's host copy is behind -- is a
+    /// `reset()`, because a truncation cannot reproduce it and a re-upload would
+    /// overwrite the mirror with taps the model already moved past.
+    public func rollbackOrReset(to positions: Int) {
+        guard positions < committedPositions else { return }
+        guard rollbackIsExact(to: positions), !historiesAreDeviceOwned else {
+            reset()
+            return
+        }
+        rollbackConvolutions(dropping: rollback(to: positions))
+    }
+
+    /// Undoes a `reserveRingAppend` that wrote nothing, without claiming the
+    /// convolution histories moved.
+    ///
+    /// A reservation advances the ring at ENCODE time and pushes no history row,
+    /// so the undo must leave `historiesAreDeviceOwned` alone. Clearing it --
+    /// which a plain `rollback` does -- makes the next position re-upload the
+    /// HOST's copy over a device-owned mirror that has long since moved past it,
+    /// and every later position then reads taps the model never had.
+    ///
+    /// The ring is the other half: a full visit holds every row it ever wrote so
+    /// truncating it is exact, while a bounded one that has wrapped has already
+    /// dropped the row a shorter target needs. `ringCutIsExact(to:)` is that
+    /// question, and a `false` answer is reset: an inexact cut is a state the
+    /// model could not have reached.
+    public func cancelRingReservation(to positions: Int) {
+        let target = max(0, min(positions, committedPositions))
+        guard target < committedPositions else { return }
+        guard ringCutIsExact(to: target) else {
+            reset()
+            return
+        }
+        truncateRing(to: target)
+    }
+
+    /// The counters and the ring, with no opinion about the histories. Shared by
+    /// `rollback` and `cancelRingReservation` so the two cannot disagree about
+    /// where a window starts.
+    @discardableResult
+    private func truncateRing(to target: Int) -> Int {
         let removed = committedPositions - target
         committedPositions = target
         if removed > 0 {
             ringCount -= min(removed, ringCount)
         }
         windowStart = max(0, committedPositions - ringCount)
-        historiesAreDeviceOwned = false
         return removed
     }
 
@@ -1081,7 +1142,12 @@ nonisolated public final class Inkling2SequenceState {
         kvHeads: Int = 1,
         headsByVisit: [Int] = []
     ) {
-        self.maxPositions = max(1, maxPositions)
+        // The CLAMPED count, not the argument: a checkpoint that declares no
+        // maximum length arrives as 0, and `max(1, ...)` is what makes it a
+        // cache that can hold something. Passing the raw value to a visit made
+        // `checkCapacity` refuse position 0 for ever.
+        let clampedMaxPositions = max(1, maxPositions)
+        self.maxPositions = clampedMaxPositions
         self.storage = storage
         self.plan = plan
         self.visits = plan.enumerated().map { index, visit in
@@ -1092,7 +1158,7 @@ nonisolated public final class Inkling2SequenceState {
                 historyDepth: historyDepth,
                 // Only a full-attention visit grows without bound; a ring is
                 // capped at its window and must not be refused at the budget.
-                maxRows: visit.isFullAttention ? maxPositions : nil,
+                maxRows: visit.isFullAttention ? clampedMaxPositions : nil,
                 storage: storage,
                 heads: index < headsByVisit.count ? headsByVisit[index] : kvHeads
             )
@@ -1180,6 +1246,39 @@ nonisolated public final class Inkling2SequenceState {
         if tokenHistory.count > positions {
             tokenHistory.removeLast(tokenHistory.count - positions)
         }
+    }
+
+    /// The rollback a FAILED run has to leave behind: the truncation when it is
+    /// a state the model could have reached, and `reset()` when it is not.
+    ///
+    /// Three things are wrong with a bare `rollback(to:)` on a failure path, and
+    /// the chunk driver and the position loop each did exactly that:
+    ///
+    /// - A visit's convolution histories are trimmed one row per append and are
+    ///   NOT implied by the position count, so a rejected suffix's taps stayed
+    ///   in all four of them (`Inkling2SequenceState.rollback` exists for this
+    ///   reason and a per-visit call bypasses it).
+    /// - A ring that has WRAPPED cannot be cut back to a shorter target at all:
+    ///   the rows that target's window begins with left when the tail entered.
+    ///   `rollbackIsExact(to:)` is that question, and a caller that skips it
+    ///   leaves every later position attending over a window one row off.
+    /// - A DEVICE-OWNED mirror is the authority on the histories while the loop
+    ///   runs, and the host's rows are behind it. Truncating the host copy does
+    ///   not repair it, and clearing the ownership flag makes the next position
+    ///   re-upload those stale rows over the mirror.
+    ///
+    /// So the only exit that leaves both sides agreeing is `reset()` unless the
+    /// cut is provably exact AND nobody owns the histories. The cost is a
+    /// re-prefill on the next turn, which is why this belongs on failure paths
+    /// and nowhere else.
+    public func rollbackOrReset(to positions: Int) {
+        guard positions < committedPositions else { return }
+        guard rollbackIsExact(to: positions),
+              !visits.contains(where: { $0.historiesAreDeviceOwned }) else {
+            reset()
+            return
+        }
+        rollback(to: positions)
     }
 
     public func reset() {

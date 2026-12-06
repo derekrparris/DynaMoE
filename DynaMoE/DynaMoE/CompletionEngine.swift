@@ -934,14 +934,21 @@ public final class CompletionEngine: @unchecked Sendable {
             //
             // The rule itself lives in `Inkling2Preflight`, which is the one
             // place that answers "does this prompt fit, and how much reply is
-            // left" -- it had no production caller, so the arithmetic here and
-            // the helper could disagree without either being wrong.
+            // left".
+            //
+            // It answers TWO things, and the second used to be discarded: the
+            // turn then ran with the caller's requested `maxTokens` even when the
+            // prompt left fewer positions than that, so a long conversation wrote
+            // past the provisioned cache and the sequence refused mid-turn. The
+            // budget is carried out of here and applied to the sampling settings
+            // below.
+            let inklingReplyBudget: Int
             do {
-                _ = try Inkling2Preflight.check(
+                inklingReplyBudget = try Inkling2Preflight.check(
                     promptTokens: pricedPromptTokens,
                     contextLength: contextLength,
                     requestedReplyTokens: request.sampling.maxTokens
-                )
+                ).replyBudget
             } catch Inkling2PreflightError.promptTooLong(let prompt, let available) {
                 throw CompletionLaunchError.promptTooLong(
                     "⚠️ Inkling 2 needs \(prompt) positions for this prompt but its "
@@ -1562,7 +1569,12 @@ public final class CompletionEngine: @unchecked Sendable {
                     topK: inklingSampling.topK,
                     repetitionPenalty: inklingSampling.repetitionPenalty,
                     presencePenalty: inklingSampling.presencePenalty,
-                    maxTokens: inklingSampling.maxTokens,
+                    // The prompt has already claimed its positions, so the reply
+                    // can only have what is left. `min` rather than a refusal: a
+                    // shorter answer is legal, and the preflight has already
+                    // refused the one case that is not (a prompt with no room for
+                    // even one token).
+                    maxTokens: min(inklingSampling.maxTokens, inklingReplyBudget),
                     eosTokenIds: inklingEos,
                     stopSequences: inklingStopSequences
                 )

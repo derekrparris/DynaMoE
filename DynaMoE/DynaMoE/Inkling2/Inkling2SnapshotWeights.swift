@@ -106,8 +106,19 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
             throw Inkling2ForwardError.missingWeight("\(ref.name): no byte offset")
         }
         let width = Self.elementWidth(ref.dtype)
-        let length = ref.elementCount * width
-        guard Int(offset) + length <= buffer.length else {
+        // Checked arithmetic on both sides. `elementCount` saturates on a shape a
+        // corrupt header can name, so `elementCount * width` and
+        // `offset + length` each have to be able to REFUSE rather than trap:
+        // this is the check that turns such a header into a named shape refusal
+        // instead of an arithmetic trap inside the load.
+        let (length, countOverflow) = ref.elementCount.multipliedReportingOverflow(by: width)
+        guard !countOverflow else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(ref.name): shape \(ref.shape) cannot describe a tensor on this machine"
+            )
+        }
+        let (end, offsetOverflow) = Int(offset).addingReportingOverflow(length)
+        guard !offsetOverflow, end <= buffer.length else {
             throw Inkling2ForwardError.shapeMismatch(
                 "\(ref.name) needs \(length) bytes at \(offset) of a \(buffer.length)-byte shard"
             )

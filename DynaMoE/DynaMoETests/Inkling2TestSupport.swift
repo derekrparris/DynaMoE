@@ -5,6 +5,7 @@
 //  Helpers the Inkling 2 suites share.
 //
 
+import CryptoKit
 import Metal
 import XCTest
 @testable import DynaMoE
@@ -51,12 +52,112 @@ func inkling2MetalShardBuffers(_ summary: ModelSummary, device: MTLDevice) throw
     return buffers
 }
 
+/// The snapshot suffix the port's rules, bindings and goldens were checked on.
+///
+/// A PREFERENCE, not a requirement: see `inkling2ResolveSnapshotRelativePath`.
+let inkling2PinnedSnapshotRelativePath =
+    ".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/"
+    + "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+
+/// The validated checkpoint's snapshot suffix, resolved by CONTENT once per
+/// process, or nil when this machine holds no publication whose tokenizer is the
+/// validated file.
+///
+/// The pinned snapshot HASH is a PREFERENCE, not a requirement. A directory name
+/// is what one download happened to produce, and a re-resolve of the same model
+/// lands on a different one; keying purely on the name turned every case that
+/// used this helper into a skip while the run still reported "0 failures", which
+/// is the green-run-zero-coverage trap this repo documents.
+///
+/// So the fallback is CONTENT: the hub repository's own `snapshots/` directory is
+/// scanned for the one whose `tokenizer.json` is the validated file. That file
+/// decides every token id this port's prompts and markers use, which makes it the
+/// cheapest single fact that says "this is the checkpoint the rules were read
+/// off" -- tens of milliseconds, and no weight read. `Tools/inkling2_goldens.py`
+/// resolves the same way, so the reference and the port cannot describe two
+/// different checkpoints.
+private func inkling2ResolveSnapshotRelativePath() -> String? {
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    if FileManager.default.fileExists(
+        atPath: home.appendingPathComponent(inkling2PinnedSnapshotRelativePath).path
+    ) {
+        return inkling2PinnedSnapshotRelativePath
+    }
+    let snapshots = ".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots"
+    let root = home.appendingPathComponent(snapshots)
+    let wanted = Inkling2CheckpointIdentity.validated.files["tokenizer.json"]
+    let candidates = ((try? FileManager.default.contentsOfDirectory(
+        at: root, includingPropertiesForKeys: nil
+    )) ?? []).filter { url in
+        FileManager.default.fileExists(atPath: url.appendingPathComponent("config.json").path)
+            && FileManager.default.fileExists(
+                atPath: url.appendingPathComponent("model.safetensors.index.json").path
+            )
+    }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    for url in candidates {
+        let tokenizer = url.appendingPathComponent("tokenizer.json")
+        guard let data = try? Data(contentsOf: tokenizer, options: .mappedIfSafe) else { continue }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        if digest == wanted { return snapshots + "/" + url.lastPathComponent }
+    }
+    return nil
+}
+
+/// `inkling2ResolveSnapshotRelativePath()`, memoized: a resolution reads the
+/// 26 MB tokenizer, and every published case asks for the path.
+nonisolated(unsafe) private var inkling2ResolvedSnapshotRelativePath: String??
+func inkling2SnapshotRelativePath() -> String? {
+    if let cached = inkling2ResolvedSnapshotRelativePath { return cached }
+    let resolved = inkling2ResolveSnapshotRelativePath()
+    inkling2ResolvedSnapshotRelativePath = resolved
+    return resolved
+}
+
+/// Refuses a reference dump that was recorded against a different snapshot.
+///
+/// Every payload `Tools/inkling2_logits_ref.py` writes carries
+/// `provenance.snapshot`, and nothing in the suite read it. A `/tmp` dump left
+/// over from another publication is then compared against this machine's weights,
+/// which is either a numeric failure that names the wrong cause or -- worse -- a
+/// pass on numbers that describe a different model. This asks BEFORE a dump's
+/// numbers are used, so the refusal names the two snapshots rather than the
+/// logits.
+///
+/// A mismatch SKIPS rather than fails: the dump is not an assertion about this
+/// machine, it is a reference that has to be regenerated, and the message says
+/// which script produces it.
+func inkling2RequireReferenceSnapshot(_ object: [String: Any]) throws {
+    guard let provenance = object["provenance"] as? [String: Any],
+          let recorded = provenance["snapshot"] as? String, !recorded.isEmpty else {
+        throw XCTSkip(
+            "the reference dump carries no provenance.snapshot; regenerate it so it says "
+                + "which checkpoint produced its numbers"
+        )
+    }
+    let expected = try inkling2SnapshotDirectory().lastPathComponent
+    guard recorded == expected else {
+        throw XCTSkip(
+            "the reference dump was recorded against snapshot \(recorded) and this machine "
+                + "holds \(expected); regenerate it (Tools/inkling2_logits_ref.py) against the "
+                + "checkpoint it is compared with"
+        )
+    }
+}
+
 /// Where the published checkpoint lives on this machine, or a skip.
+///
+/// See `inkling2ResolveSnapshotRelativePath` for why a differently-named snapshot
+/// of the same publication is accepted: a machine holding a genuinely different
+/// one still skips, and that is correct -- the goldens would not apply to it.
 func inkling2SnapshotDirectory() throws -> URL {
-    let path = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
+    let suffix = inkling2SnapshotRelativePath()
+        ?? inkling2PinnedSnapshotRelativePath
+    let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(suffix)
     guard FileManager.default.fileExists(atPath: path.path) else {
-        throw XCTSkip("Inkling 2 snapshot is not downloaded at \(path.path)")
+        throw XCTSkip(
+            "Inkling 2's validated checkpoint is not downloaded: no snapshot holds "
+                + "the validated tokenizer, and \(path.path) does not exist"
+        )
     }
     return path
 }

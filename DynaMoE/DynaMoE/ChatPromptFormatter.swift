@@ -524,9 +524,25 @@ public enum ChatPromptFormatter {
             for turn in turns {
                 switch turn.kind {
                 case .toolResult(let name):
+                    // The payload crosses the same sanitizer the live loop's
+                    // `renderToolResultForModel` applies, in the same order and
+                    // for the same reason the DeepSeek branch below does: this
+                    // family's control syntax is LIVE syntax, and a payload
+                    // carrying `<|end_message|>` would close the tool block it
+                    // landed in and let the rest of a web page speak as the
+                    // model. It also keeps a rebuild byte-identical to the
+                    // prompt the pin recorded, which is what a follow-up needs
+                    // to extend the prefix instead of re-prefilling.
+                    //
+                    // PASS: the local-file narrow pass or the broad one,
+                    // decided by the tool's own name, exactly as the live path
+                    // decides it.
                     rendered.append(.tool(
                         name: name,
-                        content: inklingContentParts(text: turn.text, grids: turn.imageGrids)
+                        content: inklingContentParts(
+                            text: AgentHarness.sanitizeToolPayload(turn.text, toolName: name),
+                            grids: turn.imageGrids
+                        )
                     ))
                 case .text:
                     guard turn.role == .assistant else {

@@ -330,7 +330,13 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             thinkingEnabled: thinking,
             modelSupportsThinking: info.supportsThinking,
             modelConfig: config,
-            promptDialect: engine.promptDialect
+            promptDialect: engine.promptDialect,
+            // A family that declares its tools IN the template needs this run's
+            // own set, and empty for every other family (whose declaration rides
+            // the system prompt, which `workerSystemPrompt` already built).
+            inklingTools: config.isInkling2Model
+                ? request.tools.map { Inkling2ToolDeclaration($0) }
+                : []
         )
         let promptTokenIds: [UInt32]
         do {
@@ -614,9 +620,16 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
         thinkingEnabled: Bool,
         modelSupportsThinking: Bool,
         modelConfig: ModelConfig?,
-        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
+        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
+        inklingTools: [Inkling2ToolDeclaration] = []
     ) -> String {
-        let turns = conversationTurns(from: messages)
+        let isInkling2 = modelConfig?.isInkling2Model == true
+        let turns = conversationTurns(from: messages, isInkling2: isInkling2)
+        // The family DECLARES its tools in the template (`tool_declare`), so a
+        // run without them is a prompt the checkpoint was not trained on. The
+        // declaration is per-run rather than global: a subagent's tool set is
+        // its own.
+        let tools = isInkling2 ? inklingTools : []
         guard let first = turns.first, turns.count == 1, first.role == .user else {
             return ChatPromptFormatter.formatConversation(
                 turns: turns,
@@ -624,7 +637,8 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                 thinkingEnabled: thinkingEnabled,
                 modelSupportsThinking: modelSupportsThinking,
                 modelConfig: modelConfig,
-                promptDialect: promptDialect
+                promptDialect: promptDialect,
+                inklingTools: tools
             )
         }
         return ChatPromptFormatter.formatPrompt(
@@ -633,7 +647,8 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             thinkingEnabled: thinkingEnabled,
             modelSupportsThinking: modelSupportsThinking,
             modelConfig: modelConfig,
-            promptDialect: promptDialect
+            promptDialect: promptDialect,
+            inklingTools: tools
         )
     }
 
@@ -644,15 +659,44 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
     /// `.user` for both). A call whose markup is not already in the assistant
     /// text is echoed with the server's own plain-text call record rather than a
     /// dialect this backend cannot spell for every family.
+    ///
+    /// `isInkling2` is not a preference: that family's record keeps the calls
+    /// BESIDE the text and its template spells a call as its own
+    /// `<|message_model|>` block, so the generic ChatML shape is not a prompt it
+    /// was trained on. A spawned subagent on this checkpoint could not run one
+    /// until both halves were fixed -- the assistant turn is rendered by the
+    /// family, and the result is its bare payload rather than another dialect's
+    /// "Function result (…)" line.
     @MainActor
-    static func conversationTurns(from messages: [AgentBackendMessage]) -> [ChatPromptFormatter.ConversationTurn] {
+    static func conversationTurns(
+        from messages: [AgentBackendMessage], isInkling2: Bool = false
+    ) -> [ChatPromptFormatter.ConversationTurn] {
         messages.map { message in
             switch message {
             case .user(let text):
                 return ChatPromptFormatter.ConversationTurn(role: .user, text: text)
             case .assistant(let text, let thinking, let calls):
-                var lines: [String] = []
                 let reasoning = thinking.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isInkling2 {
+                    // `text` is the turn's visible prose with its call markup
+                    // already stripped (see `strippingToolCallBlocks`), which is
+                    // exactly what `renderedAssistantTurn` wants: it writes the
+                    // call blocks back from the record, in the family's order.
+                    let body = (try? Inkling2Prompt().renderedAssistantTurn(
+                        reasoning: reasoning.isEmpty ? nil : reasoning,
+                        content: text,
+                        typedCalls: calls.map {
+                            (
+                                name: $0.name,
+                                arguments: Inkling2ToolDialect.jsonArguments(
+                                    raw: $0.rawArguments, decoded: $0.arguments
+                                )
+                            )
+                        }
+                    )) ?? text
+                    return ChatPromptFormatter.ConversationTurn(role: .assistant, text: body)
+                }
+                var lines: [String] = []
                 if !reasoning.isEmpty {
                     lines.append(reasoning + TurnTextSplitter.canonicalReasoningCloseTag)
                 }
@@ -663,9 +707,14 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                 let body = lines.joined(separator: "\n\n")
                 return ChatPromptFormatter.ConversationTurn(role: .assistant, text: body.isEmpty ? "(no content)" : body)
             case .toolResult(_, let name, let content, _):
+                // Already the rendered, sanitized payload: the run loop builds it
+                // with `AgentHarness.renderToolResultForModel`. Inkling 2's tool
+                // message is that payload and nothing else, so the generic
+                // "Function result (…)" line would be extra text the family's
+                // template never writes.
                 return ChatPromptFormatter.ConversationTurn(
                     role: .user,
-                    text: "Function result (\(name)):\n\(content)",
+                    text: isInkling2 ? content : "Function result (\(name)):\n\(content)",
                     kind: .toolResult(name: name)
                 )
             }

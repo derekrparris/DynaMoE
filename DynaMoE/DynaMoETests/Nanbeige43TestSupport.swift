@@ -20,19 +20,42 @@ import XCTest
 @testable import DynaMoE
 
 /// The published checkpoint's relative path inside the hub cache.
+///
+/// A PREFERENCE, not a requirement: see `nanbeige43SnapshotDirectory`. A pinned
+/// hash is only the directory one download happened to produce, and a re-resolve
+/// of the same model lands on a different one.
 let nanbeige43SnapshotRelativePath =
     ".cache/huggingface/hub/models--Nanbeige--Nanbeige4.3-33B/snapshots/df919e1e2cf077a22204c78b6c826bf3db18bc08"
 
 /// The published checkpoint's snapshot directory, or a skip when it is absent.
+///
+/// The pin above is tried first; when it is missing, every other snapshot of the
+/// repository is asked whether it IDENTIFIES as Nanbeige 4.3
+/// (`ModelConfig.isNanbeige43Directory`, which is shape-based), and the first one
+/// that does is used. That keeps a re-resolved download from turning every case
+/// in this file into a skip while the run still reports "0 failures" -- the
+/// green-run-zero-coverage trap -- without letting a DIFFERENT checkpoint serve a
+/// case whose assertions describe this one.
 func nanbeige43SnapshotDirectory() throws -> URL {
-    let path = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(nanbeige43SnapshotRelativePath)
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let pinned = home.appendingPathComponent(nanbeige43SnapshotRelativePath)
     var isDirectory: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: path.path, isDirectory: &isDirectory),
-          isDirectory.boolValue else {
-        throw XCTSkip("the Nanbeige 4.3 snapshot is not downloaded at \(path.path)")
+    if FileManager.default.fileExists(atPath: pinned.path, isDirectory: &isDirectory),
+       isDirectory.boolValue {
+        return pinned
     }
-    return path
+    let snapshots = ".cache/huggingface/hub/models--Nanbeige--Nanbeige4.3-33B/snapshots"
+    let root = home.appendingPathComponent(snapshots)
+    let candidates = ((try? FileManager.default.contentsOfDirectory(
+        at: root, includingPropertiesForKeys: nil
+    )) ?? []).sorted { $0.lastPathComponent < $1.lastPathComponent }
+    for url in candidates where ModelConfig.isNanbeige43Directory(url) {
+        return url
+    }
+    throw XCTSkip(
+        "the Nanbeige 4.3 snapshot is not downloaded: \(pinned.path) is absent and no "
+            + "snapshot under \(root.path) identifies as Nanbeige 4.3"
+    )
 }
 
 /// Loads `directory` the way the APP loads it and installs it in the shared

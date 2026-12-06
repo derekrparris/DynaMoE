@@ -94,6 +94,27 @@ public nonisolated enum PromptMarkers {
         (DeepSeekV41PromptMarkers.familyDefault.toolCallEnd, "[tool_call_end]"),
         (DeepSeekV41PromptMarkers.familyDefault.toolOutputBegin, "[tool_output]"),
         (DeepSeekV41PromptMarkers.familyDefault.toolOutputEnd, "[/tool_output]"),
+        // Inkling 2's role and content blocks. Its template writes
+        // `<|message_model|>NAME<|content_invoke_tool_json|>{…}<|end_message|>`,
+        // so an `end_message` inside a tool payload closes the block it landed
+        // in and everything after it is read as another message of the same
+        // turn. The image placeholder is here too: it is the token the engine
+        // EXPANDS into a span, so one arriving as text would ask for a picture
+        // nobody attached. Taken from the marker struct rather than retyped.
+        (Inkling2PromptMarkers.familyDefault.system, "[message_system]"),
+        (Inkling2PromptMarkers.familyDefault.user, "[message_user]"),
+        (Inkling2PromptMarkers.familyDefault.model, "[message_model]"),
+        (Inkling2PromptMarkers.familyDefault.tool, "[message_tool]"),
+        (Inkling2PromptMarkers.familyDefault.contentText, "[content_text]"),
+        (Inkling2PromptMarkers.familyDefault.contentImage, "[content_image]"),
+        (Inkling2PromptMarkers.familyDefault.contentThinking, "[content_thinking]"),
+        (Inkling2PromptMarkers.familyDefault.contentModelEndSampling, "[content_model_end_sampling]"),
+        (Inkling2PromptMarkers.familyDefault.endMessage, "[end_message]"),
+        (Inkling2PromptMarkers.familyDefault.imagePlaceholder, "[image_placeholder]"),
+        (Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON, "[content_invoke_tool_json]"),
+        (Inkling2PromptMarkers.familyDefault.contentInvokeToolText, "[content_invoke_tool_text]"),
+        (Inkling2PromptMarkers.familyDefault.contentXML, "[content_xml]"),
+        (Inkling2PromptMarkers.familyDefault.contentToolError, "[content_tool_error]"),
     ]
 
     /// The subset that is control syntax for THIS app's own templates: the

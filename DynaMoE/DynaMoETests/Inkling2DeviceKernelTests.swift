@@ -8447,6 +8447,10 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                     + "run Tools/inkling2_logits_ref.py prompt --dtype float32"
             )
         }
+        // Before a single logit is compared: a dump recorded against another
+        // publication would be read as a numeric failure, or pass on the wrong
+        // model.
+        try inkling2RequireReferenceSnapshot(root)
         let snapshot = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
         guard FileManager.default.fileExists(atPath: snapshot.path) else {
@@ -8532,6 +8536,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 "no reference tail at \(tailPath): run Tools/inkling2_logits_ref.py tail"
             )
         }
+        // The same guard the prompt dump gets: a tail recorded against another
+        // publication is not a numeric result about this one.
+        try inkling2RequireReferenceSnapshot(tailRoot)
         // The prompt's own table comes from the full-range dump when it exists:
         // the tail file only carries the positions the continuation needs.
         var reference: [Int: (ids: [Int], logits: [Double])] = [:]

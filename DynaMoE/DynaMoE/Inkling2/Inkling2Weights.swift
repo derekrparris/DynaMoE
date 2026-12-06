@@ -460,8 +460,21 @@ nonisolated public struct Inkling2TensorRef: Sendable, Equatable {
             || upper.contains("F8_E4M3") || upper == "U8" || upper.contains("F8_E8M0")
     }
 
+    /// The tensor's element count, SATURATING rather than trapping.
+    ///
+    /// A shape comes out of a shard's header, and a corrupt header can name
+    /// digits that multiply past `Int.max`. The catalog is ceilinged on layer
+    /// numbers for exactly this reason (a name is not a bound); an unchecked
+    /// reduce here turned the same class of input into an arithmetic trap inside
+    /// the load, which is neither the named refusal the catalog exists to give
+    /// nor something a caller can handle. A saturated count fails the
+    /// shard-bounds check in `Inkling2SnapshotWeights` instead, which is where a
+    /// wrong shape belongs.
     public var elementCount: Int {
-        shape.reduce(1) { $0 * max(1, $1) }
+        shape.reduce(1) { partial, next in
+            let (product, overflow) = partial.multipliedReportingOverflow(by: max(1, next))
+            return overflow ? Int.max : product
+        }
     }
 }
 
@@ -649,7 +662,7 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
             // that merely looks split, and fusing it would invent an offset.
             let uniform = entries.allSatisfy { $0.subshape == subshape }
             let firstOffset = entries.first?.ref.byteOffset ?? 0
-            let perExpert = entries.first.map { ($0.ref.shape.reduce(1, *) ) } ?? 0
+            let perExpert = entries.first?.ref.elementCount ?? 0
             let stridesAgree = entries.allSatisfy { entry in
                 (entry.ref.byteOffset ?? 0) == firstOffset + UInt64(entry.index) * UInt64(perExpert * Self.storageWidth(entry.ref.dtype))
             }
@@ -1160,7 +1173,9 @@ extension Inkling2WeightCatalog {
             let extent = isLocal ? config.slidingWindowSize : config.relExtent
             if let ref = tensor(.attnRelLogitsProj, layer: layer) {
                 let expected = config.dRel * extent
-                let actual = ref.shape.reduce(1, *)
+                // `elementCount` saturates on a corrupt header rather than trapping,
+                // which is what makes this a reportable mismatch.
+                let actual = ref.elementCount
                 if actual != expected {
                     problems.append(
                         "layers.\(layer): \(checkpointLabel(.attnRelLogitsProj)) is \(ref.shape) "

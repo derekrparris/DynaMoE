@@ -428,6 +428,12 @@ extension Inkling2MetalForward {
         // over a window one row wider than the rows that exist. Every visit this
         // chunk touched goes back to where it started, on any exit that is not
         // the successful one.
+        //
+        // The undo is `rollbackOrReset` and not a per-visit `rollback`: a bare
+        // truncation leaves a rejected suffix's taps in the four convolution
+        // histories, and on a wrapped ring it cannot restore the window its
+        // target begins with at all. The sequence is the object that knows both
+        // halves, so it is what the failure path asks.
         let chunkStarts = Dictionary(
             uniqueKeysWithValues: host.states.enumerated().map {
                 ($0.offset, $0.element.committedPositions)
@@ -435,13 +441,8 @@ extension Inkling2MetalForward {
         )
         var chunkCompleted = false
         defer {
-            if !chunkCompleted {
-                for (visitIndex, start) in chunkStarts {
-                    let state = host.states[visitIndex]
-                    if state.committedPositions > start {
-                        state.rollback(to: start)
-                    }
-                }
+            if !chunkCompleted, let target = chunkStarts.values.min() {
+                host.sequence.rollbackOrReset(to: target)
             }
         }
 

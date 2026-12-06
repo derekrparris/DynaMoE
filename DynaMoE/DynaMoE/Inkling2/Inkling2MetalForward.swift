@@ -470,8 +470,24 @@ nonisolated public enum Inkling2AttentionSplit {
     /// machine: 24 heads x 32 splits is 768 threadgroups of 32 lanes.
     public static let minimumSplits = 32
     public static let targetChunk = 64
-    /// The device's 32,768 B of threadgroup memory, less the 32 reduction slots.
+    /// The device's 32,768 B of threadgroup memory, less the 32 reduction slots,
+    /// for a split that stages ONE row per chunk row.
     public static let maximumChunk = 8_160
+
+    /// The same ceiling, measured in CHUNK rows for a split that stages
+    /// `stagedRowsPerChunk` rows per chunk row.
+    ///
+    /// The per-head form stages one row; the grouped form stages one per query
+    /// head in the group (three on this checkpoint), so its budget is a third of
+    /// the rows. A caller that stages the wider shape has to ask for the
+    /// narrower ceiling -- dispatching `32 + 3 * chunk` floats under the
+    /// per-head guard overflowed the device's 32,768 bytes by 2 * chunk floats
+    /// from chunk 2,721, which is a long context (a split count of 256 means
+    /// ~697k rows) rather than an impossible one.
+    public static func maximumChunk(stagedRowsPerChunk: Int) -> Int {
+        let slack = 8_192 - 32
+        return max(1, slack / max(1, stagedRowsPerChunk))
+    }
 
     public static func plan(rowCount: Int) -> (splits: Int, chunk: Int) {
         let rows = max(1, rowCount)
@@ -3048,10 +3064,15 @@ nonisolated public final class Inkling2MetalForward {
         // rows that exist. `forwardHidden` already refuses to resume from a
         // half-committed sequence for the same reason, so a throw here gives
         // the row back instead of trusting the count.
+        //
+        // `cancelRingReservation` and not `rollback`: a reservation pushes no
+        // convolution row, and `rollback`'s clear of `historiesAreDeviceOwned`
+        // would make the next position re-upload the HOST's copy -- which a
+        // device-owned mirror has moved past -- over the rows the device wrote.
         var keptReservation = false
         defer {
             if reservation != nil, !keptReservation {
-                state.rollback(to: positionsBeforeReservation)
+                state.cancelRingReservation(to: positionsBeforeReservation)
             }
         }
 
@@ -3961,6 +3982,18 @@ nonisolated public final class Inkling2MetalForward {
         // against -- 24 threadgroups of 32 lanes, a reduction and three
         // barriers per row.
         let plan = Inkling2AttentionSplit.plan(rowCount: rows)
+        // The grouped form stages one row per (query head in the group), so its
+        // threadgroup-memory budget is a THIRD of the per-head form's. The chunk
+        // is chosen before the grouping is, so the ceiling is asked here: a
+        // `chunk` the grouped split cannot stage falls back to the per-head
+        // kernel, which always fits, rather than dispatching past the device's
+        // 32,768 bytes (which overflows from chunk 2,721 and is a long-context
+        // configuration, not an impossible one).
+        let groups = heads / kvHeads
+        let groupWidth = 3
+        let groupedFits =
+            plan.chunk <= Inkling2AttentionSplit.maximumChunk(stagedRowsPerChunk: groupWidth)
+        let grouped = groupsAttentionHeads && groups == groupWidth && groupedFits
         let values: [UInt32] = [
             UInt32(heads), UInt32(heads / kvHeads), UInt32(headDim), UInt32(kvWidth),
             UInt32(rows), UInt32(windowStartOverride ?? state.windowStart), UInt32(position),
@@ -3978,8 +4011,6 @@ nonisolated public final class Inkling2MetalForward {
             // reads 8.4 MB of window instead of 25.2. It is the published
             // grouping only: a group it did not score would leave a stale
             // partial, so any other ratio takes the per-head kernel.
-            let groups = heads / kvHeads
-            let grouped = groupsAttentionHeads && groups == 3
             encoder.setComputePipelineState(
                 try pipeline(
                     Inkling2MetalForward.floatSplitKernelName(
@@ -4098,6 +4129,10 @@ nonisolated public final class Inkling2MetalForward {
         // leaves the tail unused, so the rounding costs nothing but the padding
         // (slice 80 found this; it is the same class as the Engram gate's
         // partials being sized at `lanes / 32` floats).
+        //
+        // The WIDTH is inside the budget by construction: `grouped` is refused
+        // when the chunk is longer than the grouped split can stage, so this is
+        // at most 32,768 B for either form.
         let stagedBytes = threadgroupFloats * MemoryLayout<Float>.stride
         encoder.setThreadgroupMemoryLength((stagedBytes + 15) / 16 * 16, index: 0)
         Self.bumpDispatch()
@@ -6571,7 +6606,9 @@ nonisolated public final class Inkling2MetalForward {
         // loop never wrote -- and the forward survives across turns, so the next
         // turn's resume would attend over a window one row wider than the rows
         // that exist. The chunk driver makes the same promise for the same
-        // reason.
+        // reason, and both ask the SEQUENCE: a per-visit `rollback` leaves a
+        // rejected suffix's taps in the four convolution histories, and on a
+        // wrapped ring it cannot restore the window the target begins with.
         let positionStarts = Dictionary(
             uniqueKeysWithValues: host.states.enumerated().map {
                 ($0.offset, $0.element.committedPositions)
@@ -6579,13 +6616,8 @@ nonisolated public final class Inkling2MetalForward {
         )
         var positionCompleted = false
         defer {
-            if !positionCompleted {
-                for (visitIndex, start) in positionStarts {
-                    let state = host.states[visitIndex]
-                    if state.committedPositions > start {
-                        state.rollback(to: start)
-                    }
-                }
+            if !positionCompleted, let target = positionStarts.values.min() {
+                host.sequence.rollbackOrReset(to: target)
             }
         }
         try openSegment()

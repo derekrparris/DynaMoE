@@ -169,35 +169,69 @@ nonisolated public enum Inkling2ToolDialect {
     /// The stored record's arguments are TEXT, so each value is parsed as JSON
     /// when it parses and kept as a string otherwise -- the same rule the
     /// template's `args` apply, since it refuses a string where it expects an
-    /// object but takes any JSON value inside one.
+    /// object but takes any JSON value inside one. `jsonArguments` is the one copy
+    /// of that rule, and `Inkling2Prompt.renderedAssistantTurn` -- what the
+    /// history rebuild and a subagent run both call -- uses it too, so a replay
+    /// of a stored call and a rebuilt turn cannot re-render one record two ways.
     ///
     /// The one thing this cannot recover is the TYPE of a value that was a
     /// string looking like JSON: a stored `"123"` re-renders as the number 123,
     /// and a stored `"true"` as the boolean. `ParsedToolCall` keeps argument
     /// text and not its type, so the information is gone before this runs; the
     /// rule is applied uniformly so the same record always re-renders the same
-    /// way. (The history rebuild calls this rather than echoing the canonical
-    /// block, because that block is another dialect's spelling -- so a replay
-    /// of a stored call inherits this rule.)
+    /// way.
     public static func renderCall(
         name: String, arguments: [String: String], markers: Inkling2PromptMarkers = .familyDefault
     ) -> String {
-        var fields: [String] = []
-        for key in arguments.keys.sorted() {
-            let raw = arguments[key] ?? ""
-            let value: MCPJSONValue
-            if let data = raw.data(using: .utf8), let parsed = MCPJSONValue(data: data) {
-                value = parsed
-            } else {
-                value = .string(raw)
-            }
-            fields.append(
-                Inkling2TemplateJSON.quoted(key) + ":" + Inkling2TemplateJSON.compact(value)
+        let fields = jsonArguments(arguments)
+        var encoded: [String] = []
+        for key in fields.keys.sorted(by: Inkling2TemplateJSON.keyOrder) {
+            encoded.append(
+                Inkling2TemplateJSON.quoted(key) + ":"
+                    + Inkling2TemplateJSON.compact(fields[key] ?? .null)
             )
         }
         return markers.model + name + markers.contentInvokeToolJSON
-            + "{\"name\":" + Inkling2TemplateJSON.quoted(name) + ",\"args\":{" + fields.joined(separator: ",") + "}}"
+            + "{\"name\":" + Inkling2TemplateJSON.quoted(name) + ",\"args\":{"
+            + encoded.joined(separator: ",") + "}}"
             + markers.endMessage
+    }
+
+    /// A stored call's argument TEXT as JSON values: each value is parsed as JSON
+    /// when it parses and kept as a string otherwise -- the rule the template's
+    /// `args` apply, since it refuses a string where it expects an object but
+    /// takes any JSON value inside one.
+    ///
+    /// Shared by `renderCall` and `Inkling2Prompt.renderedAssistantTurn` so a
+    /// replayed call and a rebuilt history cannot re-render one record two ways.
+    /// The sorting is the CALLER's: both paths sort by
+    /// `Inkling2TemplateJSON.keyOrder`, the codepoint order the template's
+    /// `dictsort` uses, because `String.sorted()` compares Characters and the two
+    /// disagree for a multi-scalar key.
+    public static func jsonArguments(_ arguments: [String: String]) -> [String: MCPJSONValue] {
+        var fields: [String: MCPJSONValue] = [:]
+        for (key, raw) in arguments {
+            if let data = raw.data(using: .utf8), let parsed = MCPJSONValue(data: data) {
+                fields[key] = parsed
+            } else {
+                fields[key] = .string(raw)
+            }
+        }
+        return fields
+    }
+
+    /// The same conversion for a WIRE call: its `rawArguments` is the JSON text
+    /// the model wrote, so it is parsed whole and a number stays a number rather
+    /// than going through a per-value string. `decoded` is the fallback for a
+    /// call whose wire text was truncated or never recorded.
+    public static func jsonArguments(
+        raw: String, decoded: [String: Any] = [:]
+    ) -> [String: MCPJSONValue] {
+        if !raw.isEmpty, let data = raw.data(using: .utf8),
+           let parsed = MCPJSONValue(data: data), case .object(let fields) = parsed {
+            return fields
+        }
+        return decoded.mapValues { MCPJSONValue(any: $0) }
     }
 
     // MARK: - Freezing

@@ -463,6 +463,55 @@ nonisolated public struct Inkling2Prompt: Sendable {
         }
     }
 
+    /// A stored assistant turn rendered back into this family's own shape: a
+    /// reasoning block, a text block (when there is text), one model message per
+    /// call, and the end-of-sampling marker.
+    ///
+    /// This exists because a caller's record keeps the CALLS beside the text
+    /// rather than inside it (a session's tool-call rows, a subagent backend's
+    /// messages). Hand-assembling the turn is what went wrong before: the call
+    /// block was appended to the turn's TEXT, which put it inside
+    /// `<|content_text|>` -- a sequence this template never writes, and one the
+    /// live continuation does not produce (the model emits a call as its own
+    /// `<|message_model|>` block). A history rebuild that renders a turn
+    /// differently from the prompt the pin recorded loses the whole prefix, and
+    /// the loss is silent.
+    ///
+    /// The arguments go through the same rule the live replay uses
+    /// (`Inkling2ToolDialect.jsonArguments`), so a stored call re-renders byte for
+    /// byte the way `Inkling2ToolDialect.renderCall` writes it.
+    public func renderedAssistantTurn(
+        reasoning: String?,
+        content: String,
+        calls: [(name: String, arguments: [String: String])]
+    ) throws -> String {
+        try render(turn: .assistant(
+            reasoning: reasoning,
+            content: content,
+            calls: calls.map { call in
+                Inkling2ToolCall(
+                    name: call.name,
+                    arguments: Inkling2ToolDialect.jsonArguments(call.arguments)
+                )
+            }
+        ))
+    }
+
+    /// The same turn, for a caller that already holds TYPED arguments (a
+    /// subagent's wire call, whose `rawArguments` is still the JSON text the
+    /// model wrote). One renderer, so the two shapes cannot drift.
+    public func renderedAssistantTurn(
+        reasoning: String?,
+        content: String,
+        typedCalls: [(name: String, arguments: [String: MCPJSONValue])]
+    ) throws -> String {
+        try render(turn: .assistant(
+            reasoning: reasoning,
+            content: content,
+            calls: typedCalls.map { Inkling2ToolCall(name: $0.name, arguments: $0.arguments) }
+        ))
+    }
+
     /// The index just past this family's model role marker, when `text` is an
     /// assistant turn.
     ///

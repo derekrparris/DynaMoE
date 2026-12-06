@@ -6832,6 +6832,136 @@ checkpoint (2 positions, worst visit 1.455e-06). The only failure on this machin
 bar in a Debug build), the documented `-Onone` artifact that reads ~10 us at `-O`. `python3
 Tools/plan_lint.py` reports 0 findings, `python3 Tools/inkling2_logits_ref.py --selftest` passes.
 
+### Slice 116: The fifth PR review, and three seams the plan said were closed
+
+**What it is.** A fifth consolidated review of this PR: twelve findings, three of them marked `bug` and
+described as "wrong in ways the plan currently claims are fixed". That framing is the useful part. Two of
+the three were real, the third was real in a narrower place than the review had it, and the six `risk`
+items split into one genuine device defect, four latent-input defects no published fixture can reach, and
+one test-hygiene item that touched the operator's own machine.
+
+**The failure rollback cut the KV rows and left the taps (`#1`).** `Inkling2SequenceState.rollback` exists
+because a per-visit truncation "silently left a rejected suffix's taps in all four histories", and it also
+drops the rows `rollbackConvolutions(dropping:)` needs. Both failure defers bypassed it -- the chunk
+driver's and the position loop's -- by looping `visit.rollback(to:)`, which is the visited-typed half.
+Neither asked `rollbackIsExact`, so a wrapped ring was "rolled back" to a window the model could not have
+reached. `Inkling2SequenceState.rollbackOrReset(to:)` is the one exit now: exact truncation when the cut is
+provably a state a fresh run would hold, `reset()` otherwise, and it also refuses the truncation when a
+devices owns the histories (the host copy is behind the mirror, so clearing the ownership flag made the
+next position re-upload stale rows over it). `Inkling2VisitState.rollbackOrReset(to:)` is the same rule for
+one visit. `attentionHalf`'s own `defer` is the third site and it is a different case: a reservation pushes
+no convolution row, so `cancelRingReservation(to:)` undoes the booking through `truncateRing` and
+deliberately does NOT touch `historiesAreDeviceOwned` -- the review's "re-uploads the stale host copy" is
+exactly what a plain `rollback` there would have done on the next position. `ringCutIsExact(to:)` is the
+ring-only predicate that made the split honest, because `rollbackIsExact`'s history half answers "no" for
+every position past `historyDepth` and would have reset a cache nothing was wrong with.
+
+**The history rebuild nested the call inside the text block (`#2`).** `ContentView`'s Inkling branch built
+an assistant turn as `reasoning + close + prose` and then APPENDED the family's call block, which put it
+inside `<|content_text|>`. The template never writes that, and the live continuation does not: the model
+emits a call as its own `<|message_model|>` block. So a thinking-on tool turn re-rendered differently from
+the prompt its pin recorded, and a follow-up lost the whole prefix. `Inkling2Prompt.renderedAssistantTurn`
+is now the one writer (reasoning block, text block, one call block per call, end marker), and it shares the
+argument conversion with `Inkling2ToolDialect.renderCall` -- which also moved from `String.sorted()` to the
+template's codepoint `keyOrder`, because the two disagree for a multi-scalar key.
+
+**The tool payload bypassed the sanitizer (`#3`).** The Inkling `.toolResult` branch rendered `turn.text`
+straight into a `content_text` block while the DeepSeek branch beside it crossed
+`AgentHarness.sanitizeToolPayload`, and `PromptMarkers.substitutions` had no Inkling entry at all -- so
+`<|end_message|>` in a fetched page closed the tool block and let the rest of the page speak as the model.
+The sanitizer now runs there with the same local-file/broad split the live loop uses, and every marker
+`Inkling2PromptMarkers.familyDefault` names is in the table, image placeholder included (a placeholder
+arriving as text asks the engine for a span nobody attached).
+
+**A spawned subagent could not run this template (`#4`).** `LocalAgentBackend`'s rebuild was the generic
+one for every family: a Qwen-shaped call echo, a `"Function result (…)"` prefix, and no `tool_declare`,
+because `formatConversation`'s `inklingTools` was never passed. The run's own tools now travel as
+`Inkling2ToolDeclaration`s, the assistant turn renders through `renderedAssistantTurn`, and the tool result
+is its bare payload -- which is what the family's tool message is. Every other family keeps the generic
+shape, pinned by a second case.
+
+**Four latent-input defects, none reachable from a published fixture.** (a) The fused route mixture's
+DOWN projection reads its activation as `float4` at `route * intermediate`, so a legal
+`moe_intermediate_size` that is even but not a multiple of four put every route past the first two floats
+into an unaligned load; the two bodies that do a vector activation read now take an `activationAligned`
+argument the kernel computes from the route stride, and the scalar loop is the fallback. (b)
+`Inkling2SequenceState.init` passed the RAW `maxPositions` to each visit's `maxRows` while clamping its own
+copy to `max(1, …)`, so a checkpoint declaring no maximum length made `checkCapacity` refuse position 0 for
+ever; it passes the clamped count. (c) `Inkling2TensorRef.elementCount` multiplied header digits
+unchecked, which is an arithmetic TRAP on a corrupt shard -- the same class of input the catalog is already
+ceilinged for on layer numbers; it saturates, and `Inkling2SnapshotWeights.bytes(of:)` checks both
+multiplies so the result is the named shape refusal. (d) The grouped attention split staged
+`32 + 3 * chunk` floats under a guard derived for `32 + chunk`, which overruns the device's 32,768 B from
+chunk 2,721 (a 256-split means ~697k rows, i.e. a long context rather than an impossible one);
+`Inkling2AttentionSplit.maximumChunk(stagedRowsPerChunk:)` is the ceiling per staged width and the caller
+falls back to the per-head kernel when the chunk does not fit it.
+
+**E8M0 byte 0 was two different numbers (`#10`).** `Inkling2ProjectionQuantization.scale(for:)` reads a zero
+scale byte as 0.0 and its doc says the device already does; `inkling_e8m0_bits` answered `2^-127`, because
+the format's meaning won over the port's convention. The rest of the shader file already used the shift
+form, which is +0.0 at byte 0, so the helper was the outlier rather than the rule. It is the shift now. No
+published weight reaches this (a zero byte needs a block whose maximum is below ~5e-36), which is why it is
+a seam: the host and the device disagreed on a block, and a block is not a rounding step.
+
+**Snapshot pins turned coverage into skips, and nothing checked a dump's provenance (`#9`).** Both published
+fixtures keyed on one snapshot HASH, so a re-resolve of the same model skipped every case while the run
+reported "0 failures" -- the trap this repo already documents twice. Resolution is by CONTENT now: the pin
+is tried first, then every snapshot of the repository is asked whether its `tokenizer.json` is the validated
+file (the cheapest fact that decides every token id), and Nanbeige asks `ModelConfig.isNanbeige43Directory`.
+A genuinely different publication still skips, which is correct. The second half is that
+`Tools/inkling2_logits_ref.py` writes `provenance.snapshot` and no Swift reader looked at it: a stale `/tmp`
+dump was compared against this machine's weights. `inkling2RequireReferenceSnapshot` is asked before a
+dump's numbers are used, at all four readers, and names both snapshots.
+
+**Test hygiene that touched the operator's machine (`#5`).** `Inkling2DogfoodTests`' ceiling case
+hand-rolled the start-server dance without `useOverrideStore`, so its two 400 rows landed in the
+developer's real `server-requests.sqlite`; it uses the shared fixture now, which is also one fewer copy of
+that sequence.
+
+**And two nits that were real.** `Inkling2Preflight.check`'s `replyBudget` was discarded, so a turn ran
+with the caller's `maxTokens` even when the prompt had already claimed the positions -- the run then wrote
+past the provisioned cache and the sequence refused mid-turn; the budget is `min`'d into the sampling
+settings now, which is also what gives the helper its production caller. `Inkling2MemoryPlan.make`'s
+`chunkPositions` parameter was never read and is gone (the width belongs to
+`requiredBytes(expertSlots:chunkPositions:)`, which is where a block's extra rows are priced).
+
+**And one red case that predates this slice, in the same area.** Running the prompt suites turned up
+`DeepSeekV41ChatPromptFormatterTests.testTheLiveContinuationSuffixMatchesTheHistoryRender` failing on the
+PREVIOUS tree as well (verified by stashing this slice's changes and rebuilding), which is why it is repaired
+here rather than blamed on a change. The fixture handed the live path a BARE payload and the history path the
+same string: both choose a sanitizer pass from the tool's NAME, so `shell_run` (a local-file tool, the narrow
+pass) made the two sides different passes, and the assertion could not hold on any machine. It now builds the
+production shape on both sides (`toolSuccessJSON` -> `renderToolResultForModel`) and the role marker still
+proves the passes agree.
+
+**Files.** `Inkling2/Inkling2KVCache.swift`, `Inkling2/Inkling2ChunkDriver.swift`,
+`Inkling2/Inkling2MetalForward.swift`, `Inkling2/Inkling2Prompt.swift`,
+`Inkling2/Inkling2ToolDialect.swift`, `Inkling2/Inkling2Weights.swift`,
+`Inkling2/Inkling2SnapshotWeights.swift`, `Inkling2/Inkling2MemoryPlan.swift`,
+`ComputeShaders.metal`, `ChatPromptFormatter.swift`, `PromptMarkers.swift`, `ContentView.swift`,
+`CompletionEngine.swift`, `Subagents/LocalAgentBackend.swift`, and the test files below.
+
+**Verification.** `xcodebuild build-for-testing` clean at `-O`. The pure-logic suite is green: the changed
+and neighbouring classes together run **205 tests, 0 failures, 8 skipped** (the skips are the `/tmp`-dump
+gates, as in slice 115), and `Inkling2KVStorageTests` is **29, 0 failures** including five new cases -- a
+rollback that drops the convolution rows it removed, one past a wrapped ring that RESETS, a reservation
+cancel that leaves `historiesAreDeviceOwned` alone, a full-visit cancel that keeps the resident prefix, and a
+sequence with no declared maximum that still accepts position 0. New prompt cases pin the stored-tool-turn
+rendering (the call block is its own model message exactly once, and the splitter reads it back), the marker
+sanitizer (eight Inkling markers, none surviving), the subagent shape (both directions), the grouped staging
+ceiling (8,160 against 2,720), and a corrupt shape saturating rather than trapping. On the published
+checkpoint, `Inkling2PublishedTensorTests` (7, 0 failures) resolves through the content-based snapshot lookup
+and `Inkling2DogfoodTests` (3, 0 failures) passes through the shared fixture, including the two-protocol
+ceiling case that used to write the operator's log. The prompt and adapter suites beside the change are green
+too: `DeepSeekV41ChatPromptFormatterTests` (11, 0 failures -- including the case repaired above),
+`ChatPromptFormatterConversationTests` (22), `ServerImagePartsTests` (31), `OpenAIAdapterLogicTests` (45),
+`AnthropicAdapterLogicTests` (30), `ServerHardeningLogicTests` (13), `ServerStreamSafetyTests` (7) and
+`ServerToolArgumentTests` (4). A final consolidated run of every suite this slice touched -- the Inkling 2
+logic classes above plus the DeepSeek prompt, adapter, published-tensor and dogfood suites -- reports
+**166 tests, 0 failures, 3 skipped**. The Metal file compiles clean (`xcrun metal -fsyntax-only`, one pre-existing
+unused-variable warning at `ComputeShaders.metal:7934`), which is what exercises the new
+`activationAligned` parameter and the E8M0 decode.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**

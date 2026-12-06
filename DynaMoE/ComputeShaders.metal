@@ -15902,11 +15902,20 @@ inline float inkling_e2m1_folded(uint code) {
     return as_type<float>(as_type<uint>(v) | ((code & 0x8u) << 28));
 }
 
-// An E8M0 block scale, which is already an exponent: `exp2(byte - 127)` is the
-// bit pattern of that exponent. Zero is the one byte the trick gets wrong (a
-// zero field reads as 0.0, while `exp2(-127)` is the smallest subnormal).
+// An E8M0 block scale, which is already an exponent: `byte << 23` is the bit
+// pattern of that exponent. ZERO is the byte this port gives a different
+// meaning to, and it is 0.0, not `exp2(-127)`.
+//
+// `Inkling2ProjectionQuantization.scaleByte` answers 0 for a block whose maximum
+// cannot be carried (a subnormal magnitude: the exponent would fall below the
+// format's floor), which is its way of saying "this block contributes nothing".
+// The host's `scale(for:)` reads that back as 0.0 and this decode did not, so
+// the two backends disagreed on exactly those blocks: real numbers on the host,
+// a nonzero projection on the device. `as_type<float>(0u << 23)` is +0.0, which
+// is why the shift form used elsewhere in this file is already correct; this
+// helper now is too.
 inline float inkling_e8m0_bits(uint byte) {
-    return byte == 0 ? exp2(-127.0f) : as_type<float>(byte << 23);
+    return as_type<float>(byte << 23);
 }
 
 // `inkling_expert_row_f32` with the decodes above and nothing else moved: the
@@ -16188,7 +16197,15 @@ inline void inkling_expert_row_group_body(
     threadgroup float* laneTable,
     // Slice 73's register copy, for mode 9: this lane's own magnitude, which the
     // block loop reads back through `simd_shuffle` when its nibble names it.
-    float regEntry
+    float regEntry,
+    // Whether this dispatch's activation base is 16-byte aligned. Two of the
+    // branches below read the activation as `float4`, and a merely EVEN
+    // intermediate width puts route `n`'s base at `n * intermediate`, which for
+    // an odd multiple of two lands two floats in. Metal does not pad that: the
+    // load reads rubbish for every route past the first. The caller knows the
+    // route stride, so it passes the answer rather than this body guessing at a
+    // pointer.
+    bool activationAligned = true
 ) {
     if (plan != nullptr) {
         InklingRouteEntry entry = plan[planIndex];
@@ -16228,7 +16245,8 @@ inline void inkling_expert_row_group_body(
         // A ragged last block would split the warp across the two branches, and
         // mode 9's collective cannot run in a subset, so it takes the fallback
         // for the whole warp when the columns do not fill their blocks.
-        bool vectors = layoutIsNVFP4 && vectorLoads && blockSize == 16
+        bool vectors = layoutIsNVFP4 && vectorLoads && activationAligned
+            && blockSize == 16
             && first + 16 <= logicalColumns
             && (MODE != 9u || (logicalColumns % blockSize) == 0u);
         if (vectors) {
@@ -16587,7 +16605,10 @@ inline void inkling_expert_row_hoist_body(
     uint64_t slotStride,
     bool planUsesGateUp,
     uint tid,
-    uint row
+    uint row,
+    // Whether the activation base is 16-byte aligned; see
+    // `inkling_expert_row_group_body`.
+    bool activationAligned = true
 ) {
     if (plan != nullptr) {
         InklingRouteEntry entry = plan[planIndex];
@@ -16607,7 +16628,8 @@ inline void inkling_expert_row_hoist_body(
         float scale = inkling_e4m3_bits(
             scales[scaleBase + (SCALE_PER_32 ? (block >> 1) : block)]) * outerScale;
         float acc = 0.0f;
-        if (vectorLoads && blockSize == 16 && first + 16 <= logicalColumns) {
+        if (vectorLoads && activationAligned && blockSize == 16
+            && first + 16 <= logicalColumns) {
             float4 act0 = *((device const float4*)(in));
             float4 act1 = *((device const float4*)(in + 4));
             float4 act2 = *((device const float4*)(in + 8));
@@ -16676,7 +16698,8 @@ kernel void NAME(                                                             \
         outVector + (uint64_t)group.y * outputRouteStride,                    \
         logicalColumns, weightRowStride, scaleRowStride, blockSize,           \
         outerScale, weightOffset, scaleOffset,                                \
-        plan, group.y, slotStride, planUsesGateUp, tid.x, group.x);           \
+        plan, group.y, slotStride, planUsesGateUp, tid.x, group.x,           \
+            (((uint64_t)group.y * inputRouteStride) & 3u) == 0);             \
 }
 INKLING_EXPERT_HOIST_ROUTES_KERNEL(inkling_expert_row_hoist_routes_f32, false)
 INKLING_EXPERT_HOIST_ROUTES_KERNEL(inkling_expert_row_hoist_routes_p32_f32, true)
@@ -16737,7 +16760,8 @@ kernel void NAME(                                                             \
         logicalColumns, weightRowStride, scaleRowStride, blockSize,           \
         layoutIsNVFP4, outerScale, weightOffset, scaleOffset,                 \
         plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows,      \
-        nullptr, nullptr, 0.0f);                                              \
+        nullptr, nullptr, 0.0f,                                              \
+            (((uint64_t)group.y * inputRouteStride) & 3u) == 0);             \
 }
 INKLING_EXPERT_ROW_GROUP_PLAN_ROUTES_KERNEL(inkling_expert_row_group1_plan_routes_f32, 1, true)
 // The same fused route body with `inkling_round_bf16` dropped. Slice 65 priced
@@ -16790,7 +16814,8 @@ kernel void NAME(                                                             \
         logicalColumns, weightRowStride, scaleRowStride, blockSize,           \
         layoutIsNVFP4, outerScale, weightOffset, scaleOffset,                 \
         plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows,      \
-        decodeTable, nullptr, 0.0f);                                          \
+        decodeTable, nullptr, 0.0f,                                          \
+            (((uint64_t)group.y * inputRouteStride) & 3u) == 0);             \
 }
 INKLING_EXPERT_ROW_ABLATION_KERNEL(inkling_expert_row_nodecode_plan_routes_f32, 1)
 INKLING_EXPERT_ROW_ABLATION_KERNEL(inkling_expert_row_noload_plan_routes_f32, 2)
@@ -16840,7 +16865,8 @@ kernel void NAME(                                                             \
         logicalColumns, weightRowStride, scaleRowStride, blockSize,            \
         layoutIsNVFP4, outerScale, weightOffset, scaleOffset,                  \
         plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows,       \
-        decodeTable, laneTable, 0.0f);                                         \
+        decodeTable, laneTable, 0.0f,                                        \
+            (((uint64_t)group.y * inputRouteStride) & 3u) == 0);             \
 }
 INKLING_EXPERT_ROW_LANE_TABLE_KERNEL(inkling_expert_row_lanetable_plan_routes_f32)
 #undef INKLING_EXPERT_ROW_LANE_TABLE_KERNEL
@@ -16888,7 +16914,8 @@ kernel void NAME(                                                             \
         logicalColumns, weightRowStride, scaleRowStride, blockSize,           \
         layoutIsNVFP4, outerScale, weightOffset, scaleOffset,                 \
         plan, group.y, slotStride, planUsesGateUp, tid.x, group.x, rows,      \
-        decodeTable, laneTable, regEntry);                                    \
+        decodeTable, laneTable, regEntry,                                    \
+            (((uint64_t)group.y * inputRouteStride) & 3u) == 0);             \
 }
 INKLING_EXPERT_ROW_REG_TABLE_KERNEL(inkling_expert_row_regtable_plan_routes_f32)
 #undef INKLING_EXPERT_ROW_REG_TABLE_KERNEL

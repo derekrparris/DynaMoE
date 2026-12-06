@@ -189,12 +189,16 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         layer < max(0, config.numHiddenLayers - 4) ? .nvfp4 : .mxfp8
     }
 
+    /// There is deliberately no `chunkPositions` here. The plan prices ONE
+    /// position's loop messages, and `requiredBytes(expertSlots:chunkPositions:)`
+    /// adds the extra rows a caller's BLOCK needs; taking the width here as well
+    /// would have meant two places deciding it, and the parameter was never read
+    /// -- a knob that only looks like a knob is worse than none.
     public static func make(
         config: Inkling2Config,
         catalog: Inkling2WeightCatalog?,
         contextLength: Int,
-        kvElementBytes: Int = 2,
-        chunkPositions: Int = 1
+        kvElementBytes: Int = 2
     ) -> Inkling2MemoryPlan {
         let context = max(0, contextLength)
         // One attention visit's K+V per token: two tensors of `kvHeads * headDim`.

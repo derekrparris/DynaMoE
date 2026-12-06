@@ -4692,11 +4692,9 @@ struct ContentView: View {
                         role: .user, text: cleanMsg + attachmentNotice, imageGrids: grids
                     ))
                 } else if msg.role == .assistant {
-                    var body = cleanMsg
-                    if hasReasoning {
-                        let think = msg.thinkingContent!.trimmingCharacters(in: .whitespacesAndNewlines)
-                        body = think + TurnTextSplitter.canonicalReasoningCloseTag + body
-                    }
+                    let think = (msg.thinkingContent ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let reasoning: String? = think.isEmpty ? nil : think
                     // A tool turn's call is rendered from its own record, always:
                     // the reply's `content` carries it in the canonical block
                     // (what `Inkling2Reply` produces and what every other family
@@ -4704,17 +4702,30 @@ struct ContentView: View {
                     // so leaving it in place would render the call twice -- once
                     // as prose inside a text block and once as the family's own
                     // call block.
+                    //
+                    // And the turn is rendered in the family's OWN SHAPE rather
+                    // than by appending the call block to the text. Appending put
+                    // the call INSIDE `<|content_text|>`, which is a sequence this
+                    // template never writes, while the live continuation writes it
+                    // as its own `<|message_model|>` block -- so a thinking-on tool
+                    // turn re-rendered differently from the prompt its pin
+                    // recorded, and the follow-up lost the whole prefix.
                     if let calls = msg.toolCalls, !calls.isEmpty {
-                        body = Inkling2Reply.removingCallBlocks(body, markers: markers)
+                        let prose = Inkling2Reply.removingCallBlocks(cleanMsg, markers: markers)
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                        for call in calls {
-                            let rendered = Inkling2ToolDialect.renderCall(
-                                name: call.name, arguments: call.arguments, markers: markers
-                            )
-                            body += (body.isEmpty ? "" : "\n") + rendered
+                        let rendered = (try? Inkling2Prompt().renderedAssistantTurn(
+                            reasoning: reasoning,
+                            content: prose,
+                            calls: calls.map { (name: $0.name, arguments: $0.arguments) }
+                        )) ?? prose
+                        turns.append(.init(role: .assistant, text: rendered))
+                    } else {
+                        var body = cleanMsg
+                        if let reasoning {
+                            body = reasoning + TurnTextSplitter.canonicalReasoningCloseTag + body
                         }
+                        turns.append(.init(role: .assistant, text: body))
                     }
-                    turns.append(.init(role: .assistant, text: body))
                     for call in msg.toolCalls ?? [] {
                         guard let output = call.output ?? call.error, !output.isEmpty else { continue }
                         turns.append(.init(

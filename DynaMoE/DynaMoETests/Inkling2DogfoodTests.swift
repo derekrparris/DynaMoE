@@ -225,41 +225,16 @@ final class Inkling2DogfoodTests: XCTestCase {
     /// asserts the code. Both are the same condition, and before this slice the
     /// OpenAI half answered `invalid_request_error` with NO code at all.
     func testThePromptCeilingRefusesWithTheContextLengthCodeOnBothProtocols() async throws {
-        let loaded = try inkling2ConfigureAppOrderEngine()
-        let defaults = UserDefaults.standard
-        let saved = [
-            ServerController.enabledKey,
-            ServerController.portKey,
-            ServerController.apiKeyKey,
-            ServerController.maxPromptTokensKey
-        ].map { ($0, defaults.object(forKey: $0)) }
-        func restore() {
-            for (key, value) in saved {
-                if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
-            }
-            inkling2UnconfigureAppOrderEngine()
-        }
+        // The shared fixture rather than a hand-rolled start: it installs an
+        // IN-MEMORY request log, so these two 400 rows do not land in the
+        // operator's own `server-requests.sqlite`. This case used to copy the
+        // start/restore dance without that one line, which is precisely the line
+        // that keeps an app-hosted suite out of the developer's machine.
         let port = TestServerPort.inkling2Dogfood
-        defaults.set(true, forKey: ServerController.enabledKey)
-        defaults.set(port, forKey: ServerController.portKey)
-        defaults.removeObject(forKey: ServerController.apiKeyKey)
-        defaults.set(8, forKey: ServerController.maxPromptTokensKey)
-        if ServerController.shared.isRunning { await ServerController.shared.stop() }
-        ServerController.shared.start()
+        let fixture = try await inkling2StartServerFixture(
+            port: port, settings: [ServerController.maxPromptTokensKey: 8]
+        )
         do {
-            let deadline = Date().addingTimeInterval(20)
-            var listening = false
-            while Date() < deadline {
-                if let (_, response) = try? await URLSession.shared.data(
-                    from: URL(string: "http://127.0.0.1:\(port)/health")!
-                ), (response as? HTTPURLResponse)?.statusCode == 200 {
-                    listening = true
-                    break
-                }
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-            try XCTSkipUnless(listening, "the local server never answered /health on port \(port)")
-
             let body = """
             {"model":"any","max_tokens":8,"messages":[{"role":"user","content":"The capital of France is"}]}
             """
@@ -306,13 +281,9 @@ final class Inkling2DogfoodTests: XCTestCase {
                 anthropicText
             )
         } catch {
-            await ServerController.shared.stop()
-            restore()
-            withExtendedLifetime(loaded) {}
+            await fixture.restore()
             throw error
         }
-        await ServerController.shared.stop()
-        restore()
-        withExtendedLifetime(loaded) {}
+        await fixture.restore()
     }
 }
