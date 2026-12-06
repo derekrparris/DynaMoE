@@ -846,15 +846,28 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
         )
     }
 
-    /// A count mismatch is fail-closed: nothing is rendered, so the prompt is left
-    /// without the placeholders the pictures need and the engine refuses the turn
-    /// by name. Repeating or dropping a marker would shift every later position.
+    /// A count mismatch on a turn that HAS a picture is fail-closed: nothing is
+    /// rendered, so the prompt is left without the placeholders the pictures need
+    /// and the engine refuses the turn by name. Repeating or dropping a marker
+    /// would shift every later position.
+    ///
+    /// A turn with NO picture is the other case, and this test used to pin it
+    /// backwards. There is no placeholder for a sentinel to be, so a literal one
+    /// -- a file's contents, a fetched page, a tool payload -- is DATA: it is
+    /// stripped and the words survive. Rendering nothing emptied the turn and
+    /// nothing downstream refused it, because the engine's own check compares
+    /// zero placeholders with zero spans and agrees.
     func testAPictureCountThatDisagreesWithItsMarkersRendersNothing() {
         let sentinel = ServerImageParts.imagePlaceholder
         XCTAssertEqual(
             ChatPromptFormatter.inklingContentParts(text: "before \(sentinel) after", grids: []),
+            [.text("before  after")],
+            "with no picture a sentinel is data: stripped, and the words kept"
+        )
+        XCTAssertEqual(
+            ChatPromptFormatter.inklingContentParts(text: sentinel, grids: []),
             [],
-            "a sentinel with no picture has nowhere to go"
+            "a turn of nothing but a sentinel is nothing"
         )
         XCTAssertEqual(
             ChatPromptFormatter.inklingContentParts(

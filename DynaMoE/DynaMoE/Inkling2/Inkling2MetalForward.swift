@@ -5968,9 +5968,18 @@ nonisolated public final class Inkling2MetalForward {
         }
         try encodeRoutePlan(encoder: encoder, table: table, workspace: workspace, arena: arena)
         installed.arena.recordDeviceAddresses(topK)
-        // The accumulator is `.storageModeShared` and the previous visit's buffer
-        // was waited on before this one encoded, so a host clear is ordered
-        // against the folds that follow it.
+        // The accumulator is `.storageModeShared`. On the per-visit walk the
+        // previous visit's buffer was waited on before this one encoded, so this
+        // host clear is ordered against the folds that follow it. The POSITION
+        // loop commits once a position, so nothing is waited on mid-position and
+        // the previous visit's history push -- a blit sourced from THIS buffer --
+        // is only encoded at the next visit, i.e. neither strictly before nor
+        // after this write. `testAPositionOnOneCommitMatchesTheVisitsWalk` runs
+        // the loop over TWO positions against the per-visit walk to be able to
+        // see exactly that, and the two agree to 9.7e-7 relative, so the clear
+        // was left where it is rather than moved on a theory. `flushPending`
+        // also fills this buffer as a blit ordered between two visits, which is
+        // the belt to this braces.
         let accumulator = workspace.residualAccumulator.contents()
             .bindMemory(to: Float.self, capacity: hiddenWidth)
         for index in 0..<hiddenWidth { accumulator[index] = 0 }
@@ -6555,6 +6564,30 @@ nonisolated public final class Inkling2MetalForward {
             pendingReads = false
         }
 
+        // A reservation advances a visit's ring at ENCODE time and this function
+        // throws from a dozen places after the first one. `attentionHalf` gives
+        // its OWN row back through a `defer`; the visits this position already
+        // completed do not, so a throw would leave the counters claiming rows the
+        // loop never wrote -- and the forward survives across turns, so the next
+        // turn's resume would attend over a window one row wider than the rows
+        // that exist. The chunk driver makes the same promise for the same
+        // reason.
+        let positionStarts = Dictionary(
+            uniqueKeysWithValues: host.states.enumerated().map {
+                ($0.offset, $0.element.committedPositions)
+            }
+        )
+        var positionCompleted = false
+        defer {
+            if !positionCompleted {
+                for (visitIndex, start) in positionStarts {
+                    let state = host.states[visitIndex]
+                    if state.committedPositions > start {
+                        state.rollback(to: start)
+                    }
+                }
+            }
+        }
         try openSegment()
         for step in steps {
             switch step.kind {
@@ -6768,6 +6801,9 @@ nonisolated public final class Inkling2MetalForward {
         )
         encoder.endEncoding()
         try closeSegment()
+        // Every visit wrote all of its rows, so the failure rollback above stands
+        // down (this covers both the no-read-back arm and the read-back one).
+        positionCompleted = true
         guard wantsOutput else { return [] }
         return readBack(workspace.projectionOutput, count: hiddenWidth)
     }

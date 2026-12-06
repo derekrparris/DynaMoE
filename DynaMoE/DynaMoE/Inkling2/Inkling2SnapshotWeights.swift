@@ -382,10 +382,17 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
         // The scale bank is [experts][rows][columns] as well, and it is read
         // with the SAME expert index: a bank with fewer experts than the weight
         // bank would run past its own allocation, and a rank below three would
-        // trap on the subscripts below rather than refuse.
-        guard scaleRef.shape.count == 3, expert >= 0, expert < scaleRef.shape[0] else {
+        // trap on the subscripts below rather than refuse. The ROW count is
+        // cross-checked for the same reason -- a block scale is one entry per
+        // (row, block), so a scale bank short of a row dequantizes one row with
+        // the next row's scales, which is a wrong number rather than a fault.
+        // `Inkling2WeightCatalog.validate` refuses both at load; this is the
+        // guard for a caller that built a source without validating.
+        guard scaleRef.shape.count == 3, expert >= 0, expert < scaleRef.shape[0],
+              scaleRef.shape[1] == rows else {
             throw Inkling2ForwardError.shapeMismatch(
-                "expert \(expert) of the \(role.rawValue) scale bank \(scaleRef.shape)"
+                "expert \(expert) of the \(role.rawValue) scale bank \(scaleRef.shape), "
+                    + "whose weight bank is \(ref.shape)"
             )
         }
         let scaleWidth = Self.elementWidth(scaleRef.dtype)

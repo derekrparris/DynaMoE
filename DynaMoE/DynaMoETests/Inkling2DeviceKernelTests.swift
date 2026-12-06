@@ -9180,14 +9180,18 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     ///
     /// The last two must agree BIT for bit, because a commit boundary is not
     /// arithmetic; the loop against the walk is held to the parity case's own
-    /// 1e-3 bar. Opt-in for a second position:
-    /// `touch /tmp/dynamoe_inkling2_position_parity`. One position is not
-    /// enough for every state this checks (`sconv_kernel_size` is 4, so the
-    /// convolution mirror's ring only wraps at position 4), which is why
-    /// `testWhatAPrefillChunkPaysForItsLogits` compares EVERY position of the
-    /// first chunk and is not opt-in for that comparison: this case installs
-    /// three arenas a position, and eight of those is more memory than the run
-    /// needs to answer the question.
+    /// 1e-3 bar.
+    ///
+    /// TWO positions by default, because position 0 cannot see the cross-visit
+    /// state at all: the loop pushes a visit's four convolution rows into the
+    /// device mirror as a BLIT encoded at the NEXT visit, and a visit's history
+    /// is only ever read at the next POSITION. That is the ordering this case
+    /// exists to hold -- the fold accumulator is cleared by `flushPending` as a
+    /// fill ordered between two visits, NOT on the host, which used to land
+    /// before the GPU ran the previous visit's push and handed the
+    /// post-MLP convolution zeros. Any number of positions is opt-in
+    /// (`touch /tmp/dynamoe_inkling2_position_parity`) because each one installs
+    /// three arenas, and this is where a rollback/ring-wrap question is read.
     func testAPositionOnOneCommitMatchesTheVisitsWalk() throws {
         let snapshot = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
@@ -9261,7 +9265,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let extended = FileManager.default.fileExists(
             atPath: "/tmp/dynamoe_inkling2_position_parity"
         )
-        let positions = min(extended ? 2 : 1, promptIds.count)
+        // Two by default: see the doc -- position 1 is the first one that reads
+        // a row a previous position's visit pushed.
+        let positions = min(extended ? 4 : 2, promptIds.count)
         for position in 0..<positions {
             // A: the per-visit walk.
             var walkLogits: [Float] = []

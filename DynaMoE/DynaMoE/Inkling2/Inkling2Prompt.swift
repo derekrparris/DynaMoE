@@ -463,6 +463,52 @@ nonisolated public struct Inkling2Prompt: Sendable {
         }
     }
 
+    /// The index just past this family's model role marker, when `text` is an
+    /// assistant turn.
+    ///
+    /// What precedes the marker may only be FRAMING: whitespace, and the
+    /// begin-of-text token, which a tokenizer emits ahead of the first
+    /// generated token and which a raw generation then carries as TEXT. Prose
+    /// before a marker is not framing.
+    ///
+    /// Both reducers in this port locate the head HERE -- this one and
+    /// `Inkling2Reply.split` -- because they used to disagree: `split`
+    /// accepted whitespace-only framing while this required the marker at
+    /// index 0, so a turn whose BOS arrived as text was reduced by one and
+    /// refused by the other. The refusal is not harmless: it renders the
+    /// family's own control markers into `content`.
+    public func assistantTurnBodyStart(in text: String) -> String.Index? {
+        let cursor = skippingFraming(in: text)
+        guard text[cursor...].hasPrefix(markers.model) else { return nil }
+        return text.index(cursor, offsetBy: markers.model.count)
+    }
+
+    /// Whether `text` is framing and nothing else, or framing plus a PREFIX of
+    /// the role marker: a streaming frame whose first marker is still being
+    /// written. Nothing in it is settled text yet, so a reducer emits nothing
+    /// and keeps the marker off the wire.
+    public func isIncompleteAssistantTurnHead(_ text: String) -> Bool {
+        let rest = text[skippingFraming(in: text)...]
+        return markers.model.hasPrefix(String(rest))
+    }
+
+    /// The first index past whitespace and begin-of-text tokens.
+    func skippingFraming(in text: String) -> String.Index {
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            if text[cursor].isWhitespace {
+                cursor = text.index(after: cursor)
+                continue
+            }
+            if text[cursor...].hasPrefix(markers.beginOfText) {
+                cursor = text.index(cursor, offsetBy: markers.beginOfText.count)
+                continue
+            }
+            break
+        }
+        return cursor
+    }
+
     /// The semantic parts of an assistant turn the model has already RENDERED.
     ///
     /// A resumed turn hands this renderer the raw generation the server recorded,
@@ -489,8 +535,8 @@ nonisolated public struct Inkling2Prompt: Sendable {
     public func splitRenderedAssistantTurn(
         _ text: String
     ) -> (reasoning: String?, content: String, calls: [Inkling2ToolCall])? {
-        guard text.hasPrefix(markers.model) else { return nil }
-        var rest = text.dropFirst(markers.model.count)
+        guard let bodyStart = assistantTurnBodyStart(in: text) else { return nil }
+        var rest = text[bodyStart...]
         var reasoning: String?
         var content: String?
         var calls: [Inkling2ToolCall] = []

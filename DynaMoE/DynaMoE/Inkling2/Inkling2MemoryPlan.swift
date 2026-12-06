@@ -53,7 +53,11 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     public let loopMessageBytes: Int
     /// Dense (non-expert) weights, from the catalog.
     public let denseWeightBytes: Int
-    /// Routed experts' packed bytes for one resident slot, per expert.
+    /// Routed experts' packed bytes for ONE resident slot: the weights AND both
+    /// block-scale banks, because a slot is a byte copy of all four ranges, and
+    /// the mean over the layers that carry banks (the published checkpoint's two
+    /// quantized layouts differ by a few percent). The per-expert amax is not
+    /// here -- it is one scalar read into a route entry, never stored in a slot.
     public let bytesPerExpertSlot: Int
     /// Vision tower bytes, counted separately from the text budget.
     public let visionWeightBytes: Int
@@ -157,9 +161,14 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         func gb(_ bytes: Int) -> String {
             String(format: "%.2f GB", Double(bytes) / 1_073_741_824.0)
         }
+        // A slot is MEGABYTES, so the GB formatter printed "0.00 GB" for it --
+        // which is how a per-slot price gets read as "the arena is free".
+        func mb(_ bytes: Int) -> String {
+            String(format: "%.2f MB", Double(bytes) / 1_048_576.0)
+        }
         return [
             "dense \(gb(denseWeightBytes))",
-            "experts \(expertSlots)×\(gb(bytesPerExpertSlot))",
+            "experts \(expertSlots)×\(mb(bytesPerExpertSlot))",
             "kv \(gb(cacheBytes)) @\(contextLength) tok (\(kvElementBytes)-byte)",
             "conv \(gb(convolutionStateBytes))",
             "loop msgs \(gb(loopMessageBytes))/position",
@@ -239,6 +248,7 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
 
         var dense = 0
         var expertSlot = 0
+        var expertLayers: Set<Int> = []
         var vision = 0
         var sidecar = 0
         if let catalog {
@@ -253,9 +263,21 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
                     // "counted separately again".
                     sidecar += bytes
                     continue
-                } else if slot.role.isExpertBank {
+                } else if slot.role.isExpertBank || slot.role.isExpertScaleBank {
+                    // BOTH banks a slot holds are priced per expert. The scale
+                    // bank is a real range inside the slot
+                    // (`Inkling2ExpertSlotGeometry.slotBytes` is the sum of four
+                    // of them), so pricing only the weight bank under-priced a
+                    // slot by the scale payload -- about 11% at the published
+                    // shape.
                     expertSlot += bytes / max(1, slot.ref.shape.first ?? 1)
+                    // `?? -1` rather than a bare `if let`: a bank with no layer
+                    // would otherwise leave the divisor at zero and price a slot
+                    // at nothing, which reads as "the arena is free".
+                    expertLayers.insert(slot.layer ?? -1)
                 } else if slot.role.isExpertCompanion {
+                    // amax / outer-scale denominator: one scalar per expert,
+                    // read into a route entry, never copied into a slot.
                     continue
                 } else {
                     dense += bytes
@@ -278,7 +300,18 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             convolutionStateBytes: convolution,
             loopMessageBytes: messages,
             denseWeightBytes: dense,
-            bytesPerExpertSlot: expertSlot,
+            // ONE slot, not the layer-count multiple of one. The loop above
+            // accumulates a per-expert figure for every layer, and returning that
+            // SUM made the field mean nothing an arena allocates: at the published
+            // checkpoint it read 122 MB per "slot" while a resident expert is
+            // ~4.5-5.1 MB. `affordableExpertSlots` then divided the budget by the
+            // sum and `describe` printed an expert slot 24x too large; the two
+            // cancelled in `installInklingExpertArenas` (which multiplies the
+            // count back out to a budget) so nothing crashed, which is exactly why
+            // it lasted. The mean over the layers that contributed is what a slot
+            // costs, and the checkpoint's two quantized layouts differ by only a
+            // few percent.
+            bytesPerExpertSlot: expertLayers.isEmpty ? 0 : expertSlot / expertLayers.count,
             visionWeightBytes: vision,
             sidecarWeightBytes: sidecar
         )

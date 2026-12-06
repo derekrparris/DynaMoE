@@ -52,13 +52,14 @@ public enum ChatPromptFormatter {
                 var turns: [Inkling2Turn] = []
                 if !cleanSystem.isEmpty { turns.append(.system(cleanSystem)) }
                 turns.append(.user([.text(prompt)]))
-                formattedPrompt = (try? Inkling2Prompt().render(
+                formattedPrompt = Self.inklingRendered(
                     turns: turns,
                     effort: Self.inkling2Effort(
                         thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort
                     ),
-                    tools: inklingTools
-                )) ?? prompt
+                    tools: inklingTools,
+                    lastResort: prompt
+                )
             }
         } else if modelConfig?.isDeepSeekV41Model == true {
             // DeepSeek V4.1: fullwidth-bar role markers, and an effort budget
@@ -300,6 +301,43 @@ public enum ChatPromptFormatter {
         }
     }
 
+    /// Renders an Inkling 2 turn sequence, and says so when it cannot.
+    ///
+    /// `Inkling2Prompt.render` refuses rather than papering over: an effort
+    /// value outside the template's range, a role it does not know, a picture
+    /// on a turn that cannot carry one, a tool result naming no tool. The
+    /// prompt still has to exist for the turn to report anything, so a refusal
+    /// is logged BY NAME and re-attempted with the ONE term a caller can drop
+    /// (the effort value, which is what the range check can reject). Only a
+    /// failure that survives that reaches `lastResort`, which is the caller's
+    /// own text.
+    ///
+    /// The two fallbacks this replaced were silent: `formatPrompt` returned the
+    /// caller's raw text (no system message, no template) and
+    /// `formatConversation` returned the empty string, which reached the engine
+    /// as a prompt of no tokens and surfaced as a misleading "0 tokens" turn
+    /// with nothing naming the render.
+    nonisolated static func inklingRendered(
+        turns: [Inkling2Turn],
+        effort: Float,
+        tools: [Inkling2ToolDeclaration],
+        lastResort: String
+    ) -> String {
+        do {
+            return try Inkling2Prompt().render(turns: turns, effort: effort, tools: tools)
+        } catch {
+            DiagLog.error("prompt", "Inkling 2 prompt render failed: \(String(describing: error))")
+        }
+        if let retried = try? Inkling2Prompt().render(turns: turns, effort: 0, tools: tools) {
+            return retried
+        }
+        DiagLog.error(
+            "prompt",
+            "Inkling 2 prompt render failed again with effort 0; using the caller's text"
+        )
+        return lastResort
+    }
+
     /// One user or tool turn's text as Inkling 2's typed content parts, with each
     /// picture placed where the caller marked it.
     ///
@@ -310,15 +348,30 @@ public enum ChatPromptFormatter {
     /// with pictures but no sentinel has them move in front, which is the order
     /// the in-app composer writes and the checkpoint's own prompts use.
     ///
-    /// A count mismatch renders NOTHING, which is fail-closed rather than
-    /// reconciled: an empty turn leaves the prompt without the placeholders the
-    /// attached pictures need, so the engine's own picture/placeholder check
-    /// refuses the turn by name. Both entry points check this first; this is the
-    /// backstop for a caller that assembled turns itself.
+    /// A count mismatch on a turn that HAS pictures renders NOTHING, which is
+    /// fail-closed rather than reconciled: an empty turn leaves the prompt
+    /// without the placeholders the attached pictures need, so the engine's own
+    /// picture/placeholder check refuses the turn by name. Both entry points
+    /// check this first; this is the backstop for a caller that assembled turns
+    /// itself.
+    ///
+    /// A turn with NO pictures cannot have a sentinel to reconcile, so a
+    /// literal `U+FFFC` in its text is DATA -- a file's contents, a page, a tool
+    /// payload -- and is stripped rather than counted. Counting it read as a
+    /// mismatch and rendered the turn empty, which is how a tool result
+    /// containing the character silently disappeared; with no picture attached
+    /// there is no placeholder for `expand` to disagree with, so nothing
+    /// downstream refused the turn.
     nonisolated static func inklingContentParts(
         text: String,
         grids: [Inkling2ImageGrid]
     ) -> [Inkling2ContentPart] {
+        guard !grids.isEmpty else {
+            let plain = text.replacingOccurrences(
+                of: ServerImageParts.imagePlaceholder, with: ""
+            )
+            return plain.isEmpty ? [] : [.text(plain)]
+        }
         let chunks = text.components(separatedBy: ServerImageParts.imagePlaceholder)
         let sentinels = chunks.count - 1
         guard sentinels == 0 || sentinels == grids.count else { return [] }
@@ -327,7 +380,7 @@ public enum ChatPromptFormatter {
             // writes and the order the checkpoint's own prompts use.
             var parts = grids.map { Inkling2ContentPart.image($0) }
             if !text.isEmpty { parts.append(.text(text)) }
-            return parts.isEmpty ? [.text(text)] : parts
+            return parts
         }
         var parts: [Inkling2ContentPart] = []
         for (offset, chunk) in chunks.enumerated() {
@@ -509,11 +562,14 @@ public enum ChatPromptFormatter {
                     rendered.append(.assistant(reasoning: reasoning, content: content, calls: calls))
                 }
             }
-            return (try? Inkling2Prompt().render(
+            return inklingRendered(
                 turns: rendered,
-                effort: inkling2Effort(thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort),
-                tools: inklingTools
-            )) ?? ""
+                effort: inkling2Effort(
+                    thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort
+                ),
+                tools: inklingTools,
+                lastResort: turns.last(where: { !$0.text.isEmpty })?.text ?? ""
+            )
         }
 
         if modelConfig?.isDeepSeekV41Model == true {

@@ -65,10 +65,21 @@ nonisolated public enum Inkling2Conformance {
         /// Inferred from the architecture description and the tensor shapes.
         case unverified
         /// Matched against the checkpoint's own reference implementation, with
-        /// the reference vectors checked into the test suite.
+        /// the reference vectors checked into the test suite -- so the
+        /// comparison runs on a clean checkout.
         case verifiedAgainstReference
+        /// Matched against the checkpoint's own reference implementation, but
+        /// the vectors come from a dump `Tools/inkling2_goldens.py` writes
+        /// beside the snapshot. The comparison is real and was run; it SKIPS on
+        /// a machine without that dump, so nothing here re-proves it.
+        ///
+        /// This state exists because the ledger's sentence was claiming more
+        /// than the suite could show: a gate that said "matched against the
+        /// reference" while its only witness skipped unless a local dump
+        /// happened to exist reads identically to a gate nothing ever checked.
+        case verifiedAgainstLocalDump
 
-        public var isVerified: Bool { self == .verifiedAgainstReference }
+        public var isVerified: Bool { self != .unverified }
     }
 
     /// The six-layer loop schedule and the 48 visits it produces.
@@ -93,7 +104,11 @@ nonisolated public enum Inkling2Conformance {
     /// too. A boundary layer appending its OUTPUT instead of its INPUT, or
     /// appending twice, moves that vector. The queries' unpacking is pinned
     /// separately by `middleCycle`.
-    public static let blockResidual: Gate = .verifiedAgainstReference
+    ///
+    /// The comparison runs off a reference dump
+    /// (`/tmp/inkling2_host_goldens.json`), so the case SKIPS without one --
+    /// hence `.verifiedAgainstLocalDump` rather than `.verifiedAgainstReference`.
+    public static let blockResidual: Gate = .verifiedAgainstLocalDump
 
     /// The four logical cross-pass queries and how the checkpoint's two
     /// 24-row tensors unpack into them.
@@ -108,7 +123,11 @@ nonisolated public enum Inkling2Conformance {
     /// and everything that feeds the read -- the previous pass's stack slice,
     /// the partial state and the attention over them -- so a swapped row or a
     /// wrong slice could not agree.
-    public static let middleCycle: Gate = .verifiedAgainstReference
+    ///
+    /// The comparison runs off a reference dump
+    /// (`/tmp/inkling2_host_goldens.json`), so the case SKIPS without one --
+    /// hence `.verifiedAgainstLocalDump` rather than `.verifiedAgainstReference`.
+    public static let middleCycle: Gate = .verifiedAgainstLocalDump
 
     /// The short convolutions' normalization constants.
     ///
@@ -137,7 +156,10 @@ nonisolated public enum Inkling2Conformance {
     /// primitives it is built from (`l2Clip` with its `+1e-6` clamp, `logScale`'s
     /// `1 + alpha*log(max(ratio, 1))`) are transcribed from the reference's own
     /// classes and pinned by `Inkling2LayerRuleTests`.
-    public static let relativeBias: Gate = .verifiedAgainstReference
+    ///
+    /// The captured-bias comparison needs the same reference dump as the two
+    /// gates above, so it SKIPS without one -- `.verifiedAgainstLocalDump`.
+    public static let relativeBias: Gate = .verifiedAgainstLocalDump
 
     /// The NVFP4 activation quantizer's two-candidate scale search.
     ///
@@ -206,6 +228,12 @@ nonisolated public enum Inkling2Conformance {
         all.filter { !$0.gate.isVerified }.map(\.name)
     }
 
+    /// The matched gates whose evidence is a dump beside the snapshot rather
+    /// than vectors in the suite, i.e. the ones a clean checkout cannot re-run.
+    public static var localDumpSummary: [String] {
+        all.filter { $0.gate == .verifiedAgainstLocalDump }.map(\.name)
+    }
+
     /// The one sentence the load log prints for this ledger.
     ///
     /// A gate is only worth carrying if something says it out loud, and this is
@@ -214,14 +242,27 @@ nonisolated public enum Inkling2Conformance {
     /// rather than counting them, because the number is what a reader would have
     /// to go and resolve; the empty answer is deliberately not silence either,
     /// so "the log says nothing" can never mean "nobody wired the ledger".
+    ///
+    /// Matched-with-committed-vectors and matched-only-against-a-local-dump are
+    /// COUNTED APART on purpose. The sentence used to call all of them "matched
+    /// against the reference", which for the three dump-backed gates meant
+    /// "matched on one machine, skipped everywhere else" -- and a reader (or a
+    /// CI run) cannot tell that from "matched".
     public static var diagnosticLine: String {
         let unverified = unverifiedSummary
-        guard !unverified.isEmpty else {
-            return "numeric rules: all \(all.count) matched against the reference"
+        let local = localDumpSummary
+        let committed = all.count - unverified.count - local.count
+        var line = "numeric rules: \(committed) of \(all.count) matched against the reference "
+            + "with committed vectors"
+        if !local.isEmpty {
+            line += "; \(local.count) matched against a local reference dump "
+                + "(Tools/inkling2_goldens.py beside the snapshot, skipped without it): "
+                + local.joined(separator: ", ")
         }
-        let verified = all.count - unverified.count
-        return "numeric rules: \(verified) of \(all.count) matched against the reference; "
-            + "UNVERIFIED \(unverified.joined(separator: ", ")) -- transcribed and mirrored, "
-            + "not compared with a reference run of the checkpoint's own quantized experts"
+        guard !unverified.isEmpty else {
+            return line + "; UNVERIFIED none"
+        }
+        return line + "; UNVERIFIED \(unverified.joined(separator: ", ")) -- transcribed and "
+            + "mirrored, not compared with a reference run of the checkpoint's own quantized experts"
     }
 }

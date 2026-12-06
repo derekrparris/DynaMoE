@@ -418,6 +418,33 @@ extension Inkling2MetalForward {
             try state.reserveRing(width: width, rows: capped)
         }
 
+        // A reservation advances the ring at ENCODE time, and everything below
+        // throws from a dozen places after the first one -- a pipeline lookup, a
+        // staging allocation, a guard. `attentionHalf` already gives its own row
+        // back through a `defer`; this driver booked one row per position per
+        // visit and gave none of them back, so a throw left the counters
+        // claiming positions nothing wrote. That bites later rather than here:
+        // the forward survives across turns, so the next turn's resume attends
+        // over a window one row wider than the rows that exist. Every visit this
+        // chunk touched goes back to where it started, on any exit that is not
+        // the successful one.
+        let chunkStarts = Dictionary(
+            uniqueKeysWithValues: host.states.enumerated().map {
+                ($0.offset, $0.element.committedPositions)
+            }
+        )
+        var chunkCompleted = false
+        defer {
+            if !chunkCompleted {
+                for (visitIndex, start) in chunkStarts {
+                    let state = host.states[visitIndex]
+                    if state.committedPositions > start {
+                        state.rollback(to: start)
+                    }
+                }
+            }
+        }
+
         // Per position: the cross-pass messages, the pass counter, and the
         // three pending blits. The history pushes are NOT pending -- a chunk
         // encodes each one inside the visit that produced it.
@@ -1281,6 +1308,9 @@ extension Inkling2MetalForward {
         for index in 0..<count where wantsOutput(index) {
             results[index] = readBack(workspaces[index].projectionOutput, count: hiddenWidth)
         }
+        // The rows are committed and every visit wrote all of them, so the
+        // failure rollback above stands down.
+        chunkCompleted = true
         return results
     }
 }

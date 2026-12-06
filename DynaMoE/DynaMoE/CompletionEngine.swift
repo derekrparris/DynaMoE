@@ -864,6 +864,11 @@ public final class CompletionEngine: @unchecked Sendable {
             let inklingStorage = Inkling2KVStorage(
                 rawValue: UserDefaults.standard.string(forKey: "dynamoe_inkling_kv_storage") ?? ""
             ) ?? .float32
+            // What the turn actually holds its rows in. Reporting FP32
+            // unconditionally contradicted the one choice the user made: with
+            // `dynamoe_inkling_kv_storage=int8` the sequence stores signed bytes
+            // plus an FP16 scale per head, which is this engine's FP8 KV mode.
+            let inklingPrecision: KVCachePrecision = inklingStorage == .int8 ? .fp8 : .fp32
             let memoryPlan = Inkling2MemoryPlan.make(
                 config: inklingConfig, catalog: catalog,
                 contextLength: inklingConfig.maxPositionEmbeddings,
@@ -1485,8 +1490,7 @@ public final class CompletionEngine: @unchecked Sendable {
             let prep = TurnPrepInfo(
                 prefixTokensReused: reusablePrefix,
                 promptTokenCount: inklingTurnPromptIds.count,
-                // The host forward keeps every cache value in FP32.
-                effectiveKVPrecision: .fp32,
+                effectiveKVPrecision: inklingPrecision,
                 provisionedSequenceLength: contextLength
             )
 

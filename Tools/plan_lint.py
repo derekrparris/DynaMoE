@@ -31,8 +31,29 @@ import re
 import sys
 
 
+# A declaration may carry attributes AND modifiers, in any order: `@MainActor
+# final class X: XCTestCase` and `@MainActor @discardableResult func testX()`
+# are both real here, and a pattern that allowed only modifiers reported live
+# classes and cases as missing.
+_MODIFIER = r"(?:final|public|internal|private|fileprivate|open|nonisolated|override)\s+"
+_ATTRIBUTE = r"@\w+(?:\([^)]*\))?\s+"
+_MODIFIERS = r"(?:(?:" + _MODIFIER + r")|(?:" + _ATTRIBUTE + r"))*"
+
+_CLASS = re.compile(
+    r"^" + _MODIFIERS + r"class\s+(\w+)\s*:\s*XCTestCase"
+)
+_EXTENSION = re.compile(r"^" + _MODIFIERS + r"extension\s+(\w+)\b")
+_METHOD = re.compile(r"^\s+" + _MODIFIERS + r"func\s+(test\w+)\s*\(")
+
+
 def read_tests(root):
-    """Map every XCTestCase class to the test methods in its body."""
+    """Map every XCTestCase class to the test methods in its body.
+
+    A class's cases live in the class body AND in any `extension` of it, so an
+    extension of a known test class is treated as part of that class. A
+    declaration's body is taken to end at the first `}` in column zero -- see the
+    note at that check for why counting braces is worse in these files.
+    """
     classes = {}
     directory = os.path.join(root, "DynaMoE", "DynaMoETests")
     for name in sorted(os.listdir(directory)):
@@ -43,25 +64,27 @@ def read_tests(root):
             lines = handle.read().split("\n")
         current = None
         for line in lines:
-            opened = re.match(r"^(?:final |public |nonisolated )*class (\w+): XCTestCase", line)
-            # A case may carry modifiers the plan's filter still resolves
-            # (`nonisolated func testX`, `@MainActor func testX ...`), so the
-            # method pattern below has to allow them too: matching only `func` at
-            # the start of an indented line reported live cases as missing.
-            if opened:
-                current = opened.group(1)
-                classes.setdefault(current, {"file": name, "cases": set()})
-                continue
-            if current is not None and line.startswith("}"):
+            # A declaration's body ends at the first `}` in column zero. Counting
+            # braces instead looked tighter and was worse: these files carry
+            # control-tag literals with `{` in them, so a counter never returned
+            # to zero and every class after the first such literal vanished from
+            # the map.
+            if line.rstrip() == "}":
                 current = None
                 continue
-            if current is not None:
-                case = re.match(
-                    r"^\s+(?:(?:nonisolated|@MainActor|@discardableResult)\s+)*func (test\w+)\s*\(",
-                    line,
-                )
-                if case:
-                    classes[current]["cases"].add(case.group(1))
+            if current is None:
+                opened = _CLASS.match(line)
+                if opened:
+                    current = opened.group(1)
+                    classes.setdefault(current, {"file": name, "cases": set()})
+                    continue
+                extended = _EXTENSION.match(line)
+                if extended and extended.group(1) in classes:
+                    current = extended.group(1)
+                continue
+            case = _METHOD.match(line)
+            if case:
+                classes[current]["cases"].add(case.group(1))
     return classes
 
 

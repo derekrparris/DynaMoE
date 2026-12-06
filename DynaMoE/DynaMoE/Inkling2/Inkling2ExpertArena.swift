@@ -1045,9 +1045,19 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// Requests per (layer, expert) over the arena's whole life. This is what an
     /// admission filter needs and what frequency EVICTION would also need -- the
     /// difference is that this only decides whether a miss may install, so a
-    /// resident is never displaced for a less-wanted expert. Keys are
-    /// `layer * 128 + expert`, bounded by the checkpoint's own 3,072 pairs.
-    private var requests: [Int: Int] = [:]
+    /// resident is never displaced for a less-wanted expert.
+    ///
+    /// The key is the PAIR. It used to be `layer * 128 + expert`, which aliases
+    /// as soon as one layer has more than 128 experts -- the published
+    /// checkpoint routes over 512 -- so every decision past expert 127 was made
+    /// with another pair's count.
+    private var requests: [RequestKey: Int] = [:]
+
+    private struct RequestKey: Hashable {
+        let layer: Int
+        let expert: Int
+    }
+
     private var scratchCursor = 0
     private var counters = Inkling2ArenaCounters()
 
@@ -1130,7 +1140,7 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// counted misses would never learn that a resident is wanted.
     @discardableResult
     private func noteRequest(layer: Int, expert: Int) -> Int {
-        let key = layer * 128 + expert
+        let key = RequestKey(layer: layer, expert: expert)
         let next = (requests[key] ?? 0) + 1
         requests[key] = next
         return next
@@ -1143,8 +1153,13 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// Whether (layer, expert) is resident, without asking the arena for it:
     /// `resident` is a REQUEST (it counts a hit and, under admission, a request),
     /// so an inspection that used it would change what it inspected.
+    ///
+    /// The answer comes from the SLOT MAP, not from the recency list: a
+    /// canonical arena decides its slots by pair and keeps no recency (there is
+    /// nothing to evict), so an `order` scan answered false for every pair a
+    /// whole-set arena held.
     public func isResident(layer: Int, expert: Int) -> Bool {
-        order.contains { $0.layer == layer && $0.expert == expert }
+        residents.contains { $0?.layer == layer && $0?.expert == expert }
     }
 
     /// The slot to fill for (layer, expert): an empty one, a scratch one when
@@ -1187,9 +1202,12 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         // scan starts at the oldest and keeps a strictly colder resident.
         var victim = order[order.count - 1]
         if admission == .byFrequency {
-            var coldest = requests[victim.layer * 128 + victim.expert] ?? 0
+            func requested(_ entry: (layer: Int, expert: Int)) -> Int {
+                requests[RequestKey(layer: entry.layer, expert: entry.expert)] ?? 0
+            }
+            var coldest = requested(victim)
             for entry in order.reversed() {
-                let count = requests[entry.layer * 128 + entry.expert] ?? 0
+                let count = requested(entry)
                 if count < coldest {
                     coldest = count
                     victim = entry

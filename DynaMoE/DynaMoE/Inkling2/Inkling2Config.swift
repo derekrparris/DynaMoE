@@ -840,7 +840,17 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
                 "vision_config.temporal_patch_size", "must be at least 1"
             )
         }
-        // `heads` first: the division below traps on zero, and a config that
+        // A tower with no layers or no width is not a tower, and the catalog's
+        // validation iterates `0..<num_hidden_layers` and divides by the hidden
+        // width: zero is refused HERE, by name, rather than becoming an empty
+        // loop that reports a complete tower.
+        guard hidden > 0, layers > 0 else {
+            throw Inkling2ConfigError.invalidField(
+                "vision_config.hidden_size/num_hidden_layers",
+                "\(hidden) hidden with \(layers) layer(s); both must be positive"
+            )
+        }
+        // `heads` before the division below, which traps on zero: a config that
         // omits the field is a checkpoint this port must refuse, not crash on.
         guard heads > 0, hidden % heads == 0 else {
             throw Inkling2ConfigError.invalidField(
@@ -911,7 +921,16 @@ nonisolated public struct Inkling2MTPSpec: Sendable, Equatable {
         )
         // The modulo traps on a zero divisor, so both counts are checked first:
         // a sidecar declaring `num_key_value_heads: 0` is torn down at load with
-        // a named message rather than at decode with a signal.
+        // a named message rather than at decode with a signal. The WIDTH and the
+        // LAYER COUNT are checked for the same reason one step earlier -- a zero
+        // either way is an empty block list, which validation would report as a
+        // complete sidecar.
+        guard hidden > 0, layers > 0, headDim > 0 else {
+            throw Inkling2ConfigError.invalidField(
+                "mtp_config.hidden_size/num_hidden_layers/head_dim",
+                "\(hidden) hidden, \(layers) layer(s), \(headDim)-wide head; all must be positive"
+            )
+        }
         guard heads > 0, kvHeads > 0, heads % kvHeads == 0 else {
             throw Inkling2ConfigError.invalidField(
                 "mtp_config.num_attention_heads", "\(heads) must be a positive multiple of \(kvHeads)"

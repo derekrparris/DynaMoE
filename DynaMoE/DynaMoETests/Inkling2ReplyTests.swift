@@ -216,6 +216,36 @@ final class Inkling2ReplyTests: XCTestCase {
         XCTAssertFalse(parts.content.contains(markers.model))
     }
 
+    /// The BOS token arrives as TEXT ahead of the role marker, and BOTH reducers
+    /// have to read it the same way.
+    ///
+    /// They did not: `Inkling2Reply.split` accepted whitespace framing while
+    /// `Inkling2Prompt.splitRenderedAssistantTurn` demanded the marker at index
+    /// 0, so the same turn was reduced by one and REFUSED by the other. The
+    /// refusal is not harmless -- the history rebuild then renders the family's
+    /// own control markers into `content` and the prompt stops matching the pin.
+    func testBosFramingIsReadTheSameWayByBothReducers() throws {
+        let body = markers.model + markers.contentText + "Red" + markers.endMessage
+            + markers.contentModelEndSampling
+        for framing in [
+            markers.beginOfText,
+            markers.beginOfText + "\n",
+            "\n " + markers.beginOfText + " "
+        ] {
+            let text = framing + body
+            let parts = Inkling2Reply.split(text, markers: markers)
+            XCTAssertTrue(parts.recognized, framing.debugDescription)
+            XCTAssertEqual(parts.content, "Red", framing.debugDescription)
+            XCTAssertFalse(parts.content.contains(markers.model))
+            let reduced = try XCTUnwrap(
+                Inkling2Prompt(markers: markers).splitRenderedAssistantTurn(text),
+                "the history rebuild refuses a turn the reply reducer accepts: "
+                    + framing.debugDescription
+            )
+            XCTAssertEqual(reduced.content, "Red", framing.debugDescription)
+        }
+    }
+
     /// Prose BEFORE a role marker stays unrecognized on purpose: the reduction
     /// is append-only, so dropping text an earlier frame already sent would make
     /// `safeStreamDelta` see a snapshot that no longer extends what went out and

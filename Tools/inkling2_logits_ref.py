@@ -72,7 +72,11 @@ and `--ids` exist for the cases where a template render is what is being compare
 (the greedy subcommand, whose own gate asserts the tokenization agreement).
 
 Requires the pinned reference environment; it downloads nothing, so the snapshot
-must already be present.
+must already be present. It runs against the PINNED revision and refuses to
+substitute another one, because its output is a conformance golden and the
+identity check the Swift side performs is not repeated here;
+`INKLING_ALLOW_OTHER_SNAPSHOT=1` overrides that with a warning that the dump is
+not the validated checkpoint's.
 
     /tmp/inkling_venv/bin/python Tools/inkling2_logits_ref.py prompt --dtype float32
     /tmp/inkling_venv/bin/python Tools/inkling2_logits_ref.py prompt --dtype bfloat16
@@ -100,14 +104,24 @@ import struct
 import sys
 
 def _resolve_snapshot(pinned):
-    """The pinned directory, or the one snapshot this repository actually has.
+    """The pinned directory, and NOTHING ELSE unless the operator says so.
 
     A pin names a DIRECTORY, and a directory only exists once that revision has
     been downloaded -- which is how a pin to an unpublished revision turned every
-    checkpoint-gated case into a silent skip (slice 82). The pin is still the
-    first choice, because a machine with both revisions present should measure
-    the validated one; the fallback exists so a machine whose hub carried only a
-    later hash runs the tool instead of failing on a path.
+    checkpoint-gated case into a silent skip (slice 82). The pin is therefore
+    the first choice, and it used to fall back to "the one snapshot here" with a
+    `note:` line.
+
+    That substitution is a defect in a TOOL WHOSE OUTPUT IS A CONFORMANCE
+    GOLDEN: the Swift side verifies the checkpoint's own identity
+    (`Inkling2CheckpointIdentity`), and this script does not, so a dump taken
+    against a different revision is numbers from a different model that every
+    gate downstream would read as the validated one's. A one-line note is not a
+    warning about that.
+
+    So the substitution now REFUSES unless `INKLING_ALLOW_OTHER_SNAPSHOT=1`, and
+    says what it is running against when it is given. With no snapshot at all
+    the pinned path is returned, so `from_pretrained` fails naming it.
     """
     if os.path.isdir(pinned):
         return pinned
@@ -118,7 +132,23 @@ def _resolve_snapshot(pinned):
             if os.path.isdir(os.path.join(root, name))
         )
         if len(candidates) == 1:
-            print(f"note: {pinned} is absent; using the one snapshot here, {candidates[0]}")
+            if os.environ.get("INKLING_ALLOW_OTHER_SNAPSHOT") != "1":
+                raise SystemExit(
+                    f"ERROR: {pinned} is absent, and the only snapshot here is\n"
+                    f"       {candidates[0]}\n"
+                    "       which is NOT the pinned revision. A reference dump taken "
+                    "from it is not the\n"
+                    "       validated checkpoint's numbers, and nothing in the dump "
+                    "says so.\n"
+                    "       Download the pinned revision, or set "
+                    "INKLING_ALLOW_OTHER_SNAPSHOT=1 to\n"
+                    "       run against this one and label the result as "
+                    "unvalidated."
+                )
+            print(
+                f"WARNING: {pinned} is absent; running against {candidates[0]}, which is "
+                "NOT the validated pin -- label any dump from this run as such."
+            )
             return candidates[0]
     return pinned
 

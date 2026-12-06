@@ -1866,6 +1866,86 @@ final class Inkling2QueryUnpackingTests: XCTestCase {
 
 // MARK: - Expert layout
 
+/// The expert banks' SHAPES, refused at load rather than filled wrongly.
+///
+/// A fused bank is read with ONE expert index, and the block scales are one entry
+/// per (row, block), so `w2` disagreeing with `w13`'s expert count -- or a scale
+/// bank short of a row -- is a fill that reads one expert's bytes as another's.
+/// Nothing downstream can see that: the arithmetic is plausible and the arena
+/// reports hits over it. Every case below starts from a CATALOG THAT VALIDATES, so
+/// each failure names exactly the field it corrupts.
+final class Inkling2CatalogValidationTests: XCTestCase {
+
+    private func tensor(
+        _ name: String, _ shape: [Int], _ dtype: String
+    ) -> Inkling2TensorRef {
+        Inkling2TensorRef(
+            name: name, dtype: dtype, shape: shape, shardIndex: 0, byteOffset: 0
+        )
+    }
+
+    /// MXFP8's published relation: E4M3 values with U8 scales, so no amax bank
+    /// is required and the fixture stays small.
+    private func banks(
+        experts: Int = 2, gateUpRows: Int = 32, w2Experts: Int? = nil,
+        w13ScaleRows: Int? = nil
+    ) -> [Inkling2TensorRef] {
+        // The small config's own geometry: hidden 64, moe intermediate 16 (so
+        // w13's logical output is 2 x 16 = 32 rows), and MXFP8's one byte per
+        // value with a scale every 32 inputs.
+        let prefix = "model.llm.layers.0.mlp.experts."
+        return [
+            tensor(prefix + "w13_weight", [experts, gateUpRows, 64], "F8_E4M3"),
+            tensor(
+                prefix + "w13_weight_scale",
+                [experts, w13ScaleRows ?? gateUpRows, 2], "U8"
+            ),
+            tensor(prefix + "w2_weight", [w2Experts ?? experts, 64, 16], "F8_E4M3"),
+            tensor(prefix + "w2_weight_scale", [experts, 64, 1], "U8")
+        ]
+    }
+
+    private func problems(_ tensors: [Inkling2TensorRef]) throws -> [String] {
+        let config = try Inkling2Config.decode(
+            jsonData: Data(Inkling2ConfigTests.smallJSON.utf8)
+        )
+        let catalog = Inkling2WeightCatalog(mainFile: tensors, layerCount: 1)
+        return catalog.expertProblems(config: config, layer: 0)
+    }
+
+    /// The fixture itself has to be clean, or the three cases below would pass
+    /// against a catalog that refuses everything.
+    func testAWellFormedBankValidates() throws {
+        XCTAssertEqual(try problems(banks()), [])
+    }
+
+    func testW2MustCarryTheSameExpertsAsW13() throws {
+        let found = try problems(banks(w2Experts: 3))
+        XCTAssertTrue(
+            found.contains { $0.contains("w2 has 3 routed experts") }, "\(found)"
+        )
+    }
+
+    func testAScaleBankMustCarryTheSameRowsAsItsWeightBank() throws {
+        let found = try problems(banks(w13ScaleRows: 3))
+        XCTAssertTrue(
+            found.contains { $0.contains("w13 scale has 3 rows") }, "\(found)"
+        )
+    }
+
+    /// A scale bank with fewer EXPERTS is the same defect one dimension over: the
+    /// fill indexes it with the weight bank's expert id.
+    func testAScaleBankMustCarryTheSameExpertsAsItsWeightBank() throws {
+        let prefix = "model.llm.layers.0.mlp.experts."
+        var tensors = banks()
+        tensors[1] = tensor(prefix + "w13_weight_scale", [1, 32, 2], "U8")
+        let found = try problems(tensors)
+        XCTAssertTrue(
+            found.contains { $0.contains("w13 scale has 1 experts") }, "\(found)"
+        )
+    }
+}
+
 final class Inkling2ExpertLayoutTests: XCTestCase {
 
     func testNVFP4StridesFollowTheStoredShapes() {
@@ -3713,6 +3793,88 @@ final class Inkling2PublishedConfigTests: XCTestCase {
             7 * priced.loopMessageBytesPerPosition
         )
     }
+
+    /// A slot is priced by what the arena actually allocates for it: the two
+    /// weight banks AND the two scale banks.
+    ///
+    /// The failure this pins is an under-count that reads as a count. The plan
+    /// skipped every `isExpertCompanion`, so `bytesPerExpertSlot` was the weight
+    /// payload alone while `installInklingExpertArenas` allocates
+    /// `geometry.slotBytes` per slot -- the same four ranges, scale banks
+    /// included. The two derivations are independent (one sums the catalog, one
+    /// multiplies stored strides), so the assertion is that they agree; a slot
+    /// priced 11% light is an arena that overruns the budget it claims.
+    func testASlotIsPricedWithItsScaleBanksLikeTheArenaAllocatesIt() throws {
+        let experts = 8
+        // MXFP8's published row widths: w13 rows are `packedHidden`, w2 rows are
+        // `packedIntermediate`, and the scale banks carry one column per 32
+        // logical inputs.
+        let gateUpRows = 16
+        let gateUpRowStride = 8
+        let gateUpScaleRowStride = 2
+        let downRows = 8
+        let downRowStride = 4
+        let downScaleRowStride = 1
+        let catalog = Inkling2WeightCatalog(
+            mainFile: [
+                Inkling2TensorRef(
+                    name: "model.llm.layers.0.mlp.experts.w13_weight", dtype: "F8_E4M3",
+                    shape: [experts, gateUpRows, gateUpRowStride],
+                    shardIndex: 0, byteOffset: 0
+                ),
+                Inkling2TensorRef(
+                    name: "model.llm.layers.0.mlp.experts.w13_weight_scale", dtype: "U8",
+                    shape: [experts, gateUpRows, gateUpScaleRowStride],
+                    shardIndex: 0, byteOffset: 0
+                ),
+                Inkling2TensorRef(
+                    name: "model.llm.layers.0.mlp.experts.w2_weight", dtype: "F8_E4M3",
+                    shape: [experts, downRows, downRowStride],
+                    shardIndex: 0, byteOffset: 0
+                ),
+                Inkling2TensorRef(
+                    name: "model.llm.layers.0.mlp.experts.w2_weight_scale", dtype: "U8",
+                    shape: [experts, downRows, downScaleRowStride],
+                    shardIndex: 0, byteOffset: 0
+                ),
+                // A per-expert scalar, NOT part of a slot. Included so the test
+                // fails if the pricing starts charging it too.
+                Inkling2TensorRef(
+                    name: "model.llm.layers.0.mlp.experts.w13_weight_amax", dtype: "F32",
+                    shape: [experts], shardIndex: 0, byteOffset: 0
+                ),
+                Inkling2TensorRef(
+                    name: "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator",
+                    dtype: "F32", shape: [1], shardIndex: 0, byteOffset: 0
+                )
+            ],
+            layerCount: 1
+        )
+        let plan = Inkling2MemoryPlan.make(
+            config: try published(), catalog: catalog, contextLength: 128
+        )
+        let geometry = try XCTUnwrap(
+            Inkling2ExpertSlotGeometry.make(
+                gateUpRows: gateUpRows, gateUpRowStride: gateUpRowStride,
+                gateUpScaleRowStride: gateUpScaleRowStride,
+                downRows: downRows, downRowStride: downRowStride,
+                downScaleRowStride: downScaleRowStride
+            )
+        )
+        XCTAssertEqual(plan.bytesPerExpertSlot, geometry.slotBytes)
+        XCTAssertGreaterThan(
+            plan.bytesPerExpertSlot,
+            gateUpRows * gateUpRowStride + downRows * downRowStride,
+            "the scale banks are bytes the arena allocates per slot"
+        )
+        // A plan with no catalog still prices no slot at all, which is the
+        // documented "no arena to divide for".
+        XCTAssertEqual(
+            Inkling2MemoryPlan.make(config: try published(), catalog: nil, contextLength: 128)
+                .bytesPerExpertSlot,
+            0
+        )
+    }
 }
 
 // MARK: - Published checkpoint (opt-in)
@@ -3836,6 +3998,48 @@ final class Inkling2PublishedTensorTests: XCTestCase {
         // The vision tower's block count comes from the tensors themselves.
         XCTAssertEqual(catalog.layers(of: .visionBlockLn1Weight, scope: .vision).count, config.vision?.numHiddenLayers)
         XCTAssertEqual(catalog.layers(of: .draftQProj, scope: .sidecar), [0, 1, 2])
+    }
+
+    /// One slot is ONE expert of ONE layer, and it includes its two scale
+    /// banks -- which is exactly what the arena allocates per slot.
+    ///
+    /// The failure that shipped is the second assertion: the plan skipped every
+    /// `isExpertCompanion`, so `bytesPerExpertSlot` was the weight payload alone
+    /// (11% light at the published NVFP4 width) while
+    /// `installInklingExpertArenas` allocates `geometry.slotBytes` per slot, i.e.
+    /// the same four ranges with the scales in them. The numbers come from the
+    /// checkpoint's own headers rather than from a quoted constant.
+    func testThePlansSlotIsOneExpertAndIncludesItsScaleBanks() throws {
+        let (_, refs, config) = try mainTensors()
+        let catalog = Inkling2WeightCatalog(mainFile: refs, layerCount: config.numHiddenLayers)
+        let plan = Inkling2MemoryPlan.make(
+            config: config, catalog: catalog, contextLength: 4_096
+        )
+        let w13 = try XCTUnwrap(catalog.tensor(.expertW13, layer: 0))
+        let w13Scale = try XCTUnwrap(catalog.tensor(.expertW13Scale, layer: 0))
+        let w2 = try XCTUnwrap(catalog.tensor(.expertW2, layer: 0))
+        let w2Scale = try XCTUnwrap(catalog.tensor(.expertW2Scale, layer: 0))
+        let experts = w13.shape[0]
+        let weights = (w13.elementCount + w2.elementCount) / experts
+        let scales = (w13Scale.elementCount + w2Scale.elementCount) / experts
+        print("🔎 [inkling2 plan] slot \(plan.bytesPerExpertSlot) B; one expert's "
+            + "weights \(weights) B + scales \(scales) B")
+        XCTAssertGreaterThan(
+            plan.bytesPerExpertSlot, weights,
+            "the scale banks are bytes the arena allocates per slot"
+        )
+        // ONE expert, not a layer's worth of banks: a sum over the 24 layers
+        // reads 122 MB, about 24x this bound. (The top of the band is 2x because
+        // the plan's single number is the MEAN over both quantized layouts and
+        // layer 0 is the smaller of the two.)
+        XCTAssertLessThan(
+            plan.bytesPerExpertSlot, 2 * (weights + scales),
+            "a slot is one expert's four ranges, not a layer's banks"
+        )
+        XCTAssertGreaterThan(
+            plan.bytesPerExpertSlot, weights + scales / 2,
+            "and both scale banks are priced, not one"
+        )
     }
 
     /// The published expert layouts: NVFP4 on layers 0...19, MXFP8 on 20...23,
@@ -4003,6 +4207,12 @@ final class Inkling2IdentityTests: XCTestCase {
         XCTAssertTrue(Inkling2Conformance.expertLayout.isVerified)
         XCTAssertTrue(Inkling2Conformance.softcappedSwiGLU.isVerified)
         XCTAssertTrue(Inkling2Conformance.loopSchedule.isVerified)
+        // ...and the three matched against a DUMP beside the snapshot say so,
+        // rather than claiming a comparison a clean checkout re-runs.
+        XCTAssertEqual(
+            Set(Inkling2Conformance.localDumpSummary),
+            ["blockResidual", "middleCycle", "relativeBias"]
+        )
     }
 
     /// The ledger's sentence is what the load log prints, so it has to NAME the
@@ -4013,20 +4223,34 @@ final class Inkling2IdentityTests: XCTestCase {
     func testTheLedgerSaysWhichNumericRulesAreUnverified() {
         let line = Inkling2Conformance.diagnosticLine
         let unverified = Inkling2Conformance.unverifiedSummary
+        let local = Inkling2Conformance.localDumpSummary
         XCTAssertFalse(unverified.isEmpty, "this port still carries unverified activation rules")
         for name in unverified {
             XCTAssertTrue(line.contains(name), "the log line has to name \(name): \(line)")
         }
         // The count is what makes the sentence readable; the names are what make
-        // it actionable, so both are asserted.
-        let verified = Inkling2Conformance.all.count - unverified.count
+        // it actionable, so both are asserted -- and for EACH kind of matched
+        // gate, because "matched by a dump beside the snapshot" is a weaker
+        // claim than "matched by vectors the suite re-runs on a clean checkout"
+        // and the sentence used to make them one number.
+        let committed = Inkling2Conformance.all.count - unverified.count - local.count
         XCTAssertTrue(
-            line.contains("\(verified) of \(Inkling2Conformance.all.count)"),
-            "the line states how much of the ledger is matched: \(line)"
+            line.contains("\(committed) of \(Inkling2Conformance.all.count)"),
+            "the line states how much of the ledger carries committed vectors: \(line)"
         )
-        // A gate that IS matched must not be listed, or the line would accuse a
-        // rule the suite already pins.
-        for name in Inkling2Conformance.all.map(\.name) where !unverified.contains(name) {
+        XCTAssertFalse(local.isEmpty, "three gates are proved by a dump, not by the suite")
+        XCTAssertTrue(
+            line.contains("\(local.count) matched against a local reference dump"),
+            "the dump-backed gates are counted apart: \(line)"
+        )
+        for name in local {
+            XCTAssertTrue(line.contains(name), "a dump-backed gate is named too: \(line)")
+        }
+        // A gate appears only where the sentence is qualifying it -- the
+        // unverified section or the dump section. A gate with committed vectors
+        // must not be listed at all.
+        for name in Inkling2Conformance.all.map(\.name)
+        where !unverified.contains(name) && !local.contains(name) {
             XCTAssertFalse(line.contains(name), "\(name) is matched and must not be listed: \(line)")
         }
         XCTAssertEqual(
@@ -5187,9 +5411,11 @@ final class Inkling2HostForwardTests: XCTestCase {
             referenceByVisit[try forward.visitIndex(layer: layer, pass: pass)] =
                 (reference["output"] as? [NSNumber])?.map(\.floatValue) ?? []
         }
+        var comparedVisits = 0
         for (slot, plan) in forward.plan.enumerated() {
             guard let expected = referenceByVisit[plan.cacheSlot] else { continue }
             let error = relativeError(actualVisits[slot], expected)
+            comparedVisits += 1
             // The bar is measured, not the plan's elementwise one: the dump was
             // taken in BF16, and the REFERENCE's own BF16 run differs from its
             // FP32 run by 1.9e-2 mean / 6.4e-2 max on these visits, while this
@@ -5201,6 +5427,12 @@ final class Inkling2HostForwardTests: XCTestCase {
                 return
             }
         }
+        // `continue` on a visit the dump does not name is how this loop could
+        // compare NOTHING and still pass -- the block below counts its
+        // comparisons for exactly that reason, and so does this one now.
+        XCTAssertGreaterThan(
+            comparedVisits, 0, "no visit's output was comparable to the dump"
+        )
 
         // The relative-position bias, head by head-0 row, against the
         // reference's OWN captured bias (`/tmp/dump_bias.py`, written in FP32).
@@ -5210,7 +5442,7 @@ final class Inkling2HostForwardTests: XCTestCase {
         // a wrong L2 clip or log scale would not.
         let biasPath = "/tmp/inkling2_bias_ref.json"
         // REQUIRED, not optional. `relativeBias` is marked
-        // `verifiedAgainstReference`, and a dump without this capture leaves the
+        // `verifiedAgainstLocalDump`, and a dump without this capture leaves the
         // gate asserting nothing while still reading verified -- which is exactly
         // what `Tools/inkling2_goldens.py` now refuses to write (a partial dump
         // needs `--diagnostics-only`), so reaching here without it means the
@@ -5286,7 +5518,7 @@ final class Inkling2HostForwardTests: XCTestCase {
         // the partial state and the read itself all feed these numbers -- so a
         // mismatch names a channel rather than a "cycle".
         // REQUIRED, like the bias above: `middleCycle` is marked
-        // `verifiedAgainstReference` and this dump is the only thing that gate is
+        // `verifiedAgainstLocalDump` and this dump is the only thing that gate is
         // checked with, so an empty capture is a gate that asserts nothing while
         // still reading verified. The producer refuses to write a partial dump
         // without `--diagnostics-only`, which is how the two stay in step.
@@ -7590,6 +7822,18 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
                 let admission = simulateAdmission(
                     arenaKeys, capacity: capacity, scratchSlots: 1, agingEvery: every
                 )
+                // A table with no assertion is a print, not a test: these are
+                // the two bounds every policy has to sit inside -- no policy
+                // evicts better than the clairvoyant floor, and none misses more
+                // often than not caching at all.
+                XCTAssertGreaterThanOrEqual(aged.misses, floor.misses, "aged LFU at \(every)")
+                XCTAssertGreaterThanOrEqual(
+                    admission.misses, floor.misses, "admission at \(every)"
+                )
+                XCTAssertLessThanOrEqual(aged.misses, arenaKeys.count, "aged LFU at \(every)")
+                XCTAssertLessThanOrEqual(
+                    admission.misses, arenaKeys.count, "admission at \(every)"
+                )
                 lines.append(
                     String(
                         format: "decay %d: aged LFU %d miss(es) (%.1f%%), "
@@ -7600,6 +7844,13 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
                 )
             }
             let lru = simulate(arenaKeys, capacity: capacity, rule: .leastRecentlyUsed)
+            XCTAssertGreaterThanOrEqual(lru.misses, floor.misses, "the shipped rule's floor")
+            XCTAssertLessThanOrEqual(lru.misses, arenaKeys.count, "not caching at all")
+            // The floor is only a bound if the trace actually exceeds the arena;
+            // otherwise every arm ties and the table proves nothing.
+            XCTAssertGreaterThan(
+                arenaKeys.count, capacity, "arena \(arena) never had to evict"
+            )
             lines.append(
                 String(
                     format: "shipped LRU: %d miss(es) (%.1f%%)",
@@ -7742,12 +7993,27 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
             ]
             for (index, half) in [Array(arenaKeys[..<middle]), Array(arenaKeys[middle...])].enumerated() {
                 let lru = simulate(half, capacity: capacity, rule: .leastRecentlyUsed)
+                // The same two bounds the whole-walk table holds, per half: a
+                // horizon that appears to beat the clairvoyant floor is a
+                // simulator bug, and one that misses more than `half.count` did
+                // not read its own trace.
+                let floor = clairvoyant(half, capacity: capacity)
+                XCTAssertGreaterThanOrEqual(lru.misses, floor.misses, "half \(index) LRU")
+                XCTAssertLessThanOrEqual(lru.misses, half.count, "half \(index) LRU")
                 var row = String(
                     format: "half %d: LRU %d miss(es)", index, lru.misses
                 )
                 for every in [1_024, 4_096, 16_384, 32_768, nil] {
                     let admission = simulateAdmission(
                         half, capacity: capacity, scratchSlots: 1, agingEvery: every
+                    )
+                    XCTAssertGreaterThanOrEqual(
+                        admission.misses, floor.misses,
+                        "half \(index) admission \(every.map(String.init) ?? "never")"
+                    )
+                    XCTAssertLessThanOrEqual(
+                        admission.misses, half.count,
+                        "half \(index) admission \(every.map(String.init) ?? "never")"
                     )
                     row += String(
                         format: ", admission/%@ %d (%+.1f%%)",
@@ -7763,6 +8029,8 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
                 let scratch = simulateAdmission(
                     half, capacity: capacity, scratchSlots: 8, agingEvery: 16_384
                 )
+                XCTAssertGreaterThanOrEqual(scratch.misses, floor.misses, "half \(index) +8 scratch")
+                XCTAssertLessThanOrEqual(scratch.misses, half.count, "half \(index) +8 scratch")
                 row += String(
                     format: ", +8 scratch slots %d (%+.1f%%)",
                     scratch.misses,

@@ -6701,6 +6701,137 @@ the route), `ServerQueueLogicTests` (25, one cancellation status updated),
 bar in a Debug build), the documented `-Onone` artifact that reads ~10 us at `-O`. `python3
 Tools/plan_lint.py` reports 0 findings.
 
+### Slice 115: The fourth PR review, and the arena slot that was 24x the thing it named
+
+**What it is.** A fourth consolidated review of this PR, "mostly edge cases and accounting gaps", with
+eight named defects, three suspected ones and six test-quality notes. Everything below is from that
+list. Two of the eight were NOT defects on inspection and are recorded as such rather than "fixed".
+
+**A slot was priced without its scale banks.** `Inkling2MemoryPlan` skipped every `isExpertCompanion`
+while a slot is allocated at `Inkling2ExpertSlotGeometry.slotBytes` -- the same four ranges, scale banks
+included -- so `bytesPerExpertSlot` was the weight payload alone, 11% light at the published NVFP4 width
+(3.98 MB counted against 4.48 MB allocated). Pricing the two SCALE banks (not the amax, which is one
+scalar read into a route entry) closed that, and then the published case this slice added found the
+larger error the review's own numbers implied but neither of us had taken literally: the loop sums a
+per-expert figure over ALL layers, so the field read **122,425,344 B per "slot"** on the published
+checkpoint. `affordableExpertSlots` divided the budget by that sum and `describe` printed an expert slot
+24x too large; the two cancelled in `installInklingExpertArenas`, which multiplies the count back out to
+a budget, so nothing crashed and nothing measured it. The field is now the MEAN over the layers that
+carry banks (5,101,056 B here, both layouts within a few percent), `describe` formats a slot in MB
+instead of printing "0.00 GB", and `testThePlansSlotIsOneExpertAndIncludesItsScaleBanks` pins the real
+number off the checkpoint's own headers: above one expert's weight payload, below twice one expert's
+four ranges (a per-layer sum is ~24x that bound).
+
+**A tool payload containing `U+FFFC` was rendered as nothing.** `inklingContentParts` counted the API
+decoders' picture sentinel and returned `[]` on a count mismatch. With NO picture attached there is no
+placeholder for a sentinel to be, so a literal one -- a file's contents, a fetched page, a tool payload
+-- was DATA: the turn rendered empty, and the engine's own placeholder/image check agreed with itself
+(0 placeholders, 0 spans) instead of refusing it, which is why the docstring's "the engine refuses the
+turn" was false. A turn with no pictures now strips the sentinel and keeps the words; the fail-closed
+mismatch stays for turns that DO carry pictures, where repeating or dropping a marker would shift every
+later position.
+
+**Render errors were swallowed.** `formatPrompt` fell back to the caller's raw prompt (no system block,
+no template) and `formatConversation` to the empty string, which reached the engine as a prompt of no
+tokens and surfaced as a misleading "0 tokens" turn. `ChatPromptFormatter.inklingRendered` is now the one
+place a render can fail: it logs the refusal by name, re-attempts once without the ONE term a caller can
+drop (the effort value, which is what the template's range check rejects), and only then uses a
+caller-supplied last resort.
+
+**The reply head-scan contradicted its own contract.** `Inkling2Reply.split` accepted whitespace framing
+while `Inkling2Prompt.splitRenderedAssistantTurn` demanded the role marker at index 0, so a turn whose
+BOS arrived as TEXT was reduced by one and refused by the other -- and the refusal renders the family's
+own control markers into `content`, which is the defect that file exists to remove.
+`Inkling2Prompt.assistantTurnBodyStart(in:)` and `isIncompleteAssistantTurnHead(_:)` are now the one
+reading of the head (whitespace and `begin_of_text`, and nothing else), asked by both reducers, and
+`testBosFramingIsReadTheSameWayByBothReducers` requires them to agree.
+
+**The KV precision a turn reports was hard-coded.** `TurnPrepInfo.effectiveKVPrecision` said `.fp32`
+even with `dynamoe_inkling_kv_storage=int8`, so the prep facts contradicted the one choice the user made.
+It is derived from the storage the sequence was built for.
+
+**Expert banks were not cross-checked.** `w2.shape[0]` was never compared with `w13`'s, and neither scale
+bank's row count with its weight bank's -- so a malformed checkpoint filled slots from the wrong expert
+rather than failing at load. Both are load-time refusals now, `w2`'s amax and denominator are checked like
+`w13`'s, and `expertMatrix` cross-checks the scale bank's rows against the weight bank's for a caller
+that built a source without validating.
+
+**A config could trap instead of refusing.** `Inkling2VisionSpec` never required a positive
+`hidden_size`/`num_hidden_layers` (and `hidden % heads` passes for `hidden == 0`), and `Inkling2MTPSpec`
+the same; the catalog's validation then iterates `0..<num_hidden_layers` and reports an empty loop as a
+complete tower. Both decode paths refuse zero by name now.
+
+**Two arena bookkeeping bugs.** The request counter keyed on `layer * 128 + expert`, which aliases the
+moment one layer has more than 128 experts -- the published checkpoint routes over 512 -- so every
+admission decision past expert 127 used another pair's count. It is a hashed pair now.
+`isResident` scanned the recency list, which a canonical arena never populates (it decides slots by pair
+and has nothing to evict), so it answered false for every pair a whole-set arena held; it reads the slot
+map.
+
+**Suspected, and measured rather than assumed.** The position loop was said to clear the fold accumulator
+on the host while the previous visit's history push -- a blit sourced from that buffer -- was still
+pending. `testAPositionOnOneCommitMatchesTheVisitsWalk` now runs TWO positions by default (position 0
+cannot see cross-visit state at all) and the loop agrees with the per-visit walk to 9.7e-7 relative; a
+build with a host clear and a build without it produce IDENTICAL logits, so the clear was left where it
+is, with the reasoning recorded at the line rather than a theory-driven change. The chunk driver's ring
+reservations were the opposite case: `attentionHalf` already gives its row back through a `defer` on a
+throw and BOTH callers that book rows across a whole chunk or position gave nothing back, so a failed one
+left phantom rows that the next turn's resume would attend over. `runChunkPositions` and `runPosition`
+each roll every visit they touched back to where it started on any exit that is not the successful one. The "rollback after a wrapped ring" item was already pinned by
+`testARollbackRewindsTheWindowStartOfAWrappedRing` and `testARollbackIsExactOnlyWhileNothingHasBeenDropped`
+(clamping a target past the committed count is deliberate: removing no row is always exact), so nothing
+changed there.
+
+**The ledger claimed more than the suite could show.** Three gates said "matched against the reference"
+while their only witness skips without a dump in `/tmp`, which reads identically to a gate nothing ever
+checked. `Gate.verifiedAgainstLocalDump` is that state, `blockResidual`/`middleCycle`/`relativeBias` carry
+it, and `diagnosticLine` counts committed-vector gates and dump-backed ones APART instead of summing
+them. `Tools/inkling2_logits_ref.py` no longer substitutes "the one snapshot here" for the pinned
+revision (its output is a conformance golden and it does not repeat the Swift side's identity check); it
+refuses, and `INKLING_ALLOW_OTHER_SNAPSHOT=1` runs anyway with a warning that the dump is not the
+validated checkpoint's.
+
+**Test-quality items, each taken.** Two policy cases printed tables with no assertion and now hold the two
+bounds every policy sits inside (never below the clairvoyant floor, never above not caching at all) plus
+the "the trace actually exceeds the arena" precondition. The visit-output parity loop counted no
+comparisons and could compare nothing while passing (the bias block below it already guarded this); it
+counts now. `Tools/plan_lint.py`'s class pattern missed attributes (`@MainActor final class`), and it
+attributed no case to a class declared in an `extension`; it is modifier-and-attribute tolerant and
+extension-aware, and tracks a declaration's body by its closing brace in column zero rather than by
+counting braces (a control-tag literal with `{` in it used to end the scan for the rest of the file:
+303 classes now resolve, against 256 before). The scheme marked the test bundles parallelizable while the
+suites share `CompletionEngine.shared`, `ServerController.shared` and `UserDefaults` -- unique ports do not
+protect those -- so a plain Cmd+U run could not rely on the documented
+`-parallel-testing-enabled NO`; both are `parallelizable = "NO"` with the reason in the file.
+
+**Not taken.** Committing the reference goldens themselves: they are a 1,244-tensor checkpoint's captured
+intermediates, not a handful of vectors, so the honest alternative was taken instead (the ledger now says
+which gates a clean checkout cannot re-run). The vision tower's golden has the same shape and no gate
+claims it.
+
+**Files.** `Inkling2/Inkling2MemoryPlan.swift`, `Inkling2/Inkling2Weights.swift`,
+`Inkling2/Inkling2SnapshotWeights.swift`, `Inkling2/Inkling2Config.swift`,
+`Inkling2/Inkling2ExpertArena.swift`, `Inkling2/Inkling2ChunkDriver.swift`, `Inkling2/Inkling2Prompt.swift`,
+`Inkling2/Inkling2Reply.swift`, `Inkling2/Inkling2Conformance.swift`, `ChatPromptFormatter.swift`,
+`CompletionEngine.swift`, `Tools/plan_lint.py`, `Tools/inkling2_logits_ref.py`,
+`DynaMoE.xcodeproj/xcshareddata/xcschemes/DynaMoE.xcscheme`, and the test files below.
+
+**Verification.** `xcodebuild build-for-testing` clean. New and changed cases pass:
+`Inkling2MemoryPlanTests` (18, one new synthetic slot-pricing case), `Inkling2PublishedTensorTests` (7,
+one new -- 122 MB down to 5,101,056 B), `Inkling2CatalogValidationTests` (4, new: a clean bank validates,
+`w2` with another expert count, a scale bank short of a row, and one short of an expert),
+`Inkling2ReplyTests` (14, one new), `Inkling2VisionPlumbingTests`
+(8, one rewritten: the no-picture sentinel is data, the picture mismatch still fail-closed),
+`Inkling2ConfigTests`, `Inkling2KVStorageTests`, `Inkling2ArenaPolicyTests`, `Inkling2CanonicalSlotTests`,
+`Inkling2IdentityTests`, `Inkling2TensorTableTests`, `Inkling2PromptTests`,
+`Inkling2RenderedTurnSplitTests`, `Inkling2ToolPromptTests`, `Inkling2PackedExpertTests`,
+`Inkling2LayerRuleTests` and `ChatPromptFormatterConversationTests` (149 tests together, 0 failures,
+8 skipped), plus `Inkling2CatalogValidationTests` (4), and `Inkling2DeviceKernelTests.testAPositionOnOneCommitMatchesTheVisitsWalk` on the published
+checkpoint (2 positions, worst visit 1.455e-06). The only failure on this machine is
+`Inkling2MemoryPlanTests.testWhatAResidentLookupCostsAtTheArenaSizeThisPortShips` (787 us against a 100 us
+bar in a Debug build), the documented `-Onone` artifact that reads ~10 us at `-O`. `python3
+Tools/plan_lint.py` reports 0 findings, `python3 Tools/inkling2_logits_ref.py --selftest` passes.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**

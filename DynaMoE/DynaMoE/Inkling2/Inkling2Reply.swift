@@ -100,14 +100,16 @@ nonisolated public enum Inkling2Reply {
         // the stream for good. A frame that is still nothing but the beginning of
         // the marker is recognized with no settled text at all, so the snapshot
         // stays empty and no half marker reaches the wire.
-        let opener = markers.model
+        // Where the turn's head is belongs to ONE question, asked by one
+        // function: `Inkling2Prompt.assistantTurnBodyStart` reads framing the
+        // same way `splitRenderedAssistantTurn` does. Asking it in both places
+        // is what stops a turn being reduced here and refused there -- the
+        // refusal puts the family's own control markers into `content`.
+        let prompt = Inkling2Prompt(markers: markers)
         let head: String.Index
-        if text.hasPrefix(opener) {
-            head = text.index(text.startIndex, offsetBy: opener.count)
-        } else if let range = text.range(of: opener),
-                  text[text.startIndex..<range.lowerBound].allSatisfy(\.isWhitespace) {
-            head = range.upperBound
-        } else if opener.hasPrefix(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        if let bodyStart = prompt.assistantTurnBodyStart(in: text) {
+            head = bodyStart
+        } else if prompt.isIncompleteAssistantTurnHead(text) {
             return Inkling2ReplyParts(
                 reasoning: "", content: "", recognized: true, isThinking: false
             )

@@ -323,6 +323,22 @@ nonisolated public enum Inkling2TensorRole: String, Sendable, Equatable, CaseIte
         }
     }
 
+    /// The companions whose bytes live INSIDE a resident expert slot.
+    ///
+    /// A slot is a byte copy of four per-expert ranges -- the two weight banks
+    /// and the two scale banks -- so the scale banks are bytes an arena pays for
+    /// per resident expert. The amax and outer-scale denominator are not: they
+    /// are one scalar per expert, read once into a route entry rather than
+    /// copied into the slot.
+    public var isExpertScaleBank: Bool {
+        switch self {
+        case .expertW13Scale, .expertW2Scale:
+            return true
+        default:
+            return false
+        }
+    }
+
     public var isVision: Bool {
         switch self {
         case .visionClassEmbedding, .visionClsPositionEmbedding, .visionPatchEmbedding,
@@ -1267,6 +1283,36 @@ extension Inkling2WeightCatalog {
         if experts != config.numRoutedExperts {
             problems.append("layers.\(layer): \(experts) routed experts, config says \(config.numRoutedExperts)")
         }
+        // Every bank of a layer carries the SAME expert count and the SAME row
+        // count: `w2` projects one expert's own intermediate rows, and a block
+        // scale is one entry per (row, block), so a scale bank with fewer rows
+        // than its weight bank indexes past itself. Both are read with one
+        // expert index (`Inkling2SnapshotWeights.expertMatrix`), so a mismatch
+        // is a fill that reads one expert's scales as another's rather than an
+        // error -- which is why it is refused at LOAD.
+        if w2.shape[0] != experts {
+            problems.append("layers.\(layer): w2 has \(w2.shape[0]) routed experts, w13 has \(experts)")
+        }
+        if w13Scale.shape[0] != experts {
+            problems.append(
+                "layers.\(layer): w13 scale has \(w13Scale.shape[0]) experts, its weight bank has \(experts)"
+            )
+        }
+        if w2Scale.shape[0] != experts {
+            problems.append(
+                "layers.\(layer): w2 scale has \(w2Scale.shape[0]) experts, its weight bank has \(experts)"
+            )
+        }
+        if w13Scale.shape[1] != w13.shape[1] {
+            problems.append(
+                "layers.\(layer): w13 scale has \(w13Scale.shape[1]) rows, its weight bank has \(w13.shape[1])"
+            )
+        }
+        if w2Scale.shape[1] != w2.shape[1] {
+            problems.append(
+                "layers.\(layer): w2 scale has \(w2Scale.shape[1]) rows, its weight bank has \(w2.shape[1])"
+            )
+        }
         let inter = config.moeIntermediateSize
         let hidden = config.hiddenSize
         // w13's logical output is gate and up interleaved: 2 * intermediate.
@@ -1322,6 +1368,16 @@ extension Inkling2WeightCatalog {
             if let denominator = tensor(.expertW13OuterScaleDenominator, layer: layer),
                denominator.shape != [1], denominator.elementCount != 1 {
                 problems.append("layers.\(layer): w13 outer scale denominator is \(denominator.shape), expected [1]")
+            }
+            // `w2` publishes its OWN amax and denominator: the two banks are
+            // folded with different outer scales, and a missing or short w2
+            // amax bank is one expert's down projection scaled by another's.
+            if let amax = tensor(.expertW2Amax, layer: layer), amax.shape != [experts] {
+                problems.append("layers.\(layer): w2 amax is \(amax.shape), expected [\(experts)]")
+            }
+            if let denominator = tensor(.expertW2OuterScaleDenominator, layer: layer),
+               denominator.shape != [1], denominator.elementCount != 1 {
+                problems.append("layers.\(layer): w2 outer scale denominator is \(denominator.shape), expected [1]")
             }
         }
         return problems
