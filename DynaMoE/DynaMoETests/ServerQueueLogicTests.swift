@@ -479,8 +479,9 @@ final class ServerQueueLogicTests: XCTestCase {
             "a cancelled RUNNING turn must still terminate its stream"
         )
         XCTAssertEqual(
-            apiError.status, .serviceUnavailable,
-            "a cancellation is not a server defect, and it is the status the non-streaming route answers"
+            apiError.status, .conflict,
+            "a cancellation is not congestion: 409 keeps SDKs from auto-retrying a stop, "
+                + "and it is the status the non-streaming route answers"
         )
         XCTAssertEqual(
             apiError.message, TurnExecutionQueue.cancelledDuringTheTurn,

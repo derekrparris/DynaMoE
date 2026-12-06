@@ -6591,6 +6591,116 @@ graph on the published checkpoint and passed (650 s in this Debug build), which 
 history push, the ring reservation it names and the new arena pricing. The rest of the dogfood and vision
 suites were NOT re-run.
 
+### Slice 114: The third PR review, and the two geometries the published checkpoint cannot show
+
+**What it is.** A third consolidated review of this PR. It found one mechanical problem and five
+correctness defects, and four of the five are invisible on the published checkpoint because its two KV
+geometries (`head_dim` x heads for full attention and `swa_head_dim` x `swa` heads for sliding) are
+EQUAL there. Each was fixed at the seam that owns the rule, and each has a case on a config whose
+geometries differ.
+
+**The branch did not merge.** `origin/main` had four commits (a README pass) this branch lacked. The
+rebase was done with the branch's own final README restored at every conflict, so the rebased tree is
+byte-identical to the pre-rebase one for every file and `git merge-tree` now reports no conflict.
+
+**The convolution history mirror was written at one stride and read at another.** `17f4227` fixed the
+per-visit KV width in `pushHistory`/`reserveRingAppend` but not in `Inkling2DeviceSequenceMirrors`: the
+buffer is ALLOCATED at `max(fullWidth, swaWidth)` (one allocator per index for every visit), while the
+push blit writes `config.kvWidth(forLayer:)` rows and both convolution kernels address
+`history[slot * channels + gid]` at the VISIT's width. `uploadHistories` and `syncHistoryToHost` used the
+allocation width, so `syncHistoriesToHost` (the host-after-device path) read mis-strided rows of the
+wrong width and `uploadHistories` threw `shapeMismatch` on a legal checkpoint. `historyWidth(visit:index:)`
+is now the one stride rule, read by both. Pinned by
+`Inkling2SequenceMirrorWidthTests.testEachVisitAddressesItsHistoryAtItsOwnWidth`, whose fixture publishes
+32 full / 40 sliding.
+
+**An allow-listed key that nothing read.** `routed_scaling_factor` is HF's spelling of the checkpoint's
+`route_scale`, and it was in `textKeys` while the loader read `route_scale` alone -- so a checkpoint
+spelled the HF way loaded, passed `validate` and the identity gate, and multiplied every routed expert by
+1.0. `Inkling2Config.resolveRouteScale` reads both and REFUSES two that disagree. `hidden_act` was the
+same shape: it is now checked by NAME against the SwiGLU activation this decoder implements, so a `gelu`
+checkpoint is a load error rather than silu with a warning.
+
+**The relative-distance bank's width was never checked.** The forward strides a layer's bank at its own
+kind's extent (`rel_extent` on a full layer, `sliding_window_size` on a sliding one) and
+`Inkling2WeightCatalog.validate` required the tensor without ever checking its shape: with
+`window > rel_extent` a local layer indexed past the array (a crash inside a turn) and with
+`window < rel_extent` every bias row was read at the wrong stride (silently wrong attention on all 40 ring
+visits). The catalog now checks `dRel * extent` per layer, naming both fields when it fails. The config
+deliberately does NOT force the two to be equal: a checkpoint whose per-layer banks match their kind is
+runnable, and equality would refuse it (SubQ 0.065 for the equality guard against the shape check).
+
+**The expert-bank segmentation rule was not gated.** `bankKey` fired for any tensor with an `expertId`
+and `.experts.<N>.` in its name -- DeepSeek V4.1 and every Qwen/Gemma MoE included -- adding a hard
+`tensorExceedsBufferLimit` refusal for the whole bank plus forced flushes that change segment counts. On a
+16 GB machine, where segmentation actually runs, an untouched MoE checkpoint could newly fail to load with
+a message that reads like a corrupt download. `segmentShardsForMetal(_:maxBufferLength:coalescesExpertBanks:)`
+takes the rule as a parameter (default false), `ContentView` passes `arch == .inkling2Mini`, and the two
+Inkling test helpers pass true.
+
+**The DeepSeek history rebuild applied the wrong sanitizer.** The live loop gives a local-file tool
+(`file_read`, `shell_run`, `git_diff`, ...) the narrow marker pass and every other tool the broad one;
+the rebuild always applied broad, so a result containing `<|turn>` was rendered differently from the
+prompt the pin recorded -- the follow-up lost its prefix AND the model saw different bytes than the file.
+`AgentHarness.sanitizeToolPayload(_:toolName:)` is now the one choice, read by both paths, and
+`ChatPromptFormatter`'s tool-result branch passes `turn.kind`'s name.
+
+**Should-fix items, each at the layer that owns the answer.** `attentionHalf` takes a reservation that
+advances the KV state at ENCODE time and then throws from a dozen places; a `defer` now rolls the booking
+back to the position count from before it, so a refusal cannot leave a phantom row (`forwardHidden`
+already refuses to resume from a half-committed sequence). `cachedInklingDevice` is cleared in the same
+critical section that installs a new `cachedInklingForward`, and the cache check compares
+`device.executor.host === forward`, because the device build is `catch`-ed: a stale executor could
+otherwise answer a shorter-context turn with a retired host graph. `inkling2ConfigureAppOrderEngine`
+passes `shardFileOrigins`, so the app-hosted Inkling tests exercise the expert arena instead of the
+`no complete fixed-map expert arena` host fallback. A cancellation answers **409 + `cancelled`** (OpenAI)
+and **409 + `api_error`** (Anthropic) instead of 503 + `overloaded_error`: SDKs auto-retry 5xx and
+`overloaded_error`, so an operator's stop made a client re-send the request (SubQ 0.80 @ 0.75 for 409 over
+the alternatives, including 400 and 499). `Inkling2ArenaCapacity.holdsOneVisit` is the refusal `slots`
+promised in its doc but could not make (it clamps), asked by the arena installer before it prices.
+`Inkling2Preflight.check` and `shardIssues` now have their production callers: the prompt-length rule is
+read from the preflight instead of re-derived, and a half-written download is caught where the forward is
+built rather than failing later on a tensor with no bytes behind it. The turn's PIN is fixed at both ends:
+`storedPromptTokens` is a POSITION count, so the caller subtracts `forwardedGeneratedTokens` for the
+prompt's own share, and `pinnedGeneratedTokenIds` drops the EOS that ended the turn and a stop sequence's
+trimmed tail -- both were one id longer than the assistant turn the next prompt builds, and a pin that is
+not a PREFIX re-prefills the whole conversation. `SlotDrain` is a transitive chain: a drain releases only
+once its own work is finished AND the turns ahead of it have released, so a short-budget request whose
+predecessor timed out can no longer claim the slot ahead of one it queued behind. `Inkling2Reply.split`
+LOCATES the role marker instead of requiring it at index 0, so a streaming frame whose first marker is
+still partial is this family's rendering with no settled text rather than a fallback to the raw bytes.
+
+**Nits.** The SwiGLU kernel's header now states the order the code computes (`softcap(g) * sigmoid(g)`,
+not `softcap(sigmoid(g) * g)`, ~6e-4 apart at these caps), so a "fix" to match the old paraphrase cannot
+break parity plausibly. The FP8 projection refuses a misaligned activation by name, because its kernel
+reads the activation as `float4` (its WEIGHT row goes through unaligned helpers). The router's top-k
+merge folds non-finite scores and never lets its `0xFFFFFFFF` sentinel reach the caller as an expert
+index. Deleted: `scalar<T>`, `AgentRunContext.workerSystemPrompt`, `inkling_row_score`, and
+`EngineRuntime`'s `.int8` KV route (a second price for the cache `Inkling2MemoryPlan` already prices).
+
+**Not taken.** The review's "move the builders off-actor" item (identity hash, forward build, the 1.26 GB
+FP8 quantize, arena install) is NOT done: it turns `launchTurn`'s synchronous preparation into a
+suspension point under a held slot claim, which is the invariant slices 92/105/108 witness. It stays an
+open performance item with the measured cost in those slices. The warning count is also not addressed.
+
+**Files.** `Inkling2DevicePosition.swift`, `Inkling2Config.swift`, `Inkling2Weights.swift`,
+`Inkling2MetalForward.swift`, `Inkling2Reply.swift`, `Inkling2Turn.swift`, `Inkling2MemoryPlan.swift`,
+`Inkling2ImagePixels.swift`, `InferenceEngine.swift`, `CompletionEngine.swift`, `ChatPromptFormatter.swift`,
+`AgentHarness.swift`, `Subagents/AgentRunContext.swift`, `ServerController.swift`, `EngineRuntime.swift`,
+`ComputeShaders.metal`, `README.md` (rebase), and the test files listed below.
+
+**Verification.** `xcodebuild build-for-testing` clean. The new and changed logic cases pass:
+`Inkling2ConfigTests` (22, two new), `Inkling2MemoryPlanTests` (18, two new), `Inkling2TurnTests` (25,
+three new), `Inkling2ReplyTests` (13, three new -- the partial opener, whitespace framing, and prose
+before a marker staying unrecognized so the reduction stays append-only), `ChatPromptFormatterConversationTests` (12, one new),
+`ServerHardeningLogicTests` (7, one new), `TurnFitLogicTests` (12, the `.int8` route's case removed with
+the route), `ServerQueueLogicTests` (25, one cancellation status updated),
+`Inkling2SequenceMirrorWidthTests` (1, new), and the three shard-segmentation cases in `DynaMoETests`
+(one extended with the ungated arm). The only failure on this machine is
+`Inkling2MemoryPlanTests.testWhatAResidentLookupCostsAtTheArenaSizeThisPortShips` (751 us against a 100 us
+bar in a Debug build), the documented `-Onone` artifact that reads ~10 us at `-O`. `python3
+Tools/plan_lint.py` reports 0 findings.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**

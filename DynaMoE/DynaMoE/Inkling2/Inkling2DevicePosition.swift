@@ -50,9 +50,16 @@ import Metal
 nonisolated public final class Inkling2DeviceSequenceMirrors {
     /// Rows a convolution history keeps: `convKernelSize - 1`.
     public let historyDepth: Int
-    /// Floats per history row, in the visit state's own order
+    /// The WIDEST row each history allocates, in the visit state's own order
     /// (`[kvWidth, kvWidth, hidden, hidden]`).
+    ///
+    /// This is an allocation size, not a stride: a sliding visit's rows are
+    /// narrower, and `historyWidth(visit:index:)` is what every writer and
+    /// reader must use. Addressing a sliding visit at this width reads and
+    /// writes rows it never wrote.
     public let historyWidths: [Int]
+    /// The KV row width of each visit, in plan order.
+    public let visitKVWidths: [Int]
 
     /// One mirror per visit: four histories of `historyDepth` rows.
     public let historyMirrors: [[MTLBuffer]]
@@ -74,12 +81,23 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
         // A sliding visit pushes rows in the sliding geometry, which need not
         // match the full-attention one; the mirror is one allocation per index
         // for every visit, so it takes the wider of the two rather than the
-        // full-attention width alone.
+        // full-attention width alone. The ALLOCATION may be wider, but the
+        // STRIDE may not: the push blit and both convolution kernels address a
+        // row at the visit's own width, so `uploadHistories` and
+        // `syncHistoryToHost` do too. Striding them at the widest width read
+        // the wrong row of every sliding history -- silently on the device,
+        // and as a `shapeMismatch` on a legal checkpoint -- whenever the two
+        // geometries differ.
         let kvWidth = max(
             config.numKeyValueHeads * config.headDim,
             config.swaNumKeyValueHeads * config.swaHeadDim
         )
         historyWidths = [kvWidth, kvWidth, config.hiddenSize, config.hiddenSize]
+        let plan = (try? config.makeVisitPlan()) ?? []
+        visitKVWidths = (0..<visitCount).map { visit in
+            guard visit < plan.count else { return kvWidth }
+            return config.kvWidth(forLayer: plan[visit].physicalLayer)
+        }
         func make(_ bytes: Int, _ label: String) throws -> MTLBuffer {
             guard let buffer = device.makeBuffer(
                 length: max(bytes, 16), options: .storageModeShared
@@ -107,6 +125,18 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
         historyMirrors = mirrors
         historyNext = Array(repeating: Array(repeating: 0, count: historyWidths.count), count: visitCount)
         mirrored = Array(repeating: false, count: visitCount)
+    }
+
+    /// Floats per history row of THIS visit, which is the stride every writer
+    /// and reader uses. Indexes 0 and 1 are the KV-shaped rows and follow the
+    /// visit's own geometry; 2 and 3 are the hidden-shaped ones, which are the
+    /// same for every visit.
+    public func historyWidth(visit: Int, index: Int) -> Int {
+        if index == 0 || index == 1 {
+            return visit < visitKVWidths.count ? visitKVWidths[visit] : historyWidths[0]
+        }
+        guard index < historyWidths.count else { return historyWidths.last ?? 0 }
+        return historyWidths[index]
     }
 
     /// The rows a convolution of this history may read: the host's
@@ -154,7 +184,7 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
                 state.replaceConvolutionHistory(index, with: [])
                 continue
             }
-            let width = historyWidths[index]
+            let width = historyWidth(visit: visit, index: index)
             let base = historyBase(visit: visit, index: index)
             let pointer = historyMirrors[visit][index].contents()
                 .bindMemory(to: Float.self, capacity: historyDepth * width)
@@ -269,6 +299,10 @@ nonisolated public final class Inkling2DevicePositionState {
     public var historyDepth: Int { sequence.historyDepth }
     public var historyWidths: [Int] { sequence.historyWidths }
     public var historyMirrors: [[MTLBuffer]] { sequence.historyMirrors }
+
+    public func historyWidth(visit: Int, index: Int) -> Int {
+        sequence.historyWidth(visit: visit, index: index)
+    }
 
     public func historyRows(visit: Int, index: Int) -> Int {
         sequence.historyRows(visit: visit, index: index)

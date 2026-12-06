@@ -786,18 +786,6 @@ enum KVCacheProvisioning {
         )
     }
 
-    /// The same layout with its element width set by an INT8 storage choice.
-    ///
-    /// INT8 is not a `KVCachePrecision` case: that enum is the generic runtime's
-    /// FP8 (E4M3), while this is DynaMoE's signed-byte contract with an FP16
-    /// per-head scale. They are different store rules with different bytes, so
-    /// folding one into the other would price a cache the kernels do not write.
-    static func int8(geometry: Geometry) -> Geometry {
-        var quantized = geometry
-        quantized.elementBytes = Inkling2KVStorage.int8.bytesPerElement
-        return quantized
-    }
-
     /// Number of ring (sliding-window) slots in the layout.
     static func ringSlotCount(_ geometry: Geometry) -> Int {
         guard geometry.slidingRingLen > 0, let flags = geometry.slidingSlotFlags else { return 0 }
@@ -819,32 +807,26 @@ enum KVCacheProvisioning {
 
     /// Bytes the K and V caches together allocate for `maxSeqLen` — the amount
     /// the KV budget is actually spent on.
+    ///
+    /// This is the GENERIC runtime's price, and there is deliberately no second
+    /// variant here: a family with its own storage (Inkling 2's INT8 rows, whose
+    /// scales are FP16 per KV head) prices that cache in its own memory plan,
+    /// which is the number its allocator uses. Two prices for one cache is how a
+    /// budget check and an allocation end up disagreeing.
     static func requiredBytes(maxSeqLen: Int, geometry: Geometry) -> Int {
-        requiredBytes(maxSeqLen: maxSeqLen, geometry: geometry, scaleBytesPerRow: 0)
-    }
-
-    /// As above, with the per-row scale bytes an INT8 cache also allocates:
-    /// K and V each carry one FP16 scale per KV head.
-    static func requiredBytes(maxSeqLen: Int, geometry: Geometry, scaleBytesPerRow: Int) -> Int {
         let rows = positions(maxSeqLen: maxSeqLen, geometry: geometry)
-        return rows * ((geometry.kStride + geometry.vStride) * geometry.elementBytes + scaleBytesPerRow)
-    }
-
-    /// Scale bytes one row of an INT8 cache carries: K and V, one FP16 each per
-    /// KV head. Zero for every other storage.
-    static func scaleBytesPerRow(geometry: Geometry, storage: Inkling2KVStorage) -> Int {
-        geometry.kvHeadCapacity * storage.scaleBytesPerHead * 2
+        return rows * (geometry.kStride + geometry.vStride) * geometry.elementBytes
     }
 
     /// Sequence rows the KV budget alone can hold for `geometry`. Unconstrained
     /// layouts (no linear slots, or a non-finite budget) return `Int.max`.
     static func affordableSeqLen(
-        geometry: Geometry, budgetGB: Double, scaleBytesPerRow: Int = 0
+        geometry: Geometry, budgetGB: Double
     ) -> Int {
         let ringSlots = ringSlotCount(geometry)
         let linearSlots = max(0, geometry.totalSlots - ringSlots)
         let bytesPerLinearPosition = Double(
-            (geometry.kStride + geometry.vStride) * geometry.elementBytes + scaleBytesPerRow
+            (geometry.kStride + geometry.vStride) * geometry.elementBytes
         )
         guard linearSlots > 0, bytesPerLinearPosition > 0, budgetGB.isFinite else { return Int.max }
         let fixedRingBytes = Double(ringSlots * geometry.slidingRingLen) * bytesPerLinearPosition
@@ -858,12 +840,10 @@ enum KVCacheProvisioning {
     /// so callers that must never provision past the budget check
     /// `affordableSeqLen` (and reject) before trusting this raising behavior.
     static func clampedSeqLen(
-        requested: Int, floor: Int, geometry: Geometry, budgetGB: Double, scaleBytesPerRow: Int = 0
+        requested: Int, floor: Int, geometry: Geometry, budgetGB: Double
     ) -> Int {
         guard requested > floor, budgetGB.isFinite else { return requested }
-        let affordable = affordableSeqLen(
-            geometry: geometry, budgetGB: budgetGB, scaleBytesPerRow: scaleBytesPerRow
-        )
+        let affordable = affordableSeqLen(geometry: geometry, budgetGB: budgetGB)
         return max(floor, min(requested, affordable))
     }
 
@@ -1127,12 +1107,7 @@ enum KVCacheProvisioning {
         modelFootprintGB: Double,
         physicalGB: Double,
         residentFootprintGB: Double? = nil,
-        policyMaxRows: Int = maxProvisionedRows,
-        /// How this turn's KV rows are stored. FP32 is the reference; `.int8`
-        /// is DynaMoE's signed-byte contract, priced at one byte per element
-        /// plus an FP16 scale per KV head per row, so a turn that would be
-        /// clamped by the budget is not when its cache is a quarter the size.
-        kvStorage: Inkling2KVStorage = .float32
+        policyMaxRows: Int = maxProvisionedRows
     ) -> TurnFit {
         let requested = neededSeqLen(
             sessionFloor: sessionFloor,
@@ -1150,8 +1125,6 @@ enum KVCacheProvisioning {
             slidingSlotFlags: slidingSlotFlags,
             slidingRingLen: slidingRingLen
         )
-        let kvGeometry = kvStorage == .int8 ? int8(geometry: priced) : priced
-        let scaleBytes = scaleBytesPerRow(geometry: kvGeometry, storage: kvStorage)
         let budget = budgetGB(
             physicalGB: physicalGB,
             modelFootprintGB: modelFootprintGB,
@@ -1159,14 +1132,13 @@ enum KVCacheProvisioning {
             residentFootprintGB: residentFootprintGB
         )
         let affordable = affordableSeqLen(
-            geometry: kvGeometry, budgetGB: budget, scaleBytesPerRow: scaleBytes
+            geometry: priced, budgetGB: budget
         )
         let provisioned = clampedSeqLen(
             requested: requested,
             floor: affordableFloor(sessionFloor: sessionFloor, affordableRows: affordable),
-            geometry: kvGeometry,
-            budgetGB: budget,
-            scaleBytesPerRow: scaleBytes
+            geometry: priced,
+            budgetGB: budget
         )
         let clamped = provisioned < requested
         // The prompt itself needs its own row (its tokens live at 0..<prompt,

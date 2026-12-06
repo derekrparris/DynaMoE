@@ -267,6 +267,11 @@ actor TurnExecutionQueue {
         enqueuedOperations += 1
         let deadline = queueWaitTimeout.map { Date().addingTimeInterval($0) }
         let drained = SlotDrain()
+        // The link is what makes the chain TRANSITIVE: a drain releases only
+        // once the turns ahead of it have, so a turn that gives up early (a
+        // timeout, a cancellation before the slot) cannot let the turns behind
+        // it overtake the ones in front.
+        previous.adopt(successor: drained)
         tail = drained
 
         let cancelBox = ServerTurnCancelBox()
@@ -295,7 +300,7 @@ actor TurnExecutionQueue {
                 self.completedOperations += 1
                 self.deregisterCancelBox(hookID)
                 heartbeat.cancel()
-                drained.resolve()
+                drained.finishOwnWork()
             }
             let claim: TurnSlotClaim
             do {
@@ -323,7 +328,7 @@ actor TurnExecutionQueue {
                 // used to be, which the writer recorded as a client disconnect
                 // that never happened.
                 continuation.yield(.launchFailed(
-                    ServerAPIError.serviceUnavailable(Self.cancelledBeforeTheSlot)
+                    ServerAPIError.cancelled(Self.cancelledBeforeTheSlot)
                 ))
                 continuation.finish()
                 return
@@ -334,7 +339,7 @@ actor TurnExecutionQueue {
                 // `defer` gives it back, but the work was cancelled before it
                 // could start.
                 continuation.yield(.launchFailed(
-                    ServerAPIError.serviceUnavailable(Self.cancelledBeforeTheSlot)
+                    ServerAPIError.cancelled(Self.cancelledBeforeTheSlot)
                 ))
                 continuation.finish()
                 return
@@ -359,7 +364,7 @@ actor TurnExecutionQueue {
             if !spoke.didSpeak {
                 continuation.yield(.launchFailed(
                     Task.isCancelled
-                        ? ServerAPIError.serviceUnavailable(Self.cancelledDuringTheTurn)
+                        ? ServerAPIError.cancelled(Self.cancelledDuringTheTurn)
                         : ServerAPIError.internalError(Self.streamEndedWithoutSayingHow)
                 ))
             }
@@ -402,6 +407,11 @@ actor TurnExecutionQueue {
         enqueuedOperations += 1
         let deadline = queueWaitTimeout.map { Date().addingTimeInterval($0) }
         let drained = SlotDrain()
+        // The link is what makes the chain TRANSITIVE: a drain releases only
+        // once the turns ahead of it have, so a turn that gives up early (a
+        // timeout, a cancellation before the slot) cannot let the turns behind
+        // it overtake the ones in front.
+        previous.adopt(successor: drained)
         tail = drained
 
         let cancelBox = ServerTurnCancelBox()
@@ -415,7 +425,7 @@ actor TurnExecutionQueue {
                 heldClaim?.release()
                 self.completedOperations += 1
                 self.deregisterCancelBox(hookID)
-                drained.resolve()
+                drained.finishOwnWork()
             }
             let outcome = try await Self.waitForSlot(
                 previous, deadline: deadline, slotProbe: slotProbe, slotReserve: slotReserve
@@ -464,12 +474,60 @@ private nonisolated final class SlotDrain: @unchecked Sendable {
     private let lock = NSLock()
     private var resolved: Bool
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    /// The chain element chained AFTER this one, so a release travels in order.
+    private var successor: SlotDrain?
+    /// How many turns AHEAD of this one have not released yet. A drain resolves
+    /// only when its own work is finished AND this reaches zero, which is what
+    /// makes the chain transitive: a turn that gives up early (a queue timeout,
+    /// a cancellation before the slot) must not release the turns behind it past
+    /// the turns in front of it, or a later, shorter-budgeted request could claim
+    /// the slot ahead of one it queued behind.
+    private var predecessorsPending = 0
+    /// Whether this turn's own work has finished.
+    private var ownWorkFinished = false
 
     /// A chain element starts unresolved; the queue's SEED starts resolved, so a
     /// request that finds nothing ahead of it polls zero times instead of
     /// sleeping once.
     init(resolved: Bool = false) {
         self.resolved = resolved
+    }
+
+    /// Links `next` behind this element. The queue calls it for every enqueue in
+    /// the same synchronous stretch that advances `tail`, so a turn cannot be
+    /// chained twice or missed.
+    func adopt(successor next: SlotDrain) {
+        next.notePredecessorAdded()
+        lock.lock()
+        successor = next
+        let alreadyReleased = resolved
+        lock.unlock()
+        // This element may have released BEFORE the link existed, in which case
+        // no `resolve()` is left to propagate it.
+        if alreadyReleased { next.notePredecessorResolved() }
+    }
+
+    /// This turn's own work is done. It still waits for the turns ahead of it.
+    func finishOwnWork() {
+        lock.lock()
+        ownWorkFinished = true
+        let canRelease = predecessorsPending == 0
+        lock.unlock()
+        if canRelease { resolve() }
+    }
+
+    private func notePredecessorAdded() {
+        lock.lock()
+        predecessorsPending += 1
+        lock.unlock()
+    }
+
+    private func notePredecessorResolved() {
+        lock.lock()
+        predecessorsPending = max(0, predecessorsPending - 1)
+        let canRelease = ownWorkFinished && predecessorsPending == 0
+        lock.unlock()
+        if canRelease { resolve() }
     }
 
     func resolve() {
@@ -481,8 +539,10 @@ private nonisolated final class SlotDrain: @unchecked Sendable {
         resolved = true
         let pending = waiters
         waiters = []
+        let next = successor
         lock.unlock()
         for waiter in pending { waiter.resume() }
+        next?.notePredecessorResolved()
     }
 
     /// Whether the chain element ahead has drained. Read without hopping, which
@@ -897,6 +957,9 @@ struct ServerAPIError: Error, HTTPResponseError, LocalizedError, Sendable {
         case requestTimeout = "request_timeout"
         case overloaded = "overloaded_error"
         case api = "api_error"
+        /// A turn the operator stopped. This server's own vocabulary on the
+        /// OpenAI envelope; Anthropic has no such type and gets `api_error`.
+        case cancelled = "cancelled"
     }
 
     let status: HTTPResponse.Status
@@ -969,6 +1032,24 @@ struct ServerAPIError: Error, HTTPResponseError, LocalizedError, Sendable {
         ServerAPIError(status: .serviceUnavailable, wireType: .overloaded, message: message, logSafeMessage: nil, code: nil)
     }
 
+    /// A turn the operator stopped (`ServerController.stop()`).
+    ///
+    /// 409 rather than 503, and a `cancelled` type rather than
+    /// `overloaded_error`: SDKs retry 5xx and `overloaded_error` automatically,
+    /// so answering a deliberate stop as congestion made a client re-send the
+    /// request the operator had just cancelled. 409 is outside every SDK's
+    /// retry set, and Anthropic -- which has no cancellation type -- gets its
+    /// nearest legal one, `api_error`.
+    static func cancelled(_ message: String) -> ServerAPIError {
+        ServerAPIError(
+            status: .conflict,
+            wireType: .cancelled,
+            message: message,
+            logSafeMessage: nil,
+            code: "cancelled"
+        )
+    }
+
     static func internalError(_ message: String) -> ServerAPIError {
         ServerAPIError(status: .internalServerError, wireType: .api, message: message, logSafeMessage: nil, code: nil)
     }
@@ -980,6 +1061,13 @@ struct ServerAPIError: Error, HTTPResponseError, LocalizedError, Sendable {
     /// than in the error.
     var openAIWireType: String {
         wireType == .notFound ? WireType.invalidRequest.rawValue : wireType.rawValue
+    }
+
+    /// The Anthropic spelling of this error's `type`. The protocol has no
+    /// cancellation type, so a cancelled turn answers `api_error` there and the
+    /// message carries the reason.
+    var anthropicWireType: String {
+        wireType == .cancelled ? WireType.api.rawValue : wireType.rawValue
     }
 
     /// The OpenAI spelling of this error's `code`, for the same reason.
@@ -994,7 +1082,7 @@ struct ServerAPIError: Error, HTTPResponseError, LocalizedError, Sendable {
         // Anthropic client's 404 in the OpenAI envelope.
         if ServerController.wireProtocol(for: request) == .anthropic {
             response = try context.responseEncoder.encode(
-                AnthropicErrorEvent(error: .init(type: wireType.rawValue, message: message)),
+                AnthropicErrorEvent(error: .init(type: anthropicWireType, message: message)),
                 from: request,
                 context: context
             )
@@ -2410,7 +2498,7 @@ final class ServerController: ObservableObject {
         do {
             return try await performTurn(plan: plan, queue: queue, logBox: logBox)
         } catch is CancellationError {
-            throw ServerAPIError.serviceUnavailable(TurnExecutionQueue.cancelledBeforeTheSlot)
+            throw ServerAPIError.cancelled(TurnExecutionQueue.cancelledBeforeTheSlot)
         }
     }
 
@@ -2444,7 +2532,7 @@ final class ServerController: ObservableObject {
                             // The throw unwinds before any success-path stamping, so the
                             // tokens generated before the failure must reach the row here.
                             Self.recordFailedTurnTokenCount(logBox: logBox, failure: failure)
-                            if failure.cancelled { throw ServerAPIError.serviceUnavailable(TurnExecutionQueue.cancelledDuringTheTurn) }
+                            if failure.cancelled { throw ServerAPIError.cancelled(TurnExecutionQueue.cancelledDuringTheTurn) }
                             throw ServerAPIError.internalError(failure.message)
                         case .finished(let result):
                             Self.recordCompletedTurn(plan: plan, result: result)
@@ -2460,7 +2548,7 @@ final class ServerController: ObservableObject {
                     // wire as a 500 naming a defect that did not happen -- on a turn
                     // that had already generated tokens.
                     if Task.isCancelled {
-                        throw ServerAPIError.serviceUnavailable(TurnExecutionQueue.cancelledDuringTheTurn)
+                        throw ServerAPIError.cancelled(TurnExecutionQueue.cancelledDuringTheTurn)
                     }
                     throw ServerAPIError.internalError("Generation stream closed without a result")
                 } onCancel: {
@@ -2863,7 +2951,11 @@ final class ServerController: ObservableObject {
                     // The row records the log-safe rendering; the wire envelope
                     // below keeps echoing the client's values back to the client.
                     logErrorMessage = apiError.recordableMessage
-                    let envelope = OpenAIErrorEnvelope(error: .init(message: apiError.message, type: apiError.wireType.rawValue, code: apiError.code))
+                    let envelope = OpenAIErrorEnvelope(error: .init(
+                        message: apiError.message,
+                        type: apiError.openAIWireType,
+                        code: apiError.openAICode
+                    ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))
                     }
@@ -3169,8 +3261,8 @@ final class ServerController: ObservableObject {
                     logErrorMessage = apiError.recordableMessage
                     let envelope = OpenAIErrorEnvelope(error: .init(
                         message: apiError.message,
-                        type: apiError.wireType.rawValue,
-                        code: apiError.code
+                        type: apiError.openAIWireType,
+                        code: apiError.openAICode
                     ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))
@@ -3508,7 +3600,7 @@ final class ServerController: ObservableObject {
                     logErrorMessage = apiError.recordableMessage
                     try await ensureStart()
                     try await closeOpenBlocks()
-                    try await errorEvent(apiError.message, type: apiError.wireType.rawValue)
+                    try await errorEvent(apiError.message, type: apiError.anthropicWireType)
                     finishedCleanly = true
                 case .engine(.started):
                     try await ensureStart()

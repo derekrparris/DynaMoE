@@ -7984,6 +7984,23 @@ public final class AgentHarness {
         sanitize(text, markers: PromptMarkers.sanitizeLocalFileMarkers)
     }
 
+    /// The pair `renderToolResultForModel` applies, for a caller that already
+    /// has rendered text and only knows the tool's NAME: the history rebuild in
+    /// `ChatPromptFormatter`.
+    ///
+    /// One definition on purpose. The live continuation is what the pinned
+    /// prompt was recorded from, so a rebuild that neutralized a marker
+    /// differently re-renders the turn into a different byte string and the
+    /// follow-up loses the whole prefix -- and the model reads a different file
+    /// than the one it was shown. An unknown tool gets the broad pass, exactly
+    /// as `renderToolResultForModel` does for a payload it cannot attribute.
+    nonisolated public static func sanitizeToolPayload(_ text: String, toolName: String?) -> String {
+        let markers = toolName.map { localFileContentToolNames.contains($0) } == true
+            ? PromptMarkers.sanitizeLocalFileMarkers
+            : PromptMarkers.sanitizeControlMarkers
+        return PromptMarkers.scrubBinaryPayloads(markers(text))
+    }
+
     private nonisolated static func sanitize(_ text: String, markers: (String) -> String) -> String {
         // Every family's control markers, not just ChatML: a tool result or a
         // skill description carrying a turn marker or a fullwidth role marker

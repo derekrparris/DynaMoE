@@ -782,16 +782,17 @@ final class Inkling2QueueWaitTests: XCTestCase {
                 "a queued request must be answered when the server stops, never left hanging"
             )
             XCTAssertEqual(
-                probe.queued.status, 503,
-                "a cancellation is not a server defect, so it must not answer 500: \(probe.queued.body)"
+                probe.queued.status, 409,
+                "a cancellation answers 409, not 5xx: SDKs auto-retry 5xx, so a stop "
+                    + "reached a client as congestion and the request came back: \(probe.queued.body)"
             )
             XCTAssertTrue(
                 probe.queued.body.contains("cancelled before it reached the generation slot"),
                 "and must say what happened rather than leave the body empty: \(probe.queued.body)"
             )
             XCTAssertEqual(
-                probe.winner.status, 503,
-                "a turn cancelled mid-generation must not answer 500 either: \(probe.winner.body)"
+                probe.winner.status, 409,
+                "a turn cancelled mid-generation answers the same 409: \(probe.winner.body)"
             )
             XCTAssertTrue(
                 probe.winner.body.contains("Generation cancelled"),
@@ -806,7 +807,7 @@ final class Inkling2QueueWaitTests: XCTestCase {
             )
             XCTAssertEqual(probe.rows.count, 2, "both requests are logged, including the cancelled one")
             XCTAssertTrue(
-                probe.rows.allSatisfy { $0.httpStatus == 503 },
+                probe.rows.allSatisfy { $0.httpStatus == 409 },
                 "both rows carry the status the clients were told: \(probe.rows.map(\.httpStatus))"
             )
             XCTAssertTrue(
@@ -858,8 +859,9 @@ final class Inkling2QueueWaitTests: XCTestCase {
                 "the stream route commits to 200 before the turn is queued"
             )
             XCTAssertTrue(
-                probe.queued.body.contains("\"type\":\"overloaded_error\""),
-                "a cancelled queued stream must carry an error frame: \(probe.queued.body)"
+                probe.queued.body.contains("\"type\":\"cancelled\""),
+                "a cancelled queued stream must carry an error frame in this server's "
+                    + "cancellation vocabulary, not overloaded_error: \(probe.queued.body)"
             )
             XCTAssertTrue(
                 probe.queued.body.contains("[DONE]"),
@@ -1048,7 +1050,7 @@ final class Inkling2QueueWaitTests: XCTestCase {
                 "the client has to have seen TOKEN text before the stop, or this is not the running shape: \(probe.bodyBeforeStop)"
             )
             XCTAssertTrue(
-                probe.body.contains("\"type\":\"overloaded_error\""),
+                probe.body.contains("\"type\":\"cancelled\""),
                 "a turn cancelled mid-answer must say so rather than just stop: \(probe.body)"
             )
             XCTAssertTrue(
@@ -1118,8 +1120,9 @@ final class Inkling2QueueWaitTests: XCTestCase {
                 "the client has to have been inside a block before the stop: \(probe.bodyBeforeStop)"
             )
             XCTAssertTrue(
-                probe.body.contains("\"type\":\"overloaded_error\""),
-                "the error event has to carry this protocol's envelope: \(probe.body)"
+                probe.body.contains("\"type\":\"api_error\""),
+                "the error event has to carry a type this protocol has: Anthropic has no "
+                    + "cancellation type, so the nearest legal one is api_error: \(probe.body)"
             )
             XCTAssertTrue(
                 probe.body.contains("Generation cancelled"),

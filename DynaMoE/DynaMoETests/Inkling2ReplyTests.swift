@@ -185,6 +185,48 @@ final class Inkling2ReplyTests: XCTestCase {
         XCTAssertFalse(parts.isThinking)
     }
 
+    /// A STREAMING frame whose first role marker is still partial is this
+    /// family's rendering too. Calling it unrecognized made the caller fall back
+    /// to the raw text, which put "<|message_" on the wire one frame before the
+    /// marker completed.
+    func testAPartialOpeningMarkerHasNoSettledText() {
+        let full = markers.model
+        for cut in 1..<full.count {
+            let partial = String(full.prefix(cut))
+            let parts = Inkling2Reply.split(partial, markers: markers)
+            XCTAssertTrue(parts.recognized, "a prefix of the role marker: \(partial.debugDescription)")
+            XCTAssertEqual(parts.content, "", "nothing has been written yet")
+            XCTAssertEqual(parts.reasoning, "")
+        }
+        // And a frame that carries the marker plus a block still splits.
+        let text = markers.model + markers.contentText + "Red" + markers.endMessage
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertTrue(parts.recognized)
+        XCTAssertEqual(parts.content, "Red")
+    }
+
+    /// Framing that precedes the marker (BOS, whitespace) is not part of the
+    /// turn's text, and it does not stop the turn being recognized.
+    func testFramingBeforeTheMarkerIsNotShown() {
+        let text = "\n " + reply(reasoning: "r", answer: "Red.")
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertTrue(parts.recognized, "the marker is present, just not first")
+        XCTAssertEqual(parts.content, "Red.")
+        XCTAssertEqual(parts.reasoning, "r")
+        XCTAssertFalse(parts.content.contains(markers.model))
+    }
+
+    /// Prose BEFORE a role marker stays unrecognized on purpose: the reduction
+    /// is append-only, so dropping text an earlier frame already sent would make
+    /// `safeStreamDelta` see a snapshot that no longer extends what went out and
+    /// stall the rest of the stream. Only framing (whitespace) is skipped.
+    func testProseBeforeTheMarkerIsNotTreatedAsFraming() {
+        let text = "Sure, here it is: " + markers.model + markers.contentText + "Red" + markers.endMessage
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertFalse(parts.recognized, "a marker later in the text does not make it this family's shape")
+        XCTAssertEqual(parts.content, text, "the caller's own splitter gets the raw text it saw before")
+    }
+
     // MARK: - The history rebuild's half
 
     /// Both shapes of a stored call are removed, and the prose around them is

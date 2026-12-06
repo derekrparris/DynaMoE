@@ -236,10 +236,25 @@ nonisolated public enum Inkling2TurnRunner {
         public var promptTokens: Int
         public var prefixTokensReused: Int
         /// Positions the sequence holds after this turn -- the prompt plus every
-        /// generated token, since a generated row is committed too. A cancelled
-        /// turn reports where it stopped, and the caller pins exactly this many
-        /// ids.
+        /// generated token that was FORWARDED, since a forwarded token's row is
+        /// committed and a sampled one is not. A cancelled turn reports where it
+        /// stopped, and a resume takes exactly this many positions.
         public var storedPromptTokens: Int
+        /// How many of those positions are the turn's own generated rows. The
+        /// prompt's stored length is `storedPromptTokens - forwardedGeneratedTokens`,
+        /// which is what a pin must carry: `storedPromptTokens` is a POSITION
+        /// count, not a prompt length.
+        public var forwardedGeneratedTokens: Int
+        /// The generated ids a pin may carry, i.e. the ones the next turn
+        /// re-renders.
+        ///
+        /// A sampled token is not a rendered token when it ENDED the turn: an
+        /// EOS's own text is stripped by every prompt formatter, and a stop
+        /// sequence's trimmed tail is not part of the answer. Pinning either
+        /// made the pin disagree with the prompt the follow-up builds, and a
+        /// pin is only worth anything as a PREFIX -- so every later turn in that
+        /// conversation re-prefilled from position 0.
+        public var pinnedGeneratedTokenIds: [UInt32]
         public var cancelled: Bool
     }
 
@@ -352,7 +367,9 @@ nonisolated public enum Inkling2TurnRunner {
                     generatedTokenIds: [], text: "", finishReason: .stopped,
                     matchedStopSequence: nil, tokensGenerated: 0,
                     promptTokens: promptTokenIds.count, prefixTokensReused: reusable,
-                    storedPromptTokens: forward.storedPositions, cancelled: true
+                    storedPromptTokens: forward.storedPositions,
+                    forwardedGeneratedTokens: 0, pinnedGeneratedTokenIds: [],
+                    cancelled: true
                 )
             }
             // A chunk of plain tokens goes through the BLOCK entry when the
@@ -399,6 +416,10 @@ nonisolated public enum Inkling2TurnRunner {
         // A cycle guard: the same short window repeating means the turn will not
         // produce anything new, which on a broken graph is a common shape.
         var recent: [UInt32] = []
+        /// Generated tokens whose row was actually committed. A sampled token is
+        /// only forwarded when the loop continues, so the token that ENDED the
+        /// turn never has one.
+        var forwardedGenerated = 0
 
         while generated.count < settings.maxTokens {
             if isCancelled() { cancelled = true; break }
@@ -454,8 +475,35 @@ nonisolated public enum Inkling2TurnRunner {
             }
             do {
                 logits = try forward.forwardToken(Int(token), position: nextPosition)
+                forwardedGenerated += 1
             } catch {
                 throw Inkling2TurnError.prefillFailed(position: nextPosition, underlying: "\(error)")
+            }
+        }
+
+        // A pin may carry only ids whose text the NEXT turn re-renders, and the
+        // two finishes that end on a sampled-but-unforwarded token both leave one
+        // behind: an EOS (whose text every formatter strips) and a stop-sequence
+        // tail (which the answer was trimmed at). A tool freeze keeps its last
+        // token -- the call text IS rendered -- and a cancellation keeps every
+        // drawn token, because each one was forwarded before the next check.
+        var pinnedGenerated = generated
+        if !cancelled {
+            switch finishReason {
+            case .eos, .degenerateCycle:
+                if !pinnedGenerated.isEmpty { pinnedGenerated.removeLast() }
+            case .stoppedBySequence:
+                // Keep the ids whose text still lies inside the trimmed answer.
+                // A mid-sequence stop can land inside a token, in which case
+                // this keeps one token FEWER than strictly necessary: the pin is
+                // then a shorter prefix, which costs one position on the resume
+                // rather than a splice the next turn cannot match.
+                while !pinnedGenerated.isEmpty,
+                      !text.hasPrefix(decode(pinnedGenerated)) {
+                    pinnedGenerated.removeLast()
+                }
+            default:
+                break
             }
         }
 
@@ -468,6 +516,8 @@ nonisolated public enum Inkling2TurnRunner {
             promptTokens: promptTokenIds.count,
             prefixTokensReused: reusable,
             storedPromptTokens: forward.storedPositions,
+            forwardedGeneratedTokens: forwardedGenerated,
+            pinnedGeneratedTokenIds: pinnedGenerated,
             cancelled: cancelled
         )
     }

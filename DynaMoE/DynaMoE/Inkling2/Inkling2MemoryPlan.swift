@@ -327,10 +327,23 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
 /// layers 20-23 reading one expert's bytes eight ways, which is why the turn
 /// answered a template token block instead of `Paris`'s continuation. The floor
 /// is `numExpertsPerToken`; a budget that cannot afford it is a refusal, not a
-/// smaller arena.
+/// smaller arena. `holdsOneVisit` is that refusal's question, and the arena
+/// installer asks it BEFORE `slots`: `slots` clamps its floor to the ceiling so
+/// every answer it gives is allocatable, which is exactly why it cannot refuse
+/// on the caller's behalf.
 nonisolated public enum Inkling2ArenaCapacity {
     /// `UserDefaults` key for the override, read on the turn's own task.
     public static let overrideDefaultsKey = "dynamoe_inkling2_arena_slots"
+
+    /// Whether an arena this big can host one routed visit's experts at all.
+    ///
+    /// Below `minimum` the arena can only alias two routed experts onto one
+    /// slot, and the mixture dispatch then reads the later fill's bytes for
+    /// both -- a wrong number with no error, which is why the caller refuses
+    /// rather than installing it.
+    public static func holdsOneVisit(ceilingSlots: Int, minimum: Int) -> Bool {
+        max(1, ceilingSlots) >= max(1, minimum)
+    }
 
     public static func slots(
         workingSet: Int, planned: Int, ceilingSlots: Int,

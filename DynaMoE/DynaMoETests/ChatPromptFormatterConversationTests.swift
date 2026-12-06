@@ -833,5 +833,40 @@ final class ChatPromptFormatterTerminatorVocabularyTests: XCTestCase {
         )
         XCTAssertFalse(generic.isEmpty, "the stale tag cannot see this family's marker, so it appends again")
     }
+
+    /// A tool result crosses ONE sanitizer, chosen by the tool that produced it,
+    /// and the history rebuild has to choose the same one the live loop did.
+    /// The live loop gives a local-file tool the narrow pass (its bytes are the
+    /// operator's, and a `file_edit` anchor has to match them) and every other
+    /// tool the broad one; a rebuild that always chose broad re-rendered a
+    /// `file_read` payload differently, which both lost the pinned prefix and
+    /// showed the model different bytes than the file on disk.
+    func testTheToolPayloadPassIsTheOneTheLiveLoopUses() {
+        // A marker the broad pass rewrites and the narrow pass leaves alone.
+        let payload = "before <|turn> after"
+        XCTAssertEqual(
+            AgentHarness.sanitizeToolPayload(payload, toolName: "file_read"),
+            payload,
+            "a local-file result keeps the operator's bytes"
+        )
+        XCTAssertEqual(
+            AgentHarness.sanitizeToolPayload(payload, toolName: "web_fetch"),
+            "before [turn] after",
+            "untrusted text is neutralized"
+        )
+        XCTAssertEqual(
+            AgentHarness.sanitizeToolPayload(payload, toolName: nil),
+            "before [turn] after",
+            "an unattributable payload takes the safe pass"
+        )
+        // Every local-file tool name takes the narrow pass, so the list and the
+        // helper cannot disagree.
+        for name in AgentHarness.localFileContentToolNames.sorted() {
+            XCTAssertEqual(
+                AgentHarness.sanitizeToolPayload(payload, toolName: name), payload,
+                "\(name) is a local-file tool"
+            )
+        }
+    }
 }
 

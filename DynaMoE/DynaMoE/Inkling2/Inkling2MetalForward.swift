@@ -2021,21 +2021,6 @@ nonisolated public final class Inkling2MetalForward {
         if let error = commandBuffer.error { throw error }
     }
 
-    // MARK: Small constants
-
-    /// A `constant` argument, as the buffer the shader binds.
-    ///
-    /// The caller keeps the returned buffers alive until the command buffer is
-    /// committed: a dispatch's arguments are read when the GPU runs it, not
-    /// when it is encoded, so a temporary freed at the end of the encoding
-    /// scope would be read after it was gone.
-    private func scalar<T>(_ value: T) -> MTLBuffer? {
-        var copy = value
-        return device.makeBuffer(
-            bytes: &copy, length: MemoryLayout<T>.stride, options: .storageModeShared
-        )
-    }
-
     /// `y = W x` for a BF16 weight, dispatched through the wide-grid block form.
     ///
     /// The host's `linear` is FP32 over a dequantized matrix; the device reads
@@ -2070,6 +2055,19 @@ nonisolated public final class Inkling2MetalForward {
             if positions > 8 {
                 throw Inkling2ForwardError.unsupported(
                     "a batched projection is one to eight positions, got \(positions)"
+                )
+            }
+            // The kernel reads the activation in `float4` chunks, and a vector
+            // load on this hardware must be naturally aligned -- a misaligned
+            // one returns garbage rather than failing. Its WEIGHT row is read
+            // through unaligned helpers for exactly that reason (a tensor's
+            // offset inside a shard is not buffer-aligned); the activation has
+            // no such path, so a misaligned offset is refused by name instead of
+            // answered with a wrong number.
+            guard inputOffset % 16 == 0 else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "\(role.rawValue) layer \(layer): the FP8 projection reads its activation as "
+                        + "float4, so the binding must be 16-byte aligned; got offset \(inputOffset)"
                 )
             }
             Inkling2MetalForward.encodeFP8Projection(
@@ -3034,11 +3032,28 @@ nonisolated public final class Inkling2MetalForward {
         // ring; an `int8` visit fills its slot with a quantize dispatch where an
         // FP32 one blits (slice 79).
         var reservation: Inkling2RingReservation?
+        let positionsBeforeReservation = state.committedPositions
         if foldsAttentionCommits, computesAttentionStateOnDevice,
            !copiesRingsToTheWorkspace {
             reservation = try state.reserveRingAppend(width: kvHeads * headDim)
         }
         let folds = reservation != nil
+
+        // A reservation advances the state at ENCODE time, and this function
+        // throws from a dozen places after it -- a pipeline lookup, a staging
+        // allocation, the second encoder, the buffer's own error. A throw that
+        // left the booking standing would leave a phantom row: the counters
+        // claim a position nothing wrote, the next position reuses its slot,
+        // and the window the next visit attends over is one row wider than the
+        // rows that exist. `forwardHidden` already refuses to resume from a
+        // half-committed sequence for the same reason, so a throw here gives
+        // the row back instead of trusting the count.
+        var keptReservation = false
+        defer {
+            if reservation != nil, !keptReservation {
+                state.rollback(to: positionsBeforeReservation)
+            }
+        }
 
         // A SHARED buffer belongs to the position loop, which commits it once
         // for a whole segment -- so the two-commit path cannot run there: it
@@ -3721,6 +3736,9 @@ nonisolated public final class Inkling2MetalForward {
             tailWaitEnded = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
             if let error = tailBuffer.error { throw error }
         }
+        // The row is encoded (and, when this half owns the buffer, committed),
+        // so the booking is real from here on.
+        keptReservation = true
         if let profile, commitsHere {
             var billed = Inkling2StageTiming()
             billed.add(
@@ -6266,7 +6284,7 @@ nonisolated public final class Inkling2MetalForward {
     ) throws {
         let positionState = try mirror ?? positionDeviceState()
         for index in positionState.historyWidths.indices {
-            let width = positionState.historyWidths[index]
+            let width = positionState.historyWidth(visit: visit, index: index)
             let depth = positionState.historyDepth
             let rows = state.history(index)
             let count = min(rows.count, depth)

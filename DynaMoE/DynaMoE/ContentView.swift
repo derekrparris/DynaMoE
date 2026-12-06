@@ -9162,7 +9162,11 @@ struct ContentView: View {
                 // shard into per-buffer segments, remapping tensor offsets so the
                 // rest of the engine keeps addressing tensors by (shardIndex, offset).
                 let unsegmentedSummary = loadedSummary
-                loadedSummary = try InferenceEngine.segmentShardsForMetal(loadedSummary, maxBufferLength: UInt64(device.maxBufferLength))
+                loadedSummary = try InferenceEngine.segmentShardsForMetal(
+                    loadedSummary,
+                    maxBufferLength: UInt64(device.maxBufferLength),
+                    coalescesExpertBanks: arch == .inkling2Mini
+                )
                 // Where each segment starts inside its file. A reader that opens
                 // the file itself (the expert arena) addresses it with these;
                 // without them a segmented model reads the wrong bytes silently.

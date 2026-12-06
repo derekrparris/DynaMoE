@@ -576,7 +576,8 @@ final class Inkling2VisionTests: XCTestCase {
         self.engine = engine
         let indexed = try engine.getSummary()
         let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength)
+            indexed, maxBufferLength: UInt64(device.maxBufferLength),
+            coalescesExpertBanks: true
         )
         let config = try Inkling2Config.decode(
             contentsOf: directory.appendingPathComponent("config.json")

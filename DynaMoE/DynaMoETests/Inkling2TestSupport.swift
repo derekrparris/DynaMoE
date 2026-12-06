@@ -18,7 +18,8 @@ import XCTest
 func inkling2MetalReadySummary(_ summary: ModelSummary) throws -> ModelSummary {
     guard let device = MTLCreateSystemDefaultDevice() else { return summary }
     return try InferenceEngine.segmentShardsForMetal(
-        summary, maxBufferLength: UInt64(device.maxBufferLength)
+        summary, maxBufferLength: UInt64(device.maxBufferLength),
+        coalescesExpertBanks: true
     )
 }
 
@@ -35,7 +36,8 @@ func inkling2MetalShardBuffers(_ summary: ModelSummary, device: MTLDevice) throw
     // Idempotent: a caller that already segmented passes a no-op, and one that
     // did not is still safe.
     let segmented = try InferenceEngine.segmentShardsForMetal(
-        summary, maxBufferLength: UInt64(device.maxBufferLength)
+        summary, maxBufferLength: UInt64(device.maxBufferLength),
+        coalescesExpertBanks: true
     )
     var buffers: [UInt32: MTLBuffer] = [:]
     for shard in segmented.shards {
@@ -84,12 +86,21 @@ func inkling2ConfigureAppOrderEngine() throws -> (
     let engine = try DynaMoeEngine(filePath: directory.path)
     let indexed = try engine.getSummary()
     let summary = try InferenceEngine.segmentShardsForMetal(
-        indexed, maxBufferLength: UInt64(device.maxBufferLength)
+        indexed, maxBufferLength: UInt64(device.maxBufferLength),
+        coalescesExpertBanks: true
     )
     let buffers = try inkling2MetalShardBuffers(summary, device: device)
+    // The segmented shard indices are NOT file offsets, and the expert arena
+    // reads the file itself: without the origins every arena slot addresses the
+    // wrong byte of its shard, and the executor's `no complete fixed-map expert
+    // arena` fallback hides it by running the whole turn on the host walk.
+    let origins = InferenceEngine.shardFileOrigins(
+        original: indexed, segmented: summary
+    )
     CompletionEngine.shared.configure(
         summary: summary, modelConfig: modelConfig, tokenizer: tokenizer,
-        shardBuffers: buffers, activeLoadedModelPath: directory.path
+        shardBuffers: buffers, activeLoadedModelPath: directory.path,
+        shardFileOrigins: origins
     )
     return (engine, directory, tokenizer, config, modelConfig)
 }

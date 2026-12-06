@@ -1131,6 +1131,31 @@ extension Inkling2WeightCatalog {
                 problems.append("layers.\(layer): missing \(checkpointLabel(role))")
             }
 
+            // The relative-distance bank is one row of `extent` bias values per
+            // `d_rel` dimension, and the forward strides it at the LAYER KIND's
+            // extent (`rel_extent` on a full layer, `sliding_window_size` on a
+            // sliding one). So the bank's own width is the only thing that says
+            // whether those two fields agree, and it has to be checked per
+            // layer: with `window > rel_extent` a local layer would index past
+            // the array (a crash inside a turn) and with `window < rel_extent`
+            // it would read every bias row at the wrong stride (silently wrong
+            // attention on every ring visit). They are equal on the published
+            // checkpoint, which is the only reason both spellings work there.
+            let extent = isLocal ? config.slidingWindowSize : config.relExtent
+            if let ref = tensor(.attnRelLogitsProj, layer: layer) {
+                let expected = config.dRel * extent
+                let actual = ref.shape.reduce(1, *)
+                if actual != expected {
+                    problems.append(
+                        "layers.\(layer): \(checkpointLabel(.attnRelLogitsProj)) is \(ref.shape) "
+                            + "(\(actual) values), expected \(config.dRel) x \(extent) = \(expected): "
+                            + "this layer is \(isLocal ? "sliding" : "full") attention, so its extent is "
+                            + "\(isLocal ? "sliding_window_size" : "rel_extent") "
+                            + "(rel_extent \(config.relExtent), sliding_window_size \(config.slidingWindowSize))"
+                    )
+                }
+            }
+
             // The split must be exact in BOTH directions: a sliding layer
             // carrying a full-only tensor is as wrong as the reverse, and
             // would mean the layer-kind rule disagrees with the checkpoint.

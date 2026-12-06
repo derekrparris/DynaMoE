@@ -522,7 +522,7 @@ public enum ChatPromptFormatter {
             // dialect re-opens the channel only for a turn that carried
             // reasoning, and always for the turn being generated now.
             let rendered = turns.map { turn -> DeepSeekV41PromptDialect.Turn in
-                if case .toolResult = turn.kind {
+                if case .toolResult(let toolName) = turn.kind {
                     // The result's payload, in the family's output pair, after the
                     // call turn's closer. No role marker: the checkpoint has no
                     // tool role, and the pair is what the loop appends live.
@@ -537,10 +537,17 @@ public enum ChatPromptFormatter {
                     // different byte string and the follow-up turn loses the
                     // whole prefix. `testTheLiveContinuationSuffixMatchesTheHistoryRender`
                     // is the gate.
+                    //
+                    // WHICH pass is part of that contract, not a detail: the
+                    // live loop gives a local-file tool the narrow pass and
+                    // every other tool the broad one, so a rebuild that always
+                    // chose broad rewrote a `file_read` payload the prompt had
+                    // recorded verbatim -- the same lost prefix, plus a file
+                    // the model saw with different bytes than the one on disk.
                     return .init(
                         isUser: false,
-                        text: PromptMarkers.scrubBinaryPayloads(
-                            PromptMarkers.sanitizeControlMarkers(turn.text)
+                        text: AgentHarness.sanitizeToolPayload(
+                            turn.text, toolName: toolName
                         ),
                         isToolOutput: true
                     )

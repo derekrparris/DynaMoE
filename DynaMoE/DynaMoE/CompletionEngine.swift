@@ -926,12 +926,28 @@ public final class CompletionEngine: @unchecked Sendable {
             // the same condition on the generic path has always been
             // `promptTooLong` and reaches clients as 400 plus
             // `context_length_exceeded`. Classified once, in `isClientError`.
-            guard pricedPromptTokens <= contextLength else {
+            //
+            // The rule itself lives in `Inkling2Preflight`, which is the one
+            // place that answers "does this prompt fit, and how much reply is
+            // left" -- it had no production caller, so the arithmetic here and
+            // the helper could disagree without either being wrong.
+            do {
+                _ = try Inkling2Preflight.check(
+                    promptTokens: pricedPromptTokens,
+                    contextLength: contextLength,
+                    requestedReplyTokens: request.sampling.maxTokens
+                )
+            } catch Inkling2PreflightError.promptTooLong(let prompt, let available) {
                 throw CompletionLaunchError.promptTooLong(
-                    "⚠️ Inkling 2 needs \(pricedPromptTokens) positions for this prompt but its "
-                        + "cache was provisioned for \(contextLength); shorten the prompt or "
+                    "⚠️ Inkling 2 needs \(prompt) positions for this prompt but its "
+                        + "cache was provisioned for \(available); shorten the prompt or "
                         + "the attachments."
                 )
+            } catch {
+                // `check` reports only the prompt-length case today; anything a
+                // future rule adds reaches the caller unchanged rather than
+                // being folded into a prompt error.
+                throw error
             }
 
             // Build once per checkpoint and keep it: a fresh forward per turn
@@ -947,13 +963,37 @@ public final class CompletionEngine: @unchecked Sendable {
                 forward = cached.forward
                 if let device = cachedInklingDevice,
                    device.path == snapshotDir.path, device.contextLength >= contextLength,
-                   device.storage == inklingStorage {
+                   device.storage == inklingStorage,
+                   // The identity of the pair, not just its price: an executor
+                   // built beside a forward that has since been replaced would
+                   // run this turn's schedule against another graph's cache.
+                   device.executor.host === cached.forward {
                     deviceHalf = (device.executor, device.workspace)
                     inklingDeviceHalfStatus = "cached"
                 }
             }
             stateLock.unlock()
             if forward == nil {
+                // A half-written download is PRESENT and has a plausible size:
+                // only the offsets a shard's own header declares can tell it from
+                // a finished file. This runs once per checkpoint, where the
+                // forward is built, rather than per turn -- and it is the caller
+                // `Inkling2Preflight.shardIssues` was written for and never had,
+                // so a truncated download reached the graph and failed there
+                // instead of here, with nothing naming the file.
+                if let issues = Inkling2Preflight.shardIssues(snapshotDir: snapshotDir),
+                   !issues.isEmpty {
+                    let shown = issues.prefix(4).joined(separator: "; ")
+                    let more = issues.count > 4 ? "; \(issues.count - 4) more" : ""
+                    DiagLog.warning(
+                        "inkling2.preflight",
+                        "checkpoint incomplete: \(issues.count) shard issue(s): \(shown)"
+                    )
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Inkling 2 Mini's checkpoint is incomplete: \(shown)\(more). "
+                            + "Re-download the model."
+                    )
+                }
                 // WHICH checkpoint this is, before anything is built from it
                 // (slice 82). Every rule this port carries was read off one
                 // publication: the visit plan and the quant layout in the config,
@@ -1024,6 +1064,13 @@ public final class CompletionEngine: @unchecked Sendable {
                     path: snapshotDir.path, contextLength: contextLength,
                     storage: inklingStorage, forward: built
                 )
+                // A device half built beside the PREVIOUS forward is retired
+                // here, in the same critical section: its `host` is the graph
+                // this line replaces, and the rebuild below is `catch`-ed -- so
+                // leaving the old entry would let the next turn that fits the
+                // old context (a SHORTER one) drive an executor whose host graph
+                // and cache are not the ones this turn is running.
+                cachedInklingDevice = nil
                 stateLock.unlock()
                 forward = built
                 // The conformance ledger, said out loud where the plan and the
@@ -1649,9 +1696,26 @@ public final class CompletionEngine: @unchecked Sendable {
                         }
                     )
                     emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
+                    // The pin is a PREFIX of the next prompt or it is worthless.
+                    // `storedPromptTokens` counts positions the sequence holds
+                    // (prompt plus the generated rows it forwarded), so the
+                    // prompt's own share has to have the generated rows taken
+                    // out; and the generated ids are the ones the next turn
+                    // re-renders, not every id the sampler drew (`pinnedGeneratedTokenIds`).
+                    // Using the position count as a prompt length made the pin one
+                    // id longer than the assistant turn the follow-up builds, and
+                    // a mismatch anywhere inside it re-prefilled the whole
+                    // conversation.
+                    let storedPromptOnly = max(
+                        0,
+                        min(
+                            inklingPromptIds.count,
+                            output.storedPromptTokens - output.forwardedGeneratedTokens
+                        )
+                    )
                     PrefixCacheManager.shared.recordTurn(
-                        promptTokenIds: inklingPromptIds.prefix(output.storedPromptTokens).map { UInt32($0) },
-                        generatedTokenIds: output.generatedTokenIds,
+                        promptTokenIds: inklingPromptIds.prefix(storedPromptOnly).map { UInt32($0) },
+                        generatedTokenIds: output.pinnedGeneratedTokenIds,
                         sessionId: inklingSessionId,
                         asOfDate: inklingAsOfDate
                     )
@@ -13470,10 +13534,31 @@ extension CompletionEngine {
                 let planned = Int((budgetBytes * UInt64(visits) / UInt64(totalVisits)) / UInt64(slots))
                 let distinct = (layersPerLayout[layout]?.count ?? 0)
                     * config.numRoutedExperts
+                let ceilingSlots = Int(ceiling / UInt64(slots))
+                // Below one visit's routing the arena can only alias two experts
+                // onto one slot, and the mixture then reads the later fill's
+                // bytes for both. Refused by name instead of installed at a
+                // floor: `slots` clamps so it cannot refuse on its own.
+                guard Inkling2ArenaCapacity.holdsOneVisit(
+                    ceilingSlots: ceilingSlots,
+                    minimum: config.numExpertsPerToken
+                ) else {
+                    refusals.append(
+                        "\(layout.rawValue): the device holds \(ceilingSlots) slot(s), fewer than "
+                            + "one visit's \(config.numExpertsPerToken) routed experts"
+                    )
+                    DiagLog.warning(
+                        "inkling2.arena",
+                        "no \(layout.rawValue) arena: \(ceilingSlots) slot(s) cannot hold one "
+                            + "visit's \(config.numExpertsPerToken) routed experts without "
+                            + "aliasing them"
+                    )
+                    continue
+                }
                 let capacity = Inkling2ArenaCapacity.slots(
                     workingSet: workingSet,
                     planned: planned,
-                    ceilingSlots: Int(ceiling / UInt64(slots)),
+                    ceilingSlots: ceilingSlots,
                     distinct: distinct,
                     override: arenaSlotOverride,
                     // One visit fills this many slots before it encodes, so a

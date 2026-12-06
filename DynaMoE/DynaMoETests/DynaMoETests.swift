@@ -6100,7 +6100,9 @@ final class DynaMoETests: XCTestCase {
             sizeGb: 3, tensorCount: UInt32(tensors.count), layerCount: 1, maxExpertId: 8,
             shards: shards, tensors: tensors, layers: []
         )
-        let segmented = try InferenceEngine.segmentShardsForMetal(summary, maxBufferLength: maxBufferLength)
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: maxBufferLength, coalescesExpertBanks: true
+        )
         let bank = segmented.tensors.filter { $0.expertId != nil }
         XCTAssertEqual(bank.count, 8)
         XCTAssertEqual(
@@ -6126,11 +6128,30 @@ final class DynaMoETests: XCTestCase {
             shards: [ShardMetadata(index: 0, filename: "big.safetensors", baseAddress: 0x1_0000_0000, length: 2 << 20)],
             tensors: oversized, layers: []
         )
-        XCTAssertThrowsError(try InferenceEngine.segmentShardsForMetal(bigSummary, maxBufferLength: maxBufferLength)) { error in
+        XCTAssertThrowsError(try InferenceEngine.segmentShardsForMetal(
+            bigSummary, maxBufferLength: maxBufferLength, coalescesExpertBanks: true
+        )) { error in
             guard case MetalSegmentationError.tensorExceedsBufferLimit = error else {
                 return XCTFail("Expected tensorExceedsBufferLimit, got \(error)")
             }
         }
+
+        // The rule is GATED to the family whose reader reassembles a bank from
+        // its per-expert tensors. Every other MoE reader addresses each expert
+        // on its own, so the same tensors must keep the plain size rule: the
+        // bank may straddle a segment boundary, and a bank larger than one
+        // buffer is not a load error.
+        let ungated = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: maxBufferLength, coalescesExpertBanks: false
+        )
+        XCTAssertGreaterThan(
+            Set(ungated.tensors.filter { $0.expertId != nil }.map(\.shardIndex)).count, 1,
+            "without the Inkling rule the bank is free to straddle a boundary: "
+                + "\(ungated.tensors.filter { $0.expertId != nil }.map { ($0.name, $0.shardIndex) })"
+        )
+        XCTAssertNoThrow(try InferenceEngine.segmentShardsForMetal(
+            bigSummary, maxBufferLength: maxBufferLength, coalescesExpertBanks: false
+        ))
     }
 
     func testShardSegmentationRejectsTensorOutsideSegments() throws {

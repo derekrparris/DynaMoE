@@ -442,6 +442,20 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
 
         let loop = text.object("loop_config") ?? Inkling2JSON([:])
         try refuseUnknownKeys(in: loop, allowing: Self.loopKeys, where: "text_config.loop_config")
+        // The feed-forward is SwiGLU with softcaps, so the activation is not a
+        // knob here. `hidden_act` is allow-listed because a real checkpoint
+        // publishes it, but an allow-listed key nothing READS is exactly what
+        // this file's header forbids: it would load clean, pass validation and
+        // be answered by whatever this decoder happens to compute. Checked by
+        // name instead, so a `gelu` checkpoint is a load error.
+        if let activation = text.string("hidden_act") {
+            guard Self.supportedActivations.contains(activation.lowercased()) else {
+                throw Inkling2ConfigError.invalidField(
+                    "hidden_act",
+                    "'\(activation)' is not the SwiGLU activation this decoder implements"
+                )
+            }
+        }
 
         let numHiddenLayers = try requireInt(text, "num_hidden_layers", where: "text_config")
         let hiddenSize = try requireInt(text, "hidden_size", where: "text_config")
@@ -506,7 +520,7 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             numExpertsPerToken: text.int("num_experts_per_tok") ?? 0,
             numSharedExperts: text.int("n_shared_experts") ?? 0,
             moeIntermediateSize: text.int("intermediate_size") ?? text.int("moe_intermediate_size") ?? 0,
-            routeScale: text.float("route_scale") ?? 1,
+            routeScale: try Self.resolveRouteScale(text),
             mlpGateSoftcap: text.float("mlp_gate_softcap") ?? 4,
             mlpUpSoftcap: text.float("mlp_up_softcap") ?? 25,
             scoringFunction: text.string("scoring_func") ?? "sigmoid",
@@ -617,6 +631,14 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         }
         // KV convolution has one tap per head dimension, so the head widths have
         // to be the kernel's multiple or a tap would read the next head.
+        //
+        // `rel_extent` and `sliding_window_size` are NOT required to be equal
+        // here: the forward strides a layer's relative-distance bank at its own
+        // kind's extent, so what has to hold is that each layer's published bank
+        // is that wide -- which `Inkling2WeightCatalog.validate` checks per
+        // layer, naming both fields when it fails. Forcing equality instead
+        // would refuse a checkpoint whose per-layer banks legitimately match
+        // their kind.
         guard dRel > 0, relExtent > 0 else {
             throw Inkling2ConfigError.invalidField(
                 "d_rel/rel_extent", "both must be positive: relative attention is this model's only position signal"
@@ -687,6 +709,34 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         "bos_token_id", "image_token_id", "text_config", "vision_config", "mtp_config",
         "quantization_config", "tie_word_embeddings", "transformers_version"
     ]
+
+    /// The activations the mixture and MLP kernels implement: `silu` under its
+    /// own name, or the spelling MaxText and some HF conversions publish.
+    static let supportedActivations: Set<String> = ["silu", "swish"]
+
+    /// `route_scale` is the checkpoint's spelling and `routed_scaling_factor` is
+    /// HF's; both name the same multiplier, so both are read. Two that DISAGREE
+    /// is a refusal rather than a precedence rule, because whichever one a
+    /// loader picked would be a scale the checkpoint did not mean -- and
+    /// defaulting an HF-spelled checkpoint to 1.0 answers it in prose with every
+    /// routed expert multiplied by one.
+    static func resolveRouteScale(_ text: Inkling2JSON) throws -> Float {
+        let own = text.float("route_scale")
+        let hf = text.float("routed_scaling_factor")
+        switch (own, hf) {
+        case (nil, nil):
+            return 1
+        case (let value?, nil), (nil, let value?):
+            return value
+        case (let own?, let hf?):
+            guard abs(own - hf) <= max(1e-6 * max(abs(own), abs(hf)), 1e-6) else {
+                throw Inkling2ConfigError.inconsistentLayout(
+                    "text_config.route_scale \(own) != text_config.routed_scaling_factor \(hf)"
+                )
+            }
+            return own
+        }
+    }
 
     static let textKeys: Set<String> = [
         "model_type", "model_max_length", "torch_dtype", "hidden_size", "num_hidden_layers",

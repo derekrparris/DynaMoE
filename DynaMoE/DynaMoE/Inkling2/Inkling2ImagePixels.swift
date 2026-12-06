@@ -104,9 +104,29 @@ nonisolated public enum Inkling2ImagePixels {
               CGImageSourceGetCount(source) > 0 else {
             throw Inkling2ImagePixelsError.undecodable
         }
+        // The size is read from the SOURCE before anything is decoded. Asking
+        // ImageIO for a `maximumSourceSide` thumbnail instead made this
+        // function resize a larger picture down to the limit and then hand back
+        // a perfectly legal `RGB` -- so the limit never fired, and the cell
+        // count the prompt pays for silently described a smaller picture than
+        // the one attached. This family's processor does not resize, and the
+        // refusal is what keeps that true.
+        if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+            as? [CFString: Any],
+           let sourceWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let sourceHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+           sourceWidth > 0, sourceHeight > 0,
+           max(sourceWidth, sourceHeight) > maximumSourceSide {
+            throw Inkling2ImagePixelsError.tooLarge(
+                pixels: sourceWidth * sourceHeight,
+                limit: maximumSourceSide * maximumSourceSide
+            )
+        }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
+            // At or below the limit, so this applies the orientation transform
+            // without changing the pixel count.
             kCGImageSourceThumbnailMaxPixelSize: maximumSourceSide,
             kCGImageSourceShouldCacheImmediately: true
         ]
@@ -122,7 +142,10 @@ nonisolated public enum Inkling2ImagePixels {
         let height = image.height
         guard width > 0, height > 0 else { throw Inkling2ImagePixelsError.undecodable }
         let pixels = width * height
-        guard pixels <= maximumSourceSide * maximumSourceSide else {
+        // A SIDE limit, not just an area one: 8,000 x 2,000 is the same pixel
+        // count as 4,000 x 4,000 and a different picture for this tower, whose
+        // cell grid is derived per side.
+        guard max(width, height) <= maximumSourceSide else {
             throw Inkling2ImagePixelsError.tooLarge(
                 pixels: pixels, limit: maximumSourceSide * maximumSourceSide
             )

@@ -10971,7 +10971,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let engine = try DynaMoeEngine(filePath: snapshot.path)
         let indexed = try engine.getSummary()
         let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength)
+            indexed, maxBufferLength: UInt64(device.maxBufferLength),
+            coalescesExpertBanks: true
         )
         var buffers: [UInt32: MTLBuffer] = [:]
         for shard in summary.shards {
@@ -14690,7 +14691,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let engine = try DynaMoeEngine(filePath: snapshot.path)
         let indexed = try engine.getSummary()
         let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength)
+            indexed, maxBufferLength: UInt64(device.maxBufferLength),
+            coalescesExpertBanks: true
         )
         var buffers: [UInt32: MTLBuffer] = [:]
         for shard in summary.shards {
@@ -14815,7 +14817,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let engine = try DynaMoeEngine(filePath: snapshot.path)
         let indexed = try engine.getSummary()
         let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength)
+            indexed, maxBufferLength: UInt64(device.maxBufferLength),
+            coalescesExpertBanks: true
         )
         var buffers: [UInt32: MTLBuffer] = [:]
         for shard in summary.shards {
@@ -14990,7 +14993,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let engine = try DynaMoeEngine(filePath: snapshot.path)
         let indexed = try engine.getSummary()
         let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength)
+            indexed, maxBufferLength: UInt64(device.maxBufferLength),
+            coalescesExpertBanks: true
         )
         var buffers: [UInt32: MTLBuffer] = [:]
         for shard in summary.shards {
@@ -20004,6 +20008,56 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                         + "walk's near-tie margin"
                 )
             }
+        }
+    }
+}
+
+/// The convolution history mirror's ROW STRIDE.
+///
+/// A sliding visit pushes rows in the sliding geometry and a full visit in the
+/// full-attention one, and the published checkpoint publishes the SAME shape for
+/// both (8 KV heads of 128) -- which is the only reason a single width ever
+/// worked there. When the two differ, the push blit and both convolution kernels
+/// still address a row at the VISIT's width, so the mirror's upload and its
+/// host read-back must too: at the wider allocation width they read the wrong
+/// row of every sliding history, and `uploadHistories` throws `shapeMismatch` on
+/// a checkpoint that is perfectly legal.
+final class Inkling2SequenceMirrorWidthTests: XCTestCase {
+
+    /// The fixture's two geometries differ (32 full, 40 sliding), which the
+    /// published checkpoint's cannot.
+    func testEachVisitAddressesItsHistoryAtItsOwnWidth() throws {
+        let json = Inkling2ConfigTests.smallJSON
+            .replacingOccurrences(of: "\"swa_head_dim\": 16", with: "\"swa_head_dim\": 20")
+        let config = try Inkling2Config.decode(jsonData: Data(json.utf8))
+        let fullWidth = config.numKeyValueHeads * config.headDim
+        let slidingWidth = config.swaNumKeyValueHeads * config.swaHeadDim
+        XCTAssertEqual(fullWidth, 32)
+        XCTAssertEqual(slidingWidth, 40)
+        XCTAssertEqual(config.kvWidth(forLayer: 5), fullWidth, "layer 5 closes a block, so it is full")
+        XCTAssertEqual(config.kvWidth(forLayer: 0), slidingWidth, "and layer 0 is sliding")
+
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device")
+        }
+        let mirrors = try Inkling2DeviceSequenceMirrors(
+            device: device, config: config, visitCount: config.executedVisitCount
+        )
+        // The allocation is the widest row, which is legal only because nothing
+        // STRIDES at it; every reader and writer takes the visit's own width.
+        XCTAssertEqual(mirrors.historyWidths[0], max(fullWidth, slidingWidth))
+        let plan = try config.makeVisitPlan()
+        XCTAssertEqual(plan.count, config.executedVisitCount)
+        for (visit, step) in plan.enumerated() {
+            let expected = config.kvWidth(forLayer: step.physicalLayer)
+            XCTAssertEqual(
+                mirrors.historyWidth(visit: visit, index: 0), expected,
+                "visit \(visit) is layer \(step.physicalLayer) "
+                    + "(\(config.isLocalLayer(step.physicalLayer) ? "sliding" : "full"))"
+            )
+            XCTAssertEqual(mirrors.historyWidth(visit: visit, index: 1), expected)
+            XCTAssertEqual(mirrors.historyWidth(visit: visit, index: 2), config.hiddenSize)
+            XCTAssertEqual(mirrors.historyWidth(visit: visit, index: 3), config.hiddenSize)
         }
     }
 }

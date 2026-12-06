@@ -1029,7 +1029,17 @@ public final class InferenceEngine {
     /// and the segment is sized to cover its tensors end-to-end; adjacent segments may
     /// share at most one page, which Metal permits. Returns the summary unchanged when
     /// every shard already fits.
-    public static func segmentShardsForMetal(_ summary: ModelSummary, maxBufferLength: UInt64) throws -> ModelSummary {
+    /// - Parameter coalescesExpertBanks: true only for a family whose reader
+    ///   reassembles each expert bank from its per-expert tensors and therefore
+    ///   requires the whole bank in ONE segment (Inkling 2). It defaults to
+    ///   false because every other MoE reader addresses each expert on its own,
+    ///   and applying the bank rule to them adds a refusal plus forced flushes
+    ///   for a constraint they do not have.
+    public static func segmentShardsForMetal(
+        _ summary: ModelSummary,
+        maxBufferLength: UInt64,
+        coalescesExpertBanks: Bool = false
+    ) throws -> ModelSummary {
         guard maxBufferLength > 0 else { return summary }
 
         // Validate every tensor against its referenced shard BEFORE deciding whether
@@ -1092,7 +1102,16 @@ public final class InferenceEngine {
             // bank is many entries that ONE reader reassembles into a single
             // tensor -- the Inkling catalog's coalescer, which requires them all
             // in one shard -- so a bank must never be split across segments.
+            //
+            // This is gated rather than inferred from the name: DeepSeek V4.1
+            // and every Qwen/Gemma MoE checkpoint publish `.experts.<N>.` too,
+            // and their readers address each expert independently. Treating
+            // those as banks would add a hard refusal for the whole set plus
+            // forced flushes that change segment counts, on machines where
+            // segmentation actually happens -- and the failure would read like
+            // a corrupt download.
             func bankKey(_ t: TensorMetadata) -> String? {
+                guard coalescesExpertBanks else { return nil }
                 // The EXPERT index, not the first number in the name: `layers.4.`
                 // also matches a bare numeric component, and stripping that
                 // would key each expert of a bank separately.

@@ -80,14 +80,45 @@ nonisolated public enum Inkling2Reply {
     public static func split(
         _ text: String, markers: Inkling2PromptMarkers = .familyDefault
     ) -> Inkling2ReplyParts {
-        guard text.hasPrefix(markers.model) else {
+        // The family writes its own role marker, so a COMPLETE turn opens with
+        // `<|message_model|>`. Requiring it as the very first character made two
+        // legal prefixes unrecognizable, and the fallback then showed the raw
+        // text -- control syntax in `content`, which is the exact defect this
+        // file exists to remove:
+        //
+        //   * a STREAMING frame whose first marker is still partial
+        //     ("<|message_"), which is what a first decoded frame often is;
+        //   * a turn that begins with BOS, whitespace, or a token the tokenizer
+        //     emitted ahead of the role marker.
+        //
+        // So the first role marker is LOCATED rather than required at index 0,
+        // and what precedes it may only be FRAMING (whitespace, a newline, a BOS
+        // the tokenizer emitted as text). Prose before a marker is deliberately
+        // NOT treated as framing: this reduction is append-only, and dropping
+        // text that an earlier frame already sent would leave `safeStreamDelta`
+        // with a snapshot that no longer extends what went out -- which stalls
+        // the stream for good. A frame that is still nothing but the beginning of
+        // the marker is recognized with no settled text at all, so the snapshot
+        // stays empty and no half marker reaches the wire.
+        let opener = markers.model
+        let head: String.Index
+        if text.hasPrefix(opener) {
+            head = text.index(text.startIndex, offsetBy: opener.count)
+        } else if let range = text.range(of: opener),
+                  text[text.startIndex..<range.lowerBound].allSatisfy(\.isWhitespace) {
+            head = range.upperBound
+        } else if opener.hasPrefix(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return Inkling2ReplyParts(
+                reasoning: "", content: "", recognized: true, isThinking: false
+            )
+        } else {
             return Inkling2ReplyParts(
                 reasoning: "", content: text, recognized: false, isThinking: false
             )
         }
         var reasoning = ""
         var content = ""
-        var cursor = text.index(text.startIndex, offsetBy: markers.model.count)
+        var cursor = head
         while cursor < text.endIndex {
             let rest = text[cursor...]
             // Every block opens with the role marker -- the template has no

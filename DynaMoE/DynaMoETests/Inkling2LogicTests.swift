@@ -283,6 +283,60 @@ final class Inkling2ConfigTests: XCTestCase {
         _ = try bigSource.matrix(.attnSinkProj, layer: 0)
         XCTAssertEqual(bigSource.cachedMatrixCount, 0, "an oversized tensor must not be cached")
     }
+
+    /// `routed_scaling_factor` is HF's spelling of the checkpoint's
+    /// `route_scale`, and it is READ rather than allow-listed. A checkpoint
+    /// spelled the HF way used to load, validate and then multiply every routed
+    /// expert by 1.0 -- a clean load answering a different model.
+    func testTheHFRouteScaleSpellingIsRead() throws {
+        let hf = Self.smallJSON.replacingOccurrences(
+            of: "\"route_scale\": 8.0", with: "\"routed_scaling_factor\": 8.0"
+        )
+        XCTAssertEqual(try config(hf).routeScale, 8)
+        // Two spellings that AGREE are one value.
+        let both = Self.smallJSON.replacingOccurrences(
+            of: "\"route_scale\": 8.0",
+            with: "\"route_scale\": 8.0, \"routed_scaling_factor\": 8.0"
+        )
+        XCTAssertEqual(try config(both).routeScale, 8)
+        // Two that DISAGREE are refused rather than given a precedence rule:
+        // whichever one a loader picked would be a scale the checkpoint did not
+        // mean.
+        let conflicting = Self.smallJSON.replacingOccurrences(
+            of: "\"route_scale\": 8.0",
+            with: "\"route_scale\": 8.0, \"routed_scaling_factor\": 4.0"
+        )
+        XCTAssertThrowsError(try config(conflicting)) { error in
+            guard case Inkling2ConfigError.inconsistentLayout(let detail)? =
+                error as? Inkling2ConfigError else {
+                return XCTFail("expected a layout refusal, got \(error)")
+            }
+            XCTAssertTrue(detail.contains("routed_scaling_factor"), detail)
+        }
+    }
+
+    /// `hidden_act` is allow-listed because the checkpoint publishes it, but this
+    /// decoder's feed-forward is SwiGLU, so any other activation is a graph it
+    /// cannot run: refused by name instead of silently answered with silu.
+    func testOnlyTheSwiGLUActivationIsAccepted() throws {
+        let silu = Self.smallJSON.replacingOccurrences(
+            of: "\"route_scale\": 8.0",
+            with: "\"route_scale\": 8.0, \"hidden_act\": \"silu\""
+        )
+        XCTAssertEqual(try config(silu).routeScale, 8)
+        let gelu = Self.smallJSON.replacingOccurrences(
+            of: "\"route_scale\": 8.0",
+            with: "\"route_scale\": 8.0, \"hidden_act\": \"gelu\""
+        )
+        XCTAssertThrowsError(try config(gelu)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, let detail)? =
+                error as? Inkling2ConfigError else {
+                return XCTFail("expected a field refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "hidden_act")
+            XCTAssertTrue(detail.contains("gelu"), detail)
+        }
+    }
 }
 
 // MARK: - Primitives: element formats
@@ -2619,7 +2673,62 @@ final class Inkling2MemoryPlanTests: XCTestCase {
             XCTAssertEqual(available, 1000)
         }
     }
+
+    /// A prompt that leaves no room for even ONE reply position is refused: the
+    /// cache has to hold the prompt plus the token the turn draws, and a turn
+    /// provisioned at exactly the prompt length would refuse its first decode.
+    func testAPromptThatFillsTheCacheIsRefusedRatherThanRun() {
+        XCTAssertThrowsError(
+            try Inkling2Preflight.check(promptTokens: 1000, contextLength: 1000, requestedReplyTokens: 1)
+        ) { error in
+            guard case Inkling2PreflightError.promptTooLong(_, let available)? =
+                error as? Inkling2PreflightError else {
+                return XCTFail("expected a prompt-too-long refusal, got \(error)")
+            }
+            XCTAssertEqual(available, 1000)
+        }
+        XCTAssertNoThrow(
+            try Inkling2Preflight.check(promptTokens: 999, contextLength: 1000, requestedReplyTokens: 1)
+        )
+    }
+
+    /// Shard completeness is decided from the index and each file's presence,
+    /// and it is the check a half-finished download fails: every name a
+    /// manifest lists has to exist, or the graph fails later on a tensor with a
+    /// plausible size and no bytes behind it.
+    func testAShardTheIndexNamesButTheSnapshotLacksIsReported() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inkling2_preflight_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // No index means no check (a packed repack), which is nil rather than [].
+        XCTAssertNil(Inkling2Preflight.shardIssues(snapshotDir: directory))
+        let index: [String: Any] = [
+            "weight_map": ["layers.0.attn.wq_du.weight": "model-00001-of-00001.safetensors"]
+        ]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: directory.appendingPathComponent("model.safetensors.index.json"))
+        let issues = try XCTUnwrap(Inkling2Preflight.shardIssues(snapshotDir: directory))
+        XCTAssertEqual(issues, ["model-00001-of-00001.safetensors: missing"])
+    }
+
+    /// An arena smaller than one visit's routing aliases two experts onto one
+    /// slot, and the mixture then reads the later fill's bytes for both. That is
+    /// a refusal, and `slots` cannot make it: it clamps its floor so every answer
+    /// it gives is allocatable.
+    func testAnArenaSmallerThanOneVisitsRoutingIsRefused() {
+        XCTAssertFalse(Inkling2ArenaCapacity.holdsOneVisit(ceilingSlots: 7, minimum: 8))
+        XCTAssertTrue(Inkling2ArenaCapacity.holdsOneVisit(ceilingSlots: 8, minimum: 8))
+        XCTAssertTrue(Inkling2ArenaCapacity.holdsOneVisit(ceilingSlots: 3_760, minimum: 8))
+        // And the clamp the refusal exists for: `slots` still answers a number,
+        // which is why a caller has to ask first.
+        XCTAssertEqual(
+            Inkling2ArenaCapacity.slots(workingSet: 8, planned: 8, ceilingSlots: 3, minimum: 8),
+            3
+        )
+    }
 }
+
 
 // MARK: - Prompt
 
@@ -5854,6 +5963,76 @@ final class Inkling2TurnTests: XCTestCase {
         XCTAssertEqual(output.storedPromptTokens, 3)
         XCTAssertFalse(output.cancelled)
         XCTAssertEqual(forward.forwarded, [1, 2, 3])
+    }
+
+    /// The pin a follow-up is matched against may carry only ids the next turn
+    /// RE-RENDERS. The EOS that ended the turn is sampled but never forwarded and
+    /// never rendered, so keeping it made the pin one id longer than the
+    /// assistant turn the next prompt builds -- a mismatch inside the prefix, and
+    /// a whole-conversation re-prefill.
+    func testTheEosThatEndsATurnIsNotPinned() throws {
+        var logits = [Float](repeating: 0, count: 16)
+        logits[9] = 10
+        let forward = ScriptedInklingForward(logits: [logits])
+        let output = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3], settings: settings(),
+            sample: greedy, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertEqual(output.finishReason, .eos)
+        XCTAssertEqual(output.generatedTokenIds, [9], "the sampler did draw it")
+        XCTAssertEqual(output.pinnedGeneratedTokenIds, [], "but the pin cannot carry it")
+        XCTAssertEqual(output.forwardedGeneratedTokens, 0)
+        XCTAssertEqual(output.storedPromptTokens, 3)
+        // What the caller derives from these: the prompt's own stored length.
+        XCTAssertEqual(
+            output.storedPromptTokens - output.forwardedGeneratedTokens, 3,
+            "a prompt-only pin, which is what the next prompt starts with"
+        )
+    }
+
+    /// A stop sequence's trimmed tail is not the answer, so the ids that carried
+    /// it are not pinned either. The token BEFORE the match is.
+    func testAStopSequencePinKeepsOnlyTheRenderedTokens() throws {
+        var five = [Float](repeating: 0, count: 16)
+        five[5] = 10
+        var six = [Float](repeating: 0, count: 16)
+        six[6] = 10
+        var turn = settings(maxTokens: 10, eos: [])
+        turn.stopSequences = ["6"]
+        // The fixture cycles its logits per FORWARDED position, and the prompt's
+        // one position consumes the first entry: index 1 is the turn's first
+        // draw, index 0 the second.
+        let forward = ScriptedInklingForward(logits: [six, five])
+        let output = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: [1], settings: turn,
+            sample: greedy, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertEqual(output.finishReason, .stoppedBySequence)
+        XCTAssertEqual(output.text, "5", "the answer is trimmed at the match")
+        XCTAssertEqual(output.generatedTokenIds, [5, 6], "both were drawn")
+        XCTAssertEqual(output.pinnedGeneratedTokenIds, [5], "only the rendered one is pinned")
+        // One generated row was forwarded before the draw that matched, so the
+        // prompt's stored span is the prompt alone.
+        XCTAssertEqual(output.forwardedGeneratedTokens, 1)
+        XCTAssertEqual(output.storedPromptTokens, 2)
+        XCTAssertEqual(output.storedPromptTokens - output.forwardedGeneratedTokens, 1)
+    }
+
+    /// A tool freeze is the opposite case: the token that completed the call IS
+    /// part of the rendered turn, so it stays in the pin even though it was not
+    /// forwarded.
+    func testAToolFreezeKeepsTheCallTokenInThePin() throws {
+        var logits = [Float](repeating: 0, count: 16)
+        logits[5] = 10
+        let forward = ScriptedInklingForward(logits: [logits])
+        let output = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: [1], settings: settings(maxTokens: 10, eos: []),
+            sample: greedy, shouldFreeze: { $0 == "55" }, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertEqual(output.finishReason, .toolFreeze)
+        XCTAssertEqual(output.pinnedGeneratedTokenIds, [5, 5])
+        XCTAssertEqual(output.forwardedGeneratedTokens, 1)
+        XCTAssertEqual(output.storedPromptTokens, 2)
     }
 
     func testATurnStopsAtTheTokenCap() throws {

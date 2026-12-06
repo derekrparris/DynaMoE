@@ -11052,10 +11052,17 @@ kernel void dsv41_router_topk_lanes(
     // An unfilled rank is -infinity, which no real score can be, so a sentinel can
     // never win the merge's `simd_max` while any real candidate remains — no second
     // count array is needed.
+    //
+    // A score that is not FINITE is folded to that same -infinity. A NaN would
+    // otherwise make `simd_max` undefined and make `score == bestScore` false on
+    // every lane, so the merge would take `0xFFFFFFFF` as an expert INDEX and the
+    // caller would read an out-of-range bank.
     uint32_t base = lane * 8u;
     for (uint32_t rank = 0; rank < 8u; ++rank) {
         bool held = rank < filled;
-        candidateScores[base + rank] = held ? topScore[rank] : -INFINITY;
+        float score = held ? topScore[rank] : -INFINITY;
+        if (!isfinite(score)) score = -INFINITY;
+        candidateScores[base + rank] = score;
         candidateWeights[base + rank] = held ? topWeight[rank] : 0.0f;
         candidateIndices[base + rank] = held ? topIndex[rank] : 0xFFFFFFFFu;
     }
@@ -11080,6 +11087,12 @@ kernel void dsv41_router_topk_lanes(
 
         float bestScore = simd_max(score);
         uint32_t bestExpert = simd_min(score == bestScore ? expert : 0xFFFFFFFFu);
+        // Every remaining candidate was unusable (no finite score at all), so the
+        // sentinel is all `simd_min` could return. It must not reach the caller as
+        // an expert index: expert 0 is in range and deterministic, and the weights
+        // stay 0 below, so the mixture contributes nothing rather than reading a
+        // bank that does not exist.
+        if (bestExpert == 0xFFFFFFFFu) bestExpert = 0u;
         bool won = score == bestScore && expert == bestExpert;
         float wonWeight = simd_sum(won ? weight : 0.0f);
         if (won) head++;
@@ -13778,10 +13791,14 @@ kernel void inkling_rmsnorm_no_gain_f32(
     }
 }
 
-// The softcapped SwiGLU: `softcap(sigmoid(g) * g, gateCap) * softcap(u, upCap)`
-// with `softcap(x, c) = tanh(x / c) * c`. One thread per element, gate and up
-// adjacent in the gate-up buffer's own layout (row `i` = gate, row `i + inter`
-// = up), so the caller passes the two base offsets.
+// The softcapped SwiGLU: `softcap(g, gateCap) * sigmoid(g) * softcap(u, upCap)`
+// with `softcap(x, c) = tanh(x / c) * c`. Note WHAT is capped and in which
+// order: the gate is softcapped FIRST and then gated by the plain sigmoid, which
+// is what the host oracle computes. `softcap(sigmoid(g) * g)` -- gating before
+// the cap -- is a different number (about 6e-4 apart at these caps), so do not
+// "fix" this kernel to match a paraphrase of it. One thread per element, gate
+// and up adjacent in the gate-up buffer's own layout (row `i` = gate, row
+// `i + inter` = up), so the caller passes the two base offsets.
 kernel void inkling_softcapped_swiglu_f32(
     device const float* gateUp [[buffer(0)]],
     device float* outVector [[buffer(1)]],
@@ -13850,27 +13867,6 @@ kernel void inkling_message_gate_f32(
     if (gid >= width) { return; }
     float keep = 1.0f - tanh(forget[gid]);
     outVector[gid] = keep * current[gid] + tanh(gain[gid]) * message[gid];
-}
-
-// One stack row's scaled score for a query: `q . rmsnorm(row) * rsqrt(width)`.
-// A device function rather than a local one, because MSL has no nested
-// functions, and shared by the block read below and any other stage that needs
-// the same score.
-inline float inkling_row_score(
-    device const float* source,
-    device const float* query,
-    threadgroup float* shared,
-    uint width,
-    uint tid,
-    uint tgSize
-) {
-    float squareSum = 0.0f;
-    for (uint i = tid; i < width; i += tgSize) { squareSum += source[i] * source[i]; }
-    float total = threadgroup_reduce_sum(squareSum, shared, tid, tgSize);
-    float invRms = rsqrt(total / (float)width + 1e-6f);
-    float localDot = 0.0f;
-    for (uint i = tid; i < width; i += tgSize) { localDot += query[i] * source[i] * invRms; }
-    return threadgroup_reduce_sum(localDot, shared, tid, tgSize) * rsqrt((float)width);
 }
 
 // The block-attention residual read, one threadgroup per query:
