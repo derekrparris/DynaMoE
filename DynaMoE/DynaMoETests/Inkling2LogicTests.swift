@@ -3715,6 +3715,39 @@ final class Inkling2ToolPromptTests: XCTestCase {
         XCTAssertEqual(String(rendered[mineStart.lowerBound...]), String(golden[goldenStart.lowerBound...]))
     }
 
+    /// A turn that arrives as several PARTS repeats its role marker, which is
+    /// what the template's per-part loop writes.
+    ///
+    /// The marker was once emitted once per MESSAGE, so every image-plus-text
+    /// turn and every multi-part tool result was fed off-template. The
+    /// single-part cases above cannot see that: their message and their part
+    /// count are the same number.
+    func testMultiPartTurnsRepeatTheirRoleMarkerLikeTheTemplate() throws {
+        let root = try goldens()
+        let prompt = Inkling2Prompt()
+        // A grid's cell count is not part of the rendered text (the marker is
+        // one placeholder), so any valid grid exercises the layout.
+        let grid = Inkling2ImageGrid(cellRows: 2, cellColumns: 3)
+        XCTAssertEqual(
+            try prompt.render(turns: [
+                .system("You are terse."),
+                .user([.text("before"), .image(grid), .text("after")])
+            ], effort: 0.9),
+            try expected(root, "multiPartUserTurn")
+        )
+        XCTAssertEqual(
+            try prompt.render(turns: [
+                .user([.text("look")]),
+                .assistant(reasoning: nil, content: nil, calls: [
+                    Inkling2ToolCall(name: "read_file", arguments: ["path": .string("a.txt")])
+                ]),
+                .tool(name: "read_file", content: [.text("the file"), .image(grid)]),
+                .user([.text("describe")])
+            ], effort: 0.2),
+            try expected(root, "multiPartToolResult")
+        )
+    }
+
     // MARK: Calls as the model writes them
 
     private let markers = Inkling2PromptMarkers.familyDefault

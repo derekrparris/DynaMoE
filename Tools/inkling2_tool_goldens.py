@@ -145,6 +145,56 @@ CASES = [
         "effort": "high",
     },
     {
+        # The template writes the role marker inside its PER-PART loop, so a
+        # message that arrives as several parts is several markers rather than
+        # one. A renderer that emitted the marker once per MESSAGE matched every
+        # single-part turn and was off-template on every image-plus-text one.
+        "name": "multiPartUserTurn",
+        "messages": [
+            {"role": "system", "content": "You are terse."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "before"},
+                    {"type": "image", "image_url": {"url": "ignored"}},
+                    {"type": "text", "text": "after"},
+                ],
+            },
+        ],
+        "tools": None,
+        "effort": "high",
+    },
+    {
+        # The same rule for a TOOL result, where each marker also carries the
+        # tool's name: a multi-part result repeats the whole header, not just
+        # the content type.
+        "name": "multiPartToolResult",
+        "messages": [
+            {"role": "user", "content": "look"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {"name": "read_file", "arguments": {"path": "a.txt"}},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "name": "read_file",
+                "content": [
+                    {"type": "text", "text": "the file"},
+                    {"type": "image", "image_url": {"url": "ignored"}},
+                ],
+            },
+            {"role": "user", "content": "describe"},
+        ],
+        "tools": None,
+        "effort": "low",
+    },
+    {
         "name": "reasoningThenCall",
         "messages": [
             {"role": "user", "content": "read it"},

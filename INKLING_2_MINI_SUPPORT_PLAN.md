@@ -6962,6 +6962,92 @@ logic classes above plus the DeepSeek prompt, adapter, published-tensor and dogf
 unused-variable warning at `ComputeShaders.metal:7934`), which is what exercises the new
 `activationAligned` parameter and the E8M0 decode.
 
+### Slice 117: The sixth PR review, the multi-part turn the template disagrees with, and the golden that could not see it
+
+**What it is.** A sixth consolidated review of this PR: one HIGH, seven MEDIUM and a page of LOW findings.
+The HIGH is the one worth carrying, because it is a contract with the checkpoint's own `chat_template.jinja`
+and every existing golden was single-part. The rest split into "decoded but never read" config fields,
+unchecked arithmetic over header-controlled numbers, encoders that could be double-ended, and a handful of
+predicates that answered one case where the template answers two. All of it landed in `6d46b27`; this slice
+adds the differential golden that would have caught the HIGH one and records the set.
+
+**A multi-part message repeats its role marker, and the renderer wrote it once (`#1`, HIGH).** The template
+sets `rtok = role_token[role]` and emits it inside its PER-PART loop, so `text -> image -> text` is three
+markers, not one. `render(parts:role:)` emitted the marker once per MESSAGE, which agrees with every
+single-part turn -- including every turn the eight tool goldens carried -- and is off-template on every
+image-plus-text turn and every multi-part tool result. `rtok` is now written per part.
+
+**The golden could not see it, so the golden now can.** The tool goldens are rendered by the checkpoint's
+own template and skip when `/tmp/inkling2_tool_goldens.json` is absent, which is where the single-part-only
+corpus was invisible. Two cases are added (`multiPartUserTurn`, `multiPartToolResult`) and
+`testMultiPartTurnsRepeatTheirRoleMarkerLikeTheTemplate` compares the Swift render byte for byte with them.
+Measured against the real template, the tool-result case repeats `tool + name` before each part
+(`<|message_tool|>read_file<|content_text|>the file<|end_message|><|message_tool|>read_file<|content_image|>...`),
+which is the second half of the same rule.
+
+**The turn-memory digest ignored the header the template renders.** For Inkling the tool declarations and
+the effort line are MESSAGES of their own rather than text folded into `cleanSystem`, so a digest over
+`cleanSystem` alone was shared by two requests whose tools, effort or thinking differ. `renderedSystemBody`
+now takes `inklingTools` and returns the whole header, so a follow-up whose header moved refuses the splice
+instead of splicing a generation produced against a different one.
+
+**Three allow-listed fields were decoded and never read.** `scoring_func`, `use_gate_bias` and
+`attn_res_normalize_values` passed validation at any value while the graph implements exactly one answer.
+Each is now refused at a non-default (`sigmoid`, `true`, `true`), which is this file's own rule: an
+allow-listed key nothing reads would load clean and be answered by whatever the decoder happens to compute.
+
+**`attnResOutputQuery` was required only at a multi-pass count.** Both forwards read it unconditionally, so
+a `num_passes: 1` checkpoint passed the catalog and died mid-generation. It is unconditionally required now.
+
+**A ring could allocate past what the plan priced.** Geometric growth (1.5x) is right for the copies and
+wrong at the ceiling: a full-attention visit's last growth could allocate half again as much as the KV
+budget granted. Growth is capped at `maxRows` for a full-attention visit; a ring visit needs no cap because
+its slack is a constant its window term already covers.
+
+**Encoders could be double-ended or left open by a throw.** Two `makeBlitCommandEncoder`/
+`makeComputeCommandEncoder` sites created the encoder before the work that could throw, and one path ended
+an encoder its `defer` still held. Both now resolve every refusal before the encoder exists and end it by
+scope, so a recoverable Swift error stays one instead of becoming a Metal assertion.
+
+**A missing thinking closer swallowed the following block.** `Inkling2Reply` searched only for
+`<|end_message|>`, so a turn that never wrote one put the next text block into `reasoning`, i.e. the
+family's control syntax on the wire. A block now ends at its closer OR the next structural opener, and the
+same opener list is what the incomplete-frame path holds.
+
+**Call arguments re-encoded into a shape the template does not write.** The template sorts only the TOP
+level (`args | dictsort`) and writes each value with `tojson(separators=…)`, which keeps a nested object's
+order and a float's spelling. `Inkling2RawJSON` carries the payload's own order and number lexemes, and
+`callArguments(fromPayload:)` re-sorts the top level only; a call rebuilt from a record (no payload text)
+still falls back to the documented approximation.
+
+**The LOW set, all landed.** `posemb_grid_size: 0` is refused by name rather than trapping in the resample;
+every alias pair (`sliding_window_size`/`sliding_window`, `num_passes`/`loop_num_passes`, …) goes through
+`agreed`, which refuses two spellings that disagree; `layer_types` and `local_layer_ids` must agree when
+both are published; sidecar `local_layer_ids`/`target_layer_ids` are range-checked against the sidecar's
+layers and the tower's visits; `Inkling2SnapshotWeights` multiplies through `checkedProduct` and sizes its
+matrix cache by division; a shared command buffer no longer recycles its arena nor answers a host readback
+of rows its owner has not committed; the FP8 expert-row kernel decodes an E8M0 scale through
+`inkling_e8m0_bits` (`byte << 23`, so byte 0 is +0.0 like the host's `scale(for:)`); the canonical slot map
+saturates an overflowing pair count instead of trapping; `rollbackIsExact` answers `false` for a
+device-owned history; the caller-less `invalidate(visit:)` is gone; a mixed attachment turn names only the
+pictures it lost; and both adapters resolve a tool-result's label from the `tool_use` id to the tool's NAME,
+which is what the family's tool header carries.
+
+**Two test-hygiene findings.** `form(12) == form(12)` cannot fail, so it is `form(12) != form(13)` and
+`form(12) != form(12.0)` with the tautology named in the comment; and the FP8 projection arm now asserts
+its E4M3 drift is NONZERO, because an arm identical to the shard's BF16 bytes is an arm where
+`quantizedProjections` was never consulted and every parity assertion above it would pass anyway.
+
+**Verification.** The goldens were rendered here with the checkpoint's own template through a sandboxed
+jinja2 environment (`trim_blocks`/`lstrip_blocks`, an `ensure_ascii=False` `tojson`, and the `{% generation %}`
+block as a text-neutral extension), so the ten cases -- eight existing plus the two multi-part ones -- are a
+differential against the real template rather than a transcription. With those goldens in place the covering
+classes run **210 tests, 0 failures, 0 skipped**, and all eleven `Inkling2ToolPromptTests` cases execute
+instead of the three `/tmp` skips they used to be. `Inkling2MemoryPlanTests`'
+`testWhatAResidentLookupCostsAtTheArenaSizeThisPortShips` is excluded from that count: it is a timing
+microbenchmark whose `-Onone` reading (770 us against its 100 us bar) is the documented optimisation trap,
+not this slice's change. `Tools/plan_lint.py` reports 0 findings.
+
 ### Phase 7: Long context and DynaMoE FP8 (INT8) KV
 
 **Work**
