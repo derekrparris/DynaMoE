@@ -297,11 +297,18 @@ limitations under the License.
 
 ---
 
+### ServiceLifecycle
+* **Repository:** https://github.com/swift-server/swift-service-lifecycle
+* **Copyright:** the Swift Service Lifecycle project contributors
+* **License:** Apache License 2.0 (the license text under Hummingbird above applies)
+
+---
+
 ### Transitive Swift Package Dependencies
 
 Hummingbird resolves the SwiftNIO server ecosystem plus the HTTP, crypto, collections, configuration, logging and metrics packages it builds on. Each ships its own `LICENSE` file in the SwiftPM checkout and is licensed under the Apache License 2.0:
 
-`async-http-client`, `swift-algorithms`, `swift-asn1`, `swift-async-algorithms`, `swift-atomics`, `swift-certificates`, `swift-collections`, `swift-configuration`, `swift-crypto`, `swift-distributed-tracing`, `swift-http-structured-headers`, `swift-http-types`, `swift-log`, `swift-metrics`, `swift-nio`, `swift-nio-extras`, `swift-nio-http2`, `swift-nio-ssl`, `swift-nio-transport-services`, `swift-numerics`, `swift-service-context`, `swift-service-lifecycle`, `swift-system`.
+`async-http-client`, `swift-algorithms`, `swift-asn1`, `swift-async-algorithms`, `swift-atomics`, `swift-certificates`, `swift-collections`, `swift-configuration`, `swift-crypto`, `swift-distributed-tracing`, `swift-http-structured-headers`, `swift-http-types`, `swift-log`, `swift-metrics`, `swift-nio`, `swift-nio-extras`, `swift-nio-http2`, `swift-nio-ssl`, `swift-nio-transport-services`, `swift-numerics`, `swift-service-context`, `swift-system`.
 
 ---
 

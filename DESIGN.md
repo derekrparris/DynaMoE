@@ -163,7 +163,7 @@ A neutral macOS canvas with one violet signal and a strict five-color status voc
 
 ## Layout
 
-A two-column workspace: a sidebar of 220–320 pt at 100% zoom (180–320 pt across the zoom range, since its minimum has its own floor) and a transcript with a centered, width-constrained floating composer. The default window is 880 × 680 and uses content-size resizability, so the app never invents a layout for a size it was not designed at.
+A two-column workspace: a sidebar of 220–320 pt at 100% zoom (180–260 pt at the 60% end, since its minimum has its own floor, and 550–800 pt at 250%) and a transcript with a centered, width-constrained floating composer. The default window is 880 × 680 and uses content-size resizability, so the app never invents a layout for a size it was not designed at.
 
 Vertical rhythm runs on a 2 pt grid with 4/6/8/10 pt dominating inside groups and 14/18 pt between them. Transcript rows separate by 14 pt; markdown blocks by 10 pt; settings rows by 8 pt of vertical padding inside a card. Horizontal insets cluster at 6/8/10 for chrome, 12/14 for cards and code, and 16 for bubbles.
 
@@ -185,7 +185,7 @@ The system is flat. Depth is conveyed by tonal layering — window surface behin
 
 ## Shapes
 
-Corners step with containment, and every radius in the system is one of six values or a capsule: 18 pt for the floating composer, 14 pt for user bubbles and counted badges, 10 pt for settings cards and toggle chips, 8 pt for code blocks, accordions, and standard controls, 6 pt for sidebar rows and inline status pills, with 4 pt on small icon buttons and true capsules for status badges.
+Corners step with containment, and radii mostly come from one short ladder: 18 pt for the floating composer, 14 pt for user bubbles and counted badges, 10 pt for settings cards and toggle chips, 8 pt for code blocks, accordions, and standard controls, 6 pt for sidebar rows and inline status pills, with 4 pt on small icon buttons and true capsules for status badges -- plus a few one-off values (6.5 pt on settings tiles, 1.5-12 pt on individual shapes) outside it.
 
 Settings icon tiles use continuous corners (6.5 pt) to match System Settings; elsewhere the default circular curve is used. Circles are reserved for avatars and status dots. The assistant avatar is a 28 pt circle with a 12% violet fill.
 

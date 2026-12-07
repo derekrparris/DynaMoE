@@ -42,7 +42,11 @@ final class Inkling2ResumedSessionTests: XCTestCase {
     private static let replyBudget = 16
 
     private func makeFixture() async throws -> Inkling2ServerFixture {
-        try await inkling2StartServerFixture(port: Self.port)
+        // The prefix pin is process-global and no fixture resets it, so a case
+        // that ran earlier could leave turn one reporting a cache split it did
+        // not earn.
+        PrefixCacheManager.shared.invalidate()
+        return try await inkling2StartServerFixture(port: Self.port)
     }
 
     // MARK: The requests

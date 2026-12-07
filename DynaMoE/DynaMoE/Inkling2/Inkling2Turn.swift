@@ -483,9 +483,12 @@ nonisolated public enum Inkling2TurnRunner {
             text = shown
             onText(text, generated.count)
 
-            if settings.eosTokenIds.contains(token) {
+            // A token that both completes a stop sequence and is EOS keeps the
+            // stop rule: the answer was already trimmed at the match, and the
+            // EOS pin rule (drop the last id) applied to trimmed text pins ids
+            // the next prompt does not carry.
+            if settings.eosTokenIds.contains(token), matchedStop == nil {
                 finishReason = .eos
-                matchedStop = nil
                 break
             }
             if matchedStop != nil { break }
@@ -525,6 +528,12 @@ nonisolated public enum Inkling2TurnRunner {
             case .eos, .degenerateCycle:
                 if !pinnedGenerated.isEmpty { pinnedGenerated.removeLast() }
             case .stoppedBySequence:
+                // A token that both completed the stop and is EOS is dropped
+                // first: no formatter renders an EOS, so it is never part of
+                // the prefix the next turn re-renders.
+                if let last = pinnedGenerated.last, settings.eosTokenIds.contains(last) {
+                    pinnedGenerated.removeLast()
+                }
                 // Keep the ids whose text still lies inside the trimmed answer.
                 // A mid-sequence stop can land inside a token, in which case
                 // this keeps one token FEWER than strictly necessary: the pin is

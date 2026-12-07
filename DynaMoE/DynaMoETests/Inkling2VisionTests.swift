@@ -107,10 +107,13 @@ final class Inkling2VisionTests: XCTestCase {
     // MARK: Pure logic
 
     func testTheCellGridArithmetic() throws {
-        let config = try Inkling2Config.decode(
-            contentsOf: try snapshot().appendingPathComponent("config.json")
+        let spec = try Inkling2VisionSpec.decode(
+            Inkling2JSON([
+                "hidden_size": 64, "num_hidden_layers": 1, "num_attention_heads": 4,
+                "native_patch_size": 20, "adapter_merge_size": 2
+            ]),
+            textHiddenSize: 64
         )
-        let spec = try XCTUnwrap(config.vision)
         let layout = Inkling2VisionLayout(cellRows: 3, cellColumns: 2, spec: spec)
         XCTAssertEqual(layout.cellSize, spec.adapterMergeSize * spec.nativePatchSize)
         XCTAssertEqual(layout.patchRows, 6, "3 cells tall, 2 native patches each")
@@ -998,6 +1001,21 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
                 images: [0: [part]]
             )
         )
+        // A turn with sentinels and NO picture is refused even when its
+        // neighbour has a picture and no sentinel: the union check downstream
+        // would balance the two totals, drop the first turn's text and move its
+        // rows onto the second.
+        XCTAssertThrowsError(
+            try ServerController.attachImageGrids(
+                turns: [
+                    ChatPromptFormatter.ConversationTurn(role: .user, text: "two \(sentinel)\(sentinel)"),
+                    ChatPromptFormatter.ConversationTurn(role: .user, text: "none")
+                ],
+                images: [1: [part]]
+            )
+        ) { error in
+            XCTAssertTrue("\(error)".contains("placeholder"), "\(error)")
+        }
     }
 
     // MARK: The composer gate

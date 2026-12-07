@@ -235,9 +235,15 @@ final class Inkling2HeadSeamTests: XCTestCase {
         let hidden = (0..<config.hiddenSize).map { Float($0 % 5) - 2 }
         let logits = try forward.rawLogits(hidden)
         XCTAssertEqual(logits.count, config.unpaddedVocabSize)
-        let reference = try source.logits(
-            hidden, rows: config.unpaddedVocabSize, hiddenSize: config.hiddenSize
-        )
+        // The head's rule written out here, rather than asked of the same
+        // `logits` the forward calls: row r of the table dotted with the hidden
+        // row, over exactly the unpadded rows. Both inputs are small integers,
+        // so every sum is exact in Float and the comparison is bit-exact.
+        let reference = (0..<config.unpaddedVocabSize).map { row in
+            (0..<config.hiddenSize).reduce(Float(0)) { sum, column in
+                sum + source.table[row * config.hiddenSize + column] * hidden[column]
+            }
+        }
         XCTAssertEqual(logits, reference)
     }
 

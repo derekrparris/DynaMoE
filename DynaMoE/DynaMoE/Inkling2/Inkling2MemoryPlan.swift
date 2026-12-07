@@ -76,9 +76,39 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     public let visionWeightBytes: Int
     /// DSpark sidecar bytes, counted separately again.
     public let sidecarWeightBytes: Int
+    /// Why this plan cannot be used, or nil. `make` cannot throw (its callers
+    /// take a plan), so a term that a downloaded config or shard header made
+    /// unrepresentable is named here: the affordability answers return their
+    /// floor and the turn's preflight refuses the prompt by name.
+    public var refusal: String? = nil
+
+    /// A product of factors, or nil when it does not fit an `Int`. Config
+    /// values and shard-header dimensions are downloaded numbers, so no plan
+    /// arithmetic may trap on them.
+    static func product(_ factors: [Int]) -> Int? {
+        var result = 1
+        for factor in factors {
+            let (next, overflow) = result.multipliedReportingOverflow(by: factor)
+            guard !overflow else { return nil }
+            result = next
+        }
+        return result
+    }
+
+    static func sum(_ terms: [Int]) -> Int? {
+        var total = 0
+        for term in terms {
+            let (next, overflow) = total.addingReportingOverflow(term)
+            guard !overflow else { return nil }
+            total = next
+        }
+        return total
+    }
 
     /// Bytes of executor state at this context length.
-    public var cacheBytes: Int { fullAttentionCacheBytes + localRingBytes + convolutionStateBytes }
+    public var cacheBytes: Int {
+        Self.sum([fullAttentionCacheBytes, localRingBytes, convolutionStateBytes]) ?? Int.max
+    }
 
     /// Everything an expert arena is priced ON TOP OF: the host caches, the
     /// executor's staging copy of the growing K/V, one chunk's loop messages and
@@ -92,10 +122,8 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// `installInklingExpertArenas` turns into buffers, so an unpriced term is a
     /// budget exceeded at allocation rather than a number that reads wrong.
     public var fixedBytes: Int {
-        cacheBytes
-            + contextLength * kvStagingBytesPerPosition
-            + loopMessageBytes
-            + denseWeightBytes
+        let staging = Self.product([contextLength, kvStagingBytesPerPosition]) ?? Int.max
+        return Self.sum([cacheBytes, staging, loopMessageBytes, denseWeightBytes]) ?? Int.max
     }
 
     /// Bytes needed with `expertSlots` resident (layer, expert) pairs, on a
@@ -107,9 +135,14 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// not in `fixedBytes`.
     public func requiredBytes(expertSlots: Int, chunkPositions: Int = 1) -> Int {
         let slots = max(1, expertSlots)
-        let extraMessages = loopMessageBytesPerPosition * (max(1, chunkPositions) - 1)
-        return fixedBytes + extraMessages
-            + (slots + max(0, expertScratchSlots)) * bytesPerExpertSlot
+        let extraMessages = Self.product([
+            loopMessageBytesPerPosition, max(1, chunkPositions) - 1
+        ]) ?? Int.max
+        let (arenaSlots, slotOverflow) = slots.addingReportingOverflow(max(0, expertScratchSlots))
+        let arena = slotOverflow
+            ? Int.max
+            : (Self.product([arenaSlots, bytesPerExpertSlot]) ?? Int.max)
+        return Self.sum([fixedBytes, extraMessages, arena]) ?? Int.max
     }
 
     /// One position's cross-pass message storage: four messages per core
@@ -144,6 +177,7 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// would read as "no arena" and send every expert through the mmap, and an
     /// install that cannot fit even one slot is the allocator's refusal to make.
     public func affordableExpertSlots(physicalGB: Double, fraction: Double = 0.6) -> Int {
+        guard refusal == nil else { return 1 }
         guard bytesPerExpertSlot > 0, physicalGB > 0, fraction > 0 else { return 1 }
         let budget = physicalGB * fraction * 1_073_741_824
         guard budget.isFinite, Double(requiredBytes(expertSlots: 1)) <= budget else { return 1 }
@@ -170,6 +204,9 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// record per full-attention VISIT (from the schedule, since a full layer
     /// in the loop core appears once per pass).
     public func affordableContextLength(budgetGB: Double) -> Int {
+        // A plan that recorded a refusal has no trustworthy price to divide,
+        // so it answers the floor and the prompt is refused by name.
+        guard refusal == nil else { return 1 }
         // The guard is on the BUDGET, not on the growing KV: a checkpoint whose
         // layers are all sliding rings has no growing rows, but its staging
         // copy still grows with the context, so `bytesPerPosition > 0` here
@@ -180,7 +217,9 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // Both copies are paid for: the sequence's own rows and the executor's
         // staging of them. The rings came out above; the staging grows with the
         // context exactly as the rows do.
-        let perPosition = max(1, bytesPerPosition + kvStagingBytesPerPosition)
+        let perPosition = max(
+            1, Self.sum([bytesPerPosition, kvStagingBytesPerPosition]) ?? Int.max
+        )
         // Clamped in floating point first: a huge budget must not trap in the
         // Int conversion.
         return max(1, Int(min(Double(contextLength), budget / Double(perPosition))))
@@ -211,6 +250,7 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // not meet.
         if visionWeightBytes > 0 { parts.append("outside: vision \(gb(visionWeightBytes))") }
         if sidecarWeightBytes > 0 { parts.append("outside: sidecar \(gb(sidecarWeightBytes))") }
+        if let refusal { parts.append("REFUSED: \(refusal)") }
         return parts.joined(separator: ", ")
     }
 
@@ -254,17 +294,41 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         kvElementBytes: Int = 2
     ) -> Inkling2MemoryPlan {
         let context = max(0, contextLength)
+        // Every term below is a product of config values or of a shard header's
+        // own byte count, and this builder cannot throw. An unrepresentable term
+        // is recorded here, saturated, and refused by the affordability answers
+        // (`affordableContextLength`/`affordableExpertSlots` return their floor)
+        // so a bad header cannot trap.
+        var refusal: String?
+        func priced(_ label: String, _ factors: Int...) -> Int {
+            guard let value = Self.product(factors) else {
+                refusal = refusal ?? "\(label) does not fit a number"
+                return Int.max
+            }
+            return value
+        }
+        func accrued(_ label: String, _ total: Int, _ bytes: Int) -> Int {
+            guard let value = Self.sum([total, bytes]) else {
+                refusal = refusal ?? "\(label) does not fit a number"
+                return Int.max
+            }
+            return value
+        }
         // One attention visit's K+V per token: two tensors of `kvHeads * headDim`.
         // The FP8 mode is DynaMoE's own storage contract (symmetric INT8 plus an
         // FP16 scale), so its element is one byte and its scales are priced
         // separately, as the plan's table notes.
-        let recordPerToken = 2 * config.numKeyValueHeads * config.headDim * max(1, kvElementBytes)
+        let recordPerToken = priced(
+            "the KV record", 2, config.numKeyValueHeads, config.headDim, max(1, kvElementBytes)
+        )
         // A LOCAL visit stores its rows in the sliding geometry, which need not
         // be the same width as the full-attention one (`swa_num_key_value_heads`
         // x `swa_head_dim`). Pricing both halves with one record makes the ring
         // estimate wrong on any checkpoint where the two disagree.
-        let localRecordPerToken =
-            2 * config.swaNumKeyValueHeads * config.swaHeadDim * max(1, kvElementBytes)
+        let localRecordPerToken = priced(
+            "the KV record", 2, config.swaNumKeyValueHeads, config.swaHeadDim,
+            max(1, kvElementBytes)
+        )
         // Full-attention visits: a FULL physical layer appears once per pass it
         // participates in, so the count comes from the schedule, not from
         // `fullAttentionLayers.count`. The published schedule has one full layer
@@ -277,7 +341,7 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         let fullVisitCount = plan.isEmpty
             ? config.executedVisitCount
             : plan.filter(\.isFullAttention).count
-        let full = fullVisitCount * context * recordPerToken
+        let full = priced("the full-attention cache", fullVisitCount, context, recordPerToken)
         // Rings belong to the LOCAL visits: a full-attention visit's cache is
         // unbounded, so its window ring would be dead storage (the reference's
         // window cache on every layer is an implementation detail, not a byte
@@ -295,9 +359,10 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // up to half again the window for nothing. `Self.ringReserveRows` is that
         // chunk, and `Inkling2VisitState.ensureRingCapacity` caps a local ring
         // there rather than taking the geometric step.
-        let rings = localVisitCount
-            * (min(context, config.slidingWindowSize) + Self.ringReserveRows)
-            * localRecordPerToken
+        let ringRows = accrued(
+            "the ring cache", min(context, config.slidingWindowSize), Self.ringReserveRows
+        )
+        let rings = priced("the ring cache", localVisitCount, ringRows, localRecordPerToken)
         // Four states per visit, one value per convolution TAP, FP32:
         //   K and V are `kvHeads * headDim` wide, the post-attention and post-MLP
         //   convolutions are `hidden` wide. The depth is the kernel's own
@@ -306,12 +371,32 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         //   the published checkpoint happens to imply -- a checkpoint with a
         //   wider kernel holds more, and this line is what makes the budget
         //   account for it.
-        let convolutionDepth = max(1, config.convKernelSize - 1)
-        let fullChannels = 2 * (config.numKeyValueHeads * config.headDim) + 2 * config.hiddenSize
-        let localChannels = 2 * (config.swaNumKeyValueHeads * config.swaHeadDim) + 2 * config.hiddenSize
-        let convolution = (fullVisitCount * fullChannels + localVisitCount * localChannels)
-            * convolutionDepth * MemoryLayout<Float>.stride
-        let messages = config.coreLayerCount * 4 * config.hiddenSize * MemoryLayout<Float>.stride
+        // `> 1` rather than `max(1, convKernelSize - 1)`: an unvalidated config can
+        // still carry Int.min, and the subtraction is what traps there.
+        let convolutionDepth = config.convKernelSize > 1 ? config.convKernelSize - 1 : 1
+        let fullChannels = accrued(
+            "the convolution state",
+            priced("the convolution state", 2, config.numKeyValueHeads, config.headDim),
+            priced("the convolution state", 2, config.hiddenSize)
+        )
+        let localChannels = accrued(
+            "the convolution state",
+            priced("the convolution state", 2, config.swaNumKeyValueHeads, config.swaHeadDim),
+            priced("the convolution state", 2, config.hiddenSize)
+        )
+        let convolutionChannels = accrued(
+            "the convolution state",
+            priced("the convolution state", fullVisitCount, fullChannels),
+            priced("the convolution state", localVisitCount, localChannels)
+        )
+        let convolution = priced(
+            "the convolution state", convolutionChannels, convolutionDepth,
+            MemoryLayout<Float>.stride
+        )
+        let messages = priced(
+            "the loop messages", config.coreLayerCount, 4, config.hiddenSize,
+            MemoryLayout<Float>.stride
+        )
 
         var dense = 0
         var expertSlot = 0
@@ -322,13 +407,13 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             for slot in catalog.slots {
                 let bytes = Inkling2WeightCatalog.byteCount(slot.ref)
                 if slot.scope == .vision {
-                    vision += bytes
+                    vision = accrued("the vision weights", vision, bytes)
                 } else if slot.scope == .sidecar {
                     // The sidecar is its own budget; it is not part of a text turn.
                     // Counted anyway: a field that always reads 0 is a field a
                     // residency decision cannot use, and its doc says it is
                     // "counted separately again".
-                    sidecar += bytes
+                    sidecar = accrued("the sidecar weights", sidecar, bytes)
                     continue
                 } else if slot.role.isExpertBank || slot.role.isExpertScaleBank {
                     // BOTH banks a slot holds are priced per expert. The scale
@@ -337,7 +422,10 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
                     // of them), so pricing only the weight bank under-priced a
                     // slot by the scale payload -- about 11% at the published
                     // shape.
-                    expertSlot += bytes / max(1, slot.ref.shape.first ?? 1)
+                    expertSlot = accrued(
+                        "an expert slot", expertSlot,
+                        bytes / max(1, slot.ref.shape.first ?? 1)
+                    )
                     // `?? -1` rather than a bare `if let`: a bank with no layer
                     // would otherwise leave the divisor at zero and price a slot
                     // at nothing, which reads as "the arena is free".
@@ -347,7 +435,7 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
                     // read into a route entry, never copied into a slot.
                     continue
                 } else {
-                    dense += bytes
+                    dense = accrued("the dense weights", dense, bytes)
                 }
             }
         }
@@ -355,13 +443,15 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         return Inkling2MemoryPlan(
             contextLength: context,
             kvElementBytes: max(1, kvElementBytes),
-            bytesPerPosition: fullVisitCount * recordPerToken,
-            kvStagingBytesPerPosition: 2
-                * max(
-                    config.numKeyValueHeads * config.headDim,
-                    config.swaNumKeyValueHeads * config.swaHeadDim
-                )
-                * max(1, kvElementBytes),
+            bytesPerPosition: priced("the KV per position", fullVisitCount, recordPerToken),
+            kvStagingBytesPerPosition: priced(
+                "the KV staging", 2,
+                max(
+                    priced("the KV staging", config.numKeyValueHeads, config.headDim),
+                    priced("the KV staging", config.swaNumKeyValueHeads, config.swaHeadDim)
+                ),
+                max(1, kvElementBytes)
+            ),
             fullAttentionCacheBytes: full,
             localRingBytes: rings,
             convolutionStateBytes: convolution,
@@ -386,10 +476,14 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             // one visit's routing in total left the second layout's allocation
             // outside the budget.
             expertScratchSlots: config.numRoutedExperts > 0
-                ? max(1, config.numExpertsPerToken) * layoutCount(config: config)
+                ? priced(
+                    "the expert scratch slots", max(1, config.numExpertsPerToken),
+                    layoutCount(config: config)
+                )
                 : 0,
             visionWeightBytes: vision,
-            sidecarWeightBytes: sidecar
+            sidecarWeightBytes: sidecar,
+            refusal: refusal
         )
     }
 }

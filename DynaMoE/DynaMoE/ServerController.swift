@@ -1903,7 +1903,7 @@ final class ServerController: ObservableObject {
         // pictures balances, drops the first turn's text and moves its rows onto
         // the second. A turn with pictures and no sentinel is legal (they go in
         // front), which is the only mismatch allowed.
-        for (index, turn) in turns.enumerated() where !turn.imageGrids.isEmpty {
+        for (index, turn) in turns.enumerated() {
             let sentinels = turn.text
                 .components(separatedBy: ServerImageParts.imagePlaceholder).count - 1
             guard sentinels == 0 || sentinels == turn.imageGrids.count else {

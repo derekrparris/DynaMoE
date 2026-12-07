@@ -93,7 +93,7 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
             config.swaNumKeyValueHeads * config.swaHeadDim
         )
         historyWidths = [kvWidth, kvWidth, config.hiddenSize, config.hiddenSize]
-        let plan = (try? config.makeVisitPlan()) ?? []
+        let plan = try config.makeVisitPlan()
         visitKVWidths = (0..<visitCount).map { visit in
             guard visit < plan.count else { return kvWidth }
             return config.kvWidth(forLayer: plan[visit].physicalLayer)
@@ -324,18 +324,5 @@ nonisolated public final class Inkling2DevicePositionState {
 
     public func syncHistoryToHost(visit: Int, state: Inkling2VisitState) {
         sequence.syncHistoryToHost(visit: visit, state: state)
-    }
-
-    /// The bytes this state actually holds: the residual stack and its
-    /// snapshot (`stackRows` rows each), the hidden snapshot and the visit seed
-    /// (one row each), plus every visit's four convolution mirrors.
-    ///
-    /// `mirror` is the per-VISIT sum, so it is multiplied by the number of
-    /// visits -- the previous expression counted a single mirror, added rows the
-    /// object never allocates, and reported a number that matched no buffer.
-    public var describedBytes: Int {
-        let row = hiddenSize * MemoryLayout<Float>.stride
-        let mirror = historyMirrors.first?.reduce(0) { $0 + $1.length } ?? 0
-        return (2 * stackRows + 2) * row + historyMirrors.count * mirror
     }
 }

@@ -62,7 +62,7 @@ nonisolated public struct Inkling2ImageGrid: Sendable, Equatable {
 
 nonisolated public enum Inkling2ImagePixels {
     /// One language-token cell, matching the image processor's fixed size.
-    public static let cellSide = 40
+    public static let cellSide = Inkling2VisionSpec.cellSize
     /// The padded region's value in the 0-255 space, before normalization. It
     /// is NEGATIVE on purpose: the processor writes it before the rescale, so a
     /// padded pixel normalizes to -1.0078, not to `0`.

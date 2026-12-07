@@ -499,7 +499,9 @@ extension Inkling2MetalForward {
             finishedArena?.clear()
         }
         /// The three blits a position defers to the start of its next visit,
-        /// plus the two clears the mixture and the front do on the host.
+        /// plus the two clears of the mixture's and the front's accumulators --
+        /// which is why both encoders are called with their host clear off
+        /// here: this fill is the ordered clear, theirs would be a host write.
         ///
         /// The clears are the same fix slice 67 made: a host write at encode
         /// time lands before the GPU runs ANY of this segment, so eight
@@ -1244,7 +1246,8 @@ extension Inkling2MetalForward {
                             workspace: workspace, arena: arena,
                             normOutputOffset: index * hiddenBytes,
                             defersRouter: true,
-                            normOutput: scratch.routerInput
+                            normOutput: scratch.routerInput,
+                            clearsResidualOnHost: false
                         )
                     }
                     try gemm(
@@ -1284,7 +1287,8 @@ extension Inkling2MetalForward {
                             workspace: workspace,
                             deviceHistory: mixtureHistory, arena: arena,
                             expertInputOffset: index * hiddenBytes,
-                            expertInput: scratch.routerInput
+                            expertInput: scratch.routerInput,
+                            clearsAccumulatorOnHost: false
                         )
                         try pushHistory(
                             encoder: encoder, mirror: mirror, visit: visitIndex, index: 3,

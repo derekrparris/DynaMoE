@@ -356,7 +356,9 @@ final class GenericPreparationWindowTests: XCTestCase {
                 marks.count - before, 2,
                 "each launch enters both ends of the window exactly once"
             )
-            windows.append((stamps[before + 1] - stamps[before]) * 1000)
+            if marks.count - before == 2 {
+                windows.append((stamps[before + 1] - stamps[before]) * 1000)
+            }
             let drained = await engine.awaitIdle(boundedBy: 30)
             XCTAssertTrue(drained, "the engine must be idle before the next launch")
         }
@@ -423,6 +425,10 @@ final class GenericPreparationWindowTests: XCTestCase {
     func testTheRoleTensorsATurnBindsAreTheOnesAFreshScanFinds() throws {
         let directory = try nanbeige43SnapshotDirectory()
         let loaded = try nanbeige43ConfigureAppOrderEngine(directory: directory)
+        defer {
+            nanbeige43UnconfigureAppOrderEngine()
+            _ = loaded.engine
+        }
         let engine = CompletionEngine.shared
 
         let cached = try XCTUnwrap(engine.genericRoleTensors(), "the loaded checkpoint resolves its roles")

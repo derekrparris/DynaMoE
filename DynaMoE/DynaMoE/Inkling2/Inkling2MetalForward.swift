@@ -585,8 +585,6 @@ nonisolated public final class Inkling2DeviceWorkspace {
     public let expertDownRoutes: MTLBuffer
     public let residualAccumulator: MTLBuffer
     public let projectionOutput: MTLBuffer
-    /// Scratch for the reduction kernels' warp sums.
-    public let reductionScratch: MTLBuffer
     /// One visit's key and value rows, staged from the sequence state before an
     /// attention dispatch. The state itself stays host-side (it is what makes a
     /// resume provable), so a device attention reads a copy; the rows are
@@ -764,7 +762,6 @@ nonisolated public final class Inkling2DeviceWorkspace {
         )
         residualAccumulator = try make(hiddenBytes, "residual accumulator")
         projectionOutput = try make(hiddenBytes, "projection output")
-        reductionScratch = try make(32 * MemoryLayout<Float>.stride, "reduction scratch")
         // The attention reads at most the window plus the compressed rows; the
         // checkpoint's declared maximum is the safe bound and a few dozen MB at
         // FP32, which is the same order as the host's own rows.
@@ -3017,6 +3014,12 @@ nonisolated public final class Inkling2MetalForward {
         // convolution that staged one would read a row the device moved past.
         deviceHistories: [Inkling2DeviceHistoryBinding]? = nil,
         returnsHostOutput: Bool = true,
+        // The batched loops clear both accumulators with an ordered blit fill
+        // before a visit encodes (their `flushPending`), so the host clear this
+        // encoder would otherwise do is a write into shared memory that can land
+        // between a previous visit's fold and its history push. The per-visit
+        // walk keeps it: there each visit is waited on before the next encodes.
+        clearsAccumulatorsOnHost: Bool = true,
         profile: Inkling2VisitProfile? = nil
     ) throws -> [Float] {
         if mlpFront != nil || mlpFrontDevice != nil, !foldsPostAttentionConvolution {
@@ -3610,13 +3613,15 @@ nonisolated public final class Inkling2MetalForward {
         if let mlpFront, ablation != .mlpFront {
             try encodeMLPFront(
                 encoder: tailEncoder, layer: layer, inputs: mlpFront,
-                workspace: workspace, arena: tailArena
+                workspace: workspace, arena: tailArena,
+                clearsResidualOnHost: clearsAccumulatorsOnHost
             )
             profile?.recordFoldedMLPFront()
         } else if let mlpFrontDevice, ablation != .mlpFront {
             try encodeMLPFront(
                 encoder: tailEncoder, layer: layer, deviceInputs: mlpFrontDevice,
-                workspace: workspace, arena: tailArena
+                workspace: workspace, arena: tailArena,
+                clearsResidualOnHost: clearsAccumulatorsOnHost
             )
             profile?.recordFoldedMLPFront()
         }
@@ -3629,7 +3634,8 @@ nonisolated public final class Inkling2MetalForward {
                 installed: mixture.installed, table: mixture.table,
                 addsFoldedResidual: mixture.addsFoldedResidual,
                 workspace: workspace,
-                deviceHistory: deviceHistories?[safe: 3], arena: tailArena
+                deviceHistory: deviceHistories?[safe: 3], arena: tailArena,
+                clearsAccumulatorOnHost: clearsAccumulatorsOnHost
             )
             profile?.recordFoldedMixture()
             profile?.recordExperts(count: config.numExpertsPerToken, bytes: bytes)
@@ -4878,7 +4884,11 @@ nonisolated public final class Inkling2MetalForward {
         normOutputOffset: Int = 0,
         defersRouter: Bool = false,
         // A chunk driver's router-input slots. Nil keeps the workspace's row.
-        normOutput: MTLBuffer? = nil
+        normOutput: MTLBuffer? = nil,
+        // The batched loops clear this buffer with an ordered blit fill before
+        // the visit encodes; the per-visit walk is waited on, so only it needs
+        // the host clear.
+        clearsResidualOnHost: Bool = true
     ) throws {
         let appendsSeed: Bool
         let frontMessage: [Float]?
@@ -4926,7 +4936,9 @@ nonisolated public final class Inkling2MetalForward {
         if appendsSeed {
             // A copy through the accumulator: `out = hidden` with no second
             // host vector to stage, and `1 * x + 0` is exact.
-            memset(workspace.mlpResidual.contents(), 0, hidden * MemoryLayout<Float>.stride)
+            if clearsResidualOnHost {
+                memset(workspace.mlpResidual.contents(), 0, hidden * MemoryLayout<Float>.stride)
+            }
             try weightedAccumulate(
                 encoder: encoder, accumulator: workspace.mlpResidual,
                 source: workspace.hidden, weight: 1, count: hidden, arena: arena
@@ -6088,7 +6100,11 @@ nonisolated public final class Inkling2MetalForward {
         // chunk driver's slot `p`, which is that position's normed router row
         // (slice 69). Nil keeps the workspace's `attentionInput`.
         expertInputOffset: Int = 0,
-        expertInput: MTLBuffer? = nil
+        expertInput: MTLBuffer? = nil,
+        // The batched loops clear this buffer with an ordered blit fill before
+        // the visit encodes; the per-visit walk is waited on, so only it needs
+        // the host clear.
+        clearsAccumulatorOnHost: Bool = true
     ) throws -> UInt64 {
         let hiddenWidth = config.hiddenSize
         let intermediate = config.moeIntermediateSize
@@ -6107,21 +6123,19 @@ nonisolated public final class Inkling2MetalForward {
         }
         try encodeRoutePlan(encoder: encoder, table: table, workspace: workspace, arena: arena)
         installed.arena.recordDeviceAddresses(topK)
-        // The accumulator is `.storageModeShared`. On the per-visit walk the
-        // previous visit's buffer was waited on before this one encoded, so this
-        // host clear is ordered against the folds that follow it. The POSITION
-        // loop commits once a position, so nothing is waited on mid-position and
-        // the previous visit's history push -- a blit sourced from THIS buffer --
-        // is only encoded at the next visit, i.e. neither strictly before nor
-        // after this write. `testAPositionOnOneCommitMatchesTheVisitsWalk` runs
-        // the loop over TWO positions against the per-visit walk to be able to
-        // see exactly that, and the two agree to 9.7e-7 relative, so the clear
-        // was left where it is rather than moved on a theory. `flushPending`
-        // also fills this buffer as a blit ordered between two visits, which is
-        // the belt to this braces.
-        let accumulator = workspace.residualAccumulator.contents()
-            .bindMemory(to: Float.self, capacity: hiddenWidth)
-        for index in 0..<hiddenWidth { accumulator[index] = 0 }
+        // The accumulator is `.storageModeShared`. A batched loop (the position
+        // loop, the chunk driver) clears it with a blit fill ordered between two
+        // visits -- after the previous visit's fold and its history push, before
+        // this one's -- and passes `clearsAccumulatorOnHost: false`, because a
+        // host write at encode time lands before the GPU runs ANY of the segment
+        // and can equally land between those two dispatches. The per-visit walk
+        // is waited on between visits, so there the host clear is ordered and
+        // stays.
+        if clearsAccumulatorOnHost {
+            let accumulator = workspace.residualAccumulator.contents()
+                .bindMemory(to: Float.self, capacity: hiddenWidth)
+            for index in 0..<hiddenWidth { accumulator[index] = 0 }
+        }
         if fusesMixtureRoutes {
             // Four dispatches over the whole mixture instead of four per route
             // (slice 56): the route is the grid's y coordinate, the plan is
@@ -6882,7 +6896,8 @@ nonisolated public final class Inkling2MetalForward {
                     sharedBuffer: command, sharedArena: arena,
                     deviceSource: source,
                     deviceHistories: histories,
-                    returnsHostOutput: false
+                    returnsHostOutput: false,
+                    clearsAccumulatorsOnHost: false
                 )
                 if let profile {
                     // The visit's cut is gone, so the fold counters are what

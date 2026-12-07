@@ -15264,8 +15264,8 @@ rejected so it is not re-proposed, and what is still open by decision rather tha
 ### The ladder, in the order it was earned
 
 Every row is an in-place measurement on the published checkpoint (a real walk or prefill), not a kernel-only
-probe. A decoded position lands at 22.6-25.2 ms once the work below is done, against 427-489 s for the same
-two-token turn on the host graph.
+probe. A decoded position lands at 22.6-25.2 ms once the work below is done, and the same two-token turn
+measures 14.0-14.5 s on the device graph against 427-489 s on the host graph.
 
 | Lever | In place |
 |---|---|
@@ -15273,7 +15273,7 @@ two-token turn on the host graph.
 | Split-K global attention (64-row chunks, up to 256 splits) | attention 172.8 -> 14.6 ms/position (11.84x) |
 | The mixture's 32 expert ranges fanned out as ONE read, not eight one-expert waves | mixture 10.55 -> 9.04 ms/visit (1.34x) |
 | A lane owns whole blocks: 6 loads per 16 values instead of 48 | mixture GPU leg 3.42 -> 1.13 ms/visit |
-| Arena admission filter (install only when the candidate has been wanted more often than the coldest resident, counts decayed) | 799,498 -> 594,352.8 MB read (-25.6%), evictions 168,757 -> 1,082, position 497.7 -> 475.1 ms |
+| Arena admission filter (install only when the candidate has been wanted more often than the coldest resident, counts never decayed) | 799,498 -> 594,352.8 MB read (-25.6%), evictions 168,757 -> 1,082, position 497.7 -> 475.1 ms |
 | One flat ring per visit: a visiting position's window leaves in two contiguous moves | `rowStaging` 1.54/1.28 -> 0.79/0.65 ms/visit, position 462.4/455.2 -> 411.7/415.2 ms |
 | Hold every routed bank when the plan affords it (128 GB machines) | 122.0 -> 109.2 ms/position, 99.4% hit, zero evictions |
 | `bf16_gemv_rows` for the attention family's projections | 109.3 -> 96.1 ms/position (-12.1%) |

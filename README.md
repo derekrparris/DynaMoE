@@ -160,8 +160,9 @@ What it supports, and what it costs:
 Closed by decision: **DSpark** (the checkpoint's draft head) is not wired and will not be. Phase 8's gate
 requires widths 2-8 to beat ordinary decode after every cost, and the deciding numbers come from the
 sibling DeepSeek port that did build its drafter: 31% of its drafts accepted against a bar of about 47%,
-and a narrow verify that costs 0.83-0.89x a walk per position. Nothing was measured for this family, and
-a decoded position here settles at 22.6-25.2 ms, which is the faster side of that ledger.
+and a narrow verify (width two) that accepts 50-55% yet still costs 0.83-0.89x a walk per position.
+Nothing was measured for this family, and a decoded position here settles at 22.6-25.2 ms, which is
+the faster side of that ledger.
 
 Still open, named rather than implied, and both reference-bound (they need the reference environment this
 machine no longer has): the NVFP4 and MXFP8 **activation quantizers** are the two numerical rules the

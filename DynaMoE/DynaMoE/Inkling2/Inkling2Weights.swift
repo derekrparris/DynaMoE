@@ -1103,6 +1103,18 @@ extension Inkling2WeightCatalog {
         problems.append(contentsOf: duplicateRoles.map { "two tensors claim one role: \($0)" })
         problems.append(contentsOf: outOfRangeLayers)
         problems.append(contentsOf: unconsumed.map { "unconsumed tensor: \($0)" })
+        // Byte counts are shard-header claims and saturate at Int.max, and the
+        // memory plan accumulates them: a total that does not fit is refused
+        // here by name rather than priced as a saturated slot.
+        var pricedBytes = 0
+        for slot in slots {
+            let (next, overflow) = pricedBytes.addingReportingOverflow(Self.byteCount(slot.ref))
+            guard !overflow else {
+                problems.append("the checkpoint's tensor byte counts do not fit a number")
+                break
+            }
+            pricedBytes = next
+        }
 
         // Model level.
         for role in [Inkling2TensorRole.tokenEmbedding, .embeddingNorm, .finalNorm, .lmHead] {
@@ -1153,17 +1165,32 @@ extension Inkling2WeightCatalog {
                 )
             }
         }
-        if let ref = tensor(.crossPassQuery), ref.shape.count == 2,
-           ref.shape[0] != 2 * config.coreLayerCount {
-            problems.append(
-                "middle_cycle_cross_pass_queries is \(ref.shape), expected \(2 * config.coreLayerCount) rows (two per core layer)"
-            )
-        }
-        if let ref = tensor(.crossPassKVQuery), ref.shape.count == 2,
-           ref.shape[0] != 2 * config.coreLayerCount {
-            problems.append(
-                "middle_cycle_cross_pass_kv_queries is \(ref.shape), expected \(2 * config.coreLayerCount) rows (two per core layer)"
-            )
+        // Two rows per core layer, checked because the span is a config value.
+        let (crossPassRows, crossPassOverflow) = config.coreLayerCount
+            .multipliedReportingOverflow(by: 2)
+        for (role, label) in [
+            (Inkling2TensorRole.crossPassQuery, "middle_cycle_cross_pass_queries"),
+            (.crossPassKVQuery, "middle_cycle_cross_pass_kv_queries")
+        ] {
+            guard let ref = tensor(role) else { continue }
+            // `Inkling2Forward.messageInput` slices these as 2-D
+            // unconditionally, so any other rank is a crash inside the forward
+            // rather than a shape that can be skipped.
+            guard ref.shape.count == 2 else {
+                problems.append("\(label) is \(ref.shape), expected 2-D [2 x core layers, hidden]")
+                continue
+            }
+            guard !crossPassOverflow else {
+                problems.append(
+                    "\(label) cannot be checked: \(config.coreLayerCount) core layers do not fit 2 x a row count"
+                )
+                continue
+            }
+            if ref.shape[0] != crossPassRows {
+                problems.append(
+                    "\(label) is \(ref.shape), expected \(crossPassRows) rows (two per core layer)"
+                )
+            }
         }
 
         // Per-layer requirements.
@@ -1207,7 +1234,17 @@ extension Inkling2WeightCatalog {
             // checkpoint, which is the only reason both spellings work there.
             let extent = isLocal ? config.slidingWindowSize : config.relExtent
             if let ref = tensor(.attnRelLogitsProj, layer: layer) {
-                let expected = config.dRel * extent
+                // Checked: `d_rel` and the extent are only bounded positive by
+                // the config, and this runs at load, before the identity gate.
+                let (expected, expectedOverflow) = config.dRel
+                    .multipliedReportingOverflow(by: extent)
+                guard !expectedOverflow else {
+                    problems.append(
+                        "layers.\(layer): \(checkpointLabel(.attnRelLogitsProj)) cannot be priced: "
+                            + "d_rel \(config.dRel) x extent \(extent) does not fit a number"
+                    )
+                    continue
+                }
                 // `elementCount` saturates on a corrupt header rather than trapping,
                 // which is what makes this a reportable mismatch.
                 let actual = ref.elementCount
@@ -1366,8 +1403,15 @@ extension Inkling2WeightCatalog {
         let inter = config.moeIntermediateSize
         let hidden = config.hiddenSize
         // w13's logical output is gate and up interleaved: 2 * intermediate.
-        if w13.shape[1] != 2 * inter {
-            problems.append("layers.\(layer): w13 output \(w13.shape[1]) != 2 x intermediate \(2 * inter)")
+        let (interleaved, interleavedOverflow) = inter.multipliedReportingOverflow(by: 2)
+        if interleavedOverflow {
+            problems.append(
+                "layers.\(layer): 2 x intermediate \(inter) does not fit a number"
+            )
+        } else if w13.shape[1] != interleaved {
+            problems.append(
+                "layers.\(layer): w13 output \(w13.shape[1]) != 2 x intermediate \(interleaved)"
+            )
         }
         if w2.shape[1] != hidden || w2.shape[2] < 1 {
             problems.append("layers.\(layer): w2 is \(w2.shape), expected [\(experts), \(hidden), ...]")

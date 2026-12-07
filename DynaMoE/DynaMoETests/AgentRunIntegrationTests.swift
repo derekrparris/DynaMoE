@@ -562,7 +562,11 @@ final class AgentRunIntegrationTests: XCTestCase {
         let session = newSession()
         let subagent = parkedWriteRun(sessionId: session)
         defer {
+            if let card = parkedCard(for: subagent.id) {
+                SubagentApprovalCenter.shared.reject(card.id)
+            }
             SubagentManager.shared.clearCompleted()
+            AgentRunStore.shared.deleteImmediately(runId: subagent.id, sessionId: session)
             AgentRunStore.shared.flush()
         }
 

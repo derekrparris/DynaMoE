@@ -421,8 +421,9 @@ nonisolated public enum Inkling2ActivationQuantizer {
         )
     }
 
-    /// Smallest power of two at or above `value`. Zero maps to the smallest
-    /// normal exponent so a block of zeros still encodes (as zeros).
+    /// Smallest power of two at or above `value`. A non-positive or non-finite
+    /// value maps to 1.0 -- E8M0's own unity, byte 127 -- so a block of zeros
+    /// still encodes (as zeros).
     public static func roundUpPowerOfTwo(_ value: Float) -> Float {
         guard value > 0, value.isFinite else { return 1.0 }
         // A subnormal's `exponent` is -126 whatever its binade, so it is

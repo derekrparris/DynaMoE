@@ -283,9 +283,17 @@ nonisolated public final class Inkling2QuantizedProjections {
             )
         }
         let shape = try weights.shape(role, layer: layer)
-        guard shape.count == 2, shape[0] % 32 == 0, shape[1] % 32 == 0 else {
+        guard shape.count == 2, shape[0] > 0, shape[1] > 0,
+              shape[0] % 32 == 0, shape[1] % 32 == 0 else {
             throw Inkling2ForwardError.shapeMismatch(
                 "\(named) is \(shape), which is not a whole number of 32x32 blocks"
+            )
+        }
+        // The kernel reads each dimension as a 32-bit value, so a header past
+        // either bound is refused here rather than trapping at the dispatch.
+        guard UInt32(exactly: shape[0]) != nil, UInt32(exactly: shape[1]) != nil else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(named) is \(shape), whose dimensions do not fit the kernel's 32-bit dispatch"
             )
         }
         let (buffer, offset) = try weights.tensor(role, layer: layer)
@@ -295,19 +303,51 @@ nonisolated public final class Inkling2QuantizedProjections {
         )
     }
 
+    /// `rows x columns` as a `UInt64`, or nil when either dimension is negative
+    /// or the product does not fit.
+    static func elementCount(rows: Int, columns: Int) -> UInt64? {
+        guard let rowCount = UInt64(exactly: rows),
+              let columnCount = UInt64(exactly: columns) else { return nil }
+        let (elements, overflow) = rowCount.multipliedReportingOverflow(by: columnCount)
+        return overflow ? nil : elements
+    }
+
+    /// The 16-byte-aligned size of one entry, or nil when it does not fit.
+    static func alignedBytes(_ bytes: UInt64) -> UInt64? {
+        let (padded, overflow) = bytes.addingReportingOverflow(15)
+        guard !overflow else { return nil }
+        return padded & ~UInt64(15)
+    }
+
     /// The bytes `quantize` will allocate, without building anything: the
     /// memory gate has to decide BEFORE the allocation, and it is the store's
     /// own layout arithmetic.
+    ///
+    /// Answers `Int.max` when a source's shape does not fit the layout: the
+    /// gate then refuses the store, and `quantize` names the entry when it runs.
     public static func expectedBytes(_ sources: [Source]) -> Int {
         var codes: UInt64 = 0
         var scales: UInt64 = 0
         for source in sources {
-            codes += UInt64(source.rows * source.columns)
-            codes = (codes + 15) & ~UInt64(15)
-            scales += UInt64((source.rows / 32) * (source.columns / 32))
-            scales = (scales + 15) & ~UInt64(15)
+            guard let elements = elementCount(rows: source.rows, columns: source.columns),
+                  let scaleEntries = elementCount(
+                      rows: source.rows / 32, columns: source.columns / 32
+                  ),
+                  let paddedCodes = alignedBytes(elements),
+                  let paddedScales = alignedBytes(scaleEntries),
+                  case let (nextCodes, codeOverflow) = codes.addingReportingOverflow(paddedCodes),
+                  case let (nextScales, scaleOverflow) = scales.addingReportingOverflow(paddedScales),
+                  !codeOverflow, !scaleOverflow else {
+                return Int.max
+            }
+            codes = nextCodes
+            scales = nextScales
         }
-        return Int(codes + scales)
+        guard case let (total, totalOverflow) = codes.addingReportingOverflow(scales),
+              !totalOverflow, let answer = Int(exactly: total) else {
+            return Int.max
+        }
+        return answer
     }
 
     /// Quantizes every source, once, with one command buffer.
@@ -332,9 +372,16 @@ nonisolated public final class Inkling2QuantizedProjections {
         // DeepSeek dense backbone for).
         var checksum: UInt8 = 0
         for source in planned {
+            guard let elements = Self.elementCount(rows: source.rows, columns: source.columns),
+                  case let (bytes, overflow) = elements.multipliedReportingOverflow(by: 2),
+                  !overflow else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "\(source.role.rawValue) layer \(source.layer) is "
+                        + "\(source.rows)x\(source.columns), past what a byte count can hold"
+                )
+            }
             checksum &+= Inkling2MetalForward.touch(
-                source.buffer, offset: source.offset,
-                bytes: UInt64(source.rows * source.columns * 2)
+                source.buffer, offset: source.offset, bytes: bytes
             )
         }
 
@@ -344,21 +391,35 @@ nonisolated public final class Inkling2QuantizedProjections {
         var codeBytes: UInt64 = 0
         var scaleBytes: UInt64 = 0
         for entry in planned {
+            guard let elements = Self.elementCount(rows: entry.rows, columns: entry.columns),
+                  let scaleEntries = Self.elementCount(
+                      rows: entry.rows / 32, columns: entry.columns / 32
+                  ),
+                  let paddedCodes = Self.alignedBytes(elements),
+                  let paddedScales = Self.alignedBytes(scaleEntries),
+                  case let (nextCodes, codeOverflow) = codeBytes.addingReportingOverflow(paddedCodes),
+                  case let (nextScales, scaleOverflow) = scaleBytes.addingReportingOverflow(paddedScales),
+                  !codeOverflow, !scaleOverflow else {
+                throw Inkling2ForwardError.unsupported(
+                    "the FP8 store cannot lay out \(entry.role.rawValue) layer \(entry.layer): "
+                        + "\(entry.rows)x\(entry.columns) does not fit"
+                )
+            }
             codeOffsets.append(codeBytes)
-            codeBytes += UInt64(entry.rows * entry.columns)
-            codeBytes = (codeBytes + 15) & ~UInt64(15)
+            codeBytes = nextCodes
             scaleOffsets.append(scaleBytes)
-            scaleBytes += UInt64((entry.rows / 32) * (entry.columns / 32))
-            scaleBytes = (scaleBytes + 15) & ~UInt64(15)
+            scaleBytes = nextScales
         }
-        guard codeBytes < UInt64(device.maxBufferLength), scaleBytes < UInt64(device.maxBufferLength)
-        else {
+        guard codeBytes < UInt64(device.maxBufferLength), scaleBytes < UInt64(device.maxBufferLength),
+              let codeLength = Int(exactly: codeBytes), let scaleLength = Int(exactly: scaleBytes),
+              case let (totalBytes, totalOverflow) = codeBytes.addingReportingOverflow(scaleBytes),
+              !totalOverflow, let storeBytes = Int(exactly: totalBytes) else {
             throw Inkling2ForwardError.unsupported(
                 "the FP8 store wants \(codeBytes) + \(scaleBytes) bytes, past this device's limit"
             )
         }
-        guard let codes = device.makeBuffer(length: Int(codeBytes), options: .storageModeShared),
-              let scales = device.makeBuffer(length: Int(scaleBytes), options: .storageModeShared)
+        guard let codes = device.makeBuffer(length: codeLength, options: .storageModeShared),
+              let scales = device.makeBuffer(length: scaleLength, options: .storageModeShared)
         else {
             throw Inkling2ForwardError.unsupported("could not allocate the FP8 projection store")
         }
@@ -378,10 +439,19 @@ nonisolated public final class Inkling2QuantizedProjections {
             arena?.bind(entry.offset, to: encoder, index: 3)
             arena?.bind(codeOffsets[index], to: encoder, index: 4)
             arena?.bind(scaleOffsets[index], to: encoder, index: 5)
-            arena?.bind(UInt32(entry.rows), to: encoder, index: 6)
-            arena?.bind(UInt32(entry.columns), to: encoder, index: 7)
+            guard let rows = UInt32(exactly: entry.rows),
+                  let columns = UInt32(exactly: entry.columns),
+                  case let (blocks, blocksOverflow) = (entry.rows / 32)
+                    .multipliedReportingOverflow(by: entry.columns / 32),
+                  !blocksOverflow else {
+                throw Inkling2ForwardError.unsupported(
+                    "\(entry.role.rawValue) layer \(entry.layer) is "
+                        + "\(entry.rows)x\(entry.columns), past the kernel's dispatch limits"
+                )
+            }
+            arena?.bind(rows, to: encoder, index: 6)
+            arena?.bind(columns, to: encoder, index: 7)
             encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
-            let blocks = (entry.rows / 32) * (entry.columns / 32)
             encoder.dispatchThreadgroups(
                 MTLSize(width: blocks, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
@@ -402,7 +472,7 @@ nonisolated public final class Inkling2QuantizedProjections {
             )
         }
         return Inkling2QuantizedProjections(
-            codes: codes, scales: scales, bytes: Int(codeBytes + scaleBytes),
+            codes: codes, scales: scales, bytes: storeBytes,
             seconds: CFAbsoluteTimeGetCurrent() - started,
             touchChecksum: checksum, entries: entries
         )

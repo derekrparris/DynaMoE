@@ -608,10 +608,15 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// This case prices that shape at the published geometry and runs the
     /// shipped split-K pair (`inkling_attention_split_f32` +
     /// `inkling_attention_split_combine_f32`) over the same rows, so "split the
-    /// rows" gets a number and a parity check instead of an argument. The
-    /// single-threadgroup kernel is the oracle: it is what the split replaced,
-    /// so a disagreement here is a defect in the split and not a tolerance
-    /// question about the model.
+    /// rows" gets a number and a parity check instead of an argument. Where the
+    /// single-threadgroup kernel is stageable it is the oracle: it is what the
+    /// split replaced, so a disagreement there is a defect in the split and not
+    /// a tolerance question about the model. At 8,192 rows it is NOT stageable
+    /// (`32 + rows` floats exceed the 32 KiB threadgroup ceiling), so the
+    /// reference there is the 128-split arm itself: that one arm's parity check
+    /// is split-against-split and proves only that the decomposition agrees
+    /// with itself, while the lower split counts are still compared against a
+    /// different decomposition.
     ///
     /// No checkpoint is touched. The geometry is the published one (24 query
     /// heads over 8 KV heads, 128-wide heads, 16 relative taps, a 1,024-row
@@ -1061,7 +1066,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // same way, including the wrap. The fixture is written in RING order, so
         // a kernel that read the buffer chronologically would disagree with both
         // -- the point is only that the two agree.
-        let ringRows = 40, ringSlots = 64, ringSlot = 13
+        let ringRows = 40, ringSlots = 64, ringSlot = 40
+        XCTAssertGreaterThan(ringSlot + ringRows, ringSlots, "the ring arm must wrap")
         let ringKeys = try buffer(device, values(ringSlots * kvWidth, seed: 71))
         let ringVals = try buffer(device, values(ringSlots * kvWidth, seed: 72))
         let perHeadRing = try attention(
@@ -6067,8 +6073,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let kvWidth = kvHeads * headDim
         let window = 5, dRel = 3, extent = 6
 
-        // Ten appends over a five-row window: the head advances, so the slot a
-        // kept row lives in disagrees with its chronological index.
+        // Append until the four-row pass ends on slot 0: the head has advanced
+        // far enough that the pass crosses the ring's end, so every wrap check
+        // in the slot chain decides a row.
         let state = Inkling2VisitState(
             isFullAttention: false, window: window,
             stateWidths: [kvWidth, kvWidth, 64, 64],
@@ -6077,11 +6084,12 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         state.attachInt8RingFactory { capacity, width, heads in
             Inkling2INT8Ring.host(capacity: capacity, width: width, heads: heads)
         }
-        let rowsGiven = 10
-        for index in 0..<rowsGiven {
-            let key = values(kvWidth, seed: 200 + index)
-            let value = values(kvWidth, seed: 300 + index).map { $0 * 6 }
+        var given = 0
+        while state.ringSlots == 0 || state.ringSlot + 3 < state.ringSlots {
+            let key = values(kvWidth, seed: 200 + given)
+            let value = values(kvWidth, seed: 300 + given).map { $0 * 6 }
             _ = try state.append(key: key, value: value)
+            given += 1
         }
         let ring = try XCTUnwrap(state.int8Ring)
         XCTAssertGreaterThanOrEqual(ring.capacity, window)
@@ -6090,6 +6098,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // what `ringSlot`/`ringSlots` report.
         let ringSlot = state.ringSlot
         let ringSlots = state.ringSlots
+        XCTAssertEqual(ringSlot + 3, ringSlots, "slot3 must be the wrapped slot")
 
         let query = values(heads * headDim, seed: 71)
         let relative = values(heads * dRel, seed: 92)
@@ -20127,24 +20136,90 @@ final class Inkling2SequenceMirrorWidthTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal GPU device")
         }
-        let mirrors = try Inkling2DeviceSequenceMirrors(
+        guard let library = device.makeDefaultLibrary() else {
+            throw XCTSkip("no default library")
+        }
+        guard let queue = device.makeCommandQueue() else {
+            throw XCTSkip("no compute queue")
+        }
+        let plan = try config.makeVisitPlan()
+        let position = try Inkling2DevicePositionState(
             device: device, config: config, visitCount: config.executedVisitCount
+        )
+        // `uploadHistories` is the executor's copy into the mirror, so the
+        // executor is half the object under test.
+        let catalog = Inkling2WeightCatalog(mainFile: [], layerCount: config.numHiddenLayers)
+        let host = try Inkling2CPUForward(
+            config: config,
+            weights: Inkling2SnapshotWeights(config: config, catalog: catalog, shardBuffers: [:])
+        )
+        let metal = try Inkling2MetalForward(
+            device: device, library: library, queue: queue,
+            weights: Inkling2DeviceWeights(config: config, catalog: catalog, shardBuffers: [:]),
+            host: host
         )
         // The allocation is the widest row, which is legal only because nothing
         // STRIDES at it; every reader and writer takes the visit's own width.
-        XCTAssertEqual(mirrors.historyWidths[0], max(fullWidth, slidingWidth))
-        let plan = try config.makeVisitPlan()
+        XCTAssertEqual(position.historyWidths[0], max(fullWidth, slidingWidth))
         XCTAssertEqual(plan.count, config.executedVisitCount)
         for (visit, step) in plan.enumerated() {
             let expected = config.kvWidth(forLayer: step.physicalLayer)
             XCTAssertEqual(
-                mirrors.historyWidth(visit: visit, index: 0), expected,
+                position.historyWidth(visit: visit, index: 0), expected,
                 "visit \(visit) is layer \(step.physicalLayer) "
                     + "(\(config.isLocalLayer(step.physicalLayer) ? "sliding" : "full"))"
             )
-            XCTAssertEqual(mirrors.historyWidth(visit: visit, index: 1), expected)
-            XCTAssertEqual(mirrors.historyWidth(visit: visit, index: 2), config.hiddenSize)
-            XCTAssertEqual(mirrors.historyWidth(visit: visit, index: 3), config.hiddenSize)
+            XCTAssertEqual(position.historyWidth(visit: visit, index: 1), expected)
+            XCTAssertEqual(position.historyWidth(visit: visit, index: 2), config.hiddenSize)
+            XCTAssertEqual(position.historyWidth(visit: visit, index: 3), config.hiddenSize)
+        }
+
+        // Both directions on one visit of each geometry: the upload must take
+        // the visit's width, not the allocation's, and the read-back must
+        // return rows of that width.
+        let fullVisit = try XCTUnwrap(plan.firstIndex { $0.isFullAttention })
+        let slidingVisit = try XCTUnwrap(plan.firstIndex { !$0.isFullAttention })
+        for visit in [fullVisit, slidingVisit] {
+            let step = plan[visit]
+            let width = config.kvWidth(forLayer: step.physicalLayer)
+            let widths = [width, width, config.hiddenSize, config.hiddenSize]
+            let source = Inkling2VisitState(
+                isFullAttention: step.isFullAttention, window: config.slidingWindowSize,
+                stateWidths: widths, historyDepth: position.historyDepth
+            )
+            for index in widths.indices {
+                for row in 0..<position.historyDepth {
+                    source.pushConvolution(
+                        index,
+                        value: (0..<widths[index]).map { Float($0 &+ row &* 101 &+ index &* 7) }
+                    )
+                }
+            }
+            try metal.uploadHistories(visit: visit, state: source, mirror: position)
+            for index in widths.indices {
+                let stride = position.historyWidth(visit: visit, index: index)
+                XCTAssertEqual(stride, widths[index], "visit \(visit) history \(index) stride")
+                let pointer = position.historyMirrors[visit][index].contents()
+                    .bindMemory(to: Float.self, capacity: position.historyDepth * stride)
+                for row in 0..<position.historyDepth {
+                    XCTAssertEqual(
+                        Array(UnsafeBufferPointer(start: pointer + row * stride, count: stride)),
+                        source.history(index)[row],
+                        "visit \(visit) history \(index) row \(row)"
+                    )
+                }
+            }
+            let writtenBack = Inkling2VisitState(
+                isFullAttention: step.isFullAttention, window: config.slidingWindowSize,
+                stateWidths: widths, historyDepth: position.historyDepth
+            )
+            position.syncHistoryToHost(visit: visit, state: writtenBack)
+            for index in widths.indices {
+                XCTAssertEqual(
+                    writtenBack.history(index), source.history(index),
+                    "visit \(visit) history \(index) after the write-back"
+                )
+            }
         }
     }
 }

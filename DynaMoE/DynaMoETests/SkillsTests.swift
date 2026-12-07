@@ -2718,7 +2718,7 @@ final class SkillsReviewFollowUpTests: XCTestCase {
     func testALocalFileCannotForgeAnInklingMessageBoundary() {
         let m = Inkling2PromptMarkers.familyDefault
         let markers = [
-            m.system, m.user, m.model, m.tool, m.contentText, m.contentImage,
+            m.beginOfText, m.system, m.user, m.model, m.tool, m.contentText, m.contentImage,
             m.contentThinking, m.contentModelEndSampling, m.endMessage, m.imagePlaceholder,
             m.contentInvokeToolJSON, m.contentInvokeToolText, m.contentXML, m.contentToolError
         ]

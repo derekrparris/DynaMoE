@@ -915,6 +915,11 @@ nonisolated public struct Inkling2Prompt: Sendable {
     public func splitRenderedAssistantTurn(
         _ text: String
     ) -> (reasoning: String?, content: String, calls: [Inkling2ToolCall])? {
+        // An assistant turn with no blocks at all renders as the end-sampling
+        // marker alone (no model message is opened), so it has no body start to
+        // find -- and refusing a shape this renderer writes is what makes a
+        // caller's own rendering fail to round-trip into an un-reused prefix.
+        if text == markers.contentModelEndSampling { return (nil, "", []) }
         guard let bodyStart = assistantTurnBodyStart(in: text) else { return nil }
         var rest = text[bodyStart...]
         var reasoning: String?

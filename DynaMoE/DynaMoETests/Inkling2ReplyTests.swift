@@ -293,6 +293,23 @@ final class Inkling2ReplyTests: XCTestCase {
         }
     }
 
+    /// The degenerate assistant turn -- no reasoning, no text, no calls --
+    /// renders as the end-sampling marker alone, with no model message opened.
+    /// The history rebuild must reduce it back: refusing a shape this renderer
+    /// writes is a prefix that quietly stops matching.
+    func testAnEmptyAssistantTurnRoundTripsThroughBothReducers() throws {
+        let prompt = Inkling2Prompt(markers: markers)
+        let rendered = try prompt.render(turn: .assistant(reasoning: nil, content: nil))
+        XCTAssertEqual(rendered, markers.contentModelEndSampling)
+        let parts = Inkling2Reply.split(rendered, markers: markers)
+        XCTAssertTrue(parts.recognized)
+        XCTAssertEqual(parts.content, "")
+        let reduced = try XCTUnwrap(prompt.splitRenderedAssistantTurn(rendered))
+        XCTAssertNil(reduced.reasoning)
+        XCTAssertEqual(reduced.content, "")
+        XCTAssertTrue(reduced.calls.isEmpty)
+    }
+
     /// Prose BEFORE a role marker stays unrecognized on purpose: the reduction
     /// is append-only, so dropping text an earlier frame already sent would make
     /// `safeStreamDelta` see a snapshot that no longer extends what went out and

@@ -300,11 +300,26 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
     // MARK: Derived counts
 
     /// Visits executed per token: 24 physical layers + 2 extra passes of 12 core layers.
+    ///
+    /// SATURATES rather than trapping: both terms come from a downloaded config,
+    /// and `validate` refuses a schedule whose visit total does not fit a number
+    /// by name. The subtraction is written as a comparison first because
+    /// `Int.min - 1` is the trap this exists to avoid.
     public var executedVisitCount: Int {
-        numHiddenLayers + max(0, numPasses - 1) * coreLayerCount
+        let extraPasses = numPasses > 0 ? numPasses - 1 : 0
+        let (looped, loopedOverflow) = coreLayerCount.multipliedReportingOverflow(by: extraPasses)
+        guard !loopedOverflow else { return Int.max }
+        let (visits, sumOverflow) = numHiddenLayers.addingReportingOverflow(looped)
+        return sumOverflow ? Int.max : visits
     }
 
-    public var coreLayerCount: Int { max(0, loopCoreEnd - loopCoreStart) }
+    /// The core's span, saturating for the same reason: `validate` range-checks
+    /// the bounds, but a caller holding an unvalidated config must not trap.
+    public var coreLayerCount: Int {
+        let (span, overflow) = loopCoreEnd.subtractingReportingOverflow(loopCoreStart)
+        guard !overflow else { return Int.max }
+        return max(0, span)
+    }
 
     /// Every visit's plan, in execution order. Throws when the loop bounds are
     /// not on block boundaries, because a loop that starts mid-block would
@@ -688,6 +703,33 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 "n_layers_per_attn_res_block", "must be at least 1"
             )
         }
+        // The loop's bounds are range-checked BEFORE anything derives from them:
+        // `executedVisitCount` multiplies the core's span by the pass count, and
+        // a bound at Int.min or Int.max trapped there before this check ran.
+        guard numPasses >= 1, loopCoreStart > 0, loopCoreEnd > loopCoreStart, loopCoreEnd <= numHiddenLayers else {
+            throw Inkling2ConfigError.invalidField(
+                "loop_config",
+                "core_start \(loopCoreStart) < core_end \(loopCoreEnd) <= \(numHiddenLayers) with num_passes >= 1"
+            )
+        }
+        // The range check bounds the span but not its repetition, so the visit
+        // total is computed with checked arithmetic and refused by name.
+        let (loopedVisits, loopedOverflow) = (loopCoreEnd - loopCoreStart)
+            .multipliedReportingOverflow(by: numPasses - 1)
+        let (visitTotal, visitOverflow) = numHiddenLayers.addingReportingOverflow(loopedVisits)
+        guard !loopedOverflow, !visitOverflow else {
+            throw Inkling2ConfigError.invalidField(
+                "loop_config",
+                "\(loopCoreStart)...\(loopCoreEnd) x \(numPasses) passes over \(numHiddenLayers) layers "
+                    + "execute more visits than a number can represent"
+            )
+        }
+        // The convolution state is a fixed term that multiplies the visit count
+        // by the kernel depth, so the depth is priced below too; a kernel shorter
+        // than two taps is not a convolution at all.
+        guard convKernelSize >= 2 else {
+            throw Inkling2ConfigError.invalidField("conv_kernel_size", "must be at least 2")
+        }
         // The context the plan prices and the cache is provisioned for, so it has
         // to be a STATED number, and one a plan can represent. A config declaring
         // neither spelling decodes to 0, and `affordableContextLength` clamps that
@@ -704,8 +746,9 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         // inside `Inkling2MemoryPlan.make` rather than refusing. The bound is the
         // arithmetic: with the widest storage the plan prices (4 bytes an element)
         // and eight times headroom for the terms that are linear in the same
-        // number (staging, rings, one chunk's messages) and for the fixed terms
-        // added to them, a context that passes here cannot overflow that sum.
+        // number (staging, rings, one chunk's messages), for the fixed terms
+        // added to them, and for the convolution depth each visit multiplies
+        // them by, a context that passes here cannot overflow that sum.
         //
         // Every factor is CHECKED, and both attention geometries are in it: the
         // head counts are only range-checked below, so `2 * kvHeads * headDim`
@@ -726,14 +769,16 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             record([
                 2, max(1, swaNumKeyValueHeads), max(1, swaHeadDim), MemoryLayout<Float>.stride
             ]).flatMap { sliding in
-                record([max(1, hiddenSize), 8]).map { hidden in max(full, sliding, hidden) }
+                record([max(1, hiddenSize), 8, convKernelSize - 1]).map { hidden in
+                    max(full, sliding, hidden)
+                }
             }
         }
         guard let widestRecord,
               case let (perVisit, perVisitOverflow) = maxPositionEmbeddings
                 .multipliedReportingOverflow(by: widestRecord),
               case let (growing, growingOverflow) = perVisit
-                .multipliedReportingOverflow(by: max(1, executedVisitCount)),
+                .multipliedReportingOverflow(by: max(1, visitTotal)),
               !perVisitOverflow, !growingOverflow, growing <= Int.max / 8 else {
             throw Inkling2ConfigError.invalidField(
                 "max_position_embeddings",
@@ -783,9 +828,6 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             // Every layer keeps a bounded ring or a growing cache, and a zero
             // window would make a local layer attend over nothing at all.
             throw Inkling2ConfigError.invalidField("sliding_window_size", "must be positive")
-        }
-        guard convKernelSize >= 2 else {
-            throw Inkling2ConfigError.invalidField("conv_kernel_size", "must be at least 2")
         }
         guard !qBias, !oBias else {
             throw Inkling2ConfigError.invalidField(
@@ -881,12 +923,6 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 "true: this is the variable-loop research checkpoint, not the fixed-loop one this runtime implements"
             )
         }
-        guard numPasses >= 1, loopCoreStart > 0, loopCoreEnd > loopCoreStart, loopCoreEnd <= numHiddenLayers else {
-            throw Inkling2ConfigError.invalidField(
-                "loop_config",
-                "core_start \(loopCoreStart) < core_end \(loopCoreEnd) <= \(numHiddenLayers) with num_passes >= 1"
-            )
-        }
         // Against the UNPADDED width: the sampler only ever sees
         // `unpaddedVocabSize` logits, so an EOS in the padding band is accepted
         // here and can never be produced -- the turn then runs to its length cap.
@@ -896,10 +932,22 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 "\(eosTokenID) is outside the vocabulary the sampler reads (0..<\(unpaddedVocabSize))"
             )
         }
-        if let vision, vision.textHiddenSize != hiddenSize {
-            throw Inkling2ConfigError.inconsistentLayout(
-                "vision_config.text_hidden_size \(vision.textHiddenSize) != text hidden_size \(hiddenSize)"
-            )
+        if let vision {
+            guard vision.textHiddenSize == hiddenSize else {
+                throw Inkling2ConfigError.inconsistentLayout(
+                    "vision_config.text_hidden_size \(vision.textHiddenSize) != text hidden_size \(hiddenSize)"
+                )
+            }
+            // The aligner's two projections are `projection_hidden_dim` wide,
+            // and the field defaults to 0: a zero-width aligner produces
+            // all-zero output rather than failing, so a tower that declares one
+            // is refused by name.
+            guard vision.projectionHiddenDim > 0 else {
+                throw Inkling2ConfigError.invalidField(
+                    "vision_config.projection_hidden_dim",
+                    "\(vision.projectionHiddenDim) is not a width; the aligner would produce all-zero output"
+                )
+            }
         }
     }
 
@@ -985,14 +1033,21 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
     public var posembGridSize: Int
     public var layerNormEps: Float
 
-    /// The image processor's fixed cell, in source pixels.
+    /// The image processor's fixed cell, in source pixels. The tower's own cell
+    /// is `towerCellSize`; `decode` refuses a checkpoint where the two differ,
+    /// because the prompt prices a picture with this one.
     public static let cellSize = 40
 
+    /// The cell side this checkpoint's tower geometry implies:
+    /// `adapterMergeSize` native patches of `nativePatchSize` pixels.
+    public var towerCellSize: Int { max(1, adapterMergeSize) * max(1, nativePatchSize) }
+
     /// Language positions one `width x height` picture occupies:
-    /// `ceil(height / 40) * ceil(width / 40)`.
+    /// `ceil(height / towerCellSize) * ceil(width / towerCellSize)`.
     public func languagePositions(width: Int, height: Int) -> Int {
-        let rows = (height + Self.cellSize - 1) / Self.cellSize
-        let columns = (width + Self.cellSize - 1) / Self.cellSize
+        let cell = towerCellSize
+        let rows = (height + cell - 1) / cell
+        let columns = (width + cell - 1) / cell
         return max(1, rows) * max(1, columns)
     }
 
@@ -1077,6 +1132,24 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
         guard spec.posembGridSize > 0 else {
             throw Inkling2ConfigError.invalidField(
                 "vision_config.posemb_grid_size", "\(spec.posembGridSize) must be positive"
+            )
+        }
+        // The prompt prices a picture in `cellSize`-pixel cells (the image
+        // processor's fixed side) while the tower cuts each cell into
+        // `towerCellSize`-pixel ones. A checkpoint where they differ would be
+        // priced against a grid it cannot be encoded at, so it is refused here
+        // rather than after the tower has run.
+        guard spec.nativePatchSize >= 1, spec.adapterMergeSize >= 1 else {
+            throw Inkling2ConfigError.invalidField(
+                "vision_config.native_patch_size/adapter_merge_size",
+                "\(spec.nativePatchSize) x \(spec.adapterMergeSize); both must be at least 1"
+            )
+        }
+        guard spec.towerCellSize == Self.cellSize else {
+            throw Inkling2ConfigError.invalidField(
+                "vision_config.native_patch_size/adapter_merge_size",
+                "\(spec.nativePatchSize) x \(spec.adapterMergeSize) = \(spec.towerCellSize) pixels "
+                    + "per cell, not the image processor's \(Self.cellSize)"
             )
         }
         return spec

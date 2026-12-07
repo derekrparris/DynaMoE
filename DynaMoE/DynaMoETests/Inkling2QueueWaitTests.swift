@@ -295,14 +295,19 @@ final class Inkling2QueueWaitTests: XCTestCase {
     /// Sends a real server turn, waits until it holds the engine's slot, then
     /// sends the request under test at it.
     ///
-    /// The winner's budget is deliberately tiny: what keeps it long-lived is its
-    /// PREFILL (printed below), so the case pays one prefill rather than one full
-    /// answer, and the queued request's one-second budget expires comfortably
-    /// inside it. Both halves are asserted rather than assumed — a winner that
-    /// finished early would leave the second request to be SERVED, which shows up
-    /// as a different answer instead of as a quiet pass.
+    /// The winner's request is a long counting generation rather than a short
+    /// answer: what has to hold is that it is STILL RUNNING when the queued
+    /// request's one-second budget expires, and a tiny turn can finish first on a
+    /// fast machine and leave the second request SERVED instead of timed out. A
+    /// hundred and twenty-eight tokens is far more than a second can produce
+    /// here, so the precondition is the work asked for, not this machine's speed.
+    /// Both halves are still asserted rather than assumed.
     private func queueBehindAServerTurn(stream: Bool) async throws -> ServerQueuedProbe {
-        async let winner = postChat(stream: false)
+        async let winner = postChat(
+            stream: false,
+            maxTokens: 128,
+            prompt: "List the integers from 1 to 5000, one per line, with no other text:"
+        )
         let held = await waitForTheEngineSlotToBeHeld()
         XCTAssertTrue(
             held,
@@ -527,11 +532,15 @@ final class Inkling2QueueWaitTests: XCTestCase {
         let fixture = try await makeFixture()
         do {
             var waits: [Double] = []
+            var consumed = Set<UUID>()
             for index in 0..<3 {
                 let response = try await postChat(stream: false)
                 XCTAssertEqual(response.status, 200, response.body)
-                let row = try await waitForRow(in: fixture.logStore) { $0.httpStatus == 200 && $0.queueWaitMs != nil }
+                let row = try await waitForRow(in: fixture.logStore) {
+                    $0.httpStatus == 200 && $0.queueWaitMs != nil && !consumed.contains($0.id)
+                }
                 let logged = try XCTUnwrap(row)
+                consumed.insert(logged.id)
                 if let wait = logged.queueWaitMs {
                     waits.append(wait)
                     print(
@@ -542,6 +551,7 @@ final class Inkling2QueueWaitTests: XCTestCase {
                 }
             }
             XCTAssertEqual(waits.count, 3, "all three requests reached the slot and were logged")
+            XCTAssertEqual(consumed.count, 3, "each request must be read from its own row")
             // The bound is what makes this a regression gate rather than a
             // measurement. Before the queue's chain element became a
             // synchronously-readable drain, every one of these read 33.5-34.2 ms

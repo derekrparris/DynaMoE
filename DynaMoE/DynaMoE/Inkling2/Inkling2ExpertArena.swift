@@ -1189,8 +1189,9 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
 
     /// The slot to fill for (layer, expert): an empty one, a scratch one when
     /// the admission rule refuses the residency, or the least recently used one
-    /// (counted as an eviction). The caller fills it and then calls `didFill`
-    /// only when the second element says the slot keeps the expert.
+    /// (counted as an eviction). The caller fills it and then calls `didFill`;
+    /// `isScratch(slot:)` is the bypass signal -- a scratch slot keeps no
+    /// expert, so `didFill` must be told `kept: false` for it.
     public func slotForFill(layer: Int, expert: Int) -> Int {
         take(layer: layer, expert: expert).slot
     }

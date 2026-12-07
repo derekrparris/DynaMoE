@@ -46,8 +46,11 @@ import Foundation
 /// quantization.
 ///
 /// The stored rows are exposed through the same `keys`/`values` accessors, so
-/// every reader -- attention, the profile dump, the device staging copy -- sees
-/// dequantized FP32 and none of them needs to know which storage is in use.
+/// every DEQUANTIZING reader -- attention, the profile dump -- sees FP32 and
+/// none of them needs to know which storage is in use. The device staging copy
+/// is the exception: it reads the compact form through
+/// `quantizedKey(_:)`/`quantizedValue(_:)` and hands the stored bytes and
+/// scales to the kernel.
 nonisolated public enum Inkling2KVStorage: String, Sendable, Equatable {
     case float32
     case int8
@@ -400,7 +403,7 @@ nonisolated public final class Inkling2VisitState {
     public var ringSlots: Int { ringCapacity }
     /// Rows the ring has room for. Reserved, not compacted: a windowed visit
     /// ends up at its window, a full visit grows as its positions arrive.
-    /// `residentBytes` reports the rows HELD, which is what a KV budget prices.
+    /// `residentBytes` reports the rows HELD, not this reserve.
     private var ringCapacity: Int { fp32Ring?.capacity ?? int8Ring?.capacity ?? 0 }
 
     /// Grows the ring so a batch of appends cannot have to grow it in the
@@ -508,12 +511,13 @@ nonisolated public final class Inkling2VisitState {
         return (stored, scales)
     }
 
-    /// Bytes the rows this cache HOLDS occupy, which is the number an INT8
-    /// setting exists to move: the stored rows plus their FP16 scales.
+    /// Bytes the rows this cache HOLDS occupy: the stored rows plus their FP16
+    /// scales in `int8`, which is what the tests' byte model compares against.
     ///
     /// Held rows, not reserved: the flat ring reserves up to twice the rows it
-    /// holds while a full-attention visit is growing, but a KV budget prices the
-    /// positions it can answer for, not the allocator's slack.
+    /// holds while a full-attention visit is growing. No production budget
+    /// reads this -- `Inkling2MemoryPlan` prices each visit's cap and ring
+    /// reserve -- so it is a measurement, not a term in that plan.
     public var residentBytes: Int {
         if storage == .float32 {
             return ringCount * ringWidth * 2 * MemoryLayout<Float>.stride
@@ -569,11 +573,22 @@ nonisolated public final class Inkling2VisitState {
         return committedPositions >= maxRows
     }
 
+    /// Refuses a row the visit's cap has no room for: at `maxRows` a write
+    /// would either alias the ring's oldest slot or exceed the KV budget.
+    private func checkAppendCapacity() throws {
+        if let maxRows, ringCount >= maxRows {
+            throw Inkling2ForwardError.unsupported(
+                "cannot append a row to a KV ring capped at \(maxRows)"
+            )
+        }
+    }
+
     /// Appends one position's K/V and returns the absolute range of rows the
     /// position may attend over.
     ///
-    /// Throws only when a ring has to GROW and its factory refuses the new
-    /// allocation: a silently short ring would be a cache that lost a position.
+    /// Throws when a ring has to GROW and its factory refuses the new
+    /// allocation -- a silently short ring would be a cache that lost a
+    /// position -- or when the visit already holds its `maxRows` cap.
     public func append(key: [Float], value: [Float]) throws -> Range<Int> {
         switch storage {
         case .float32:
@@ -583,6 +598,7 @@ nonisolated public final class Inkling2VisitState {
                 // count would advance while nothing became addressable.
                 return windowStart..<(windowStart + rowCount)
             }
+            try checkAppendCapacity()
             try ensureRingCapacity(ringCount + 1)
             writeRingRow(key, into: fp32Ring?.keys, at: ringCount)
             writeRingRow(value, into: fp32Ring?.values, at: ringCount)
@@ -600,6 +616,7 @@ nonisolated public final class Inkling2VisitState {
             guard ringWidth > 0 else {
                 return windowStart..<(windowStart + rowCount)
             }
+            try checkAppendCapacity()
             try ensureRingCapacity(ringCount + 1)
             writeInt8RingRow(
                 key, into: int8Ring?.keys, scales: int8Ring?.keyScales, at: ringCount
@@ -627,12 +644,13 @@ nonisolated public final class Inkling2VisitState {
     /// Nil when the rows are not in memory a device can write: a host ring, a
     /// zero-width row. The caller then takes `append`, which is the copy path.
     ///
-    /// Throws only when a growth's factory refuses the allocation, exactly as
-    /// `append` does.
+    /// Throws when a growth's factory refuses the allocation, exactly as
+    /// `append` does, or when the visit already holds its `maxRows` cap.
     public func reserveRingAppend(width: Int) throws -> Inkling2RingReservation? {
         guard width > 0 else { return nil }
         let hadRing = ringCapacity > 0
         if width != ringWidth { try resizeRing(toWidth: width) }
+        try checkAppendCapacity()
         try ensureRingCapacity(ringCount + 1)
         let owner: AnyObject?
         switch storage {
@@ -691,7 +709,10 @@ nonisolated public final class Inkling2VisitState {
     /// `kvHeads * headDim` -- and the division is of the WIDTH, not of a padded
     /// stride: the device kernel takes a `simd_max` over one head's `headDim`
     /// values, so a host scale that covered a different span would be a
-    /// different contract with the same name.
+    /// different contract with the same name. The INT8 readers derive the span
+    /// from the RING's head count; this accessor is the host's view of the same
+    /// rule, and the device-kernel tests rebuild a row's per-head maxima with
+    /// it.
     public var headWidth: Int {
         let width = rowWidth
         guard width > 0 else { return 1 }
@@ -1068,11 +1089,11 @@ nonisolated public final class Inkling2VisitState {
         guard width > 0 else { return }
         let held = rows ?? ringCount
         let target = capacity ?? max(held, 16)
-        // A ring is never re-laid out smaller than what it holds: `append` and
-        // `reserveRingAppend` do not check the cap themselves, so a caller that
-        // appended past `maxRows` would have the copy below write past the new
-        // allocation. Refusing keeps that a named error instead of a heap
-        // overflow.
+        // A ring is never re-laid out smaller than what it holds: the copy
+        // below writes `held` rows into `target`, so a caller that asked for
+        // less would write past the new allocation. The append paths refuse a
+        // row past `maxRows` before they grow; this guard is the last line for
+        // an explicit-capacity caller such as `reserveRing`.
         guard held <= target else {
             throw Inkling2ForwardError.unsupported(
                 "cannot re-lay out a KV ring holding \(held) rows into \(target)"

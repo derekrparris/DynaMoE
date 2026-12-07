@@ -134,6 +134,11 @@ func inkling2SnapshotRelativePath() -> String? {
 /// Resolving it here rather than refusing it is also the only form that is
 /// portable: a dump regenerated on one machine and carried to another differs in
 /// its prefix and in nothing that decides identity.
+///
+/// A name that differs is then judged by CONTENT: the hub keeps two revisions of
+/// this model side by side and every file the port reads is the same blob in
+/// both, so `Inkling2CheckpointIdentity` decides whether the dump describes this
+/// machine's checkpoint -- the directory name is a revision label, not identity.
 func inkling2RequireReferenceSnapshot(_ object: [String: Any]) throws {
     guard let provenance = object["provenance"] as? [String: Any],
           let raw = provenance["snapshot"] as? String, !raw.isEmpty else {
@@ -143,14 +148,46 @@ func inkling2RequireReferenceSnapshot(_ object: [String: Any]) throws {
         )
     }
     let recorded = (raw as NSString).lastPathComponent
-    let expected = try inkling2SnapshotDirectory().lastPathComponent
-    guard recorded == expected else {
-        throw XCTSkip(
-            "the reference dump was recorded against snapshot \(recorded) and this machine "
-                + "holds \(expected); regenerate it (Tools/inkling2_logits_ref.py) against the "
-                + "checkpoint it is compared with"
-        )
+    let directory = try inkling2SnapshotDirectory()
+    let expected = directory.lastPathComponent
+    if recorded != expected {
+        let recordedDirectory = directory.deletingLastPathComponent()
+            .appendingPathComponent(recorded)
+        let sameCheckpoint: Bool
+        if FileManager.default.fileExists(atPath: recordedDirectory.path),
+           let recordedIdentity = try? inkling2CheckpointIdentity(at: recordedDirectory),
+           let expectedIdentity = try? inkling2CheckpointIdentity(at: directory) {
+            sameCheckpoint = recordedIdentity == expectedIdentity
+        } else {
+            sameCheckpoint = false
+        }
+        guard sameCheckpoint else {
+            throw XCTSkip(
+                "the reference dump was recorded against snapshot \(recorded) and this machine "
+                    + "holds \(expected), which is not the same checkpoint; regenerate it "
+                    + "(Tools/inkling2_logits_ref.py) against the checkpoint it is compared with"
+            )
+        }
     }
+}
+
+/// The content identity of the checkpoint in `directory`, the same value
+/// `CompletionEngine` admits a checkpoint by. The engine is opened only for the
+/// shard headers: the identity reads no weights, so it costs a mmap and the
+/// small recorded files.
+func inkling2CheckpointIdentity(at directory: URL) throws -> Inkling2CheckpointIdentity {
+    let engine = try DynaMoeEngine(filePath: directory.path)
+    let summary = try engine.getSummary()
+    let config = try Inkling2Config.decode(
+        contentsOf: directory.appendingPathComponent("config.json")
+    )
+    let catalog = Inkling2WeightCatalog(
+        mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+        layerCount: config.numHiddenLayers
+    )
+    return try Inkling2CheckpointIdentity.compute(
+        snapshot: directory, config: config, catalog: catalog
+    )
 }
 
 /// Where the published checkpoint lives on this machine, or a skip.

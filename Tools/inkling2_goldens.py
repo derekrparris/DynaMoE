@@ -857,6 +857,8 @@ def run_reference(argv):
     parser.add_argument("--ids", default=None,
                         help="literal token ids, comma separated: skips tokenizing")
     parser.add_argument("--effort", type=float, default=0.0)
+    parser.add_argument("--width", type=int, default=None,
+                        help="logit width to trim to when the config declares no vocabulary size")
     parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32",
                         help="float32 is the yardstick; bfloat16 reproduces the shipped dtype")
     parser.add_argument("--out", default=OUT_PATH)
@@ -920,10 +922,19 @@ def run_reference(argv):
     # fails the gate's FIRST assertion with a number that reads like a
     # conformance problem. Slice 84 found this; see `inkling2_logits_ref.py`.
     logit_width = (
-        int(_configured(config, "unpadded_vocab_size", 0))
+        args.width
+        or int(_configured(config, "unpadded_vocab_size", 0))
         or int(_configured(config, "vocab_size", 0))
         or 0
     )
+    if not logit_width:
+        # Falling back to `len(logits)` compared the row with itself: the check
+        # passed on exactly the padded row it exists to reject, and the gate
+        # then failed on its first assertion with nothing saying why.
+        raise SystemExit(
+            "the config declares neither `unpadded_vocab_size` nor `vocab_size`, so the "
+            "logit width is unknown. Pass --width and say which width the port emits."
+        )
     passes = _loop_field(config, ("num_passes", "loop_num_passes"), 1)
     core_start = _loop_field(config, ("core_start", "loop_layer_index_start"), 0)
     core_end = _loop_field(config, ("core_end", "loop_layer_index_end"), layer_count)
@@ -996,7 +1007,7 @@ def run_reference(argv):
     problems = contract_problems(
         payload,
         bias_payload=bias_payload,
-        vocabulary=logit_width or len(logits),
+        vocabulary=logit_width,
         visits=expected_visits,
         expected_layers=layer_count,
         core_layers=core_layers,

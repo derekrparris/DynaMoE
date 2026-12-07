@@ -5868,10 +5868,11 @@ final class Inkling2HostForwardTests: XCTestCase {
             let walkSeconds = CFAbsoluteTimeGetCurrent() - walkStart
             // The block path is wired for what it enables, not for a win it has
             // not paid out yet: the driver still does one position's work at a
-            // time, so this asserts it has not REGRESSED, with room for the
-            // process's own spread rather than a tight ratio.
+            // time. The two durations are printed for comparison but not
+            // bounded: two sequential wall-clock runs cannot support a ratio,
+            // and a bound loose enough not to flake would not catch a
+            // regression either.
             print(String(format: "🔎 [inkling2 real] turn: block %.2f s, walk %.2f s", blockSeconds, walkSeconds))
-            XCTAssertLessThanOrEqual(blockSeconds, walkSeconds * 1.10, "the block prefill is much slower than the walk")
             XCTAssertEqual(
                 blockTurn.generatedTokenIds, walkTurn.generatedTokenIds,
                 "the block prefill must answer what the walk answers"
@@ -6293,8 +6294,9 @@ final class Inkling2HostForwardTests: XCTestCase {
         // `continue` on a visit the dump does not name is how this loop could
         // compare NOTHING and still pass -- the block below counts its
         // comparisons for exactly that reason, and so does this one now.
-        XCTAssertGreaterThan(
-            comparedVisits, 0, "no visit's output was comparable to the dump"
+        XCTAssertEqual(
+            comparedVisits, referenceVisits.count,
+            "every visit in the dump must be compared, not just some of them"
         )
 
         // The relative-position bias, head by head-0 row, against the
@@ -6376,7 +6378,10 @@ final class Inkling2HostForwardTests: XCTestCase {
                 checked += 1
             }
             print("🔎 [inkling2 real] relative bias: \(checked) visit(s), worst \(worst) relative")
-            XCTAssertGreaterThan(checked, 0, "no visit's bias was comparable")
+            XCTAssertEqual(
+                checked, referenceBiasByVisit.count,
+                "every visit with a bias in the dump must be compared"
+            )
         }
 
         // The cross-pass messages, which is what the `middleCycle` gate is
@@ -6798,6 +6803,30 @@ final class Inkling2TurnTests: XCTestCase {
         XCTAssertTrue(cancelled.cancelled)
         XCTAssertEqual(cancelled.storedPromptTokens, 6)
         XCTAssertEqual(forward.forwarded, Array(prompt.prefix(6)))
+
+        // The resume the name promises: the six committed positions are the
+        // prefix, and the turn answers what a full prefill answers.
+        forward.prefixAnswer = cancelled.storedPromptTokens
+        let resumed = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: prompt,
+            prefixTokens: cancelled.storedPromptTokens,
+            settings: settings(maxTokens: 3),
+            sample: greedy, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertEqual(resumed.prefixTokensReused, 6, "the cancelled chunks are exactly what the resume may skip")
+        XCTAssertEqual(
+            Array(forward.forwarded.dropLast(resumed.forwardedGeneratedTokens)), prompt,
+            "the resumed turn forwards only the position the cancel left out"
+        )
+        let fresh = try Inkling2TurnRunner.run(
+            forward: ScriptedInklingForward(logits: [logits]), promptTokenIds: prompt,
+            settings: settings(maxTokens: 3),
+            sample: greedy, decode: { $0.map(String.init).joined() }
+        )
+        XCTAssertEqual(
+            resumed.generatedTokenIds, fresh.generatedTokenIds,
+            "a turn resumed from a cancel must answer what a full prefill answers"
+        )
     }
 
     /// A supplied row is forwarded where the prompt says, in prompt order, and
@@ -6879,6 +6908,31 @@ final class Inkling2TurnTests: XCTestCase {
         XCTAssertEqual(output.matchedStopSequence, "STOP")
         XCTAssertEqual(output.text, "hello", "the sequence is not part of the answer")
         XCTAssertEqual(frames, ["hello"], "no frame carries the stop sequence")
+
+    /// A token that is BOTH a stop sequence's tail and EOS keeps the stop rule:
+    /// the answer was already trimmed at the match, and the EOS pin rule (drop
+    /// the last id) applied to trimmed text pins ids the next prompt does not
+    /// carry. The EOS tail is dropped from the pin, then the stop rule trims.
+    func testATokenThatIsBothAStopAndEOSKeepsTheStopRule() throws {
+        var logits = [Float](repeating: 0, count: 16)
+        logits[9] = 10
+        let forward = ScriptedInklingForward(logits: [logits])
+        let output = try Inkling2TurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2],
+            settings: Inkling2TurnRunner.Settings(
+                maxTokens: 4, eosTokenIds: [9], stopSequences: ["STOP"]
+            ),
+            sample: greedy,
+            decode: { ids in ids.map { $0 == 9 ? "STOP" : "hello" }.joined() }
+        )
+        XCTAssertEqual(output.finishReason, .stoppedBySequence)
+        XCTAssertEqual(output.matchedStopSequence, "STOP")
+        XCTAssertEqual(output.text, "")
+        XCTAssertEqual(
+            output.pinnedGeneratedTokenIds, [],
+            "the EOS tail is not pinned, and the trimmed answer pins nothing else"
+        )
+    }
     }
 
     /// A multi-byte character split across tokens decodes to U+FFFD for one

@@ -671,10 +671,9 @@ The **Local Inference Server** section turns DynaMoE into a local API server: th
 │  Reasoning in Content: [OFF]                                           │
 │                                                                        │
 │  Connecting Clients:                                                   │
-│  Available Endpoints: POST /v1/chat/completions, POST /v1/completions, │
-│                       POST /v1/messages, POST /v1/messages/count_tokens,│
-│                       GET /v1/models, GET /v1/models/:model_id,        │
-│                       GET /health                                      │
+│  Available Endpoints: POST /v1/chat/completions (OpenAI) and           │
+│                       POST /v1/messages (Anthropic), streaming +       │
+│                       non-streaming. GET /v1/models, GET /health.      │
 │  Model Name:          [loaded model name] [Copy]                       │
 │  Max Tokens Default:  [Generation tab value]                           │
 └────────────────────────────────────────────────────────────────────────┘

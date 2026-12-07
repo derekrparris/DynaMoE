@@ -139,6 +139,10 @@ public nonisolated enum PromptMarkers {
     /// these markers (this table and the marker struct are the only such files
     /// in the repository, which is the same trade the ChatML pair already made),
     /// and it is a rewrite the model can see rather than a boundary it can cross.
+    /// The pass is family-agnostic on purpose: under another family these
+    /// markers are inert and the rewrite is pure fidelity loss, but a table
+    /// gated on the loaded family would fail OPEN whenever the gate was wrong,
+    /// which is the failure this table exists to prevent.
     private static let localFileSubstitutions: [(String, String)] = [
         ("<|im_start|>", "[im_start]"),
         ("<|im_end|>", "[im_end]"),
@@ -147,7 +151,10 @@ public nonisolated enum PromptMarkers {
         ("<tool_response>", "[tool_response]"),
         ("</tool_response>", "[/tool_response]"),
         // Inkling 2's message and content blocks, from the marker struct so no
-        // literal is retyped here.
+        // literal is retyped here. The begin-of-text marker is part of the same
+        // set: the family's renderer writes it at the head of the prompt, and a
+        // payload carrying one would ask to start a prompt of its own.
+        (Inkling2PromptMarkers.familyDefault.beginOfText, "[begin_of_text]"),
         (Inkling2PromptMarkers.familyDefault.system, "[message_system]"),
         (Inkling2PromptMarkers.familyDefault.user, "[message_user]"),
         (Inkling2PromptMarkers.familyDefault.model, "[message_model]"),

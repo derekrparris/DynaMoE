@@ -470,9 +470,10 @@ public enum ChatPromptFormatter {
             case assistant
         }
 
-        /// What a turn is, beyond the role it is tagged with. Only DeepSeek V4.1
-        /// distinguishes: the checkpoint has no tool role, so a result is a bare
-        /// `tool▁output` pair after the call turn rather than a turn of its own.
+        /// What a turn is, beyond the role it is tagged with. DeepSeek V4.1 and
+        /// Inkling 2 distinguish: neither checkpoint has a tool role, so a result
+        /// is a bare `tool▁output` pair (DeepSeek) or a `<|message_tool|>NAME`
+        /// block (Inkling) after the call turn rather than a turn of its own.
         /// Every other family keeps rendering `role` + `text` exactly as before,
         /// which is why a tool result still carries `role == .user`.
         public enum Kind: Sendable, Equatable {

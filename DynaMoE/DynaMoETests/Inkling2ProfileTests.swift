@@ -325,7 +325,6 @@ final class Inkling2BufferWindowTests: XCTestCase {
         let encodeStart = DispatchTime.now().uptimeNanoseconds
         let commit = DispatchTime.now().uptimeNanoseconds
         buffer.commit()
-        let waitBegan = DispatchTime.now().uptimeNanoseconds
         buffer.waitUntilCompleted()
         let waitEnded = DispatchTime.now().uptimeNanoseconds
         XCTAssertNil(buffer.error)
@@ -339,12 +338,10 @@ final class Inkling2BufferWindowTests: XCTestCase {
         )
         XCTAssertTrue(clock.windowed, "a dispatch the GPU ran must report a window")
         XCTAssertGreaterThan(clock.deviceNanoseconds, 0)
-        // The invariant the per-stage table is summed on: everything after the
-        // commit is the drain's territory, and every bucket in it -- the wait
-        // itself, the queue before the work began, and the window -- lies inside
-        // that interval rather than beside it.
+        // The invariant the per-stage table is summed on: the GPU's own buckets
+        // -- the queue before the work began and the window -- lie inside the
+        // host's post-commit interval rather than beside it.
         let afterCommit = waitEnded - commit
-        XCTAssertLessThanOrEqual(waitEnded - waitBegan, afterCommit)
         XCTAssertLessThanOrEqual(clock.queueWaitNanoseconds + clock.deviceNanoseconds, afterCommit)
     }
 

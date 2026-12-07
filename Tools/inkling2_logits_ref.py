@@ -231,10 +231,14 @@ DEFAULT_CASES = [
 
 def _plain(value):
     """A tensor, array or nesting, as plain Python scalars."""
-    for name in ("detach", "tolist"):
-        method = getattr(value, name, None)
-        if callable(method):
-            return _plain(method())
+    # `detach` is asked ONCE: a torch tensor's detached form is still a tensor
+    # with a `detach` of its own, so retrying it in a loop recursed forever.
+    detach = getattr(value, "detach", None)
+    if callable(detach):
+        value = detach()
+    tolist = getattr(value, "tolist", None)
+    if callable(tolist):
+        value = tolist()
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]
     return value
