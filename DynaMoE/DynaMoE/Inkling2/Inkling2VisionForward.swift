@@ -153,13 +153,33 @@ nonisolated public final class Inkling2VisionForward {
         }
         self.headDim = hidden / heads
 
+        // A shape is a shard header's own numbers, so its product is computed
+        // checked: `shape.reduce(1, *)` traps on a header that declares them
+        // large enough, and a downloaded header has to refuse rather than kill
+        // the app.
+        func priced(_ label: String, _ factors: [Int]) throws -> Int {
+            var value = 1
+            for factor in factors {
+                let (next, overflow) = value.multipliedReportingOverflow(by: factor)
+                guard !overflow else {
+                    throw Inkling2VisionError.shapeMismatch(
+                        "\(label) does not fit a number: "
+                            + factors.map { String($0) }.joined(separator: " x ")
+                    )
+                }
+                value = next
+            }
+            return value
+        }
+
         func matrix(_ role: Inkling2TensorRole, _ layer: Int? = nil) throws -> [Float] {
             let shape = try weights.shape(role, layer: layer)
-            let count = shape.reduce(1, *)
+            let label = "\(role.rawValue)\(layer.map { " \($0)" } ?? "")"
+            let count = try priced(label, shape)
             let values = try weights.matrix(role, layer: layer)
             guard values.count == count else {
                 throw Inkling2VisionError.shapeMismatch(
-                    "\(role.rawValue)\(layer.map { " \($0)" } ?? "") reads \(values.count) of \(count) values"
+                    "\(label) reads \(values.count) of \(count) values"
                 )
             }
             return values
@@ -217,7 +237,7 @@ nonisolated public final class Inkling2VisionForward {
             try require(values, label, hidden)
         }
         func requireProjection(_ weight: [Float], _ bias: [Float], _ label: String) throws {
-            try require(weight, "\(label) weight", hidden * hidden)
+            try require(weight, "\(label) weight", try priced("\(label) weight", [hidden, hidden]))
             try requireVector(bias, "\(label) bias")
         }
 
@@ -226,7 +246,10 @@ nonisolated public final class Inkling2VisionForward {
         try requireVector(classEmbedding, "class embedding")
         try requireVector(clsPositionEmbedding, "class position embedding")
         let side = max(1, spec.posembGridSize)
-        try require(positionEmbedding, "position embedding", side * side * hidden)
+        try require(
+            positionEmbedding, "position embedding",
+            try priced("position embedding", [side, side, hidden])
+        )
         for (layer, block) in loaded.enumerated() {
             try requireVector(block.ln1Weight, "block \(layer) ln1 weight")
             try requireVector(block.ln1Bias, "block \(layer) ln1 bias")
@@ -249,14 +272,19 @@ nonisolated public final class Inkling2VisionForward {
             }
             let feedWidth = block.fcWeight.count / hidden
             try require(block.fcBias, "block \(layer) fc bias", feedWidth)
-            try require(block.projWeight, "block \(layer) mlp proj weight", feedWidth * hidden)
+            try require(
+                block.projWeight, "block \(layer) mlp proj weight",
+                try priced("block \(layer) mlp proj weight", [feedWidth, hidden])
+            )
         }
         let merge = max(1, spec.adapterMergeSize)
         try require(
-            inWeight, "pooler in weight", spec.projectionHiddenDim * merge * merge * hidden
+            inWeight, "pooler in weight",
+            try priced("pooler in weight", [spec.projectionHiddenDim, merge, merge, hidden])
         )
         try require(
-            outWeight, "pooler out weight", spec.textHiddenSize * spec.projectionHiddenDim
+            outWeight, "pooler out weight",
+            try priced("pooler out weight", [spec.textHiddenSize, spec.projectionHiddenDim])
         )
     }
 

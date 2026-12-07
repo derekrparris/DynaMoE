@@ -2461,6 +2461,238 @@ final class Inkling2CatalogValidationTests: XCTestCase {
         XCTAssertEqual(tensor("model.llm.norm.weight", [0], "BF16").elementCount, 1)
         XCTAssertEqual(tensor("model.llm.embed.weight", [3, 4], "BF16").elementCount, 12)
     }
+
+    // MARK: Dense shapes
+
+    private func config(_ json: String = Inkling2ConfigTests.smallJSON) throws -> Inkling2Config {
+        try Inkling2Config.decode(jsonData: Data(json.utf8))
+    }
+
+    /// `smallJSON` with the SLIDING attention geometry moved, so the two layer
+    /// kinds no longer share a K/V width. The published checkpoint is the one
+    /// config where they are equal (24/8/128 in both geometries), which is
+    /// exactly why a rule that used one width for both would pass there and be
+    /// wrong here.
+    private func differingKVConfig() throws -> Inkling2Config {
+        let json = Inkling2ConfigTests.smallJSON.replacingOccurrences(
+            of: "\"swa_num_key_value_heads\": 2",
+            with: "\"swa_num_key_value_heads\": 1"
+        )
+        let config = try config(json)
+        // The fixture only tests what it claims if the two kinds really differ.
+        XCTAssertEqual(config.kvWidth(forLayer: 0), 16, "layer 0 is sliding")
+        XCTAssertEqual(config.kvWidth(forLayer: 5), 32, "layer 5 is full")
+        return config
+    }
+
+    /// A COMPLETE checkpoint at a config's own geometry, so `validate(config:)`
+    /// can be driven end to end: the expert banks alone only reach
+    /// `expertProblems`. Every shape is DERIVED from the config rather than
+    /// spelled out, which is what lets a case move one width in the config and
+    /// have the fixture follow it -- and what keeps the fixture clean when the
+    /// validation rules change.
+    ///
+    /// `overrides` replaces one tensor's stored shape by name, which is how each
+    /// case below corrupts exactly one thing.
+    private func checkpoint(
+        _ config: Inkling2Config, overrides: [String: [Int]] = [:]
+    ) -> [Inkling2TensorRef] {
+        var refs: [Inkling2TensorRef] = []
+        func put(_ name: String, _ shape: [Int], _ dtype: String = "BF16") {
+            refs.append(
+                Inkling2TensorRef(
+                    name: name, dtype: dtype, shape: overrides[name] ?? shape,
+                    shardIndex: 0, byteOffset: 0
+                )
+            )
+        }
+        let hidden = config.hiddenSize
+        let kernel = config.convKernelSize
+        let dRel = config.dRel
+
+        put("model.llm.embed.weight", [config.vocabSize, hidden])
+        put("model.llm.embed_norm.weight", [hidden])
+        put("model.llm.norm.weight", [hidden])
+        put("model.llm.unembed.weight", [config.vocabSize, hidden])
+        put("model.llm.attn_res.output_query", [hidden], "F32")
+        let crossPassRows = 2 * config.coreLayerCount
+        put("model.llm.middle_cycle_cross_pass_queries", [crossPassRows, hidden], "F32")
+        put("model.llm.middle_cycle_cross_pass_kv_queries", [crossPassRows, hidden], "F32")
+        for layer in 1..<config.numHiddenLayers {
+            let rows = Inkling2QueryUnpacking.attentionInputQueryCount(
+                isFullAttention: !config.isLocalLayer(layer)
+            )
+            put(
+                "model.llm.attn_res.attn_queries.\(layer - 1)",
+                rows > 1 ? [rows, hidden] : [hidden], "F32"
+            )
+        }
+        for layer in 0..<config.numHiddenLayers {
+            put("model.llm.attn_res.mlp_queries.\(layer)", [hidden], "F32")
+        }
+
+        for layer in 0..<config.numHiddenLayers {
+            let p = "model.llm.layers.\(layer)"
+            let isLocal = config.isLocalLayer(layer)
+            let heads = isLocal ? config.swaNumAttentionHeads : config.numAttentionHeads
+            let headDim = isLocal ? config.swaHeadDim : config.headDim
+            let kvHeads = isLocal ? config.swaNumKeyValueHeads : config.numKeyValueHeads
+            let kvWidth = config.kvWidth(forLayer: layer)
+            put("\(p).attn.wq_du.weight", [heads * headDim, hidden])
+            put("\(p).attn.wk_dv.weight", [kvWidth, hidden])
+            put("\(p).attn.wv_dv.weight", [kvWidth, hidden])
+            put("\(p).attn.wr_du.weight", [heads * dRel, hidden])
+            put("\(p).attn.wo_ud.weight", [hidden, heads * headDim])
+            put("\(p).attn.gate_attn.weight", [heads * headDim, hidden])
+            put("\(p).attn.attn_sink_proj.weight", [heads, hidden])
+            put(
+                "\(p).attn.rel_logits_proj.proj",
+                [dRel, isLocal ? config.slidingWindowSize : config.relExtent]
+            )
+            put("\(p).attn.q_l2_clip.scale", [heads, headDim])
+            put("\(p).attn.rel_l2_clip.scale", [heads, dRel])
+            put("\(p).attn_sconv.weight", [hidden, 1, kernel])
+            put("\(p).mlp_sconv.weight", [hidden, 1, kernel])
+            put("\(p).mlp_norm.weight", [hidden])
+            put("\(p).mlp.gate.weight", [config.numRoutedExperts, hidden])
+            put("\(p).mlp.gate.bias", [config.numRoutedExperts], "F32")
+            if isLocal {
+                put("\(p).attn_norm.weight", [hidden])
+                put("\(p).attn.k_sconv.weight", [kvWidth, 1, kernel])
+                put("\(p).attn.v_sconv.weight", [kvWidth, 1, kernel])
+            } else {
+                for norm in ["q", "k", "v"] { put("\(p).\(norm)_input_norm.weight", [hidden]) }
+                for name in ["k", "v"] {
+                    put("\(p).attn.\(name)_sconv.static_w", [kernel, kvWidth])
+                    put("\(p).attn.\(name)_sconv.weight_proj", [kvHeads * kernel, hidden])
+                }
+            }
+            if layer >= config.loopCoreStart && layer < config.loopCoreEnd {
+                for part in ["attn", "k", "v", "mlp"] {
+                    // `down` reads the concatenated normalized pair, so it is
+                    // `2 * hidden` wide.
+                    put("\(p).controllers.\(part).down_weight", [config.gateRank, 2 * hidden])
+                    put("\(p).controllers.\(part).forget_weight", [hidden, config.gateRank])
+                    put("\(p).controllers.\(part).gain_weight", [hidden, config.gateRank])
+                }
+            }
+            // MXFP8 banks -- E4M3 values with U8 scales -- so no amax companion
+            // is required and a layer stays to four expert tensors. The widths
+            // are the layout's own, which is what `expertProblems` compares.
+            let mxfp8 = Inkling2ExpertQuantLayout.mxfp8
+            let experts = config.numRoutedExperts
+            let inter = config.moeIntermediateSize
+            let bank = "\(p).mlp.experts."
+            put(bank + "w13_weight", [experts, 2 * inter, mxfp8.packedInputWidth(hidden)], "F8_E4M3")
+            put(bank + "w13_weight_scale", [experts, 2 * inter, mxfp8.scaleInputWidth(hidden)], "U8")
+            put(bank + "w2_weight", [experts, hidden, mxfp8.packedInputWidth(inter)], "F8_E4M3")
+            put(bank + "w2_weight_scale", [experts, hidden, mxfp8.scaleInputWidth(inter)], "U8")
+        }
+        return refs
+    }
+
+    private func catalogProblems(
+        _ config: Inkling2Config, _ overrides: [String: [Int]] = [:]
+    ) -> [String] {
+        let catalog = Inkling2WeightCatalog(
+            mainFile: checkpoint(config, overrides: overrides),
+            layerCount: config.numHiddenLayers
+        )
+        XCTAssertTrue(catalog.unconsumed.isEmpty, "unplaced: \(catalog.unconsumed.prefix(6))")
+        XCTAssertTrue(catalog.duplicateRoles.isEmpty)
+        return catalog.validate(config: config)
+    }
+
+    /// The fixture itself has to validate clean, or every case below would pass
+    /// against a check that refuses everything. On BOTH geometries: a rule that
+    /// read one K/V width for both layer kinds would refuse the second fixture.
+    func testACompleteDenseFixtureValidates() throws {
+        XCTAssertEqual(catalogProblems(try config()), [])
+        XCTAssertEqual(catalogProblems(try differingKVConfig()), [])
+    }
+
+    /// The review's first named consequence: a wrong-width embedding passes and
+    /// the model emits a different distribution, because `rmsNorm` truncates and
+    /// `linear` strides by the wrong width.
+    func testAWrongWidthEmbeddingIsRefusedByName() throws {
+        let config = try config()
+        let found = catalogProblems(
+            config, ["model.llm.embed.weight": [config.vocabSize, config.hiddenSize + 16]]
+        )
+        XCTAssertTrue(
+            found.contains { $0.contains("embed.weight has 80 columns, expected hidden_size 64") },
+            "\(found)"
+        )
+    }
+
+    /// The head is read at `hidden` per row (`Inkling2SnapshotWeights.logits`
+    /// refuses the row shape too), and the router decides which experts run, so
+    /// both are dense widths that have to agree with the config.
+    func testAWrongWidthOutputHeadIsRefusedByName() throws {
+        let config = try config()
+        let head = catalogProblems(
+            config, ["model.llm.unembed.weight": [config.vocabSize, config.hiddenSize / 2]]
+        )
+        XCTAssertTrue(
+            head.contains { $0.contains("unembed.weight has 32 columns, expected hidden_size 64") },
+            "\(head)"
+        )
+        let router = catalogProblems(
+            config, ["model.llm.layers.0.mlp.gate.weight": [config.numRoutedExperts, 48]]
+        )
+        XCTAssertTrue(
+            router.contains { $0.contains("layers.0: mlp.gate.weight is [2, 48], expected [2, 64]") },
+            "\(router)"
+        )
+    }
+
+    /// The review's second named consequence: a wrong-width sink projection
+    /// crashes the forward, which indexes `[head][hidden]` directly. The
+    /// intermediate (SwiGLU) width is the same class of defect one tensor over,
+    /// so the expert bank's stride is included here.
+    func testAWrongWidthSinkOrIntermediateIsRefused() throws {
+        let config = try config()
+        let sink = catalogProblems(
+            config,
+            ["model.llm.layers.0.attn.attn_sink_proj.weight": [config.numAttentionHeads, 32]]
+        )
+        XCTAssertTrue(
+            sink.contains {
+                $0.contains("layers.0: attn.attn_sink_proj.weight is [4, 32], expected [4, 64]")
+            }, "\(sink)"
+        )
+        let inter = catalogProblems(
+            config,
+            ["model.llm.layers.0.mlp.experts.w13_weight": [config.numRoutedExperts, 24, 64]]
+        )
+        XCTAssertTrue(
+            inter.contains { $0.contains("w13 output 24 != 2 x intermediate 32") }, "\(inter)"
+        )
+    }
+
+    /// A per-layer projection has to use ITS layer kind's K/V width. The two
+    /// geometries are made to differ, so this cannot pass by using one width for
+    /// both.
+    func testAPerLayerProjectionMustUseItsLayerKindsKVWidth() throws {
+        let config = try differingKVConfig()
+        let found = catalogProblems(
+            config, ["model.llm.layers.0.attn.wk_dv.weight": [32, config.hiddenSize]]
+        )
+        XCTAssertTrue(
+            found.contains {
+                $0.contains("layers.0: attn.wk_dv.weight is [32, 64], expected [16, 64]")
+            }, "\(found)"
+        )
+        // The mirror image: the full width is RIGHT on a full layer, so the same
+        // stored shape there must not be refused -- this is the layer-kind rule,
+        // not one width for the whole tower.
+        XCTAssertEqual(
+            catalogProblems(
+                config, ["model.llm.layers.5.attn.wk_dv.weight": [32, config.hiddenSize]]
+            ),
+            []
+        )
+    }
 }
 
 final class Inkling2ExpertLayoutTests: XCTestCase {
@@ -4538,29 +4770,44 @@ final class Inkling2PublishedConfigTests: XCTestCase {
             plan.contextLength * record
                 + plan.loopMessageBytesPerPosition + plan.denseWeightBytes
         )
-        // A 16 GB budget buys (16 GiB - 0.168 GB of rings) / 40,960 bytes per
-        // position: both copies, inside the checkpoint's 1M ceiling. The budget
-        // is the authority here, not the declaration (and the loaded
-        // checkpoint's weights are not counted in it, so the real budget is
-        // smaller still).
-        let perPosition = 9 * record
-        let sixteenGB = plan.affordableContextLength(budgetGB: 16)
+        // What a budget buys is the largest context whose FIXED terms fit, and
+        // the terms are the ones `requiredBytes` charges. Stated as a property --
+        // this fits, one more does not -- rather than as a division, because the
+        // list is the thing that keeps growing: the division took only the rings
+        // off the budget and then divided by the per-position bytes, so the
+        // convolution state and the loop messages were promised a second time.
+        func charges(_ positions: Int) -> Int {
+            positions * (plan.bytesPerPosition + plan.kvStagingBytesPerPosition)
+                + plan.localRingBytes + plan.convolutionStateBytes + plan.loopMessageBytes
+        }
         XCTAssertEqual(
-            sixteenGB,
-            Int((Double(16) * 1_073_741_824 - Double(plan.localRingBytes)) / Double(perPosition))
+            plan.requiredBytes(expertSlots: 0) - plan.denseWeightBytes,
+            charges(plan.contextLength),
+            "the charge the search minimises must be the one `requiredBytes` makes"
         )
-        XCTAssertLessThan(sixteenGB, 1_048_576)
+        for budgetGB in [1.0, 16.0, 32.0] {
+            let budget = budgetGB * 1_073_741_824
+            let affordable = plan.affordableContextLength(budgetGB: budgetGB)
+            XCTAssertLessThanOrEqual(
+                Double(charges(affordable)), budget,
+                "\(budgetGB) GB promised \(affordable) positions it cannot pay for"
+            )
+            // The budget is the authority here, not the declaration (and the
+            // loaded checkpoint's weights are already off the real budget), so
+            // inside the ceiling the answer is the LARGEST that fits.
+            if affordable < plan.contextLength {
+                XCTAssertGreaterThan(
+                    Double(charges(affordable + 1)), budget,
+                    "\(budgetGB) GB stopped at \(affordable) with room for one more position"
+                )
+            }
+            XCTAssertLessThanOrEqual(affordable, plan.contextLength)
+        }
         // Above the ceiling the declaration does win, because the plan has no
         // geometry past it.
         XCTAssertEqual(plan.affordableContextLength(budgetGB: 64), 1_048_576)
-        // 1 GiB: (1 GiB - rings) / per-position bytes, floored at one position.
-        let oneGB = plan.affordableContextLength(budgetGB: 1)
-        XCTAssertEqual(
-            oneGB,
-            Int((Double(1) * 1_073_741_824 - Double(plan.localRingBytes)) / Double(perPosition))
-        )
-        // A budget already smaller than the rings buys one position, not zero
-        // or a negative -- a cache of nothing cannot run a turn at all.
+        // A budget already smaller than the fixed terms buys one position, not
+        // zero or a negative -- a cache of nothing cannot run a turn at all.
         XCTAssertEqual(plan.affordableContextLength(budgetGB: 0.01), 1)
         // And the plan is still asked at its own context: the answer never
         // exceeds what the plan was built for.
@@ -4612,12 +4859,20 @@ final class Inkling2PublishedConfigTests: XCTestCase {
         // A plan that DOES have an arena to price, with the same shape of terms:
         // a cache, a staging copy that grows with the context, the loop messages,
         // the dense weights and a 4.27 MB slot (the published one).
+        //
+        // `fullAttentionCacheBytes` is stated as `contextLength *
+        // bytesPerPosition` because that IS the identity `make` guarantees, and
+        // `cacheBytes` derives the growing rows from the per-position price. A
+        // fixture that carried a different total would be a plan no `make` can
+        // build, and it used to hide that: the assertion below passed against a
+        // stored 1,000,000,000 while the rows it priced were 1,073,741,824.
+        let rows = 32_768 * 32_768
         let priced = Inkling2MemoryPlan(
             contextLength: 32_768,
             kvElementBytes: 2,
             bytesPerPosition: 32_768,
             kvStagingBytesPerPosition: 32_768,
-            fullAttentionCacheBytes: 1_000_000_000,
+            fullAttentionCacheBytes: rows,
             localRingBytes: 167_772_160,
             convolutionStateBytes: 3_833_856,
             loopMessageBytes: 442_368,
@@ -4630,8 +4885,10 @@ final class Inkling2PublishedConfigTests: XCTestCase {
             sidecarWeightBytes: 0
         )
         // The staging term is a real fraction of the fixed cost, so a plan that
-        // ignored it would answer a count this one refuses.
-        XCTAssertEqual(priced.fixedBytes, 1_000_000_000 + 167_772_160 + 3_833_856 + 442_368
+        // ignored it would answer a count this one refuses. The rows appear
+        // twice on purpose: once as the sequence's own growing cache and once as
+        // the executor's staging copy of it.
+        XCTAssertEqual(priced.fixedBytes, rows + 167_772_160 + 3_833_856 + 442_368
             + 32_768 * 32_768 + 2_000_000_000)
         for physicalGB in [16.0, 32.0, 128.0] {
             let fraction = 0.6
@@ -5784,10 +6041,10 @@ final class Inkling2HostForwardTests: XCTestCase {
     /// fresh full prefill of the same prompt answers -- the Phase 3 gate, and
     /// the only thing that makes reuse safe rather than merely faster.
     ///
-    /// The prompt is the first turn's own prompt extended by what it generated,
-    /// which is the shape a real conversation produces: the executor holds the
-    /// prompt plus the forwarded continuation, and the next prompt starts with
-    /// both.
+    /// The prompt is the first turn's own prompt extended by what it generated
+    /// AND by the next user turn, which is the shape a real conversation
+    /// produces: the executor holds the prompt plus the forwarded continuation,
+    /// and the next prompt starts with both and then keeps going.
     func testAFollowUpTurnResumesItsPrefixAndMatchesAFreshPrefill() throws {
         let forward = try makeForward()
         let tokenizer = try DynaMoeTokenizer(
@@ -5818,17 +6075,45 @@ final class Inkling2HostForwardTests: XCTestCase {
         )
         XCTAssertGreaterThan(first.storedPromptTokens, 0)
 
-        // The continuation the turn generated and FORWARDED is what the cache
-        // holds past the prompt; a sampled-but-unforwarded token is not there.
-        let followUp = ids + first.generatedTokenIds.dropLast().map(Int.init)
-
+        // The next prompt is this one EXTENDED -- by everything the turn
+        // generated AND by the new user turn -- which is the shape the comment
+        // above describes and the shape a real conversation produces.
+        //
+        // Both halves are load-bearing, and the first cut of this fix had only
+        // the first. A resume can never skip the LAST prompt position (its logits
+        // are what the next turn's first draw reads), so `reusablePrefix` caps at
+        // `promptTokenIds.count - 1`: a prompt that ends ONE PAST the cache is
+        // enough, and a prompt that ends exactly AT it is not. The cache holds
+        // the prompt plus the continuation the turn FORWARDED, and on a
+        // length-capped finish every generated token was forwarded -- so
+        // `ids + generated` is exactly the cache, and the turn has to cut a
+        // position to re-derive the last logits. Past the convolution depth that
+        // cut is not a state a run to that position produces, so the turn
+        // correctly gives the prefix up (pinned by
+        // `testACutPastTheConvolutionDepthIsNotExact`). The user turn is what
+        // makes the prompt strictly longer than the cache, and it is what a
+        // conversation does rather than a filler id.
+        var followUp = ids + first.generatedTokenIds.map(Int.init)
+        followUp += try tokenizer.encode(text: " And you?").map { Int($0) }
+        XCTAssertGreaterThanOrEqual(
+            followUp.count - 1, first.storedPromptTokens,
+            "the resume point is capped at count - 1, so the prompt must be longer than "
+                + "the cache: \(followUp.count) prompt token(s) against \(first.storedPromptTokens) "
+                + "stored"
+        )
 
         // Turn two: the same executor, so it may resume.
         let resumed = try Inkling2TurnRunner.run(
             forward: forward, promptTokenIds: followUp, prefixTokens: followUp.count - 1,
             settings: settings, sample: sample, decode: { $0.map(String.init).joined() }
         )
-        XCTAssertGreaterThan(resumed.prefixTokensReused, 0, "the follow-up must resume a prefix")
+        // The WHOLE cache, not merely something: the reuse point is the committed
+        // count when the prompt extends it, and a partial answer would mean the
+        // id prefix and the stored history disagreed.
+        XCTAssertEqual(
+            resumed.prefixTokensReused, first.storedPromptTokens,
+            "the follow-up must resume every position the cache holds"
+        )
 
         // The control: a fresh executor prefills the whole prompt.
         let freshForward = try makeForward()
@@ -5840,6 +6125,56 @@ final class Inkling2HostForwardTests: XCTestCase {
         XCTAssertEqual(
             resumed.generatedTokenIds, fresh.generatedTokenIds,
             "a resumed turn must answer what a full prefill answers"
+        )
+    }
+
+    /// The one truncation this cache cannot make, pinned from BOTH sides.
+    ///
+    /// The case above needs no cut: the cache holds the prompt plus the
+    /// forwarded continuation and the next prompt extends it. A prompt that ends
+    /// exactly where the cache ends is the other shape -- a stateless retry of
+    /// one the engine already holds -- and the turn has to drop one position to
+    /// re-derive its logits. That cut only reproduces a state a run to that
+    /// position produces while no convolution row has been trimmed, so it stops
+    /// being exact one position past the depth: the rolled-back history would
+    /// hold `depth - 1` rows where a fresh run holds `depth`, and the row it is
+    /// missing is the oldest tap the next convolution reads. The rows are not
+    /// recoverable from the KV ring either, because a history holds the
+    /// PRE-convolution key/value and hidden-state rows while the ring holds
+    /// post-convolution ones.
+    ///
+    /// So the answer is a re-prefill, and that is what ships. The turn's half is
+    /// pinned on a scripted executor by
+    /// `Inkling2TurnTests.testAForwardWhoseRollbackWouldLoseRowsIsResetRatherThanUsed`;
+    /// this is the same question asked of the published checkpoint's own cache,
+    /// which is the only place the boundary can be checked against a real
+    /// `convKernelSize`. Recording it here is deliberate: an expectation the
+    /// engine cannot honour should not live on in a red case, and a limitation
+    /// nobody writes down is one the next reader has to rediscover.
+    func testACutPastTheConvolutionDepthIsNotExact() throws {
+        let forward = try makeForward()
+        let depth = forward.config.convKernelSize - 1
+        try XCTSkipIf(
+            depth < 1,
+            "convKernelSize \(forward.config.convKernelSize) leaves no history to trim"
+        )
+        // Both halves are ONE position apart, so what the boundary follows is
+        // the depth and not the number of positions this case happens to run.
+        for position in 0..<depth {
+            _ = try forward.forwardToken(token: UInt32(100 + position), position: position)
+        }
+        XCTAssertEqual(forward.storedPositions, depth)
+        XCTAssertTrue(
+            forward.rollbackIsExact(to: depth - 1),
+            "nothing has been trimmed yet, so a one-position cut IS a state a run to "
+                + "\(depth - 1) produces"
+        )
+        _ = try forward.forwardToken(token: UInt32(100 + depth), position: depth)
+        XCTAssertEqual(forward.storedPositions, depth + 1)
+        XCTAssertFalse(
+            forward.rollbackIsExact(to: depth),
+            "a history trimmed to \(depth) rows cannot be cut back to holding \(depth), "
+                + "so a turn that needed this cut must re-prefill rather than mix sequences"
         )
     }
 
@@ -6022,6 +6357,11 @@ final class Inkling2HostForwardTests: XCTestCase {
         XCTAssertEqual(block.count, tokens.count)
         XCTAssertEqual(reported.count, tokens.count, "every position is reported")
         for position in 0..<tokens.count {
+            // A short row would make the zip compare fewer values and still pass.
+            XCTAssertEqual(
+                block[position].count, walked[position].count,
+                "position \(position): \(block[position].count) value(s) against the walk's \(walked[position].count)"
+            )
             let scale = walked[position].reduce(Float(0)) { max($0, abs($1)) }
             let delta = zip(block[position], walked[position]).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
             XCTAssertLessThanOrEqual(
@@ -6520,6 +6860,11 @@ final class Inkling2HostForwardTests: XCTestCase {
         XCTAssertEqual(actualArgmax, referenceArgmax)
         func topFour(_ values: [Float]) -> Set<Int> { Set(values.indices.sorted { values[$0] > values[$1] }.prefix(4)) }
         XCTAssertEqual(topFour(logits), topFour(referenceLogits), "the top four logits are not the reference's set")
+        // A short result would make both zips below compare a prefix and still pass.
+        XCTAssertEqual(
+            logits.count, referenceLogits.count,
+            "the logits: \(logits.count) value(s) against the reference's \(referenceLogits.count)"
+        )
         let dot = zip(logits, referenceLogits).reduce(Float(0)) { $0 + $1.0 * $1.1 }
         let cosine = dot / (
             logits.reduce(Float(0)) { $0 + $1 * $1 }.squareRoot()
@@ -7495,6 +7840,11 @@ final class Inkling2SyntheticForwardTests: XCTestCase {
         }
         for (index, reference) in goldenVisits.enumerated() where index < actualVisits.count {
             let expected = reference.map { $0.floatValue }
+            // A short visit would make the zip compare fewer values and still pass.
+            XCTAssertEqual(
+                actualVisits[index].count, expected.count,
+                "visit \(index): \(actualVisits[index].count) value(s) against the reference's \(expected.count)"
+            )
             let scale = expected.reduce(Float(0)) { max($0, abs($1)) }
             let worst = zip(actualVisits[index], expected).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
             let error = scale > 0 ? worst / scale : worst
@@ -7677,6 +8027,9 @@ final class Inkling2SyntheticForwardTests: XCTestCase {
 
         func rel(_ a: [Float], _ r: [NSNumber]) -> Float {
             let reference = r.map { $0.floatValue }
+            // A short vector would make the zip compare fewer values and still
+            // pass, so a width mismatch is infinity, not a prefix comparison.
+            guard a.count == reference.count, !reference.isEmpty else { return .infinity }
             let scale = reference.reduce(Float(0)) { max($0, abs($1)) }
             var worst: Float = 0
             for (actual, expected) in zip(a, reference) {

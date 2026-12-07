@@ -151,9 +151,16 @@ public nonisolated enum PromptMarkers {
         ("<tool_response>", "[tool_response]"),
         ("</tool_response>", "[/tool_response]"),
         // Inkling 2's message and content blocks, from the marker struct so no
-        // literal is retyped here. The begin-of-text marker is part of the same
-        // set: the family's renderer writes it at the head of the prompt, and a
-        // payload carrying one would ask to start a prompt of its own.
+        // literal is retyped here. The begin-of-text marker is in this set for a
+        // DIFFERENT reason from the rest, and NOT because anything writes it:
+        // this family's renderer never emits one (which is why
+        // `ChatPromptFormatter.isAlreadyInklingTemplated` does not probe for it).
+        // It is here because the family's own readers treat one as FRAMING --
+        // `Inkling2Prompt.skippingFraming` steps past it and `Inkling2Reply`
+        // lists it among the markers that end a block -- so text carrying it is
+        // control syntax a reducer would silently skip or read as a boundary.
+        // Sanitizing it is what stops a payload from smuggling a control token
+        // the template never writes.
         (Inkling2PromptMarkers.familyDefault.beginOfText, "[begin_of_text]"),
         (Inkling2PromptMarkers.familyDefault.system, "[message_system]"),
         (Inkling2PromptMarkers.familyDefault.user, "[message_user]"),

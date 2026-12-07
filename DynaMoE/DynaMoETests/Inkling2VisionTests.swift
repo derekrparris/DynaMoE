@@ -1153,16 +1153,17 @@ extension Inkling2VisionTests {
     /// second part -- so the difference is `3 + cells`.
     /// Not opt-in: 26.5 s measured (slice 86), both turns included.
     func testAnAPIRequestWithAnImageAnswersOnThePublishedCheckpoint() async throws {
-        let (directory, _, _) = try configureAppOrderEngine()
-        defer {
-            CompletionEngine.shared.configure(
-                summary: nil, modelConfig: nil, tokenizer: nil,
-                shardBuffers: [:], activeLoadedModelPath: nil
-            )
-            withExtendedLifetime(engine) {}
-        }
+        // The ONE app-hosted server fixture. The suite's own `withLocalServer`
+        // used to be a second copy of it, and the two had drifted: the copy
+        // saved the capture key and not the prompt/queue budgets, and it
+        // configured nothing -- which made this case install the checkpoint
+        // twice, because the fixture installs it too.
+        let port = TestServerPort.inkling2Vision
+        let fixture = try await inkling2StartServerFixture(
+            port: port, settings: [ServerRequestLogRecorder.captureBodiesKey: true]
+        )
         XCTAssertTrue(
-            ModelConfig.supportsVision(modelPath: directory.path),
+            ModelConfig.supportsVision(modelPath: fixture.loaded.directory.path),
             "the gate the request passes through must see this checkpoint's tower"
         )
         let png = try inklingTestPNG(width: 50, height: 40)
@@ -1170,8 +1171,7 @@ extension Inkling2VisionTests {
         let grid = try Inkling2ImagePixels.cells(pixels).grid
         XCTAssertEqual(grid, Inkling2ImageGrid(cellRows: 1, cellColumns: 2))
 
-        let port = TestServerPort.inkling2Vision
-        try await withLocalServer(port: port) { _ in
+        do {
             let catalog = try await getModels(port: port)
             let vision = (catalog.first?["capabilities"] as? [String: Any])?["vision"] as? Bool
             XCTAssertEqual(vision, true, "the models list must advertise the tower it uses")
@@ -1200,7 +1200,11 @@ extension Inkling2VisionTests {
                 pictured.content.lowercased().contains("red"),
                 "the answer did not name the colour: \(pictured.content)"
             )
+        } catch {
+            await fixture.restore()
+            throw error
         }
+        await fixture.restore()
     }
 
     private struct ServerChatTurn {
@@ -1208,78 +1212,6 @@ extension Inkling2VisionTests {
         var promptTokens: Int
         var completionTokens: Int
         var finishReason: String?
-    }
-
-    /// Runs the real server on a private port with every setting saved and
-    /// restored, so a developer's app on 8787 is neither disturbed nor used.
-    private func withLocalServer(
-        port: Int, _ body: (ServerRequestLogStore) async throws -> Void
-    ) async throws {
-        let defaults = UserDefaults.standard
-        let savedEnabled = defaults.object(forKey: ServerController.enabledKey)
-        let savedPort = defaults.object(forKey: ServerController.portKey)
-        let savedKey = defaults.object(forKey: ServerController.apiKeyKey)
-        let savedCapture = defaults.object(forKey: ServerRequestLogRecorder.captureBodiesKey)
-        let store = ServerRequestLogStore.inMemory()
-        func restore() {
-            if let savedEnabled {
-                defaults.set(savedEnabled, forKey: ServerController.enabledKey)
-            } else {
-                defaults.removeObject(forKey: ServerController.enabledKey)
-            }
-            if let savedPort {
-                defaults.set(savedPort, forKey: ServerController.portKey)
-            } else {
-                defaults.removeObject(forKey: ServerController.portKey)
-            }
-            if let savedKey {
-                defaults.set(savedKey, forKey: ServerController.apiKeyKey)
-            } else {
-                defaults.removeObject(forKey: ServerController.apiKeyKey)
-            }
-            if let savedCapture {
-                defaults.set(savedCapture, forKey: ServerRequestLogRecorder.captureBodiesKey)
-            } else {
-                defaults.removeObject(forKey: ServerRequestLogRecorder.captureBodiesKey)
-            }
-            ServerRequestLogRecorder.shared.useOverrideStore(nil)
-        }
-        defaults.set(true, forKey: ServerController.enabledKey)
-        defaults.set(port, forKey: ServerController.portKey)
-        // The case sends unauthenticated requests, so a saved key would turn them
-        // into a 401.
-        defaults.removeObject(forKey: ServerController.apiKeyKey)
-        defaults.set(true, forKey: ServerRequestLogRecorder.captureBodiesKey)
-        ServerRequestLogRecorder.shared.useOverrideStore(store)
-        if ServerController.shared.isRunning {
-            await ServerController.shared.stop()
-        }
-        ServerController.shared.start()
-        do {
-            let deadline = Date().addingTimeInterval(20)
-            var listening = false
-            while Date() < deadline {
-                if let (_, response) = try? await URLSession.shared.data(
-                    from: URL(string: "http://127.0.0.1:\(port)/health")!
-                ), (response as? HTTPURLResponse)?.statusCode == 200 {
-                    listening = true
-                    break
-                }
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-            // This case OWNS the port, so a server that never answers is a
-            // failure, not a skip: skipping here is how a bind error or a
-            // crashed server makes the only vision-over-HTTP witness silently
-            // disappear while the run reads green.
-            guard listening else { throw Inkling2ServerNeverAnswered(port: port) }
-            try await body(store)
-        } catch {
-            await ServerController.shared.stop()
-            restore()
-            throw error
-        }
-        await ServerController.shared.stop()
-        restore()
     }
 
     private func getModels(port: Int) async throws -> [[String: Any]] {

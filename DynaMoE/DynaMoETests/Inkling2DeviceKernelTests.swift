@@ -23,6 +23,10 @@ import Metal
 import XCTest
 @testable import DynaMoE
 
+/// Every local copy of this in this file is gone; see `inkling2Median` for the
+/// one rule they disagreed about.
+private func median(_ values: [Double]) -> Double { inkling2Median(values) }
+
 /// A threadgroup staging length the device accepts.
 ///
 /// The attention kernels address their shared arrays from the FRONT, so rounding
@@ -1750,14 +1754,6 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                     form: "quad", compares: true))
         }
 
-        func median(_ samples: [Double]) -> Double {
-            let sorted = samples.sorted()
-            guard !sorted.isEmpty else { return 0 }
-            return sorted.count % 2 == 1
-                ? sorted[sorted.count / 2]
-                : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
-        }
-
         let rounds = 12
         print("inkling2 attention shape: \(device.name), \(heads) heads over \(kvHeads) KV heads")
         for rowCount in [4, 1_024] {
@@ -2138,14 +2134,6 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let sink = try buffer(device, inexact(heads, seed: 94))
         let dumps = try flag(device, false)
         let zero = try buffer(device, [UInt32(0)])
-
-        func median(_ samples: [Double]) -> Double {
-            let sorted = samples.sorted()
-            guard !sorted.isEmpty else { return 0 }
-            return sorted.count % 2 == 1
-                ? sorted[sorted.count / 2]
-                : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
-        }
 
         let rounds = 12
         print("inkling2 bias lanes: \(device.name), \(heads) heads over \(kvHeads) KV heads")
@@ -3034,10 +3022,6 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 }
                 XCTAssertEqual(negative, 0, "\(arm.name): top-1 must stay ahead of runner-up")
             }
-        }
-        func median(_ values: [Double]) -> Double {
-            let sorted = values.sorted()
-            return sorted[sorted.count / 2]
         }
         // The seam ships OFF because the gate above failed; a probe that ran
         // with it on is a measurement of a form this port refuses to run.
@@ -6618,11 +6602,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
         // The projection inputs are verified: they are the stages the half gets
         // right, and a regression there must fail.
-        for (name, reference) in [
+        let projectionStages: [(name: String, reference: [Float])] = [
             ("q_norm", oracleStages["q_norm"] ?? []),
             ("k_norm", oracleStages["k_norm"] ?? []),
             ("v_norm", oracleStages["v_norm"] ?? [])
-        ] {
+        ]
+        var comparedStages: [String] = []
+        for (name, reference) in projectionStages {
             guard !reference.isEmpty else { continue }
             // The full projected width, which is what the host captures: a
             // head count alone makes the lengths disagree and `rel` report inf.
@@ -6633,7 +6619,18 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                     count: config.swaNumKeyValueHeads * config.swaHeadDim
                 )
             XCTAssertLessThanOrEqual(rel(mine, reference), 1e-3, "\(name) against the host")
+            comparedStages.append(name)
         }
+        // Every expected stage must actually have been compared. A renamed
+        // capture makes its `reference` empty, the `continue` above then skips
+        // it, and without this the comparison deletes itself and the test still
+        // passes -- so the count is asserted and any missing name is reported.
+        let missingStages = projectionStages.map(\.name).filter { !comparedStages.contains($0) }
+        XCTAssertEqual(
+            comparedStages.count, projectionStages.count,
+            "projection stage comparison skipped \(missingStages.joined(separator: ", ")): "
+                + "compared \(comparedStages.count) of \(projectionStages.count)"
+        )
 
         // The whole half, end to end. It was expected-failure until the two
         // state mutations that ran before their command buffer were moved after
@@ -10603,10 +10600,6 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             }
         }
 
-        func median(_ values: [Double]) -> Double {
-            let sorted = values.sorted()
-            return sorted[sorted.count / 2]
-        }
         let perVisit = { (seconds: Double) -> Double in
             seconds * 1000 / Double(visits.count)
         }
@@ -11072,89 +11065,23 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// log rows -- measured 15.8 s on an M5 Max (slice 86), not the "most of an
     /// hour" the gate claimed while the host graph was the only executor.
     func testBothProtocolsAnswerTextTurnsOverTheLocalServer() async throws {
-        let snapshot = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
-        guard FileManager.default.fileExists(atPath: snapshot.path) else {
-            throw XCTSkip("Inkling 2 snapshot is not downloaded at \(snapshot.path)")
-        }
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal GPU device") }
-        let tokenizer = try DynaMoeTokenizer(
-            tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
+        // The shared fixture, not a third copy of it. The copy that used to be
+        // here configured the engine WITHOUT `shardFileOrigins:`, which is the
+        // argument `inkling2ConfigureAppOrderEngine` says keeps a turn off the
+        // executor's hidden host fallback: the segmented shard indices are not
+        // file offsets, so every arena slot would have addressed the wrong byte
+        // of its shard and the mixture would have fallen back to the host walk.
+        // The protocol assertions would then have been green about a path this
+        // family does not take. Its default list had also drifted -- it saved
+        // the capture key and not the prompt/queue budgets -- so one suite could
+        // leave a default behind for the next.
+        let fixture = try await inkling2StartServerFixture(
+            port: TestServerPort.inkling2DeviceKernel,
+            settings: [ServerRequestLogRecorder.captureBodiesKey: true]
         )
-        let modelConfig = try XCTUnwrap(ModelConfig.load(from: snapshot))
-        let engine = try DynaMoeEngine(filePath: snapshot.path)
-        let indexed = try engine.getSummary()
-        let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength),
-            coalescesExpertBanks: true
-        )
-        var buffers: [UInt32: MTLBuffer] = [:]
-        for shard in summary.shards {
-            let length = Int(shard.length)
-            guard length > 0, length <= Int(device.maxBufferLength),
-                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
-                  let buffer = device.makeBuffer(
-                      bytesNoCopy: pointer, length: length, options: .storageModeShared, deallocator: nil
-                  ) else { continue }
-            buffers[shard.index] = buffer
-        }
-        CompletionEngine.shared.configure(
-            summary: summary, modelConfig: modelConfig, tokenizer: tokenizer,
-            shardBuffers: buffers, activeLoadedModelPath: snapshot.path
-        )
-
-        let defaults = UserDefaults.standard
-        let saved = ["enabled": ServerController.enabledKey, "port": ServerController.portKey,
-                     "key": ServerController.apiKeyKey,
-                     "capture": ServerRequestLogRecorder.captureBodiesKey].map {
-            ($0.value, defaults.object(forKey: $0.value))
-        }
-        func restore() {
-            for (key, value) in saved {
-                if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
-            }
-            ServerRequestLogRecorder.shared.useOverrideStore(nil)
-            CompletionEngine.shared.configure(
-                summary: nil, modelConfig: nil, tokenizer: nil,
-                shardBuffers: [:], activeLoadedModelPath: nil
-            )
-        }
-        let port = TestServerPort.inkling2DeviceKernel
-        let store = ServerRequestLogStore.inMemory()
-        defaults.set(true, forKey: ServerController.enabledKey)
-        defaults.set(port, forKey: ServerController.portKey)
-        defaults.removeObject(forKey: ServerController.apiKeyKey)
-        defaults.set(true, forKey: ServerRequestLogRecorder.captureBodiesKey)
-        ServerRequestLogRecorder.shared.useOverrideStore(store)
-        if ServerController.shared.isRunning { await ServerController.shared.stop() }
-        ServerController.shared.start()
+        let port = fixture.port
+        let store = fixture.logStore
         do {
-            let deadline = Date().addingTimeInterval(20)
-            var listening = false
-            while Date() < deadline {
-                if let (_, response) = try? await URLSession.shared.data(
-                    from: URL(string: "http://127.0.0.1:\(port)/health")!
-                ), (response as? HTTPURLResponse)?.statusCode == 200 {
-                    listening = true
-                    break
-                }
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-            // This suite OWNS the port, so a server that never answers is a
-            // failure, not a skip: skipping here is how a bind error or a
-            // crashed server makes both protocol assertions silently disappear
-            // while the run reads green (the shape the port table exists to
-            // eliminate). A missing snapshot is skipped earlier, by name.
-            guard listening else {
-                XCTFail("the local server never answered /health on port \(port)")
-                // The trailing cleanup is not reached by a `return`, and this
-                // suite shares the process: leave the server settings and the
-                // engine as they were found.
-                await ServerController.shared.stop()
-                restore()
-                return
-            }
-
             // One non-streaming OpenAI turn.
             let openAIBody = """
             {"model":"any","max_tokens":2,"messages":[{"role":"user","content":"The capital of France is"}]}
@@ -11218,13 +11145,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             print("🔎 [inkling2 server] log rows: \(rows.map { "\($0.method) \($0.path) \($0.httpStatus) streaming=\($0.wasStreaming)" })")
             XCTAssertEqual(Set(rows.map(\.path)), ["/v1/chat/completions", "/v1/messages"])
         } catch {
-            await ServerController.shared.stop()
-            restore()
+            await fixture.restore()
             throw error
         }
-        await ServerController.shared.stop()
-        restore()
-        withExtendedLifetime(engine) {}
+        await fixture.restore()
+        withExtendedLifetime(fixture.loaded) {}
     }
     // MARK: The whole visit
 
@@ -19033,13 +18958,6 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 perPosition.append(Double(ended - began) / 1e6)
             }
             return Run(perPosition: perPosition, logits: logits)
-        }
-        func median(_ values: [Double]) -> Double {
-            let sorted = values.sorted()
-            guard !sorted.isEmpty else { return 0 }
-            return sorted.count % 2 == 1
-                ? sorted[sorted.count / 2]
-                : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
         }
         func mean(_ values: ArraySlice<Double>) -> Double {
             guard !values.isEmpty else { return 0 }

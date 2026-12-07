@@ -494,7 +494,7 @@ Six defects the stage-by-stage comparison found and no end-to-end number would h
 
 **Recorded 2026-11-22: DONE for the host and device text path. One gate is partly deferred: the elementwise logit bound (Phase 2's record explains why rank agreement stands in for it against a BF16 reference).**
 
-- **A resumed follow-up equals a fresh prefill** (`testAFollowUpTurnResumesItsPrefixAndMatchesAFreshPrefill`): measured at the time, the same prompt prefilled in full and resumed from the executor's own prefix generate the same ids. Getting there needed three fixes, all found by that test: the turn runner asked the executor how much was resident and then discarded the answer (re-forwarding the prompt on top of an existing cache, which appends a second copy of the prefix to every visit's KV); the host forward never recorded a forwarded token, so the sequence history -- the only evidence a resume may trust -- was always empty; and the host forward never implemented `reusablePrefix`, so the conservative default answered zero even with the history in place. **Later slices record this case RED**: slice 118 measured it failing "the follow-up must resume a prefix" with 0 reused, in isolation on a build with that slice's changes stashed, and slice 119 records it standing unchanged -- the open red record in slice 118, not this bullet, is its current status.
+- **A resumed follow-up equals a fresh prefill** (`testAFollowUpTurnResumesItsPrefixAndMatchesAFreshPrefill`): measured at the time, the same prompt prefilled in full and resumed from the executor's own prefix generate the same ids. Getting there needed three fixes, all found by that test: the turn runner asked the executor how much was resident and then discarded the answer (re-forwarding the prompt on top of an existing cache, which appends a second copy of the prefix to every visit's KV); the host forward never recorded a forwarded token, so the sequence history -- the only evidence a resume may trust -- was always empty; and the host forward never implemented `reusablePrefix`, so the conservative default answered zero even with the history in place. **Slices 118 and 119 recorded this case RED** (0 reused), and slice 120 is what it was: the TEST's prompt ended exactly where the cache ended, so the turn had to truncate one position and past the convolution depth that cut is refused by design. Slice 120 builds the extended prompt this bullet describes and the case is green.
 - **A cancelled turn resumes exactly its committed prefix** (`testACancelledTurnResumesExactlyItsCommittedPrefix`): cancelled during prefill, the cache holds exactly the forwarded positions, every visit agrees, and a resumed turn from there answers what a fresh prefill answers.
 - **Commit-only-after-success** (`testAFailedPositionCommitsNothing`, on the synthetic fixture): a position the KV budget refuses leaves every visit's count and the token history untouched. The first run of that test FAILED -- the budget was checked per visit, so visit 0 had appended its row before visit 1 refused -- and the check now runs once, before the visit loop.
 - **A model swap waits for preparation** (`testAModelSwapWaitsForATurnThatIsOnlyPreparing`): `awaitIdle` does not return while a turn holds the slot claim without a registered task, which is the whole of a turn's preparation.
@@ -7464,6 +7464,149 @@ change is a scale byte that only an external quantizer publishes), the changed s
 framing, the ledger and the tooling, and the reference dumps those gates read cannot be regenerated on
 this machine. `Inkling2HostForwardTests`' known red from slice 118 stands unchanged and unmeasured by this
 slice.
+
+### Slice 120: The ninth PR review, the red case that contradicted its own comment, and the shapes nothing checked
+
+**What it is.** A ninth consolidated review of this PR, which confirmed the previously fixed findings and
+then named one default-run red, one gap in the checkpoint gate, two witnesses that had become no-ops, a
+triplicated server fixture that had already drifted, and a page of low-severity contract items. One of its
+items needed a decision rather than a fix (below); the rest were defects or drift.
+
+**The red case was the TEST's contract, not the engine's (BLOCKING, the review's item 1).**
+`Inkling2HostForwardTests.testAFollowUpTurnResumesItsPrefixAndMatchesAFreshPrefill` failed "the follow-up
+must resume a prefix" with 0 reused. Its own doc comment says "The prompt is the first turn's own prompt
+extended by what it generated, which is the shape a real conversation produces", and the code built
+`ids + first.generatedTokenIds.dropLast()`, which is the prompt ending EXACTLY where the cache ends. A cache
+holding the whole prompt still has to run its last position -- that position's logits are the draw -- so the
+turn must truncate one row, and past the convolution depth that truncation is not a state a run to that
+position produces. The review traced the mechanism correctly and the cache is right:
+
+- `rollbackIsExact` answers `committedPositions <= historyDepth` for the history half
+  (`historyDepth = convKernelSize - 1`, so 3 on this checkpoint).
+- A history holds its last `min(committed, depth)` rows. Dropping one from a full history leaves
+  `depth - 1` rows where a fresh run to that position holds `depth`, and the row it is missing is the
+  OLDEST tap the next convolution reads.
+- The KV ring cannot rebuild it: a history holds the PRE-convolution key/value and two hidden-state
+  vectors, while the ring holds post-convolution ones. The information is retained nowhere, so no fix
+  exists at the cache level -- only slack in the store, which is memory traded for a heuristic.
+
+Production never needs that cut, structurally rather than luckily: a chat follow-up renders the assistant's
+answer AND the new user turn, so the prompt is strictly longer than the cache and `reusablePrefix`'s cap
+lands exactly on `committedPositions`. The EOS and stop-sequence finishes make the PIN shorter than the
+cache (`pinnedGeneratedTokenIds` drops the EOS), and that is the case the engine deliberately answers with a
+re-prefill, already pinned on a scripted executor by
+`testAForwardWhoseRollbackWouldLoseRowsIsResetRatherThanUsed`. So the case now builds the prompt its own
+comment describes -- `ids + first.generatedTokenIds` plus the NEXT USER TURN -- which reuses every
+position the cache holds. The user turn is not decoration and the first attempt at this fix omitted it:
+`ids + generated` ALONE is exactly the cache whenever every token was forwarded, which is what a
+length-capped finish does, and `reusablePrefix` caps at `promptTokenIds.count - 1`, so that prompt still
+had to be cut and the case still answered **0 reused** (measured, 312.1 s). A resume needs the prompt
+strictly longer than the cache, which is precisely why a conversation extends it. A NEW case pins the
+refusal from BOTH sides against the real `convKernelSize`:
+`testACutPastTheConvolutionDepthIsNotExact` runs `depth` positions and asserts a one-position cut IS
+exact, then one more and asserts it is NOT (77.5 s). That is the review's "quarantine with an explicit
+owner decision", done as a two-sided witness rather than a skip.
+
+**Dense tensor shapes were never checked, and the file header promised they were (MEDIUM, item 2).**
+`Inkling2WeightCatalog.validate(config:)` checked expert banks, cross-pass queries, `attn_res` rows, the
+relative bank and the vision/sidecars, so a wrong-width embedding or output head passed and produced
+silently wrong logits (`rmsNorm` truncates, `linear` strides by the wrong width). The identity gate normally
+catches a bad checkpoint, but `dynamoe_inkling2_accept_unvalidated_checkpoint` removes that net -- which is
+exactly when a shape check is the only thing left. `modelDenseProblems(config:)` and
+`layerDenseProblems(config:layer:)` now cover the embedding and unembedding columns, every per-layer norm,
+projection, sink, clip scale, short-convolution tensor and controller tensor, at each layer KIND's own
+geometry (`swa_*` fields and `kvWidth(forLayer:)` on a sliding layer, `num_*` on a full one). Nothing dense
+is packed: the published shard headers show every dense projection at its LOGICAL shape (the FP8 store is
+built by quantizing BF16 at load), so these compare EXACT stored shapes -- which also catches a
+transposition, where a count check cannot. Verified by RUNNING the real validator rather than by the suite:
+the published checkpoint (1,244 tensors) and the synthetic fixture both return **0 problems**, so no valid
+checkpoint is refused, and each new refusal was reproduced by name. `CompletionEngine` already calls
+`validate` on the load path, so this is live rather than a second oracle.
+
+**Two witnesses could silently delete themselves (MEDIUM, item 3).** In
+`Inkling2DeviceKernelTests`' attention-half parity case the per-stage loop did
+`guard !reference.isEmpty else { continue }` with nothing asserting every expected stage was compared, so a
+renamed capture turned the comparison off and the case stayed green; it now counts compared stages and names
+any missing one. Four `zip` comparisons in `Inkling2LogicTests` had no width check, so a truncated result
+compared only the common prefix -- the class `adaec05` fixed elsewhere; each now asserts the width first, in
+that commit's own form, and a sweep found two more of the same class (a block-vs-walk row and a local `rel`
+helper that now returns `.infinity`).
+
+**The server fixture was triplicated and the copies had already drifted (MEDIUM, item 4).** The device
+suite's copy configured the engine WITHOUT `shardFileOrigins:` -- the argument
+`inkling2ConfigureAppOrderEngine` documents as what keeps a turn off the executor's hidden host fallback --
+so every arena slot would have addressed the wrong byte of its shard and the mixture would have fallen back
+to the host walk, with the protocol assertions green about a path this family does not take. The copies also
+saved different defaults (`captureBodiesKey` in one, the prompt/queue budgets in the other), so one suite
+could leave a default behind for the next. Both now go through `inkling2StartServerFixture`, and the vision
+suite's `withLocalServer` is gone: that case used to install the checkpoint twice, because the fixture
+installs it too.
+
+**The low-severity items.** `Inkling2MemoryPlan.affordableContextLength` now binary-searches
+`fixedBytes(positions:)` -- the same list `requiredBytes` charges -- instead of dividing the budget by the
+per-position price with only the rings taken off, which promised positions that also had to pay for the
+convolution state and the loop messages. Dense weights are the one term it does not charge, because
+`KVCacheProvisioning.budgetGB` already arrives with the model footprint off the top. At the published
+geometry 16 GB answers 461,331 positions instead of 461,447 and 1 GB 24,424 instead of 24,540; the answer is
+still MAXIMAL at every budget (one more position does not fit), and `requiredBytes`, `fixedBytes` and
+`affordableExpertSlots` are byte-identical because `fullAttentionCacheBytes` IS
+`contextLength * bytesPerPosition`. Two tests pinned the old division and are rewritten: one as a PROPERTY
+(this fits, one more does not, which cannot go stale when a term joins the list) and one whose fixture had
+carried a `fullAttentionCacheBytes` no `make` can produce. Unchecked multiplies that would trap on a hostile
+config or header now refuse by name (`Inkling2VisionForward`'s shapes and `Inkling2Forward`'s `rows * inputs`
+and `heads * headDim`); `makeVisitPlan` refuses an inverted `core_start`/`core_end` range instead of trapping
+while forming it, which also repairs its two `try?` callers; `Inkling2CPUForward.init` validates the config
+first, because every field is a `public var` and that init derives a KV width, a conv depth, the visit range
+and a divisor from it; `ChatPromptFormatter.assistantTurnSeal` no longer treats a marker inside an OPEN
+payload as a seal, so a frozen call whose JSON quotes the end-sampling marker still gets its
+`<|end_message|>`; `PromptMarkers`' begin-of-text comment now says what both files agree on
+(`Inkling2Prompt.render` never writes it, and the entry exists because the family's READERS treat it as
+framing); the eight `median(_ values: [Double])` copies in the two Inkling measurement files became one rule
+(`inkling2Median`, averaging the two middles) behind file-scope forwarders, so the two even-count
+definitions the review found -- this one and a `sorted[count / 2]` that reports the upper middle -- can
+no longer disagree there (the `median(_ arm: Arm)` helpers are a different question and stay);
+`TestServerPortTests`' rationale no longer claims `ServerControllerSmokeTests` does not pin 8787 when it
+does; and two tools stopped lying -- `inkling2_tool_goldens.py` refuses by name instead of raising at import
+(the shape the other producers already use) and `inkling2_compare_logits.py` lost an unreachable `--bisect`
+block.
+
+**One review-adjacent concern was checked and is NOT a defect.** The shape work noticed that the
+checkpoint's controller `down_weight` is `[gateRank, 2 * hidden]` while the host graph's `messageGate` reads
+`rmsNorm(current) + rmsNorm(message)` over `hidden`-wide vectors, which reads like a host bug. It is not:
+`+` on two `[Float]` arrays CONCATENATES, so `joined` is `2 * hidden` wide and `linear` strides the matrix by
+its own row width. Verified at the source rather than assumed.
+
+**Deliberately not done.** The `median` copies in the DeepSeek test files are on `main` and untouched by this
+branch; changing them here would widen an 85k-line PR into unrelated files, so they stand as residue. A
+transposed `attn.rel_logits_proj.proj` still passes its count-based check (same element count), recorded
+rather than fixed. The vision and DSpark-sidecar shapes stay presence-only, because their forward phases are
+unwritten. And PR #108's empty description is filled from this document's status.
+
+**Verification (`-derivedDataPath /tmp/dd_inkling_120`, Debug, `TEST BUILD SUCCEEDED`).**
+`Inkling2CatalogValidationTests` **10 of 10** (the new dense-shape class, both geometries, including
+`testAPerLayerProjectionMustUseItsLayerKindsKVWidth` on a fixture whose sliding and full widths DIFFER, so it
+cannot pass with one width for both); `Inkling2PublishedConfigTests` **9 of 9**, including both memory-plan
+cases this slice had to rewrite; `TestServerPortTests` **4 of 4**; `ChatPromptFormatterTurnTerminatorTests`
+**4 of 4**, including the new `testAMarkerInsideAnOpenPayloadIsNotASeal` (which fails under the old early
+return, since its payload contains the marker); `ChatPromptFormatterConversationTests` **23 of 23**,
+`Inkling2ReplyTests` **17 of 17**, `Inkling2PromptTests` **14 of 14**; `Inkling2SyntheticForwardTests`
+**4 of 4** with 2 skipped, which is the synthetic half of the catalog and `zip` coverage. The dense
+validator itself was checked by RUNNING it, not by a case: 0 problems on the published checkpoint's 1,244
+tensors and 0 on the synthetic fixture. `python3 Tools/plan_lint.py` reports **0 findings**.
+
+The two published-checkpoint cases in `Inkling2HostForwardTests` ran green at `-O` in
+`/tmp/dd_inkling_120_opt`: `testACutPastTheConvolutionDepthIsNotExact` **passed in 77.5 s** and
+`testAFollowUpTurnResumesItsPrefixAndMatchesAFreshPrefill` **passed in 355.3 s**, the latter now
+asserting `prefixTokensReused == storedPromptTokens` (the WHOLE cache, not merely something) AND that
+the resumed answer equals a fresh full prefill. Two costs worth recording: 355 s is a heavy default-run
+case, and neither case is practical in a Debug build -- the same pair ran **44 minutes at `-Onone` without
+finishing a single case** and was killed, which is AGENTS.md's "a Debug build of this port is ~60x
+slower" measured on this slice.
+
+A trap worth carrying from the runs: the seal case lives in `ChatPromptFormatterTurnTerminatorTests`, not in
+`ChatPromptFormatterConversationTests`, and filtering on the wrong class answers **`Executed 0 tests`** with
+exit 0 -- slice 106's silent-zero trap, hit here by a three-part identifier that named a real class and a
+test that was in the next class up the file.
 
 ## 6. Verification commands
 

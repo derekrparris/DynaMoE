@@ -429,3 +429,25 @@ func inkling2WaitForLoggedRow(
     }
     return nil
 }
+
+/// The median of `values`, averaging the two middle samples when the count is
+/// even.
+///
+/// ONE rule, because the measurement cases had grown two definitions of the
+/// same word: this one, and a `sorted[count / 2]` that reports the UPPER of the
+/// two middles without averaging. Both were named `median`, so a number read out
+/// of a printed table could not be traced to a rule -- and the two disagree for
+/// every even count, which is most of the round counts these cases use. The
+/// upper-middle form also biases a measurement upward, which is the wrong
+/// direction for a timing table.
+///
+/// The files that used the upper-middle form keep a file-scope `median` that
+/// forwards here rather than qualifying every call site, so the arithmetic is
+/// single-sourced while the call sites stay as they were.
+func inkling2Median(_ values: [Double]) -> Double {
+    guard !values.isEmpty else { return 0 }
+    let sorted = values.sorted()
+    return sorted.count % 2 == 1
+        ? sorted[sorted.count / 2]
+        : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+}

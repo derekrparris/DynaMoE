@@ -148,11 +148,11 @@ final class Inkling2DogfoodTests: XCTestCase {
     /// anything is allocated.
     ///
     /// The length is the checkpoint's own declared ceiling plus one, which no
-    /// machine can provision: `affordableContextLength` is
-    /// `min(maxPositionEmbeddings, budget / per-position)`, so one position past
-    /// the declaration is past the provisioned cache whatever the memory budget
-    /// is. That makes the case independent of this machine's RAM, which a
-    /// budget-derived length would not be.
+    /// machine can provision: `affordableContextLength` never answers past
+    /// `maxPositionEmbeddings` whatever the memory budget is, so one position
+    /// past the declaration is past the provisioned cache. That makes the case
+    /// independent of this machine's RAM, which a budget-derived length would
+    /// not be.
     ///
     /// The classification IS the assertion. `engineNotReady` (503) tells an SDK
     /// to retry a request that can never succeed; `promptTooLong` reaches the

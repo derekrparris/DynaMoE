@@ -185,10 +185,6 @@ def main():
             margin, spread = "      -", ""
         print(f"{position:3d} | {argmax:>20s} |{agreement} |{spread} | {margin}")
 
-    if bisect_only and "fp32" in others:
-        bisect(mine, others["fp32"], others.get("bf16"))
-        return
-
     if "fp32" in others:
         print()
         argmax_mine = sum(

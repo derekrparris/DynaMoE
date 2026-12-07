@@ -341,6 +341,15 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 "loop_config.core_end \(loopCoreEnd) is past num_hidden_layers \(numHiddenLayers)"
             )
         }
+        // A bound BELOW the start makes `loopCoreStart..<loopCoreEnd` trap as
+        // soon as the range is formed. The bounds are public vars, so a decoded
+        // config can be mutated into this after `validate` has seen it, and a
+        // caller holding one must be refused by name instead.
+        guard loopCoreEnd >= loopCoreStart else {
+            throw Inkling2ConfigError.inconsistentLayout(
+                "loop_config.core_end \(loopCoreEnd) is before core_start \(loopCoreStart)"
+            )
+        }
         guard numPasses >= 1 else {
             throw Inkling2ConfigError.invalidField("loop_config.num_passes", "must be at least 1")
         }

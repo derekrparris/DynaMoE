@@ -14,8 +14,6 @@ import json
 import os
 import sys
 
-from transformers.utils import chat_template_utils as ctu
-
 # The snapshot is resolved, not written down: a hardcoded absolute path is a
 # tool that only runs on one machine. `INKLING2_SNAPSHOT` overrides it (a
 # different revision, or a copy outside the hub cache).
@@ -23,7 +21,37 @@ SNAPSHOT = os.environ.get("INKLING2_SNAPSHOT") or os.path.expanduser(
     "~/.cache/huggingface/hub/"
     "models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
 )
-TEMPLATE = open(f"{SNAPSHOT}/chat_template.jinja").read()
+
+
+def reference_renderer():
+    """The checkpoint's own renderer, or a sentence naming what is missing.
+
+    Both the import and the template read are DEFERRED here rather than run at
+    module scope. At module scope they raise `ImportError` or `FileNotFoundError`
+    while Python is still importing this file, which is a traceback in a place no
+    reader looks and no message naming the snapshot -- the shape
+    `Tools/inkling2_logits_ref.py` and `inkling2_goldens.py` already refuse their
+    own reference halves in.
+    """
+    try:
+        from transformers.utils import chat_template_utils as ctu
+    except ImportError as error:
+        raise SystemExit(
+            f"{error}. This tool renders the checkpoint's OWN template and needs the "
+            "pinned reference environment (`jinja2` plus a `transformers` carrying "
+            "`render_jinja_template`)."
+        )
+    path = os.path.join(SNAPSHOT, "chat_template.jinja")
+    try:
+        with open(path) as handle:
+            template = handle.read()
+    except OSError as error:
+        raise SystemExit(
+            f"{error}. Set INKLING2_SNAPSHOT to a snapshot directory that holds "
+            "`chat_template.jinja`."
+        )
+    return ctu, template
+
 
 # The template's own effort map, so a case can name the effort it renders.
 EFFORTS = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9,
@@ -231,12 +259,13 @@ CASES = [
 
 def main():
     output = sys.argv[1] if len(sys.argv) > 1 else "/tmp/inkling2_tool_goldens.json"
+    ctu, template = reference_renderer()
     root = {}
     for case in CASES:
         rendered, _ = ctu.render_jinja_template(
             [case["messages"]],
             tools=case["tools"],
-            chat_template=TEMPLATE,
+            chat_template=template,
             reasoning_effort=EFFORTS[case["effort"]],
         )
         root[case["name"]] = {

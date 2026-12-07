@@ -888,8 +888,8 @@ public enum ChatPromptFormatter {
     /// `splitRenderedAssistantTurn` refuses it -- so the history rebuild
     /// re-wraps the family's control markers as content and the prefix is lost.
     /// The closer is added only when the block is really open (the last role
-    /// marker comes after the last end marker) and the terminator is not
-    /// already in the text, so a completed turn is sealed exactly as before.
+    /// marker comes after the last end marker), so a completed turn is sealed
+    /// exactly as before.
     public static func assistantTurnSeal(
         forRawDecodedTurn decoded: String,
         modelConfig: ModelConfig?,
@@ -898,13 +898,19 @@ public enum ChatPromptFormatter {
         let terminator = assistantTurnTerminator(
             modelConfig: modelConfig, promptDialect: promptDialect
         )
-        guard modelConfig?.isInkling2Model == true, !decoded.contains(terminator) else {
+        guard modelConfig?.isInkling2Model == true else {
             return terminator
         }
         let markers = Inkling2PromptMarkers.familyDefault
         guard let lastOpen = decoded.range(of: markers.model, options: .backwards)?.lowerBound
         else { return terminator }
         let lastClose = decoded.range(of: markers.endMessage, options: .backwards)?.lowerBound
+        // No closer at all means the block is still open, which is the frozen
+        // tool call's shape. The OPEN test alone decides: a frozen payload is raw
+        // argument JSON, so an end-sampling marker inside it is payload text
+        // rather than a seal, and reading it as a seal wrote a turn with an open
+        // message block -- the shape the template never produces. A turn whose
+        // closer really does come last keeps its own bytes untouched.
         let blockIsOpen = lastClose.map { lastOpen > $0 } ?? true
         return blockIsOpen ? markers.endMessage + terminator : terminator
     }

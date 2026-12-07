@@ -27,8 +27,14 @@ final class TestServerPortTests: XCTestCase {
     }
 
     /// 8787 is the app's own default and the operator may have the real server
-    /// listening on it, which is why `ServerControllerSmokeTests` saves and
-    /// restores whatever is configured there instead of pinning a number.
+    /// listening on it, which is why no suite takes it FROM THIS TABLE.
+    ///
+    /// `ServerControllerSmokeTests` is the one deliberate exception, and it is
+    /// not a counter-example to the rule: it does pin 8787, and it saves and
+    /// restores both the configured port and the enabled flag around itself, so
+    /// the operator's own server is the one that comes back afterwards. Every
+    /// other suite takes a number here precisely so that it cannot be the second
+    /// binder on a socket somebody else owns.
     func testTheAppDefaultPortIsNotClaimed() {
         XCTAssertFalse(
             TestServerPort.all.contains(8787),

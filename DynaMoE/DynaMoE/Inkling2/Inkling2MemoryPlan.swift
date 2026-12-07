@@ -45,6 +45,9 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// which is what an app turn tried to allocate on 16 GB.
     public let kvStagingBytesPerPosition: Int
     /// Growing full-attention caches: eight visits x K+V x head_dim x kv heads.
+    /// The published figure the plan's KV table quotes, which is the same
+    /// product as `contextLength * bytesPerPosition` -- `cacheBytes(positions:)`
+    /// derives it from that price rather than multiplying this field out again.
     public let fullAttentionCacheBytes: Int
     /// Bounded rings: forty visits x K+V x head_dim x kv heads x (window + one
     /// chunk of reserve, see `ringReserveRows`).
@@ -105,26 +108,42 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         return total
     }
 
-    /// Bytes of executor state at this context length.
-    public var cacheBytes: Int {
-        Self.sum([fullAttentionCacheBytes, localRingBytes, convolutionStateBytes]) ?? Int.max
+    /// Bytes of executor state at a context of `positions`: the growing
+    /// full-attention rows, the bounded rings and the convolution states.
+    ///
+    /// The rows are `positions * bytesPerPosition`, whose value at the plan's own
+    /// `contextLength` is what `make` stores as `fullAttentionCacheBytes`.
+    public func cacheBytes(positions: Int) -> Int {
+        let rows = Self.product([max(0, positions), bytesPerPosition]) ?? Int.max
+        return Self.sum([rows, localRingBytes, convolutionStateBytes]) ?? Int.max
     }
 
-    /// Everything an expert arena is priced ON TOP OF: the host caches, the
-    /// executor's staging copy of the growing K/V, one chunk's loop messages and
-    /// the dense weights.
+    /// Bytes of executor state at this context length.
+    public var cacheBytes: Int { cacheBytes(positions: contextLength) }
+
+    /// Everything an expert arena is priced ON TOP OF at a context of
+    /// `positions`: the host caches, the executor's staging copy of the growing
+    /// K/V, one chunk's loop messages and the dense weights.
     ///
-    /// `requiredBytes` and `affordableExpertSlots` both read this one property,
-    /// and that is the point rather than tidiness: they used to keep separate
-    /// lists, so a term only `requiredBytes` knew about was memory nothing had
-    /// reserved. The staging copy is the term that made it visible -- it grows
-    /// with the context exactly as the cache does -- and the slot count is what
-    /// `installInklingExpertArenas` turns into buffers, so an unpriced term is a
-    /// budget exceeded at allocation rather than a number that reads wrong.
-    public var fixedBytes: Int {
-        let staging = Self.product([contextLength, kvStagingBytesPerPosition]) ?? Int.max
-        return Self.sum([cacheBytes, staging, loopMessageBytes, denseWeightBytes]) ?? Int.max
+    /// `requiredBytes`, `affordableExpertSlots` and `affordableContextLength` all
+    /// read this one function, and that is the point rather than tidiness: they
+    /// used to keep separate lists, so a term only one of them knew about was
+    /// memory nothing had reserved. The staging copy is the term that made it
+    /// visible -- it grows with the context exactly as the cache does -- and the
+    /// position count is what the KV cache is provisioned from, so an unpriced
+    /// term is a budget exceeded at allocation rather than a number that reads
+    /// wrong. `affordableContextLength` was the last holdout: it took only the
+    /// rings off the budget, so it promised positions that also had to pay for
+    /// the convolution state and the loop messages.
+    public func fixedBytes(positions: Int) -> Int {
+        let staging = Self.product([max(0, positions), kvStagingBytesPerPosition]) ?? Int.max
+        return Self.sum([
+            cacheBytes(positions: positions), staging, loopMessageBytes, denseWeightBytes
+        ]) ?? Int.max
     }
+
+    /// `fixedBytes(positions:)` at the context this plan was built for.
+    public var fixedBytes: Int { fixedBytes(positions: contextLength) }
 
     /// Bytes needed with `expertSlots` resident (layer, expert) pairs, on a
     /// DEVICE turn: the host caches, the executor's staging copy of the growing
@@ -198,31 +217,52 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// forward is built with so a long conversation refuses by name instead of
     /// growing until the process is killed.
     ///
-    /// Only the growing part is priced against the budget: the rings are
-    /// bounded by the window, so they are a fixed term, exactly as
-    /// `KVCacheProvisioning` treats a sliding ring. One position costs one
-    /// record per full-attention VISIT (from the schedule, since a full layer
-    /// in the loop core appears once per pass).
+    /// The answer is a binary search over `fixedBytes(positions:)`, the list of
+    /// terms `requiredBytes` charges, rather than a division by the growing rows
+    /// alone. The division is what promised positions the budget could not pay
+    /// for: the rings came out of it, but the convolution state and the loop
+    /// messages did not -- megabytes the last few thousand positions had already
+    /// spent. A term added to `fixedBytes` now moves this without a list to keep
+    /// in step.
+    ///
+    /// The dense weights are the one term it does not charge. A KV budget arrives
+    /// from `KVCacheProvisioning.budgetGB(physicalGB:modelFootprintGB:)` with the
+    /// model's footprint already off the top -- this family hands it exactly
+    /// `denseWeightBytes` -- so taking them off again would refuse a context the
+    /// machine holds.
+    ///
+    /// One position always answers one even when the fixed terms do not fit: a
+    /// cache of nothing cannot run a turn at all, so the refusal is the prompt
+    /// preflight's to make and it names the prompt.
     public func affordableContextLength(budgetGB: Double) -> Int {
-        // A plan that recorded a refusal has no trustworthy price to divide,
+        // A plan that recorded a refusal has no trustworthy price to search,
         // so it answers the floor and the prompt is refused by name.
         guard refusal == nil else { return 1 }
-        // The guard is on the BUDGET, not on the growing KV: a checkpoint whose
-        // layers are all sliding rings has no growing rows, but its staging
-        // copy still grows with the context, so `bytesPerPosition > 0` here
-        // answered the declared 1M context under a 1 GB budget.
+        // Past the ceiling the declaration wins, because the plan has no geometry
+        // beyond it.
         guard budgetGB.isFinite else { return contextLength }
-        let budget = max(0.0, budgetGB * 1_073_741_824) - Double(localRingBytes)
-        guard budget > 0 else { return 1 }
-        // Both copies are paid for: the sequence's own rows and the executor's
-        // staging of them. The rings came out above; the staging grows with the
-        // context exactly as the rows do.
-        let perPosition = max(
-            1, Self.sum([bytesPerPosition, kvStagingBytesPerPosition]) ?? Int.max
-        )
-        // Clamped in floating point first: a huge budget must not trap in the
-        // Int conversion.
-        return max(1, Int(min(Double(contextLength), budget / Double(perPosition))))
+        let budget = max(0.0, budgetGB * 1_073_741_824)
+        func fits(_ positions: Int) -> Bool {
+            Double(fixedBytes(positions: positions)) - Double(denseWeightBytes) <= budget
+        }
+        // The guard is on the BUDGET, not on the growing KV: a checkpoint whose
+        // layers are all sliding rings has no growing rows, but its rings, its
+        // convolution state, its loop messages and its staging copy are still
+        // bytes, and a budget under them buys no position at any context.
+        guard fits(1) else { return 1 }
+        var low = 1
+        var high = max(1, contextLength)
+        while low < high {
+            // `low + (high - low + 1) / 2`, not `(low + high + 1) / 2`: a
+            // declared context is a downloaded number and the sum can overflow.
+            let middle = low + (high - low + 1) / 2
+            if fits(middle) {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+        return low
     }
 
     /// One-line load-log summary.

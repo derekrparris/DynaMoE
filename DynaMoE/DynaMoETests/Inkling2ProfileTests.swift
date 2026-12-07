@@ -33,6 +33,10 @@ import Metal
 import XCTest
 @testable import DynaMoE
 
+/// Every local copy of this in this file is gone; see `inkling2Median` for the
+/// one rule they disagreed about.
+private func median(_ values: [Double]) -> Double { inkling2Median(values) }
+
 // MARK: - The arithmetic
 
 final class Inkling2StageTimingTests: XCTestCase {
@@ -1074,13 +1078,6 @@ final class Inkling2VisitProfileTests: XCTestCase {
             // difference itself is what gets summarised. Summarising the arms
             // first and subtracting afterwards is what made slice 52's first
             // table read 3x high.
-            func median(_ values: [Double]) -> Double {
-                let sorted = values.sorted()
-                guard !sorted.isEmpty else { return 0 }
-                return sorted.count % 2 == 1
-                    ? sorted[sorted.count / 2]
-                    : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
-            }
             let fullSamples = samples["full"] ?? []
             let full = median(fullSamples)
             print(
@@ -1555,14 +1552,6 @@ final class Inkling2VisitProfileTests: XCTestCase {
             return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         }
 
-        func median(_ values: [Double]) -> Double {
-            let sorted = values.sorted()
-            guard !sorted.isEmpty else { return 0 }
-            return sorted.count % 2 == 1
-                ? sorted[sorted.count / 2]
-                : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
-        }
-
         // (1) The fed queue. A slope between two arms, taken per round, so a
         // clock ramp inside a round cannot land on one count.
         let fedCounts = [8, 32, 128, 512]
@@ -1940,10 +1929,6 @@ final class Inkling2VisitProfileTests: XCTestCase {
             XCTAssertEqual(offDrift, 0, "round \(index): the per-route arm is not deterministic")
         }
 
-        func median(_ values: [Double]) -> Double {
-            let sorted = values.sorted()
-            return sorted.isEmpty ? 0 : sorted[sorted.count / 2]
-        }
         // A saving is `per-route - fused`: the per-route arm is the baseline,
         // so a negative difference would mean the fusion LOST.
         let paired = zip(off, on).map { $0.millis - $1.millis }

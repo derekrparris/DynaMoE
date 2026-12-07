@@ -806,6 +806,44 @@ final class ChatPromptFormatterTurnTerminatorTests: XCTestCase {
             "another family's seal is its terminator, unchanged"
         )
     }
+
+    /// A marker INSIDE an open payload is payload text, not a seal.
+    ///
+    /// The seal used to return early whenever the terminator appeared anywhere in
+    /// the decoded turn, so a frozen call whose argument JSON happened to carry
+    /// the end-sampling marker was written back with an OPEN message block -- the
+    /// shape the template never produces, which the next turn's renderer then
+    /// reads as a different conversation. The open/closed test alone decides now,
+    /// which is what makes the payload case and the already-closed case agree.
+    func testAMarkerInsideAnOpenPayloadIsNotASeal() throws {
+        let markers = Inkling2PromptMarkers.familyDefault
+        let inkling = try config("inkling2_loop")
+        let payload = markers.model + "read_file" + markers.contentInvokeToolJSON
+            + "{\"name\":\"write_file\",\"args\":{\"path\":\"a.txt\",\"content\":\""
+            + markers.contentModelEndSampling + "\"}}"
+        XCTAssertTrue(
+            payload.contains(markers.contentModelEndSampling),
+            "the fixture must carry the marker, or it cannot tell the two rules apart"
+        )
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnSeal(
+                forRawDecodedTurn: payload, modelConfig: inkling
+            ),
+            markers.endMessage + markers.contentModelEndSampling,
+            "a marker inside an open block is quoted text, so the block still needs its closer"
+        )
+        // And the case it must not break: a turn whose closer comes after the
+        // quoted marker keeps its own bytes.
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnSeal(
+                forRawDecodedTurn: payload + markers.endMessage
+                    + markers.contentModelEndSampling,
+                modelConfig: inkling
+            ),
+            markers.contentModelEndSampling,
+            "a turn that already closed its block is not sealed twice"
+        )
+    }
 }
 
 /// The tag the stale fallback appended is not merely the wrong name for this

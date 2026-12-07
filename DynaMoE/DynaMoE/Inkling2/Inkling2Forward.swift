@@ -266,6 +266,15 @@ nonisolated public final class Inkling2CPUForward {
         weights: Inkling2WeightSource,
         options: Inkling2ForwardOptions = Inkling2ForwardOptions()
     ) throws {
+        // `validate` runs here as well as in `decode`, because the decoder is not
+        // the only way to hold a config: every field is a public var, so a
+        // decoded config can be mutated before it is handed over. This init
+        // derives a KV width, a history depth and a visit range from those
+        // numbers, and an unvalidated `core_end` below `core_start` trapped in
+        // `makeVisitPlan` while a head count past `Int.max / headDim` would trap
+        // on the products below. Both are refusals, and `validate` names the
+        // field that is wrong rather than dying on the arithmetic.
+        try config.validate()
         // The two activation profiles are separate CONTRACTS, not a quality
         // setting, and only the reference one is implemented: the mixture runs
         // a dequantized weight against an unquantized activation. Accepting
@@ -1003,7 +1012,16 @@ nonisolated public final class Inkling2CPUForward {
     /// `Inkling2Math.linear` (vDSP per row, with `linearScalar` beside it as the
     /// definition); this method exists because the graph calls it.
     public func linear(_ matrix: [Float], _ input: [Float], rows: Int) throws -> [Float] {
-        guard matrix.count >= rows * input.count else {
+        // `rows` is a projection's own width, which for the attention family is
+        // a product of downloaded config numbers: the comparison below must
+        // refuse for a width that does not fit an `Int` rather than trap.
+        let (needed, overflow) = rows.multipliedReportingOverflow(by: input.count)
+        guard !overflow else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "linear's \(rows) rows x \(input.count) inputs do not fit a number"
+            )
+        }
+        guard matrix.count >= needed else {
             throw Inkling2ForwardError.shapeMismatch("linear has \(matrix.count) values for \(rows) x \(input.count)")
         }
         return Inkling2Math.linear(matrix, input, rows: rows)
@@ -1157,12 +1175,24 @@ nonisolated public final class Inkling2CPUForward {
         let heads = isFull ? config.numAttentionHeads : config.swaNumAttentionHeads
         let kvHeads = isFull ? config.numKeyValueHeads : config.swaNumKeyValueHeads
         let headDim = isFull ? config.headDim : config.swaHeadDim
+        // Two downloaded numbers, so their product is computed checked: the
+        // config's own validation proves the heads divide evenly and says nothing
+        // about the width, and a product that does not fit an `Int` would trap
+        // here before any shape was compared. The key's width needs no second
+        // check -- a config that passes the divisibility test has `kvHeads <=
+        // heads`.
+        let (headsWidth, widthOverflow) = heads.multipliedReportingOverflow(by: headDim)
+        guard !widthOverflow else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(heads) attention head(s) x \(headDim) head dim does not fit a number"
+            )
+        }
         let groups = heads / kvHeads
         let eps = config.rmsNormEps
 
         // Q: project, split, learned scale, L2 clip, then log scale on full.
         let wq = try weights.matrix(.attnWqDu, layer: layer)
-        var query = try linear(wq, queryInput, rows: heads * headDim)
+        var query = try linear(wq, queryInput, rows: headsWidth)
         onInternal?(visitIndexForDebug, "q_linear", query)
         let qScale = try weights.matrix(.attnQL2ClipScale, layer: layer)
         for head in 0..<heads {

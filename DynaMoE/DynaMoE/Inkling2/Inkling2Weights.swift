@@ -1126,14 +1126,13 @@ extension Inkling2WeightCatalog {
                 problems.append("missing \(role.rawValue) (\(checkpointLabel(role)))")
             }
         }
-        // The unembedding is padded to vocab_size; the embedding table is
-        // indexed by input ids and is the same width.
-        for (role, label) in [(Inkling2TensorRole.tokenEmbedding, "embed.weight"),
-                              (.lmHead, "unembed.weight")] {
-            if let ref = tensor(role), ref.shape.count == 2, ref.shape[0] != config.vocabSize {
-                problems.append("\(label) has \(ref.shape[0]) rows for vocab_size \(config.vocabSize)")
-            }
-        }
+        // The embedding and the head, the two model-level norms and the packed
+        // query banks: the dense tensors whose WIDTHS nothing else bounds. A
+        // wrong width here is the quiet kind of failure -- `rmsNorm` truncates
+        // and `linear` strides by the wrong number of columns -- so the model
+        // runs at full speed and emits a different distribution, which is
+        // exactly what the fail-closed promise above is about.
+        problems.append(contentsOf: modelDenseProblems(config: config))
 
         // Attention-residual queries, one per layer (attention read from layer 1).
         for layer in 1..<config.numHiddenLayers where tensor(.attnResAttnQuery, layer: layer - 1) == nil {
@@ -1286,6 +1285,12 @@ extension Inkling2WeightCatalog {
                 }
             }
             problems.append(contentsOf: expertProblems(config: config, layer: layer))
+            // The dense half of the layer -- norms, the five attention
+            // projections and their companions, the sinks, the convolutions and
+            // the router. The banks above are the only tensors with a PACKED
+            // width, so everything here is stored at its logical shape and is
+            // compared against it exactly.
+            problems.append(contentsOf: layerDenseProblems(config: config, layer: layer))
         }
 
         // Vision: the tower is either complete or refused. The markers are one
@@ -1354,6 +1359,188 @@ extension Inkling2WeightCatalog {
             .map { "\($0.ref.name) (\($0.ref.dtype))" }
         problems.append(contentsOf: unsupported.map { "unsupported dtype: \($0)" })
         return problems
+    }
+
+    /// Model-level dense shapes: the embedding and the head, the two norms, and
+    /// the four packed query families.
+    ///
+    /// Nothing here is quantized: the only packed tensors this checkpoint stores
+    /// are the expert banks, which carry their own `Inkling2ExpertQuantLayout`
+    /// and are validated in `expertProblems`. The dense projections are BF16 in
+    /// the file (the FP8 store `Inkling2QuantizedProjections` reads is built by
+    /// quantizing them AT LOAD), so a dense tensor's stored shape IS its logical
+    /// shape.
+    func modelDenseProblems(config: Inkling2Config) -> [String] {
+        var problems: [String] = []
+        let hidden = config.hiddenSize
+        // The unembedding is padded to vocab_size; the embedding table is
+        // indexed by input ids and is the same width. Both are [vocab][hidden],
+        // and the head is read at `hidden` per row, so a wrong width strides
+        // every logit by the wrong number rather than failing.
+        for (role, label) in [(Inkling2TensorRole.tokenEmbedding, "embed.weight"),
+                              (.lmHead, "unembed.weight")] {
+            guard let ref = tensor(role) else { continue }
+            guard ref.shape.count == 2 else {
+                problems.append("\(label) is \(ref.shape), expected [\(config.vocabSize), \(hidden)]")
+                continue
+            }
+            if ref.shape[0] != config.vocabSize {
+                problems.append("\(label) has \(ref.shape[0]) rows for vocab_size \(config.vocabSize)")
+            }
+            if ref.shape[1] != hidden {
+                problems.append("\(label) has \(ref.shape[1]) columns, expected hidden_size \(hidden)")
+            }
+        }
+        // The two model-level norms, applied as `rmsNorm`'s gain over a `hidden`
+        // row: a short gain truncates the normalization.
+        for role in [Inkling2TensorRole.embeddingNorm, .finalNorm] {
+            guard let ref = tensor(role) else { continue }
+            if ref.shape != [hidden] {
+                problems.append("\(checkpointLabel(role)) is \(ref.shape), expected [\(hidden)]")
+            }
+        }
+        // The residual-read queries. Their ROW counts are checked above (and are
+        // what catches a swapped layer mapping); the WIDTH is what a wrong
+        // `hidden_size` leaves unchecked, and `blockRead`/`unpackRows` slice
+        // them by it.
+        for (role, label) in [(Inkling2TensorRole.attnResAttnQuery, "attn_res.attn_queries"),
+                              (.attnResMlpQuery, "attn_res.mlp_queries")] {
+            for layer in layers(of: role) {
+                guard let ref = tensor(role, layer: layer) else { continue }
+                problems.append(contentsOf: queryShapeProblems(ref, "\(label).\(layer)", hidden))
+            }
+        }
+        for role in [Inkling2TensorRole.attnResOutputQuery, .crossPassQuery, .crossPassKVQuery] {
+            guard let ref = tensor(role) else { continue }
+            problems.append(contentsOf: queryShapeProblems(ref, checkpointLabel(role), hidden))
+        }
+        return problems
+    }
+
+    /// One query tensor's shape: a 1-D `[hidden]` read, or a packed
+    /// `[rows][hidden]` bank. `hiddenSize` is the last axis in both.
+    private func queryShapeProblems(
+        _ ref: Inkling2TensorRef, _ label: String, _ hidden: Int
+    ) -> [String] {
+        guard ref.shape.count == 1 || ref.shape.count == 2 else {
+            return ["\(label) is \(ref.shape), expected a [\(hidden)] read or a [rows, \(hidden)] bank"]
+        }
+        guard let width = ref.shape.last, width != hidden else { return [] }
+        return ["\(label) is \(ref.shape), expected rows \(hidden) wide (hidden_size)"]
+    }
+
+    /// One layer's dense (non-expert) shapes.
+    ///
+    /// The attention geometry is the LAYER KIND's, not one global width: a
+    /// sliding layer packs its K/V at `swa_num_key_value_heads x swa_head_dim`
+    /// and its Q at `swa_num_attention_heads x swa_head_dim`, so a checkpoint
+    /// whose two geometries differ is refused here if a layer carries the other
+    /// kind's width. That is why `kvWidth(forLayer:)` and the `swa` fields are
+    /// the authority rather than `num_key_value_heads x head_dim`.
+    func layerDenseProblems(config: Inkling2Config, layer: Int) -> [String] {
+        var problems: [String] = []
+        let isLocal = config.isLocalLayer(layer)
+        let hidden = config.hiddenSize
+        let kernel = config.convKernelSize
+        let heads = isLocal ? config.swaNumAttentionHeads : config.numAttentionHeads
+        let headDim = isLocal ? config.swaHeadDim : config.headDim
+        let kvHeads = isLocal ? config.swaNumKeyValueHeads : config.numKeyValueHeads
+        // K/V's stored row width, at this layer kind's geometry.
+        let kvWidth = config.kvWidth(forLayer: layer)
+        // Every expected width is a PRODUCT of config fields, and a config field
+        // is checkpoint-controlled (`num_attention_heads` is only range-checked
+        // positive), so each is computed checked: an unchecked multiply here
+        // would trap at load, where this method exists to refuse by name.
+        let qWidth = Self.checkedProduct([heads, headDim])
+        let relWidth = Self.checkedProduct([heads, config.dRel])
+        let projectedWidth = Self.checkedProduct([kvHeads, kernel])
+        let expected: [(Inkling2TensorRole, [Int]?)] = [
+            // The norm a layer carries: one shared one on a sliding layer, three
+            // per-projection ones on a full layer. Absent roles are already
+            // refused by the presence and split checks above, so a lookup that
+            // misses here appends nothing.
+            (.attnNorm, [hidden]),
+            (.qInputNorm, [hidden]),
+            (.kInputNorm, [hidden]),
+            (.vInputNorm, [hidden]),
+            (.mlpNorm, [hidden]),
+            // The five projections and the gate.
+            (.attnWqDu, qWidth.map { [$0, hidden] }),
+            (.attnWkDv, [kvWidth, hidden]),
+            (.attnWvDv, [kvWidth, hidden]),
+            (.attnWoUd, qWidth.map { [hidden, $0] }),
+            (.attnGate, qWidth.map { [$0, hidden] }),
+            // The relative-distance projection carries `d_rel` per head.
+            (.attnWrDu, relWidth.map { [$0, hidden] }),
+            // The attention sink: one logit per head, read against the
+            // pre-attention `hidden` row. A short one indexes past itself.
+            (.attnSinkProj, [heads, hidden]),
+            // The two learned scales, one value per (head, dimension).
+            (.attnQL2ClipScale, [heads, headDim]),
+            (.attnRelL2ClipScale, [heads, config.dRel]),
+            // The convolutions. A short convolution's taps are stored as a
+            // `[channels, 1, kernel]` conv1d weight, so the unit axis is part of
+            // the stored shape; a static tap bank is `[kernel, channels]` and a
+            // dynamic projection `[kvHeads * kernel, hidden]`.
+            (.attnKSconvWeight, [kvWidth, 1, kernel]),
+            (.attnVSconvWeight, [kvWidth, 1, kernel]),
+            (.attnKSconvStatic, [kernel, kvWidth]),
+            (.attnVSconvStatic, [kernel, kvWidth]),
+            (.attnKSconvProj, projectedWidth.map { [$0, hidden] }),
+            (.attnVSconvProj, projectedWidth.map { [$0, hidden] }),
+            (.attnSconv, [hidden, 1, kernel]),
+            (.mlpSconv, [hidden, 1, kernel]),
+            // The router: one row per routed expert over the `hidden` row.
+            (.routerWeight, [config.numRoutedExperts, hidden]),
+            (.routerBias, [config.numRoutedExperts]),
+            // The cross-pass message controllers (core layers only). `down`
+            // reads the CONCATENATED normalized pair, which is `2 * hidden`
+            // wide (`Inkling2MetalForward` binds it at `columns: 2 * hidden`);
+            // `forget` and `gain` project the `gateRank` bottleneck back.
+            (.controllerAttnDown, Self.checkedProduct([2, hidden]).map { [config.gateRank, $0] }),
+            (.controllerKDown, Self.checkedProduct([2, hidden]).map { [config.gateRank, $0] }),
+            (.controllerVDown, Self.checkedProduct([2, hidden]).map { [config.gateRank, $0] }),
+            (.controllerMlpDown, Self.checkedProduct([2, hidden]).map { [config.gateRank, $0] }),
+            (.controllerAttnForget, [hidden, config.gateRank]),
+            (.controllerKForget, [hidden, config.gateRank]),
+            (.controllerVForget, [hidden, config.gateRank]),
+            (.controllerMlpForget, [hidden, config.gateRank]),
+            (.controllerAttnGain, [hidden, config.gateRank]),
+            (.controllerKGain, [hidden, config.gateRank]),
+            (.controllerVGain, [hidden, config.gateRank]),
+            (.controllerMlpGain, [hidden, config.gateRank]),
+        ]
+        for (role, shape) in expected {
+            guard let ref = tensor(role, layer: layer) else { continue }
+            guard let shape else {
+                problems.append(
+                    "layers.\(layer): \(checkpointLabel(role)) cannot be checked: the config's "
+                        + "widths for it multiply past what a number can represent"
+                )
+                continue
+            }
+            if ref.shape != shape {
+                problems.append(
+                    "layers.\(layer): \(checkpointLabel(role)) is \(ref.shape), expected \(shape)"
+                )
+            }
+        }
+        return problems
+    }
+
+    /// A product of config widths, or nil when it does not fit a number.
+    ///
+    /// The same rule as `Inkling2Config`'s context pricing: a field read out of
+    /// a `config.json` is checkpoint-controlled, so a multiply over fields is
+    /// checked rather than trusted.
+    static func checkedProduct(_ factors: [Int]) -> Int? {
+        var product = 1
+        for factor in factors {
+            let (next, overflow) = product.multipliedReportingOverflow(by: factor)
+            guard !overflow else { return nil }
+            product = next
+        }
+        return product
     }
 
     /// One layer's expert banks: shapes, scale companions and quant metadata,
