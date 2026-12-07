@@ -676,6 +676,13 @@ nonisolated public enum Inkling2Math {
         guard input.count >= 16 else { return linearScalar(matrix, input, rows: rows) }
         var output = [Float](repeating: 0, count: rows)
         let length = vDSP_Length(input.count)
+        // The scalar twin is bounds-checked by Swift; a pointer walk is not, so
+        // a short matrix would read past its buffer. Refused here as a caller's
+        // bug with the shape in the message rather than a wild read.
+        precondition(
+            matrix.count >= rows * input.count,
+            "linear: matrix holds \(matrix.count) value(s) for \(rows) row(s) of \(input.count)"
+        )
         matrix.withUnsafeBufferPointer { matrixPointer in
             input.withUnsafeBufferPointer { inputPointer in
                 for row in 0..<rows {

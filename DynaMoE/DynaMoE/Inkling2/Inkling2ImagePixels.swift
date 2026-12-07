@@ -111,28 +111,40 @@ nonisolated public enum Inkling2ImagePixels {
         // count the prompt pays for silently described a smaller picture than
         // the one attached. This family's processor does not resize, and the
         // refusal is what keeps that true.
-        if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
-            as? [CFString: Any],
-           let sourceWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-           let sourceHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-           sourceWidth > 0, sourceHeight > 0,
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let sourceWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue
+        let sourceHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
+        if let sourceWidth, let sourceHeight, sourceWidth > 0, sourceHeight > 0,
            max(sourceWidth, sourceHeight) > maximumSourceSide {
             throw Inkling2ImagePixelsError.tooLarge(
                 pixels: sourceWidth * sourceHeight,
                 limit: maximumSourceSide * maximumSourceSide
             )
         }
-        let options: [CFString: Any] = [
+        var options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            // At or below the limit, so this applies the orientation transform
-            // without changing the pixel count.
-            kCGImageSourceThumbnailMaxPixelSize: maximumSourceSide,
             kCGImageSourceShouldCacheImmediately: true
         ]
+        // The max-pixel option is what applies the orientation transform at a
+        // legal size without touching the pixels -- but given an oversized
+        // source, ImageIO downscales it to fit and hands back a perfectly legal
+        // picture, which is the silent resize this function refuses. It is
+        // therefore passed only when the size is KNOWN to be legal; with no
+        // published dimensions the picture decodes at its own size and the
+        // limit is checked on the result below.
+        if sourceWidth != nil, sourceHeight != nil {
+            options[kCGImageSourceThumbnailMaxPixelSize] = maximumSourceSide
+        }
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
             ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw Inkling2ImagePixelsError.undecodable
+        }
+        guard max(image.width, image.height) <= maximumSourceSide else {
+            throw Inkling2ImagePixelsError.tooLarge(
+                pixels: image.width * image.height,
+                limit: maximumSourceSide * maximumSourceSide
+            )
         }
         return try decode(image)
     }

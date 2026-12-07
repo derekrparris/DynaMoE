@@ -103,6 +103,11 @@ def _resolve_snapshot(pinned):
     """
     if os.path.isdir(pinned):
         return pinned
+    # The selftest uses no checkpoint, and it is the one mode advertised to run
+    # anywhere: resolving a snapshot at import time turned a missing download
+    # into a refusal that killed it before `main()` ran.
+    if "--selftest" in sys.argv:
+        return pinned
     root = os.path.dirname(pinned)
     if os.path.isdir(root):
         candidates = sorted(
@@ -938,9 +943,25 @@ def run_reference(argv):
     for warning in capture.warnings:
         print(f"WARNING: {warning}")
 
+    # One payload for the contract check and for the file it describes. They were
+    # built twice and drifted: the check was handed a bare {"visits": ...} while
+    # the file carried provenance, so `provenance_problems` reported every real
+    # bias capture as broken and the run refused (writing `.refused` names and
+    # deleting the canonical dumps) on the machine that produced it.
+    bias_payload = None
+    if capture.bias:
+        bias_payload = {
+            "visits": capture.bias,
+            "provenance": {
+                "snapshot": SNAPSHOT_NAME,
+                "dtype": args.dtype,
+                "prompt": text,
+            },
+        }
+
     problems = contract_problems(
         payload,
-        bias_payload={"visits": capture.bias} if capture.bias else None,
+        bias_payload=bias_payload,
         vocabulary=logit_width or len(logits),
         visits=expected_visits,
         expected_layers=layer_count,
@@ -982,26 +1003,17 @@ def run_reference(argv):
             pass
 
     bias_path = args.bias_out + ".refused" if refused else args.bias_out
-    if capture.bias:
+    if bias_payload:
         refuse_dtype_overwrite(bias_path, args.dtype)
         with open(bias_path, "w") as handle:
-            # The provenance is not decoration: `relativeBias`'s gate asks this
-            # file the same question it asks the logits dump before comparing a
-            # number, and a bias dump with none was skipped by every reader --
-            # leaving the gate reading `verifiedAgainstLocalDump` while asserting
-            # nothing. `dtype` and `prompt` are recorded for parity with the
-            # other artifact from the same run.
-            json.dump(
-                {
-                    "visits": capture.bias,
-                    "provenance": {
-                        "snapshot": SNAPSHOT_NAME,
-                        "dtype": args.dtype,
-                        "prompt": text,
-                    },
-                },
-                handle,
-            )
+            # The same payload the contract check above judged. The provenance
+            # is not decoration: `relativeBias`'s gate asks this file the same
+            # question it asks the logits dump before comparing a number, and a
+            # bias dump with none was skipped by every reader -- leaving the gate
+            # reading `verifiedAgainstLocalDump` while asserting nothing. `dtype`
+            # and `prompt` are recorded for parity with the other artifact from
+            # the same run.
+            json.dump(bias_payload, handle)
         print(f"wrote {bias_path}: {len(capture.bias)} bias row(s)")
         if refused:
             try:

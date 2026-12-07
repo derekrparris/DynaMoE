@@ -270,12 +270,29 @@ def main():
         print(f"cannot read {plan_path}: {error}", file=sys.stderr)
         return 2
 
-    classes = read_tests(arguments.root)
+    try:
+        classes = read_tests(arguments.root)
+    except OSError as error:
+        print(f"cannot list the test directory under {arguments.root}: {error}", file=sys.stderr)
+        return 2
     findings, identifiers = check_test_identifiers(plan, classes)
     path_findings, paths = check_paths(plan, arguments.root)
     tool_findings, tools = check_tools(plan, arguments.root)
     number_findings, headings, global_records, local_records = check_numbering(plan)
     findings += path_findings + tool_findings + number_findings
+
+    # Non-vacuity: every check above can only find what the plan still
+    # MENTIONS, so a plan with a section deleted or reworded reports no findings
+    # at all. These floors are far below the current counts (they catch
+    # deletion, not pin a number).
+    if not identifiers:
+        findings.append("no -only-testing identifier found: the verification commands may be gone")
+    if paths == 0:
+        findings.append("no file path found: the plan may have lost its file references")
+    if tools == 0:
+        findings.append("no Tools/ script found: the plan may have lost its tooling section")
+    if headings == 0:
+        findings.append("no slice heading found: the plan may have lost its slice records")
 
     print(
         f"{len(classes)} test classes, {len(identifiers)} -only-testing identifier(s), "

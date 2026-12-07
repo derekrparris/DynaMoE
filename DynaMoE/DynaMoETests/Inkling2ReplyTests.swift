@@ -123,6 +123,28 @@ final class Inkling2ReplyTests: XCTestCase {
         XCTAssertEqual(Inkling2Reply.split(text, markers: markers).content, "a")
     }
 
+    /// The same rule as the unclosed thinking block, for a CALL: one the model
+    /// never closed must not swallow the block after it and put that block's
+    /// role and content markers into `content`.
+    func testAnUnclosedCallBlockDoesNotSwallowTheNextBlock() {
+        let text = markers.model + "shell_run" + markers.contentInvokeToolJSON
+            + #"{"command": "ls"}"#
+            + markers.model + markers.contentText + "the answer" + markers.endMessage
+        let full = Inkling2Reply.split(text, markers: markers)
+        XCTAssertEqual(full.content, "the answer")
+        for marker in [markers.model, markers.contentText, markers.contentInvokeToolJSON] {
+            XCTAssertFalse(full.content.contains(marker), "content carries \(marker)")
+        }
+        // The streaming consumer only sends what extends what it already sent.
+        for offset in 0...text.count {
+            let parts = Inkling2Reply.split(String(text.prefix(offset)), markers: markers)
+            XCTAssertTrue(
+                full.content.hasPrefix(parts.content),
+                "offset \(offset): content \(parts.content.debugDescription)"
+            )
+        }
+    }
+
     // MARK: - A call is still a call
 
     /// A call block is not deleted and its markers are not shown: it becomes the

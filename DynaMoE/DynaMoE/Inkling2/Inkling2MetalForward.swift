@@ -907,6 +907,22 @@ nonisolated public final class Inkling2DeviceWorkspace {
             guard heads > 0 else {
                 throw Inkling2ForwardError.unsupported("an INT8 visit holds a row with no KV heads")
             }
+            // The scale staging is sized by the workspace's WIDEST geometry
+            // (`stagedCapacity * scaleHeads`), while the row guard above derives
+            // its capacity from the key buffer at THIS visit's width -- so a
+            // visit narrower than the widest one can pass that guard with more
+            // rows than the scale buffers hold. Both are checked here, against
+            // their own lengths, before either is bound.
+            let scaleRowBytes = heads * MemoryLayout<UInt16>.stride
+            let scaleCapacity = stagedKeyScales.length / max(1, scaleRowBytes)
+            guard rows <= scaleCapacity,
+                  stagedValueScales.length >= rows * scaleRowBytes else {
+                throw Inkling2ForwardError.unsupported(
+                    "this INT8 visit holds \(rows) row(s) of \(heads) KV-head scale(s), which "
+                        + "does not fit the workspace's \(scaleCapacity)-row scale staging: "
+                        + "build it for the geometry this sequence runs"
+                )
+            }
             let keyPointer = stagedKeys.contents().bindMemory(to: Int8.self, capacity: rows * width)
             let valuePointer = stagedValues.contents().bindMemory(to: Int8.self, capacity: rows * width)
             let keyScalePointer = stagedKeyScales.contents().bindMemory(
@@ -1754,6 +1770,10 @@ nonisolated public final class Inkling2MetalForward {
         expertArenas.append(Inkling2InstalledExpertArena(
             geometry: geometry, arena: arena, reader: reader
         ))
+        // The route tables name a slot per expert, so they belong to the arena
+        // that decided those slots: a re-install (the same geometry is replaced
+        // above) can keep the capacity and change the map.
+        mixtureTables.removeAll()
     }
 
     /// Fills every slot of every fixed-map arena, so the mixture may address an
@@ -1816,6 +1836,8 @@ nonisolated public final class Inkling2MetalForward {
     public func removeExpertArena() {
         for installed in expertArenas { installed.arena.evictAll() }
         expertArenas.removeAll()
+        // Its route tables address slots that no longer exist.
+        mixtureTables.removeAll()
     }
 
     private let pipelines: [String: MTLComputePipelineState]
@@ -6899,6 +6921,13 @@ nonisolated public final class Inkling2MetalForward {
         guard let encoder = finalCommand.makeComputeCommandEncoder() else {
             throw Inkling2ForwardError.unsupported("could not make a compute encoder")
         }
+        // Ended on every path: a throw from the read, the query or the norm
+        // weight would otherwise leave the encoder open, and Metal asserts on
+        // releasing one -- a Debug-build abort rather than the error the caller
+        // can handle. `ended` keeps the success path's end from being a second
+        // one, and `closeSegment` still runs after it, never with it open.
+        var ended = false
+        defer { if !ended { encoder.endEncoding() } }
         try blockRead(
             encoder: encoder, stack: positionState.blocks,
             stackRows: positionState.blocksCount,
@@ -6914,6 +6943,7 @@ nonisolated public final class Inkling2MetalForward {
             width: hiddenWidth, arena: finalArena
         )
         encoder.endEncoding()
+        ended = true
         try closeSegment()
         // Every visit wrote all of its rows, so the failure rollback above stands
         // down (this covers both the no-read-back arm and the read-back one).

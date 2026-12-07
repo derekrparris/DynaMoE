@@ -6448,6 +6448,42 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         }
     }
 
+    /// A visit NARROWER than the workspace's widest geometry is refused once it
+    /// holds more rows than the per-head scale staging can hold.
+    ///
+    /// The key-row guard divides the key buffer by the visit's own width, so a
+    /// narrow visit's capacity reads LARGER than the workspace's row count --
+    /// while the scale buffers are still sized by the widest geometry. Without
+    /// its own guard the staging memcpy writes past them.
+    func testANarrowerVisitCannotStageMoreRowsThanItsScaleBuffersHold() throws {
+        let (device, _, _) = try environment()
+        let config = try Inkling2Config.decode(jsonData: Data(Inkling2ConfigTests.smallJSON.utf8))
+        let kvWidth = config.numKeyValueHeads * config.headDim
+        let capacity = 6
+        let workspace = try Inkling2DeviceWorkspace(
+            device: device, config: config, stagedPositions: capacity, storage: .int8
+        )
+        // Half the workspace's row width: the key guard's capacity doubles to
+        // twelve rows, the scale staging keeps the workspace's six.
+        let narrowWidth = kvWidth / 2
+        let state = Inkling2VisitState(
+            isFullAttention: true, window: 8, stateWidths: [narrowWidth, narrowWidth, 64, 64],
+            historyDepth: 3, maxRows: 8, storage: .int8, heads: config.numKeyValueHeads
+        )
+        for index in 0..<8 {
+            _ = try state.append(
+                key: values(narrowWidth, seed: 200 + index),
+                value: values(narrowWidth, seed: 300 + index)
+            )
+        }
+        XCTAssertThrowsError(try workspace.stage(state)) { error in
+            XCTAssertTrue(
+                "\(error)".contains("scale staging"),
+                "the refusal must name what did not fit, got: \(error)"
+            )
+        }
+    }
+
     /// The whole attention half against the host's `attention`, on the real
     /// checkpoint: after this the half is checked stage by stage rather than
     /// only at its kernel.

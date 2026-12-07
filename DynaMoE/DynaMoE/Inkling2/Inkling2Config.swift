@@ -482,6 +482,16 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         }
 
         let numHiddenLayers = try requireInt(text, "num_hidden_layers", where: "text_config")
+        // Bounded BEFORE it sizes anything: a negative count traps in the
+        // `0..<numHiddenLayers` default below (a Range needs lower <= upper) and
+        // an absurd one is a corrupt file that would allocate for it, both
+        // ahead of `validate`, which is where the count is otherwise checked.
+        guard numHiddenLayers > 0, numHiddenLayers <= 1_000 else {
+            throw Inkling2ConfigError.invalidField(
+                "num_hidden_layers",
+                "\(numHiddenLayers) is not a layer count this engine can run (1...1000)"
+            )
+        }
         let hiddenSize = try requireInt(text, "hidden_size", where: "text_config")
         let numAttentionHeads = try requireInt(text, "num_attention_heads", where: "text_config")
         let numKeyValueHeads = try requireInt(text, "num_key_value_heads", where: "text_config")

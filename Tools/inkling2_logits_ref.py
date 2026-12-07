@@ -125,6 +125,11 @@ def _resolve_snapshot(pinned):
     """
     if os.path.isdir(pinned):
         return pinned
+    # The selftest uses no checkpoint, and it is the one mode advertised to run
+    # anywhere: resolving a snapshot at import time turned a missing download
+    # into a refusal that killed it before `main()` ran.
+    if "--selftest" in sys.argv:
+        return pinned
     root = os.path.dirname(pinned)
     if os.path.isdir(root):
         candidates = sorted(

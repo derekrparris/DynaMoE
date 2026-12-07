@@ -359,7 +359,24 @@ func inkling2StartServerFixture(
         try await Task.sleep(nanoseconds: 100_000_000)
     }
     await fixture.restore()
-    throw XCTSkip("the local server never answered /health on port \(port)")
+    // Not a skip. This helper OWNS the port it bound, so a server that never
+    // answers is a bind error or a crash -- and skipping is how that deletes
+    // every wire-level case in the suites that use it while the run reads green
+    // (the same rule `Inkling2DeviceKernelTests` states for its own server).
+    throw Inkling2ServerNeverAnswered(port: port)
+}
+
+/// The server a suite started never answered `/health`.
+///
+/// An ERROR rather than an `XCTSkip` on purpose: a missing model snapshot is a
+/// reason to skip, a server that failed to start is not.
+struct Inkling2ServerNeverAnswered: Error, CustomStringConvertible {
+    let port: Int
+
+    var description: String {
+        "the local server never answered /health on port \(port): a bind error or a crashed "
+            + "server, not a reason to skip these cases"
+    }
 }
 
 /// The store appends on a background queue, so a row assertion polls.

@@ -198,10 +198,34 @@ nonisolated public enum Inkling2Reply {
             // the block closes, so an unterminated one contributes nothing --
             // emitting the name and withdrawing it once the invoke marker
             // arrived would be a reduction that shrinks.
-            guard let close = text.range(
-                of: markers.endMessage, range: cursor..<text.endIndex
-            ) else { break }
-            let body = text[cursor..<close.lowerBound]
+            //
+            // Where the block really ends is the same question the content
+            // branch answers: its own closer, or the next structural marker,
+            // which opens another block. Searching only for the closer let a
+            // call that never wrote one swallow the following block and emit
+            // its role and content markers as ordinary text.
+            let openers = [
+                markers.endMessage, markers.model, markers.contentText,
+                markers.contentThinking, markers.contentModelEndSampling,
+                markers.beginOfText
+            ]
+            var boundary: Range<String.Index>?
+            for opener in openers {
+                guard let found = text.range(of: opener, range: cursor..<text.endIndex)
+                else { continue }
+                if boundary == nil || found.lowerBound < boundary!.lowerBound {
+                    boundary = found
+                }
+            }
+            guard let boundary else { break }
+            // Another block opened first: this one can never be completed (a
+            // later frame cannot take the marker back), so it stays dropped and
+            // the loop top reads the marker that ended it.
+            guard text[boundary.lowerBound...].hasPrefix(markers.endMessage) else {
+                cursor = boundary.lowerBound
+                continue
+            }
+            let body = text[cursor..<boundary.lowerBound]
             if let call = Inkling2ToolDialect.callBlock(in: body, markers: markers) {
                 content += Inkling2ToolDialect.canonicalBlock(
                     name: call.name, arguments: call.arguments
@@ -215,7 +239,7 @@ nonisolated public enum Inkling2Reply {
             } else {
                 content += body
             }
-            cursor = close.upperBound
+            cursor = text.index(boundary.lowerBound, offsetBy: markers.endMessage.count)
         }
         return Inkling2ReplyParts(
             reasoning: reasoning,

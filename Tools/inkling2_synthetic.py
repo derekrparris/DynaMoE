@@ -213,7 +213,13 @@ def write_json(name, value):
 # Token ids inside the fixture's OWN vocabulary (128 rows): the real
 # checkpoint's 200006/200054 would be refused by the strict config, which is
 # the validation working, not something to relax for a fixture.
-EOS_ID, PAD_ID, IMAGE_ID = VOCAB - 3, VOCAB - 2, VOCAB - 1
+#
+# EOS is the one id that must also sit inside the UNPADDED width: the sampler
+# only ever sees that many logits and the Swift loader refuses an EOS in the
+# padding band by name. It was `VOCAB - 3` (125 against 120), which made every
+# synthetic forward case fail at config decode. Pad and image stay in the
+# padding band on purpose -- their rows exist but can never be drawn.
+EOS_ID, PAD_ID, IMAGE_ID = UNPADDED - 1, VOCAB - 2, VOCAB - 1
 
 write_json("config.json", {
     "dtype": "bfloat16",

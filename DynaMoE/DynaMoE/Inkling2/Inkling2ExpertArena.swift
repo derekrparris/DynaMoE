@@ -1540,12 +1540,17 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         let elapsed = DispatchTime.now().uptimeNanoseconds - started
         let share = elapsed / UInt64(misses.count)
         let remainder = elapsed - share * UInt64(misses.count)
+        // Bytes are split like the time is: the remainder goes to the first few
+        // misses, so the per-fill sum is the read total instead of up to
+        // `misses.count - 1` bytes short of it.
+        let byteShare = read / misses.count
+        let byteRemainder = read % misses.count
         for (index, miss) in misses.enumerated() {
             recordFill(
                 slot: miss.slot, kept: miss.kept,
                 gateUpSourceOffset: miss.request.gateUpSourceOffset,
                 downSourceOffset: miss.request.downSourceOffset,
-                bytes: UInt64(read) / UInt64(misses.count),
+                bytes: UInt64(byteShare + (index < byteRemainder ? 1 : 0)),
                 preadNanoseconds: index == 0 ? share + remainder : share
             )
         }

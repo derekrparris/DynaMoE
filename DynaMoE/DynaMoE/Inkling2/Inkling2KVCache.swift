@@ -1002,8 +1002,13 @@ nonisolated public final class Inkling2VisitState {
         guard let base, ringWidth > 0, ringCapacity > 0 else { return }
         let start = ((ringHead + index) % ringCapacity) * ringWidth
         let count = min(ringWidth, row.count)
-        row.withUnsafeBufferPointer { source in
-            memcpy(base + start, source.baseAddress!, count * MemoryLayout<Float>.stride)
+        // An empty row has no base address to copy from, and `count` is 0
+        // exactly then: the guard keeps `baseAddress!` a proof rather than a
+        // trap on `append(key: [])`.
+        if count > 0 {
+            row.withUnsafeBufferPointer { source in
+                memcpy(base + start, source.baseAddress!, count * MemoryLayout<Float>.stride)
+            }
         }
         if count < ringWidth {
             memset(base + start + count, 0, (ringWidth - count) * MemoryLayout<Float>.stride)
