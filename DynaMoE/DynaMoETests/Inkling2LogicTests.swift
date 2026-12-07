@@ -5573,6 +5573,10 @@ final class Inkling2HostForwardTests: XCTestCase {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw XCTSkip("no reference dump at \(Self.dumpPath): run Tools/inkling2_goldens.py")
         }
+        // The dump records the checkpoint that produced it, and a dump left over
+        // from another snapshot is either a numeric failure naming the wrong
+        // cause or -- worse -- a pass on numbers that describe a different model.
+        try inkling2RequireReferenceSnapshot(object)
         return object
     }
 

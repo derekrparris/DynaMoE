@@ -893,15 +893,25 @@ nonisolated public struct Inkling2Prompt: Sendable {
     /// 182 of its 211 prompt rows, i.e. the first prompt plus exactly one
     /// generated token, instead of the 196 the pin actually held.
     ///
-    /// Returns nil when the text is not EXACTLY a rendering of this family's
-    /// assistant turn -- which is what a client's plain echo looks like, and
+    /// Returns nil when the text is not a shape this family's assistant turn
+    /// could have had -- which is what a client's plain echo looks like, and
     /// also what a shape this reduction cannot reproduce looks like (a block
     /// with no closer, a second thinking or text block, a call before the text,
     /// an empty thinking block). The caller then renders it as content, exactly
-    /// as it did before. Refusing is deliberate: a reduction that returns parts
-    /// the renderer cannot rebuild byte for byte puts a WRONG turn in the
-    /// prompt instead of an un-reused one, and the two failures look identical
-    /// from the outside -- a prefix that quietly stops matching.
+    /// as it did before.
+    ///
+    /// It CANONICALIZES rather than echoing: the parts are what the template
+    /// renders, so re-rendering them is the turn the pinned prompt holds -- not
+    /// necessarily the input bytes. A raw model-written call payload is
+    /// re-encoded with its top-level arguments sorted (pinned by
+    /// `testAReplayedCallKeepsItsNestedArguments`), and a turn missing its
+    /// end-sampling marker is given one. That is the point of the reduction:
+    /// the recorded generation is raw, the pinned prompt is the template's
+    /// rendering of it, and re-rendering reconstructs the latter. Refusing is
+    /// still deliberate for the shapes above: a reduction of a shape the
+    /// template never writes would put a WRONG turn in the prompt instead of
+    /// an un-reused one, and the two failures look identical from the outside
+    /// -- a prefix that quietly stops matching.
     public func splitRenderedAssistantTurn(
         _ text: String
     ) -> (reasoning: String?, content: String, calls: [Inkling2ToolCall])? {

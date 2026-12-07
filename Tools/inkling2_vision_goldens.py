@@ -141,10 +141,6 @@ def main():
     sequence = patch_tokens + 1  # each image starts with one class token
     assert captured["embeddings"].shape[0] == sequence, captured["embeddings"].shape
 
-    class_token = (
-        model.embeddings.class_embedding + model.embeddings.cls_position_embedding
-    ).detach().float()
-
     # The interpolation itself, recomputed exactly as the embeddings call it.
     from transformers.vision_utils import get_vision_interpolation_indices_and_weights
 
@@ -158,20 +154,18 @@ def main():
         return [[float(v) for v in row] for row in tensor.reshape(-1, tensor.shape[-1])]
 
     pixel_values = values.reshape(-1)
+    # Every field here is one a Swift gate reads (slice 119 removed the ones that
+    # were not: an emitted field with no consumer is a claim that drifts
+    # silently). `patchGrid`, the class token and the raw patch states are all
+    # recomputable from these, so they are printed rather than stored.
     payload = {
-        "checkpoint": SNAPSHOT.rsplit("/", 1)[-1],
         # What the Swift gate reads: which checkpoint produced these numbers.
-        # `checkpoint` above is the old field and no consumer reads it.
         "provenance": {"snapshot": SNAPSHOT},
         "cellRows": CELL_ROWS,
         "cellColumns": CELL_COLS,
         "cellSize": CELL,
-        "patchGrid": list(patch_grid),
         "towerTokens": patch_tokens,
         "sequenceLength": sequence,
-        "numChannels": CHANNELS,
-        "hiddenSize": config.hidden_size,
-        "numLayers": config.num_hidden_layers,
         "pixelCount": int(pixel_values.numel()),
         "pixelChecksum": float(pixel_values.double().sum()),
         "pixelSamples": [float(v) for v in pixel_values[:: max(1, pixel_values.numel() // 32)][:32]],
@@ -179,11 +173,9 @@ def main():
             "indices": indices.tolist(),
             "weights": weights.tolist(),
         },
-        "classToken": [float(v) for v in class_token],
         "embeddings": rows(captured["embeddings"]),
         "preLayernorm": rows(captured["pre_layernorm"]),
         "layers": [rows(captured[f"layer{index}"]) for index in range(len(model.layers))],
-        "patchStates": rows(out.last_hidden_state),
         "poolerOutput": rows(out.pooler_output),
     }
     json.dump(payload, open(OUTPUT, "w"))

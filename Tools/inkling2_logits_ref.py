@@ -98,6 +98,7 @@ nobody has verified, which is exactly how these three came to be missing.
 """
 import argparse
 import json
+import math
 import os
 import re
 import struct
@@ -509,14 +510,30 @@ def tail_payload(ref, ids, count=DEFAULT_CONTINUATION):
             continuation.append(top_ranking(row)[0][0])
 
     # Self-consistency, which is the docstring's "reproduces its own greedy
-    # run": every stored row's argmax must be the token the previous step drew.
+    # run" -- and it has to be a property that is NOT true by construction.
+    # Each stored row is the row at its own absolute position, so ONE forward
+    # over the prompt and the whole continuation must contain all of them, and
+    # its argmax there must be the next token the chain drew: a row taken from
+    # the wrong prefix, or keyed one position off, disagrees with it. Comparing
+    # a stored row's argmax with the token that row itself drew (what this
+    # check used to do) could never fail.
+    full_rows = [trim_row(row, width) for row in ref.rows(ids + continuation[:count])]
     for step, row in enumerate(stored):
-        expected = continuation[step + 1] if step + 1 < len(continuation) else None
+        position = prompt_count + step
+        if position >= len(full_rows):
+            break
+        want = full_rows[position]
         got = top_ranking(row)[0][0]
-        if expected is not None and got != expected:
+        expected = top_ranking(want)[0][0]
+        worst = max(
+            (abs(a - b) / max(1.0, abs(a), abs(b)) for a, b in zip(row, want)),
+            default=0.0,
+        )
+        if got != expected or worst > 1e-4:
             print(
-                f"WARNING: the greedy chain disagrees with itself at step {step}: "
-                f"stored row ranks {got}, the chain drew {expected}"
+                f"WARNING: the greedy chain disagrees with one full forward at step {step}: "
+                f"stored row ranks {got}, the forward ranks {expected}, worst relative "
+                f"difference {worst:.2e}"
             )
 
     positions = []
@@ -1035,11 +1052,18 @@ def selftest():
         len(ids) + step for step in range(4)
     ], "the continuation positions are not keyed at promptCount + step"
     assert not tail_problems(tail, 24, count=4), "; ".join(tail_problems(tail, 24, count=4))
-    # The chain is its own greedy run: each stored row's argmax is the next id.
+    # The chain is its own greedy run, checked against ONE forward over the
+    # whole prompt and continuation: a stored row compared with the token it
+    # itself drew could never fail.
+    full_rows = [trim_row(row, 24) for row in ref.rows(ids + tail["continuation"])]
     for step, row in enumerate(tail_rows):
+        position = len(ids) + step
+        assert full_rows[position] == row, (
+            f"step {step} stored row {position}, which the full forward does not contain"
+        )
         if step + 1 < len(tail["continuation"]):
-            assert top_ranking(row)[0][0] == tail["continuation"][step + 1], (
-                f"step {step} stored a row that does not reproduce the chain"
+            assert top_ranking(full_rows[position])[0][0] == tail["continuation"][step + 1], (
+                f"step {step} of the full forward does not reproduce the chain"
             )
 
     # The .npy container, parsed back without numpy, and with numpy when it is
@@ -1168,6 +1192,20 @@ def selftest():
 
     for label, problems in broken:
         assert problems, f"the contract check accepted a broken dump: {label}"
+
+    # The other direction of the key contract: every payload carries only what
+    # its constants document -- the keys a reader indexes plus the provenance
+    # this tool adds on purpose -- so a new field is a decision, not a drift.
+    assert set(prompt) <= PROMPT_KEYS, set(prompt) - PROMPT_KEYS
+    assert all(set(entry) <= PROMPT_ENTRY_KEYS for entry in prompt["positions"]), (
+        set().union(*(set(entry) for entry in prompt["positions"])) - PROMPT_ENTRY_KEYS
+    )
+    assert set(tail) <= TAIL_KEYS, set(tail) - TAIL_KEYS
+    assert set(index) <= TAIL_INDEX_KEYS, set(index) - TAIL_INDEX_KEYS
+    assert set(greedy) <= GREEDY_KEYS, set(greedy) - GREEDY_KEYS
+    assert all(set(entry) <= GREEDY_ENTRY_KEYS for entry in greedy["cases"]), (
+        set().union(*(set(entry) for entry in greedy["cases"])) - GREEDY_ENTRY_KEYS
+    )
 
     print(
         f"selftest: prompt {len(prompt['positions'])} position(s), tail "

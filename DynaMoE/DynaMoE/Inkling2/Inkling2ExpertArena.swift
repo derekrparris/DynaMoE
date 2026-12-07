@@ -331,8 +331,12 @@ nonisolated public final class Inkling2ArenaShardReader: @unchecked Sendable {
         // Checked before any read: a short read in the middle of a matrix is a
         // silently wrong weight row.
         for range in ranges {
+            // The sum is checked, not assumed: both terms are header-controlled,
+            // and `fileOffset + length` traps before the bounds compare could
+            // refuse it.
+            let (end, overflow) = range.fileOffset.addingReportingOverflow(range.length)
             guard range.fileOffset >= 0, range.length >= 0,
-                  range.fileOffset + range.length <= fileSize else {
+                  !overflow, end <= fileSize else {
                 throw Inkling2ArenaError.rangeOutsideTheShard(
                     path: path, offset: range.fileOffset,
                     length: range.length, fileSize: fileSize
@@ -1377,22 +1381,22 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         let base = buffer.contents().advanced(by: slot * geometry.slotBytes)
         let ranges = [
             Inkling2ArenaShardReader.Range(
-                fileOffset: Int(gateUpSourceOffset),
+                fileOffset: Int(clamping: gateUpSourceOffset),
                 destination: base.advanced(by: geometry.gateUpWeightOffset),
                 length: geometry.gateUpWeightBytes
             ),
             Inkling2ArenaShardReader.Range(
-                fileOffset: Int(gateUpScaleSourceOffset),
+                fileOffset: Int(clamping: gateUpScaleSourceOffset),
                 destination: base.advanced(by: geometry.gateUpScaleOffset),
                 length: geometry.gateUpScaleBytes
             ),
             Inkling2ArenaShardReader.Range(
-                fileOffset: Int(downSourceOffset),
+                fileOffset: Int(clamping: downSourceOffset),
                 destination: base.advanced(by: geometry.downWeightOffset),
                 length: geometry.downWeightBytes
             ),
             Inkling2ArenaShardReader.Range(
-                fileOffset: Int(downScaleSourceOffset),
+                fileOffset: Int(clamping: downScaleSourceOffset),
                 destination: base.advanced(by: geometry.downScaleOffset),
                 length: geometry.downScaleBytes
             )
@@ -1505,22 +1509,22 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
             let base = buffer.contents().advanced(by: miss.slot * geometry.slotBytes)
             let request = miss.request
             ranges.append(Inkling2ArenaShardReader.Range(
-                fileOffset: Int(request.gateUpSourceOffset),
+                fileOffset: Int(clamping: request.gateUpSourceOffset),
                 destination: base.advanced(by: geometry.gateUpWeightOffset),
                 length: geometry.gateUpWeightBytes
             ))
             ranges.append(Inkling2ArenaShardReader.Range(
-                fileOffset: Int(request.gateUpScaleSourceOffset),
+                fileOffset: Int(clamping: request.gateUpScaleSourceOffset),
                 destination: base.advanced(by: geometry.gateUpScaleOffset),
                 length: geometry.gateUpScaleBytes
             ))
             ranges.append(Inkling2ArenaShardReader.Range(
-                fileOffset: Int(request.downSourceOffset),
+                fileOffset: Int(clamping: request.downSourceOffset),
                 destination: base.advanced(by: geometry.downWeightOffset),
                 length: geometry.downWeightBytes
             ))
             ranges.append(Inkling2ArenaShardReader.Range(
-                fileOffset: Int(request.downScaleSourceOffset),
+                fileOffset: Int(clamping: request.downScaleSourceOffset),
                 destination: base.advanced(by: geometry.downScaleOffset),
                 length: geometry.downScaleBytes
             ))

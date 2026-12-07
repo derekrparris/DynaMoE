@@ -209,9 +209,13 @@ nonisolated public enum Inkling2Element {
     /// Zero and negative values have no code; they map to the smallest exponent.
     public static func encodeE8M0(_ value: Float) -> UInt8 {
         guard value > 0, value.isFinite else { return 0 }
-        // `Float.exponent` is -126 for EVERY subnormal, so a subnormal is
-        // normalized before its binade is read: 2^-127 is byte 0's own value
-        // and has to encode back to 0, not to 1.
+        // A subnormal is normalized before its binade is read, so `exponent` and
+        // the `mantissa` below are always those of a NORMAL value: 2^-127 is
+        // byte 0's own value and has to encode back to 0, not to 1. Swift's
+        // `Float.exponent` reports the true exponent even for a subnormal
+        // (`leastNonzeroMagnitude` is -149), so on this toolchain the shift
+        // cancels exactly; it is kept because the arithmetic below assumes the
+        // value it reads is normal.
         var scaled = value
         var shift = 0
         if scaled < Float.leastNormalMagnitude {

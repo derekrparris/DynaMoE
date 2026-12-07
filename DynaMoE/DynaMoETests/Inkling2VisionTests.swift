@@ -1249,7 +1249,11 @@ extension Inkling2VisionTests {
                 }
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
-            try XCTSkipUnless(listening, "the local server never answered /health on port \(port)")
+            // This case OWNS the port, so a server that never answers is a
+            // failure, not a skip: skipping here is how a bind error or a
+            // crashed server makes the only vision-over-HTTP witness silently
+            // disappear while the run reads green.
+            guard listening else { throw Inkling2ServerNeverAnswered(port: port) }
             try await body(store)
         } catch {
             await ServerController.shared.stop()

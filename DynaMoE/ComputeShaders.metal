@@ -13919,6 +13919,12 @@ kernel void inkling_block_read_f32(
         float score = threadgroup_reduce_sum(localDot, sharedWarpSums, tid, tgSize) * rsqrt((float)width);
         localMax = max(localMax, score);
     }
+    // The inverses were written by lane 0 above and are read by every lane
+    // below; the only thing that ordered them was a later reduction's own
+    // barrier, which is no barrier at all for the LAST row when `rows` is 1
+    // (nothing runs between its write and the second loop's first read). One
+    // barrier here covers every row.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float maximum = localMax;
     float denominator = 0.0f;
     for (uint row = 0; row < rows; row++) {
@@ -16408,8 +16414,12 @@ inline void inkling_expert_row_group_body(
                     inkling_expert_weight<MODE>((uint)((packed >> 60) & 0xFu)) * scale) * act3.w;
                 }
             }
-        } else if (!layoutIsNVFP4 && vectorLoads && blockSize == 32
+        } else if (!layoutIsNVFP4 && vectorLoads && activationAligned && blockSize == 32
                    && first + 32 <= logicalColumns) {
+            // The same alignment rule the NVFP4 branch above applies: the
+            // activation base carries the route, and a route stride that is even
+            // but not a multiple of four leaves these loads misaligned, which
+            // Metal answers with rubbish rather than a fault.
             float4 act0 = *((device const float4*)(in));
             float4 act1 = *((device const float4*)(in + 4));
             float4 act2 = *((device const float4*)(in + 8));

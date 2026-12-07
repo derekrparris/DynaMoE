@@ -2586,13 +2586,15 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let workspace = try Inkling2DeviceWorkspace(
             device: device, config: config, stagedPositions: positions, storage: .float32
         )
+        let previousSlotTable = Inkling2WeightCatalog.usesSlotTable
+        let previousBankHeaders = Inkling2DeviceWeights.cachesBankHeaders
         defer {
             forward.visitRunner = nil
             forward.positionRunner = nil
             forward.headRunner = nil
             executor.removeExpertArena()
-            Inkling2WeightCatalog.usesSlotTable = true
-            Inkling2DeviceWeights.cachesBankHeaders = true
+            Inkling2WeightCatalog.usesSlotTable = previousSlotTable
+            Inkling2DeviceWeights.cachesBankHeaders = previousBankHeaders
         }
         _ = try inkling2InstallExpertArenas(
             executor: executor, weights: deviceWeights, summary: summary,
@@ -3365,7 +3367,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // Slice 67's own driver, with slice 69's chunk seam pinned OFF: this case
         // asserts bit-identity, and a chunk's slot kernels are a different
         // reduction order (1.1e-06 over a whole prompt, `testAChunkOfEight…`).
+        // Restored like every sibling site: XCTest runs cases in one process,
+        // so leaving a global seam off changes the shape of every later case.
+        let previousBatching = Inkling2MetalForward.batchesPrefillProjections
         Inkling2MetalForward.batchesPrefillProjections = false
+        defer { Inkling2MetalForward.batchesPrefillProjections = previousBatching }
         func install(_ arm: Arm) {
             if arm.installsBlockRunner {
                 forward.positionRunner = nil
@@ -8232,7 +8238,7 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// -- configure, a 384-token call turn and a 25-token continuation --
     /// measured 64.6 s on an M5 Max (slice 86). It is the family's only
     /// end-to-end tool witness, so it belongs in a default run.
-    func testATurnAnswersAfterAToolResultOnThePublishedCheckpoint() async throws {
+    func testATurnAnswersAfterAToolResultOnThePublishedCheckpoint() throws {
         let snapshot = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(Inkling2PublishedTensorTests.snapshotRelativePath)
         guard FileManager.default.fileExists(atPath: snapshot.path) else {
@@ -11100,7 +11106,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             // while the run reads green (the shape the port table exists to
             // eliminate). A missing snapshot is skipped earlier, by name.
             guard listening else {
-                return XCTFail("the local server never answered /health on port \(port)")
+                XCTFail("the local server never answered /health on port \(port)")
+                // The trailing cleanup is not reached by a `return`, and this
+                // suite shares the process: leave the server settings and the
+                // engine as they were found.
+                await ServerController.shared.stop()
+                restore()
+                return
             }
 
             // One non-streaming OpenAI turn.

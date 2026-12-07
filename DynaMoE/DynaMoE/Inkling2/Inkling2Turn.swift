@@ -41,6 +41,7 @@ nonisolated public enum Inkling2TurnError: Error, Equatable, CustomStringConvert
     case emptyPrompt
     case promptTooLong(promptTokens: Int, limit: Int)
     case prefillFailed(position: Int, underlying: String)
+    case decodeFailed(position: Int, underlying: String)
     case imageRowOutOfRange(position: Int, promptTokens: Int)
     case imageRowsNotSupported(position: Int)
 
@@ -53,6 +54,8 @@ nonisolated public enum Inkling2TurnError: Error, Equatable, CustomStringConvert
                 + "\(limit); raise the max-token budget or shorten the prompt."
         case .prefillFailed(let position, let underlying):
             return "❌ Inkling 2 prefill failed at position \(position): \(underlying)"
+        case .decodeFailed(let position, let underlying):
+            return "❌ Inkling 2 decode failed at position \(position): \(underlying)"
         case .imageRowOutOfRange(let position, let promptTokens):
             return "❌ Inkling 2 was given an image row for position \(position), but the prompt "
                 + "is \(promptTokens) tokens long."
@@ -175,7 +178,12 @@ extension Inkling2CPUForward: Inkling2PositionForward {
     }
 
     public func forwardToken(_ token: Int, position: Int) throws -> [Float] {
-        try forwardToken(token: UInt32(token), position: position)
+        // `UInt32(Int)` TRAPS on a negative id; a caller's bad id is a refusal,
+        // not a crash.
+        guard let id = UInt32(exactly: token) else {
+            throw Inkling2ForwardError.unsupported("token id \(token) is not a UInt32")
+        }
+        return try forwardToken(token: id, position: position)
     }
 
     public func forwardRow(_ row: [Float], position: Int) throws -> [Float] {
@@ -284,7 +292,8 @@ nonisolated public enum Inkling2TurnRunner {
     ///   - shouldFreeze: `(text) -> completes a tool call`. Called after each
     ///     appended token.
     ///   - decode: decodes the generated sequence so far.
-    ///   - onPrefill: `(positions done, total)`.
+    ///   - onPrefill: `(positions done, total)`, both relative to the reused
+    ///     prefix (the reused rows were never processed by this run).
     ///   - onText: `(text, tokens generated)` at most once per token.
     ///   - isCancelled: consulted before every prefill CHUNK and every draw
     ///     (`prefillChunk` is what makes a position a cancellation point).
@@ -329,6 +338,11 @@ nonisolated public enum Inkling2TurnRunner {
         var reusable = proposed > 0
             ? forward.reusablePrefix(proposedPrefix: proposed, promptTokenIds: promptTokenIds)
             : 0
+        // The protocol promises how much can be SKIPPED, not that a position is
+        // left: an executor holding the whole prompt answers `count`, the
+        // prefill loop below would never run, and the first draw would sample
+        // from no logits at all. The last prompt position is always run.
+        reusable = min(reusable, max(0, promptTokenIds.count - 1))
         // The reuse point can be SHORTER than what the cache holds -- a
         // re-rendered call turn, an echo that is not the recorded raw
         // generation, an edited message all diverge inside the pinned prefix --
@@ -414,7 +428,10 @@ nonisolated public enum Inkling2TurnRunner {
                 }
             }
             position = end
-            onPrefill(position, promptTokenIds.count)
+            // Relative to the reused prefix, like the caller's opening line and
+            // the DeepSeek loop: the reused rows were never processed, so
+            // counting them as done overstates both progress and positions/s.
+            onPrefill(position - reusable, promptTokenIds.count - reusable)
         }
 
         var generated: [UInt32] = []
@@ -477,8 +494,14 @@ nonisolated public enum Inkling2TurnRunner {
                 break
             }
             recent.append(token)
-            if recent.count > 24 { recent.removeFirst() }
-            if recent.count == 24, Set(recent).count <= 2 {
+            if recent.count > 64 { recent.removeFirst() }
+            // The shared rule rather than "two distinct ids in the last 24":
+            // that caught periods 1-2 only, and a period-3+ loop is the common
+            // shape of a broken graph. The rule needs the whole cycle inside the
+            // window (period 8 spans 32 tokens) and judges a unit by its text, so
+            // a run of formatting tokens is not a cycle.
+            if recent.count >= 24,
+               TurnTextSplitter.detectDegenerateCycle(tokenIds: recent, decodeUnit: decode) != nil {
                 finishReason = .degenerateCycle
                 break
             }
@@ -486,7 +509,7 @@ nonisolated public enum Inkling2TurnRunner {
                 logits = try forward.forwardToken(Int(token), position: nextPosition)
                 forwardedGenerated += 1
             } catch {
-                throw Inkling2TurnError.prefillFailed(position: nextPosition, underlying: "\(error)")
+                throw Inkling2TurnError.decodeFailed(position: nextPosition, underlying: "\(error)")
             }
         }
 

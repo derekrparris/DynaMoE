@@ -59,6 +59,11 @@ def main():
         open(PROMPT_PATH).read(), add_special_tokens=False
     )["input_ids"]
     print(f"prompt: {len(ids)} tokens")
+    if len(ids) < 104:
+        raise SystemExit(
+            f"this prompt is {len(ids)} token(s); the tail comparison needs at least 104 "
+            "(88 for the text tail, 16 for the window it measures)"
+        )
 
     model = Inkling2LoopForConditionalGeneration.from_pretrained(
         SNAPSHOT, dtype=torch.float32, device_map="cpu", low_cpu_mem_usage=True
@@ -111,7 +116,9 @@ def main():
         for row in range(len(ids) - TAIL_ROWS, len(ids)):
             cells.append(f"{np.abs(rows['prompt'][row] - rows[label][row]).max():9.4f}")
         print(f"{label:>10s} {len(payload):7d} " + " ".join(cells))
-    early = max(np.abs(rows["prompt"][row] - rows["text16"][row]).max() for row in range(0, len(ids) - TAIL_ROWS - 2, 16))
+    early_rows = list(range(0, len(ids) - TAIL_ROWS - 2, 16))
+    assert early_rows, "no rows well before the tail: the prompt is too short for this comparison"
+    early = max(np.abs(rows["prompt"][row] - rows["text16"][row]).max() for row in early_rows)
     print()
     print(f"rows well before the tail move by at most {early:.2e}, so the instability is")
     print("confined to a dump's last few rows: a per-position gate drops those and keeps the rest.")

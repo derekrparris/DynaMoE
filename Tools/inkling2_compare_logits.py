@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Per-position comparison of the Inkling 2 port against the reference.
 
-This is the offline half of the logit-fidelity investigation: the port dumps its
-logits from `testTheHostRankingMatchesTheReferencePositionByPosition`
-(`/tmp/inkling2_tool_logits_mine.json`) and the reference dumps its own from
-`Tools/inkling2_logits_ref.py prompt` -- twice, in BF16 (the checkpoint's shipped
-dtype) and in FP32. The FP32 run is the yardstick, not the BF16 one: the BF16
+This is the offline half of the logit-fidelity investigation: the reference dumps
+its logits from `Tools/inkling2_logits_ref.py prompt` -- twice, in BF16 (the
+checkpoint's shipped dtype) and in FP32 -- and the port's rows are the device
+dump `testWhereTheDeviceContinuationLeavesTheReference` writes
+(`/tmp/inkling2_port_device_rows.{bin,json}`, preferred) or, as a fallback, a
+hand-made `/tmp/inkling2_tool_logits_mine.json` (nothing in the repository writes
+that file; it is kept for a manual dump). The FP32 run is the yardstick, not the
+BF16 one: the BF16
 reference disagrees with its own FP32 run by ~0.27 mean / 3.7 max, flipping its
 argmax at one position and its top-4 set at two, so a port that merely differs
 from BF16 has not been shown wrong.
@@ -13,7 +16,8 @@ from BF16 has not been shown wrong.
     /tmp/inkling_venv/bin/python Tools/inkling2_compare_logits.py
 
 Inputs (all optional except the port's dump; a missing one is skipped):
-    /tmp/inkling2_tool_logits_mine.json    the port
+    /tmp/inkling2_port_device_rows.{bin,json} the port, device (written by the test)
+    /tmp/inkling2_tool_logits_mine.json    the port, manual/legacy JSON fallback
     /tmp/inkling2_tool_logits_full.npy     reference, BF16
     /tmp/inkling2_tool_logits_full_fp32.npy reference, FP32
 

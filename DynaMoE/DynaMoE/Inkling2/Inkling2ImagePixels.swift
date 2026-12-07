@@ -25,14 +25,14 @@ import ImageIO
 
 nonisolated public enum Inkling2ImagePixelsError: LocalizedError, Equatable {
     case undecodable
-    case tooLarge(pixels: Int, limit: Int)
+    case tooLarge(side: Int, limit: Int)
 
     public var errorDescription: String? {
         switch self {
         case .undecodable:
             return "That image could not be decoded."
-        case .tooLarge(let pixels, let limit):
-            return "That image is \(pixels) pixels; the limit is \(limit)."
+        case .tooLarge(let side, let limit):
+            return "That image is \(side) pixels on its longest side; the limit is \(limit)."
         }
     }
 }
@@ -99,6 +99,10 @@ nonisolated public enum Inkling2ImagePixels {
 
     /// Decodes `data` (any format ImageIO reads) into upright RGB, applying EXIF
     /// orientation and the alpha composite.
+    ///
+    /// The orientation transform comes from ImageIO's thumbnail path; the plain
+    /// image fallback (taken only when ImageIO cannot make a thumbnail) does not
+    /// apply it, so a rotated source would decode transposed there.
     public static func decode(_ data: Data) throws -> RGB {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetCount(source) > 0 else {
@@ -116,9 +120,13 @@ nonisolated public enum Inkling2ImagePixels {
         let sourceHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
         if let sourceWidth, let sourceHeight, sourceWidth > 0, sourceHeight > 0,
            max(sourceWidth, sourceHeight) > maximumSourceSide {
+            // The check is on the longest SIDE, so the error carries one: an
+            // area pair here told an operator a 5000x100 refusal was 500,000
+            // pixels against a 16,777,216 limit, i.e. under the limit it was
+            // refused for.
             throw Inkling2ImagePixelsError.tooLarge(
-                pixels: sourceWidth * sourceHeight,
-                limit: maximumSourceSide * maximumSourceSide
+                side: max(sourceWidth, sourceHeight),
+                limit: maximumSourceSide
             )
         }
         var options: [CFString: Any] = [
@@ -142,8 +150,8 @@ nonisolated public enum Inkling2ImagePixels {
         }
         guard max(image.width, image.height) <= maximumSourceSide else {
             throw Inkling2ImagePixelsError.tooLarge(
-                pixels: image.width * image.height,
-                limit: maximumSourceSide * maximumSourceSide
+                side: max(image.width, image.height),
+                limit: maximumSourceSide
             )
         }
         return try decode(image)
@@ -159,7 +167,7 @@ nonisolated public enum Inkling2ImagePixels {
         // cell grid is derived per side.
         guard max(width, height) <= maximumSourceSide else {
             throw Inkling2ImagePixelsError.tooLarge(
-                pixels: pixels, limit: maximumSourceSide * maximumSourceSide
+                side: max(width, height), limit: maximumSourceSide
             )
         }
         // A 24-bit sRGB context is refused on this OS, so the draw goes through

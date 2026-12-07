@@ -567,6 +567,18 @@ nonisolated public final class Inkling2CPUForward {
     ) throws -> [Int: [Float]] {
         let count = tokenIds.count
         guard count > 0 else { return [:] }
+        // A block is a run of consecutive positions appended to ONE sequence,
+        // so a start that disagrees with what has been committed makes every
+        // retained KV row read as a different position (the distance is
+        // `position - (windowStart + row)`) with nothing to throw: the cache
+        // stays self-consistent and the answer is confidently wrong. The walk
+        // refuses the same mismatch by name; this is the same rule.
+        guard startPosition == sequence.committedPositions else {
+            throw Inkling2ForwardError.unsupported(
+                "the block starts at \(startPosition) but this sequence has committed "
+                    + "\(sequence.committedPositions) positions; a block continues a sequence"
+            )
+        }
         try sequence.checkCapacity(position: startPosition + count - 1, rows: count)
         // Every position's embedding first: a position's visits read only its
         // own hidden state, so nothing depends on the order of this pass.

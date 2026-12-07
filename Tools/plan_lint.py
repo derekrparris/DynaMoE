@@ -56,12 +56,26 @@ def read_tests(root):
     """
     classes = {}
     directory = os.path.join(root, "DynaMoE", "DynaMoETests")
+    sources = []
     for name in sorted(os.listdir(directory)):
         if not name.endswith(".swift"):
             continue
         path = os.path.join(directory, name)
         with open(path, encoding="utf-8") as handle:
-            lines = handle.read().split("\n")
+            sources.append((name, handle.read().split("\n")))
+    # Pass one: every class declaration, from every file. An extension is only
+    # attributable to a class that is already known, and the files are read in
+    # name order -- so `extension Inkling2VisionTests` in
+    # `Inkling2PhaseFiveTests.swift` used to be dropped because
+    # `Inkling2VisionTests.swift` sorts after it, and a real case was reported
+    # as naming nothing.
+    for name, lines in sources:
+        for line in lines:
+            opened = _CLASS.match(line)
+            if opened:
+                classes.setdefault(opened.group(1), {"file": name, "cases": set()})
+    # Pass two: walk each file's declaration bodies.
+    for name, lines in sources:
         current = None
         for line in lines:
             # A declaration's body ends at the first `}` in column zero. Counting
@@ -76,7 +90,6 @@ def read_tests(root):
                 opened = _CLASS.match(line)
                 if opened:
                     current = opened.group(1)
-                    classes.setdefault(current, {"file": name, "cases": set()})
                     continue
                 extended = _EXTENSION.match(line)
                 if extended and extended.group(1) in classes:

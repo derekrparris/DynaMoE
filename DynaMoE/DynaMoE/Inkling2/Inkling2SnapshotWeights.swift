@@ -117,13 +117,20 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
                 "\(ref.name): shape \(ref.shape) cannot describe a tensor on this machine"
             )
         }
-        let (end, offsetOverflow) = Int(offset).addingReportingOverflow(length)
+        // `Int(offset)` is itself a TRAPPING conversion on a header-controlled
+        // value, so it has to refuse before the checked add can run.
+        guard let start = Int(exactly: offset) else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(ref.name): byte offset \(offset) does not fit this machine's Int"
+            )
+        }
+        let (end, offsetOverflow) = start.addingReportingOverflow(length)
         guard !offsetOverflow, end <= buffer.length else {
             throw Inkling2ForwardError.shapeMismatch(
                 "\(ref.name) needs \(length) bytes at \(offset) of a \(buffer.length)-byte shard"
             )
         }
-        return UnsafeRawPointer(buffer.contents().advanced(by: Int(offset)))
+        return UnsafeRawPointer(buffer.contents().advanced(by: start))
     }
 
     static func elementWidth(_ dtype: String) -> Int {

@@ -40,8 +40,9 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// its own, so the staging is a second copy of the growing cache at the same
     /// element width. It is not per visit -- one buffer holds the sequence --
     /// and a plan that ignored it priced a context the workspace could not
-    /// allocate: at the checkpoint's 1M declaration the two buffers are 15.8 GB
-    /// on their own, which is what an app turn tried to allocate on 16 GB.
+    /// allocate: at the checkpoint's 1M declaration the two buffers are 8 GiB
+    /// on their own at FP32 (2 x 1,024 values x 4 B x 1,048,576 positions),
+    /// which is what an app turn tried to allocate on 16 GB.
     public let kvStagingBytesPerPosition: Int
     /// Growing full-attention caches: eight visits x K+V x head_dim x kv heads.
     public let fullAttentionCacheBytes: Int
@@ -56,8 +57,12 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     public let denseWeightBytes: Int
     /// Routed experts' packed bytes for ONE resident slot: the weights AND both
     /// block-scale banks, because a slot is a byte copy of all four ranges, and
-    /// the mean over the layers that carry banks (the published checkpoint's two
-    /// quantized layouts differ by a few percent). The per-expert amax is not
+    /// the MEAN over the layers that carry banks. The two published layouts are
+    /// not close -- an MXFP8 slot is about 1.8x an NVFP4 one -- and the mean is
+    /// safe only because `installInklingExpertArenas` divides each layout's
+    /// share of the budget by that layout's OWN slot size, so it cancels. Do
+    /// not use this number to reason about one layout's resident set. The
+    /// per-expert amax is not
     /// here -- it is one scalar read into a route entry, never stored in a slot.
     public let bytesPerExpertSlot: Int
     /// Expert slots the streamer allocates BESIDE the residents: one PER LAYOUT
@@ -371,8 +376,10 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             // cancelled in `installInklingExpertArenas` (which multiplies the
             // count back out to a budget) so nothing crashed, which is exactly why
             // it lasted. The mean over the layers that contributed is what a slot
-            // costs, and the checkpoint's two quantized layouts differ by only a
-            // few percent.
+            // costs, and it cancels in `installInklingExpertArenas` because each
+            // layout divides its share by its own slot size -- the two published
+            // layouts are ~1.8x apart, so the mean is a unit of account and not
+            // a description of either.
             bytesPerExpertSlot: expertLayers.isEmpty ? 0 : expertSlot / expertLayers.count,
             // Per LAYOUT, because `installInklingExpertArenas` builds one arena
             // per quantized layout and gives each its own scratch slots. Pricing

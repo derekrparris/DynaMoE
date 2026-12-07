@@ -78,6 +78,7 @@ has verified: this runs anywhere Python does.
 """
 import argparse
 import json
+import math
 import os
 import sys
 from collections import Counter
@@ -343,7 +344,13 @@ class Candidate:
         try:
             self.module.register_forward_hook(hook, with_kwargs=True)
         except TypeError:
-            self.module.register_forward_hook(hook)
+            # A torch without `with_kwargs` calls a hook with three arguments,
+            # so registering the four-argument one above would raise on the
+            # first forward -- worse than not hooking at all.
+            def plain_hook(module, args, output):
+                self.fires.append(output)
+                self.visit_mark.append(visit_counter())
+            self.module.register_forward_hook(plain_hook)
 
     def describe(self):
         dims = [shape_of(fire) for fire in self.fires[:1]]
@@ -388,7 +395,11 @@ class Capture:
             try:
                 layer.register_forward_hook(hook, with_kwargs=True)
             except TypeError:
-                layer.register_forward_hook(hook)
+                # Three arguments without `with_kwargs`; see Candidate.bind.
+                def plain_hook(module, args, output, idx=index):
+                    self.visits.append({"physicalLayer": idx, "output": as_row(output)})
+                    self._fires += 1
+                layer.register_forward_hook(plain_hook)
         self.bound["layers"] = f"{label} ({len(layers)} layer(s))"
         return len(layers)
 
@@ -623,6 +634,22 @@ def provenance_problems(payload, problems):
         )
 
 
+def _non_finite(values):
+    """The entries of a numeric row that are not finite numbers.
+
+    A NaN passes every other check here (it IS a float, and every comparison
+    with it is False), and then `json.dump` writes the literal `NaN`, which the
+    Swift gates cannot parse -- so their `try?` turns one bad reference value
+    into a SKIP, which reads as "not run" rather than "wrong".
+    """
+    return [
+        value for value in values
+        if not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+    ]
+
+
 def contract_problems(payload, bias_payload=None, vocabulary=None,
                       visits=48, expected_layers=24, core_layers=12, passes=3,
                       require_captures=True):
@@ -645,6 +672,8 @@ def contract_problems(payload, bias_payload=None, vocabulary=None,
     logits = payload.get("logits")
     if not isinstance(logits, list) or not logits:
         problems.append("logits must be a non-empty list")
+    elif _non_finite(logits):
+        problems.append("logits carries a non-finite value, so no row can be ranked from it")
     elif vocabulary is not None and len(logits) != vocabulary:
         problems.append(f"logits is {len(logits)} wide, the vocabulary is {vocabulary}")
 
@@ -661,6 +690,9 @@ def contract_problems(payload, bias_payload=None, vocabulary=None,
                 break
             if not isinstance(entry["output"], list) or not entry["output"]:
                 problems.append(f"visit {index} output is not a non-empty list")
+                break
+            if _non_finite(entry["output"]):
+                problems.append(f"visit {index} output carries a non-finite value")
                 break
         # The gate counts each layer's occurrences in dump order to recover the
         # pass, so every core layer must appear exactly `passes` times and every
@@ -700,6 +732,8 @@ def contract_problems(payload, bias_payload=None, vocabulary=None,
     final_read = payload.get("finalRead")
     if final_read is not None and (not isinstance(final_read, list) or not final_read):
         problems.append("finalRead is present but not a non-empty list")
+    elif final_read and _non_finite(final_read):
+        problems.append("finalRead carries a non-finite value")
     elif require_captures and not final_read:
         problems.append(
             "the finalRead capture is missing: `blockResidual` is checked against it"
