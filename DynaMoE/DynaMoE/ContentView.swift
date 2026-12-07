@@ -8164,7 +8164,7 @@ struct ContentView: View {
                     }
                 }
                 if shouldForceSynthesis {
-                    let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                     let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
                         """
@@ -8636,7 +8636,7 @@ struct ContentView: View {
                                 includeThinkSuffix: thinkingEnabled
                             )
                         }
-                        let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                        let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                         // Gemma keeps the tool call and its response in one model turn (no
                         // <turn|> between them), so the assistant text is not closed here and
                         // the response turn is appended with no separator. DeepSeek V4.1
@@ -8711,7 +8711,7 @@ struct ContentView: View {
                             )
                         }
                         if (shouldForceSynthesis || escalateToSynthesis) && !ranCompleteTool {
-                            let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                            let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                             let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                             let toolResponseContext = toolResponses.map { AgentHarness.renderToolResultForModel($0) }.joined(separator: "\n")
                             let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
@@ -8790,7 +8790,7 @@ struct ContentView: View {
                             // once the relay turn launches.
                             let pendingRelay = await self.gatherCompletedSubagentRelayResponses(forSession: sessionId)
                             if !pendingRelay.isEmpty {
-                                let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                                let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                                 let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                                 let relayContext = pendingRelay.joined(separator: "\n\n")
                                 let relayDirective = ChatPromptFormatter.harnessInstructionSuffix(
@@ -8897,7 +8897,7 @@ struct ContentView: View {
                             thinkingEnabled: thinkingEnabled
                         )
                     }
-                    let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                     // The suffix carries its own separator: this family's template
                     // writes no whitespace between messages, ChatML wants one newline.
@@ -8966,7 +8966,7 @@ struct ContentView: View {
                             thinkingEnabled: thinkingEnabled
                         )
                     }
-                    let endTag = ChatPromptFormatter.assistantTurnTerminator(modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
+                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                     // The suffix carries its own separator: this family's template
                     // writes no whitespace between messages, ChatML wants one newline.

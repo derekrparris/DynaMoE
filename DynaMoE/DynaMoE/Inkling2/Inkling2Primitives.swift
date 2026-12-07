@@ -234,7 +234,7 @@ nonisolated public enum Inkling2Element {
         return UInt8(biased)
     }
 
-    /// Rounds to the nearest BF16 value (eight explicit mantissa bits, ties to
+    /// Rounds to the nearest BF16 value (seven explicit mantissa bits, ties to
     /// even), which is what Transformers' dequantize-then-BF16 projection does.
     /// Kept here rather than using `Float16`-style conversions because BF16 is
     /// not a Swift type: it is the top 16 bits of a Float32.
@@ -629,9 +629,12 @@ nonisolated public enum Inkling2Math {
         let width = stacked.first?.count ?? 0
         guard width > 0, !queries.isEmpty else { return queries.map { _ in [] } }
         // A ragged stack is what the scalar rule would trap on, so this form
-        // hands it back rather than reading past a short row.
-        guard stacked.allSatisfy({ $0.count >= width }),
-              queries.allSatisfy({ $0.count >= width }) else {
+        // hands it back rather than reading past a short row -- and hand back a
+        // LONGER one too: the scalar rule normalizes each row over its own
+        // length, so running this form's fixed `width` over it would answer a
+        // different number, not a rounding of the same one.
+        guard stacked.allSatisfy({ $0.count == width }),
+              queries.allSatisfy({ $0.count == width }) else {
             return blockResidualRead(blockStates: blockStates, partial: partial, queries: queries)
         }
         let length = vDSP_Length(width)

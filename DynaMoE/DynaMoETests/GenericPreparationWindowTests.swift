@@ -288,6 +288,12 @@ final class GenericPreparationWindowTests: XCTestCase {
     func testTheDescriptorsATurnUsesAreTheOnesAFreshBuildProduces() throws {
         let directory = try nanbeige43SnapshotDirectory()
         let loaded = try nanbeige43ConfigureAppOrderEngine(directory: directory)
+        // The teardown is a `defer`, like every sibling case: the shard buffers
+        // are `bytesNoCopy` views of the engine's mappings, so a throw between
+        // here and the end would leave the shared engine configured while
+        // `loaded` (the mappings' owner) goes out of scope -- the next case
+        // would then read freed memory rather than fail cleanly.
+        defer { nanbeige43UnconfigureAppOrderEngine() }
         let engine = CompletionEngine.shared
 
         let served = engine.layerDescriptors()
@@ -310,6 +316,7 @@ final class GenericPreparationWindowTests: XCTestCase {
         )
 
         // An unload has no layers to describe: the cache goes with the checkpoint.
+        // (The teardown is deferred above and is idempotent.)
         nanbeige43UnconfigureAppOrderEngine()
         _ = loaded.engine
         XCTAssertTrue(

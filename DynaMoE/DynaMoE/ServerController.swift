@@ -1903,10 +1903,18 @@ final class ServerController: ObservableObject {
         // pictures balances, drops the first turn's text and moves its rows onto
         // the second. A turn with pictures and no sentinel is legal (they go in
         // front), which is the only mismatch allowed.
+        //
+        // A turn with NO pictures is not checked at all: the renderer treats a
+        // lone sentinel there as data (file text, a page, a tool result) and
+        // strips it, so refusing it would refuse a request the renderer serves
+        // -- and would make it depend on whether some OTHER turn carried a
+        // picture.
         for (index, turn) in turns.enumerated() {
             let sentinels = turn.text
                 .components(separatedBy: ServerImageParts.imagePlaceholder).count - 1
-            guard sentinels == 0 || sentinels == turn.imageGrids.count else {
+            guard turn.imageGrids.isEmpty
+                || sentinels == 0
+                || sentinels == turn.imageGrids.count else {
                 throw ServerAPIError.badRequest(
                     "Turn \(index) carries \(turn.imageGrids.count) picture(s) but its text "
                         + "has \(sentinels) image placeholder(s); they have to agree."
@@ -3369,17 +3377,23 @@ final class ServerController: ObservableObject {
                     // one of the two reasons a text completion can have.
                     try await sseChunk("", finishReason: OpenAIAdapter.finishReasonString(result.finishReason, hasToolCalls: false))
                     let completionTokens = result.tokensGenerated
+                    // The chat route's usage object always carries the sum, and
+                    // this one is built by hand because its chunk has an empty
+                    // `choices` -- so the cached detail follows the SAME rule as
+                    // there (present only when the turn reused rows) rather than
+                    // being the one writer that forgets it.
+                    var usagePayload: [String: Any] = [
+                        "prompt_tokens": promptTokensBox.get(),
+                        "completion_tokens": completionTokens,
+                        "total_tokens": promptTokensBox.get() + completionTokens,
+                    ]
+                    if result.prefixTokensReused > 0 {
+                        usagePayload["prompt_tokens_details"] = ["cached_tokens": result.prefixTokensReused]
+                    }
                     if includeUsage, let data = try? JSONSerialization.data(withJSONObject: [
                         "id": id, "object": "text_completion", "created": created, "model": model,
                         "choices": [],
-                        "usage": [
-                            "prompt_tokens": promptTokensBox.get(),
-                            "completion_tokens": completionTokens,
-                            // The chat route's usage object always carries the sum;
-                            // this one is built by hand because its chunk has an
-                            // empty `choices`, so the two must not disagree.
-                            "total_tokens": promptTokensBox.get() + completionTokens,
-                        ],
+                        "usage": usagePayload,
                     ]) {
                         try await sse(ByteBuffer(data: data))
                     }

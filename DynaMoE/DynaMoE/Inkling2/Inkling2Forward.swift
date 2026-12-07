@@ -1183,6 +1183,22 @@ nonisolated public final class Inkling2CPUForward {
         let wk = try weights.matrix(.attnWkDv, layer: layer)
         var key = try linear(wk, keyInput, rows: kvHeads * headDim)
         onInternal?(visitIndexForDebug, "k_linear", key)
+        // The convolutions below push this visit's rows into the histories
+        // BEFORE the KV row is appended, so a throw in between would leave a
+        // history one row ahead of the cache: `isConsistent` sees matching
+        // counts and a resume would read the failed attempt's row as its oldest
+        // tap. Both histories are restored on any exit that is not the
+        // successful one (the `defer` runs on throw too), and the flag is set
+        // only after the append so a later throw cannot undo a committed row.
+        let keyHistory = state.history(0)
+        let valueHistory = state.history(1)
+        var committedKeyValue = false
+        defer {
+            if !committedKeyValue {
+                state.replaceConvolutionHistory(0, with: keyHistory)
+                state.replaceConvolutionHistory(1, with: valueHistory)
+            }
+        }
         if isFull {
             let staticTaps = try weights.matrix(.attnKSconvStatic, layer: layer)
             let projected = try linear(try weights.matrix(.attnKSconvProj, layer: layer), keyInput, rows: kvHeads * config.convKernelSize)
@@ -1236,6 +1252,7 @@ nonisolated public final class Inkling2CPUForward {
             )
         }
         _ = try state.append(key: key, value: value)
+        committedKeyValue = true
 
         // Relative bias: R from the pre-attention hidden, banked by backward
         // distance, zero outside the extent.

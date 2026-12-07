@@ -21,6 +21,7 @@ DynaMoE incorporates, links with, or is inspired by several open-source librarie
 3. [Swift Package Dependencies](#swift-package-dependencies)
    - [Sparkle](#sparkle)
    - [Hummingbird](#hummingbird)
+   - [ServiceLifecycle](#servicelifecycle)
    - [Transitive Swift Package Dependencies](#transitive-swift-package-dependencies)
 4. [Apple Frameworks & Swift Standard Library](#apple-frameworks--swift-standard-library)
 

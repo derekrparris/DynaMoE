@@ -1153,10 +1153,18 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         guard let index = order.firstIndex(where: { $0.layer == layer && $0.expert == expert })
         else { return nil }
         let entry = order.remove(at: index)
+        // A recency entry can outlive its resident when one oversized batch
+        // reserves the same slot twice (the later request wins the slot). The
+        // pair is then gone, so this must not count a hit -- it used to count
+        // one and return nil, which made the counters and the eviction order
+        // disagree with what was actually resident.
+        guard let slot = residents.firstIndex(where: {
+            $0?.layer == entry.layer && $0?.expert == entry.expert
+        }) else { return nil }
         order.insert(entry, at: 0)
         counters.hits += 1
         if admission == .byFrequency { noteRequest(layer: layer, expert: expert) }
-        return residents.firstIndex { $0?.layer == layer && $0?.expert == expert }
+        return slot
     }
 
     /// One request for (layer, expert), for the admission filter. Its `false`
@@ -1501,6 +1509,14 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         // fan-out happened to run in.
         var lastReservation: [Int: Int] = [:]
         for (index, miss) in misses.enumerated() { lastReservation[miss.slot] = index }
+        for (index, miss) in misses.enumerated() where lastReservation[miss.slot] != index {
+            // This pair's slot was taken by a later request of the same batch,
+            // so it is no longer resident. Its recency entry has to go with it
+            // or it outlives the resident it names.
+            order.removeAll {
+                $0.layer == miss.request.layer && $0.expert == miss.request.expert
+            }
+        }
         misses = misses.enumerated()
             .filter { lastReservation[$0.element.slot] == $0.offset }
             .map(\.element)

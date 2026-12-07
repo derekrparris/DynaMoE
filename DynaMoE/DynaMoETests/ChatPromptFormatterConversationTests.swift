@@ -771,6 +771,41 @@ final class ChatPromptFormatterTurnTerminatorTests: XCTestCase {
             "the Ling closer is a different family, never Inkling's"
         )
     }
+
+    /// A cut inside a message block is sealed with the block's closer too.
+    ///
+    /// Sealing with the end-sampling marker alone leaves `<|message_model|>…`
+    /// open, and the history rebuild refuses a turn the template never wrote
+    /// (the pin is then lost). The seal is conditional, so a completed turn
+    /// keeps exactly its own terminator and another family's is unchanged.
+    func testACutInsideAMessageBlockIsSealedWithItsCloser() throws {
+        let markers = Inkling2PromptMarkers.familyDefault
+        let inkling = try config("inkling2_loop")
+        let truncated = markers.model + "read_file" + markers.contentInvokeToolJSON
+            + "{\"name\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}"
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnSeal(
+                forRawDecodedTurn: truncated, modelConfig: inkling
+            ),
+            markers.endMessage + markers.contentModelEndSampling
+        )
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnSeal(
+                forRawDecodedTurn: truncated + markers.endMessage
+                    + markers.contentModelEndSampling,
+                modelConfig: inkling
+            ),
+            markers.contentModelEndSampling,
+            "a completed turn is not closed twice"
+        )
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnSeal(
+                forRawDecodedTurn: truncated, modelConfig: try config("bailing")
+            ),
+            ChatPromptFormatter.lingRoleEnd,
+            "another family's seal is its terminator, unchanged"
+        )
+    }
 }
 
 /// The tag the stale fallback appended is not merely the wrong name for this

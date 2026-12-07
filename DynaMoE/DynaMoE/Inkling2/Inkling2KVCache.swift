@@ -1326,12 +1326,16 @@ nonisolated public final class Inkling2SequenceState {
     /// first, because a wrapped ring cut to a shorter target is missing the
     /// rows that target's window begins with.
     public func rollback(to positions: Int) {
+        // Clamped like the visit's own rollback: a negative target means "cut
+        // everything", and using the raw value below would remove one history
+        // row more than exists (a precondition failure, not a rollback).
+        let target = max(0, positions)
         for visit in visits {
-            let removed = visit.rollback(to: positions)
+            let removed = visit.rollback(to: target)
             visit.rollbackConvolutions(dropping: removed)
         }
-        if tokenHistory.count > positions {
-            tokenHistory.removeLast(tokenHistory.count - positions)
+        if tokenHistory.count > target {
+            tokenHistory.removeLast(tokenHistory.count - target)
         }
     }
 

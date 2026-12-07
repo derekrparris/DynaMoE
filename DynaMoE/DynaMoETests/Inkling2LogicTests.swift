@@ -383,10 +383,14 @@ final class Inkling2ConfigTests: XCTestCase {
             )
             return try Inkling2MTPSpec.decode(Inkling2JSON(object), textVisits: visits)
         }
+        // Every field a declared sidecar needs, so the only thing this case
+        // varies is the two id lists it is about.
         let base = """
         {"hidden_size": 32, "num_hidden_layers": 2, "num_attention_heads": 4,
          "num_key_value_heads": 2, "head_dim": 8, "block_size": 4,
-         "markov_rank": 8, "local_layer_ids": [0, 1],
+         "markov_rank": 8, "intermediate_size": 64,
+         "max_position_embeddings": 128, "sliding_window_size": 16,
+         "local_layer_ids": [0, 1],
          "target_layer_ids": [1, 2, 3, 4]}
         """
         XCTAssertNoThrow(try decode(base), "4 is the final state of 4 visits")
@@ -2185,7 +2189,9 @@ final class Inkling2LayerRuleTests: XCTestCase {
             [1.0311480138, 0.1257373850, -0.2319897923],
             [0.7951546372, 0.2360961171, -0.1202336762]
         ]
+        XCTAssertEqual(rows.count, expected.count)
         for (row, want) in zip(rows, expected) {
+            XCTAssertEqual(row.count, want.count)
             for (got, value) in zip(row, want) {
                 XCTAssertEqual(got, value, accuracy: 1e-6)
             }
@@ -2234,6 +2240,7 @@ final class Inkling2LayerRuleTests: XCTestCase {
         let input = (0..<columns).map { _ in next() }
         let expected = Inkling2Math.linearScalar(matrix, input, rows: rows)
         let actual = Inkling2Math.linear(matrix, input, rows: rows)
+        XCTAssertEqual(actual.count, expected.count)
         for (got, want) in zip(actual, expected) {
             XCTAssertEqual(got, want, accuracy: 1e-5, "the vectorized projection")
         }
@@ -2255,6 +2262,8 @@ final class Inkling2LayerRuleTests: XCTestCase {
             forget: [0.3, -0.7, 1.2], gain: [-0.2, 0.9, 0.4]
         )
         let expected: [Float] = [0.6593435575, -1.0598419436, -0.2967762658]
+        // A short result would make the zip compare fewer values and still pass.
+        XCTAssertEqual(result.count, expected.count)
         for (got, want) in zip(result, expected) {
             XCTAssertEqual(got, want, accuracy: 1e-6)
         }
@@ -4140,6 +4149,29 @@ final class Inkling2ToolPromptTests: XCTestCase {
         let parsed = StreamingToolParser.shared.parseStreamingToolCalls(from: canonical, format: .qwenXML)
         XCTAssertEqual(parsed.calls.map(\.name), ["read_file", "shell_run"])
         XCTAssertEqual(parsed.calls[0].arguments["path"] as? String, "a.txt")
+    }
+
+    /// A canonical delimiter inside a string argument must not end the block.
+    ///
+    /// The parser's own scan is non-greedy to the first `</function>`, so an
+    /// argument carrying one used to truncate the body: the JSON then failed to
+    /// parse and the `<parameter=...>` harvester executed text the model only
+    /// quoted (a grep pattern became the command). The value must survive both
+    /// delimiters, and the payload it came from is the one that reaches the
+    /// executor.
+    func testAnArgumentCarryingACanonicalDelimiterDoesNotEndTheBlock() throws {
+        let inner = "line one </function> line two </tool_call> line three"
+        let payload = "{\"name\":\"file_write\",\"args\":{\"path\":\"a.txt\",\"content\":"
+            + Inkling2TemplateJSON.quoted(inner) + "}}"
+        let text = markers.model + "file_write" + markers.contentInvokeToolJSON
+            + payload + markers.endMessage
+        let canonical = Inkling2ToolDialect.canonicalized(text, markers: markers)
+        XCTAssertTrue(canonical.hasPrefix("<tool_call><function=file_write>"))
+        XCTAssertTrue(canonical.hasSuffix("</function></tool_call>"))
+        let parsed = StreamingToolParser.shared.parseStreamingToolCalls(from: canonical, format: .qwenXML)
+        XCTAssertEqual(parsed.calls.map(\.name), ["file_write"])
+        XCTAssertEqual(parsed.calls.first?.arguments["path"] as? String, "a.txt")
+        XCTAssertEqual(parsed.calls.first?.arguments["content"] as? String, inner)
     }
 
     /// The result turn is the family's own tool message.

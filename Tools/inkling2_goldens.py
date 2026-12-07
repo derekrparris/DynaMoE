@@ -3,7 +3,7 @@
 
 `Inkling2HostForwardTests.testTheHostForwardMatchesTheReferenceStageByStage`
 skips unless `/tmp/inkling2_host_goldens.json` exists, and three conformance
-gates (`blockResidual`, `middleCycle`, `relativeBias`) are `verifiedAgainstReference`
+gates (`blockResidual`, `middleCycle`, `relativeBias`) are `verifiedAgainstLocalDump`
 on the strength of values in it. This script is the only producer of that file.
 It was missing from the repository until slice 83, which meant the gates could
 not be re-checked on a fresh machine -- the claim was unbacked.
@@ -12,7 +12,8 @@ What it emits, and which Swift capture each key is compared against:
 
     ids         the token ids the reference ran on. The gate feeds these exact
                 ids through `forwardToken` one at a time.
-    logits      the last position's logits, the checkpoint's full 200,058.
+    logits      the last position's logits, cut to the PORT's 200,058-wide
+                vocabulary (the checkpoint's unembedding is padded to 201,024).
     visits      48 entries, `{physicalLayer, output}`, one per layer CALL in
                 execution order; `output` is that visit's last position hidden
                 state. A forward hook's call order IS execution order, and a
@@ -51,7 +52,7 @@ module tree for a case the patterns miss.
 
 A MISSING capture is a FAILED run, not a smaller one. `relativeBias`,
 `middleCycle` and `blockResidual` are gates the ledger marks
-`verifiedAgainstReference`, and a dump without the values they are checked
+`verifiedAgainstLocalDump`, and a dump without the values they are checked
 against leaves them asserting nothing while still reading verified. So the run
 refuses (exit 1) when any of the three cannot be bound, and writes the dump
 anyway so the numbers are kept; `--diagnostics-only` is the explicit partial
@@ -62,7 +63,7 @@ Requires the pinned reference environment: `transformers` carrying
 downloads nothing; the snapshot must already be present.
 
     /tmp/inkling_venv/bin/python Tools/inkling2_goldens.py
-    /tmp/inkling_venv/bin/python Tools/inkling2_goldens.py --prompt "Hi" --dtype bf16
+    /tmp/inkling_venv/bin/python Tools/inkling2_goldens.py --prompt "Hi" --dtype bfloat16
     /tmp/inkling_venv/bin/python Tools/inkling2_goldens.py --inventory
     /tmp/inkling_venv/bin/python Tools/inkling2_goldens.py --diagnostics-only
 
@@ -612,7 +613,7 @@ def provenance_problems(payload, problems):
     `inkling2RequireReferenceSnapshot` compares `provenance.snapshot` with a
     directory's LAST PATH COMPONENT, so a dump recording the absolute path (or no
     provenance at all) is refused by the gate that reads it -- on every machine,
-    including the one that produced it. Three `verifiedAgainstReference` gates sat
+    including the one that produced it. Three `verifiedAgainstLocalDump` gates sat
     unverified in exactly that shape, and the contract check below could not see
     it because it cross-checked key SETS and never this value.
     """
@@ -657,7 +658,7 @@ def contract_problems(payload, bias_payload=None, vocabulary=None,
 
     `require_captures` is the difference between a conformance artifact and a
     diagnostic one. With it on -- the default -- the three captures the
-    `verifiedAgainstReference` gates read are REQUIRED: a dump that omits one
+    `verifiedAgainstLocalDump` gates read are REQUIRED: a dump that omits one
     leaves that gate asserting nothing while still reading verified, which is
     the shape that hid four device cases behind `XCTSkip` in slice 82. Turning
     it off is `--diagnostics-only`, and the caller prints what was skipped.
@@ -724,6 +725,13 @@ def contract_problems(payload, bias_payload=None, vocabulary=None,
             if not all(isinstance(channel, list) and channel for channel in entry):
                 problems.append(f"message entry {index} has an empty channel")
                 break
+            bad = next(
+                (channel for channel, values in enumerate(entry) if _non_finite(values)),
+                None,
+            )
+            if bad is not None:
+                problems.append(f"message entry {index} channel {bad} carries a non-finite value")
+                break
     elif require_captures and core_layers * max(0, passes - 1) > 0:
         problems.append(
             "the messages capture is missing: `middleCycle` is checked against it"
@@ -768,6 +776,24 @@ def contract_problems(payload, bias_payload=None, vocabulary=None,
                     break
                 if not isinstance(head0[-1], list) or not head0[-1]:
                     problems.append(f"bias visit {index} last query row is not a row")
+                    break
+                # Every head, every row, not just head 0's last one: one NaN
+                # anywhere makes the whole dump unparseable for the Swift gate,
+                # which then SKIPS as if it had never been run.
+                bad = next(
+                    (
+                        (head_index, row_index)
+                        for head_index, head in enumerate(heads)
+                        if isinstance(head, list)
+                        for row_index, row in enumerate(head)
+                        if not isinstance(row, list) or _non_finite(row)
+                    ),
+                    None,
+                )
+                if bad is not None:
+                    problems.append(
+                        f"bias visit {index} head {bad[0]} row {bad[1]} is not a finite row"
+                    )
                     break
     return problems
 
@@ -1023,7 +1049,7 @@ def run_reference(argv):
         )
     elif problems:
         print(
-            "REFUSING: a missing capture leaves a `verifiedAgainstReference` gate asserting "
+            "REFUSING: a missing capture leaves a `verifiedAgainstLocalDump` gate asserting "
             "nothing, so this run is a failure. The dump is written under a `.refused` name so "
             "the numbers are kept without a gate reading them; re-run with --diagnostics-only "
             "to accept a partial artifact on purpose."
@@ -1398,7 +1424,7 @@ def selftest():
         ("a core layer that lost a loop pass",
          {**payload, "visits": _drop_last_call(payload["visits"], core[0])},
          bias_payload, 1024),
-        # The three a `verifiedAgainstReference` gate reads. A dump that omits one
+        # The three a `verifiedAgainstLocalDump` gate reads. A dump that omits one
         # used to satisfy this check, which is how the Swift cases' `if !…isEmpty`
         # guards left the gates asserting nothing while still reading verified.
         ("a dump with no message capture", {**payload, "messages": []}, bias_payload, 1024),

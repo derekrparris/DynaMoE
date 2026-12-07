@@ -869,8 +869,10 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 "\(numberOfConvStates): the graph has exactly four (K, V, post-attention, post-MLP) and a different count means a different graph"
             )
         }
-        // KV convolution has one tap per head dimension, so the head widths have
-        // to be the kernel's multiple or a tap would read the next head.
+        // (A note that used to sit here said the head widths must be the
+        // kernel's multiple. Nothing enforces that and the kernels do not need
+        // it: the tap loops index `taps[gid * tapCount + tap]` and
+        // `dynamicTaps[head * tapCount + lag]`, never a head-major stride.)
         //
         // `rel_extent` and `sliding_window_size` are NOT required to be equal
         // here: the forward strides a layer's relative-distance bank at its own
@@ -1040,14 +1042,30 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
 
     /// The cell side this checkpoint's tower geometry implies:
     /// `adapterMergeSize` native patches of `nativePatchSize` pixels.
-    public var towerCellSize: Int { max(1, adapterMergeSize) * max(1, nativePatchSize) }
+    ///
+    /// Both factors come out of a downloaded `config.json`, so the product is
+    /// SATURATED rather than multiplied: an `Int.max` in either field would trap
+    /// in the multiply (a crash on the load path, not the named refusal every
+    /// other field gets), and `Int.max` is never `cellSize`, so the guard that
+    /// reads this still refuses the checkpoint by name.
+    public var towerCellSize: Int {
+        let merge = max(1, adapterMergeSize)
+        let patch = max(1, nativePatchSize)
+        let (product, overflow) = merge.multipliedReportingOverflow(by: patch)
+        return overflow ? Int.max : product
+    }
 
     /// Language positions one `width x height` picture occupies:
     /// `ceil(height / towerCellSize) * ceil(width / towerCellSize)`.
     public func languagePositions(width: Int, height: Int) -> Int {
         let cell = towerCellSize
-        let rows = (height + cell - 1) / cell
-        let columns = (width + cell - 1) / cell
+        // `(n - 1) / cell + 1`, not `(n + cell - 1) / cell`: the latter adds
+        // before it divides and traps for a cell near `Int.max`, which is exactly
+        // what a corrupt config gives `towerCellSize`. Identical for every
+        // positive cell and every n >= 0.
+        func ceilDivide(_ value: Int) -> Int { value <= 0 ? 0 : (value - 1) / cell + 1 }
+        let rows = ceilDivide(height)
+        let columns = ceilDivide(width)
         return max(1, rows) * max(1, columns)
     }
 
@@ -1113,11 +1131,14 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
         // A tower with no layers or no width is not a tower, and the catalog's
         // validation iterates `0..<num_hidden_layers` and divides by the hidden
         // width: zero is refused HERE, by name, rather than becoming an empty
-        // loop that reports a complete tower.
-        guard hidden > 0, layers > 0 else {
+        // loop that reports a complete tower. The upper bound is the text
+        // tower's own: this count also comes from a downloaded file, and an
+        // absurd one would have `validate` allocate for it before any identity
+        // gate could refuse the checkpoint.
+        guard hidden > 0, layers > 0, layers <= 1_000 else {
             throw Inkling2ConfigError.invalidField(
                 "vision_config.hidden_size/num_hidden_layers",
-                "\(hidden) hidden with \(layers) layer(s); both must be positive"
+                "\(hidden) hidden with \(layers) layer(s); the width must be positive and the count 1...1000"
             )
         }
         // `heads` before the division below, which traps on zero: a config that
@@ -1220,10 +1241,10 @@ nonisolated public struct Inkling2MTPSpec: Sendable, Equatable {
         // LAYER COUNT are checked for the same reason one step earlier -- a zero
         // either way is an empty block list, which validation would report as a
         // complete sidecar.
-        guard hidden > 0, layers > 0, headDim > 0 else {
+        guard hidden > 0, layers > 0, layers <= 1_000, headDim > 0 else {
             throw Inkling2ConfigError.invalidField(
                 "mtp_config.hidden_size/num_hidden_layers/head_dim",
-                "\(hidden) hidden, \(layers) layer(s), \(headDim)-wide head; all must be positive"
+                "\(hidden) hidden, \(layers) layer(s), \(headDim)-wide head; all must be positive and the count 1...1000"
             )
         }
         guard heads > 0, kvHeads > 0, heads % kvHeads == 0 else {
@@ -1234,6 +1255,22 @@ nonisolated public struct Inkling2MTPSpec: Sendable, Equatable {
         guard spec.blockSize > 0, spec.markovRank > 0 else {
             throw Inkling2ConfigError.invalidField(
                 "mtp_config.block_size/markov_rank", "both must be positive when the sidecar is declared"
+            )
+        }
+        // The three fields with a silent zero default. A zero-width draft MLP or
+        // a zero position table is not a sidecar this port understands, and the
+        // window is only required when a local layer would read it -- so a
+        // fully-attentive draft may leave it out.
+        guard spec.intermediateSize > 0, spec.maxPositionEmbeddings > 0 else {
+            throw Inkling2ConfigError.invalidField(
+                "mtp_config.intermediate_size/max_position_embeddings",
+                "\(spec.intermediateSize) wide MLP at \(spec.maxPositionEmbeddings) position(s); both must be positive"
+            )
+        }
+        guard spec.localLayerIDs.isEmpty || spec.slidingWindowSize > 0 else {
+            throw Inkling2ConfigError.invalidField(
+                "mtp_config.sliding_window_size",
+                "\(spec.slidingWindowSize) with \(spec.localLayerIDs.count) local layer(s); a window is required"
             )
         }
         guard spec.targetLayerIDs.count == 4 else {

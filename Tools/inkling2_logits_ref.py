@@ -368,7 +368,7 @@ class TorchReference(Reference):
     importing this module never requires torch.
     """
 
-    def __init__(self, dtype="float32"):
+    def __init__(self, dtype="float32", width=None):
         import torch
         from transformers import AutoConfig, AutoTokenizer, Inkling2LoopForConditionalGeneration
         from transformers.utils import chat_template_utils
@@ -385,7 +385,11 @@ class TorchReference(Reference):
         )
         self.model.eval()
         self.dtype = dtype
-        self.width = unpadded_width(self.config)
+        # The override has to be applied HERE: `unpadded_width` exits when the
+        # config declares no width, and it used to do so before the caller's
+        # `ref.width = args.width` line ran -- so `--width` could not do the one
+        # thing its help names.
+        self.width = width if width else unpadded_width(self.config)
         template_path = os.path.join(SNAPSHOT, "chat_template.jinja")
         self.template = open(template_path).read()
         self.eos = config_value(self.config, "eos_token_id")
@@ -714,7 +718,7 @@ def provenance_problems(payload, problems):
     `inkling2RequireReferenceSnapshot` compares `provenance.snapshot` with a
     directory's LAST PATH COMPONENT, so a dump that records the absolute path is
     refused by the gate that reads it -- on every machine, including the one that
-    produced it, which is exactly how three `verifiedAgainstReference` gates sat
+    produced it, which is exactly how three `verifiedAgainstLocalDump` gates sat
     unverified while every check below still passed. A value carrying a separator
     is a defect of the producer, not of the reader.
     """
@@ -755,6 +759,12 @@ def _ranking_problems(entry, label, width, problems):
     if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
                for value in values):
         problems.append(f"{label} logits must be numbers")
+    elif not all(math.isfinite(value) for value in values):
+        # A NaN is a float and compares False with everything, so it passes the
+        # type check above, sorts arbitrarily and is written as the literal
+        # `NaN` -- which the Swift reader cannot parse and turns into a SKIP,
+        # i.e. "not run" instead of "wrong".
+        problems.append(f"{label} logits carry a non-finite value")
     if ids_ok and len(entry["ids"]) != len(values):
         problems.append(f"{label} carries {len(entry['ids'])} id(s) and {len(values)} logit(s)")
         return
@@ -1379,7 +1389,7 @@ def run(argv):
     args = parser.parse_args(argv)
 
     try:
-        ref = TorchReference(args.dtype)
+        ref = TorchReference(args.dtype, width=args.width)
     except ImportError as error:
         raise SystemExit(
             f"{error}. This half needs the pinned reference environment (`transformers` "
@@ -1390,8 +1400,6 @@ def run(argv):
     except OSError as error:
         raise SystemExit(f"{error}. The snapshot must already be present at {SNAPSHOT}.")
 
-    if args.width:
-        ref.width = args.width
     print(f"width: {ref.width} logit(s) per row (the port's vocabulary, not the padded unembedding)")
 
     if args.command == "inventory":

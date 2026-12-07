@@ -24,14 +24,11 @@ OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/inkling2_synth"
 # layer per six, two experts of top-1, and widths that keep every scale stride
 # an exact integer (hidden 64, intermediate 32 for 16-input NVFP4 blocks).
 HIDDEN, LAYERS, HEADS, KV, HEAD_DIM = 64, 12, 4, 2, 16
-# `d_rel` and the window equal the real checkpoint's 16 and... no: the window is
-# kept small so a ring wraps inside a short prompt, but `rel_extent` equals the
-# window for the same reason the checkpoint's sliding layers do (the reference
-# uses the window as a sliding layer's extent).
-# The real relative extent (1024), and the window equal to it because the
-# reference uses the WINDOW as a sliding layer's extent. No ring wraps in an
-# 8-token prompt: a wrapping ring is a separate question, and this fixture
-# exists to bisect the composition, not to re-test the rollover.
+# `d_rel` is the real checkpoint's 16 and `rel_extent` its 1024. The window
+# equals the extent because the reference uses the WINDOW as a sliding layer's
+# extent. No ring wraps in an 8-token prompt: a wrapping ring is a separate
+# question, and this fixture exists to bisect the composition, not to re-test
+# the rollover.
 D_REL, REL_EXTENT, WINDOW = 16, 1024, 1024
 EXPERTS, TOP_K, INTER, GATE_RANK = 2, 1, 32, 2
 VOCAB, UNPADDED = 128, 120

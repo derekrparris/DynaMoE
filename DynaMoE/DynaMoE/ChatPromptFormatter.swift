@@ -390,7 +390,12 @@ public enum ChatPromptFormatter {
             let plain = text.replacingOccurrences(
                 of: ServerImageParts.imagePlaceholder, with: ""
             )
-            return plain.isEmpty ? [] : [.text(plain)]
+            // Kept even when empty: the checkpoint's template writes an empty
+            // typed block for an empty user or tool message
+            // (`<|message_user|><|content_text|><|end_message|>`), and dropping
+            // the turn instead renders a prompt the model never saw -- a prefix
+            // break for every recorded turn after it.
+            return [.text(plain)]
         }
         let chunks = text.components(separatedBy: ServerImageParts.imagePlaceholder)
         let sentinels = chunks.count - 1
@@ -817,7 +822,12 @@ public enum ChatPromptFormatter {
     ) -> Bool {
         let m = markers
         let trimmed = prompt.drop { $0.isWhitespace }
-        return [m.beginOfText, m.system, m.user]
+        // No begin-of-text here: this renderer never writes one (the checkpoint's
+        // post-processor adds no BOS either), so a probe for it would pass a
+        // plain user prompt that merely STARTS with the marker through verbatim
+        // -- dropping the system prompt, the effort line and every declaration.
+        // The role markers are what every rendering opens with.
+        return [m.system, m.user]
             .filter { !$0.isEmpty }
             .contains { trimmed.hasPrefix($0) }
     }
@@ -866,6 +876,37 @@ public enum ChatPromptFormatter {
         // error and is not one.
         if modelConfig?.isSparkModel == true { return sparkEndOfSentence }
         return assistantTurnCloseTag(modelConfig: modelConfig, promptDialect: promptDialect) ?? ""
+    }
+
+    /// The terminator a continuation turn writes back, plus the message block's
+    /// own closer when the cut left one open.
+    ///
+    /// A frozen Inkling 2 tool call ends INSIDE its message block: the
+    /// generation is `<|message_model|>name<|content_invoke_tool_json|>{"name":…`
+    /// with no `<|end_message|>` written yet. Sealing that with the end-sampling
+    /// marker alone produces a shape the template never writes, and
+    /// `splitRenderedAssistantTurn` refuses it -- so the history rebuild
+    /// re-wraps the family's control markers as content and the prefix is lost.
+    /// The closer is added only when the block is really open (the last role
+    /// marker comes after the last end marker) and the terminator is not
+    /// already in the text, so a completed turn is sealed exactly as before.
+    public static func assistantTurnSeal(
+        forRawDecodedTurn decoded: String,
+        modelConfig: ModelConfig?,
+        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
+    ) -> String {
+        let terminator = assistantTurnTerminator(
+            modelConfig: modelConfig, promptDialect: promptDialect
+        )
+        guard modelConfig?.isInkling2Model == true, !decoded.contains(terminator) else {
+            return terminator
+        }
+        let markers = Inkling2PromptMarkers.familyDefault
+        guard let lastOpen = decoded.range(of: markers.model, options: .backwards)?.lowerBound
+        else { return terminator }
+        let lastClose = decoded.range(of: markers.endMessage, options: .backwards)?.lowerBound
+        let blockIsOpen = lastClose.map { lastOpen > $0 } ?? true
+        return blockIsOpen ? markers.endMessage + terminator : terminator
     }
 
     /// Where a harness-authored instruction lands relative to the turn before it.

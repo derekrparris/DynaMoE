@@ -687,7 +687,11 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
                 return (entry.ref.byteOffset ?? 0) == expected
             }
             guard contiguous, uniform, stridesAgree, !subshape.isEmpty else {
-                passthrough.append(contentsOf: entries.map(\.ref))
+                // Appended to `reassembled`, not to `passthrough`: that array
+                // was copied into `reassembled` above, so an append to it after
+                // the copy is lost -- and the tensors would vanish from the
+                // catalog without even being reported as unconsumed.
+                reassembled.append(contentsOf: entries.map(\.ref))
                 continue
             }
             reassembled.append(

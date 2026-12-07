@@ -195,7 +195,16 @@ nonisolated public enum Inkling2ToolDialect {
     /// per-process, so the unsorted form is neither reproducible nor testable.
     static func canonicalBlock(name: String, arguments: [String: Any]) -> String {
         let fields = arguments.mapValues { MCPJSONValue(any: $0) }
+        // A canonical delimiter inside a STRING value would end the block early
+        // for every reader that scans for it: the shared parser's non-greedy
+        // `<function=...>([\s\S]*?)</function>` then takes a truncated body, and
+        // a body that is not JSON falls through to the `<parameter=...>`
+        // harvester, which executes text the model only quoted. `<\/` is JSON's
+        // escape for `/`, so the parsed value is unchanged while the delimiter
+        // is no longer literal text. Only this re-encode is escaped -- the
+        // template renderer's quoting stays byte-identical to `json.dumps`.
         let json = Inkling2TemplateJSON.compact(.object(fields))
+            .replacingOccurrences(of: "</", with: "<\\/")
         return canonicalOpen + canonicalFunctionOpen + name + ">" + json + canonicalFunctionClose
             + canonicalClose
     }

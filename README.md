@@ -350,8 +350,9 @@ DynaMoE/
 │   └── src/bin/uniffi-bindgen.rs    # Bindgen entry point invoked by the build phase
 ├── Benchmarks/                     # Headless decode benchmark (dynamoe_stream_bench.swift)
 │                                   #   and the PERF_FINDINGS measurement journal
-├── Tools/                          # Sparkline release/appcast scripts (appcast/, sparkle-*),
-│                                   #   install_profile.py, and the per-family golden/probe
+├── Tools/                          # Sparkle release/appcast scripts (appcast/, sparkle-*),
+│                                   #   install_profile.py, plan_lint.py (checks the Inkling 2
+│                                   #   plan against the tree), and the per-family golden/probe
 │                                   #   scripts (dsv41_*.py, inkling2_*.py, nb43_goldens.py)
 ├── Skills/                         # Starter skills (subq-decisions), byte-identical to the embedded copy
 ├── SETTINGS_GUIDE.md               # Complete Settings documentation & hardware tuning guide

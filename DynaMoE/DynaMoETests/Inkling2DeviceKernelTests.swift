@@ -3721,6 +3721,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             let bf16Walk = try runOnce(.bf16Walk)
             let bf16Slot = try runOnce(.bf16Slot)
             func worstRelative(_ lhs: [Float], _ rhs: [Float]) -> Double {
+                // Indexing `rhs` from `lhs.indices` crashes on a shorter one and
+                // silently compares a prefix of a longer one.
+                guard lhs.count == rhs.count, !lhs.isEmpty else { return .infinity }
                 var worst = 0.0
                 var scale = 0.0
                 for index in lhs.indices {
@@ -8389,7 +8392,12 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         XCTAssertEqual(firstCall.arguments["path"] as? String, "/tmp/notes.txt")
 
         // The result the loop would hand back, rendered the way the harness does.
-        let responseJSON = #"{"tool":"read_file","status":"success","result":{"path":"/tmp/notes.txt","content":"the answer is 42"}}"#
+        // The tool's OWN envelope, not a hand-typed copy of it: a fixture that
+        // spells the shape itself keeps passing when the real one changes.
+        let responseJSON = AgentHarness.toolSuccessJSON(
+            tool: "read_file",
+            data: ["path": "/tmp/notes.txt", "content": "the answer is 42"]
+        )
         let payload = AgentHarness.renderToolResultForModel(responseJSON)
         let resultTurn = Inkling2ToolDialect.resultTurn(name: firstCall.name, payload: payload, markers: markers)
         XCTAssertTrue(resultTurn.hasPrefix(markers.tool + firstCall.name + markers.contentText))
@@ -8917,7 +8925,10 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 left += a * a
                 right += b * b
             }
-            return (scale > 0 ? maximum / scale : 0, dot / (left.squareRoot() * right.squareRoot()))
+            // The absolute error when the reference is all zeros: returning 0
+            // there made a caller's `relative <= 1e-3` pass on garbage. Every
+            // other copy in this file already does this.
+            return (scale > 0 ? maximum / scale : maximum, dot / (left.squareRoot() * right.squareRoot()))
         }
 
         let extended = FileManager.default.fileExists(atPath: "/tmp/dynamoe_inkling2_visit_parity")
@@ -9365,6 +9376,16 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 arm.forward.headRunner = {
                     try arm.metal.headLogits(hidden: $0, workspace: arm.workspace)
                 }
+                // The walk appends the NEXT position and refuses any other, and
+                // this arm is fresh for every measured position -- so the
+                // earlier ones have to run first. Their visit outputs are
+                // overwritten by the measured position's (every visit runs at
+                // every position), so only the last one is compared below.
+                for warm in 0..<position {
+                    _ = try arm.forward.forwardToken(
+                        token: UInt32(promptIds[warm]), position: warm
+                    )
+                }
                 walkLogits = try arm.forward.forwardToken(
                     token: UInt32(promptIds[position]), position: position
                 )
@@ -9385,6 +9406,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 arm.forward.headRunner = {
                     try arm.metal.headLogits(hidden: $0, workspace: arm.workspace)
                 }
+                for warm in 0..<position {
+                    _ = try arm.forward.forwardToken(
+                        token: UInt32(promptIds[warm]), position: warm
+                    )
+                }
                 loopLogitsPerVisit = try arm.forward.forwardToken(
                     token: UInt32(promptIds[position]), position: position
                 )
@@ -9403,6 +9429,11 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 }
                 arm.forward.headRunner = {
                     try arm.metal.headLogits(hidden: $0, workspace: arm.workspace)
+                }
+                for warm in 0..<position {
+                    _ = try arm.forward.forwardToken(
+                        token: UInt32(promptIds[warm]), position: warm
+                    )
                 }
                 loopLogits = try arm.forward.forwardToken(
                     token: UInt32(promptIds[position]), position: position

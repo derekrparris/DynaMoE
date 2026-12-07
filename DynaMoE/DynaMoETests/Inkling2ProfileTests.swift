@@ -2042,6 +2042,10 @@ final class Inkling2VisitProfileTests: XCTestCase {
                 metal.removeExpertArena()
             }
             harness.forward.reset()
+            // The walk appends the NEXT position and refuses any other, so a fresh
+            // sequence reaches `index` by running the ones before it. Those fill the
+            // arena, which the printed hit rate shows -- a jump was simply refused.
+            for warm in 0..<index { _ = try harness.forward.forwardToken(token: 0, position: warm) }
             metal.recordsVisitTiming = true
             metal.visitProfile.reset()
             let start = CFAbsoluteTimeGetCurrent()
@@ -2203,6 +2207,10 @@ final class Inkling2VisitProfileTests: XCTestCase {
         // What doubling the residency costs, on the same cold position the
         // rounds above timed: the number to compare with the 1.71 GB baseline.
         harness.forward.reset()
+        // Same reason as the helpers above: a fresh sequence can only run the
+        // next position, so position 5 arrives after 0-4. The arena is warm
+        // from them, which the printed hit rate shows.
+        for warm in 0..<5 { _ = try harness.forward.forwardToken(token: 0, position: warm) }
         metal.visitProfile.reset()
         let overrideStart = CFAbsoluteTimeGetCurrent()
         let overrideResident = try harness.forward.forwardToken(token: 0, position: 5)
@@ -2323,6 +2331,10 @@ final class Inkling2VisitProfileTests: XCTestCase {
             _ index: Int
         ) throws -> (logits: [Float], ms: Double, mixtureMs: Double, stats: Inkling2ArenaCounters) {
             harness.forward.reset()
+            // The walk appends the NEXT position and refuses any other, so a fresh
+            // sequence reaches `index` by running the ones before it. Those fill the
+            // arena, which the printed hit rate shows -- a jump was simply refused.
+            for warm in 0..<index { _ = try harness.forward.forwardToken(token: 0, position: warm) }
             metal.recordsVisitTiming = true
             metal.visitProfile.reset()
             let start = CFAbsoluteTimeGetCurrent()
@@ -2526,6 +2538,10 @@ final class Inkling2VisitProfileTests: XCTestCase {
             _ index: Int
         ) throws -> (logits: [Float], ms: Double, mixtureMs: Double, stats: Inkling2ArenaCounters) {
             harness.forward.reset()
+            // The walk appends the NEXT position and refuses any other, so a fresh
+            // sequence reaches `index` by running the ones before it. Those fill the
+            // arena, which the printed hit rate shows -- a jump was simply refused.
+            for warm in 0..<index { _ = try harness.forward.forwardToken(token: 0, position: warm) }
             metal.recordsVisitTiming = true
             metal.visitProfile.reset()
             let start = CFAbsoluteTimeGetCurrent()

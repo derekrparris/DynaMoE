@@ -28,7 +28,10 @@ func dsv41PublishedSnapshotDirectory() throws -> URL {
     ) else {
         throw XCTSkip("the DeepSeek-V4.1 hub directory is missing")
     }
-    guard let snapshot = entries.first(where: {
+    // Sorted, like the Inkling and Nanbeige resolvers: an unsorted listing makes
+    // the pick arbitrary when two snapshots are present.
+    guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+        .first(where: {
         FileManager.default.fileExists(
             atPath: $0.appendingPathComponent("config.json").path
         ) && FileManager.default.fileExists(
