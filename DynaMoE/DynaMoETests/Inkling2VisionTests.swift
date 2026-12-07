@@ -35,6 +35,9 @@ final class Inkling2VisionTests: XCTestCase {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw XCTSkip("no vision dump at \(Self.dumpPath): run Tools/inkling2_vision_goldens.py")
         }
+        // The dump records which checkpoint produced its numbers, and a dump
+        // from another revision would fail every stage and blame the tower.
+        try inkling2RequireReferenceSnapshot(object)
         return object
     }
 

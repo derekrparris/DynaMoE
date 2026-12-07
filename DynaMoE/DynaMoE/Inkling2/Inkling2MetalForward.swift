@@ -941,6 +941,15 @@ nonisolated public final class Inkling2DeviceWorkspace {
                     )
                 }
             }
+            // The FP32 arm reads the visit's flat ring directly, so its row
+            // cost is the copy above and nothing else. INT8 has to gather a
+            // dequantizable row (values plus per-head scales) out of the ring
+            // first, and that extraction is what this bucket names.
+            if let profile, stamp != 0 {
+                profile.recordDetail(
+                    .rowStagingRows, nanoseconds: DispatchTime.now().uptimeNanoseconds - stamp
+                )
+            }
         }
         return rows
     }
@@ -2495,10 +2504,16 @@ nonisolated public final class Inkling2MetalForward {
         // threadgroup allocation.
         let rows = stackRows + 1
         let threadgroupFloats = 32 + 2 * rows
-        guard threadgroupFloats * MemoryLayout<Float>.stride <= 16_384 else {
+        // Metal requires a threadgroup memory length that is a multiple of 16
+        // bytes (MTL_DEBUG_LAYER rejects anything else by name), and
+        // `32 + 2 * rows` floats is 8 mod 16 whenever `rows` is odd -- which is
+        // every one-row visit, i.e. every turn's position 0. The kernel
+        // addresses from the front and leaves the padding unused.
+        let threadgroupBytes = (threadgroupFloats * MemoryLayout<Float>.stride + 15) / 16 * 16
+        guard threadgroupBytes <= 16_384 else {
             throw Inkling2ForwardError.unsupported(
                 "an attention-residual stack of \(rows) rows needs "
-                    + "\(threadgroupFloats * MemoryLayout<Float>.stride) bytes of threadgroup "
+                    + "\(threadgroupBytes) bytes of threadgroup "
                     + "memory for the block read, past the 16 KB every Metal family supports"
             )
         }
@@ -2510,7 +2525,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(stackRows), to: encoder, index: 4)
         arena.bind(UInt32(width), to: encoder, index: 5)
         encoder.setThreadgroupMemoryLength(
-            threadgroupFloats * MemoryLayout<Float>.stride, index: 0
+            threadgroupBytes, index: 0
         )
         Self.bumpDispatch()
         encoder.dispatchThreadgroups(
@@ -3057,6 +3072,19 @@ nonisolated public final class Inkling2MetalForward {
         let positionsBeforeReservation = state.committedPositions
         if foldsAttentionCommits, computesAttentionStateOnDevice,
            !copiesRingsToTheWorkspace {
+            // The host graph refuses here (`Inkling2Forward.forwardHidden` and
+            // the per-visit backstop), and the device ring is the one that must
+            // not be trusted: once a full visit is at `maxRows`,
+            // `reserveRingAppend` cannot grow the ring and the append aliases
+            // the OLDEST slot while `ringCount` exceeds capacity -- the newest
+            // row attends twice and the oldest is lost, with no error.
+            if state.isAtCapacity {
+                throw Inkling2ForwardError.unsupported(
+                    "position \(state.committedPositions) is past the KV budget: this visit holds "
+                        + "\(state.committedPositions) positions and the plan provisions "
+                        + "\(state.maxRows ?? 0). Start a new conversation or raise the context budget."
+                )
+            }
             reservation = try state.reserveRingAppend(width: kvHeads * headDim)
         }
         let folds = reservation != nil

@@ -1253,10 +1253,16 @@ public struct ModelConfig: Codable {
     nonisolated public static func supportsThinkingLevels(modelPath: String?) -> Bool {
         guard let path = modelPath, !path.isEmpty else { return false }
         let key = path as NSString
-        if let cached = thinkingLevelsCache.object(forKey: key) {
-            return cached.boolValue
-        }
         let directory = URL(fileURLWithPath: path)
+        // A stat per call is what makes a NEGATIVE answer revocable here too:
+        // the Inkling arm reads `chat_template.jinja`, which may not have landed
+        // yet in a half-finished download, and without the stamp that `false`
+        // stuck until relaunch (the same reason `supportsVision` is stamped).
+        let stamp = snapshotStamp(directory)
+        if let cached = thinkingLevelsCache.object(forKey: key) as? StampedSupportBox,
+           cached.supported || (cached.stamp != nil && cached.stamp == stamp) {
+            return cached.supported
+        }
         let supported = (DeepSeekV41Availability.isRuntimeAvailable
                 && isDeepSeekV41Directory(directory))
             || (Inkling2Availability.isRuntimeAvailable
@@ -1264,13 +1270,16 @@ public struct ModelConfig: Codable {
                 && chatTemplateText(in: directory)?.contains("reasoning_effort") == true)
             || (isSparkDirectory(directory)
                 && chatTemplateText(in: directory)?.contains("reasoning_effort") == true)
-        thinkingLevelsCache.setObject(NSNumber(value: supported), forKey: key)
+        thinkingLevelsCache.setObject(
+            StampedSupportBox(supported: supported, stamp: supported ? nil : stamp),
+            forKey: key
+        )
         return supported
     }
 
     /// Scan-time detection runs off the main actor, so the shared cache must be
     /// safe across threads; `NSCache` is.
-    nonisolated(unsafe) private static let thinkingLevelsCache = NSCache<NSString, NSNumber>()
+    nonisolated(unsafe) private static let thinkingLevelsCache = NSCache<NSString, NSObject>()
 
     /// Whether a local checkpoint can be sent images.
     ///

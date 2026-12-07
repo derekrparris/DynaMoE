@@ -5061,7 +5061,8 @@ final class Inkling2IdentityTests: XCTestCase {
         // this count from drifting silently.
         XCTAssertEqual(
             Set(Inkling2Conformance.localDumpSummary),
-            ["blockResidual", "middleCycle", "relativeBias", "toolDialect", "vision"]
+            ["blockResidual", "middleCycle", "relativeBias", "toolDialect", "vision",
+             "shortConvolution", "router", "softcappedSwiGLU"]
         )
         XCTAssertEqual(
             Inkling2Conformance.all.count, 13,
@@ -6411,6 +6412,14 @@ final class Inkling2HostForwardTests: XCTestCase {
                         XCTFail("no capture for core layer \(layer) message \(channel) pass \(pass)")
                         return
                     }
+                    // `zip` below stops at the shorter vector, so a channel
+                    // captured short would be "compared" over its prefix only:
+                    // the width is asserted before the values.
+                    XCTAssertEqual(
+                        mine.count, reference.count,
+                        "core layer \(layer) message \(channel) pass \(pass): \(mine.count) "
+                            + "value(s) against the reference's \(reference.count)"
+                    )
                     let scale = reference.reduce(Float(0)) { max($0, abs($1)) }
                     let error = zip(mine, reference).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
                     worstMessage = max(worstMessage, scale > 0 ? error / scale : error)

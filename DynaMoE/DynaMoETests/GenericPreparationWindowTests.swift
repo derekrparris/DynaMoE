@@ -300,9 +300,13 @@ final class GenericPreparationWindowTests: XCTestCase {
             fingerprint(served), fingerprint(fresh),
             "the cached list must be the list the builder produces"
         )
+        // The builder is deterministic and `layerDescriptors()` falls back to
+        // it, so this equality cannot tell a cache hit from a rebuild -- it
+        // pins that the answer is right, and the timing case below is what
+        // witnesses that no rebuild happens.
         XCTAssertEqual(
             fingerprint(engine.layerDescriptors()), fingerprint(served),
-            "a second read is answered by the cache, not by a rebuild"
+            "a second read must answer the same descriptors as the first"
         )
 
         // An unload has no layers to describe: the cache goes with the checkpoint.

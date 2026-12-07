@@ -181,6 +181,25 @@ TAIL_JSON = "/tmp/inkling2_tool_logits_tail.json"
 TAIL_BIN = "/tmp/inkling2_tool_logits_tail.bin"
 GREEDY_JSON = "/tmp/inkling2_greedy_ref.json"
 
+def refuse_dtype_overwrite(path, dtype):
+    """Refuse to replace a dump whose provenance says another dtype.
+
+    The dump paths are fixed and the Swift gates read them without checking the
+    dtype, so a `--dtype bfloat16` run would silently become the float32
+    yardstick they compare against.
+    """
+    try:
+        with open(path) as handle:
+            existing = json.load(handle)
+    except (OSError, ValueError):
+        return
+    recorded = (existing.get("provenance") or {}).get("dtype")
+    if recorded and recorded != dtype:
+        raise SystemExit(
+            f"{path} holds a {recorded} dump; this run is {dtype}. "
+            "Move it aside or pass a different output path."
+        )
+
 DEFAULT_PROMPT = "The capital of France is"
 DEFAULT_CONTINUATION = 8
 TOP_K = 8
@@ -1384,6 +1403,7 @@ def run(argv):
     if args.command == "greedy":
         cases = args.case or DEFAULT_CASES
         payload = greedy_payload(ref, cases, length=args.length, effort=args.effort)
+        refuse_dtype_overwrite(args.out, ref.dtype)
         problems = greedy_problems(payload, length=args.length)
         status = report(problems, args.out, args.diagnostics_only)
         json.dump(payload, open(args.out, "w"), indent=1, ensure_ascii=False)

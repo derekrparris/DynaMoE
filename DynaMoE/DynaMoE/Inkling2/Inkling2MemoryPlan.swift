@@ -165,14 +165,20 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// record per full-attention VISIT (from the schedule, since a full layer
     /// in the loop core appears once per pass).
     public func affordableContextLength(budgetGB: Double) -> Int {
-        guard bytesPerPosition > 0, budgetGB.isFinite else { return contextLength }
+        // The guard is on the BUDGET, not on the growing KV: a checkpoint whose
+        // layers are all sliding rings has no growing rows, but its staging
+        // copy still grows with the context, so `bytesPerPosition > 0` here
+        // answered the declared 1M context under a 1 GB budget.
+        guard budgetGB.isFinite else { return contextLength }
         let budget = max(0.0, budgetGB * 1_073_741_824) - Double(localRingBytes)
         guard budget > 0 else { return 1 }
         // Both copies are paid for: the sequence's own rows and the executor's
         // staging of them. The rings came out above; the staging grows with the
         // context exactly as the rows do.
         let perPosition = max(1, bytesPerPosition + kvStagingBytesPerPosition)
-        return max(1, min(contextLength, Int(budget / Double(perPosition))))
+        // Clamped in floating point first: a huge budget must not trap in the
+        // Int conversion.
+        return max(1, Int(min(Double(contextLength), budget / Double(perPosition))))
     }
 
     /// One-line load-log summary.
@@ -618,6 +624,13 @@ nonisolated public struct Inkling2Preflight: Sendable, Equatable {
             dataEnd = max(dataEnd, offsets[1].int64Value)
         }
         guard dataEnd > 0 else { return nil }
-        return Int(clamping: 8 + Int64(headerLength) + dataEnd)
+        // Every addend is attacker-shaped (the header is the file's own), so
+        // the sum is checked before it is clamped: `8 + headerLength + dataEnd`
+        // traps in Int64 when a header declares a huge data section, and this
+        // is the reader `shardIssues` runs at launch to REPORT a corrupt shard.
+        let (afterHeader, headerOverflow) = Int64(headerLength).addingReportingOverflow(8)
+        let (total, totalOverflow) = afterHeader.addingReportingOverflow(dataEnd)
+        guard !headerOverflow, !totalOverflow else { return nil }
+        return Int(clamping: total)
     }
 }

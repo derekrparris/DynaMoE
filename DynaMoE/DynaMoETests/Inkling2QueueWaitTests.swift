@@ -308,11 +308,16 @@ final class Inkling2QueueWaitTests: XCTestCase {
             held,
             "the server's own turn has to reach the engine slot before a second request can queue behind it"
         )
-        let queued = try await postChat(stream: stream)
-        let depthWhileQueued = await ServerController.shared.pendingQueueDepth()
+        // The queued request is sampled while it is STILL WAITING, not after it
+        // answered: `pendingCount` counts the running winner too, so a sample
+        // taken after the queued one left reads 1 either way and would not
+        // notice a queue that never counted it.
+        async let queued = postChat(stream: stream)
+        let depthWhileQueued = await waitForQueueDepth(2) ? 2 : 0
+        let queuedResponse = try await queued
         let winnerResponse = try await winner
         return ServerQueuedProbe(
-            winner: winnerResponse, queued: queued, depthWhileQueued: depthWhileQueued
+            winner: winnerResponse, queued: queuedResponse, depthWhileQueued: depthWhileQueued
         )
     }
 
@@ -405,8 +410,8 @@ final class Inkling2QueueWaitTests: XCTestCase {
             XCTAssertTrue(message.contains("timed out"), message)
 
             XCTAssertEqual(
-                probe.depthWhileQueued, 1,
-                "the timed-out request must have been COUNTED in the queue and then left it, leaving only the winner in flight"
+                probe.depthWhileQueued, 2,
+                "the waiting request must have been COUNTED beside the winner while it waited"
             )
 
             // The row records the same condition, and nothing is billed as queue
@@ -493,8 +498,8 @@ final class Inkling2QueueWaitTests: XCTestCase {
                 "a request that never got the slot must emit no choice frames: \(probe.queued.body)"
             )
             XCTAssertEqual(
-                probe.depthWhileQueued, 1,
-                "the timed-out request must have been counted in the queue beside the winner, then left it"
+                probe.depthWhileQueued, 2,
+                "the waiting request must have been counted in the queue beside the winner while it waited"
             )
 
             let row = try await waitForRow(in: fixture.logStore) {

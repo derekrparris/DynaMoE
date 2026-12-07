@@ -11058,7 +11058,14 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 }
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
-            try XCTSkipUnless(listening, "the local server never answered /health on port \(port)")
+            // This suite OWNS the port, so a server that never answers is a
+            // failure, not a skip: skipping here is how a bind error or a
+            // crashed server makes both protocol assertions silently disappear
+            // while the run reads green (the shape the port table exists to
+            // eliminate). A missing snapshot is skipped earlier, by name.
+            guard listening else {
+                return XCTFail("the local server never answered /health on port \(port)")
+            }
 
             // One non-streaming OpenAI turn.
             let openAIBody = """

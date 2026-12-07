@@ -4742,11 +4742,22 @@ struct ContentView: View {
                     if let calls = msg.toolCalls, !calls.isEmpty {
                         let prose = Inkling2Reply.removingCallBlocks(cleanMsg, markers: markers)
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                        let rendered = (try? Inkling2Prompt().renderedAssistantTurn(
+                        // The call is rebuilt with its payload TEXT when the record
+                        // still has it: the renderer prefers it because the parsed
+                        // form has already lost a nested object's order and a
+                        // float's spelling, and a rebuilt turn that differs from
+                        // the recorded generation loses the pinned prefix.
+                        let rendered = (try? Inkling2Prompt().render(turn: .assistant(
                             reasoning: reasoning,
                             content: prose,
-                            calls: calls.map { (name: $0.name, arguments: $0.arguments) }
-                        )) ?? prose
+                            calls: calls.map {
+                                Inkling2ToolCall(
+                                    name: $0.name,
+                                    arguments: Inkling2ToolDialect.jsonArguments($0.arguments),
+                                    rawArguments: $0.rawArguments.isEmpty ? nil : $0.rawArguments
+                                )
+                            }
+                        ))) ?? prose
                         turns.append(.init(role: .assistant, text: rendered))
                     } else {
                         var body = cleanMsg

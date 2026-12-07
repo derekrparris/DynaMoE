@@ -1202,7 +1202,27 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         // A fixed map means the slot is decided by the PAIR, so there is nothing
         // to choose and nothing to evict: a whole-set arena never overflows, and
         // its recency list would be dead bookkeeping.
-        if let slot = canonicalSlot(layer: layer, expert: expert) {
+        if canonical != nil {
+            guard let slot = canonicalSlot(layer: layer, expert: expert) else {
+                // No rule can place a pair a fixed map does not hold. Falling
+                // into the recency path below would either steal a canonical
+                // slot (leaving a stale order entry that reports a hit for a
+                // pair that is gone) or index an empty order when the arena is
+                // full. This is a routing bug, not a cache miss, so the pair is
+                // read once without being kept -- exactly the admission
+                // filter's bypass -- or refused by name when there is nowhere
+                // to put it.
+                counters.bypassed += 1
+                guard scratchSlots > 0 else {
+                    preconditionFailure(
+                        "canonical arena asked to hold (\(layer), \(expert)), which its fixed map "
+                            + "does not pack, and it has no scratch slot"
+                    )
+                }
+                let slot = capacity + scratchCursor
+                scratchCursor = (scratchCursor + 1) % scratchSlots
+                return (slot, false)
+            }
             if residents[slot] == nil { canonicalFilled += 1 }
             residents[slot] = Inkling2ResidentExpert(
                 layer: layer, expert: expert, slot: slot,
@@ -1378,7 +1398,17 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
             )
         ]
         let started = DispatchTime.now().uptimeNanoseconds
-        let read = try reader.read(ranges)
+        let read: Int
+        do {
+            read = try reader.read(ranges)
+        } catch {
+            // `take` already recorded the residency before the bytes arrived.
+            // A failed read must not leave it behind: the next lookup would be
+            // a HIT and a kernel would read another expert's weights. `fill`
+            // guards this the same way.
+            evictAll()
+            throw error
+        }
         let elapsed = DispatchTime.now().uptimeNanoseconds - started
         didFill(
             slot: slot, layer: layer, expert: expert,

@@ -846,12 +846,20 @@ nonisolated public struct Inkling2Prompt: Sendable {
     }
 
     /// Whether `text` is framing and nothing else, or framing plus a PREFIX of
-    /// the role marker: a streaming frame whose first marker is still being
-    /// written. Nothing in it is settled text yet, so a reducer emits nothing
-    /// and keeps the marker off the wire.
+    /// something framing: the role marker, the begin-of-text token as text, or
+    /// the end-sampling marker that closes a turn. Nothing in it is settled
+    /// text yet, so a reducer emits nothing and keeps the marker off the wire.
+    ///
+    /// The BOS half is not decoration. A frame ending in a partial BOS was
+    /// returned as ordinary content, the next frame then carried the completed
+    /// BOS and `skippingFraming` dropped it, and the reduced snapshot no longer
+    /// extended what had already gone out -- which `safeStreamDelta` answers by
+    /// withholding every later delta for the rest of the turn.
     public func isIncompleteAssistantTurnHead(_ text: String) -> Bool {
         let rest = text[skippingFraming(in: text)...]
         return markers.model.hasPrefix(String(rest))
+            || markers.beginOfText.hasPrefix(String(rest))
+            || markers.contentModelEndSampling.hasPrefix(String(rest))
     }
 
     /// The first index past whitespace and begin-of-text tokens.
@@ -950,6 +958,12 @@ nonisolated public struct Inkling2Prompt: Sendable {
         }
         // Only the end-sampling marker may follow the last block.
         guard rest.isEmpty || rest == markers.contentModelEndSampling else { return nil }
+        // An EMPTY text block is only a rendering when nothing else in the turn
+        // suppresses it: `render` skips it beside calls or reasoning (its test
+        // is `content or not (tool_calls or reasoning_content)`), so a turn
+        // carrying one could not be rebuilt byte for byte -- which is exactly
+        // the prefix-mismatch this round trip exists to refuse.
+        if content == "", reasoning != nil || !calls.isEmpty { return nil }
         return (reasoning, content ?? "", calls)
     }
 

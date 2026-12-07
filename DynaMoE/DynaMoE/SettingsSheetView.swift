@@ -1640,7 +1640,11 @@ struct SettingsSheetView: View {
                         .labelsHidden()
                     }
                 }
-                if detectedArchitecture == .inkling2Mini {
+                // Also gated on a loaded model: `detectedArchitecture` is set on
+                // a successful load and never reset, so after an unload this
+                // row used to stay on screen (and during a load it named the
+                // previous model).
+                if summary != nil, detectedArchitecture == .inkling2Mini {
                     SettingsRowDivider()
 
                     SettingsRow(

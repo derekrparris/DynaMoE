@@ -1016,6 +1016,18 @@ extension Inkling2MetalForward {
                         // This position's row in every visit's ring: a chunk
                         // appends one row per position inside one visit, so the
                         // row count and the window start are per position.
+                        // The budget is checked first: past `maxRows` the ring
+                        // cannot grow and the append would alias its oldest
+                        // slot with no error (the host chunk refuses in
+                        // `checkCapacity`).
+                        if state.isAtCapacity {
+                            throw Inkling2ForwardError.unsupported(
+                                "position \(state.committedPositions) is past the KV budget: this "
+                                    + "visit holds \(state.committedPositions) positions and the plan "
+                                    + "provisions \(state.maxRows ?? 0). Start a new conversation or "
+                                    + "raise the context budget."
+                            )
+                        }
                         guard let reservation = try state.reserveRingAppend(width: layerKvWidth) else {
                             throw Inkling2ForwardError.unsupported(
                                 "the reserved KV row has no Metal ring to write it into"

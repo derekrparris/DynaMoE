@@ -527,9 +527,22 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         let gateRank = try Self.agreed(
             loop, "gate_rank", text, "loop_gate_rank", { $0.int($1) }
         ) ?? 0
-        let executedVisits = max(0, coreStart)
-            + max(0, coreEnd - coreStart) * max(1, passes)
-            + max(0, numHiddenLayers - coreEnd)
+        // Checked arithmetic: a config is a downloaded file, and a value that
+        // traps here is a crash on the load path instead of the named refusal
+        // every other field gets.
+        let (rawSpan, spanOverflow) = coreEnd.subtractingReportingOverflow(coreStart)
+        let (rawTail, tailOverflow) = numHiddenLayers.subtractingReportingOverflow(coreEnd)
+        let loopPasses = max(1, passes)
+        let (coreVisits, coreOverflow) = max(0, rawSpan).multipliedReportingOverflow(by: loopPasses)
+        let (withHead, headOverflow) = max(0, coreStart).addingReportingOverflow(coreVisits)
+        let (executedVisits, sumOverflow) = withHead.addingReportingOverflow(max(0, rawTail))
+        guard !spanOverflow, !tailOverflow, !coreOverflow, !headOverflow, !sumOverflow else {
+            throw Inkling2ConfigError.invalidField(
+                "loop_config",
+                "the loop bounds (\(coreStart)...\(coreEnd) x \(loopPasses) passes over \(numHiddenLayers) layers) "
+                    + "execute more visits than a number can represent"
+            )
+        }
 
         var mtpSpec: Inkling2MTPSpec?
         if let mtpJSON = root.object("mtp_config") {
@@ -592,7 +605,12 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             ) ?? 0,
             numExpertsPerToken: text.int("num_experts_per_tok") ?? 0,
             numSharedExperts: text.int("n_shared_experts") ?? 0,
-            moeIntermediateSize: text.int("intermediate_size") ?? text.int("moe_intermediate_size") ?? 0,
+            // Both spellings exist in the wild and they mean the same width here,
+            // so they are resolved like every other alias: two that DISAGREE are
+            // refused rather than silently preferring the dense name.
+            moeIntermediateSize: try Self.agreed(
+                text, "intermediate_size", text, "moe_intermediate_size", { $0.int($1) }
+            ) ?? 0,
             routeScale: try Self.resolveRouteScale(text),
             mlpGateSoftcap: text.float("mlp_gate_softcap") ?? 4,
             mlpUpSoftcap: text.float("mlp_up_softcap") ?? 25,
@@ -678,13 +696,35 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         // and eight times headroom for the terms that are linear in the same
         // number (staging, rings, one chunk's messages) and for the fixed terms
         // added to them, a context that passes here cannot overflow that sum.
-        let widestRecord = 2 * max(1, numKeyValueHeads) * max(1, headDim)
-            * MemoryLayout<Float>.stride
-        let (perVisit, perVisitOverflow) = maxPositionEmbeddings
-            .multipliedReportingOverflow(by: widestRecord)
-        let (growing, growingOverflow) = perVisit
-            .multipliedReportingOverflow(by: max(1, executedVisitCount))
-        guard !perVisitOverflow, !growingOverflow, growing <= Int.max / 8 else {
+        //
+        // Every factor is CHECKED, and both attention geometries are in it: the
+        // head counts are only range-checked below, so `2 * kvHeads * headDim`
+        // could overflow inside this guard, and the plan prices the sliding
+        // window's record as well as the full one.
+        func record(_ factors: [Int]) -> Int? {
+            var product = 1
+            for factor in factors {
+                let (next, overflow) = product.multipliedReportingOverflow(by: factor)
+                if overflow { return nil }
+                product = next
+            }
+            return product
+        }
+        let widestRecord = record([
+            2, max(1, numKeyValueHeads), max(1, headDim), MemoryLayout<Float>.stride
+        ]).flatMap { full in
+            record([
+                2, max(1, swaNumKeyValueHeads), max(1, swaHeadDim), MemoryLayout<Float>.stride
+            ]).flatMap { sliding in
+                record([max(1, hiddenSize), 8]).map { hidden in max(full, sliding, hidden) }
+            }
+        }
+        guard let widestRecord,
+              case let (perVisit, perVisitOverflow) = maxPositionEmbeddings
+                .multipliedReportingOverflow(by: widestRecord),
+              case let (growing, growingOverflow) = perVisit
+                .multipliedReportingOverflow(by: max(1, executedVisitCount)),
+              !perVisitOverflow, !growingOverflow, growing <= Int.max / 8 else {
             throw Inkling2ConfigError.invalidField(
                 "max_position_embeddings",
                 "\(maxPositionEmbeddings) positions price past what a memory plan can represent"
@@ -837,8 +877,14 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 "core_start \(loopCoreStart) < core_end \(loopCoreEnd) <= \(numHiddenLayers) with num_passes >= 1"
             )
         }
-        guard eosTokenID >= 0, eosTokenID < vocabSize else {
-            throw Inkling2ConfigError.invalidField("eos_token_id", "\(eosTokenID) is outside the vocabulary")
+        // Against the UNPADDED width: the sampler only ever sees
+        // `unpaddedVocabSize` logits, so an EOS in the padding band is accepted
+        // here and can never be produced -- the turn then runs to its length cap.
+        guard eosTokenID >= 0, eosTokenID < unpaddedVocabSize else {
+            throw Inkling2ConfigError.invalidField(
+                "eos_token_id",
+                "\(eosTokenID) is outside the vocabulary the sampler reads (0..<\(unpaddedVocabSize))"
+            )
         }
         if let vision, vision.textHiddenSize != hiddenSize {
             throw Inkling2ConfigError.inconsistentLayout(
@@ -986,6 +1032,17 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
         guard spec.temporalPatchSize >= 1 else {
             throw Inkling2ConfigError.invalidField(
                 "vision_config.temporal_patch_size", "must be at least 1"
+            )
+        }
+        // The merger's two projections are applied without a bias, and the
+        // reference builds both `nn.Linear(..., bias=config.projector_bias)`.
+        // A checkpoint that asks for the bias would load clean and silently
+        // drop it, so it is refused by name instead -- the same rule the
+        // routed-expert scale follows.
+        guard !spec.projectorBias else {
+            throw Inkling2ConfigError.invalidField(
+                "vision_config.projector_bias",
+                "the aligner's biases are not implemented; this checkpoint's tower would run without them"
             )
         }
         // A tower with no layers or no width is not a tower, and the catalog's

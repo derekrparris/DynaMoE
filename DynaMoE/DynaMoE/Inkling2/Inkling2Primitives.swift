@@ -209,11 +209,20 @@ nonisolated public enum Inkling2Element {
     /// Zero and negative values have no code; they map to the smallest exponent.
     public static func encodeE8M0(_ value: Float) -> UInt8 {
         guard value > 0, value.isFinite else { return 0 }
-        let exponent = Int(value.exponent)   // floor(log2(value)) for a normal Float
+        // `Float.exponent` is -126 for EVERY subnormal, so a subnormal is
+        // normalized before its binade is read: 2^-127 is byte 0's own value
+        // and has to encode back to 0, not to 1.
+        var scaled = value
+        var shift = 0
+        if scaled < Float.leastNormalMagnitude {
+            scaled *= 0x1p126
+            shift = -126
+        }
+        let exponent = Int(scaled.exponent) + shift   // floor(log2(value))
         // value = m * 2^exponent with m in [1, 2). The power-of-two candidates are
         // 2^exponent and 2^(exponent+1); compare in the log domain, where the
         // midpoint is sqrt(2).
-        let mantissa = value / pow(2, Float(exponent))
+        let mantissa = scaled / pow(2, Float(scaled.exponent))
         let chosen = mantissa >= Float(2).squareRoot() ? exponent + 1 : exponent
         let biased = chosen + 127
         if biased <= 0 { return 0 }
@@ -412,7 +421,16 @@ nonisolated public enum Inkling2ActivationQuantizer {
     /// normal exponent so a block of zeros still encodes (as zeros).
     public static func roundUpPowerOfTwo(_ value: Float) -> Float {
         guard value > 0, value.isFinite else { return 1.0 }
-        let exponent = Int(value.exponent)
+        // A subnormal's `exponent` is -126 whatever its binade, so it is
+        // normalized first (a subnormal below 2^-126 is still an exact power of
+        // two times something, and the answer may itself be subnormal).
+        var scaled = value
+        var shift = 0
+        if scaled < Float.leastNormalMagnitude {
+            scaled *= 0x1p126
+            shift = -126
+        }
+        let exponent = Int(scaled.exponent) + shift
         let power = pow(2, Float(exponent))
         return power >= value ? power : power * 2
     }

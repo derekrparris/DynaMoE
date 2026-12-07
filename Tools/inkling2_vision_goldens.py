@@ -38,12 +38,25 @@ from transformers import Inkling2LoopForConditionalGeneration
 # Resolved rather than written down, with an override for another revision or a
 # copy outside the hub cache: an absolute home directory makes this run on one
 # machine only.
-SNAPSHOT = os.environ.get("INKLING2_SNAPSHOT") or os.path.expanduser(
-    "~/.cache/huggingface/hub/"
-    "models--thinkingmachines--Inkling-2-Mini/snapshots/"
-    "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+SNAPSHOT = (
+    os.environ.get("INKLING_SNAPSHOT")
+    or os.environ.get("INKLING2_SNAPSHOT")
+    or os.path.expanduser(
+        "~/.cache/huggingface/hub/"
+        "models--thinkingmachines--Inkling-2-Mini/snapshots/"
+        "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+    )
 )
 OUTPUT = "/tmp/inkling2_vision_goldens.json"
+
+# Refused here rather than inside transformers' loader: a dump produced against
+# a directory that is not the checkpoint would carry a provenance the Swift
+# gate compares and could not match.
+if not os.path.isdir(SNAPSHOT):
+    raise SystemExit(
+        "the snapshot directory does not exist: " + SNAPSHOT + "\n"
+        "set INKLING_SNAPSHOT to the checkpoint's snapshot directory"
+    )
 
 # One image, in language-token cells. Three rows by two columns keeps the grid
 # asymmetric on purpose: a transposed row/column order passes on a square one.
@@ -147,6 +160,9 @@ def main():
     pixel_values = values.reshape(-1)
     payload = {
         "checkpoint": SNAPSHOT.rsplit("/", 1)[-1],
+        # What the Swift gate reads: which checkpoint produced these numbers.
+        # `checkpoint` above is the old field and no consumer reads it.
+        "provenance": {"snapshot": SNAPSHOT},
         "cellRows": CELL_ROWS,
         "cellColumns": CELL_COLS,
         "cellSize": CELL,

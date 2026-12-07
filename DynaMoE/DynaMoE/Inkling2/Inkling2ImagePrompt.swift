@@ -35,6 +35,7 @@ nonisolated public enum Inkling2ImagePromptError: Error, Equatable, CustomString
     case spanRangeInvalid(image: Int, range: Range<Int>, promptTokens: Int)
     case spanRangeOutOfOrder(image: Int)
     case spanTokenMismatch(image: Int, position: Int, expected: Int, actual: UInt32)
+    case imageMarkerOutsideSpans(markers: Int, covered: Int)
 
     public var description: String {
         switch self {
@@ -56,6 +57,9 @@ nonisolated public enum Inkling2ImagePromptError: Error, Equatable, CustomString
             return "image \(image)'s recorded span is not after the previous image's"
         case .spanTokenMismatch(let image, let position, let expected, let actual):
             return "image \(image)'s span holds token \(actual) at position \(position), expected \(expected)"
+        case .imageMarkerOutsideSpans(let markers, let covered):
+            return "the prompt carries \(markers) image marker(s) but the recorded spans cover \(covered): "
+                + "a marker outside a span would run as ordinary text"
         }
     }
 }
@@ -203,6 +207,19 @@ nonisolated public enum Inkling2ImagePrompt {
                 rows[position] = span.rows[offset]
             }
             previousEnd = range.upperBound
+        }
+        // Every marker in the prompt must be covered by a range. A spliced
+        // continuation can carry an extra one -- the model has just seen
+        // hundreds of them inside a span, and generated ids are spliced
+        // verbatim -- and a marker with no row would run as ordinary text
+        // instead of refusing. The reference raises in the same place
+        // (`get_placeholder_mask`).
+        let covered = ranges.reduce(0) { $0 + $1.count }
+        let markersInPrompt = tokenIds.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
+        guard markersInPrompt == covered else {
+            throw Inkling2ImagePromptError.imageMarkerOutsideSpans(
+                markers: markersInPrompt, covered: covered
+            )
         }
         return Plan(tokenIds: tokenIds, rows: rows, spans: ranges)
     }

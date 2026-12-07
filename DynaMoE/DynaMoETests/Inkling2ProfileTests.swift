@@ -1276,8 +1276,19 @@ final class Inkling2VisitProfileTests: XCTestCase {
                 + "window against \(String(format: "%.3f", shortAttention)) ms at four rows"
         )
         // The attention is the ONLY piece that may grow with the row count, so a
-        // window visit must not spend less on it than a four-row one.
-        XCTAssertGreaterThanOrEqual(windowAttention * 1.05, shortAttention)
+        // window visit must spend MORE on it than a four-row one -- strictly,
+        // and the ratio is printed so a kernel that ignored most rows (window
+        // cost equal to the 4-row cost) cannot pass the way it did under the
+        // old `* 1.05` slack.
+        let attentionRatio = shortAttention > 0 ? windowAttention / shortAttention : .infinity
+        print(
+            "🔎 [inkling2 tail] the attention grows "
+                + String(format: "%.2fx", attentionRatio) + " from four rows to the window"
+        )
+        XCTAssertGreaterThan(
+            windowAttention, shortAttention,
+            "the attention piece has to grow with the rows it attends over"
+        )
     }
 
     // MARK: The dispatch census and its injection

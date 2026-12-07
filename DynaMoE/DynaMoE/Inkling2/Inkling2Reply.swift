@@ -113,6 +113,16 @@ nonisolated public enum Inkling2Reply {
             return Inkling2ReplyParts(
                 reasoning: "", content: "", recognized: true, isThinking: false
             )
+        } else if text[prompt.skippingFraming(in: text)...]
+            .hasPrefix(markers.contentModelEndSampling) {
+            // A turn that ended before it wrote anything: the sampler's end
+            // marker is the first token. It is not an unrecognized frame --
+            // the marker CLOSES the turn, and passing it through as content
+            // puts the family's own control syntax on the wire (the loop
+            // below would have stopped at it had a role marker preceded it).
+            return Inkling2ReplyParts(
+                reasoning: "", content: "", recognized: true, isThinking: false
+            )
         } else {
             return Inkling2ReplyParts(
                 reasoning: "", content: text, recognized: false, isThinking: false

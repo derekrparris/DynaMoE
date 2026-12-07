@@ -155,6 +155,25 @@ SNAPSHOT_NAME = os.path.basename(os.path.normpath(SNAPSHOT))
 
 OUT_PATH = "/tmp/inkling2_host_goldens.json"
 BIAS_PATH = "/tmp/inkling2_bias_ref.json"
+
+def refuse_dtype_overwrite(path, dtype):
+    """Refuse to replace a dump whose provenance says another dtype.
+
+    The dump paths are fixed and the Swift gates read them without checking the
+    dtype, so a `--dtype bfloat16` run would silently become the float32
+    yardstick they compare against.
+    """
+    try:
+        with open(path) as handle:
+            existing = json.load(handle)
+    except (OSError, ValueError):
+        return
+    recorded = (existing.get("provenance") or {}).get("dtype")
+    if recorded and recorded != dtype:
+        raise SystemExit(
+            f"{path} holds a {recorded} dump; this run is {dtype}. "
+            "Move it aside or pass a different output path."
+        )
 DEFAULT_PROMPT = "The capital of France is"
 
 # The name patterns candidates are pooled by. The three class names are quoted
@@ -939,17 +958,33 @@ def run_reference(argv):
     elif problems:
         print(
             "REFUSING: a missing capture leaves a `verifiedAgainstReference` gate asserting "
-            "nothing, so this run is a failure. The dump is written anyway so the numbers are "
-            "kept; re-run with --diagnostics-only to accept a partial artifact on purpose."
+            "nothing, so this run is a failure. The dump is written under a `.refused` name so "
+            "the numbers are kept without a gate reading them; re-run with --diagnostics-only "
+            "to accept a partial artifact on purpose."
         )
 
-    with open(args.out, "w") as handle:
+    # A refused run keeps its numbers but NOT the gate's names: a partial dump
+    # left where a gate reads it is a gate asserting nothing while still
+    # reading verified. The canonical names are cleared for the same reason the
+    # stale bias dump is removed below -- an older run's numbers are not this
+    # run's either.
+    refused = bool(problems) and not args.diagnostics_only
+    out_path = args.out + ".refused" if refused else args.out
+    refuse_dtype_overwrite(out_path, args.dtype)
+    with open(out_path, "w") as handle:
         json.dump(payload, handle)
-    print(f"wrote {args.out}: {len(payload['visits'])} visit(s), {len(logits)} logit(s), "
+    print(f"wrote {out_path}: {len(payload['visits'])} visit(s), {len(logits)} logit(s), "
           f"{len(payload['messages'])} message entry(ies)")
+    if refused:
+        try:
+            os.remove(args.out)
+        except OSError:
+            pass
 
+    bias_path = args.bias_out + ".refused" if refused else args.bias_out
     if capture.bias:
-        with open(args.bias_out, "w") as handle:
+        refuse_dtype_overwrite(bias_path, args.dtype)
+        with open(bias_path, "w") as handle:
             # The provenance is not decoration: `relativeBias`'s gate asks this
             # file the same question it asks the logits dump before comparing a
             # number, and a bias dump with none was skipped by every reader --
@@ -967,7 +1002,12 @@ def run_reference(argv):
                 },
                 handle,
             )
-        print(f"wrote {args.bias_out}: {len(capture.bias)} bias row(s)")
+        print(f"wrote {bias_path}: {len(capture.bias)} bias row(s)")
+        if refused:
+            try:
+                os.remove(args.bias_out)
+            except OSError:
+                pass
     else:
         print(f"no bias capture, so {args.bias_out} was not written")
         # ... and the PREVIOUS run's file is removed. It is another run's numbers

@@ -266,6 +266,17 @@ nonisolated public final class Inkling2CPUForward {
         weights: Inkling2WeightSource,
         options: Inkling2ForwardOptions = Inkling2ForwardOptions()
     ) throws {
+        // The two activation profiles are separate CONTRACTS, not a quality
+        // setting, and only the reference one is implemented: the mixture runs
+        // a dequantized weight against an unquantized activation. Accepting
+        // `.trained` and ignoring it would be the silent profile switch the
+        // enum's own doc says must never happen.
+        guard options.activationProfile == .hfReference else {
+            throw Inkling2ForwardError.unsupported(
+                "activation profile '\(options.activationProfile.rawValue)' is not implemented; "
+                    + "only the HF reference (W4A16 / W8A16) runs"
+            )
+        }
         self.config = config
         self.plan = try config.makeVisitPlan()
         self.weights = weights
@@ -377,6 +388,17 @@ nonisolated public final class Inkling2CPUForward {
         // leaving the sequence half-committed, which is a state no resume can
         // detect and none may trust. Refusing here commits nothing.
         try sequence.checkCapacity(position: position)
+        // The position is not a hint: the KV distance arithmetic and the
+        // window mapping trust it, and a row appended at the wrong position
+        // leaves a cache that is self-consistent afterwards but laid out for
+        // a sequence that never ran. A walk is in order by construction, so a
+        // mismatch is a caller's bug, not something to absorb.
+        guard position == sequence.committedPositions else {
+            throw Inkling2ForwardError.unsupported(
+                "position \(position) is out of order: this sequence has committed "
+                    + "\(sequence.committedPositions) positions and a walk appends the next one"
+            )
+        }
         currentPosition = position
         if let positionRunner {
             let normed = try positionRunner(position, embedding)
@@ -641,6 +663,12 @@ nonisolated public final class Inkling2CPUForward {
             for index in block.indices {
                 var messages: [[Float]]?
                 if step.buildsMessages {
+                    // The capture keys in `messageInput` carry the position, so
+                    // it has to be THIS position's while the block runs -- the
+                    // property is otherwise only assigned by the walk, and
+                    // every position of a block would file under the last
+                    // token's position and overwrite the one before it.
+                    currentPosition = block[index].position
                     messages = try messageInput(
                         blockStates: Array(previous[index].blocks.dropFirst(stackBase)),
                         partial: previous[index].hidden,

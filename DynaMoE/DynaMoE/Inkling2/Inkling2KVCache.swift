@@ -783,7 +783,11 @@ nonisolated public final class Inkling2VisitState {
     public func rollback(to positions: Int) -> Int {
         let target = max(0, min(positions, committedPositions))
         let removed = truncateRing(to: target)
-        historiesAreDeviceOwned = false
+        // Only a cut that removed something moved the histories off the
+        // device's mirror. Clearing the flag on a no-op would hand a
+        // device-owned history back to the host for nothing, and the next
+        // position would re-upload the stale host rows over it.
+        if removed > 0 { historiesAreDeviceOwned = false }
         return removed
     }
 
@@ -848,10 +852,9 @@ nonisolated public final class Inkling2VisitState {
     /// suffix's taps in all four histories.
     public func rollbackConvolutions(dropping rows: Int) {
         let drop = max(0, rows)
-        guard drop > 0 else {
-            historiesAreDeviceOwned = false
-            return
-        }
+        // Nothing dropped, nothing moved: leaving ownership alone is what keeps
+        // a no-op from re-uploading the host's stale rows over the device.
+        guard drop > 0 else { return }
         for index in convolutionHistory.indices {
             let count = convolutionHistory[index].count
             guard count > 0 else { continue }
@@ -1060,6 +1063,16 @@ nonisolated public final class Inkling2VisitState {
         guard width > 0 else { return }
         let held = rows ?? ringCount
         let target = capacity ?? max(held, 16)
+        // A ring is never re-laid out smaller than what it holds: `append` and
+        // `reserveRingAppend` do not check the cap themselves, so a caller that
+        // appended past `maxRows` would have the copy below write past the new
+        // allocation. Refusing keeps that a named error instead of a heap
+        // overflow.
+        guard held <= target else {
+            throw Inkling2ForwardError.unsupported(
+                "cannot re-lay out a KV ring holding \(held) rows into \(target)"
+            )
+        }
         switch storage {
         case .float32:
             guard let next = ringFactory(target, width) else {
@@ -1079,6 +1092,19 @@ nonisolated public final class Inkling2VisitState {
                         next.values + row * width, old.values + from,
                         copyWidth * MemoryLayout<Float>.stride
                     )
+                    // A WIDER row leaves a tail the old ring never held: it is
+                    // zeroed rather than left as whatever the allocation held,
+                    // because a reader of the wider row would read it.
+                    if copyWidth < width {
+                        memset(
+                            next.keys + row * width + copyWidth, 0,
+                            (width - copyWidth) * MemoryLayout<Float>.stride
+                        )
+                        memset(
+                            next.values + row * width + copyWidth, 0,
+                            (width - copyWidth) * MemoryLayout<Float>.stride
+                        )
+                    }
                 }
             }
             fp32Ring = next
@@ -1112,6 +1138,14 @@ nonisolated public final class Inkling2VisitState {
                         next.values + row * width, old.values + from,
                         copyWidth * MemoryLayout<Int8>.stride
                     )
+                    if copyWidth < width {
+                        memset(
+                            next.keys + row * width + copyWidth, 0, width - copyWidth
+                        )
+                        memset(
+                            next.values + row * width + copyWidth, 0, width - copyWidth
+                        )
+                    }
                     let fromScale = ((ringHead + row) % old.capacity) * headCount
                     memcpy(
                         next.keyScales + row * headCount, old.keyScales + fromScale,

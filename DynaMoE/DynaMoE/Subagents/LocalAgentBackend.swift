@@ -680,20 +680,25 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
                 if isInkling2 {
                     // `text` is the turn's visible prose with its call markup
                     // already stripped (see `strippingToolCallBlocks`), which is
-                    // exactly what `renderedAssistantTurn` wants: it writes the
-                    // call blocks back from the record, in the family's order.
-                    let body = (try? Inkling2Prompt().renderedAssistantTurn(
+                    // exactly what the renderer wants: it writes the call blocks
+                    // back from the record, in the family's order. The call keeps
+                    // its payload TEXT when the record still has it, because the
+                    // parsed form has already lost a nested object's order and a
+                    // float's spelling -- and a rebuilt turn that differs from
+                    // the recorded generation loses the pinned prefix.
+                    let body = (try? Inkling2Prompt().render(turn: .assistant(
                         reasoning: reasoning.isEmpty ? nil : reasoning,
                         content: text,
-                        typedCalls: calls.map {
-                            (
+                        calls: calls.map {
+                            Inkling2ToolCall(
                                 name: $0.name,
                                 arguments: Inkling2ToolDialect.jsonArguments(
                                     raw: $0.rawArguments, decoded: $0.arguments
-                                )
+                                ),
+                                rawArguments: $0.rawArguments.isEmpty ? nil : $0.rawArguments
                             )
                         }
-                    )) ?? text
+                    ))) ?? text
                     return ChatPromptFormatter.ConversationTurn(role: .assistant, text: body)
                 }
                 var lines: [String] = []

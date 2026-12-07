@@ -675,8 +675,16 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
             // into a trap on a count that already saturated.
             let perExpertBytes = entries.first.map { Self.byteCount($0.ref) } ?? 0
             let stridesAgree = entries.allSatisfy { entry in
-                (entry.ref.byteOffset ?? 0)
-                    == firstOffset + UInt64(entry.index) * UInt64(perExpertBytes)
+                // Checked: a saturated width times a large expert index would
+                // trap here, during catalog construction, before `validate`
+                // could refuse the header that produced it. An overflow means
+                // "not a contiguous bank", which falls through to passthrough.
+                let (stride, strideOverflow) = UInt64(entry.index)
+                    .multipliedReportingOverflow(by: UInt64(perExpertBytes))
+                guard !strideOverflow else { return false }
+                let (expected, expectedOverflow) = firstOffset.addingReportingOverflow(stride)
+                guard !expectedOverflow else { return false }
+                return (entry.ref.byteOffset ?? 0) == expected
             }
             guard contiguous, uniform, stridesAgree, !subshape.isEmpty else {
                 passthrough.append(contentsOf: entries.map(\.ref))

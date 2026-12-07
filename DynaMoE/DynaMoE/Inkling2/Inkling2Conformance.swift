@@ -142,8 +142,10 @@ nonisolated public enum Inkling2Conformance {
     /// also asserts the unreversed order is a different number, so a missing
     /// reversal cannot cancel. The values themselves are exercised end to end
     /// by the per-visit outputs, whose post-attention convolution is one of
-    /// them.
-    public static let shortConvolution: Gate = .verifiedAgainstReference
+    /// them -- and that comparison runs off the reference dump, so this is a
+    /// dump-backed gate like the two above: the committed witness is a mirror
+    /// of the formula, not a reference vector.
+    public static let shortConvolution: Gate = .verifiedAgainstLocalDump
 
     /// Relative-attention bias: `R @ bank`, gathered by backward distance and
     /// zeroed outside `0 <= distance < rel_extent`.
@@ -187,12 +189,18 @@ nonisolated public enum Inkling2Conformance {
     /// MATCHED AGAINST `Inkling2LoopTopKRouter.forward`, which is eight lines:
     /// `scores = sigmoid(logits)`, `topk(scores + bias)`, `weights = scores`
     /// at those indices, normalized by their sum, times `routed_scaling_factor`.
-    /// The host rule is pinned by a test using the published geometry.
-    public static let router: Gate = .verifiedAgainstReference
+    /// The host rule is pinned by a test using the published geometry -- a
+    /// mirror of the reference's formula, not a vector it produced -- and the
+    /// end-to-end comparison is the dump-backed host forward.
+    public static let router: Gate = .verifiedAgainstLocalDump
 
     /// The softcapped SwiGLU:
     /// `tanh(gate/4)*4 * sigmoid(gate) * tanh(up/25)*25`.
-    public static let softcappedSwiGLU: Gate = .verifiedAgainstReference
+    ///
+    /// Pinned against an independent Python mirror of the formula; the
+    /// reference's own numbers come from the dump-backed host forward, so this
+    /// is a dump-backed gate rather than a committed reference vector.
+    public static let softcappedSwiGLU: Gate = .verifiedAgainstLocalDump
 
     /// The TEXT half of the prompt dialect, against the checkpoint's
     /// `chat_template.jinja`.
@@ -229,8 +237,9 @@ nonisolated public enum Inkling2Conformance {
     /// `/tmp/inkling2_vision_goldens.json`; `Inkling2VisionTests` compares the
     /// port's patch projection, attention branch, chunk-gated MLP, block output,
     /// final norm, pixel-unshuffle and aligner rows against it, and
-    /// `Inkling2VisionGoldenTests` pins the image marker's spelling against the
-    /// tokenizer. Same dump rule as `toolDialect`: the comparison is real and was
+    /// `Inkling2PromptTests.testMarkersAreTheCheckpointsAddedTokenSpellings`
+    /// pins the image marker's spelling against the tokenizer. Same dump rule
+    /// as `toolDialect`: the comparison is real and was
     /// run, and it SKIPS on a machine without the dump -- `.verifiedAgainstLocalDump`.
     public static let vision: Gate = .verifiedAgainstLocalDump
 

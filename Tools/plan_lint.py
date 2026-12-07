@@ -43,7 +43,7 @@ _CLASS = re.compile(
     r"^" + _MODIFIERS + r"class\s+(\w+)\s*:\s*XCTestCase"
 )
 _EXTENSION = re.compile(r"^" + _MODIFIERS + r"extension\s+(\w+)\b")
-_METHOD = re.compile(r"^\s+" + _MODIFIERS + r"func\s+(test\w+)\s*\(")
+_METHOD = re.compile(r"^\s+" + _MODIFIERS + r"func\s+(test\w+)\s*\(\s*\)\s*(?:async\s+)?(?:throws\s+)?\{?")
 
 
 def read_tests(root):
@@ -117,16 +117,25 @@ def check_test_identifiers(plan, classes):
 def check_paths(plan, root):
     """Every Inkling2*/DeepSeekV41* .swift path must exist, or say why not.
 
+    A path may be written bare (`Inkling2Forward.swift`), qualified
+    (`DynaMoE/DynaMoETests/Inkling2QueueWaitTests.swift`) or with a line
+    suffix (`Inkling2Forward.swift:290-295`); the suffix is not part of the
+    name, and a qualified path resolves from the repository root as written.
     A line's marker covers the paths on that line that are ABSENT: `as built`
     means the responsibility moved (the line names where), `not built` means
     the work is unfinished.  A marker on a line whose paths all exist is a
     finding of its own, because it then silences nothing and hides a typo.
     """
     findings = []
-    prefixes = ["", "DynaMoE/DynaMoE/", "DynaMoE/DynaMoE/Inkling2/", "DynaMoE/DynaMoETests/"]
+    prefixes = ["", "DynaMoE/", "DynaMoE/DynaMoE/", "DynaMoE/DynaMoE/Inkling2/",
+                "DynaMoE/DynaMoE/DeepSeekV41/", "DynaMoE/DynaMoETests/"]
+    path_pattern = re.compile(
+        r"`((?:DynaMoE/)?(?:DynaMoETests/|DynaMoE/)?"
+        r"(?:Inkling2|DeepSeekV41)[A-Za-z0-9_/]*\.swift)(?::\d+(?:-\d+)?)?`"
+    )
     checked = 0
     for number, line in enumerate(plan.split("\n"), start=1):
-        paths = sorted(set(re.findall(r"`((?:Inkling2|DeepSeekV41)[A-Za-z0-9_/]*\.swift)`", line)))
+        paths = sorted(set(path_pattern.findall(line)))
         if not paths:
             continue
         checked += len(paths)
