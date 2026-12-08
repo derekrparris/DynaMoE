@@ -120,11 +120,12 @@ actor TurnExecutionQueue {
 
     /// What a client is told when its turn was cancelled while it was RUNNING.
     ///
-    /// One spelling on purpose: the non-streaming route answers it as a 503,
-    /// both writers render it inside a failed-turn frame once the engine reports
-    /// the cancellation, and the queue SYNTHESIZES it when the cancellation
-    /// arrives before the engine can report anything (see `streamTurn`). Two
-    /// transports answering the same condition must not answer two sentences.
+    /// One spelling on purpose: the non-streaming route answers it as a 409
+    /// (`ServerAPIError.cancelled`, `api_error` on Anthropic), both writers
+    /// render it inside a failed-turn frame once the engine reports the
+    /// cancellation, and the queue SYNTHESIZES it when the cancellation arrives
+    /// before the engine can report anything (see `streamTurn`). Two transports
+    /// answering the same condition must not answer two sentences.
     nonisolated static let cancelledDuringTheTurn = "Generation cancelled"
 
     /// What a stream is told when its turn returned without saying how it ended

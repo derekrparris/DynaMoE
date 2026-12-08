@@ -56,14 +56,13 @@ final class DeepSeekV41PreparationWindowTests: XCTestCase {
     /// rendered through its own prompt dialect.
     private func makeRequest() throws -> (request: CompletionTurnRequest, snapshot: URL) {
         let snapshot = try dsv41PublishedSnapshotDirectory()
-        let tokenizer: DynaMoeTokenizer
-        do {
-            tokenizer = try DynaMoeTokenizer(
-                tokenizerPath: snapshot.appendingPathComponent("tokenizer.json").path
-            )
-        } catch {
-            throw XCTSkip("the checkpoint's tokenizer could not be opened")
+        let tokenizerPath = snapshot.appendingPathComponent("tokenizer.json").path
+        // Only an ABSENT checkpoint file is an environment skip; a tokenizer
+        // that is present but unreadable is a corrupt fixture and must fail.
+        guard FileManager.default.fileExists(atPath: tokenizerPath) else {
+            throw XCTSkip("the checkpoint's tokenizer is not downloaded at \(tokenizerPath)")
         }
+        let tokenizer = try DynaMoeTokenizer(tokenizerPath: tokenizerPath)
         let modelConfig = try JSONDecoder().decode(
             ModelConfig.self,
             from: Data(contentsOf: snapshot.appendingPathComponent("config.json"))

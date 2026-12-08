@@ -301,8 +301,11 @@ final class Inkling2VisionTests: XCTestCase {
     }
 
     func testTheSpecPricesTheSameCellsThePixelsProduce() throws {
+        // Pure arithmetic over the vision spec, so it reads the published config
+        // the target embeds verbatim rather than the checkpoint on disk: a skip
+        // here would retire a check that needs no weights at all.
         let config = try Inkling2Config.decode(
-            contentsOf: try snapshot().appendingPathComponent("config.json")
+            jsonData: Data(Inkling2PublishedConfigTests.publishedJSON.utf8)
         )
         let spec = try XCTUnwrap(config.vision)
         for (width, height) in [(1, 1), (40, 40), (39, 39), (41, 81), (120, 80), (4_096, 1)] {
@@ -315,8 +318,10 @@ final class Inkling2VisionTests: XCTestCase {
                 "the prompt's price and the pixel path must agree at \(width)x\(height)"
             )
         }
-        // The checkpoint publishes no `image_token_id`; the decoder falls back
-        // to the modular default, which is the tokenizer's own added token.
+        // The published config has no `image_token_id`; the decoder falls back
+        // to the modular default, which is the tokenizer's own added token. The
+        // embedded JSON is the published file verbatim, so this is still a fact
+        // about the real checkpoint and not about a fixture.
         XCTAssertEqual(config.imageTokenID, 200054)
     }
 
@@ -953,12 +958,24 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
     func testTheServerPricesTheExpandedPicture() throws {
         let markerID = 200_054
         let ids: [UInt32] = [11, 12, UInt32(markerID), 13]
+        // oneByTwo is 1 x 2 cells, so its ONE placeholder becomes TWO markers:
+        // 4 tokens - 1 placeholder + 2 markers = 5.
         XCTAssertEqual(
             try ServerController.inklingPromptTokenCount(
                 tokenIds: ids, grids: [oneByTwo], imageTokenID: markerID
             ),
-            4 - 1 + oneByTwo.languagePositions,
-            "one placeholder becomes one marker per cell"
+            5,
+            "one placeholder becomes one marker per cell: 4 - 1 + 2 = 5"
+        )
+        // twoByThree is 2 x 3 = SIX cells for ONE placeholder, so the answer is
+        // neither the token count nor the placeholder count:
+        // 3 tokens - 1 placeholder + 6 markers = 8.
+        XCTAssertEqual(
+            try ServerController.inklingPromptTokenCount(
+                tokenIds: [11, UInt32(markerID), 13], grids: [twoByThree], imageTokenID: markerID
+            ),
+            8,
+            "one placeholder becomes six markers: 3 - 1 + 6 = 8"
         )
         XCTAssertThrowsError(
             try ServerController.inklingPromptTokenCount(

@@ -136,16 +136,27 @@ final class Inkling2ConfigTests: XCTestCase {
                        Self.smallJSON.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    /// A missing or unterminated fixture literal is DRIFT between the two
+    /// copies, not an environment limitation: it must fail the drift guard
+    /// rather than skip it, or a rename would silently retire the guard.
+    struct MissingSmallJSONLiteral: Error, CustomStringConvertible {
+        let description: String
+    }
+
     /// The body of a `static let smallJSON = """` literal in `path`, de-indented
     /// by its closing delimiter's indentation.
     static func smallJSONLiteralBody(at path: String) throws -> String {
         let source = try String(contentsOfFile: path, encoding: .utf8)
         guard let start = source.range(of: "static let smallJSON = \"\"\"") else {
-            throw XCTSkip("\(path) no longer declares `static let smallJSON = \"\"\"`")
+            throw MissingSmallJSONLiteral(
+                description: "\(path) no longer declares `static let smallJSON = \"\"\"`"
+            )
         }
         guard let end = source.range(of: "\"\"\"", range: start.upperBound..<source.endIndex)
         else {
-            throw XCTSkip("\(path) has an unterminated `smallJSON` literal")
+            throw MissingSmallJSONLiteral(
+                description: "\(path) has an unterminated `smallJSON` literal"
+            )
         }
         let body = source[start.upperBound..<end.lowerBound]
         let lines = body.split(separator: "\n", omittingEmptySubsequences: false)

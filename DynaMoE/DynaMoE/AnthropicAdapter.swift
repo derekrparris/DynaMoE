@@ -979,11 +979,24 @@ enum AnthropicAdapter {
                             ?? result.toolUseId ?? ""
                         label = resolved.isEmpty ? "tool" : resolved
                     } else {
-                        label = result.toolUseId ?? "tool"
+                        // The same empty-id guard as the arm above: `""` is a
+                        // present-but-useless id and renders `Tool result ():`.
+                        let raw = result.toolUseId ?? ""
+                        label = raw.isEmpty ? "tool" : raw
                     }
+                    let payload = result.content ?? "(no result)"
                     split.turns.append(.init(
                         role: .user,
-                        text: "Tool result (\(label)):\n\(result.content ?? "(no result)")",
+                        // A family that names the tool in its own template header
+                        // (Inkling 2's `<|message_tool|>NAME<|content_text|>`) gets
+                        // the bare payload, which is what the in-app path and the
+                        // subagent backend send for the same conversation: a
+                        // wrapper there is a second copy of the name in a
+                        // vocabulary the template never writes, and it makes two
+                        // doors render one history differently (so neither can
+                        // reuse the other's prefix). Every other family keeps the
+                        // labelled line it has always rendered.
+                        text: namesToolResults ? payload : "Tool result (\(label)):\n\(payload)",
                         kind: .toolResult(name: label)
                     ))
                 }

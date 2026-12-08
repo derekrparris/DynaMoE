@@ -1298,10 +1298,20 @@ extension Inkling2WeightCatalog {
                 // `elementCount` saturates on a corrupt header rather than trapping,
                 // which is what makes this a reportable mismatch.
                 let actual = ref.elementCount
-                if actual != expected {
+                // The forward strides this bank as `[d_rel][extent]`, so the
+                // element count alone is not enough: a transposed
+                // `[extent][d_rel]` bank has the same product and would give
+                // every relative bias the wrong stride. A 2-D shape must be the
+                // logical one exactly; the 1-D spelling is accepted at its
+                // exact length.
+                let expectedShape = [config.dRel, extent]
+                let shapeMatches = (ref.shape.count == 2 && ref.shape == expectedShape)
+                    || (ref.shape.count == 1 && actual == expected)
+                if !shapeMatches {
                     problems.append(
                         "layers.\(layer): \(checkpointLabel(.attnRelLogitsProj)) is \(ref.shape) "
-                            + "(\(actual) values), expected \(config.dRel) x \(extent) = \(expected): "
+                            + "(\(actual) values), expected [\(config.dRel), \(extent)] "
+                            + "(or a flat [\(expected)]): "
                             + "this layer is \(isLocal ? "sliding" : "full") attention, so its extent is "
                             + "\(isLocal ? "sliding_window_size" : "rel_extent") "
                             + "(rel_extent \(config.relExtent), sliding_window_size \(config.slidingWindowSize))"
@@ -1472,23 +1482,37 @@ extension Inkling2WeightCatalog {
                               (.attnResMlpQuery, "attn_res.mlp_queries")] {
             for layer in layers(of: role) {
                 guard let ref = tensor(role, layer: layer) else { continue }
-                problems.append(contentsOf: queryShapeProblems(ref, "\(label).\(layer)", hidden))
+                problems.append(contentsOf: queryShapeProblems(
+                    ref, "\(label).\(layer)", hidden, singleRow: role == .attnResMlpQuery
+                ))
             }
         }
         for role in [Inkling2TensorRole.attnResOutputQuery, .crossPassQuery, .crossPassKVQuery] {
             guard let ref = tensor(role) else { continue }
-            problems.append(contentsOf: queryShapeProblems(ref, checkpointLabel(role), hidden))
+            problems.append(contentsOf: queryShapeProblems(
+                ref, checkpointLabel(role), hidden, singleRow: role == .attnResOutputQuery
+            ))
         }
         return problems
     }
 
     /// One query tensor's shape: a 1-D `[hidden]` read, or a packed
     /// `[rows][hidden]` bank. `hiddenSize` is the last axis in both.
+    ///
+    /// `singleRow` is for the roles the forward reads as ONE query
+    /// (`attn_res.mlp_queries.N`, `attn_res.output_query`): a 2-D bank there
+    /// must be exactly `[1, hidden]`, because only the first row is ever
+    /// indexed and a second one would be loaded and silently ignored.
     private func queryShapeProblems(
-        _ ref: Inkling2TensorRef, _ label: String, _ hidden: Int
+        _ ref: Inkling2TensorRef, _ label: String, _ hidden: Int, singleRow: Bool = false
     ) -> [String] {
         guard ref.shape.count == 1 || ref.shape.count == 2 else {
             return ["\(label) is \(ref.shape), expected a [\(hidden)] read or a [rows, \(hidden)] bank"]
+        }
+        if singleRow, ref.shape.count == 2, ref.shape[0] != 1 {
+            return [
+                "\(label) is \(ref.shape), expected one row: a [\(hidden)] read or a [1, \(hidden)] bank"
+            ]
         }
         guard let width = ref.shape.last, width != hidden else { return [] }
         return ["\(label) is \(ref.shape), expected rows \(hidden) wide (hidden_size)"]

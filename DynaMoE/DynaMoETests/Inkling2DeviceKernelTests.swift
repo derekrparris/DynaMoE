@@ -9887,16 +9887,16 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let singleWalk = try run(chunked: false, count: 1)
         let singleChunk = try run(chunked: true, count: 1)
         XCTAssertEqual(singleChunk.count, 1, "the chunk answered its position")
-        if let expected = singleWalk.first, let actual = singleChunk.first {
-            print(String(
-                format: "\u{1F50E} [inkling2 chunk] count 1: logits rel %.3e",
-                worst(actual, expected)
-            ))
-            XCTAssertLessThanOrEqual(
-                worst(actual, expected), 1e-6,
-                "a chunk of one is the per-position loop"
-            )
-        }
+        let expected = try XCTUnwrap(singleWalk.first, "the walk answered its position")
+        let actual = try XCTUnwrap(singleChunk.first, "the chunk answered its position")
+        print(String(
+            format: "\u{1F50E} [inkling2 chunk] count 1: logits rel %.3e",
+            worst(actual, expected)
+        ))
+        XCTAssertLessThanOrEqual(
+            worst(actual, expected), 1e-6,
+            "a chunk of one is the per-position loop"
+        )
 
         // Visit by visit on that same position, which localizes a difference to
         // the first visit that has one instead of to "the graph".
@@ -10124,16 +10124,16 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         XCTAssertEqual(singleWalk.ringRows, singleChunk.ringRows, "ring rows")
         XCTAssertEqual(singleWalk.fullRingRows, singleChunk.fullRingRows, "full rows")
         XCTAssertGreaterThan(singleChunk.fullRingRows, 0, "the full visits kept a row")
-        if let expected = singleWalk.logits.first, let actual = singleChunk.logits.first {
-            print(String(
-                format: "\u{1F50E} [inkling2 int8 chunk] count 1: logits rel %.3e",
-                worst(actual, expected)
-            ))
-            XCTAssertLessThanOrEqual(
-                worst(actual, expected), 1e-6,
-                "a chunk of one is the per-position loop"
-            )
-        }
+        let expected = try XCTUnwrap(singleWalk.logits.first, "the walk answered its position")
+        let actual = try XCTUnwrap(singleChunk.logits.first, "the chunk answered its position")
+        print(String(
+            format: "\u{1F50E} [inkling2 int8 chunk] count 1: logits rel %.3e",
+            worst(actual, expected)
+        ))
+        XCTAssertLessThanOrEqual(
+            worst(actual, expected), 1e-6,
+            "a chunk of one is the per-position loop"
+        )
 
         // Visit by visit on that same position, which localizes a difference to
         // the first visit that has one instead of to "the graph".
@@ -12594,11 +12594,13 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             forward.headRunner = nil
             executor.removeExpertArena()
         }
-        // Capacity A/B seam. The test bundle's `UserDefaults.standard` is the
-        // runner's own domain, NOT the app's, so `defaults write DRP.DynaMoE`
-        // cannot reach this process (the arena profile case records the same
-        // thing). A file carries the arm instead, is applied in process, and is
-        // restored on the way out so one arm cannot leak into the next.
+        // Capacity A/B seam. This test bundle is APP-HOSTED and the app is not
+        // sandboxed, so `UserDefaults.standard` here IS the operator's real
+        // `DRP.DynaMoE` domain: a `defaults write DRP.DynaMoE` WOULD reach this
+        // process (the arena profile case records the same thing). A file still
+        // carries the arm: it is applied in process and restored on the way
+        // out, so one arm cannot leak into the next and the operator's domain
+        // is left as it was found.
         let capacityArm = "/tmp/dynamoe_inkling2_arena_slots"
         let previousCapacityOverride = UserDefaults.standard.object(
             forKey: Inkling2ArenaCapacity.overrideDefaultsKey
@@ -12638,8 +12640,9 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         // dispatches. `gemvForm` answers `wideGrid` for a decode step, and the
         // isolated A/B prices it at 3.0-11.2x a shape -- but an isolated probe is
         // not an in-place walk, so the form is a variable a run can hold still.
-        // A file rather than a `defaults` key for the reason the capacity arm
-        // records: the test bundle's domain is the runner's own.
+        // A file rather than a persisted `defaults` key for the reason the
+        // capacity arm records: this process IS the operator's DRP.DynaMoE
+        // domain, so the arm is applied in process and restored on the way out.
         let formArm = "/tmp/dynamoe_inkling2_gemv_form"
         if let raw = try? String(contentsOfFile: formArm, encoding: .utf8),
            let form = Inkling2MetalForward.GemvForm(
@@ -18486,27 +18489,23 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let gateVisits = (config.loopCoreEnd - config.loopCoreStart) * (config.numPasses - 1)
         let perRepeat = Double(control.dispatches) / Double(positions)
         XCTAssertEqual(
-            Double(census[Arm(rail: .vector, repeats: 1)]! - control.dispatches)
-                / Double(positions),
-            Double(gateVisits * 3), accuracy: 0.5,
+            census[Arm(rail: .vector, repeats: 1)]! - control.dispatches,
+            positions * gateVisits * 3,
             "one extra rank-wide projection has to be three dispatches on each message-building visit"
         )
         XCTAssertEqual(
-            Double(census[Arm(rail: .apply, repeats: 1)]! - control.dispatches)
-                / Double(positions),
-            Double(gateVisits * 6), accuracy: 0.5,
+            census[Arm(rail: .apply, repeats: 1)]! - control.dispatches,
+            positions * gateVisits * 6,
             "one extra apply-and-norm has to be six dispatches on each message-building visit"
         )
         XCTAssertEqual(
-            Double(census[Arm(rail: .whole, repeats: 1)]! - control.dispatches)
-                / Double(positions),
-            Double(gateVisits * 9), accuracy: 0.5,
+            census[Arm(rail: .whole, repeats: 1)]! - control.dispatches,
+            positions * gateVisits * 9,
             "the two halves have to add up to the gate set's nine dispatches a visit"
         )
         XCTAssertEqual(
-            Double(census[Arm(rail: .floor, repeats: 1)]! - control.dispatches)
-                / Double(positions),
-            Double(gateVisits * 12), accuracy: 0.5,
+            census[Arm(rail: .floor, repeats: 1)]! - control.dispatches,
+            positions * gateVisits * 12,
             "one extra floor unit has to be twelve dispatches on each message-building visit"
         )
         print(String(
@@ -18862,7 +18861,8 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         ]
         for (rail, count, why) in expected {
             XCTAssertEqual(
-                increment(rail), Double(count), accuracy: 0.5,
+                census[Arm(rail: rail, repeats: 1)]! - control.dispatches,
+                positions * count,
                 "one extra \(rail.name) has to be \(count) dispatches a position -- \(why)"
             )
             print(String(

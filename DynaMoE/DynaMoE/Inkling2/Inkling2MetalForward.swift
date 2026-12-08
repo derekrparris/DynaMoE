@@ -327,7 +327,7 @@ nonisolated public final class Inkling2DeviceWeights {
     /// everywhere else. Both resolutions go through here (the cached header and
     /// the per-call arm), so the two cannot disagree about which tables are
     /// usable.
-    private func amaxTable(
+    fileprivate func amaxTable(
         _ role: Inkling2TensorRole, layer: Int, experts: Int
     ) throws -> [Float] {
         let values = try hostMatrix(role, layer: layer)
@@ -338,6 +338,26 @@ nonisolated public final class Inkling2DeviceWeights {
             )
         }
         return values
+    }
+
+    /// One scalar companion tensor -- an outer-scale denominator the mixture
+    /// divides an amax by -- read as a single value.
+    ///
+    /// `hostMatrix(role, layer: layer)[0]` was the read at every site, and an
+    /// empty tensor is a Swift trap in the load path rather than the named
+    /// refusal this file answers with everywhere else. The length is a
+    /// checkpoint fact, like the amax table's, so it is checked rather than
+    /// assumed.
+    fileprivate func scalarCompanion(
+        _ role: Inkling2TensorRole, layer: Int
+    ) throws -> Float {
+        let values = try hostMatrix(role, layer: layer)
+        guard let first = values.first else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(role.rawValue) layer \(layer) publishes no value where one scalar is read"
+            )
+        }
+        return first
     }
 
     /// One `(role, layer)` bank derived from the catalog.
@@ -380,7 +400,7 @@ nonisolated public final class Inkling2DeviceWeights {
             let denominatorRole: Inkling2TensorRole =
                 role == .expertW13 ? .expertW13OuterScaleDenominator : .expertW2OuterScaleDenominator
             amax = try amaxTable(amaxRole, layer: layer, experts: bank.shape[0])
-            denominator = try hostMatrix(denominatorRole, layer: layer)[0]
+            denominator = try scalarCompanion(denominatorRole, layer: layer)
         }
         return Inkling2BankHeader(
             expertCount: bank.shape[0],
@@ -452,7 +472,7 @@ nonisolated public final class Inkling2DeviceWeights {
             let denominatorRole: Inkling2TensorRole =
                 role == .expertW13 ? .expertW13OuterScaleDenominator : .expertW2OuterScaleDenominator
             amax = try amaxTable(amaxRole, layer: layer, experts: bank.shape[0])[expert]
-            denominator = try hostMatrix(denominatorRole, layer: layer)[0]
+            denominator = try scalarCompanion(denominatorRole, layer: layer)
         }
         let expertByteOffset = UInt64(expert) * UInt64(rows) * UInt64(columns) * UInt64(width)
         let expertScaleOffset = UInt64(expert) * UInt64(scaleRows) * UInt64(scaleColumns) * UInt64(scaleWidth)
@@ -1092,15 +1112,24 @@ nonisolated public final class Inkling2ScalarArena {
         if let reused = reuse(values) { return reused }
         if let stagingPool { stagingPool.allocations += 1 }
         // A zero-length `makeBuffer(bytes:)` is not allowed, and an empty
-        // history reads no row, so one zeroed element is a safe stand-in. It is
-        // allocated zeroed rather than `unsafeBitCast(0, to: Element.self)`,
-        // which traps for any element wider than an Int (a Float's zero is
-        // four bytes and an Int's is eight).
+        // history reads no row, so one zeroed element is a safe stand-in.
+        // `makeBuffer(length:)` returns UNDEFINED contents -- not zeroed ones
+        // -- so the element is written explicitly or a reader that trusts the
+        // stand-in reads whatever the allocator returned. The element type is
+        // generic and has no `zero`, so the zero is written as zero BYTES;
+        // `unsafeBitCast(0, to: Element.self)` is not the way to get the value,
+        // because it traps for any element wider than an Int (a Float's zero
+        // is four bytes and an Int's is eight).
         let buffer: MTLBuffer?
         if values.isEmpty {
             buffer = device.makeBuffer(
                 length: MemoryLayout<Element>.stride, options: .storageModeShared
             )
+            if let buffer {
+                buffer.contents().initializeMemory(
+                    as: UInt8.self, repeating: 0, count: MemoryLayout<Element>.stride
+                )
+            }
         } else {
             buffer = values.withUnsafeBytes { raw in
                 device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
@@ -2253,9 +2282,15 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(0), to: encoder, index: 8)
         arena.bind(UInt32(0), to: encoder, index: 9)
         // A 256-entry decode table (indexed by the raw byte, so the sign is in
-        // the entry), then one partial per 32 lanes.
+        // the entry), then the partials. The rows8 kernel keeps EIGHT per SIMD
+        // group (`simdIdx * 8`), so the tail is sized from the lane count
+        // rather than the single-position kernel's 32: at 256 lanes it needs 64
+        // floats, and a fixed 32 is a write past the allocation. The
+        // single-position kernel uses one float per group and fits the same
+        // region.
+        let simdGroups = (lanes + 31) / 32
         encoder.setThreadgroupMemoryLength(
-            (256 + 32) * MemoryLayout<Float>.stride, index: 0
+            (256 + 8 * simdGroups) * MemoryLayout<Float>.stride, index: 0
         )
         Self.bumpDispatch()
         encoder.dispatchThreadgroups(
@@ -4182,6 +4217,15 @@ nonisolated public final class Inkling2MetalForward {
         // one threadgroup per (KV head, split) instead of per (query head, split).
         var gridHeads = heads
         var threadgroupFloats = 32 + plan.chunk
+        // The split's threadgroup width. `threadgroup_reduce_sum3` -- the
+        // grouped FP32 kernel's three-sum reduction -- stages THREE floats a
+        // warp in the same 32-float region as the single-value helper, so the
+        // grouped form is correct only while this is at most ten warps (320
+        // lanes): past that it runs into `scores = shared + 32` and silently
+        // corrupts the softmax denominator. One warp is dispatched today, and a
+        // wider one is refused below rather than clamped -- a clamp would
+        // change which lanes reduce, not just how many exist.
+        let splitLanes = 32
         switch state.storage {
         case .float32:
             // The grouped form scores all three query heads that share a KV head
@@ -4233,6 +4277,12 @@ nonisolated public final class Inkling2MetalForward {
                 arena.bind(ringSlots, to: encoder, index: 22)
                 gridHeads = kvHeads
                 threadgroupFloats = 32 + 3 * plan.chunk
+                guard 3 * ((splitLanes + 31) / 32) <= 32 else {
+                    throw Inkling2ForwardError.unsupported(
+                        "the grouped attention split dispatches \(splitLanes) lanes, past "
+                            + "the 320 its three-sum reduction can stage"
+                    )
+                }
             } else {
                 encoder.setBuffer(workspace.scoreDump, offset: 0, index: 18)
                 arena.bind(dumpsScores, to: encoder, index: 19)
@@ -4316,7 +4366,7 @@ nonisolated public final class Inkling2MetalForward {
         Self.bumpDispatch()
         encoder.dispatchThreadgroups(
             MTLSize(width: gridHeads * plan.splits, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: splitLanes, height: 1, depth: 1)
         )
         // The combine runs in the same encoder: compute dispatches on one
         // encoder execute in order, so it reads the splits this encoder just
@@ -6116,10 +6166,14 @@ nonisolated public final class Inkling2MetalForward {
         var downAmax: [Float] = []
         var downDenominator: Float = 1
         if layout.requiresAmaxDenominator {
-            gateUpAmax = try weights.hostMatrix(.expertW13Amax, layer: layer)
-            gateUpDenominator = try weights.hostMatrix(.expertW13OuterScaleDenominator, layer: layer)[0]
-            downAmax = try weights.hostMatrix(.expertW2Amax, layer: layer)
-            downDenominator = try weights.hostMatrix(.expertW2OuterScaleDenominator, layer: layer)[0]
+            gateUpAmax = try weights.amaxTable(.expertW13Amax, layer: layer, experts: count)
+            gateUpDenominator = try weights.scalarCompanion(
+                .expertW13OuterScaleDenominator, layer: layer
+            )
+            downAmax = try weights.amaxTable(.expertW2Amax, layer: layer, experts: count)
+            downDenominator = try weights.scalarCompanion(
+                .expertW2OuterScaleDenominator, layer: layer
+            )
         }
         for expert in 0..<count {
             guard let slot = installed.arena.canonicalSlot(layer: layer, expert: expert) else {
@@ -7122,10 +7176,12 @@ nonisolated public final class Inkling2MetalForward {
     ///
     /// Both rails are arithmetically IDEMPOTENT, which is what makes the slope
     /// sound without gating a numeric change: `encodeAttentionInputs` re-fills
-    /// `attnReads` from the residual stack before the gates read it, and the
-    /// relative/sink pair recomputes both projections from the normed input. A
-    /// repetition writes exactly what the one before it wrote, so the graph's
-    /// answer cannot move -- and the probe asserts that rather than assuming it.
+    /// `attnReads` from the residual stack before the gates read it -- and the
+    /// batched arm, whose gate applies IN PLACE, re-runs `encodeAttentionReads`
+    /// before each repetition for the same reason -- and the relative/sink pair
+    /// recomputes both projections from the normed input. A repetition writes
+    /// exactly what the one before it wrote, so the graph's answer cannot move
+    /// -- and the probe asserts that rather than assuming it.
     ///
     /// `repeatsChunkRailMask` selects which rail: bit 0 the relative/sink pair,
     /// bit 1 the three controller gates, bit 2 a launch-floor calibration of

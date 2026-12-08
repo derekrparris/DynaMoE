@@ -233,6 +233,11 @@ nonisolated public enum Inkling2Reply {
             // or -- when it never wrote one -- at the next structural marker,
             // which opens another block.
             var boundary: Range<String.Index>?
+            // Where an unfinished call's bytes become prose at the FINAL
+            // render: the next structural marker, or the end of the turn. Nil
+            // while streaming, where the fragment is withheld because a later
+            // frame could still replace it with the canonical call.
+            var proseEnd: String.Index?
             switch Inkling2MarkerScan.blockEnd(
                 in: text, from: cursor, payload: true, markers: markers, isFinal: isFinal
             ) {
@@ -242,10 +247,13 @@ nonisolated public enum Inkling2Reply {
                 // The object closed and no closer followed it, so this was never
                 // a framed call and every marker inside it was data. Framing
                 // resumes past the object, and whatever opens next ends the
-                // attempt.
+                // attempt. At the FINAL render those bytes are prose -- the same
+                // bytes `removingCallBlocks` keeps -- so they are appended
+                // below instead of being dropped with the unframed call.
                 boundary = Inkling2MarkerScan.boundary(
                     in: text, from: resume, markers: markers, isFinal: isFinal
                 )?.range
+                if isFinal { proseEnd = boundary?.lowerBound ?? text.endIndex }
             case .payloadOpen:
                 // The payload is still arriving, so NOTHING of this block is
                 // settled: the marker that looks like its end may be inside a
@@ -260,6 +268,7 @@ nonisolated public enum Inkling2Reply {
                 boundary = Inkling2MarkerScan.boundary(
                     in: text, from: cursor, markers: markers, isFinal: isFinal
                 )?.range
+                proseEnd = boundary?.lowerBound ?? text.endIndex
             case .unwritten:
                 // No closer yet: another block's own opener may have ended this
                 // one, and the marker scan below finds it.
@@ -267,11 +276,23 @@ nonisolated public enum Inkling2Reply {
                     in: text, from: cursor, markers: markers, isFinal: isFinal
                 )?.range
             }
-            guard let boundary else { break walk }
+            guard let boundary else {
+                if let proseEnd {
+                    content += text[cursor..<proseEnd].replacingOccurrences(
+                        of: markers.contentInvokeToolJSON, with: " "
+                    )
+                }
+                break walk
+            }
             // Another block opened first: this one can never be completed (a
             // later frame cannot take the marker back), so it stays dropped and
             // the loop top reads the marker that ended it.
             guard text[boundary.lowerBound...].hasPrefix(markers.endMessage) else {
+                if let proseEnd {
+                    content += text[cursor..<proseEnd].replacingOccurrences(
+                        of: markers.contentInvokeToolJSON, with: " "
+                    )
+                }
                 cursor = boundary.lowerBound
                 continue
             }

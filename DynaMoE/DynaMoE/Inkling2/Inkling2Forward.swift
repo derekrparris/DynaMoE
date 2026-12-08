@@ -537,7 +537,17 @@ nonisolated public final class Inkling2CPUForward {
             tokenIds: tokenIds, startingAt: startPosition, imageRows: imageRows,
             wantsLogits: { _ in true }, onPosition: onPosition
         )
-        return tokenIds.indices.map { logits[$0] ?? [] }
+        return try tokenIds.indices.map { offset in
+            // An absent entry is a runner that did not answer a position it was
+            // asked for. Substituting `[]` handed the sampler an empty
+            // vocabulary, which is a valid array and therefore silent.
+            guard let values = logits[offset] else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "the positions runner returned no logits for block offset \(offset)"
+                )
+            }
+            return values
+        }
     }
 
     /// The same block, asking only the LAST position for logits.
@@ -560,7 +570,12 @@ nonisolated public final class Inkling2CPUForward {
             tokenIds: tokenIds, startingAt: startPosition, imageRows: imageRows,
             wantsLogits: { $0 == last }, onPosition: onPosition
         )
-        return logits[last] ?? []
+        guard let values = logits[last] else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "the positions runner returned no logits for block offset \(last)"
+            )
+        }
+        return values
     }
 
     /// The block's body, with each position's logits requested by BLOCK OFFSET
@@ -1082,9 +1097,21 @@ nonisolated public final class Inkling2CPUForward {
         let main = try weights.matrix(.crossPassQuery, layer: nil)
         let kv = try weights.matrix(.crossPassKVQuery, layer: nil)
         let width = config.hiddenSize
-        let queries: [[Float]] = unpacking.rows.enumerated().map { offset, row in
+        let queries: [[Float]] = try unpacking.rows.enumerated().map { offset, row in
             let source = unpacking.fromMainTensor[offset] ? main : kv
-            return Array(source[(row * width)..<((row + 1) * width)])
+            // The bank is a catalog tensor and `row` comes from the fixed
+            // unpacking table, so a short one is a broken checkpoint -- but
+            // the slice below TRAPS on it, and a trap is the one failure this
+            // graph answers by name everywhere else. Same check as
+            // `unpackRows`.
+            let (end, overflow) = (row + 1).multipliedReportingOverflow(by: width)
+            guard row >= 0, !overflow, end <= source.count else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "cross-pass query row \(offset) (\(row) x \(width)) is outside a "
+                        + "\(source.count)-value bank"
+                )
+            }
+            return Array(source[(row * width)..<end])
         }
         let read = blockRead(blockStates: blockStates, partial: partial, queries: queries)
         if let onInternal {

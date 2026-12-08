@@ -128,8 +128,7 @@ final class TestServerPortTests: XCTestCase {
         )
         var offenders: [String] = []
         for file in files {
-            guard let text = try? String(contentsOfFile: directory + "/" + file, encoding: .utf8)
-            else { continue }
+            let text = try String(contentsOfFile: directory + "/" + file, encoding: .utf8)
             let binds = text.contains("TestServerPort.")
             for pattern in binds ? [namedPattern, urlPattern] : [namedPattern] {
                 let range = NSRange(text.startIndex..., in: text)

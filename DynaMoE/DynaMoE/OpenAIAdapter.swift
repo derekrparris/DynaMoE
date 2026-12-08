@@ -1577,9 +1577,17 @@ enum OpenAIAdapter {
                 // one is rendered (Nanbeige wraps it in `<tool_response>` inside a
                 // user turn, DeepSeek V4.1 uses its own output pair), and only the
                 // turn's KIND can say so, because `role` is `.user` for both.
+                //
+                // A family that names the tool in its own template header
+                // (Inkling 2's `<|message_tool|>NAME<|content_text|>`) gets the
+                // bare payload: that is what the in-app path and the subagent
+                // backend send for the same conversation, and the labelled line
+                // would be a second copy of the name in a vocabulary the
+                // template never writes -- which also makes two doors render one
+                // history differently, so neither can reuse the other's prefix.
                 split.turns.append(.init(
                     role: .user,
-                    text: "Function result (\(label)):\n\(args)",
+                    text: namesToolResults ? args : "Function result (\(label)):\n\(args)",
                     kind: .toolResult(name: label)
                 ))
             default:

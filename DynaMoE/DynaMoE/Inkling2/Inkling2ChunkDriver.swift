@@ -235,6 +235,12 @@ extension Inkling2MetalForward {
         count: Int, storage: Inkling2KVStorage
     ) throws -> [(workspace: Inkling2DeviceWorkspace,
                   mirror: Inkling2DevicePositionState)] {
+        // A one-position chunk needs no partner at all: slot 0 is the caller's
+        // own workspace and mirror. Building the other seven anyway retained
+        // their workspaces (each with a 4 MB score dump, the vocabulary-sized
+        // head logits, split partials and route buffers) and position mirrors
+        // for the executor's life, for a chunk that never indexed one.
+        guard count > 0 else { return [] }
         if let chunkPartnerCache, chunkPartnerCache.count >= count,
            chunkPartnerCache.first?.workspace.stagedStorage == storage {
             return Array(chunkPartnerCache.prefix(count))
@@ -770,10 +776,10 @@ extension Inkling2MetalForward {
                             queryCount: layer == 0 ? 0 : 3,
                             messages: gateMessages
                         )
-                        // A price probe's repetitions (slice 74). The call
-                        // refills `attnReads` from the stack before the gates
-                        // read it, so this group is idempotent and the slope
-                        // over it is what the rail costs here.
+                        // A price probe's repetitions (slice 74). Every
+                        // repetition re-runs the reads before it gates, so the
+                        // work is the same each time and arming the knob cannot
+                        // move the graph's answer.
                         let gateRepeats = (repeatsChunkRailMask & 2) != 0
                             ? repeatsChunkRails : 0
                         if blockMessages != nil {
@@ -784,6 +790,16 @@ extension Inkling2MetalForward {
                                 workspace: workspaces[index], arena: arena
                             )
                             for _ in 0..<gateRepeats {
+                                // The apply writes `attnReads` IN PLACE, so a
+                                // repetition that did not refill them would gate
+                                // the already-gated row and write the norms of
+                                // the wrong vector into scratch. Refilling makes
+                                // each repetition the same work: the slope
+                                // prices a read plus a gate, not the gate alone.
+                                try encodeAttentionReads(
+                                    encoder: encoder, source: source,
+                                    workspace: workspaces[index], arena: arena
+                                )
                                 try encodeAttentionGates(
                                     encoder: encoder, layer: layer, isFull: isFull,
                                     messages: source.messages ?? [],
@@ -795,6 +811,8 @@ extension Inkling2MetalForward {
                                 )
                             }
                         } else {
+                            // `encodeAttentionInputs` refills `attnReads` itself,
+                            // so this arm is idempotent by construction.
                             for _ in 0...gateRepeats {
                                 try encodeAttentionInputs(
                                     encoder: encoder, layer: layer, isFull: isFull,

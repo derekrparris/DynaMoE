@@ -2153,12 +2153,13 @@ final class Inkling2VisitProfileTests: XCTestCase {
         // pure function: `dynamoe_inkling2_arena_slots` must change what a turn
         // installs, and the install must say so.
         //
-        // It is set IN PROCESS here, not with `defaults write`, because the test
-        // bundle is not the app: its `UserDefaults.standard` is the test
-        // runner's own domain, while the app's is its sandbox container
-        // (`~/Library/Containers/DRP.DynaMoE/Data/Library/Preferences`). A
-        // `defaults write DRP.DynaMoE` reaches the APP and not this process,
-        // which is worth knowing before a measurement is blamed on the seam.
+        // It is set IN PROCESS here rather than with `defaults write`: this test
+        // bundle is APP-HOSTED and the app is not sandboxed, so
+        // `UserDefaults.standard` here IS the operator's real `DRP.DynaMoE`
+        // domain -- a `defaults write DRP.DynaMoE` WOULD reach this process.
+        // Setting it in process (and restoring it below) is what keeps the
+        // override from outliving the case, which is worth knowing before a
+        // measurement is blamed on the seam.
         let overrideSlots = (shippedCapacities.max() ?? 0) * 2
         XCTAssertGreaterThan(overrideSlots, 0, "no shipped arena to double")
         let overrideKey = Inkling2ArenaCapacity.overrideDefaultsKey

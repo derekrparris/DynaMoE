@@ -15070,6 +15070,13 @@ kernel void inkling_attention_split_quad_lanes_f32(
 /// single-value helper carries and for the same reason: every thread reads
 /// `sharedWarpSums[0..2]` at the end, so a fast thread must not be able to enter
 /// the next reduction before a slow thread has read this one's result.
+///
+/// PRECONDITION: `sharedWarpSums` holds `3 * ceil(tgSize / 32)` floats. The
+/// callers reserve 32 (the same region the single-value helper stages one float
+/// a warp in), so this is correct only while `tgSize <= 320`; at a wider
+/// threadgroup the staging runs into the caller's `scores` array and silently
+/// corrupts the softmax denominator. The host refuses a wider dispatch rather
+/// than clamping it.
 inline float3 threadgroup_reduce_sum3(
     float3 local, threadgroup float* sharedWarpSums, uint tid, uint tgSize
 ) {
@@ -17660,8 +17667,10 @@ kernel void inkling_fp8_block32_gemv_rows8(
 
     inkling_fp8_build_table(shared, lane, laneCount);
     threadgroup float* table = shared;
-    // Eight positions, one float each per 32 lanes, laid out warp-major: the
-    // same 32-float tail the single-position kernel keeps for one position.
+    // Eight positions, one float each per 32 lanes, laid out warp-major at
+    // `simdIdx * 8`: the tail is `8 * simdgroups` floats long, NOT the
+    // single-position kernel's one float per warp (the host sizes it from the
+    // lane count).
     threadgroup float* partials = shared + 256;
 
     uint32_t inStride = inputRowStride != 0u ? inputRowStride : inDim;

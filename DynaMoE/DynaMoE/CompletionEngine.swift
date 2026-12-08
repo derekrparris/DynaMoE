@@ -1543,7 +1543,11 @@ public final class CompletionEngine: @unchecked Sendable {
             let inklingStopSequences = request.stopSequences
             let inklingSessionId = request.sessionId
             let inklingAsOfDate = request.asOfDate
-            let inklingEos: [UInt32] = [UInt32(clamping: inklingConfig.eosTokenID)]
+            // Every id the checkpoint publishes, not just the first: a config
+            // carrying a list is what `eosTokenIDs` keeps whole, and a turn that
+            // stopped on one of two would run to its cap (or stream the other
+            // marker as content). The published checkpoint declares one.
+            let inklingEos: [UInt32] = inklingConfig.eosTokenIDs.map { UInt32(clamping: $0) }
             let inklingRunAgentTools = request.agentToolsEnabled && !request.forceSynthesis
             // The grammar mask's marker vocabulary is Qwen's, so it is NOT
             // installed for this family (the DeepSeek branch records the same
@@ -13251,7 +13255,8 @@ if layer.attnGateProjTensor != nil,
         // that reserved and then threw on a path missing its `defer` would
         // wedge this loop forever — a leaked claim must degrade to a timeout,
         // not to a hang, for every later caller. Long enough to never cut a
-        // real turn short (a DeepSeek launch alone is ~17 s), short enough
+        // real turn short (a DeepSeek launch's preparation window alone is
+        // measured at 2.5-2.9 s, and a turn after it is minutes), short enough
         // that a wedge is reported rather than waited out.
         if !(await awaitIdle(boundedBy: Self.unboundedIdleWaitSeconds)) {
             DiagLog.warning(

@@ -58,7 +58,11 @@ public enum ChatPromptFormatter {
                         thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort
                     ),
                     tools: inklingTools,
-                    lastResort: prompt
+                    // Same rule as the conversation fallback: keep the system
+                    // prompt as well as the user's own text.
+                    lastResort: [cleanSystem, prompt]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n\n")
                 )
             }
         } else if modelConfig?.isDeepSeekV41Model == true {
@@ -609,13 +613,21 @@ public enum ChatPromptFormatter {
                     rendered.append(.assistant(reasoning: reasoning, content: content, calls: calls))
                 }
             }
+            // The fallback keeps the WHOLE conversation, not just its last
+            // turn: `render` refusing is an error path, and answering it with
+            // one message would silently drop the system prompt, the tool
+            // declarations and every earlier turn, so the model would reply to
+            // a conversation that never happened. A plain concatenation is not
+            // the template's shape, but it is the request's content.
             return inklingRendered(
                 turns: rendered,
                 effort: inkling2Effort(
                     thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort
                 ),
                 tools: inklingTools,
-                lastResort: turns.last(where: { !$0.text.isEmpty })?.text ?? ""
+                lastResort: ([cleanSystem] + turns.map(\.text))
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
             )
         }
 

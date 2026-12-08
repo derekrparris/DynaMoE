@@ -179,6 +179,10 @@ final class Inkling2QueueWaitTests: XCTestCase {
     /// in the app), which is the whole reason the queue distinguishes them.
     func testARequestQueuedBehindARealInAppGenerationAnswers408() async throws {
         let fixture = try await makeFixture()
+        // Registered BEFORE the next throwing call: if `holdTheSlot` throws, the
+        // server must still stop and the operator's defaults must still come
+        // back, not wait for a `catch` the throw never reaches.
+        addTeardownBlock { await fixture.restore() }
         let launch = try holdTheSlot(tokenizer: fixture.loaded.tokenizer)
         do {
             let response = try await postChat(stream: false)
@@ -210,11 +214,9 @@ final class Inkling2QueueWaitTests: XCTestCase {
             XCTAssertNil(logged.queueWaitMs, "no turn ran, so no queue wait may be billed")
         } catch {
             await release(launch)
-            await fixture.restore()
             throw error
         }
         await release(launch)
-        await fixture.restore()
     }
 
     /// The same wait on the streaming route, where it cannot be a status code:
@@ -226,6 +228,10 @@ final class Inkling2QueueWaitTests: XCTestCase {
     /// waited and timed out from one the server served.
     func testThatSameWaitOnTheStreamingRouteIsAnErrorFrameInsideA200() async throws {
         let fixture = try await makeFixture()
+        // Registered BEFORE the next throwing call: if `holdTheSlot` throws, the
+        // server must still stop and the operator's defaults must still come
+        // back, not wait for a `catch` the throw never reaches.
+        addTeardownBlock { await fixture.restore() }
         let launch = try holdTheSlot(tokenizer: fixture.loaded.tokenizer)
         do {
             let response = try await postChat(stream: true)
@@ -263,11 +269,9 @@ final class Inkling2QueueWaitTests: XCTestCase {
             XCTAssertNil(logged.queueWaitMs, "no turn ran, so no queue wait may be billed")
         } catch {
             await release(launch)
-            await fixture.restore()
             throw error
         }
         await release(launch)
-        await fixture.restore()
     }
 
     // MARK: A request queued behind a SERVER turn
@@ -601,6 +605,10 @@ final class Inkling2QueueWaitTests: XCTestCase {
     /// depth must show both entries counted before either left.
     func testTwoRequestsQueuedAtOnceBehindTheAppBothAnswer408() async throws {
         let fixture = try await makeFixture()
+        // Registered BEFORE the next throwing call: if `holdTheSlot` throws, the
+        // server must still stop and the operator's defaults must still come
+        // back, not wait for a `catch` the throw never reaches.
+        addTeardownBlock { await fixture.restore() }
         let launch = try holdTheSlot(tokenizer: fixture.loaded.tokenizer)
         do {
             async let first = postChat(stream: false)
@@ -648,11 +656,9 @@ final class Inkling2QueueWaitTests: XCTestCase {
             }
         } catch {
             await release(launch)
-            await fixture.restore()
             throw error
         }
         await release(launch)
-        await fixture.restore()
     }
 
     // MARK: A server shutdown meeting a request that is queued
@@ -1229,6 +1235,9 @@ final class Inkling2QueueWaitTests: XCTestCase {
     func testAQueuedStreamIsKeptAliveByTheQueueHeartbeat() async throws {
         let budget = 7.0
         let fixture = try await makeFixture(queueSeconds: budget)
+        // Registered BEFORE the next throwing call, so a throw from
+        // `holdTheSlot` cannot leave the server up and the defaults written.
+        addTeardownBlock { await fixture.restore() }
         let launch = try holdTheSlot(tokenizer: fixture.loaded.tokenizer)
         do {
             let response = try await postChat(stream: true)
@@ -1258,11 +1267,9 @@ final class Inkling2QueueWaitTests: XCTestCase {
             XCTAssertNil(logged.queueWaitMs, "no turn ran, so no queue wait may be billed")
         } catch {
             await release(launch)
-            await fixture.restore()
             throw error
         }
         await release(launch)
-        await fixture.restore()
     }
 
     /// The store appends on a background queue, so a row assertion polls.

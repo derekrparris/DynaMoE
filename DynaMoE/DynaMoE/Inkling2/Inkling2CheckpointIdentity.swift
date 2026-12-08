@@ -247,7 +247,15 @@ nonisolated public struct Inkling2CheckpointIdentity: Sendable, Equatable {
     /// `Inkling2HostForwardTests` against the new bytes, then replacing this
     /// constant with what `Inkling2CheckpointIdentityTests` prints.
     public static let validated = Inkling2CheckpointIdentity(
-        configStructure: "0d738ba36e1c44023139ed62731cc845108b5fceab3e89b3a46fb9d71e121ff9",
+        // Regenerated after `eosTokenID: Int` became `eosTokenIDs: [Int]`
+        // (the checkpoint publishes a scalar, so the DECODED value is the same
+        // one-element list): the fingerprint is reflected, so a renamed field
+        // moves it even when the checkpoint's bytes do not. Reproduced from the
+        // published `config.json` embedded in `Inkling2PublishedConfigTests`
+        // with the same canonical-form rule, and the previous constant was
+        // reproduced the same way before replacing it -- the two canonical forms
+        // differ in exactly that one field.
+        configStructure: "7c4be4342cdb2490eb0b01bc62599d10e8e4edab319c4194b87f25dda88bf0ca",
         tensorLayout: "82a23ae29f2d199104da38688fb2d0830d3ec3b7dfe7a7fbb6d9dc2ee2929ae2",
         files: [
             "chat_template.jinja": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",

@@ -159,8 +159,10 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// K/V, the loop messages, the dense weights and the arena.
     ///
     /// A chunk longer than one position carries its own messages, and they are
-    /// released when it commits -- which is why they are the one term that is
-    /// not in `fixedBytes`.
+    /// released when it commits. `fixedBytes` already carries ONE position's
+    /// messages, so what this adds is the EXTRA positions' share
+    /// (`loopMessageBytesPerPosition * (chunkPositions - 1)`) -- not the whole
+    /// chunk's, which a reader would double-count.
     public func requiredBytes(expertSlots: Int, chunkPositions: Int = 1) -> Int {
         let slots = max(1, expertSlots)
         let extraMessages = Self.product([

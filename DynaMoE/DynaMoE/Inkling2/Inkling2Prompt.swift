@@ -115,10 +115,19 @@ nonisolated public enum Inkling2Effort: Sendable, Equatable {
     }
 
     /// How the template interpolates the number: `0` for exactly zero, the
-    /// shortest decimal otherwise. Swift's `String(describing:)` of a Float
-    /// gives "0.9", "0.2", "0.99", "0.0" -> the zero case is special-cased.
+    /// shortest decimal otherwise, as Python's `str` of the float prints it.
+    ///
+    /// The template's value is a Python float (a DOUBLE), so its text is
+    /// `repr` of a double, not Swift's description of a Float. Widening this
+    /// Float first is NOT that double: `Double(0.9 as Float)` is
+    /// 0.8999999761581421, and formatting it would print that where the
+    /// template prints "0.9". What the Float can name is the shortest decimal
+    /// it round-trips to, so that decimal is parsed back as a double and
+    /// handed to `pythonFloat`, this file's one Python-repr implementation.
     public static func rendered(_ value: Float) -> String {
-        value == 0 ? "0" : String(describing: value)
+        if value == 0 { return "0" }
+        let shortest = String(describing: value)
+        return Inkling2RawJSON.pythonFloat(Double(shortest) ?? Double(value))
     }
 }
 
@@ -931,7 +940,13 @@ nonisolated public struct Inkling2Prompt: Sendable {
         // pinned prefix on the following turn. The tuple's content is optional
         // for that one distinction, and every caller already hands it straight
         // to `.assistant(content:)`, which takes `String?`.
-        if text == markers.contentModelEndSampling { return (nil, nil, []) }
+        // Framing first, the way `Inkling2Reply.split` does: a recorded
+        // generation may carry BOS or whitespace before the marker, and an
+        // exact comparison of the raw text then refuses a turn the reply
+        // reducer accepts -- which loses the pinned prefix on the rebuild.
+        if String(text[skippingFraming(in: text)...]) == markers.contentModelEndSampling {
+            return (nil, nil, [])
+        }
         guard let bodyStart = assistantTurnBodyStart(in: text) else { return nil }
         var rest = text[bodyStart...]
         var reasoning: String?

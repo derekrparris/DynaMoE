@@ -50,13 +50,14 @@ import Metal
 nonisolated public final class Inkling2DeviceSequenceMirrors {
     /// Rows a convolution history keeps: `convKernelSize - 1`.
     public let historyDepth: Int
-    /// The WIDEST row each history allocates, in the visit state's own order
+    /// The widest row a history can address, in the visit state's own order
     /// (`[kvWidth, kvWidth, hidden, hidden]`).
     ///
-    /// This is an allocation size, not a stride: a sliding visit's rows are
-    /// narrower, and `historyWidth(visit:index:)` is what every writer and
-    /// reader must use. Addressing a sliding visit at this width reads and
-    /// writes rows it never wrote.
+    /// This is not the allocation size: each visit's mirror is allocated at
+    /// `historyWidth(visit:index:)`, which is the visit's OWN KV geometry for
+    /// indexes 0 and 1 (a sliding visit is narrower). This array holds the
+    /// widest KV geometry -- the fallback for a visit outside the plan -- and
+    /// the hidden-shaped widths, which are the same for every visit.
     public let historyWidths: [Int]
     /// The KV row width of each visit, in plan order.
     public let visitKVWidths: [Int]
@@ -67,9 +68,16 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
     /// Only `min(next, historyDepth)` and `next % historyDepth` are ever read,
     /// which is what lets a rotation stand in for the host's shift-down.
     private var historyNext: [[Int]]
-    /// Whether the mirror currently holds the state's histories. Cleared by any
-    /// host-side mutation, so a mixed host/device sequence re-uploads instead of
-    /// reading a row the other side has moved past.
+    /// Whether the mirror currently holds the state's histories, as far as the
+    /// device loop knows. `noteUploaded` sets it and the write-back
+    /// (`syncHistoryToHost`) clears it, because that is where the host takes
+    /// its rows back.
+    ///
+    /// It is only CONSULTED while the visit state reports
+    /// `historiesAreDeviceOwned`: the two are the halves of one guard (an
+    /// upload happens when either says the mirror is stale), and a host
+    /// mutation -- a push, a reset, a rollback -- clears that flag on the
+    /// STATE, which this mirror cannot see.
     private var mirrored: [Bool]
 
     public init(
@@ -86,16 +94,18 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
         // "a caller can mutate a validated config" hazard the memory plan
         // documents for the identical expression.
         historyDepth = max(0, config.convKernelSize - 1)
-        // A sliding visit pushes rows in the sliding geometry, which need not
-        // match the full-attention one; the mirror is one allocation per index
-        // for every visit, so it takes the wider of the two rather than the
-        // full-attention width alone. The ALLOCATION may be wider, but the
-        // STRIDE may not: the push blit and both convolution kernels address a
-        // row at the visit's own width, so `uploadHistories` and
-        // `syncHistoryToHost` do too. Striding them at the widest width read
-        // the wrong row of every sliding history -- silently on the device,
-        // and as a `shapeMismatch` on a legal checkpoint -- whenever the two
-        // geometries differ.
+        // The two attention geometries need not be equal, and the KV-shaped
+        // histories are addressed at the VISIT's own width: a full visit at the
+        // full geometry, a sliding visit at the SWA one. `historyWidths` keeps
+        // the widest as the fallback for a visit outside the plan; the mirrors
+        // below are allocated per visit at `historyWidth(visit:index:)`, which
+        // is the same rule the memory plan prices (a full visit at the full
+        // width, a local one at the SWA width). Allocating the widest for all
+        // visits over-sized every sliding visit by the difference, and the
+        // published checkpoint -- whose two geometries are equal -- hides it.
+        // The STRIDE was always the visit's own: the push blit and both
+        // convolution kernels address a row at that width, so striding them at
+        // the widest read the wrong row of every sliding history.
         let kvWidth = max(
             config.numKeyValueHeads * config.headDim,
             config.swaNumKeyValueHeads * config.swaHeadDim
@@ -120,7 +130,11 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
         mirrors.reserveCapacity(visitCount)
         for visit in 0..<visitCount {
             var rows: [MTLBuffer] = []
-            for (index, width) in historyWidths.enumerated() {
+            for index in historyWidths.indices {
+                let width = Inkling2DeviceSequenceMirrors.historyWidth(
+                    visitKVWidths: visitKVWidths, historyWidths: historyWidths,
+                    visit: visit, index: index
+                )
                 rows.append(
                     try make(
                         historyDepth * width * MemoryLayout<Float>.stride,
@@ -140,6 +154,18 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
     /// visit's own geometry; 2 and 3 are the hidden-shaped ones, which are the
     /// same for every visit.
     public func historyWidth(visit: Int, index: Int) -> Int {
+        Self.historyWidth(
+            visitKVWidths: visitKVWidths, historyWidths: historyWidths,
+            visit: visit, index: index
+        )
+    }
+
+    /// The rule above as a function of the two arrays, so `init` can size the
+    /// mirrors with it before `self` is complete: one rule for the allocation,
+    /// the stride and the memory plan's price.
+    private static func historyWidth(
+        visitKVWidths: [Int], historyWidths: [Int], visit: Int, index: Int
+    ) -> Int {
         if index == 0 || index == 1 {
             return visit < visitKVWidths.count ? visitKVWidths[visit] : historyWidths[0]
         }
@@ -228,6 +254,11 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
             }
             state.replaceConvolutionHistory(index, with: out)
         }
+        // The host owns its rows again, so the mirror stops being the
+        // authority for this visit: a host push or rollback can move them from
+        // here on, and the next device turn must re-upload rather than trust
+        // this rotation.
+        if mirrored.indices.contains(visit) { mirrored[visit] = false }
     }
 }
 

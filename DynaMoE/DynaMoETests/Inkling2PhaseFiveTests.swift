@@ -25,6 +25,13 @@ final class Inkling2PromptCountWiringTests: XCTestCase {
     /// fact that needs pinning is the wiring: a count route that ever built its
     /// own estimate would drift from the turn it precedes, and the source is
     /// where that is visible without a loaded model.
+    ///
+    /// No runtime witness exists without a live server: the route is registered
+    /// inside `ServerController.start()`, and its planner is a private static
+    /// that calls `requireLoadedModel()` on the shared engine, so a test can
+    /// neither call it nor observe its answer without the checkpoint AND a
+    /// running server. The arithmetic it delegates to is covered behaviourally
+    /// by `Inkling2VisionPlumbingTests.testTheServerPricesTheExpandedPicture`.
     func testTheCountRouteSharesTheTurnsPlanner() throws {
         let source = try String(
             contentsOf: URL(fileURLWithPath: #filePath)
@@ -52,6 +59,13 @@ final class Inkling2PromptCountWiringTests: XCTestCase {
 
     /// Both reply writers report the plan's count, so an image turn's usage is
     /// the expanded prompt it ran rather than the placeholders it was sent.
+    ///
+    /// No runtime witness exists without a live server: `nonStreamingResponse`
+    /// and `completionsNonStreamingResponse` are private statics that first run
+    /// the turn (queue, engine slot, loaded model) before they build the usage,
+    /// and no pure response helper takes a plan and returns the usage. The count
+    /// itself is covered behaviourally by
+    /// `Inkling2VisionPlumbingTests.testTheServerPricesTheExpandedPicture`.
     func testBothReplyPathsReportThePlansPromptCount() throws {
         let source = try String(
             contentsOf: URL(fileURLWithPath: #filePath)

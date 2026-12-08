@@ -432,13 +432,18 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
     // Tokenizer
     //
     // `eos_token_id` and `image_token_id` are the two the graph needs: the first
-    // ends a turn, the second is the placeholder the vision expansion replaces.
-    // `pad_token_id` has no reader in this port and is kept for the reason
-    // `quantizationMethod` documents: it is part of the config fingerprint, so
-    // dropping it moves the identity of the validated checkpoint.
-    public var eosTokenID: Int
+    // ends a turn (every id it publishes does), the second is the placeholder
+    // the vision expansion replaces. `pad_token_id` has no reader in this port
+    // and is kept for the reason `quantizationMethod` documents: it is part of
+    // the config fingerprint, so dropping it moves the identity of the
+    // validated checkpoint.
+    public var eosTokenIDs: [Int]
     public var padTokenID: Int
     public var imageTokenID: Int
+
+    /// The FIRST end id, for callers that stop on one. The sampler reads
+    /// every id in `eosTokenIDs`: a checkpoint may publish more than one.
+    public var eosTokenID: Int { eosTokenIDs.first ?? -1 }
 
     // Vision (validated here, executed in a later phase)
     public var vision: Inkling2VisionSpec?
@@ -533,8 +538,16 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             slot += 1
         }
         for layer in 0..<loopCoreStart { append(layer, pass: 0) }
-        for pass in 0..<numPasses {
-            for layer in loopCoreStart..<loopCoreEnd { append(layer, pass: pass) }
+        // An EMPTY core answers the same plan whatever the pass count, and
+        // `numPasses` is bounded only through `executedVisitCount`, which is
+        // `numHiddenLayers` when the span is zero -- so `Int.max` passes would
+        // iterate for ever over an empty range. `end >= start` is deliberately
+        // allowed above for a caller that skipped `validate`, which is exactly
+        // the caller that can carry such a pair.
+        if loopCoreStart < loopCoreEnd {
+            for pass in 0..<numPasses {
+                for layer in loopCoreStart..<loopCoreEnd { append(layer, pass: pass) }
+            }
         }
         for layer in loopCoreEnd..<numHiddenLayers { append(layer, pass: 0) }
         return plan
@@ -656,6 +669,17 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         }
         try refuseUnknownKeys(in: text, allowing: Self.textKeys, where: "text_config")
         try Inkling2JSON.refuseMalformedOptionalFields(in: text, where: "text_config")
+        // Allow-listed because the checkpoint may carry it, but this graph has
+        // SEPARATE embed and unembed tensors: a checkpoint that ties them is a
+        // different model, and running it here would unembed with the
+        // embedding's weights. Only `true` is refused; `false` and an absent
+        // key are this model.
+        if root.bool("tie_word_embeddings") == true || text.bool("tie_word_embeddings") == true {
+            throw Inkling2ConfigError.invalidField(
+                "tie_word_embeddings",
+                "true: this checkpoint's embed and unembed tensors are separate"
+            )
+        }
 
         func requireInt(_ json: Inkling2JSON, _ key: String, where where_: String) throws -> Int {
             guard let value = json.int(key) else {
@@ -851,7 +875,7 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             scoringFunction: text.string("scoring_func") ?? "sigmoid",
             useGateBias: text.bool("use_gate_bias") ?? true,
             finalLogitSoftcapping: text.float("final_logit_softcapping") ?? 30,
-            eosTokenID: tokenID(root, "eos_token_id") ?? text.int("eos_token_id") ?? -1,
+            eosTokenIDs: tokenIDs(root, "eos_token_id") ?? tokenIDs(text, "eos_token_id") ?? [-1],
             padTokenID: tokenID(root, "pad_token_id") ?? 0,
             imageTokenID: root.int("image_token_id") ?? 200054,
             vision: visionSpec,
@@ -861,9 +885,18 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         return config
     }
 
+    /// Every id under one token field, whether the checkpoint spells it as a
+    /// list or a scalar. The whole list matters: `eos_token_id: [200006, 200007]`
+    /// is a checkpoint with two end ids, and keeping only the first stops a turn
+    /// on one of them.
+    private static func tokenIDs(_ json: Inkling2JSON, _ key: String) -> [Int]? {
+        if let list = json.ints(key), !list.isEmpty { return list }
+        if let single = json.int(key) { return [single] }
+        return nil
+    }
+
     private static func tokenID(_ json: Inkling2JSON, _ key: String) -> Int? {
-        if let list = json.ints(key), let first = list.first { return first }
-        return json.int(key)
+        tokenIDs(json, key)?.first
     }
 
     static func refuseUnknownKeys(in json: Inkling2JSON, allowing allowed: Set<String>, where where_: String) throws {
@@ -1046,10 +1079,14 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 throw Inkling2ConfigError.inconsistentLayout("local_layer_ids contains duplicates")
             }
         }
-        guard slidingWindowSize > 0 else {
-            // Every layer keeps a bounded ring or a growing cache, and a zero
-            // window would make a local layer attend over nothing at all.
-            throw Inkling2ConfigError.invalidField("sliding_window_size", "must be positive")
+        // A local layer keeps a bounded ring and a zero window would make it
+        // attend over nothing at all. A config with NO local layer provisions
+        // no ring and never reads the window, so it need not publish one --
+        // requiring it refused a legal fully-attentive checkpoint.
+        if (0..<numHiddenLayers).contains(where: { isLocalLayer($0) }) {
+            guard slidingWindowSize > 0 else {
+                throw Inkling2ConfigError.invalidField("sliding_window_size", "must be positive")
+            }
         }
         guard !qBias, !oBias else {
             throw Inkling2ConfigError.invalidField(
@@ -1114,11 +1151,20 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         // Allowing it here let a config state scaling was on and answer unscaled.
         // NaN is refused by the same comparison, which is why it is spelled
         // `> 0` rather than `!(alpha <= 0)`.
-        guard logScalingNFloor > 0, logScalingAlpha > 0, logScalingAlpha.isFinite else {
+        // A floor of 0 is the checkpoint saying it does NOT scale -- decode
+        // resolves alpha to 0 there and the formula's `max(1, floor)` never
+        // reads it -- so requiring a positive floor made that branch
+        // unreachable: every floor-0 config was refused here. The sign rules
+        // apply only when a floor is published; alpha's finiteness is checked
+        // either way, because a NaN coefficient is not a number the checkpoint
+        // meant even where it is unread.
+        guard logScalingNFloor >= 0, logScalingAlpha.isFinite,
+              logScalingNFloor == 0 || logScalingAlpha > 0 else {
             throw Inkling2ConfigError.invalidField(
                 "log_scaling_n_floor/log_scaling_alpha",
-                "\(logScalingNFloor)/\(logScalingAlpha): a positive floor and a positive "
-                    + "alpha (zero alpha is log scaling turned off, which the floor contradicts)"
+                "\(logScalingNFloor)/\(logScalingAlpha): a floor of 0 means log scaling is off; "
+                    + "otherwise the floor and alpha must both be positive "
+                    + "(zero alpha is log scaling turned off, which the floor contradicts)"
             )
         }
         guard qkL2ClipThreshold > 0, relL2ClipThreshold > 0 else {
@@ -1233,6 +1279,14 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
     /// The top-level keys this decoder understands. Everything else is refused
     /// by name, so a new checkpoint key is a load error rather than a graph that
     /// silently ignores it.
+    ///
+    /// `bos_token_id` and `transformers_version` are deliberately INERT rather
+    /// than silently ignored: this prompt starts with a pinned prefix and reads
+    /// no BOS id, and the Transformers version describes the file's producer,
+    /// not the model. They stay allow-listed because the published checkpoint
+    /// carries them, and refusing a legal download would be worse.
+    /// `tie_word_embeddings` is the one key here that is checked: `decode`
+    /// refuses a TIED checkpoint, whose embed and unembed tensors are one.
     static let rootKeys: Set<String> = [
         "architectures", "model_type", "dtype", "torch_dtype", "eos_token_id", "pad_token_id",
         "bos_token_id", "image_token_id", "text_config", "vision_config", "mtp_config",
@@ -1276,6 +1330,10 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         }
     }
 
+    /// `attention_dropout` and `initializer_range` are deliberately inert too:
+    /// they describe TRAINING (a dropout rate and an initializer scale) and no
+    /// inference path reads either. They stay allow-listed for the same reason
+    /// as the root's inert keys.
     static let textKeys: Set<String> = [
         "model_type", "model_max_length", "torch_dtype", "hidden_size", "num_hidden_layers",
         "vocab_size", "num_attention_heads", "num_key_value_heads", "head_dim", "d_rel",
@@ -1350,7 +1408,12 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
         func ceilDivide(_ value: Int) -> Int { value <= 0 ? 0 : (value - 1) / cell + 1 }
         let rows = ceilDivide(height)
         let columns = ceilDivide(width)
-        return max(1, rows) * max(1, columns)
+        // The doc's own formula: a zero side is zero positions, not one cell.
+        // And the product is checked, like `Inkling2ImageGrid.languagePositions`:
+        // both sides come from a caller, and a crafted pair must not trap.
+        guard rows > 0, columns > 0 else { return 0 }
+        let (positions, overflow) = rows.multipliedReportingOverflow(by: columns)
+        return overflow ? Int.max : positions
     }
 
     /// ViT tokens the same picture produces: each language cell is
@@ -1404,6 +1467,15 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
         guard spec.temporalPatchSize >= 1 else {
             throw Inkling2ConfigError.invalidField(
                 "vision_config.temporal_patch_size", "must be at least 1"
+            )
+        }
+        // Every LayerNorm in the tower adds this to a variance, so 0, a
+        // negative, inf and NaN are all a divisor-shaped constant the tower
+        // would run with. Same rule as the text tower's `rms_norm_eps`.
+        guard spec.layerNormEps.isFinite, spec.layerNormEps > 0 else {
+            throw Inkling2ConfigError.invalidField(
+                "vision_config.layer_norm_eps",
+                "\(spec.layerNormEps) must be a positive finite number"
             )
         }
         // The merger's two projections are applied without a bias, and the
