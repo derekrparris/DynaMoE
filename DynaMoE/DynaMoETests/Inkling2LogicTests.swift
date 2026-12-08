@@ -22,6 +22,7 @@
 //  absent).
 //
 
+import Foundation
 import XCTest
 @testable import DynaMoE
 
@@ -548,6 +549,59 @@ final class Inkling2ConfigTests: XCTestCase {
             XCTAssertTrue(detail.contains("gelu"), detail)
         }
     }
+
+    // MARK: The tolerant reader
+
+    /// The reader accepts `6` and `6.0` for a numeric field, but a value that is
+    /// not the type the field MEANS is refused rather than coerced.
+    ///
+    /// `bool` used to run `NSNumber.boolValue`, so `2.5` and `0.5` both read as
+    /// `true` (any non-zero number is truthy), and `int` used to accept a JSON
+    /// `true` as 1. Both turned a malformed config into a silently different
+    /// model, which is the sort of defect a decode test is here for.
+    func testTheJSONReaderRefusesCoercionsInsteadOfGuessing() {
+        let native: [String: Any] = [
+            "truth": true, "falsehood": false,
+            "one": 1, "zero": 0,
+            "fraction": 0.5, "improperFraction": 2.5,
+            "integer": 6, "floatInteger": 6.0,
+        ]
+        let json = Inkling2JSON(native)
+        XCTAssertEqual(json.bool("truth"), true)
+        XCTAssertEqual(json.bool("falsehood"), false)
+        XCTAssertEqual(json.bool("one"), true, "an integer 1 is the boolean 1")
+        XCTAssertEqual(json.bool("zero"), false, "an integer 0 is the boolean 0")
+        XCTAssertNil(json.bool("fraction"), "0.5 is not a boolean")
+        XCTAssertNil(json.bool("improperFraction"), "2.5 is not a boolean")
+        XCTAssertNil(json.bool("integer"), "6 is not a boolean")
+        XCTAssertNil(json.bool("floatInteger"), "6.0 is not a boolean")
+        XCTAssertEqual(json.int("integer"), 6)
+        XCTAssertEqual(json.int("floatInteger"), 6, "a whole float is an integer")
+        XCTAssertNil(json.int("truth"), "true is not an integer")
+        XCTAssertNil(json.int("falsehood"))
+        XCTAssertNil(json.int("fraction"), "0.5 is not an integer")
+
+        // The same values through `JSONSerialization`, which is what a real
+        // config passes through: its `NSNumber`s must answer identically to the
+        // native Swift values above, or the reader depends on who decoded it.
+        let data = Data("""
+        {"truth": true, "falsehood": false, "one": 1, "zero": 0,
+         "fraction": 0.5, "improperFraction": 2.5, "integer": 6, "floatInteger": 6.0}
+        """.utf8)
+        guard let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return XCTFail("the fixture is not valid JSON")
+        }
+        let fromJSON = Inkling2JSON(decoded)
+        XCTAssertEqual(fromJSON.bool("truth"), true)
+        XCTAssertEqual(fromJSON.bool("one"), true)
+        XCTAssertEqual(fromJSON.bool("zero"), false)
+        XCTAssertNil(fromJSON.bool("fraction"))
+        XCTAssertNil(fromJSON.bool("improperFraction"))
+        XCTAssertNil(fromJSON.int("truth"))
+        XCTAssertNil(fromJSON.int("fraction"))
+        XCTAssertEqual(fromJSON.int("integer"), 6)
+        XCTAssertEqual(fromJSON.int("floatInteger"), 6)
+    }
 }
 
 // MARK: - Primitives: element formats
@@ -907,6 +961,78 @@ final class Inkling2KVStorageTests: XCTestCase {
             stateWidths: [width, width, width, width], historyDepth: 2,
             storage: storage, heads: heads
         )
+    }
+
+    // MARK: The ring's shape arithmetic
+
+    /// Both ring factories take their two region sizes CHECKED, so a shape that
+    /// does not fit an `Int` is refused (nil) rather than trapping on the
+    /// multiply before the positivity guard can see it.
+    ///
+    /// The guard used to read `let count = capacity * width` above
+    /// `guard capacity > 0, width > 0, count > 0`, which is exactly backwards: the
+    /// multiply that overflows runs before the guard that was supposed to catch
+    /// it.
+    func testTheRingFactoriesRefuseAShapeThatDoesNotFitANumber() {
+        XCTAssertNil(
+            Inkling2FP32Ring.host(capacity: Int.max / 2, width: 4),
+            "Int.max/2 rows x 4 floats overflows the element count"
+        )
+        XCTAssertNil(
+            Inkling2INT8Ring.host(capacity: Int.max / 2, width: 4, heads: 2),
+            "the INT8 twin has the same overflow"
+        )
+        XCTAssertNil(Inkling2INT8Ring.host(capacity: Int.max / 2, width: 4, heads: 8),
+                     "a scale region can overflow on its own")
+        XCTAssertNil(Inkling2FP32Ring.host(capacity: 0, width: 4))
+        XCTAssertNil(Inkling2INT8Ring.host(capacity: 4, width: 0, heads: 1))
+        XCTAssertNotNil(Inkling2FP32Ring.host(capacity: 4, width: 4))
+        XCTAssertNotNil(Inkling2INT8Ring.host(capacity: 4, width: 4, heads: 2))
+    }
+
+    /// A zero-width row is not a position, and that is checked BEFORE the resize.
+    ///
+    /// `resizeRing` early-returns on a zero width, so a ring that already has a
+    /// width (`ringWidth` stays at the old value) receiving an empty key would
+    /// skip the resize, read the OLD width at the guard, pass it, and commit a
+    /// zeroed row: the count advances while nothing addressable was written.
+    func testAZeroWidthAppendIsNotAPosition() throws {
+        for storage in [Inkling2KVStorage.float32, .int8] {
+            let state = visit(storage: storage, full: true, width: 4)
+            let caret = try state.append(key: [1, 2, 3, 4], value: [1, 2, 3, 4])
+            XCTAssertEqual(caret.count, 1)
+            XCTAssertEqual(state.committedPositions, 1)
+            let empty = try state.append(key: [], value: [])
+            XCTAssertEqual(empty, 0..<1, "an empty row leaves the window where it was")
+            XCTAssertEqual(state.committedPositions, 1, "an empty row is not a position")
+            XCTAssertEqual(state.rowCount, 1, "and it writes nothing")
+        }
+    }
+
+    /// The INT8 writer and reader derive a head's span the SAME way when the row
+    /// width is not a whole multiple of the head count: the last head absorbs the
+    /// remainder, as the reader's clamp assumes.
+    ///
+    /// The writer's ranges stopped at `headCount * headWidth`, so the trailing
+    /// elements were never quantized while the reader still dequantized them
+    /// against the last head's scale -- zeros against a scale, i.e. a silently
+    /// wrong row. Published configs always divide evenly, but the two sides
+    /// agreeing is what makes a config that does not still produce a row.
+    func testTheInt8WriterCoversEveryColumnWhenTheWidthIsNotAHeadMultiple() throws {
+        // 10 columns, 3 heads: `headWidth` is 3, so indices 9 does not divide
+        // evenly and lands in the last head by the reader's own clamp.
+        let state = visit(storage: .int8, heads: 3, full: true, width: 10)
+        let key: [Float] = [0.01, 0.02, 0.03,  0.04, 0.05, 0.06,  0.7, -0.8, 0.9, -0.6]
+        _ = try state.append(key: key, value: key)
+        let readBack = try XCTUnwrap(state.keys.first, "no key row")
+        XCTAssertEqual(readBack.count, 10)
+        // The last two columns are the ones the old writer skipped outright, so
+        // a zero there is the defect rather than quantization error.
+        XCTAssertGreaterThan(abs(readBack[8]), 0.5, "column 8 must be quantized, not dropped")
+        XCTAssertGreaterThan(abs(readBack[9]), 0.5, "the remainder column belongs to the last head")
+        for column in 0..<10 {
+            XCTAssertEqual(readBack[column], key[column], accuracy: 0.05)
+        }
     }
 
     /// A TAIL cut on a wrapped ring keeps the window its retained rows are in.
@@ -7898,6 +8024,73 @@ final class Inkling2SyntheticForwardTests: XCTestCase {
         XCTAssertEqual(forward.states.map(\.committedPositions), before, "a refused position committed a row")
         XCTAssertEqual(forward.sequence.tokenHistory, historyBefore, "a refused position entered the history")
         XCTAssertTrue(forward.sequence.isConsistent)
+    }
+
+    /// A block that FAILS part-way through rolls the whole block back.
+    ///
+    /// A block commits one position's KV rows and convolution histories per
+    /// position as it goes, and the `...Recording` wrappers only touch
+    /// `tokenHistory` after the block returns. Without a repair, a throw in the
+    /// middle left the shared sequence holding a PREFIX of the block with no
+    /// recorded tokens: `isConsistent` false, `reusablePrefix` 0, and a full
+    /// re-prefill on the NEXT turn. The chunk driver has rolled its own failed
+    /// chunk back for a while; this pins the block path's `defer`
+    /// (`Inkling2Forward.forwardBlockPositions`).
+    func testAFailedBlockRollsTheSequenceBackToItsStart() throws {
+        let directory = try fixture()
+        let (summary, config) = try fixtureSummary(directory)
+        let catalog = Inkling2WeightCatalog(
+            mainFile: summary.tensors.map { Inkling2TensorRef(metadata: $0) },
+            layerCount: config.numHiddenLayers
+        )
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let weightsPath = directory.appendingPathComponent("model-00001-of-00001.safetensors")
+        let handle = try FileHandle(forReadingFrom: weightsPath)
+        defer { try? handle.close() }
+        let fileLength = try XCTUnwrap(try FileManager.default.attributesOfItem(
+            atPath: weightsPath.path
+        )[.size] as? NSNumber).intValue
+        let mapped = try XCTUnwrap(mmap(nil, fileLength, PROT_READ, MAP_PRIVATE, handle.fileDescriptor, 0))
+        XCTAssertNotEqual(mapped, MAP_FAILED)
+        let buffer = try XCTUnwrap(device.makeBuffer(
+            bytesNoCopy: mapped, length: fileLength, options: .storageModeShared, deallocator: nil
+        ))
+        let source = Inkling2SnapshotWeights(config: config, catalog: catalog, shardBuffers: [0: buffer])
+        let forward = try Inkling2CPUForward(config: config, weights: source)
+
+        // A visit runner that commits a REAL row for the block's first position
+        // and then throws on the fourth visit, so the failure lands after three
+        // visits have appended -- the exact torn prefix the `defer` has to undo.
+        var visits = 0
+        forward.visitRunner = { layer, pass, hidden, blockStates, messages, position in
+            visits += 1
+            let index = try forward.visitIndex(layer: layer, pass: pass)
+            if visits == 4 {
+                throw Inkling2ForwardError.unsupported("deliberate block visit failure")
+            }
+            let state = forward.states[index]
+            let width = state.isFullAttention
+                ? config.numKeyValueHeads * config.headDim
+                : config.swaNumKeyValueHeads * config.swaHeadDim
+            _ = try state.append(
+                key: Array(repeating: 0, count: width),
+                value: Array(repeating: 0, count: width)
+            )
+            return (hidden, 1)
+        }
+        XCTAssertThrowsError(try forward.forwardBlock(tokenIds: [1, 2, 3], startingAt: 0)) {
+            XCTAssertTrue("\($0)".contains("deliberate"), "\($0)")
+        }
+        XCTAssertEqual(
+            forward.sequence.committedPositions, 0,
+            "a torn block must roll back to the position it started at"
+        )
+        XCTAssertEqual(
+            forward.states.map(\.committedPositions), Array(repeating: 0, count: forward.states.count),
+            "every visit, not only the ones that were ahead"
+        )
+        XCTAssertTrue(forward.sequence.isConsistent)
+        XCTAssertEqual(forward.sequence.tokenHistory, [], "the recording wrapper never ran")
     }
 
     func testTheFixtureCatalogIsExhaustiveAndStrict() throws {

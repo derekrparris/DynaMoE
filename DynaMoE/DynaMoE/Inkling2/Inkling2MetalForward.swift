@@ -791,6 +791,13 @@ nonisolated public final class Inkling2DeviceWorkspace {
             config.dRel * max(config.relExtent, config.slidingWindowSize) * MemoryLayout<Float>.stride,
             "relative bank"
         )
+        // The attention's score dump is sized at the checkpoint's declared
+        // maximum, not at the provisioned budget: `prefillPartner` builds a
+        // workspace with `stagedPositions: 1` as the "no staging mirror"
+        // sentinel, and a full-attention ring can still hold every row the KV
+        // budget allows, so the smaller bound would let a score write run past
+        // the buffer. The over-allocation is a few MB and harmless (slice 120
+        // left it deliberately).
         scoreDump = try make(config.maxPositionEmbeddings * MemoryLayout<Float>.stride, "score dump")
         let partialHeads = max(config.numAttentionHeads, config.swaNumAttentionHeads)
         let partialHeadDim = max(config.headDim, config.swaHeadDim)
@@ -6255,6 +6262,17 @@ nonisolated public final class Inkling2MetalForward {
         let visitStart = profile == nil ? 0 : DispatchTime.now().uptimeNanoseconds
         let visitIndex = try host.visitIndex(layer: layer, pass: pass)
         let state = host.states[visitIndex]
+        // The host `runVisit` refuses to run on device-owned histories because
+        // the rows it holds are a mirror the device has moved past, and this
+        // walk is public and `nonisolated`, so a caller can reach it without
+        // going through the host guard. Fail closed here for the same reason: a
+        // stale tap computes a plausible number, not an error.
+        guard !state.historiesAreDeviceOwned else {
+            throw Inkling2ForwardError.unsupported(
+                "visit \(visitIndex)'s convolution histories belong to the device "
+                    + "position loop; write them back before running a device walk"
+            )
+        }
         let isFull = !config.isLocalLayer(layer)
         let blocks = config.nLayersPerAttnResBlock
         let blockResidual = initial

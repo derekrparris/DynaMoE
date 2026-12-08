@@ -13687,6 +13687,16 @@ extension CompletionEngine {
             }
         } catch {
             preload = ", preload refused (\(error))"
+            // The arenas exist but are not whole-set, so the mixture's fold stays
+            // off and every later turn runs the slower two-commit walk. The status
+            // string below carries it, but that string is only read by tests --
+            // say it where an operator sees it (Console.app) so a silent preload
+            // failure does not look like a model that is merely slow.
+            DiagLog.warning(
+                "inkling2.arena",
+                "the expert arena could not be preloaded, so every turn keeps the "
+                    + "two-commit walk: \(error)"
+            )
         }
         return ", arena " + installed.joined(separator: " + ") + preload
             + (refusals.isEmpty ? "" : " (refused " + refusals.joined(separator: "; ") + ")")

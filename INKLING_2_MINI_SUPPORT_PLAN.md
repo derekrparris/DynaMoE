@@ -7712,8 +7712,8 @@ What is actually next, now that slices 106 and 107 have closed the two items tha
   process's first launch only.
 - **Open and NOT reference-bound:** this document's own layout. Phase 6's section is lines 587 to 7051,
   85.2% of the document: it holds the 68 `**Progress: slice N**` records (slices 1 to 68) and 49 of the
-  51 `### Slice N:` records (slices 69 to 117), and Phase 9's section holds the remaining two (slices
-  118 and 119). Phase 7 keeps only its 2 phase-local records and Phase 8 keeps none. Slice 106 named
+  52 `### Slice N:` records (slices 69 to 120), and Phase 9's section holds the remaining three (slices
+  118 to 120). Phase 7 keeps only its 2 phase-local records and Phase 8 keeps none. Slice 106 named
   it and deliberately did not move it; a fix means moving about 5,700 lines, so it is recorded rather
   than taken in passing.
   The generic branch's preparation window, which used to be named here as the one branch never

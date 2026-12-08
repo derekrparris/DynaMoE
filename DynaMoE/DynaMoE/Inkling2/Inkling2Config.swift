@@ -87,6 +87,11 @@ nonisolated struct Inkling2JSON {
 
     func int(_ key: String) -> Int? {
         guard let value = raw[key] else { return nil }
+        // A JSON `true` arrives as `__NSCFBoolean`, which bridges to the integer
+        // 1 (`as? Int` includes it), so a boolean field in an integer's place is
+        // refused before any numeric conversion rather than read as 1. A
+        // malformed config should name the field, not quietly pick a number.
+        if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
         if let i = value as? Int { return i }
         if let d = value as? Double { return Int(exactly: d) }
         if let n = value as? NSNumber {
@@ -109,8 +114,18 @@ nonisolated struct Inkling2JSON {
 
     func bool(_ key: String) -> Bool? {
         guard let value = raw[key] else { return nil }
+        // A real boolean, or the numeric `0`/`1` a config may write instead.
         if let b = value as? Bool { return b }
-        if let n = value as? NSNumber { return n.boolValue }
+        // Everything else is REFUSED. The `NSNumber.boolValue` fallback that used
+        // to follow read `2.5` and `0.5` as `true` (any non-zero number is
+        // truthy), i.e. a boolean nobody wrote -- a malformed flag should be
+        // refused by name, not coerced. The explicit 0/1 test also keeps a native
+        // Swift `Int(1)` (which does not bridge through `as? Bool`) agreeing with
+        // the `NSNumber` a JSON decoder produces for the same value.
+        if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            if n.int64Value == 0, n.doubleValue == 0 { return false }
+            if n.int64Value == 1, n.doubleValue == 1 { return true }
+        }
         return nil
     }
 

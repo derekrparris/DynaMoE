@@ -32,8 +32,11 @@ compares a single activation, so a fixture that drifted cannot pass quietly.
 import json
 import os
 
-import torch
-from transformers import Inkling2LoopForConditionalGeneration
+# torch and transformers are imported INSIDE `main`, after the snapshot refusal,
+# for the same reason the sibling producers do: the module has to import on a
+# machine that has neither, so a missing reference environment is a sentence this
+# script prints rather than a traceback at import time that hides the snapshot
+# check. `--selftest`-free is not the goal here; a clear refusal is.
 
 # Resolved rather than written down, with an override for another revision or a
 # copy outside the hub cache: an absolute home directory makes this run on one
@@ -47,6 +50,12 @@ SNAPSHOT = (
         "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
     )
 )
+# What the dump records as its provenance: the DIRECTORY NAME, not the path,
+# because the Swift gate (`inkling2RequireReferenceSnapshot`) compares it with
+# `inkling2SnapshotDirectory().lastPathComponent` and a home directory is not a
+# stable part of a checkpoint's identity. `inkling2_logits_ref.py` records the
+# same field the same way.
+SNAPSHOT_NAME = os.path.basename(os.path.normpath(SNAPSHOT))
 OUTPUT = "/tmp/inkling2_vision_goldens.json"
 
 # Refused here rather than inside transformers' loader: a dump produced against
@@ -78,6 +87,18 @@ def pixel(cell: int, row: int, column: int, channel: int) -> float:
 
 
 def main():
+    # Imported here, after the snapshot refusal above, so this module imports on a
+    # machine without the pinned environment and says so instead of raising an
+    # `ImportError` before its own snapshot check can run.
+    try:
+        import torch
+        from transformers import Inkling2LoopForConditionalGeneration
+    except ImportError as error:
+        raise SystemExit(
+            f"{error}. This half needs the pinned reference environment (`transformers` "
+            "carrying the released Inkling 2 vision tower, plus torch) -- "
+            "/tmp/inkling_venv/bin/python in the documented setup."
+        )
     # The tower is published under `model.visual.backbone.*`, so it has to be
     # taken from the full conditional-generation model's own `vision_tower`
     # submodule. Loading `Inkling2VisionModel` directly from the snapshot root
@@ -159,8 +180,11 @@ def main():
     # silently). `patchGrid`, the class token and the raw patch states are all
     # recomputable from these, so they are printed rather than stored.
     payload = {
-        # What the Swift gate reads: which checkpoint produced these numbers.
-        "provenance": {"snapshot": SNAPSHOT},
+        # What the Swift gate reads: which checkpoint produced these numbers. The
+        # DIRECTORY NAME, not the path -- `inkling2RequireReferenceSnapshot`
+        # compares the last path component, and the sibling producers record the
+        # name so a dump is portable between machines.
+        "provenance": {"snapshot": SNAPSHOT_NAME},
         "cellRows": CELL_ROWS,
         "cellColumns": CELL_COLS,
         "cellSize": CELL,

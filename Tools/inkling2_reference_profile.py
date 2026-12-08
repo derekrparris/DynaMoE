@@ -35,9 +35,10 @@ compares the prompt-only forward against tails of several lengths.
 import json
 import os
 
-import numpy as np
-import torch
-from transformers import AutoTokenizer, Inkling2LoopForConditionalGeneration
+# Imported INSIDE `main`, after the input refusals below, for the same reason the
+# sibling producers do: this module must import on a machine without the pinned
+# environment so a missing checkpoint or prompt is named by THIS script rather
+# than buried under an `ImportError` raised before its own checks run.
 
 SNAPSHOT = os.environ.get(
     "INKLING_SNAPSHOT",
@@ -53,8 +54,26 @@ FILLER = 200001
 
 
 def main():
+    # Both inputs are refused HERE, by name, before transformers is handed a path:
+    # a missing checkpoint otherwise fails inside the loader's own error, which
+    # says nothing about INKLING_SNAPSHOT and looks like a conversion problem.
+    if not os.path.isdir(SNAPSHOT):
+        raise SystemExit(
+            "the snapshot directory does not exist: " + SNAPSHOT + "\n"
+            "set INKLING_SNAPSHOT to the checkpoint's snapshot directory"
+        )
     if not os.path.exists(PROMPT_PATH):
         raise SystemExit(f"no prompt at {PROMPT_PATH}: dump one from a turn case first")
+    try:
+        import numpy as np
+        import torch
+        from transformers import AutoTokenizer, Inkling2LoopForConditionalGeneration
+    except ImportError as error:
+        raise SystemExit(
+            f"{error}. This tool needs the pinned reference environment (`transformers` "
+            "carrying `Inkling2LoopForConditionalGeneration`, plus torch and numpy) -- "
+            "/tmp/inkling_venv/bin/python in the documented setup."
+        )
     ids = AutoTokenizer.from_pretrained(SNAPSHOT)(
         open(PROMPT_PATH).read(), add_special_tokens=False
     )["input_ids"]

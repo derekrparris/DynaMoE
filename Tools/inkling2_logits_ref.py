@@ -694,6 +694,28 @@ def suffixed(path, dtype):
     return stem + "_fp32" + extension
 
 
+def refused_name(path):
+    """`.../x.json` -> `.../x.refused.json`: where a refused run writes instead.
+
+    A CONTRACT problem means the dump will not satisfy its gate, and a dump left
+    under the gate's own name is worse than none: the gate then reports a numeric
+    mismatch that names the arithmetic when the producer itself called the dump
+    non-conforming. This is `inkling2_goldens.py`'s rule, which writes `.refused`
+    names and clears the canonical ones; the two producers answer the same way so
+    a reader cannot tell which one made the file.
+    """
+    stem, extension = os.path.splitext(path)
+    return stem + ".refused" + extension
+
+
+def remove_quietly(path):
+    """Unlink `path` if it exists; a missing file is the desired state."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 # MARK: - Contract checks
 #
 # Each is a transcription of one reader's requirements, run before the file is
@@ -1278,17 +1300,27 @@ def selftest():
     # The EXIT CODE is part of the contract. A run that admits its own dump will
     # not satisfy its gate must not report success -- it did exactly that until
     # the eighth review, and every caller (a shell `&&` chain included) read it as
-    # a clean run and then measured against the dump.
+    # a clean run and then measured against the dump. The WRITE PATH is the other
+    # half: a refused run must not leave the gate's own name behind, so the name
+    # it writes is asserted too (`inkling2_goldens.py`'s rule).
     assert report([], "/dev/null") == 0
     assert report(["selftest: a deliberately broken payload"], "/dev/null") == 1
     assert report(
         ["selftest: a deliberately broken payload"], "/dev/null", diagnostics_only=True
     ) == 0
+    assert refused_name("/tmp/x.logits_fp32.json") == "/tmp/x.logits_fp32.refused.json", (
+        "a refused dump must not keep the gate's name"
+    )
+    assert refused_name("/tmp/x.bin") == "/tmp/x.refused.bin", (
+        "the sidecar's refused name must keep its extension so the reader can still "
+        "tell it from the canonical file"
+    )
 
     print(
         "selftest: every payload satisfies its gate's contract; "
         f"{len(broken)} broken variants and a padded row were rejected; a contract "
-        "problem exits 1 and --diagnostics-only exits 0"
+        "problem exits 1 and --diagnostics-only exits 0; a refused dump writes a "
+        "`.refused` name"
     )
     return 0
 
@@ -1300,12 +1332,15 @@ def report(problems, out_path, diagnostics_only=False):
     """Say what is wrong with a payload and answer the exit code for it.
 
     A CONTRACT problem means the dump will not satisfy the gate that reads it, so
-    the run FAILS (exit 1) the way `inkling2_goldens.py` does -- the dump is still
-    written, because the numbers are the expensive part and a refusal should not
-    destroy them, and `--diagnostics-only` is the explicit way to accept a partial
-    artifact on purpose. It used to print the same sentences and exit 0, so a run
-    that admitted its own dump was unusable read as success to every caller
-    (including a shell `&&` chain that then ran a gate on it).
+    the run FAILS (exit 1) the way `inkling2_goldens.py` does, and the dump is
+    written under a `.refused` name rather than the gate's -- the numbers are the
+    expensive part and a refusal should not destroy them, but a partial dump left
+    where a gate reads it makes the gate report a numeric mismatch that names the
+    arithmetic instead of the non-conforming dump. `--diagnostics-only` is the
+    explicit way to accept a partial artifact under the CANONICAL name on
+    purpose. It used to print the same sentences, exit 0 AND keep the canonical
+    name, so a run that admitted its own dump was unusable read as success to
+    every caller (including a shell `&&` chain that then ran a gate on it).
     """
     for problem in problems:
         print(f"CONTRACT: {problem}")
@@ -1318,9 +1353,10 @@ def report(problems, out_path, diagnostics_only=False):
         )
         return 0
     print(
-        f"REFUSING: the dump above will not satisfy its gate; writing {out_path} anyway so "
-        "the numbers are kept. Re-run with --diagnostics-only to accept a partial artifact "
-        "on purpose."
+        f"REFUSING: the dump above will not satisfy its gate; writing it under "
+        f"{refused_name(out_path)} so the numbers are kept without a gate reading them, and "
+        "clearing the canonical name. Re-run with --diagnostics-only to accept a partial "
+        "artifact on purpose."
     )
     return 1
 
@@ -1424,12 +1460,20 @@ def run(argv):
         payload, rows = prompt_payload(ref, ids)
         # The reader probes `_fp32` FIRST, so an FP32 run has to write that name
         # or it is invisible to the gate it exists for.
-        out_path = suffixed(args.out, args.dtype)
+        canonical_json = suffixed(args.out, args.dtype)
+        canonical_full = suffixed(args.full_out, args.dtype)
         problems = prompt_problems(payload, ref.width, positions=len(ids))
-        status = report(problems, out_path, args.diagnostics_only)
+        status = report(problems, canonical_json, args.diagnostics_only)
+        # A refused run keeps its numbers under `.refused` names and clears the
+        # canonical ones -- the same rule `inkling2_goldens.py` follows, so a gate
+        # never reads a dump its own producer called non-conforming.
+        out_path = refused_name(canonical_json) if status else canonical_json
+        full = refused_name(canonical_full) if status else canonical_full
         json.dump(payload, open(out_path, "w"))
-        full = suffixed(args.full_out, args.dtype)
         write_npy_f32(full, rows, ref.width)
+        if status:
+            remove_quietly(canonical_json)
+            remove_quietly(canonical_full)
         print(
             f"wrote {out_path}: {len(payload['positions'])} position(s), "
             f"{ref.width}-wide"
@@ -1441,13 +1485,22 @@ def run(argv):
         ids = resolve_ids()
         print(f"prompt: {len(ids)} token(s)")
         payload, rows = tail_payload(ref, ids, count=args.continuation)
-        out_path = suffixed(args.out, args.dtype)
-        problems = tail_problems(payload, ref.width, count=args.continuation)
-        status = report(problems, out_path, args.diagnostics_only)
-        json.dump(payload, open(out_path, "w"))
-        index_path, bin_path = write_rows(
-            out_path, suffixed(args.bin_out, args.dtype), payload, rows, ref.width
+        canonical_json = suffixed(args.out, args.dtype)
+        canonical_bin = suffixed(args.bin_out, args.dtype)
+        canonical_index = (
+            canonical_bin[: -len(".bin")] + ".index.json"
+            if canonical_bin.endswith(".bin") else canonical_bin + ".index.json"
         )
+        problems = tail_problems(payload, ref.width, count=args.continuation)
+        status = report(problems, canonical_json, args.diagnostics_only)
+        out_path = refused_name(canonical_json) if status else canonical_json
+        out_bin = refused_name(canonical_bin) if status else canonical_bin
+        json.dump(payload, open(out_path, "w"))
+        index_path, bin_path = write_rows(out_path, out_bin, payload, rows, ref.width)
+        if status:
+            remove_quietly(canonical_json)
+            remove_quietly(canonical_bin)
+            remove_quietly(canonical_index)
         print(
             f"wrote {out_path}: {len(payload['continuation'])} continuation token(s), "
             f"{len(payload['positions'])} position row(s)"
@@ -1458,16 +1511,19 @@ def run(argv):
     if args.command == "greedy":
         cases = args.case or DEFAULT_CASES
         payload = greedy_payload(ref, cases, length=args.length, effort=args.effort)
-        refuse_dtype_overwrite(args.out, ref.dtype)
         problems = greedy_problems(payload, length=args.length)
         status = report(problems, args.out, args.diagnostics_only)
-        json.dump(payload, open(args.out, "w"), indent=1, ensure_ascii=False)
+        out_path = refused_name(args.out) if status else args.out
+        refuse_dtype_overwrite(out_path, ref.dtype)
+        json.dump(payload, open(out_path, "w"), indent=1, ensure_ascii=False)
+        if status:
+            remove_quietly(args.out)
         for entry in payload["cases"]:
             print(
                 f"case {entry['prompt']!r}: {len(entry['ids'])} prompt token(s), "
                 f"{len(entry['continuation'])} greedy token(s) {entry['continuation']}"
             )
-        print(f"wrote {args.out}: {len(payload['cases'])} case(s)")
+        print(f"wrote {out_path}: {len(payload['cases'])} case(s)")
         return status
 
     raise SystemExit(f"unknown command {args.command}")

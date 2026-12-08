@@ -589,6 +589,23 @@ nonisolated public final class Inkling2CPUForward {
             )
         }
         try sequence.checkCapacity(position: startPosition + count - 1, rows: count)
+        // A block's visits commit KV rows and convolution histories one position
+        // at a time, so a throw anywhere in the schedule below leaves the shared
+        // sequence holding a PREFIX of the block: rows for the positions that
+        // ran, none for the one that failed. `tokenHistory` is only recorded by
+        // the `...Recording` wrappers AFTER this returns, so it stays at
+        // `startPosition` too -- `isConsistent` then fails and `reusablePrefix`
+        // answers 0, which is a full re-prefill on the NEXT turn. The chunk
+        // driver rolls a failed chunk back to where it started
+        // (`rollbackOrReset(to:)` in a `defer`, Inkling2ChunkDriver.swift); this
+        // path had no such cleanup, so the shared cache could carry a torn block
+        // into that next turn. Roll the whole block back on any exit that is not
+        // the successful one, which is also what keeps the `...Recording`
+        // wrappers' "record only on success" promise true.
+        var blockCompleted = false
+        defer {
+            if !blockCompleted { sequence.rollbackOrReset(to: startPosition) }
+        }
         // Every position's embedding first: a position's visits read only its
         // own hidden state, so nothing depends on the order of this pass.
         var block: [Inkling2BlockPosition] = []
@@ -636,6 +653,7 @@ nonisolated public final class Inkling2CPUForward {
                 onPosition?(positions[offset], softcapped)
                 output[offset] = softcapped
             }
+            blockCompleted = true
             return output
         }
         if let positionRunner {
@@ -653,6 +671,7 @@ nonisolated public final class Inkling2CPUForward {
                 onPosition?(position.position, softcapped)
                 results[offset] = softcapped
             }
+            blockCompleted = true
             return results
         }
         var snapshot: [(hidden: [Float], blockStates: [[Float]])]?
@@ -710,7 +729,10 @@ nonisolated public final class Inkling2CPUForward {
             }
         }
         var results: [Int: [Float]] = [:]
-        guard block.indices.contains(where: wantsLogits) else { return results }
+        guard block.indices.contains(where: wantsLogits) else {
+            blockCompleted = true
+            return results
+        }
         let outputQuery = try weights.matrix(.attnResOutputQuery, layer: nil)
         for (offset, position) in block.enumerated() where wantsLogits(offset) {
             var hidden = blockRead(
@@ -726,6 +748,7 @@ nonisolated public final class Inkling2CPUForward {
             onPosition?(position.position, softcapped)
             results[offset] = softcapped
         }
+        blockCompleted = true
         return results
     }
 
@@ -1187,6 +1210,32 @@ nonisolated public final class Inkling2CPUForward {
                 "\(heads) attention head(s) x \(headDim) head dim does not fit a number"
             )
         }
+        // The same two-downloaded-numbers product, for the three other widths
+        // this stage allocates by. `linear` checks its own `rows * input.count`,
+        // but these are computed HERE to size a projection's output and an
+        // accumulator before any of them is compared to a shape -- a product
+        // that does not fit an `Int` would trap on the multiply, not refuse.
+        let (kvWidth, kvOverflow) =
+            kvHeads.multipliedReportingOverflow(by: headDim)
+        guard !kvOverflow else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(kvHeads) key/value head(s) x \(headDim) head dim does not fit a number"
+            )
+        }
+        let (convWidth, convOverflow) =
+            kvHeads.multipliedReportingOverflow(by: config.convKernelSize)
+        guard !convOverflow else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(kvHeads) key/value head(s) x \(config.convKernelSize) taps does not fit a number"
+            )
+        }
+        let (relativeWidth, relativeOverflow) =
+            heads.multipliedReportingOverflow(by: config.dRel)
+        guard !relativeOverflow else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(heads) attention head(s) x \(config.dRel) relative dim does not fit a number"
+            )
+        }
         let groups = heads / kvHeads
         let eps = config.rmsNormEps
 
@@ -1211,7 +1260,7 @@ nonisolated public final class Inkling2CPUForward {
 
         // K: project, convolve, L2 clip.
         let wk = try weights.matrix(.attnWkDv, layer: layer)
-        var key = try linear(wk, keyInput, rows: kvHeads * headDim)
+        var key = try linear(wk, keyInput, rows: kvWidth)
         onInternal?(visitIndexForDebug, "k_linear", key)
         // The convolutions below push this visit's rows into the histories
         // BEFORE the KV row is appended, so a throw in between would leave a
@@ -1231,7 +1280,7 @@ nonisolated public final class Inkling2CPUForward {
         }
         if isFull {
             let staticTaps = try weights.matrix(.attnKSconvStatic, layer: layer)
-            let projected = try linear(try weights.matrix(.attnKSconvProj, layer: layer), keyInput, rows: kvHeads * config.convKernelSize)
+            let projected = try linear(try weights.matrix(.attnKSconvProj, layer: layer), keyInput, rows: convWidth)
             key = dynamicConvolution(
                 state: state, index: 0, values: key, dynamicInput: keyInput,
                 staticTaps: staticTaps, projected: projected, kvHeads: kvHeads, headDim: headDim
@@ -1251,11 +1300,11 @@ nonisolated public final class Inkling2CPUForward {
 
         // V: project, convolve, unweighted RMS norm.
         let wv = try weights.matrix(.attnWvDv, layer: layer)
-        var value = try linear(wv, valueInput, rows: kvHeads * headDim)
+        var value = try linear(wv, valueInput, rows: kvWidth)
         onInternal?(visitIndexForDebug, "v_linear", value)
         if isFull {
             let staticTaps = try weights.matrix(.attnVSconvStatic, layer: layer)
-            let projected = try linear(try weights.matrix(.attnVSconvProj, layer: layer), valueInput, rows: kvHeads * config.convKernelSize)
+            let projected = try linear(try weights.matrix(.attnVSconvProj, layer: layer), valueInput, rows: convWidth)
             value = dynamicConvolution(
                 state: state, index: 1, values: value, dynamicInput: valueInput,
                 staticTaps: staticTaps, projected: projected, kvHeads: kvHeads, headDim: headDim
@@ -1288,7 +1337,7 @@ nonisolated public final class Inkling2CPUForward {
         // distance, zero outside the extent.
         let extent = isFull ? config.relExtent : config.slidingWindowSize
         let wr = try weights.matrix(.attnWrDu, layer: layer)
-        var relative = try linear(wr, queryInput, rows: heads * config.dRel)
+        var relative = try linear(wr, queryInput, rows: relativeWidth)
         onInternal?(visitIndexForDebug, "rel_linear", relative)
         let rScale = try weights.matrix(.attnRelL2ClipScale, layer: layer)
         for head in 0..<heads {
@@ -1334,7 +1383,7 @@ nonisolated public final class Inkling2CPUForward {
         })
 
         let scaling = 1 / Float(headDim).squareRoot()
-        var attentionOutput = [Float](repeating: 0, count: heads * headDim)
+        var attentionOutput = [Float](repeating: 0, count: headsWidth)
         for head in 0..<heads {
             let kvHead = head / groups
             let count = cachedKeys.count
@@ -1378,7 +1427,7 @@ nonisolated public final class Inkling2CPUForward {
 
         onInternal?(visitIndexForDebug, "attn_raw", attentionOutput)
         // Output gate, then wo.
-        let gate = try linear(try weights.matrix(.attnGate, layer: layer), queryInput, rows: heads * headDim)
+        let gate = try linear(try weights.matrix(.attnGate, layer: layer), queryInput, rows: headsWidth)
         onInternal?(visitIndexForDebug, "gate", gate)
         for index in 0..<attentionOutput.count {
             attentionOutput[index] *= Inkling2Math.sigmoid(gate[index])

@@ -1507,6 +1507,14 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         // is the state the serial sequence ends in, and skip the bytes it evicted:
         // reading both into one slot would be a race whose winner is the order the
         // fan-out happened to run in.
+        //
+        // `slots`, the RETURNED list, still names the reused slot at the earlier
+        // request's index: the serial path answers the same way (`take` handed
+        // that request the slot before the later reservation evicted it), so this
+        // is only "the same as serial" while the arena holds more slots than a
+        // visit routes -- the case the caller already refuses. Do not relax that
+        // guard; a batch at or past capacity would return a slot whose contents
+        // are another expert's.
         var lastReservation: [Int: Int] = [:]
         for (index, miss) in misses.enumerated() { lastReservation[miss.slot] = index }
         for (index, miss) in misses.enumerated() where lastReservation[miss.slot] != index {

@@ -178,6 +178,15 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// default `prefillChunk`.
     public static let ringReserveRows = 8
 
+    /// The smallest ring `Inkling2VisitState.resizeRing` allocates, and therefore
+    /// the floor the per-window estimate has to reach.
+    ///
+    /// `window + ringReserveRows` is under 16 rows when the window is under eight,
+    /// so pricing only the slack under-counted a tiny window's ring by 4-8 rows
+    /// per local visit. One constant serves both sites so a change to either
+    /// cannot drift the price away from what is allocated.
+    public static let ringAllocationFloorRows = 16
+
     /// Expert slots this machine can hold resident, with the plan's own fixed
     /// terms taken out of `fraction` of RAM. Routed experts are streamed, so
     /// the arena is a cache: the number decides how often a token re-reads an
@@ -399,8 +408,13 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // up to half again the window for nothing. `Self.ringReserveRows` is that
         // chunk, and `Inkling2VisitState.ensureRingCapacity` caps a local ring
         // there rather than taking the geometric step.
-        let ringRows = accrued(
-            "the ring cache", min(context, config.slidingWindowSize), Self.ringReserveRows
+        // `Inkling2VisitState.resizeRing`'s allocation floor is
+        // `ringAllocationFloorRows`, so a window under eight (where
+        // `window + ringReserveRows` is under 16) would otherwise be priced below
+        // what the ring allocates.
+        let ringRows = max(
+            accrued("the ring cache", min(context, config.slidingWindowSize), Self.ringReserveRows),
+            Self.ringAllocationFloorRows
         )
         let rings = priced("the ring cache", localVisitCount, ringRows, localRecordPerToken)
         // Four states per visit, one value per convolution TAP, FP32:

@@ -144,8 +144,14 @@ nonisolated public final class Inkling2FP32Ring {
 
     /// The default ring: memory this object owns and frees with the ring.
     public static func host(capacity: Int, width: Int) -> Inkling2FP32Ring? {
-        let count = capacity * width
-        guard capacity > 0, width > 0, count > 0 else { return nil }
+        // `capacity` and `width` are both downloaded or budget-derived numbers,
+        // so their product is taken CHECKED: computing it first (the obvious
+        // `let count = capacity * width` above a positivity guard) traps on the
+        // multiply before the guard can refuse it, which is the exact case the
+        // guard exists for.
+        guard capacity > 0, width > 0 else { return nil }
+        let (count, overflow) = capacity.multipliedReportingOverflow(by: width)
+        guard !overflow, count > 0 else { return nil }
         let keys = UnsafeMutablePointer<Float>.allocate(capacity: count)
         let values = UnsafeMutablePointer<Float>.allocate(capacity: count)
         keys.initialize(repeating: 0, count: count)
@@ -242,9 +248,13 @@ nonisolated public final class Inkling2INT8Ring {
 
     /// The default ring: memory this object owns and frees with the ring.
     public static func host(capacity: Int, width: Int, heads: Int) -> Inkling2INT8Ring? {
+        // Both regions are `capacity * x`, and both are taken CHECKED for the
+        // reason the FP32 ring's is: a product computed before the guard traps
+        // on the multiply instead of being refused.
         guard capacity > 0, width > 0, heads > 0 else { return nil }
-        let count = capacity * width
-        let scaleCount = capacity * heads
+        let (count, countOverflow) = capacity.multipliedReportingOverflow(by: width)
+        let (scaleCount, scaleOverflow) = capacity.multipliedReportingOverflow(by: heads)
+        guard !countOverflow, !scaleOverflow, count > 0, scaleCount > 0 else { return nil }
         let keys = UnsafeMutablePointer<Int8>.allocate(capacity: count)
         let values = UnsafeMutablePointer<Int8>.allocate(capacity: count)
         let keyScales = UnsafeMutablePointer<UInt16>.allocate(capacity: scaleCount)
@@ -590,6 +600,14 @@ nonisolated public final class Inkling2VisitState {
     /// allocation -- a silently short ring would be a cache that lost a
     /// position -- or when the visit already holds its `maxRows` cap.
     public func append(key: [Float], value: [Float]) throws -> Range<Int> {
+        // A zero-width row is not a position, and this is checked BEFORE the
+        // resize rather than after it. `resizeRing` early-returns on a zero
+        // width, so a pre-existing ring (nonzero `ringWidth`) receiving a
+        // zero-width key would skip the resize, read the OLD `ringWidth` at the
+        // guard below, pass it, and commit a zeroed row: the count advances while
+        // nothing became addressable, which is the exact case the guard exists
+        // to stop.
+        guard key.count > 0 else { return windowStart..<(windowStart + rowCount) }
         switch storage {
         case .float32:
             if key.count != ringWidth { try resizeRing(toWidth: key.count) }
@@ -976,8 +994,25 @@ nonisolated public final class Inkling2VisitState {
         let headCount = max(1, int8Ring?.heads ?? heads)
         let headWidth = max(1, ringWidth / headCount)
         for head in 0..<headCount {
-            let range = (head * headWidth)..<min(ringWidth, (head + 1) * headWidth)
-            guard !range.isEmpty else { continue }
+            // The LAST head absorbs any remainder when the width is not a whole
+            // multiple of `headCount`, which is the same span the reader's
+            // `min(index / headWidth, factor - 1)` maps a trailing element into.
+            // Without this the writer's ranges stop at `headCount * headWidth`
+            // and the trailing elements are never quantized, while the reader
+            // still dequantizes them against the last head's scale -- zeros
+            // against a scale, which is a silently wrong row. Published configs
+            // always divide evenly, so the two sides agreeing is what makes the
+            // day one does not still produce a row rather than a gap.
+            //
+            // `start` is clamped, not just `end`: a width SMALLER than the head
+            // count (`headWidth == 1`) would otherwise form `head..<ringWidth`
+            // with `head > ringWidth`, and `Range` traps on a reversed bound.
+            let start = min(head * headWidth, ringWidth)
+            let end = head == headCount - 1
+                ? ringWidth
+                : min(ringWidth, (head + 1) * headWidth)
+            guard start < end else { continue }
+            let range = start..<end
             var factor: Float = 0
             for element in range {
                 factor = max(factor, abs(element < row.count ? row[element] : 0))
@@ -1088,7 +1123,7 @@ nonisolated public final class Inkling2VisitState {
     ) throws {
         guard width > 0 else { return }
         let held = rows ?? ringCount
-        let target = capacity ?? max(held, 16)
+        let target = capacity ?? max(held, Inkling2MemoryPlan.ringAllocationFloorRows)
         // A ring is never re-laid out smaller than what it holds: the copy
         // below writes `held` rows into `target`, so a caller that asked for
         // less would write past the new allocation. The append paths refuse a

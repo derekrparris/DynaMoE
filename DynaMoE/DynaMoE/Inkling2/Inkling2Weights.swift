@@ -1607,6 +1607,24 @@ extension Inkling2WeightCatalog {
         if w2.shape[1] != hidden || w2.shape[2] < 1 {
             problems.append("layers.\(layer): w2 is \(w2.shape), expected [\(experts), \(hidden), ...]")
         }
+        // The scale banks' ROW counts, checked against the config's expected
+        // output rows rather than only against their weight banks. An equality
+        // check between the two passes when both banks are wrong the same way,
+        // and the weight banks' expected rows are pinned just above -- so this is
+        // the independent statement of the same invariant, and it is the one that
+        // survives a checkpoint whose weight and scale banks drifted together.
+        if !interleavedOverflow, w13Scale.shape[1] != interleaved {
+            problems.append(
+                "layers.\(layer): w13 scale has \(w13Scale.shape[1]) rows, expected "
+                    + "2 x intermediate \(interleaved)"
+            )
+        }
+        if w2Scale.shape[1] != hidden {
+            problems.append(
+                "layers.\(layer): w2 scale has \(w2Scale.shape[1]) rows, expected "
+                    + "hidden_size \(hidden)"
+            )
+        }
         let layout = Inkling2ExpertQuantLayout.infer(
             w13: w13, w13Scale: w13Scale, w2: w2, w2Scale: w2Scale, config: config
         )
