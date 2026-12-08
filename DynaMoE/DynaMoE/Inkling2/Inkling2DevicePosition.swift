@@ -77,7 +77,15 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
         config: Inkling2Config,
         visitCount: Int
     ) throws {
-        historyDepth = max(1, config.convKernelSize - 1)
+        // The host's floor, not one higher: `max(0, convKernelSize - 1)` is what
+        // `Inkling2Forward` keeps, and `conv_kernel_size` of 1 means the
+        // convolution has no taps at all -- the host's histories stay empty and
+        // its kernel reads none, where a floor of 1 made the device read one row
+        // that never existed. Unreachable through a validated config
+        // (`validate` refuses a kernel shorter than two), so this is the same
+        // "a caller can mutate a validated config" hazard the memory plan
+        // documents for the identical expression.
+        historyDepth = max(0, config.convKernelSize - 1)
         // A sliding visit pushes rows in the sliding geometry, which need not
         // match the full-attention one; the mirror is one allocation per index
         // for every visit, so it takes the wider of the two rather than the
@@ -149,6 +157,11 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
     /// newest sits at `(next - 1) % depth` and the oldest at `next - count`;
     /// below the depth that is row 0, which is why a short history is linear.
     public func historyBase(visit: Int, index: Int) -> Int {
+        // A depth of zero is a convolution with no taps, so there is no row to
+        // point at and nothing downstream asks for one (`historyRows` answers 0
+        // there). The modulo is guarded rather than the caller, because this is
+        // the one place both a zero depth and a non-zero `next` reach it.
+        guard historyDepth > 0 else { return 0 }
         let next = historyNext[visit][index]
         guard next >= historyDepth else { return 0 }
         return (next - historyDepth) % historyDepth
@@ -157,7 +170,8 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
     /// The row a push writes: the oldest one, overwritten in place, exactly as
     /// the host's `removeFirst` drops it.
     public func historyWriteRow(visit: Int, index: Int) -> Int {
-        historyNext[visit][index] % historyDepth
+        guard historyDepth > 0 else { return 0 }
+        return historyNext[visit][index] % historyDepth
     }
 
     public func noteDevicePush(visit: Int, index: Int) { historyNext[visit][index] += 1 }

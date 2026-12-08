@@ -94,6 +94,69 @@ final class Inkling2ConfigTests: XCTestCase {
         try Inkling2Config.decode(jsonData: Data(json.utf8))
     }
 
+    /// The minimal legal config is declared TWICE -- here and in
+    /// `Inkling2MarkerScanTests.smallJSON` -- and nothing tied the two together.
+    /// That suite keeps its own copy "so the bound can be exercised without this
+    /// file's fixtures", which is a fair reason and a silent way to end up with
+    /// two suites decoding two different models: a field added to one copy and
+    /// missed in the other still decodes, still validates, and both runs stay
+    /// green.
+    ///
+    /// THIS copy is the source of truth (the cases here decode it, and the kernel
+    /// and vision suites reach for it through `Inkling2ConfigTests`), so the guard
+    /// is one-directional on purpose: it reads both literals out of their own
+    /// source and requires them to be the same text. Comparing the two DECODED
+    /// configs would be weaker -- a field the second copy omits decodes to the
+    /// same default on both sides, which is exactly the drift this exists to
+    /// catch.
+    ///
+    /// Both bodies are de-indented the way Swift de-indents a multiline literal
+    /// (by the closing delimiter's indentation) before they are compared, so
+    /// re-nesting one copy is not a false failure while a changed field is a real
+    /// one: the bodies are JSON, where the only whitespace that matters is inside
+    /// a string.
+    func testTheMarkerScanCopyOfTheSmallConfigIsThisOne() throws {
+        let here = (#filePath as NSString).deletingLastPathComponent
+        let mine = try Self.smallJSONLiteralBody(
+            at: here + "/Inkling2LogicTests.swift"
+        )
+        let copy = try Self.smallJSONLiteralBody(
+            at: here + "/Inkling2MarkerScanTests.swift"
+        )
+        XCTAssertFalse(copy.isEmpty, "the sibling copy read back empty")
+        XCTAssertEqual(
+            copy, mine,
+            "the marker-scan copy of the minimal config has drifted from this one: make it "
+                + "`Inkling2ConfigTests.smallJSON` again, or this suite is exercising a second "
+                + "checkpoint"
+        )
+        // And the literal this reads is the one THIS class decodes, so the guard
+        // cannot pass by finding a copy of a fixture nothing uses.
+        XCTAssertEqual(mine.trimmingCharacters(in: .whitespacesAndNewlines),
+                       Self.smallJSON.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// The body of a `static let smallJSON = """` literal in `path`, de-indented
+    /// by its closing delimiter's indentation.
+    static func smallJSONLiteralBody(at path: String) throws -> String {
+        let source = try String(contentsOfFile: path, encoding: .utf8)
+        guard let start = source.range(of: "static let smallJSON = \"\"\"") else {
+            throw XCTSkip("\(path) no longer declares `static let smallJSON = \"\"\"`")
+        }
+        guard let end = source.range(of: "\"\"\"", range: start.upperBound..<source.endIndex)
+        else {
+            throw XCTSkip("\(path) has an unterminated `smallJSON` literal")
+        }
+        let body = source[start.upperBound..<end.lowerBound]
+        let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
+        let indent = String(lines.last ?? "")
+        return lines.dropFirst().map { line in
+            line.hasPrefix(indent) ? String(line.dropFirst(indent.count)) : String(line)
+        }
+        .joined(separator: "\n")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func testTheNestedWrapperDecodes() throws {
         let config = try config()
         XCTAssertEqual(config.modelType, "inkling2_loop")
@@ -3415,11 +3478,21 @@ final class Inkling2MemoryPlanTests: XCTestCase {
             )
         )
         let arena = Inkling2ExpertArena(capacity: 2, geometry: geometry)
-        XCTAssertNil(arena.residentSlot(layer: 1, expert: 2), "nothing was filled yet")
         let buffer = try XCTUnwrap(
             device.makeBuffer(length: 2 * geometry.slotBytes, options: .storageModeShared)
         )
         arena.attachSlotBuffer(buffer)
+        // Asked AFTER the slot buffer is attached, and that ordering is the whole
+        // assertion: `residentSlot` opens with `guard let buffer = slotBuffer`,
+        // so an unattached arena answers nil whatever its residents say. The call
+        // that used to sit here (before `attachSlotBuffer`, commented "nothing
+        // was filled yet") was therefore nil BY CONSTRUCTION and could not fail
+        // for the reason it named. With a buffer attached the only thing that can
+        // answer nil is the pair comparison, which is what this case is about.
+        XCTAssertNil(
+            arena.residentSlot(layer: 1, expert: 2),
+            "a pair that was never filled is a miss even with a slot buffer attached"
+        )
         let slot = try arena.slotForFill(layer: 1, expert: 2)
         arena.didFill(
             slot: slot, layer: 1, expert: 2, gateUpSourceOffset: 0, downSourceOffset: 0,
@@ -4963,13 +5036,51 @@ final class Inkling2PublishedConfigTests: XCTestCase {
         XCTAssertEqual(vision.languagePositions(width: 41, height: 80), 4)
     }
 
+    /// The sidecar's own fields, and the ones it must share with the text tower
+    /// it drafts for.
+    ///
+    /// The literals below pin the decoder's field mapping -- the sidecar is a
+    /// second JSON object whose keys are read by a second code path, so a
+    /// transposed read is a plausible bug and `3` / `256` / `[5, 23, 41, 48]` are
+    /// what catch it. But a case made only of those restates the fixture it
+    /// decoded, so the last block DERIVES its expectations from the text config's
+    /// own numbers instead: the draft MLP is four times the text tower's hidden
+    /// width, and its projection, head width, KV head count, window and position
+    /// table are the text tower's. Those are facts a copy of the JSON cannot
+    /// state, and a decode that read them out of the wrong object fails them.
     func testTheSidecarSpecIsValidated() throws {
-        let mtp = try XCTUnwrap(try published().mtp)
+        let config = try published()
+        let mtp = try XCTUnwrap(config.mtp)
         XCTAssertEqual(mtp.numHiddenLayers, 3)
         XCTAssertEqual(mtp.blockSize, 8)
         XCTAssertEqual(mtp.markovRank, 256)
         XCTAssertEqual(mtp.targetLayerIDs, [5, 23, 41, 48])
         XCTAssertEqual(mtp.localLayerIDs, [0, 2])
+        // Re-derived rather than transcribed: each of these is a relation to the
+        // text tower this checkpoint's `config.json` also carries.
+        XCTAssertEqual(mtp.hiddenSize, config.hiddenSize, "the sidecar projects into the text width")
+        XCTAssertEqual(mtp.headDim, config.headDim)
+        XCTAssertEqual(mtp.numAttentionHeads, config.numAttentionHeads)
+        XCTAssertEqual(mtp.numKeyValueHeads, config.numKeyValueHeads)
+        XCTAssertEqual(mtp.slidingWindowSize, config.slidingWindowSize)
+        XCTAssertEqual(mtp.maxPositionEmbeddings, config.maxPositionEmbeddings, "the declared ceiling")
+        XCTAssertEqual(
+            mtp.intermediateSize, 4 * config.hiddenSize,
+            "a 9,216-wide draft MLP over a 2,304-wide tower is 4x, and neither number is the fixture's"
+        )
+        // The draft's targets are VISITS of the tower, and the list's last entry
+        // is the final hidden state rather than a layer, so the bound is
+        // inclusive -- the same `0...textVisits` rule `Inkling2MTPSpec` validates
+        // against. (Bounding them by `num_hidden_layers` reads the ids as
+        // physical layers, which on this checkpoint are 24 and would refuse two
+        // of the four.)
+        for layer in mtp.targetLayerIDs {
+            XCTAssertTrue(
+                (0...config.executedVisitCount).contains(layer),
+                "sidecar target \(layer) is not one of the tower's "
+                    + "\(config.executedVisitCount) visit(s)"
+            )
+        }
     }
 
     /// The three published figures the memory plan is checked against: 3.66 MiB
@@ -7543,6 +7654,7 @@ final class Inkling2TurnTests: XCTestCase {
         XCTAssertEqual(output.matchedStopSequence, "STOP")
         XCTAssertEqual(output.text, "hello", "the sequence is not part of the answer")
         XCTAssertEqual(frames, ["hello"], "no frame carries the stop sequence")
+    }
 
     /// A token that is BOTH a stop sequence's tail and EOS keeps the stop rule:
     /// the answer was already trimmed at the match, and the EOS pin rule (drop
@@ -7567,7 +7679,6 @@ final class Inkling2TurnTests: XCTestCase {
             output.pinnedGeneratedTokenIds, [],
             "the EOS tail is not pinned, and the trimmed answer pins nothing else"
         )
-    }
     }
 
     /// A multi-byte character split across tokens decodes to U+FFFD for one

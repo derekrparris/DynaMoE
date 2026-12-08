@@ -7899,6 +7899,148 @@ evidence that the new one-file guard does not refuse a real checkpoint: `arena 2
 pair(s) 14.59 GB in 1.14 s`. `python3 Tools/plan_lint.py` reports **0 findings** over 58 slice headings and
 68 global records.
 
+### Slice 127: The sixteenth PR review, one marker-scan rule for four readers, and the snapshot that could shrink
+
+**What it is.** A sixteenth consolidated review of this PR: no high-severity findings, seven mediums and about
+forty lows, with the mediums' four marker defects traced by the reviewer to one root cause. Everything below
+is from that list. Two of the seven mediums and one suspected low were NOT defects on inspection and are
+recorded as such; the low list's two out-of-scope items (one in a file the round's scope excluded, one in a
+shared primitive) were closed here rather than deferred.
+
+**The root cause: four readers answered "where does this block end?" with "the first `end_message`".** Every
+marker this checkpoint writes is an ADDED TOKEN, so a marker can also appear inside a value the model wrote --
+a tool call's JSON argument, a text block quoting the dialect. Reading that as framing gave four different
+symptoms: `Inkling2ToolDialect.callBlocks` parsed nothing (so a complete call never froze and never ran),
+`Inkling2Reply.split` emitted a still-arriving payload's text and then replaced it with the canonical call (a
+snapshot that SHRANK, which `safeStreamDelta` answers with "" for the rest of the turn),
+`Inkling2Reply.removingCallBlocks` kept half a call as prose while the call was rendered again from its record
+(the call twice in the prompt), and `Inkling2Prompt.blockBody` truncated, so `splitRenderedAssistantTurn`
+refused text `render` itself produced and the follow-up lost its pinned prefix. `Inkling2MarkerScan` is now
+the one answer (`blockEnd`, four cases: `closer` / `payloadOpen` / `payloadAbandoned(resume:)` /
+`unwritten`), and all four readers call it. A block that carries the invoke marker ends where its JSON OBJECT
+ends -- string- and escape-aware, so a `}` or a marker inside a quoted value cannot end it early -- and
+anything else ends at the first closer whose SUCCESSOR could follow a block (another role marker, the
+sampler's end marker, or nothing), because an interior marker in a text body is followed by more text and no
+block can follow that. A refinement came from a case the review did not name: an invoke marker followed by
+something that is not `{` is PROSE, not an unfinished payload, or one turn that mentioned the marker in text
+would have masked every call after it. `payloadAbandoned` resumes framing past the OBJECT rather than past
+the marker inside it, which is what keeps the block after an abandoned call readable.
+
+**`split` grew `isFinal`, because the two callers need opposite things.** A streaming frame must settle
+NOTHING inside a payload whose object has not closed (the marker that looks like its end may be inside a
+string), while the turn's final render must keep what the model wrote as prose -- which is what
+`testAnUnfinishedCallStaysProse` has always claimed. One flag, defaulted to `true` so every existing caller
+and case is unchanged, and `CompletionEngine`'s frame closure passes `false` while its terminal render passes
+`true`. The reduction is append-only in both directions: the last streamed snapshot is a prefix of the final
+text, so the withheld fragment arrives as the tail delta.
+
+**Text blocks that QUOTE the closer lost their tail.** Found while wiring the rule above: the content branch
+took the first closer, so `before <|end_message|> after` reduced to `before ` -- on the wire and in
+`TurnResult.responseText` -- because the rest of the block then had no content marker and the walk stopped.
+The branch now shares `Inkling2MarkerScan.boundary` with the call branch, so the closer that counts is the
+one a block could actually end at, and a case pins the whole sentence.
+
+**`num_passes` was the one unbounded loop field (MEDIUM).** `num_hidden_layers` is held to 1...1000 and
+`num_passes` was held only to ">= 1 and representable", so a config whose every other number was legal could
+execute billions of visits: `makeVisitPlan` allocates one entry per visit (~80 B) and
+`Inkling2MemoryPlan.make` builds that schedule BEFORE the checkpoint-identity gate runs, so 100,000 passes
+over a legal 40-layer core allocated ~208 MB for a model nobody could run. `Inkling2Config.maximumExecutedVisits`
+is 1,000 -- a visit is one layer pass, so it is the layer count's own bound -- refused by name from
+`validate` AND from `makeVisitPlan` (the arm for a caller that mutated a validated config). The published
+checkpoint's 48 visits are far inside it, and `testTheBoundItselfIsStillAValidSchedule` pins both sides of
+the edge (12 + 6 x 164 = 996 passes, 1,002 refused).
+
+**A reference dump could be written under the canonical name after failing its own check.** `inkling2_logits_ref.py`
+ran a one-forward consistency check on the tail dump and only PRINTED a warning, so a dump whose producer
+already knew a stored row did not belong to the position it was keyed at was still written where the Swift
+gate reads it -- and the mismatch then read as a defect of the port. The check now appends to the caller's
+CONTRACT problems, so `report` refuses the run, the numbers land under `.refused` names and the canonical one
+is cleared. The self-test proves the check can FAIL with a reference whose prefixes disagree with its own
+full forwards, and that a consistent one yields nothing.
+
+**Lows, each at the layer that owns the rule.** `Inkling2Reply.split` now carries the payload's own `args`
+text into `canonicalBlock` (the previous slice gave `canonicalized` that text; the reply path was the arm
+still re-encoding a dictionary, which sorts keys and narrows `3.0` to `3`). `Inkling2TemplateJSON.compact`
+prints a double through `pythonFloat` instead of Swift's `description`, which disagrees with Python's `repr`
+above 1e15 (`1e+15` against `1000000000000000.0`). `Inkling2VisionLayout` no longer clamps an invalid grid to
+1x1 (it refuses at `encode` by name) and saturates its derived counts instead of trapping on a crafted pair;
+`Inkling2ImagePixels.decode` runs its SIDE guard before `width * height`, which is the product a crafted image
+traps on, and `RGB.isWellFormed` checks its own multiplication. `CompletionEngine.layerDescriptors()` and
+`genericRoleTensors()` read `summary`/`modelConfig` under the same lock the caches use, so a fallback build
+cannot mix the outgoing checkpoint's tensors with the incoming one's config. `Inkling2KVStorage.reserveRing`
+now asks the `maxRows` cap before it CREATES a ring (the growth path always did, the creation path laid it
+out at the requested rows); `Inkling2RoutingTrace.write` refuses a header whose `slotBytes`/`counters` do not
+describe the same arenas as its `capacities` (it indexed them, so a short array trapped on a diagnostic
+path), and `attachSlotBuffer`'s doc now sizes the buffer at `slotCount` (capacity PLUS scratch) rather than
+`capacity`. The host activation reference's E8M0 byte 0 goes through `Inkling2Element.decodeScale`, so it
+answers 0 where every device kernel does instead of the format's `2^-127`; `Inkling2DeviceSequenceMirrors`'
+history depth floor is the host's `max(0, kernel - 1)` with both modulo sites guarded (a zero depth is a
+convolution with no taps, and the old floor of 1 made the device read a row that never existed);
+`Inkling2MetalForward`'s `.snapshot` step settles pending work like `.restart` and every visit do, its
+per-expert amax table is checked against the bank's own expert count before it is indexed, and
+`gemvFormOverride` cannot force the eight-row GEMV form over a block that is not eight positions.
+In `Tools/`: a permutation-blind pixel checksum gained an
+order-sensitive digest, a docstring that promised three unemitted fields was corrected and is now checked
+against the payload's key table, the synthetic golden refuses instead of writing an empty canonical dump, the
+two scripts that took `sys.argv` positions use argparse with resolved paths, the three snapshot env-var
+spellings are one canonical name (with the old one as a documented alias) in `Tools/inkling2_snapshot.py`,
+`inkling2_compare_logits.py` requires the `.bin`'s index and cross-checks count/width, and `provenance.prompt`
+is now written from the text the ids came from.
+
+**Test-quality lows.** Eleven kernel cases whose stated coverage was not exercised now exercise it (a
+weighted-norm width that does NOT divide by the threadgroup, conv arms with history longer AND shorter than
+the kernel, a SwiGLU gate that actually exceeds its cap, a timing case that asserts the copy it timed, two
+benchmarks that gate the parity they print, and two arithmetic assertions replaced by ones over
+`rel_extent`); a checkpoint case that only restated its own literals now re-derives them from the text tower
+(including `intermediateSize == 4 * hiddenSize` and the target list's `0...visits` bound -- a bound this
+slice corrected after the first cut read the ids as physical layers and failed on the real fixture); a
+no-op `XCTAssertNil` moved after the attach that makes it unfailable; the duplicated published-config
+fixture gained a byte-comparison drift guard (both literals de-indented the way Swift de-indents a multiline
+literal, so re-nesting is not a false failure); and the port-literal guard now also matches a port inside a
+URL for the files that bind a server.
+
+**Not defects, on inspection.** `Inkling2ChunkDriver`'s `.snapshot` step encodes into a segment that
+`closeSegment` commits and waits before any host readback, so it needs no flush of its own (the walk's
+`.snapshot` shares no such seam, which is why that one did); the `width * height` product the review flagged
+in `ImagePixels` was the ordering defect above rather than a second unchecked multiply; and the review's
+"`canonicalBlock` drops the raw arguments JSON" was already true of `canonicalized` and is now true of the
+reply path too.
+
+**The PromptMarkers trade-off is a recorded decision, not a default (the review's one "noted, not flagged").**
+Sanitizing a family's own markers in LOCAL-FILE payloads would break edit anchors the model copies from a
+`file_read` (sixteen tracked files carry Inkling's markers, five of them `Inkling2/*.swift`), and the
+alternative -- sanitize only the prompt copy, keep a byte-faithful copy for anchors -- cannot work because the
+model copy-edits, so the view it anchors on is the view it was shown (SubQ 0.998 for keeping the narrow table,
+0.006 for the alternative). What the trade costs is narrower since this slice: a marker inside a call's JSON
+argument is data now, so the exposure is a marker inside free-text tool output, which is the same framing risk
+every family already carries. The reasoning is written at `localFileSubstitutions` rather than here alone.
+
+**Verification** (`-derivedDataPath /tmp/dd_review115`, Debug, `TEST BUILD SUCCEEDED`; the app target
+`** BUILD SUCCEEDED **` on its own first, which is what type-checks every production change). One run of
+thirteen classes: **206 executed, 10 skipped, 0 failures** -- `Inkling2MarkerScanTests` **13** (new: the four
+marker sites, the prose-mention refinement, the text-quote tail, both render round trips, `isFinal`, and the
+pass-count bound's two arms), `Inkling2ReplyTests` **18**, `Inkling2ConfigTests` **23** (including the
+byte-comparison drift guard and the two `num_passes` refusals), `Inkling2MemoryPlanTests` **19**,
+`Inkling2KVStorageTests` **35**, `Inkling2TurnTests` **26**, `Inkling2PromptTests` **14**,
+`Inkling2PublishedConfigTests` **9** (the sidecar case re-derives six relations and the visit bound; its first
+cut read the target ids as physical layers and failed on the real fixture until the `0...visits` rule was
+used), `Inkling2RenderedTurnSplitTests` **6**, `Inkling2ToolPromptTests` **9 of 13, 4 skipped**,
+`Inkling2ArenaPolicyTests` **1 of 6, 5 skipped** (checkpoint-gated), `Inkling2VisionTests` **18 of 19, 1
+skipped** (including the 198.8 s published-picture case, which is what exercises the vision-layout change on
+real weights), `TestServerPortTests` **5**. The edited DEVICE cases ran separately, and the run is what
+caught the round's own defect: `testTheDeviceMLPHalfMatchesTheHost` **passed in 641.7 s** on the published
+checkpoint (the evidence the new amax check does not refuse a real bank -- the log line is the same
+`2560 x 4.27 MB + 8 scratch ... + 512 x 7.83 MB + 8 scratch` install slice 126 recorded), the two short-conv
+arms, the RELATIVE-bias sink, the weighted norm, the two benchmark parity gates and the second-commit timing
+case all passed, and the FIRST cut of the SwiGLU cap probe FAILED: it picked the gate element with the largest
+MAGNITUDE, which is negative, where silu saturates at zero whatever the cap does (sigmoid(-16.875) = 5.8e-8,
+so the capped and straight-through answers agree to 1e-5 and the probe proved nothing). It now picks the
+largest POSITIVE gate, where the two rules differ by 4x, and passes. Three later edits (that probe, the
+`reserveRing` clamp and `encode`'s empty-grid refusal) re-ran green: **67 of 67** across
+`Inkling2DeviceKernelTests/testTheSoftcappedSwiGLUMatchesTheHostRule`, `Inkling2KVStorageTests` (35),
+`Inkling2VisionTests` (18) and `Inkling2MarkerScanTests` (13). Every `Tools/*.py --selftest` exits 0 and
+`python3 Tools/plan_lint.py` reports **0 findings**.
+
 ## 6. Verification commands
 
 Use fully qualified destinations and three-part test identifiers. On this machine prefix with `DEVELOPER_DIR` if `xcode-select` points to Command Line Tools. Always inspect per-case passed lines.

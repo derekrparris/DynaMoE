@@ -21,12 +21,26 @@ Inputs (all optional except the port's dump; a missing one is skipped):
     /tmp/inkling2_tool_logits_full.npy     reference, BF16
     /tmp/inkling2_tool_logits_full_fp32.npy reference, FP32
 
+The raw `.bin` is never read on its own: the row count and the width live in its
+`.index` sibling (`inkling2_port_device_rows.json`), so a bin without an index is a
+refusal by name, and a bin whose length is not exactly `positionCount * rowWidth`
+Float32s is a refusal too -- that pair does not belong together and one of them is
+stale. The width is then cross-checked against the reference's, because a port dump
+taken at a padded vocabulary (or against another publication) is two different
+vectors compared element by element, not a per-position comparison.
+
 Reads as a diagnostic, never as a gate: a near-tie (a small margin between the
 4th and 5th logit) is expected to reorder, and the plan's rule is that an
 adequate margin must agree while a near tie gets an explanation, not a verdict.
+
+The `--selftest` half needs no dump at all: it drives the index/bin contract on a
+scratch pair, so the refusals above are exercised on any machine.
+
+    python3 Tools/inkling2_compare_logits.py --selftest
 """
 import json
 import os
+import sys
 
 import numpy as np
 
@@ -53,12 +67,52 @@ def load(path):
     return np.load(path).astype(np.float64)
 
 
-def load_mine():
-    if os.path.exists(MINE_BIN) and os.path.exists(MINE_INDEX):
-        index = json.load(open(MINE_INDEX))
-        rows = np.fromfile(MINE_BIN, dtype="<f4")
-        rows = rows.reshape(index["positionCount"], index["rowWidth"])
-        print(f"port: {MINE_BIN} ({rows.shape[0]} positions, device path)")
+def load_mine(path_bin=None, path_index=None):
+    """The port's dump, and the INDEX is what makes the `.bin` readable.
+
+    A raw sidecar is not self-describing: the row count and the width live in
+    `/tmp/inkling2_port_device_rows.json` beside it, so a `.bin` read without that
+    index is either a guess or whatever an earlier walk left there. This used to
+    treat the index as an EXISTENCE test and then trust both numbers inside it, so
+    a bin whose length disagreed with its index was reshaped into a shape the data
+    never had -- and a bin written at one vocabulary against an index from another
+    read as rows of the wrong width. Both are refusals that name the pair now, and
+    the length must be exactly `positionCount * rowWidth` Float32s.
+
+    The arguments exist so `selftest` can drive this with a scratch pair; the run
+    uses the fixed `/tmp` names.
+    """
+    bin_path = MINE_BIN if path_bin is None else path_bin
+    index_path = MINE_INDEX if path_index is None else path_index
+    if os.path.exists(bin_path):
+        if not os.path.exists(index_path):
+            raise SystemExit(
+                f"{bin_path} has no index at {index_path}. The raw dump is not "
+                "self-describing -- its row count and width live in the index -- so a "
+                "bin without one cannot be read and a stale one must not be guessed "
+                "at. Re-run the device walk case that writes the pair: "
+                "Inkling2DeviceKernelTests/testWhereTheDeviceContinuationLeavesTheReference."
+            )
+        index = json.load(open(index_path))
+        count = index.get("positionCount")
+        width = index.get("rowWidth")
+        for label, value in (("positionCount", count), ("rowWidth", width)):
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise SystemExit(
+                    f"{index_path} declares {label} {value!r}, which is not a positive "
+                    "int, so the bin's shape is unknown."
+                )
+        expected = count * width * 4  # Float32 rows, little-endian
+        actual = os.path.getsize(bin_path)
+        if actual != expected:
+            raise SystemExit(
+                f"{bin_path} is {actual} bytes and {index_path} describes {count} row(s) "
+                f"of {width} Float32 ({expected} bytes): the pair does not belong "
+                "together, so one of them is stale. Re-run the device walk case that "
+                "writes both."
+            )
+        rows = np.fromfile(bin_path, dtype="<f4").reshape(count, width)
+        print(f"port: {bin_path} ({rows.shape[0]} positions of {rows.shape[1]}, device path)")
         return rows.astype(np.float64)
     return load(MINE)
 
@@ -112,7 +166,6 @@ def bisect(mine, fp32, bf16=None):
 
 
 def main():
-    import sys
     bisect_only = "--bisect" in sys.argv
     if not os.path.exists(MINE) and not os.path.exists(MINE_BIN):
         raise SystemExit(
@@ -126,12 +179,23 @@ def main():
             "no reference dump: run Tools/inkling2_logits_ref.py prompt, once with "
             "--dtype bfloat16 and once with --dtype float32"
         )
+    # The two dumps have to describe the SAME vocabulary, and the index cannot say
+    # so on its own: it never sees the reference. A port dump taken at a padded
+    # width (or against another publication) is not a per-position comparison, it
+    # is two different vectors compared element by element.
+    primary = "fp32" if "fp32" in others else next(iter(others))
+    if mine.shape[1] != others[primary].shape[1]:
+        raise SystemExit(
+            f"the port's rows are {mine.shape[1]} wide and the {primary} reference's are "
+            f"{others[primary].shape[1]}: the two dumps describe different vocabularies, "
+            "so a per-position comparison between them is not about anything. "
+            "Regenerate both against one checkpoint (Tools/inkling2_logits_ref.py prompt)."
+        )
     # The reference covers the PROMPT only; a port dump from the device walk
     # also carries the generated tokens, which are compared by the tail script
     # and the test case's own table, not here. The length is the FP32 dump's,
     # NOT the shortest reference's: the BF16 run is a few positions shorter and
     # clamping to it threw away 114 of the 131 positions for no reason.
-    primary = "fp32" if "fp32" in others else next(iter(others))
     count = min(mine.shape[0], len(others[primary]))
     mine = mine[:count]
     for name in list(others):
@@ -208,5 +272,76 @@ def main():
         print(line)
 
 
+def selftest():
+    """The index/bin contract, on a scratch pair -- no dump, no checkpoint.
+
+    Every arm is a shape the reader used to accept: a bin with no index, an index
+    whose numbers do not describe the bytes, an index that declares nothing usable,
+    and a bin whose width disagrees with the reference it is compared against. A
+    reader that opens a raw sidecar without these checks reads a stale dump as a
+    result, which is the defect this half exists for.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as scratch:
+        bin_path = os.path.join(scratch, "rows.bin")
+        index_path = os.path.join(scratch, "rows.json")
+
+        # A matching pair is read, and the shape comes from the index.
+        rows = np.arange(12, dtype="<f4").reshape(3, 4)
+        rows.tofile(bin_path)
+        json.dump({"positionCount": 3, "rowWidth": 4}, open(index_path, "w"))
+        loaded = load_mine(bin_path, index_path)
+        assert loaded.shape == (3, 4), loaded.shape
+        assert np.array_equal(loaded, rows.astype(np.float64)), "the rows were not read back"
+
+        # No index: a raw sidecar is not self-describing, so this is a refusal.
+        os.remove(index_path)
+        try:
+            load_mine(bin_path, index_path)
+        except SystemExit as error:
+            assert "no index at" in str(error), error
+        else:
+            raise AssertionError("a bin with no index was read")
+
+        # An index whose numbers do not describe the bytes: the pair is stale.
+        json.dump({"positionCount": 3, "rowWidth": 5}, open(index_path, "w"))
+        try:
+            load_mine(bin_path, index_path)
+        except SystemExit as error:
+            assert "does not belong together" in str(error), error
+        else:
+            raise AssertionError("a bin was reshaped to a shape its bytes never had")
+
+        # A short bin (a truncated walk) fails the same way, in the other direction.
+        json.dump({"positionCount": 4, "rowWidth": 4}, open(index_path, "w"))
+        try:
+            load_mine(bin_path, index_path)
+        except SystemExit as error:
+            assert "does not belong together" in str(error), error
+        else:
+            raise AssertionError("a truncated bin was accepted")
+
+        # An index that declares nothing usable, rather than a silent zero shape.
+        for broken in ({"positionCount": 0, "rowWidth": 4}, {"positionCount": 3},
+                       {"positionCount": "3", "rowWidth": 4}):
+            json.dump(broken, open(index_path, "w"))
+            try:
+                load_mine(bin_path, index_path)
+            except SystemExit as error:
+                assert "not a positive" in str(error), (broken, error)
+            else:
+                raise AssertionError(f"an index declaring {broken} was accepted")
+
+    print(
+        "selftest: the raw .bin requires its .index sibling and a length of exactly "
+        "positionCount * rowWidth Float32; a stale, truncated or unusable index is a "
+        "refusal that names the pair"
+    )
+    return 0
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     main()

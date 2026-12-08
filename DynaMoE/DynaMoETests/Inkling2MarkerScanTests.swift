@@ -1,0 +1,369 @@
+//
+//  Inkling2MarkerScanTests.swift
+//  DynaMoE
+//
+//  Where one of this family's message blocks ends.
+//
+//  Every marker this checkpoint writes is an ADDED TOKEN, so a marker can also
+//  appear inside a value the model wrote: a tool call's JSON argument, a text
+//  block quoting the dialect. Four readers used to answer "where does this block
+//  end?" with "the first `<|end_message|>`", which reads that DATA as framing,
+//  and each had its own symptom:
+//
+//    * `Inkling2ToolDialect.callBlocks` parsed nothing, so a complete call whose
+//      argument carried the marker never froze and never executed.
+//    * `Inkling2Reply.split` emitted a still-arriving payload's text and then
+//      replaced it with the canonical call, so the snapshot SHRANK and
+//      `ServerController.safeStreamDelta` withheld every later delta.
+//    * `Inkling2Reply.removingCallBlocks` kept half the call as prose and the
+//      turn's call was rendered again from its record: the call twice.
+//    * `Inkling2Prompt.blockBody` truncated, so `splitRenderedAssistantTurn`
+//      refused text `render` itself produced and the pin was lost.
+//
+//  These cases pin the one rule that closes all four (`Inkling2MarkerScan`), and
+//  each one fails on the pre-fix behaviour rather than merely passing on it.
+//
+//  Every literal is built from `Inkling2PromptMarkers.familyDefault` rather than
+//  typed: a rendered view strips tag-like text (AGENTS.md, "Reading files
+//  safely"), so a copied marker is how a case ends up asserting a spelling the
+//  tokenizer does not have.
+//
+
+import XCTest
+@testable import DynaMoE
+
+final class Inkling2MarkerScanTests: XCTestCase {
+
+    private let markers = Inkling2PromptMarkers.familyDefault
+
+    /// A value that carries the closer, which is what makes the first-close scan
+    /// cut the block in half.
+    private var note: String { "before \(markers.endMessage) after" }
+
+    /// The template's own call payload, with `note` as one argument.
+    private func payload(name: String, note: String) -> String {
+        "{\"name\":\(Inkling2TemplateJSON.quoted(name)),\"args\":{"
+            + "\"path\":\"a.txt\",\"content\":\(Inkling2TemplateJSON.quoted(note))}}"
+    }
+
+    private func rawCall(name: String, json: String) -> String {
+        markers.model + name + markers.contentInvokeToolJSON + json + markers.endMessage
+    }
+
+    // MARK: - The dialect: a complete call is still a call
+
+    /// A complete call whose ARGUMENT carries the closer parses, names its tool
+    /// and freezes the turn.
+    ///
+    /// The freeze is the part that matters at the call site: it is what stops
+    /// generation before the model narrates its own call, so a call that parses
+    /// to nothing is a tool the turn silently never ran.
+    func testACallWhoseArgumentCarriesTheCloserStillParsesAndFreezes() {
+        let text = rawCall(name: "file_write", json: payload(name: "file_write", note: note))
+        let calls = Inkling2ToolDialect.callBlocks(in: text, markers: markers)
+        XCTAssertEqual(calls.count, 1, "the call was cut at the marker inside its argument")
+        XCTAssertEqual(calls.first?.name, "file_write")
+        XCTAssertEqual(calls.first?.arguments["path"] as? String, "a.txt")
+        XCTAssertEqual(calls.first?.arguments["content"] as? String, note)
+        XCTAssertTrue(
+            Inkling2ToolDialect.shouldFreeze(text, markers: markers),
+            "the turn never froze, so the call would not have run"
+        )
+        // And the canonical rewrite carries the argument intact: this is what the
+        // shared parser and the executor read.
+        let canonical = Inkling2ToolDialect.canonicalized(text, markers: markers)
+        let parsed = StreamingToolParser.shared.parseStreamingToolCalls(
+            from: canonical, format: .qwenXML
+        )
+        XCTAssertEqual(parsed.calls.count, 1, "canonical: \(canonical)")
+        XCTAssertEqual(parsed.calls.first?.arguments["content"] as? String, note)
+    }
+
+    /// A call that never wrote its closer is NOT a call, and the block after it
+    /// still parses: the abandoned-payload arm resumes framing past the JSON
+    /// OBJECT rather than past the marker inside it.
+    func testAnAbandonedPayloadDoesNotHideTheBlockAfterIt() {
+        let text = markers.model + "file_write" + markers.contentInvokeToolJSON
+            + payload(name: "file_write", note: note)
+            + markers.model + markers.contentText + "the answer" + markers.endMessage
+        let calls = Inkling2ToolDialect.callBlocks(in: text, markers: markers)
+        XCTAssertTrue(calls.isEmpty, "a payload with no closer is not a call")
+        XCTAssertFalse(
+            Inkling2ToolDialect.shouldFreeze(text, markers: markers),
+            "an unframed payload must not freeze the turn"
+        )
+    }
+
+    /// A TEXT block that quotes the closer keeps the text after it.
+    ///
+    /// The visible answer used to be cut at the quoted marker -- everything from
+    /// there on was dropped from the wire and from the final `responseText` --
+    /// because the closer scan took the first one it found. The block's real end
+    /// is the closer whose successor could follow a block.
+    func testATextBlockThatQuotesTheCloserKeepsItsText() {
+        let answer = "before \(markers.endMessage) after"
+        let text = markers.model + markers.contentText + answer
+            + markers.endMessage + markers.contentModelEndSampling
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertTrue(parts.recognized)
+        XCTAssertEqual(parts.content, answer)
+        XCTAssertFalse(parts.isThinking)
+    }
+
+    /// A turn that MENTIONS the invoke marker in its text and then makes a real
+    /// call still freezes: the mention is prose, not an unfinished payload.
+    ///
+    /// The refinement matters because the first cut of the shared scan treated
+    /// "an invoke marker before a closer" as a payload and held the block back
+    /// until its JSON closed -- which a mention never does, so one turn that
+    /// named the marker in text would mask every call after it.
+    func testAProseMentionOfTheInvokeMarkerDoesNotHideALaterCall() {
+        let text = markers.model + markers.contentText
+            + "a payload follows its \(markers.contentInvokeToolJSON) marker"
+            + markers.endMessage
+            + rawCall(
+                name: "shell_run",
+                json: #"{"name":"shell_run","args":{"command":"ls"}}"#
+            )
+        let calls = Inkling2ToolDialect.callBlocks(in: text, markers: markers)
+        XCTAssertEqual(calls.count, 1, "the prose mention hid the real call")
+        XCTAssertEqual(calls.first?.name, "shell_run")
+        XCTAssertTrue(Inkling2ToolDialect.shouldFreeze(text, markers: markers))
+    }
+
+    // MARK: - The reduction: the snapshot only ever grows
+
+    /// Every streaming prefix of a call whose argument carries the marker
+    /// reduces to a prefix of the next one -- and of the final answer.
+    ///
+    /// This is the property a streaming client depends on: `safeStreamDelta`
+    /// sends the suffix of the engine's snapshot a client has not seen, and it
+    /// answers "" once the snapshot stops extending what went out. The failure it
+    /// guards is specific: the frame before the JSON closes used to emit the
+    /// fragment, and the frame after it emitted the canonical call instead.
+    func testEveryStreamingPrefixOfAMarkerBearingCallOnlyGrows() {
+        let text = rawCall(name: "file_write", json: payload(name: "file_write", note: note))
+        let full = Inkling2Reply.split(text, markers: markers, isFinal: true)
+        XCTAssertTrue(full.recognized)
+        XCTAssertTrue(full.content.hasPrefix(Inkling2ToolDialect.canonicalOpen), "content: \(full.content)")
+
+        var sent = ""
+        for offset in markers.model.count...text.count {
+            let parts = Inkling2Reply.split(
+                String(text.prefix(offset)), markers: markers, isFinal: false
+            )
+            XCTAssertTrue(
+                parts.content.hasPrefix(sent),
+                "offset \(offset): \(parts.content.debugDescription) does not extend "
+                    + "\(sent.debugDescription)"
+            )
+            sent = parts.content
+        }
+        XCTAssertTrue(
+            full.content.hasPrefix(sent),
+            "the final answer does not extend the last streamed snapshot: "
+                + "\(full.content.debugDescription) after \(sent.debugDescription)"
+        )
+    }
+
+    /// The final render of a call that never closed its payload keeps what the
+    /// model wrote, as prose -- that is what makes withholding during the stream
+    /// safe rather than lossy.
+    func testAnUnfinishedPayloadIsShownOnceTheTurnIsFinal() {
+        let json = String(payload(name: "file_write", note: note).dropLast(2))
+        let text = markers.model + "file_write" + markers.contentInvokeToolJSON + json
+        let streamed = Inkling2Reply.split(text, markers: markers, isFinal: false)
+        XCTAssertEqual(streamed.content, "", "a still-arriving payload settles nothing")
+        let final = Inkling2Reply.split(text, markers: markers, isFinal: true)
+        XCTAssertTrue(final.content.contains("file_write"), "content: \(final.content)")
+        XCTAssertTrue(final.content.contains("\"a.txt\""), "content: \(final.content)")
+        XCTAssertFalse(final.content.contains(markers.contentInvokeToolJSON))
+    }
+
+    /// A call with the marker in its argument is removed WHOLE from a stored
+    /// turn, so the history rebuild cannot render it once as prose and once from
+    /// its own record.
+    func testRemovingAMarkerBearingCallLeavesNoHalfInTheHistory() {
+        let text = "prose " + rawCall(name: "file_write", json: payload(name: "file_write", note: note))
+            + " tail"
+        let kept = Inkling2Reply.removingCallBlocks(text, markers: markers)
+        XCTAssertTrue(kept.contains("prose"), "kept: \(kept)")
+        XCTAssertTrue(kept.contains("tail"), "kept: \(kept)")
+        XCTAssertFalse(kept.contains("file_write"), "half the call stayed as prose: \(kept)")
+        XCTAssertFalse(kept.contains("a.txt"), "half the payload stayed as prose: \(kept)")
+        XCTAssertFalse(kept.contains(markers.endMessage), "kept: \(kept)")
+    }
+
+    /// A TEXT block that quotes the closer is the model's prose, not a call:
+    /// nothing is removed from the history.
+    func testRemovingLeavesATextBlockThatQuotesTheCloser() {
+        let text = "opening " + markers.model + markers.contentText + "quoted: \(note)"
+            + markers.endMessage + markers.contentModelEndSampling
+        let kept = Inkling2Reply.removingCallBlocks(text, markers: markers)
+        XCTAssertTrue(kept.contains(note), "the model's own text was removed: \(kept)")
+    }
+
+    // MARK: - The renderer: what `render` wrote comes back
+
+    /// Text `render` produced round-trips through `splitRenderedAssistantTurn`,
+    /// even when the text quotes the scene's own closer.
+    ///
+    /// The refusal this guards is not cosmetic: a turn the reducer cannot
+    /// rebuild is re-rendered on the next turn instead of extending the pinned
+    /// prefix, so every follow-up re-prefills its predecessor's answer.
+    func testARenderedTurnWhoseTextQuotesTheCloserRoundTrips() throws {
+        let prompt = Inkling2Prompt()
+        let content = "the marker is \(markers.endMessage) in this line"
+        let rendered = try prompt.renderedAssistantTurn(
+            reasoning: "thinking", content: content, typedCalls: []
+        )
+        let parts = try XCTUnwrap(
+            prompt.splitRenderedAssistantTurn(rendered),
+            "a rendering `render` produced was refused"
+        )
+        XCTAssertEqual(parts.reasoning, "thinking")
+        XCTAssertEqual(parts.content, content)
+        XCTAssertTrue(parts.calls.isEmpty)
+        XCTAssertEqual(
+            try prompt.renderedAssistantTurn(
+                reasoning: parts.reasoning, content: parts.content, typedCalls: []
+            ),
+            rendered,
+            "the parts re-render to bytes that differ from the pin"
+        )
+    }
+
+    /// The same, for a call whose JSON argument carries the closer: the block
+    /// ends at the OBJECT's end, so the payload's own text survives the round
+    /// trip.
+    func testARenderedCallWithAMarkerInItsArgumentRoundTrips() throws {
+        let prompt = Inkling2Prompt()
+        let rendered = try prompt.renderedAssistantTurn(
+            reasoning: nil,
+            content: "",
+            calls: [(name: "file_write", arguments: ["path": "a.txt", "content": note])]
+        )
+        let parts = try XCTUnwrap(
+            prompt.splitRenderedAssistantTurn(rendered),
+            "a rendering `render` produced was refused"
+        )
+        XCTAssertEqual(parts.calls.count, 1)
+        XCTAssertEqual(parts.calls.first?.name, "file_write")
+        XCTAssertEqual(
+            try prompt.renderedAssistantTurn(
+                reasoning: parts.reasoning, content: parts.content,
+                typedCalls: parts.calls.map { (name: $0.name, arguments: $0.arguments) }
+            ),
+            rendered,
+            "the call re-renders to bytes that differ from the pin"
+        )
+    }
+
+    // MARK: - A schedule's size is bounded before it is built
+
+    /// A pass count whose visit total is merely enormous is refused BY NAME.
+    ///
+    /// `num_hidden_layers` is held to 1...1000 and `num_passes` was held only to
+    /// ">= 1 and representable", so a config with a legal floor for everything
+    /// else executed billions of visits and the memory plan allocated the
+    /// schedule for it before the checkpoint-identity gate ever ran.
+    func testAnAbsurdPassCountIsRefusedByName() {
+        let huge = Self.smallJSON.replacingOccurrences(
+            of: "\"num_passes\": 3", with: "\"num_passes\": 1000000"
+        )
+        XCTAssertNotEqual(huge, Self.smallJSON, "the fixture no longer carries num_passes")
+        XCTAssertThrowsError(try Inkling2Config.decode(jsonData: Data(huge.utf8))) { error in
+            let text = String(describing: error)
+            XCTAssertTrue(
+                text.contains("loop_config.num_passes"),
+                "the refusal must name the field that is out of range: \(text)"
+            )
+            XCTAssertTrue(
+                text.contains("\(Inkling2Config.maximumExecutedVisits)"),
+                "the refusal must name the bound: \(text)"
+            )
+        }
+    }
+
+    /// The same bound holds for a caller that MUTATED a validated config: the
+    /// schedule builder refuses before it appends anything.
+    func testTheScheduleBuilderRefusesAnUnvalidatedPassCount() throws {
+        var config = try Inkling2Config.decode(jsonData: Data(Self.smallJSON.utf8))
+        XCTAssertNoThrow(try config.makeVisitPlan())
+        config.numPasses = 640_000
+        XCTAssertThrowsError(try config.makeVisitPlan()) { error in
+            XCTAssertTrue(
+                String(describing: error).contains("loop_config.num_passes"),
+                "\(error)"
+            )
+        }
+    }
+
+    /// A config at the bound still builds its schedule, so the refusal is a cap
+    /// and not an off-by-one that rejects the published shape.
+    func testTheBoundItselfIsStillAValidSchedule() throws {
+        var config = try Inkling2Config.decode(jsonData: Data(Self.smallJSON.utf8))
+        // 12 physical layers + 6 core layers per extra pass: 12 + 6 * 164 = 996.
+        config.numPasses = 165
+        XCTAssertEqual(config.executedVisitCount, 12 + 6 * 164)
+        XCTAssertLessThanOrEqual(config.executedVisitCount, Inkling2Config.maximumExecutedVisits)
+        XCTAssertEqual(try config.makeVisitPlan().count, config.executedVisitCount)
+        config.numPasses = 166
+        XCTAssertGreaterThan(config.executedVisitCount, Inkling2Config.maximumExecutedVisits)
+        XCTAssertThrowsError(try config.makeVisitPlan())
+    }
+
+    /// The minimal legal config these cases mutate: the same shape
+    /// `Inkling2LogicTests` decodes, kept here so the bound can be exercised
+    /// without that file's fixtures.
+    static let smallJSON = """
+    {
+      "architectures": ["Inkling2LoopForConditionalGeneration"],
+      "model_type": "inkling2_loop",
+      "dtype": "bfloat16",
+      "eos_token_id": 17,
+      "image_token_id": 15,
+      "quantization_config": {"quant_method": "modelopt"},
+      "text_config": {
+        "model_type": "inkling2_loop_text",
+        "model_max_length": 4096,
+        "hidden_size": 64,
+        "num_hidden_layers": 12,
+        "vocab_size": 32,
+        "unpadded_vocab_size": 30,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "swa_head_dim": 16,
+        "swa_num_attention_heads": 4,
+        "swa_num_key_value_heads": 2,
+        "sliding_window_size": 8,
+        "d_rel": 4,
+        "rel_extent": 8,
+        "log_scaling_n_floor": 8192,
+        "log_scaling_alpha": 0.1,
+        "rms_norm_eps": 1e-06,
+        "qk_l2_clip_threshold": 22.627416997969522,
+        "rel_l2_clip_threshold": 8.0,
+        "sconv_kernel_size": 4,
+        "final_logit_softcapping": 30.0,
+        "n_layers_per_attn_res_block": 6,
+        "n_routed_experts": 2,
+        "num_experts_per_tok": 1,
+        "n_shared_experts": 0,
+        "intermediate_size": 16,
+        "mlp_gate_softcap": 4.0,
+        "mlp_up_softcap": 25.0,
+        "route_scale": 8.0,
+        "use_gate_bias": true,
+        "loop_config": {
+          "core_start": 6,
+          "core_end": 12,
+          "num_passes": 3,
+          "gate_rank": 8,
+          "is_varloop": false
+        }
+      }
+    }
+    """
+}

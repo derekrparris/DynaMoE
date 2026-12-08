@@ -30,6 +30,17 @@
 import Foundation
 
 /// Where a picture's rows land for a given cell grid.
+///
+/// A grid with a non-positive side is NOT silently repaired: it used to be
+/// clamped to 1x1 here, so a caller that asked for a picture with no cells got a
+/// one-cell layout and an encode of the wrong shape instead of a refusal. The
+/// grid is kept as given and `encode` refuses it by name ("a picture with no
+/// patches") before anything is allocated.
+///
+/// The derived counts SATURATE rather than trapping, for the same reason
+/// `Inkling2ImageGrid.languagePositions` does: this is a public value, a crafted
+/// pair must not crash the process, and a saturated count reads as "too many"
+/// to every budget below, which refuses the turn instead of admitting it.
 nonisolated public struct Inkling2VisionLayout: Sendable, Equatable {
     public let cellRows: Int
     public let cellColumns: Int
@@ -38,21 +49,42 @@ nonisolated public struct Inkling2VisionLayout: Sendable, Equatable {
     public let channels: Int
 
     public init(cellRows: Int, cellColumns: Int, spec: Inkling2VisionSpec) {
-        self.cellRows = max(1, cellRows)
-        self.cellColumns = max(1, cellColumns)
+        self.cellRows = cellRows
+        self.cellColumns = cellColumns
+        // The spec's own numbers, floored: a zero merge or patch would make
+        // `cellSize` zero and every offset below a division by it.
         self.merge = max(1, spec.adapterMergeSize)
         self.patchSize = max(1, spec.nativePatchSize)
         self.channels = 3
     }
 
+    /// A grid with a positive side on both axes: the only one `encode` can run.
+    public var isValid: Bool { cellRows > 0 && cellColumns > 0 }
+
     public var cellSize: Int { merge * patchSize }
-    public var cellCount: Int { cellRows * cellColumns }
-    public var patchRows: Int { cellRows * merge }
-    public var patchColumns: Int { cellColumns * merge }
-    public var patchCount: Int { patchRows * patchColumns }
+    public var cellCount: Int { product(cellRows, cellColumns) }
+    public var patchRows: Int { product(cellRows, merge) }
+    public var patchColumns: Int { product(cellColumns, merge) }
+    public var patchCount: Int { product(patchRows, patchColumns) }
     /// One class token per image, then every patch.
-    public var sequenceLength: Int { patchCount + 1 }
-    public var pixelCount: Int { cellCount * cellSize * cellSize * channels }
+    public var sequenceLength: Int {
+        let (value, overflow) = patchCount.addingReportingOverflow(1)
+        return overflow ? Int.max : value
+    }
+    public var pixelCount: Int {
+        product(cellCount, cellSize, cellSize, channels)
+    }
+
+    /// A product of counts, saturated instead of trapping.
+    private func product(_ factors: Int...) -> Int {
+        var total = 1
+        for factor in factors {
+            let (next, overflow) = total.multipliedReportingOverflow(by: factor)
+            if overflow { return Int.max }
+            total = next
+        }
+        return total
+    }
 
     /// The patch grid coordinate of the patch at `index` (0-based, cell-major
     /// then row-block then col-block), with the reference's 1-based numbering
@@ -294,6 +326,15 @@ nonisolated public final class Inkling2VisionForward {
     /// language token, cells in raster order, rows of 40, channel last, values
     /// in `[-1, 1]` after `(x / 255 - 0.5) / 0.5`.
     public func encode(pixelValues: [Float], layout: Inkling2VisionLayout) throws -> [[Float]] {
+        // Refused BEFORE the pixel-count check, which a 0xN grid passes for a
+        // zero-row tensor: the layout no longer clamps such a grid to 1x1, so
+        // this names the real defect ("a grid with no cells") instead of one
+        // that reads like a mismatched tensor.
+        guard layout.isValid else {
+            throw Inkling2VisionError.invalidInput(
+                "a \(layout.cellRows)x\(layout.cellColumns) cell grid has no cells"
+            )
+        }
         guard pixelValues.count == layout.pixelCount else {
             throw Inkling2VisionError.invalidInput(
                 "\(pixelValues.count) pixel values for a \(layout.cellRows)x\(layout.cellColumns) cell grid "

@@ -482,7 +482,26 @@ nonisolated public final class Inkling2RoutingTrace: @unchecked Sendable {
     /// A header line, then one `arena layer expert` line per request: readable
     /// with `grep`, and small enough (one line per routed expert) that a whole
     /// walk's routing is a few megabytes.
+    ///
+    /// The header's arrays are indexed by the CAPACITY list, so they have to
+    /// describe the same arenas: a shorter `slotBytes` or `counters` used to be
+    /// an out-of-bounds index, i.e. a trap on the diagnostic path of a run whose
+    /// whole purpose was to explain a routing decision. Disagreement is refused
+    /// by name here (the writer is where a malformed header is caught, not the
+    /// reader that would otherwise replay half of it), while `scratchSlots` and
+    /// `admission` are allowed to be absent: an older caller recorded neither,
+    /// and the zeros they print are the pre-policy defaults.
     public func write(to url: URL, header: Header) throws {
+        let arenas = header.capacities.count
+        for (label, count) in [
+            ("slotBytes", header.slotBytes.count), ("counters", header.counters.count)
+        ] where count != arenas {
+            throw Inkling2ForwardError.unsupported(
+                "the routing trace's header describes \(arenas) arena(s) and \(count) "
+                    + "\(label) entr\(count == 1 ? "y" : "ies"), so its counters cannot be "
+                    + "written against the arenas that ran"
+            )
+        }
         var text = "# inkling2 routing trace\n"
         for index in header.capacities.indices {
             text += "arena \(index) capacity \(header.capacities[index])"
@@ -1395,7 +1414,15 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         return (buffer, geometry.slotAddress, slot)
     }
 
-    /// Gives the arena a device buffer of `capacity * geometry.slotBytes`.
+    /// Gives the arena a device buffer of `slotCount * geometry.slotBytes`.
+    ///
+    /// `slotCount` is `capacity + scratchSlots`, not `capacity`: a scratch slot
+    /// is a real slot in the same buffer (a bypassed miss's landing place), so a
+    /// buffer sized from the capacity alone is short by every scratch slot the
+    /// policy asked for. The shipped caller already sizes it that way
+    /// (`(capacity + scratch) * geometry.slotBytes`); this note is here because
+    /// the doc said `capacity` and a reader sizing a buffer from it would be
+    /// writing past the end.
     public func attachSlotBuffer(_ buffer: MTLBuffer) {
         lock.lock()
         defer { lock.unlock() }

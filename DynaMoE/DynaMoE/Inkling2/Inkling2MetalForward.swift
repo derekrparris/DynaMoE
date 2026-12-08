@@ -316,6 +316,30 @@ nonisolated public final class Inkling2DeviceWeights {
         return header
     }
 
+    /// The per-expert NVFP4 amax table, checked against the bank's OWN expert
+    /// count before anything indexes it.
+    ///
+    /// `expertBank` reads `amax[expert]` with `expert` bounded by the bank's
+    /// `shape[0]` -- a count from the WEIGHT tensor -- and until this check the
+    /// table's own length was never consulted, so a checkpoint that published
+    /// fewer amax values than experts indexed past the end of the array: a
+    /// Swift trap, which is the one failure this file answers by name
+    /// everywhere else. Both resolutions go through here (the cached header and
+    /// the per-call arm), so the two cannot disagree about which tables are
+    /// usable.
+    private func amaxTable(
+        _ role: Inkling2TensorRole, layer: Int, experts: Int
+    ) throws -> [Float] {
+        let values = try hostMatrix(role, layer: layer)
+        guard values.count >= experts else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "\(role.rawValue) layer \(layer) publishes \(values.count) amax value(s) "
+                    + "for \(experts) expert(s)"
+            )
+        }
+        return values
+    }
+
     /// One `(role, layer)` bank derived from the catalog.
     private func resolveBankHeader(
         _ role: Inkling2TensorRole, layer: Int
@@ -355,7 +379,7 @@ nonisolated public final class Inkling2DeviceWeights {
             let amaxRole: Inkling2TensorRole = role == .expertW13 ? .expertW13Amax : .expertW2Amax
             let denominatorRole: Inkling2TensorRole =
                 role == .expertW13 ? .expertW13OuterScaleDenominator : .expertW2OuterScaleDenominator
-            amax = try hostMatrix(amaxRole, layer: layer)
+            amax = try amaxTable(amaxRole, layer: layer, experts: bank.shape[0])
             denominator = try hostMatrix(denominatorRole, layer: layer)[0]
         }
         return Inkling2BankHeader(
@@ -427,7 +451,7 @@ nonisolated public final class Inkling2DeviceWeights {
             let amaxRole: Inkling2TensorRole = role == .expertW13 ? .expertW13Amax : .expertW2Amax
             let denominatorRole: Inkling2TensorRole =
                 role == .expertW13 ? .expertW13OuterScaleDenominator : .expertW2OuterScaleDenominator
-            amax = try hostMatrix(amaxRole, layer: layer)[expert]
+            amax = try amaxTable(amaxRole, layer: layer, experts: bank.shape[0])[expert]
             denominator = try hostMatrix(denominatorRole, layer: layer)[0]
         }
         let expertByteOffset = UInt64(expert) * UInt64(rows) * UInt64(columns) * UInt64(width)
@@ -2335,7 +2359,19 @@ nonisolated public final class Inkling2MetalForward {
                 "a batched projection is one to eight positions, got \(positions)"
             )
         }
-        let form = gemvFormOverride
+        // The override is a MEASUREMENT seam, not a licence to dispatch a shape
+        // the kernel was not written for: `bf16_gemv_rows8` reads and writes
+        // exactly eight position rows, so forcing it over a shorter block would
+        // compute the one position and write seven rows of whatever the output
+        // held -- a plausible wrong answer, which is the kind a build cannot
+        // see. A block that is not a whole number of eights therefore degrades
+        // to the rule's own answer, and the guard above makes eight the only
+        // count that is ever one. The zero case is folded in because `% 8` alone
+        // calls it a block: the kernel would still read eight rows for it.
+        let forced = gemvFormOverride.flatMap { form in
+            form == .blockEight && (positions < 8 || positions % 8 != 0) ? nil : form
+        }
+        let form = forced
             ?? Inkling2MetalForward.gemvForm(rows: rows, columns: columns, positions: positions)
         Inkling2MetalForward.encodeProjection(
             encoder, pipeline: try pipeline(form.kernelName),
@@ -6800,6 +6836,16 @@ nonisolated public final class Inkling2MetalForward {
         for step in steps {
             switch step.kind {
             case .snapshot:
+                // Settled first, the way `.restart` and every visit do it: this
+                // is the only blit in the schedule that could leave the previous
+                // visit's four history pushes queued BEHIND it, and their row
+                // counters (`noteDevicePush`) are host state that advances at
+                // flush time. `noteSnapshot` is the step that calls the loop's
+                // state fixed, so a push still unsettled here is a mirror whose
+                // counters describe rows the snapshot claims are already in
+                // place -- and the next reader of that mirror is a convolution
+                // that cannot tell a late row from a wrong one.
+                try flushPending()
                 try withBlit { blit in
                     blit.copy(
                         from: hidden, sourceOffset: 0,

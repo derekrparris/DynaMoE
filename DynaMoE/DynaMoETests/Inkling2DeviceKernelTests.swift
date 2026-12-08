@@ -167,53 +167,74 @@ final class Inkling2DeviceKernelTests: XCTestCase {
 
     // MARK: Norms
 
-    /// A weighted RMS norm at a width that is not a multiple of the threadgroup
-    /// size, so the strided loops' tails run.
+    /// A weighted RMS norm at a width that is NOT a multiple of the threadgroup
+    /// size, so the strided loops' tails run -- and at the published 2,304 as a
+    /// second arm.
+    ///
+    /// The shape is the whole point and this case used to get it wrong: 2,304 is
+    /// 18 x 128, so at the published width every lane runs exactly eighteen
+    /// iterations and the `i < dim` guard never ends a loop, which is the one
+    /// shape a dropped guard or an off-by-one stride passes. 2,311 leaves seven
+    /// lanes a nineteenth iteration and 121 lanes one fewer.
     func testTheWeightedNormMatchesTheHostRule() throws {
         let (device, _, _) = try environment()
-        let width = 2304, rows = 2
-        let input = values(rows * width)
-        let gain = values(width, seed: 5)
-        let inputBuffer = try buffer(device, input)
-        // The gain is BF16 in the checkpoint, and the kernel reads it as stored
-        // bytes at a constant offset (a tensor offset is not buffer-aligned), so
-        // the fixture stages the BF16 encoding behind a leading pad and the host
-        // rule multiplies by the same rounded values.
-        let gainPad = 2
-        var gainBytes = [UInt16](repeating: 0, count: gainPad)
-        for value in gain {
-            let bits = value.bitPattern
-            // Round to nearest even, the same rounding the checkpoint's store did.
-            let rounding = UInt32(0x7FFF) + ((bits >> 16) & 1)
-            gainBytes.append(UInt16(truncatingIfNeeded: (bits + rounding) >> 16))
-        }
-        let gainBuffer = try XCTUnwrap(device.makeBuffer(
-            bytes: gainBytes, length: gainBytes.count * MemoryLayout<UInt16>.stride, options: .storageModeShared
-        ))
-        let gainOffsetBuffer = try buffer(device, [UInt64(gainPad) * UInt64(MemoryLayout<UInt16>.stride)])
-        let roundedGain = gainBytes.dropFirst(gainPad).map { Float(bitPattern: UInt32($0) << 16) }
-        let outputBuffer = try buffer(device, [Float](repeating: 0, count: rows * width))
-        let dimBuffer = try buffer(device, [UInt32(width)])
-        let epsBuffer = try buffer(device, [Float(1e-6)])
-        try run("inkling_rmsnorm_f32", threads: (rows, 1, 1), threadgroup: (128, 1, 1),
-                threadgroupMemory: 32 * MemoryLayout<Float>.stride, byThreadgroup: true) { encoder in
-            encoder.setBuffer(inputBuffer, offset: 0, index: 0)
-            encoder.setBuffer(gainBuffer, offset: 0, index: 1)
-            encoder.setBuffer(outputBuffer, offset: 0, index: 2)
-            encoder.setBuffer(dimBuffer, offset: 0, index: 3)
-            encoder.setBuffer(epsBuffer, offset: 0, index: 4)
-            encoder.setBuffer(gainOffsetBuffer, offset: 0, index: 5)
-        }
-        let actual = read(outputBuffer, rows * width)
-        for row in 0..<rows {
-            let expected = Inkling2Math.rmsNorm(
-                Array(input[(row * width)..<((row + 1) * width)]), gain: roundedGain, eps: 1e-6
+
+        func check(width: Int, rows: Int, seed: Int) throws {
+            let input = values(rows * width, seed: seed)
+            let gain = values(width, seed: seed + 4)
+            let inputBuffer = try buffer(device, input)
+            // The gain is BF16 in the checkpoint, and the kernel reads it as stored
+            // bytes at a constant offset (a tensor offset is not buffer-aligned), so
+            // the fixture stages the BF16 encoding behind a leading pad and the host
+            // rule multiplies by the same rounded values.
+            let gainPad = 2
+            var gainBytes = [UInt16](repeating: 0, count: gainPad)
+            for value in gain {
+                let bits = value.bitPattern
+                // Round to nearest even, the same rounding the checkpoint's store did.
+                let rounding = UInt32(0x7FFF) + ((bits >> 16) & 1)
+                gainBytes.append(UInt16(truncatingIfNeeded: (bits + rounding) >> 16))
+            }
+            let gainBuffer = try XCTUnwrap(device.makeBuffer(
+                bytes: gainBytes, length: gainBytes.count * MemoryLayout<UInt16>.stride, options: .storageModeShared
+            ))
+            let gainOffsetBuffer = try buffer(
+                device, [UInt64(gainPad) * UInt64(MemoryLayout<UInt16>.stride)]
             )
-            for index in 0..<width {
-                XCTAssertEqual(actual[row * width + index], expected[index], accuracy: 1e-5,
-                               "row \(row) element \(index)")
+            let roundedGain = gainBytes.dropFirst(gainPad).map { Float(bitPattern: UInt32($0) << 16) }
+            let outputBuffer = try buffer(device, [Float](repeating: 0, count: rows * width))
+            let dimBuffer = try buffer(device, [UInt32(width)])
+            let epsBuffer = try buffer(device, [Float(1e-6)])
+            try run("inkling_rmsnorm_f32", threads: (rows, 1, 1), threadgroup: (128, 1, 1),
+                    threadgroupMemory: 32 * MemoryLayout<Float>.stride, byThreadgroup: true) { encoder in
+                encoder.setBuffer(inputBuffer, offset: 0, index: 0)
+                encoder.setBuffer(gainBuffer, offset: 0, index: 1)
+                encoder.setBuffer(outputBuffer, offset: 0, index: 2)
+                encoder.setBuffer(dimBuffer, offset: 0, index: 3)
+                encoder.setBuffer(epsBuffer, offset: 0, index: 4)
+                encoder.setBuffer(gainOffsetBuffer, offset: 0, index: 5)
+            }
+            let actual = read(outputBuffer, rows * width)
+            for row in 0..<rows {
+                let expected = Inkling2Math.rmsNorm(
+                    Array(input[(row * width)..<((row + 1) * width)]), gain: roundedGain, eps: 1e-6
+                )
+                for index in 0..<width {
+                    XCTAssertEqual(actual[row * width + index], expected[index], accuracy: 1e-5,
+                                   "width \(width) row \(row) element \(index)")
+                }
             }
         }
+
+        // The arms are their own names: a width that divides the threadgroup is
+        // the published shape and proves nothing about the tail, so each arm
+        // asserts which one it is before it runs.
+        XCTAssertEqual(2_304 % 128, 0, "the published width divides 128 exactly -- that is why it is the second arm")
+        XCTAssertNotEqual(2_311 % 128, 0, "the tail arm must NOT divide the threadgroup evenly")
+        // The tail arm first: it is the one the case is named for.
+        try check(width: 2_311, rows: 3, seed: 1)
+        // Then the published width, which is what a turn actually runs.
+        try check(width: 2_304, rows: 2, seed: 7)
     }
 
     /// The unweighted form, which the block read applies to every stack row.
@@ -249,13 +270,21 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     // MARK: Elementwise
 
     /// The softcapped SwiGLU. The softcaps are what make it Inkling's rather
-    /// than a plain SwiGLU, so the fixture's values are large enough for both
-    /// caps to bind (`tanh` saturates past ~4) and the case also checks a value
-    /// where neither does.
+    /// than a plain SwiGLU, so each cap has to BIND in the fixture or the case
+    /// passes on a straight-through path.
+    ///
+    /// The gate half used to be the troubles: it was unscaled (`values()` reaches
+    /// 2.81), so with a 4-wide gate softcap no element ever reached the cap, and
+    /// the only cap check in the case was on the UP half. It is scaled here so
+    /// some elements pass the cap and some stay inside it, and the tail of the
+    /// case checks that the capped answer is what the device produced rather
+    /// than the uncapped rule.
     func testTheSoftcappedSwiGLUMatchesTheHostRule() throws {
         let (device, _, _) = try environment()
         let intermediate = 33
-        var gateUp = values(intermediate, seed: 3)
+        // x6 leaves the gate half in [-16.875, 16.875]: elements past the 4-wide
+        // cap, elements at 0.375 that never reach it.
+        var gateUp = values(intermediate, seed: 3).map { $0 * 6 }
         gateUp += values(intermediate, seed: 4).map { $0 * 12 }
         let gateUpBuffer = try buffer(device, gateUp)
         let outputBuffer = try buffer(device, [Float](repeating: 0, count: intermediate))
@@ -280,52 +309,139 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             XCTAssertEqual(actual[index], expected, accuracy: 1e-4, "element \(index)")
         }
         // Both caps actually bound something in this fixture, so the case is
-        // not passing on a straight-through path.
-        XCTAssertGreaterThan(abs(gateUp[intermediate...].max() ?? 0), 25)
+        // not passing on a straight-through path...
+        //
+        // The gate element has to be the LARGEST POSITIVE one, not the largest
+        // magnitude: silu saturates at zero for a negative gate whatever the cap
+        // does (sigmoid(-16.875) is 5.8e-8), so the two rules agree to 1e-5 there
+        // and an `abs`-based pick proves nothing. At a positive gate past the cap
+        // the capped and straight-through answers differ by 4x.
+        let widestGate = (0..<intermediate).max { gateUp[$0] < gateUp[$1] } ?? 0
+        XCTAssertGreaterThan(
+            gateUp[widestGate], 4, "the 4-wide gate cap must bind somewhere"
+        )
+        XCTAssertGreaterThan(abs(gateUp[intermediate...].max() ?? 0), 25,
+                             "the 25-wide up cap must bind somewhere")
+        // ...and at that element the CAP is what the assertion above saw: a
+        // kernel that skipped the gate softcap answers the uncapped rule, which
+        // is a different number (`tanh(gate / 4) * 4` is 4-saturated where the
+        // gate itself is 16x that).
+        let uncapped = Inkling2Math.softcappedSwiGLU(
+            gate: gateUp[widestGate], up: gateUp[intermediate + widestGate],
+            gateSoftcap: 1e6, upSoftcap: 25
+        )
+        XCTAssertNotEqual(
+            actual[widestGate], uncapped, accuracy: 1e-3,
+            "element \(widestGate) must be the CAPPED gate, not the straight-through one"
+        )
     }
 
-    /// The static short convolution at a kernel shorter than its history, so
-    /// both the `age == 0` branch and a saturated history run.
+    /// The static short convolution at BOTH ends of the kernel/history relation.
+    ///
+    /// A kernel shorter than the history leaves the oldest retained rows outside
+    /// its reach (a walk that indexed the history from its oldest row would read
+    /// them), and a history shorter than the kernel leaves its oldest taps with
+    /// no row at all -- the `else` that keeps `source` at zero, which is the
+    /// host rule's own `back < history.count` arm. The fixture this case used to
+    /// carry, `tap = 4` over `history = 3` rows, took NEITHER: every tap had a
+    /// row, so the zero arm was never executed and the doc claimed a relation
+    /// the numbers did not have.
     func testTheShortConvolutionMatchesTheHostRule() throws {
         let (device, _, _) = try environment()
-        let channels = 7, tapCount = 4, historyRows = 3
-        let current = values(channels, seed: 6)
-        let history = values(historyRows * channels, seed: 7)
-        let taps = values(channels * tapCount, seed: 8)
-        let currentBuffer = try buffer(device, current)
-        let historyBuffer = try buffer(device, history)
-        let tapsBuffer = try buffer(device, taps)
-        let outputBuffer = try buffer(device, [Float](repeating: 0, count: channels))
-        let channelsBuffer = try buffer(device, [UInt32(channels)])
-        let tapsCountBuffer = try buffer(device, [UInt32(tapCount)])
-        let historyRowsBuffer = try buffer(device, [UInt32(historyRows)])
-        // Zero depth is the LINEAR form: the buffer holds `historyRows`
-        // consecutive rows from row 0, which is what the staged copy is.
-        let historyBaseBuffer = try buffer(device, [UInt32(0)])
-        let historyDepthBuffer = try buffer(device, [UInt32(0)])
-        try run("inkling_short_conv_f32", threads: (channels, 1, 1), threadgroup: (32, 1, 1)) { encoder in
-            encoder.setBuffer(currentBuffer, offset: 0, index: 0)
-            encoder.setBuffer(historyBuffer, offset: 0, index: 1)
-            encoder.setBuffer(tapsBuffer, offset: 0, index: 2)
-            encoder.setBuffer(outputBuffer, offset: 0, index: 3)
-            encoder.setBuffer(channelsBuffer, offset: 0, index: 4)
-            encoder.setBuffer(tapsCountBuffer, offset: 0, index: 5)
-            encoder.setBuffer(historyRowsBuffer, offset: 0, index: 6)
-            encoder.setBuffer(historyBaseBuffer, offset: 0, index: 7)
-            encoder.setBuffer(historyDepthBuffer, offset: 0, index: 8)
+
+        func check(tapCount: Int, historyRows: Int, seed: Int) throws {
+            let channels = 7
+            let current = values(channels, seed: seed)
+            let history = values(historyRows * channels, seed: seed + 1)
+            let taps = values(channels * tapCount, seed: seed + 2)
+            let currentBuffer = try buffer(device, current)
+            let historyBuffer = try buffer(device, history)
+            let tapsBuffer = try buffer(device, taps)
+            let outputBuffer = try buffer(device, [Float](repeating: 0, count: channels))
+            let channelsBuffer = try buffer(device, [UInt32(channels)])
+            let tapsCountBuffer = try buffer(device, [UInt32(tapCount)])
+            let historyRowsBuffer = try buffer(device, [UInt32(historyRows)])
+            // Zero depth is the LINEAR form: the buffer holds `historyRows`
+            // consecutive rows from row 0, which is what the staged copy is.
+            let historyBaseBuffer = try buffer(device, [UInt32(0)])
+            let historyDepthBuffer = try buffer(device, [UInt32(0)])
+            try run("inkling_short_conv_f32", threads: (channels, 1, 1), threadgroup: (32, 1, 1)) { encoder in
+                encoder.setBuffer(currentBuffer, offset: 0, index: 0)
+                encoder.setBuffer(historyBuffer, offset: 0, index: 1)
+                encoder.setBuffer(tapsBuffer, offset: 0, index: 2)
+                encoder.setBuffer(outputBuffer, offset: 0, index: 3)
+                encoder.setBuffer(channelsBuffer, offset: 0, index: 4)
+                encoder.setBuffer(tapsCountBuffer, offset: 0, index: 5)
+                encoder.setBuffer(historyRowsBuffer, offset: 0, index: 6)
+                encoder.setBuffer(historyBaseBuffer, offset: 0, index: 7)
+                encoder.setBuffer(historyDepthBuffer, offset: 0, index: 8)
+            }
+            let actual = read(outputBuffer, channels)
+            // The taps whose age has no row, i.e. the ones that must contribute
+            // the host rule's `back < history.count` zero.
+            let zeroTaps = max(0, tapCount - 1 - historyRows)
+            // The host primitive takes BACKWARD-DISTANCE taps; the kernel reads the
+            // stored conv1d order, so the host call reverses -- the same reversal
+            // the forward does at its call site.
+            for channel in 0..<channels {
+                let channelHistory = (0..<historyRows).map { history[$0 * channels + channel] }
+                let channelTaps = (0..<tapCount).map { taps[channel * tapCount + tapCount - 1 - $0] }
+                let expected = Inkling2Math.staticShortConvolution(
+                    current: current[channel], history: channelHistory, weights: channelTaps
+                )
+                XCTAssertEqual(
+                    actual[channel], expected, accuracy: 1e-6,
+                    "\(tapCount) taps over \(historyRows) row(s), channel \(channel)"
+                )
+                // Which arm this is has to be a fact about the fixture, not a
+                // sentence in the doc, so each claim is checked against the host
+                // rule itself rather than against the shape that produced it.
+                if zeroTaps > 0 {
+                    // A kernel that CLAMPED an out-of-history tap to the oldest
+                    // retained row instead of zeroing it answers this, and it is a
+                    // different number (both the tap weight and the row are
+                    // non-zero), so the arm above cannot be passing on a fixture
+                    // where the two rules coincide.
+                    var clampedHistory = channelHistory
+                    while clampedHistory.count < tapCount - 1 {
+                        clampedHistory.insert(channelHistory[0], at: 0)
+                    }
+                    let clamped = Inkling2Math.staticShortConvolution(
+                        current: current[channel], history: clampedHistory, weights: channelTaps
+                    )
+                    XCTAssertNotEqual(
+                        expected, clamped, accuracy: 1e-6,
+                        "\(tapCount) taps over \(historyRows) row(s), channel \(channel): a "
+                            + "truncated history has to be worth a different answer"
+                    )
+                } else {
+                    // No tap is out of history, so the rows past the taps' REACH
+                    // must be unread: replacing them cannot move the answer, and a
+                    // kernel that walked the buffer from its oldest row would read
+                    // them.
+                    var masked = channelHistory
+                    let reach = tapCount - 1
+                    for index in 0..<(historyRows - reach) {
+                        masked[index] += 100
+                    }
+                    let maskedAnswer = Inkling2Math.staticShortConvolution(
+                        current: current[channel], history: masked, weights: channelTaps
+                    )
+                    XCTAssertEqual(
+                        expected, maskedAnswer, accuracy: 0,
+                        "\(tapCount) taps over \(historyRows) row(s), channel \(channel): the "
+                            + "rows past the reach must not be read"
+                    )
+                }
+            }
         }
-        let actual = read(outputBuffer, channels)
-        // The host primitive takes BACKWARD-DISTANCE taps; the kernel reads the
-        // stored conv1d order, so the host call reverses -- the same reversal
-        // the forward does at its call site.
-        for channel in 0..<channels {
-            let channelHistory = (0..<historyRows).map { history[$0 * channels + channel] }
-            let channelTaps = (0..<tapCount).map { taps[channel * tapCount + tapCount - 1 - $0] }
-            let expected = Inkling2Math.staticShortConvolution(
-                current: current[channel], history: channelHistory, weights: channelTaps
-            )
-            XCTAssertEqual(actual[channel], expected, accuracy: 1e-6, "channel \(channel)")
-        }
+
+        // A kernel SHORTER than the history: two taps reach into five rows, so
+        // three retained rows are never read.
+        try check(tapCount: 3, historyRows: 5, seed: 6)
+        // And a history SHORTER than the kernel: the two oldest taps have no row,
+        // so their contribution is the zero the host rule also produces.
+        try check(tapCount: 4, historyRows: 2, seed: 11)
     }
 
     /// The DYNAMIC short convolution, which only full-attention layers run.
@@ -337,50 +453,103 @@ final class Inkling2DeviceKernelTests: XCTestCase {
     /// `[head][lag]`. A channel-major read transposes the static taps and a
     /// current-first pairing reverses both sets, so this fixture's per-channel
     /// and per-tap values are distinct.
+    ///
+    /// It carries the same two arms as the static case and for the same reason:
+    /// a kernel SHORTER than the history (the retained rows past its reach must
+    /// be unread) and a history SHORTER than the kernel (the out-of-history lags
+    /// contribute zero, which is the host rule's own `back < history.count`
+    /// arm). The fixture it used to carry, four lags over three rows, had a row
+    /// for every lag and so never took the zero arm.
     func testTheDynamicShortConvolutionMatchesTheHostRule() throws {
         let (device, _, _) = try environment()
-        let headDim = 3, heads = 2, channels = headDim * heads
-        let tapCount = 4, historyRows = 3
-        let current = values(channels, seed: 31)
-        let history = values(historyRows * channels, seed: 32)
-        let staticTaps = values(tapCount * channels, seed: 33)
-        let dynamicTaps = values(heads * tapCount, seed: 34)
-        let currentBuffer = try buffer(device, current)
-        let historyBuffer = try buffer(device, history)
-        let staticBuffer = try buffer(device, staticTaps)
-        let dynamicBuffer = try buffer(device, dynamicTaps)
-        let outputBuffer = try buffer(device, [Float](repeating: 0, count: channels))
-        let channelsBuffer = try buffer(device, [UInt32(channels)])
-        let tapsCountBuffer = try buffer(device, [UInt32(tapCount)])
-        let historyRowsBuffer = try buffer(device, [UInt32(historyRows)])
-        let headDimBuffer = try buffer(device, [UInt32(headDim)])
-        let historyBaseBuffer = try buffer(device, [UInt32(0)])
-        let historyDepthBuffer = try buffer(device, [UInt32(0)])
-        try run("inkling_dynamic_conv_f32", threads: (channels, 1, 1), threadgroup: (32, 1, 1)) { encoder in
-            encoder.setBuffer(currentBuffer, offset: 0, index: 0)
-            encoder.setBuffer(historyBuffer, offset: 0, index: 1)
-            encoder.setBuffer(staticBuffer, offset: 0, index: 2)
-            encoder.setBuffer(dynamicBuffer, offset: 0, index: 3)
-            encoder.setBuffer(outputBuffer, offset: 0, index: 4)
-            encoder.setBuffer(channelsBuffer, offset: 0, index: 5)
-            encoder.setBuffer(tapsCountBuffer, offset: 0, index: 6)
-            encoder.setBuffer(historyRowsBuffer, offset: 0, index: 7)
-            encoder.setBuffer(headDimBuffer, offset: 0, index: 8)
-            encoder.setBuffer(historyBaseBuffer, offset: 0, index: 9)
-            encoder.setBuffer(historyDepthBuffer, offset: 0, index: 10)
+
+        func check(tapCount: Int, historyRows: Int, seed: Int) throws {
+            let headDim = 3, heads = 2, channels = headDim * heads
+            let current = values(channels, seed: seed)
+            let history = values(historyRows * channels, seed: seed + 1)
+            let staticTaps = values(tapCount * channels, seed: seed + 2)
+            let dynamicTaps = values(heads * tapCount, seed: seed + 3)
+            let currentBuffer = try buffer(device, current)
+            let historyBuffer = try buffer(device, history)
+            let staticBuffer = try buffer(device, staticTaps)
+            let dynamicBuffer = try buffer(device, dynamicTaps)
+            let outputBuffer = try buffer(device, [Float](repeating: 0, count: channels))
+            let channelsBuffer = try buffer(device, [UInt32(channels)])
+            let tapsCountBuffer = try buffer(device, [UInt32(tapCount)])
+            let historyRowsBuffer = try buffer(device, [UInt32(historyRows)])
+            let headDimBuffer = try buffer(device, [UInt32(headDim)])
+            let historyBaseBuffer = try buffer(device, [UInt32(0)])
+            let historyDepthBuffer = try buffer(device, [UInt32(0)])
+            try run("inkling_dynamic_conv_f32", threads: (channels, 1, 1), threadgroup: (32, 1, 1)) { encoder in
+                encoder.setBuffer(currentBuffer, offset: 0, index: 0)
+                encoder.setBuffer(historyBuffer, offset: 0, index: 1)
+                encoder.setBuffer(staticBuffer, offset: 0, index: 2)
+                encoder.setBuffer(dynamicBuffer, offset: 0, index: 3)
+                encoder.setBuffer(outputBuffer, offset: 0, index: 4)
+                encoder.setBuffer(channelsBuffer, offset: 0, index: 5)
+                encoder.setBuffer(tapsCountBuffer, offset: 0, index: 6)
+                encoder.setBuffer(historyRowsBuffer, offset: 0, index: 7)
+                encoder.setBuffer(headDimBuffer, offset: 0, index: 8)
+                encoder.setBuffer(historyBaseBuffer, offset: 0, index: 9)
+                encoder.setBuffer(historyDepthBuffer, offset: 0, index: 10)
+            }
+            let actual = read(outputBuffer, channels)
+            let zeroTaps = max(0, tapCount - 1 - historyRows)
+            for channel in 0..<channels {
+                let head = channel / headDim
+                let channelHistory = (0..<historyRows).map { history[$0 * channels + channel] }
+                let staticWeights = (0..<tapCount).map { staticTaps[$0 * channels + channel] }
+                let dynamicWeights = (0..<tapCount).map { dynamicTaps[head * tapCount + $0] }
+                let expected = Inkling2Math.dynamicShortConvolution(
+                    current: current[channel],
+                    history: channelHistory,
+                    staticWeights: staticWeights,
+                    dynamicWeights: dynamicWeights
+                )
+                XCTAssertEqual(
+                    actual[channel], expected, accuracy: 1e-6,
+                    "\(tapCount) lags over \(historyRows) row(s), channel \(channel)"
+                )
+                // The two arms are separated by the host rule, not by the doc:
+                // with the lags outrunning the rows a clamped read is a different
+                // number, and with a history long enough the rows past the reach
+                // cannot be read at all.
+                if zeroTaps > 0 {
+                    var clampedHistory = channelHistory
+                    while clampedHistory.count < tapCount - 1 {
+                        clampedHistory.insert(channelHistory[0], at: 0)
+                    }
+                    let clamped = Inkling2Math.dynamicShortConvolution(
+                        current: current[channel], history: clampedHistory,
+                        staticWeights: staticWeights, dynamicWeights: dynamicWeights
+                    )
+                    XCTAssertNotEqual(
+                        expected, clamped, accuracy: 1e-6,
+                        "\(tapCount) lags over \(historyRows) row(s), channel \(channel): a "
+                            + "truncated history has to be worth a different answer"
+                    )
+                } else {
+                    var masked = channelHistory
+                    for index in 0..<(historyRows - (tapCount - 1)) {
+                        masked[index] += 100
+                    }
+                    let maskedAnswer = Inkling2Math.dynamicShortConvolution(
+                        current: current[channel], history: masked,
+                        staticWeights: staticWeights, dynamicWeights: dynamicWeights
+                    )
+                    XCTAssertEqual(
+                        expected, maskedAnswer, accuracy: 0,
+                        "\(tapCount) lags over \(historyRows) row(s), channel \(channel): the "
+                            + "rows past the reach must not be read"
+                    )
+                }
+            }
         }
-        let actual = read(outputBuffer, channels)
-        for channel in 0..<channels {
-            let head = channel / headDim
-            let channelHistory = (0..<historyRows).map { history[$0 * channels + channel] }
-            let expected = Inkling2Math.dynamicShortConvolution(
-                current: current[channel],
-                history: channelHistory,
-                staticWeights: (0..<tapCount).map { staticTaps[$0 * channels + channel] },
-                dynamicWeights: (0..<tapCount).map { dynamicTaps[head * tapCount + $0] }
-            )
-            XCTAssertEqual(actual[channel], expected, accuracy: 1e-6, "channel \(channel)")
-        }
+
+        // Lags shorter than the history: three retained rows are past the reach.
+        try check(tapCount: 3, historyRows: 5, seed: 31)
+        // And a history shorter than the lags, so the zero arm runs.
+        try check(tapCount: 4, historyRows: 2, seed: 41)
     }
 
     /// Both short convolutions read a ROTATED history as the host's push does.
@@ -593,10 +762,27 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         for index in 0..<(heads * headDim) {
             XCTAssertEqual(actual[index], expected[index], accuracy: 2e-5, "element \(index)")
         }
-        // The fixture really does exercise both branches: some rows inside the
-        // extent and some zeroed outside it.
-        XCTAssertGreaterThan(position, windowStart + 0)
-        XCTAssertLessThan(position - (windowStart + Int(keyRows) - 1), 0)
+        // The fixture really does exercise both of the bias's bounds -- and it
+        // is `extent`, not `windowStart`, that decides the first one. The two
+        // assertions here used to read `position > windowStart + 0` and
+        // `position - (windowStart + keyRows - 1) < 0`, which are arithmetic on
+        // the fixture's own literals: they could not fail, and neither of them
+        // mentioned `extent`, so the upper bound the doc claims to cover was
+        // never checked at all. These are computed from the row distances.
+        let distances = (0..<keyRows).map { position - (windowStart + $0) }
+        XCTAssertEqual(distances.count, keyRows)
+        XCTAssertGreaterThanOrEqual(
+            distances.first ?? -1, extent,
+            "the newest row must sit at or past the extent, where the bias is zeroed"
+        )
+        XCTAssertTrue(
+            distances.contains { $0 >= 0 && $0 < extent },
+            "some row must sit inside the extent, or the bias term is never read"
+        )
+        XCTAssertLessThan(
+            distances.last ?? 1, 0,
+            "the oldest row must be past the window's zero, where the bias is dropped"
+        )
     }
 
     // MARK: What a long visit's attention costs, and what splitting its rows buys
@@ -1321,6 +1507,26 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             )
             for (index, arm) in arms.enumerated() {
                 let delta = index == 0 ? 0 : disagreement(arms[0].output(), arm.output())
+                // The parity is the gate, not a column: the grouped kernel is the
+                // per-head kernel's own fold, so an arm that read a neighbour's
+                // KV head would post a rate here and pass. This is the assertion
+                // the doc comment has claimed since the case was written and the
+                // code never made.
+                //
+                // The bar is the split form's own, and it depends on what the arm
+                // changed. At the plan's split count an arm is the SAME fold --
+                // the grouped form only changes which threadgroup does it -- so it
+                // must be the answer bit for bit, which is what
+                // `testTheGroupedAttentionMatchesThePerHeadKernel` asserts at this
+                // very geometry (|diff| == 0 at 1,024 rows over 16 splits). A
+                // WIDENED arm re-associates the softmax across a different split
+                // count, and every split-count comparison in this file holds those
+                // to 1e-5 relative.
+                let bar: Float = arm.splits == plan.splits ? 0 : 1e-5
+                XCTAssertLessThanOrEqual(
+                    delta, bar,
+                    "\(arm.label) is not the per-head answer (|diff| \(delta) relative, bar \(bar))"
+                )
                 // What the grouping asks the machine to read: the resident rows
                 // once for a grouped arm, once per query head otherwise.
                 let traffic = bytes * (arm.grouped ? 1 : Double(groups))
@@ -4595,7 +4801,6 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let seed = values(width, seed: 9)
         source.contents().bindMemory(to: Float.self, capacity: width)
             .update(from: seed, count: width)
-        XCTAssertEqual(source.length, width * 4)
 
         func encodeAccumulate(
             _ encoder: MTLComputeCommandEncoder, into destination: MTLBuffer, from input: MTLBuffer
@@ -4674,6 +4879,18 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             let produced = read(output, width)
             for index in 0..<width {
                 XCTAssertEqual(produced[index], seed[index], "\(arm.rawValue) reordered the dispatches")
+            }
+            // And the FRONT dispatch's own row, which is the same claim one step
+            // earlier: an arm whose first dispatch wrote nothing (or wrote
+            // elsewhere) would time an idle GPU and still fold into a plausible
+            // wall. `XCTAssertEqual(source.length, width * 4)` used to stand
+            // here, which only restated the length the buffer was made with.
+            let frontRow = read(front, width)
+            for index in 0..<width {
+                XCTAssertEqual(
+                    frontRow[index], seed[index],
+                    "\(arm.rawValue) did not write the front row the append carries"
+                )
             }
             return Double(DispatchTime.now().uptimeNanoseconds - began) / 1_000_000
         }
@@ -16996,25 +17213,30 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         let keyPointer = keys.contents().bindMemory(to: Float.self, capacity: rows * width)
         let valuePointer = values.contents().bindMemory(to: Float.self, capacity: rows * width)
 
-        /// Best of `rounds` copies over `tileCount` tiles, host-timed.
+        /// Best of `rounds` copies over `tileCount` tiles, host-timed, with the
+        /// sample count it actually kept (round one is the discarded warm-up).
         func best(
             _ label: String, tileCount: Int, rounds: Int,
             _ copy: (Int) -> Void
-        ) -> Double {
+        ) -> (millis: Double, samples: Int, rounds: Int) {
             var best = Double.greatestFiniteMagnitude
+            var samples = 0
             for round in 0..<rounds {
                 let began = DispatchTime.now().uptimeNanoseconds
                 for tile in 0..<tileCount { copy(tile) }
                 let millis = Double(DispatchTime.now().uptimeNanoseconds - began)
                     / 1_000_000 / Double(tileCount)
-                if round > 0 { best = min(best, millis) }
+                if round > 0 {
+                    best = min(best, millis)
+                    samples += 1
+                }
             }
             print(
                 "\u{1F4CA} [inkling2 row stage] \(label): "
                     + "\(String(format: "%.3f", best)) ms, "
                     + "\(String(format: "%.1f", 2 * Double(bytes) / (best / 1_000) / 1e9)) GB/s"
             )
-            return best
+            return (best, samples, rounds)
         }
 
         func vdsp(_ tile: Int) {
@@ -17063,11 +17285,52 @@ final class Inkling2DeviceKernelTests: XCTestCase {
 
         print(
             "\u{1F4CA} [inkling2 row stage] per row costs "
-                + String(format: "%.1fx", coldVDSP / warmVDSP) + " more when cold; "
-                + "memcpy per row is " + String(format: "%.2fx", coldVDSP / coldMemcpy)
+                + String(format: "%.1fx", coldVDSP.millis / warmVDSP.millis) + " more when cold; "
+                + "memcpy per row is " + String(format: "%.2fx", coldVDSP.millis / coldMemcpy.millis)
                 + " the shipped call, one contiguous move "
-                + String(format: "%.2fx", coldVDSP / coldContiguous)
+                + String(format: "%.2fx", coldVDSP.millis / coldContiguous.millis)
         )
+
+        // A wall time is not an assertion about what was measured, so the case
+        // says two things about the artifact instead of about the clock.
+        //
+        // 1. Every arm is a COPY, and the last arm left the destination holding
+        //    the last tile it copied. A copy that skipped a row, used a row's
+        //    width as its stride, or moved a byte count one element short is
+        //    fast and wrong -- and that is exactly what a rate column would
+        //    report as a good number.
+        func mismatches(_ buffer: MTLBuffer, _ expected: [Float]) -> Int {
+            let pointer = buffer.contents().bindMemory(to: Float.self, capacity: expected.count)
+            var count = 0
+            for index in 0..<expected.count where pointer[index] != expected[index] { count += 1 }
+            return count
+        }
+        XCTAssertEqual(
+            mismatches(keys, flatKeyTiles[tiles - 1]), 0,
+            "the last key copy is not the tile it was given"
+        )
+        XCTAssertEqual(
+            mismatches(values, flatValueTiles[tiles - 1]), 0,
+            "the last value copy is not the tile it was given"
+        )
+        // 2. Each arm kept the number of samples it asked for, minus the one
+        //    round that is discarded: a table cannot report a "best of 30" off
+        //    two runs.
+        let arms: [(String, (millis: Double, samples: Int, rounds: Int))] = [
+            ("warm vDSP", warmVDSP), ("warm memcpy", warmMemcpy),
+            ("warm contiguous", warmContiguous), ("cold vDSP", coldVDSP),
+            ("cold memcpy", coldMemcpy), ("cold contiguous", coldContiguous),
+        ]
+        for (label, arm) in arms {
+            XCTAssertEqual(
+                arm.samples, arm.rounds - 1,
+                "\(label) reported a best over \(arm.samples) of \(arm.rounds) round(s)"
+            )
+            XCTAssertGreaterThan(arm.millis, 0, "\(label) measured no time at all")
+            XCTAssertTrue(
+                arm.millis.isFinite, "\(label) divided out to a non-finite rate"
+            )
+        }
     }
 
     /// Whether holding four output rows per warp pays for the activation loads
@@ -19559,6 +19822,37 @@ final class Inkling2DeviceKernelTests: XCTestCase {
                 for index in 0..<output.count {
                     worst = max(worst, Double(abs(output[index] - reference[index]) / max(scale, 1e-6)))
                 }
+            }
+            // The percentage below is a parity figure, so it is GATED before it
+            // is printed: a ladder arm that read the wrong row, the wrong slot or
+            // the wrong route is fast and O(1) away, and no rate column would
+            // refuse it. The case's own closing note ("a wrong row or a wrong
+            // route would show as O(1) here") was the whole intent and nothing
+            // asserted it.
+            //
+            // The bar is one part in twenty of the control's maximum. The arms
+            // that keep the rule differ by the arithmetic each removes: a
+            // per-value BF16 round is at most one part in 512 of a value (~0.2%),
+            // and the hoisted scale multiply only re-associates an FP32 product,
+            // so sub-percent is what the printed `%.2f` column reports on a
+            // correct ladder. The nearest wrong reading is a whole row's worth,
+            // i.e. O(1).
+            //
+            // `scale per 32` is EXEMPT and only has to be finite: it reads one
+            // scale byte for a thirty-two-wide group, i.e. it applies a block's
+            // scale to its neighbour's values, which is a different grid and
+            // therefore a different answer on purpose -- the same exemption
+            // `testWhatTheMixturePaysForReReadingItsActivationRows` makes for its
+            // rounding control. Its number is a cost, not a result, and a bar on
+            // it would only measure the fixture's scale pattern.
+            if label == "scale per 32" {
+                XCTAssertTrue(worst.isFinite, "\(label) produced no number at all")
+            } else {
+                XCTAssertLessThan(
+                    worst, 0.05,
+                    "\(label) left the control's answer by \(100 * worst)% -- a row, a slot or "
+                        + "a route it read differently is the only thing that moves it that far"
+                )
             }
             print("\u{1F4CA} [inkling2 mixture leg] \(label): "
                 + "raw \(String(format: "%.3f", raw)) ms, "

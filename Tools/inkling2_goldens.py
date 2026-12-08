@@ -84,73 +84,19 @@ import os
 import sys
 from collections import Counter
 
-def _resolve_snapshot(pinned):
-    """The pinned directory, or a REFUSAL when only a different revision is here.
+from inkling2_snapshot import (
+    resolve_snapshot,
+    snapshot_from_environment,
+    snapshot_name,
+)
 
-    A pin names a DIRECTORY, and a directory only exists once that revision has
-    been downloaded -- which is how a pin to an unpublished revision turned every
-    checkpoint-gated case into a silent skip (slice 82). The pin is still the
-    first choice, because a machine with both revisions present should measure
-    the validated one.
-
-    It used to fall back to "the one snapshot here" with a `note:` line. That is
-    the substitution the sibling producer, `inkling2_logits_ref.py`, stopped
-    making in slice 115, and the reason applies here at least as strongly: this
-    tool's dumps are what the `blockResidual`, `middleCycle`, `relativeBias`,
-    `toolDialect` and `vision` gates read, and NOTHING in a dump says which
-    revision produced it beyond `provenance.snapshot` -- which a substitution
-    fills with the other directory's name, i.e. with a claim that the numbers came
-    from a checkpoint they did not. So it refuses unless the operator says
-    otherwise, and says what it is running against when they do.
-    """
-    if os.path.isdir(pinned):
-        return pinned
-    # The selftest uses no checkpoint, and it is the one mode advertised to run
-    # anywhere: resolving a snapshot at import time turned a missing download
-    # into a refusal that killed it before `main()` ran.
-    if "--selftest" in sys.argv:
-        return pinned
-    root = os.path.dirname(pinned)
-    if os.path.isdir(root):
-        candidates = sorted(
-            os.path.join(root, name) for name in os.listdir(root)
-            if os.path.isdir(os.path.join(root, name))
-        )
-        if len(candidates) == 1:
-            if os.environ.get("INKLING_ALLOW_OTHER_SNAPSHOT") != "1":
-                raise SystemExit(
-                    f"ERROR: {pinned} is absent, and the only snapshot here is\n"
-                    f"       {candidates[0]}\n"
-                    "       which is NOT the pinned revision. A reference dump taken "
-                    "from it is not the\n"
-                    "       validated checkpoint's numbers, and nothing in the dump "
-                    "says so.\n"
-                    "       Download the pinned revision, or set "
-                    "INKLING_ALLOW_OTHER_SNAPSHOT=1 to\n"
-                    "       run against this one and label the result as "
-                    "unvalidated."
-                )
-            print(
-                f"WARNING: {pinned} is absent; running against {candidates[0]}, which is "
-                "NOT the validated pin -- label any dump from this run as such."
-            )
-            return candidates[0]
-    return pinned
-
-
-# The revision a download produces. `ed40e7da...` was pinned here for a while and
-# is NOT published: a fresh machine has no such directory, so every run died in
-# `from_pretrained` on a path nothing had created. The name is the same one
-# `Inkling2PublishedTensorTests.snapshotRelativePath` pins, and
-# `Inkling2CheckpointIdentity` is what decides whether the bytes are the validated
-# checkpoint -- a directory name is a convenience, not identity.
-SNAPSHOT = _resolve_snapshot(os.environ.get(
-    "INKLING_SNAPSHOT",
-    os.path.expanduser(
-        "~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/"
-        "snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
-    ),
-))
+# WHICH snapshot to run on is one question with one answer, read the same way by
+# every producer: `Tools/inkling2_snapshot.py` owns the canonical variable name,
+# the deprecated spelling it still accepts, the pinned hub path and the refusal to
+# substitute another revision. This block used to carry that logic itself, so a
+# shell that exported one of the three spellings set the pin for some tools and
+# nothing for the others.
+SNAPSHOT = resolve_snapshot(snapshot_from_environment())
 
 # What a dump records as its provenance, which is the DIRECTORY NAME and not the
 # path: `inkling2RequireReferenceSnapshot` compares it with
@@ -158,7 +104,7 @@ SNAPSHOT = _resolve_snapshot(os.environ.get(
 # here made every gate that reads this dump skip -- on every machine, including
 # the one that produced it. The name is also the only part stable between
 # machines.
-SNAPSHOT_NAME = os.path.basename(os.path.normpath(SNAPSHOT))
+SNAPSHOT_NAME = snapshot_name(SNAPSHOT)
 
 OUT_PATH = "/tmp/inkling2_host_goldens.json"
 BIAS_PATH = "/tmp/inkling2_bias_ref.json"

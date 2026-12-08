@@ -98,6 +98,19 @@ final class TestServerPortTests: XCTestCase {
     /// this registry exists to prevent. Every port site must read a
     /// `TestServerPort` constant, so this scans the sibling sources for a
     /// `port:`/`port =` literal and names any it finds.
+    ///
+    /// A port also appears where the `port:` spelling never does: inside a URL.
+    /// `URL(string: "http://127.0.0.1:8795/health")` in a suite that binds is the
+    /// same collision, spelled where the single `\bport\s*[:=]` arm above read
+    /// nothing at all. So a second arm matches a `host:port` inside a URL, and it
+    /// is scoped to files that BIND -- the ones that take a number from the table
+    /// (`TestServerPort.`) -- because that is the only place a URL literal can
+    /// reach somebody else's listener. A URL literal in a parsing test
+    /// (`https://api.subq.ai:8443`, a cloud profile addressed at `127.0.0.1:8787`)
+    /// is an address UNDER TEST and not a listener, and spelling it through the
+    /// table would only tie an assertion to a number it does not own. The `:\d`
+    /// the second arm looks for is also what an interpolation cannot satisfy:
+    /// `http://127.0.0.1:\(port)/health` stops at the backslash.
     func testNoTestFileSpellsAServerPortAsALiteral() throws {
         let directory = (#filePath as NSString).deletingLastPathComponent
         let files = try FileManager.default.contentsOfDirectory(atPath: directory)
@@ -105,21 +118,31 @@ final class TestServerPortTests: XCTestCase {
             // The table declares numbers and this file scans for them; neither is
             // a bind site.
             .filter { $0 != "TestServerPorts.swift" && $0 != "TestServerPortTests.swift" }
-        let pattern = try NSRegularExpression(pattern: "\\bport\\s*[:=]\\s*([0-9]{4,5})\\b")
+        // Arm 1: an argument or assignment named `port`.
+        let namedPattern = try NSRegularExpression(pattern: "\\bport\\s*[:=]\\s*([0-9]{4,5})\\b")
+        // Arm 2: a port inside a URL, i.e. any `host:1234` in a scheme-qualified
+        // string. A four- or five-digit run after the colon is a port, not a
+        // clock time or a version.
+        let urlPattern = try NSRegularExpression(
+            pattern: "[A-Za-z][A-Za-z0-9+.-]*://[^\\s\"'\\\\]*?:([0-9]{4,5})\\b"
+        )
         var offenders: [String] = []
         for file in files {
             guard let text = try? String(contentsOfFile: directory + "/" + file, encoding: .utf8)
             else { continue }
-            let range = NSRange(text.startIndex..., in: text)
-            pattern.enumerateMatches(in: text, range: range) { match, _, _ in
-                guard let match, let found = Range(match.range, in: text) else { return }
-                // A commented-out bind site is not a bind site.
-                let lineStart = text[text.startIndex..<found.lowerBound].lastIndex(of: "\n")
-                    .map { text.index(after: $0) } ?? text.startIndex
-                let prefix = text[lineStart..<found.lowerBound]
-                    .trimmingCharacters(in: .whitespaces)
-                if prefix.hasPrefix("//") { return }
-                offenders.append("\(file): \(text[found])")
+            let binds = text.contains("TestServerPort.")
+            for pattern in binds ? [namedPattern, urlPattern] : [namedPattern] {
+                let range = NSRange(text.startIndex..., in: text)
+                pattern.enumerateMatches(in: text, range: range) { match, _, _ in
+                    guard let match, let found = Range(match.range, in: text) else { return }
+                    // A commented-out bind site is not a bind site.
+                    let lineStart = text[text.startIndex..<found.lowerBound].lastIndex(of: "\n")
+                        .map { text.index(after: $0) } ?? text.startIndex
+                    let prefix = text[lineStart..<found.lowerBound]
+                        .trimmingCharacters(in: .whitespaces)
+                    if prefix.hasPrefix("//") { return }
+                    offenders.append("\(file): \(text[found])")
+                }
             }
         }
         XCTAssertTrue(

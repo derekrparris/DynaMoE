@@ -227,6 +227,17 @@ nonisolated public struct Inkling2VisitPlan: Sendable, Equatable {
 
 nonisolated public struct Inkling2Config: Sendable, Equatable {
 
+    /// The most layer visits one schedule may execute.
+    ///
+    /// A visit is ONE layer pass, so this is the same bound `num_hidden_layers`
+    /// is held to (1...1000): the schedule is an array of visits, `makeVisitPlan`
+    /// builds it, and the MEMORY PLAN builds it before the checkpoint-identity
+    /// gate runs. `num_passes` was checked for >= 1 and for overflow, and neither
+    /// refuses a pass count whose product is merely enormous -- 100,000 passes
+    /// over a legal 40-layer core is ~4 million visits, ~208 MB of schedule, for
+    /// a model this engine could never run.
+    public static let maximumExecutedVisits = 1_000
+
     // Identity
     public var architectures: [String]
     public var modelType: String
@@ -355,6 +366,19 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
     /// not on block boundaries, because a loop that starts mid-block would
     /// restart the residual stack from a state that is not a block boundary.
     public func makeVisitPlan() throws -> [Inkling2VisitPlan] {
+        // The size is refused BEFORE anything is appended. `validate` holds a
+        // decoded config to the same bound, and this is the arm for a caller
+        // that skipped it: the memory plan builds the schedule before the
+        // checkpoint-identity gate runs, so an absurd pass count used to be
+        // allocated for a model that would never have loaded.
+        guard executedVisitCount <= Self.maximumExecutedVisits else {
+            throw Inkling2ConfigError.invalidField(
+                "loop_config.num_passes",
+                "\(numPasses) passes over \(loopCoreStart)...\(loopCoreEnd) execute "
+                    + "\(executedVisitCount) layer visits; this engine runs at most "
+                    + "\(Self.maximumExecutedVisits)"
+            )
+        }
         let block = max(1, nLayersPerAttnResBlock)
         guard loopCoreStart > 0, loopCoreStart % block == 0 else {
             throw Inkling2ConfigError.invalidField(
@@ -761,6 +785,19 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 "loop_config",
                 "\(loopCoreStart)...\(loopCoreEnd) x \(numPasses) passes over \(numHiddenLayers) layers "
                     + "execute more visits than a number can represent"
+            )
+        }
+        // A representable total can still be absurd, and this is the field that
+        // was never bounded while `num_hidden_layers` was: the schedule is one
+        // entry a visit, `makeVisitPlan` builds it, and the memory plan builds
+        // it BEFORE the checkpoint identity gate runs, so a pass count with a
+        // legal floor for everything else allocated the schedule for a model
+        // nobody could run.
+        guard visitTotal <= Self.maximumExecutedVisits else {
+            throw Inkling2ConfigError.invalidField(
+                "loop_config.num_passes",
+                "\(numPasses) passes over \(loopCoreStart)...\(loopCoreEnd) execute \(visitTotal) "
+                    + "layer visits; this engine runs at most \(Self.maximumExecutedVisits)"
             )
         }
         // The convolution state is a fixed term that multiplies the visit count

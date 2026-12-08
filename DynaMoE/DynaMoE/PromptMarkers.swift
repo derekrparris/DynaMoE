@@ -140,6 +140,19 @@ public nonisolated enum PromptMarkers {
     /// already accepts, and it is the right trade: a coding agent that cannot
     /// edit its own source is worse than one that might read a boundary in a
     /// file the operator owns.
+    ///
+    /// **The alternative was considered and rejected, so this is a decision and
+    /// not a default.** "Sanitize only the copy that goes into the prompt, keep a
+    /// byte-faithful copy for edit anchors" cannot work: the model COPY-EDITS,
+    /// so the text it anchors an edit on is the text it was shown, and any
+    /// difference between that view and the real bytes makes the anchor
+    /// unmatchable unless the edit tool remaps every occurrence back -- which is
+    /// the same problem one level deeper, now invisible to the caller. What the
+    /// trade costs is also narrower than it looks: a marker inside a tool CALL's
+    /// JSON argument is data and cannot end the block (`Inkling2MarkerScan`
+    /// parses the object's end), so the exposure is a marker inside free-text
+    /// tool output, which is one more framing risk of the kind every family in
+    /// this app already carries.
     private static let localFileSubstitutions: [(String, String)] = [
         ("<|im_start|>", "[im_start]"),
         ("<|im_end|>", "[im_end]"),

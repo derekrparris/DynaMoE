@@ -296,9 +296,16 @@ nonisolated public struct Inkling2QuantizedActivation: Sendable, Equatable {
     public let blockSize: Int
 
     /// Reconstructs the dequantized values, for a test or a host reference.
+    ///
+    /// The SCALE goes through `decodeScale`, not `decode`: an E8M0 byte 0 means
+    /// `2^-127` to the format and `+0.0` to every device kernel, and a host
+    /// reference that answered `2^-127` where the GPU answers `0` disagrees with
+    /// the graph it exists to check -- on exactly the blocks the quantizer floored.
     public func dequantized(format: Inkling2ElementFormat) -> [Float] {
         codes.enumerated().map { offset, code in
-            let scale = Inkling2Element.decode(blockScales[offset / blockSize], as: format == .e2m1 ? .e4m3 : .e8m0)
+            let scale = Inkling2Element.decodeScale(
+                blockScales[offset / blockSize], as: format == .e2m1 ? .e4m3 : .e8m0
+            )
             return Inkling2Element.decode(code, as: format) * scale * outerScale
         }
     }

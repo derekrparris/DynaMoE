@@ -1604,8 +1604,17 @@ public final class CompletionEngine: @unchecked Sendable {
                 // API call answered with the role marker and
                 // `content_thinking` inside `content` and `reasoning_content`
                 // null.
-                let splitInklingText: (String) -> (thinking: String, resp: String, isThinking: Bool) = { raw in
-                    let parts = Inkling2Reply.split(raw, markers: inklingMarkers)
+                // `isFinal` is threaded through because a STREAMING frame must
+                // not settle the inside of a call whose payload is still
+                // arriving: the marker that looks like its end may be inside a
+                // JSON string, and a frame that showed the fragment would have
+                // to replace it with the call on a later one -- a snapshot that
+                // shrinks, which `ServerController.safeStreamDelta` answers
+                // with "" for the rest of the turn. The turn's own final text is
+                // rendered with the fragment kept, as prose.
+                let splitInklingText:
+                    (String, Bool) -> (thinking: String, resp: String, isThinking: Bool) = { raw, isFinal in
+                    let parts = Inkling2Reply.split(raw, markers: inklingMarkers, isFinal: isFinal)
                     guard parts.recognized else {
                         let split = TurnTextSplitter.splitThinkingAndResponse(
                             raw: raw,
@@ -1700,7 +1709,7 @@ public final class CompletionEngine: @unchecked Sendable {
                             guard tokens == 1 || now - lastFrameTime >= 0.016 || tokens % 4 == 0
                             else { return }
                             lastFrameTime = now
-                            let split = splitInklingText(text)
+                            let split = splitInklingText(text, false)
                             emit(.frame(CompletionFrame(
                                 rawText: text,
                                 thinkingText: split.thinking,
@@ -1763,7 +1772,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         return
                     }
 
-                    let split = splitInklingText(output.text)
+                    let split = splitInklingText(output.text, true)
                     // Agent calls arrive in this checkpoint's own dialect
                     // (a model message naming the tool, then its JSON). Rewriting
                     // into the canonical block keeps the executor, HITL gating,
@@ -13379,10 +13388,18 @@ if layer.attnGateProjTensor != nil,
     func layerDescriptors() -> [EngineCachedLayer] {
         stateLock.lock()
         let cached = cachedLayerDescriptors
+        // The FALLBACK reads the loaded model too, and it is not exempt: a model
+        // switch writes `summary`/`modelConfig`/the caches under one acquisition
+        // of this lock, so a fallback that read them outside it could build the
+        // layer list of the OUTGOING checkpoint from the INCOMING one's config.
+        let loadedSummary = summary
+        let loadedConfig = modelConfig
         stateLock.unlock()
         if let cached { return cached }
-        guard let summary else { return [] }
-        let built = InferenceEngine.shared.buildCachedLayers(summary: summary, config: modelConfig)
+        guard let loadedSummary else { return [] }
+        let built = InferenceEngine.shared.buildCachedLayers(
+            summary: loadedSummary, config: loadedConfig
+        )
         stateLock.lock()
         cachedLayerDescriptors = built
         stateLock.unlock()
@@ -13396,10 +13413,14 @@ if layer.attnGateProjTensor != nil,
     func genericRoleTensors() -> GenericRoleTensors? {
         stateLock.lock()
         let cached = cachedGenericRoleTensors
+        // Same rule as `layerDescriptors()`: the fallback's inputs are loaded
+        // state, so they come from under the lock as well.
+        let loadedSummary = summary
+        let loadedConfig = modelConfig
         stateLock.unlock()
         if let cached { return cached }
-        guard let summary else { return nil }
-        let built = GenericRoleTensors.resolve(summary: summary, config: modelConfig)
+        guard let loadedSummary else { return nil }
+        let built = GenericRoleTensors.resolve(summary: loadedSummary, config: loadedConfig)
         stateLock.lock()
         cachedGenericRoleTensors = built
         stateLock.unlock()

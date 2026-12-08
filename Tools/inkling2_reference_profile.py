@@ -31,22 +31,30 @@ present):
 
 It loads the checkpoint once in FP32, prints the expert-bank fingerprint, then
 compares the prompt-only forward against tails of several lengths.
+
+The torch-free half is `--selftest`, which needs neither the checkpoint nor the
+prompt: it asserts the snapshot is read through the one canonical variable name
+and that a missing checkpoint or prompt is the named refusal `main` prints.
+
+    python3 Tools/inkling2_reference_profile.py --selftest
 """
 import json
 import os
+import sys
+
+from inkling2_snapshot import SNAPSHOT_ENV, snapshot_from_environment
 
 # Imported INSIDE `main`, after the input refusals below, for the same reason the
 # sibling producers do: this module must import on a machine without the pinned
 # environment so a missing checkpoint or prompt is named by THIS script rather
 # than buried under an `ImportError` raised before its own checks run.
 
-SNAPSHOT = os.environ.get(
-    "INKLING_SNAPSHOT",
-    os.path.expanduser(
-        "~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/"
-        "snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
-    ),
-)
+# `Tools/inkling2_snapshot.py` owns which variable names the snapshot directory
+# (canonical `INKLING_SNAPSHOT`, plus the deprecated spelling it still accepts and
+# the pin as the fallback). This tool used to read one spelling itself, so a shell
+# that set another got this script's numbers from a different checkpoint than the
+# dump it was being compared with.
+SNAPSHOT = snapshot_from_environment()
 PROMPT_PATH = os.environ.get("INKLING_PROMPT", "/tmp/inkling2_port_prompt.txt")
 TAIL_POOL = 16
 TAIL_ROWS = 5
@@ -56,11 +64,11 @@ FILLER = 200001
 def main():
     # Both inputs are refused HERE, by name, before transformers is handed a path:
     # a missing checkpoint otherwise fails inside the loader's own error, which
-    # says nothing about INKLING_SNAPSHOT and looks like a conversion problem.
+    # says nothing about the snapshot variable and looks like a conversion problem.
     if not os.path.isdir(SNAPSHOT):
         raise SystemExit(
             "the snapshot directory does not exist: " + SNAPSHOT + "\n"
-            "set INKLING_SNAPSHOT to the checkpoint's snapshot directory"
+            f"set {SNAPSHOT_ENV} to the checkpoint's snapshot directory"
         )
     if not os.path.exists(PROMPT_PATH):
         raise SystemExit(f"no prompt at {PROMPT_PATH}: dump one from a turn case first")
@@ -143,5 +151,52 @@ def main():
     print("confined to a dump's last few rows: a per-position gate drops those and keeps the rest.")
 
 
+def selftest():
+    """Both input refusals, and the snapshot read, with no torch and no checkpoint.
+
+    It is the mode advertised to run anywhere, which is why it is here at all: the
+    rest of this tool needs the pinned environment, and a script that can only be
+    exercised on one machine is a script nobody has verified. `main` refuses both
+    of its inputs BEFORE it imports `torch`, so those two arms cost nothing and
+    prove the sentences a reader sees when the checkpoint or the prompt is
+    missing.
+    """
+    global SNAPSHOT, PROMPT_PATH
+    saved_snapshot, saved_prompt = SNAPSHOT, PROMPT_PATH
+    try:
+        # The directory comes from the shared read, so it is an absolute path and
+        # a name a dump could record -- never a bare repo label.
+        assert os.path.isabs(saved_snapshot), saved_snapshot
+        assert os.path.basename(saved_snapshot) == saved_snapshot.rsplit("/", 1)[-1]
+
+        SNAPSHOT = "/nonexistent/inkling2-snapshot"
+        try:
+            main()
+        except SystemExit as error:
+            assert "snapshot directory does not exist" in str(error), error
+            assert SNAPSHOT_ENV in str(error), error
+        else:
+            raise AssertionError("a missing checkpoint was not refused by name")
+
+        SNAPSHOT = saved_snapshot
+        PROMPT_PATH = "/nonexistent/inkling2-prompt.txt"
+        try:
+            main()
+        except SystemExit as error:
+            assert "no prompt at" in str(error), error
+        else:
+            raise AssertionError("a missing prompt was not refused by name")
+    finally:
+        SNAPSHOT, PROMPT_PATH = saved_snapshot, saved_prompt
+
+    print(
+        f"selftest: the snapshot is read through {SNAPSHOT_ENV} and a missing checkpoint "
+        "or prompt is a named refusal before torch is imported"
+    )
+    return 0
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     main()

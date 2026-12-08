@@ -216,10 +216,13 @@ nonisolated enum Inkling2TemplateJSON {
         case .null: return "null"
         case .bool(let flag): return flag ? "true" : "false"
         case .int(let number): return String(number)
-        // Python prints a float with `repr`, the shortest round-trip form.
-        // Swift's description is also shortest round-trip; they differ only in
-        // exponent spelling, which no template value in this family reaches.
-        case .double(let number): return String(describing: number)
+        // Python prints a float with `repr`, and Swift's own description is NOT
+        // it above 1e15: `String(describing: 1e15)` is "1e+15" where Python's
+        // repr is "1000000000000000.0", so a large integral argument re-encoded
+        // here spelled a different number than the template writes and a
+        // re-rendered turn could not round-trip. `pythonFloat` is this file's one
+        // implementation of those rules, and `pythonJSON` uses it too.
+        case .double(let number): return Inkling2RawJSON.pythonFloat(number)
         case .string(let text): return quoted(text)
         case .array(let items): return "[" + items.map(compact).joined(separator: ",") + "]"
         case .object(let fields):
@@ -934,7 +937,7 @@ nonisolated public struct Inkling2Prompt: Sendable {
                 // renderer could not have produced.
                 guard reasoning == nil, content == nil, calls.isEmpty else { return nil }
                 rest = rest.dropFirst(markers.contentThinking.count)
-                guard let (body, after) = blockBody(rest) else { return nil }
+                guard let (body, after) = blockBody(rest, payload: false) else { return nil }
                 guard !body.isEmpty else { return nil }
                 reasoning = body
                 rest = after
@@ -943,14 +946,14 @@ nonisolated public struct Inkling2Prompt: Sendable {
                 // (`calls` are rendered last, one block each).
                 guard content == nil, calls.isEmpty else { return nil }
                 rest = rest.dropFirst(markers.contentText.count)
-                guard let (body, after) = blockBody(rest) else { return nil }
+                guard let (body, after) = blockBody(rest, payload: false) else { return nil }
                 content = body
                 rest = after
             } else {
                 // The family's call block: the tool's name, the invoke marker,
                 // then `{"name":…,"args":{…}}`. Anything that does not parse is
                 // a shape the template did not write.
-                guard let (body, after) = blockBody(rest),
+                guard let (body, after) = blockBody(rest, payload: true),
                       let call = Inkling2ToolDialect.callBlock(in: body[...], markers: markers)
                 else { return nil }
                 // The payload text travels beside the parsed arguments: the
@@ -987,9 +990,26 @@ nonisolated public struct Inkling2Prompt: Sendable {
     /// Nil when the block has no closer: `render` always writes one, so a turn
     /// whose budget ran out inside a block is not a rendering this round trip
     /// can rebuild.
-    private func blockBody(_ rest: Substring) -> (String, Substring)? {
-        guard let end = rest.range(of: markers.endMessage) else { return nil }
-        return (String(rest[rest.startIndex..<end.lowerBound]), rest[end.upperBound...])
+    ///
+    /// WHERE the closer is belongs to `Inkling2MarkerScan`, and it is not the
+    /// first one in the block: `render` writes a body verbatim, so a text or
+    /// reasoning block that quotes this family's own marker -- or a call whose
+    /// JSON argument carries one -- puts a closer-shaped string inside the body.
+    /// Cutting there made `splitRenderedAssistantTurn` refuse text `render`
+    /// itself produced, and the refusal is not harmless: the follow-up re-renders
+    /// the turn instead of reusing the pinned prefix, which is the whole saving
+    /// multi-turn reuse exists for. `payload` says whether this block is expected
+    /// to be a call, so the JSON rule applies only where a payload is expected.
+    private func blockBody(_ rest: Substring, payload: Bool) -> (String, Substring)? {
+        switch Inkling2MarkerScan.blockEnd(
+            in: rest.base, from: rest.startIndex, payload: payload,
+            limit: rest.endIndex, markers: markers
+        ) {
+        case .closer(let end):
+            return (String(rest[rest.startIndex..<end.lowerBound]), rest[end.upperBound...])
+        case .payloadOpen, .payloadAbandoned, .unwritten:
+            return nil
+        }
     }
 
     /// The role marker the template writes before every block of a message.

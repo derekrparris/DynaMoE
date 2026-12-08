@@ -144,22 +144,36 @@ nonisolated public enum Inkling2ToolDialect {
             // turn's opener as the call's, so "reason, then call" -- the shape
             // this model actually emits -- produced a name of the whole
             // reasoning turn, no call, and therefore no freeze.
-            guard let close = text.range(
-                of: markers.endMessage, range: open.upperBound..<text.endIndex
-            ) else {
+            // Where this block ends is ONE question, answered for every reader
+            // by `Inkling2MarkerScan`: a call's payload ends where its JSON
+            // OBJECT ends, because a `{"path":"<|end_message|>"}` argument
+            // carries the marker as data and the first-close scan cut the call
+            // in half -- a complete call then parsed as nothing, so the turn
+            // never froze and never ran.
+            switch Inkling2MarkerScan.blockEnd(
+                in: text, from: open.upperBound, payload: true, markers: markers
+            ) {
+            case .closer(let close):
+                let body = text[open.upperBound..<close.lowerBound]
+                if let call = callBlock(in: body, markers: markers) {
+                    calls.append((
+                        name: call.name, arguments: call.arguments,
+                        raw: String(text[open.lowerBound..<close.upperBound]),
+                        argumentsJSON: call.argumentsJSON
+                    ))
+                }
+                // Not a call block: keep scanning after it, and leave the bytes.
+                cursor = close.upperBound
+            case .payloadOpen:
                 // Still being written: the next delta re-parses it.
                 return calls
+            case .payloadAbandoned(let resume):
+                // The payload closed and no closer followed it, so this was
+                // never a framed call; the next role marker is framing again.
+                cursor = resume
+            case .unwritten:
+                return calls
             }
-            let body = text[open.upperBound..<close.lowerBound]
-            if let call = callBlock(in: body, markers: markers) {
-                calls.append((
-                    name: call.name, arguments: call.arguments,
-                    raw: String(text[open.lowerBound..<close.upperBound]),
-                    argumentsJSON: call.argumentsJSON
-                ))
-            }
-            // Not a call block: keep scanning after it, and leave the bytes.
-            cursor = close.upperBound
         }
         return calls
     }

@@ -8,19 +8,34 @@ rendered by `transformers`' own `render_jinja_template` against the checkpoint's
 rather than with a transcription of it -- the same rule the text goldens follow.
 
 Requires the pinned reference environment (jinja2 + transformers). Writes
-`/tmp/inkling2_tool_goldens.json` by default; pass a path as argv[1].
+`/tmp/inkling2_tool_goldens.json` by default; pass another path as `--out`.
+
+The snapshot comes from `Tools/inkling2_snapshot.py`, the one place every Inkling
+2 producer answers "which snapshot" (canonical `INKLING_SNAPSHOT`, the deprecated
+`INKLING2_SNAPSHOT` still accepted, the pin as the fallback). This tool used to
+read only the deprecated spelling, so a shell that exported the canonical one got
+that directory everywhere except here.
+
+The output path is an ARGUMENT, so it is resolved rather than handed to `open`
+raw: `sys.argv[1]` used to be taken as a filename verbatim, which made `-h` a file
+called `./-h`, resolved a relative path against whatever directory the caller
+happened to be in, and failed inside `open()` with an `IsADirectoryError` for a
+directory instead of naming the argument that was wrong.
 """
+import argparse
 import json
 import os
 import sys
 
-# The snapshot is resolved, not written down: a hardcoded absolute path is a
-# tool that only runs on one machine. `INKLING2_SNAPSHOT` overrides it (a
-# different revision, or a copy outside the hub cache).
-SNAPSHOT = os.environ.get("INKLING2_SNAPSHOT") or os.path.expanduser(
-    "~/.cache/huggingface/hub/"
-    "models--thinkingmachines--Inkling-2-Mini/snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+from inkling2_snapshot import (
+    SNAPSHOT_ENV,
+    resolve_file_argument,
+    snapshot_from_environment,
 )
+
+# The snapshot is resolved, not written down: a hardcoded absolute path is a
+# tool that only runs on one machine.
+SNAPSHOT = snapshot_from_environment()
 
 
 def reference_renderer():
@@ -47,7 +62,7 @@ def reference_renderer():
             template = handle.read()
     except OSError as error:
         raise SystemExit(
-            f"{error}. Set INKLING2_SNAPSHOT to a snapshot directory that holds "
+            f"{error}. Set {SNAPSHOT_ENV} to a snapshot directory that holds "
             "`chat_template.jinja`."
         )
     return ctu, template
@@ -257,8 +272,93 @@ CASES = [
 ]
 
 
-def main():
-    output = sys.argv[1] if len(sys.argv) > 1 else "/tmp/inkling2_tool_goldens.json"
+def parse_arguments(argv):
+    """`--out` as a RESOLVED path, which `sys.argv[1]` was not.
+
+    argparse is what makes a flag a flag: the bare `sys.argv[1]` this used to read
+    turned `-h` into an output file and left a mistyped option to be created as a
+    file name. The path itself is resolved and shape-checked by the shared helper,
+    so a directory -- or a parent that does not exist -- is refused by name.
+    """
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--out", default="/tmp/inkling2_tool_goldens.json",
+        help="where to write the goldens (default: %(default)s)",
+    )
+    args = parser.parse_args(argv)
+    args.out = resolve_file_argument(args.out, "--out")
+    return args
+
+
+def selftest():
+    """The argument half, torch-free: no template, no checkpoint, no jinja2.
+
+    This tool's numbers need the pinned environment, but its COMMAND LINE does
+    not, and the command line is where its defect was: `sys.argv[1]` was taken as
+    a filename verbatim. Every arm below is one of the shapes that used to be
+    accepted -- a flag as a path, a directory, a missing parent -- plus the two
+    that have to keep working (the default and a relative path).
+    """
+    default = parse_arguments([])
+    assert default.out == "/tmp/inkling2_tool_goldens.json", default.out
+
+    # A relative path resolves against the caller's cwd, which is the only root a
+    # command-line path can mean, and the resolved absolute path is what is
+    # printed -- so a reader can find the file it just wrote.
+    relative = parse_arguments(["--out", "relative_goldens.json"]).out
+    assert os.path.isabs(relative), relative
+    assert relative == os.path.join(os.getcwd(), "relative_goldens.json"), relative
+
+    # A directory is refused by name rather than by an `IsADirectoryError`.
+    try:
+        parse_arguments(["--out", os.getcwd()])
+    except SystemExit as error:
+        assert "--out" in str(error) and "is a directory" in str(error), error
+    else:
+        raise AssertionError("a directory was accepted as the output path")
+
+    # A parent that does not exist is refused by name, so a typo cannot look like
+    # a successful run that wrote somewhere else.
+    try:
+        parse_arguments(["--out", "/nonexistent/dir/goldens.json"])
+    except SystemExit as error:
+        assert "does not exist" in str(error), error
+    else:
+        raise AssertionError("a path with a missing parent was accepted")
+
+    # A flag is a flag: the old code made `-h` a file name. argparse prints usage
+    # and exits 0, which is what a reader expects of `-h` and what the old path
+    # never did; the two lines it prints are swallowed so this selftest reads as
+    # its own output.
+    import contextlib
+    import io
+
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            parse_arguments(["-h"])
+    except SystemExit as error:
+        assert error.code == 0, f"`-h` exited {error.code}: it was taken as a path"
+    else:
+        raise AssertionError("`-h` was accepted as an output path")
+
+    # The snapshot read is the shared one, so this tool and its siblings cannot
+    # disagree about which checkpoint they are measuring.
+    assert os.path.isabs(SNAPSHOT) or SNAPSHOT.startswith("~"), SNAPSHOT
+    assert os.path.basename(os.path.normpath(SNAPSHOT)) == os.path.basename(SNAPSHOT)
+
+    print(
+        "selftest: --out is parsed, resolved against the cwd and refused by name when "
+        "it is a directory or has a missing parent; `-h` is a flag and not a file name; "
+        f"the snapshot comes from the shared read ({SNAPSHOT_ENV})"
+    )
+    return 0
+
+
+def main(argv=None):
+    output = parse_arguments(sys.argv[1:] if argv is None else argv).out
     ctu, template = reference_renderer()
     root = {}
     for case in CASES:
@@ -276,7 +376,10 @@ def main():
     with open(output, "w") as handle:
         json.dump(root, handle, indent=1, ensure_ascii=False)
     print(f"wrote {len(root)} case(s) to {output}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
+    sys.exit(main())

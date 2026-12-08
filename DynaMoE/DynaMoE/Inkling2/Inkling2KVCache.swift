@@ -426,6 +426,16 @@ nonisolated public final class Inkling2VisitState {
     /// waited for.
     public func reserveRing(width: Int, rows: Int) throws {
         guard width > 0, rows > 0 else { return }
+        // The CAP is asked here too, not only once the ring exists:
+        // `ensureRingCapacity` bounds a full-attention visit's growth at
+        // `maxRows` -- the rows the KV budget priced for this visit -- while the
+        // creation arms below laid the ring out at `rows` WITHOUT asking, so a
+        // reservation could allocate past the budget it exists to respect.
+        // CLAMPED rather than refused, which is what the growth path does: a
+        // caller that reserves ahead of a block can legitimately ask for one row
+        // past the cap on its last block, and the append that would actually
+        // exceed it is where `checkAppendCapacity` names the cap.
+        let rows = maxRows.map { min(rows, $0) } ?? rows
         switch storage {
         case .float32:
             if fp32Ring == nil {

@@ -94,7 +94,14 @@ nonisolated public enum Inkling2ImagePixels {
         public var height: Int
 
         public var isWellFormed: Bool {
-            width > 0 && height > 0 && rgb.count == width * height * 3
+            // The product is checked, not multiplied: a caller-supplied pair of
+            // dimensions could overflow before the count is compared, and this
+            // is the predicate that is supposed to REFUSE that pair.
+            guard width > 0, height > 0 else { return false }
+            let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+            guard !overflow else { return false }
+            let (expected, byteOverflow) = pixels.multipliedReportingOverflow(by: 3)
+            return !byteOverflow && rgb.count == expected
         }
     }
 
@@ -189,15 +196,19 @@ nonisolated public enum Inkling2ImagePixels {
         let width = image.width
         let height = image.height
         guard width > 0, height > 0 else { throw Inkling2ImagePixelsError.undecodable }
-        let pixels = width * height
         // A SIDE limit, not just an area one: 8,000 x 2,000 is the same pixel
         // count as 4,000 x 4,000 and a different picture for this tower, whose
-        // cell grid is derived per side.
+        // cell grid is derived per side. It comes BEFORE the area is computed,
+        // because `width * height` on a crafted image is the trap: the side was
+        // permitted to be arbitrary until this guard ran, so an image with two
+        // 2^32-long sides crashed the process instead of being refused.
         guard max(width, height) <= maximumSourceSide else {
             throw Inkling2ImagePixelsError.tooLarge(
                 side: max(width, height), limit: maximumSourceSide
             )
         }
+        // Bounded by the guard above, so neither product can overflow.
+        let pixels = width * height
         // A 24-bit sRGB context is refused on this OS, so the draw goes through
         // 32-bit and is compacted -- one extra copy next to a tower encode.
         var rgba = [UInt8](repeating: 0, count: pixels * 4)

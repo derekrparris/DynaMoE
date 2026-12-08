@@ -11,7 +11,12 @@ producer was named in their own source and had never been committed:
              `Inkling2DeviceKernelTests.testTheHostRankingMatchesTheReferencePositionByPosition`
              (which indexes `promptIds` and, per position, `position`, `ids`,
              `logits`) and by `Tools/inkling2_compare_logits.py` (the `.npy`
-             pair, as the offline per-position comparison).
+             pair, as the offline per-position comparison). Its
+             `provenance.prompt` is the TEXT it was taken from (`--prompt`,
+             `--prompt-file`, or the template's render of the default), so the
+             artifact names the conversation its numbers describe; a run whose
+             ids were given literally records `null`, because no text produced
+             them.
 
     tail     `/tmp/inkling2_tool_logits_tail[_fp32].json` carrying `promptIds`,
              `continuation` and the continuation positions' `positions` rows,
@@ -104,74 +109,19 @@ import re
 import struct
 import sys
 
-def _resolve_snapshot(pinned):
-    """The pinned directory, and NOTHING ELSE unless the operator says so.
+from inkling2_snapshot import (
+    resolve_snapshot,
+    snapshot_from_environment,
+    snapshot_name,
+)
 
-    A pin names a DIRECTORY, and a directory only exists once that revision has
-    been downloaded -- which is how a pin to an unpublished revision turned every
-    checkpoint-gated case into a silent skip (slice 82). The pin is therefore
-    the first choice, and it used to fall back to "the one snapshot here" with a
-    `note:` line.
-
-    That substitution is a defect in a TOOL WHOSE OUTPUT IS A CONFORMANCE
-    GOLDEN: the Swift side verifies the checkpoint's own identity
-    (`Inkling2CheckpointIdentity`), and this script does not, so a dump taken
-    against a different revision is numbers from a different model that every
-    gate downstream would read as the validated one's. A one-line note is not a
-    warning about that.
-
-    So the substitution now REFUSES unless `INKLING_ALLOW_OTHER_SNAPSHOT=1`, and
-    says what it is running against when it is given. With no snapshot at all
-    the pinned path is returned, so `from_pretrained` fails naming it.
-    """
-    if os.path.isdir(pinned):
-        return pinned
-    # The selftest uses no checkpoint, and it is the one mode advertised to run
-    # anywhere: resolving a snapshot at import time turned a missing download
-    # into a refusal that killed it before `main()` ran.
-    if "--selftest" in sys.argv:
-        return pinned
-    root = os.path.dirname(pinned)
-    if os.path.isdir(root):
-        candidates = sorted(
-            os.path.join(root, name) for name in os.listdir(root)
-            if os.path.isdir(os.path.join(root, name))
-        )
-        if len(candidates) == 1:
-            if os.environ.get("INKLING_ALLOW_OTHER_SNAPSHOT") != "1":
-                raise SystemExit(
-                    f"ERROR: {pinned} is absent, and the only snapshot here is\n"
-                    f"       {candidates[0]}\n"
-                    "       which is NOT the pinned revision. A reference dump taken "
-                    "from it is not the\n"
-                    "       validated checkpoint's numbers, and nothing in the dump "
-                    "says so.\n"
-                    "       Download the pinned revision, or set "
-                    "INKLING_ALLOW_OTHER_SNAPSHOT=1 to\n"
-                    "       run against this one and label the result as "
-                    "unvalidated."
-                )
-            print(
-                f"WARNING: {pinned} is absent; running against {candidates[0]}, which is "
-                "NOT the validated pin -- label any dump from this run as such."
-            )
-            return candidates[0]
-    return pinned
-
-
-# The revision a download produces. `ed40e7da...` was pinned here for a while and
-# is NOT published: a fresh machine has no such directory, so every run died in
-# `from_pretrained` on a path nothing had created. The name is the same one
-# `Inkling2PublishedTensorTests.snapshotRelativePath` pins, and
-# `Inkling2CheckpointIdentity` is what decides whether the bytes are the validated
-# checkpoint -- a directory name is a convenience, not identity.
-SNAPSHOT = _resolve_snapshot(os.environ.get(
-    "INKLING_SNAPSHOT",
-    os.path.expanduser(
-        "~/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/"
-        "snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
-    ),
-))
+# WHICH snapshot to run on is one question with one answer, read the same way by
+# every producer: `Tools/inkling2_snapshot.py` owns the canonical variable name,
+# the deprecated spelling it still accepts, the pinned hub path and the refusal to
+# substitute another revision. This block used to carry that logic itself, so a
+# shell that exported one of the three spellings set the pin for some tools and
+# nothing for the others.
+SNAPSHOT = resolve_snapshot(snapshot_from_environment())
 
 # What a dump records as its provenance, which is the DIRECTORY NAME and not the
 # path: the Swift reader (`inkling2RequireReferenceSnapshot`) compares it with
@@ -179,7 +129,7 @@ SNAPSHOT = _resolve_snapshot(os.environ.get(
 # here disagreed with a dump produced on this very machine and skipped every gate
 # that read it. The name is also the only part that is stable between machines --
 # a home directory is not.
-SNAPSHOT_NAME = os.path.basename(os.path.normpath(SNAPSHOT))
+SNAPSHOT_NAME = snapshot_name(SNAPSHOT)
 
 PROMPT_JSON = "/tmp/inkling2_tool_logits_ref.json"
 PROMPT_FULL = "/tmp/inkling2_tool_logits_full.npy"
@@ -442,6 +392,14 @@ def prompt_payload(ref, ids, source_text=None):
     One forward, not one per position: a causal forward's row at position p is
     the distribution after `ids[:p + 1]` either way, and the difference is
     minutes.
+
+    `source_text` is recorded as `provenance.prompt` and is the TEXT this dump was
+    taken from, so the artifact says which conversation its numbers describe. It
+    used to be a parameter no caller ever passed, so the field was written as
+    `null` on every run -- a provenance key that could never be set, which reads
+    as "the text is unknown" when it was in fact known to `main`. A run whose ids
+    were given literally (`--ids` / `--ids-file`) records `null` for the honest
+    reason: those ids did not come from any text.
     """
     if not ids:
         raise SystemExit("the prompt is empty, so there is no position to dump")
@@ -473,7 +431,7 @@ def prompt_payload(ref, ids, source_text=None):
     }, rows
 
 
-def tail_payload(ref, ids, count=DEFAULT_CONTINUATION):
+def tail_payload(ref, ids, count=DEFAULT_CONTINUATION, problems=None):
     """The reference's own greedy continuation, then its row at every one of
     those positions.
 
@@ -486,11 +444,21 @@ def tail_payload(ref, ids, count=DEFAULT_CONTINUATION):
 
     Returns `(payload, rows)` where `rows` are the continuation positions'
     full-width rows, in step order, for the raw `.bin` beside the JSON.
+
+    `problems`, when given, collects the self-consistency failures described
+    below. They are the producer's own admission that a stored row does not
+    belong to the continuation it is keyed at, so the caller turns them into a
+    CONTRACT problem and the dump is refused: a warning that still wrote the
+    canonical name meant a golden the tool had already called wrong was then
+    compared against the Swift port, and the mismatch read as a defect of the
+    port.
     """
     if not ids:
         raise SystemExit("the prompt is empty, so there is no position to continue from")
     if count < 1:
         raise SystemExit("--continuation must be at least 1")
+    if problems is None:
+        problems = []
     width = ref.width
 
     # The predictive row for a prefix, trimmed to the port's vocabulary.
@@ -538,10 +506,10 @@ def tail_payload(ref, ids, count=DEFAULT_CONTINUATION):
             default=0.0,
         )
         if got != expected or worst > 1e-4:
-            print(
-                f"WARNING: the greedy chain disagrees with one full forward at step {step}: "
+            problems.append(
+                f"the greedy chain disagrees with one full forward at step {step}: "
                 f"stored row ranks {got}, the forward ranks {expected}, worst relative "
-                f"difference {worst:.2e}"
+                f"difference {worst:.2e} -- the row is not the one its position holds"
             )
 
     positions = []
@@ -1039,6 +1007,23 @@ def _bump(values, index, amount=100.0):
     return copy
 
 
+class InconsistentReference(FakeReference):
+    """`FakeReference` whose row at one prefix disagrees with its full forward.
+
+    That is exactly the defect the one-forward check exists to catch -- a stored
+    row taken from the wrong prefix, or keyed one position off -- and it can only
+    be provoked by a reference whose own forwards do not agree with each other.
+    The bumped length is a CHAIN call that the full forward does not make, so the
+    disagreement is inside the dump rather than in both arms at once.
+    """
+
+    def rows(self, ids):
+        rows = super().rows(ids)
+        if len(ids) == 6:
+            rows[-1] = _bump(rows[-1], 0)
+        return rows
+
+
 def selftest():
     ref = FakeReference(vocabulary=41, width=24)
     ids = [3, 9, 14, 2, 7]
@@ -1072,14 +1057,35 @@ def selftest():
     assert top_ranking(trimmed) == (ranked, values), "the ranking is not repeatable"
 
     # The prompt dump.
-    prompt, rows = prompt_payload(ref, ids)
+    prompt, rows = prompt_payload(ref, ids, source_text="a prompt")
     assert len(rows) == len(ids) == len(prompt["positions"])
     assert all(len(row) == 24 for row in rows), "a stored row was not trimmed"
     assert not prompt_problems(prompt, 24), "; ".join(prompt_problems(prompt, 24))
     assert [entry["position"] for entry in prompt["positions"]] == list(range(len(ids)))
+    # `provenance.prompt` records the text the dump was taken from. It used to be a
+    # parameter no caller passed, so every dump wrote `null` there and the field
+    # could never be set; a literal-ids run still records null, because those ids
+    # came from no text.
+    assert prompt["provenance"]["prompt"] == "a prompt", prompt["provenance"]
+    assert prompt_payload(ref, ids)[0]["provenance"]["prompt"] is None, (
+        "a dump with no source text invented one"
+    )
 
     # The tail dump, and its sidecar.
-    tail, tail_rows = tail_payload(ref, ids, count=4)
+    tail_consistency = []
+    tail, tail_rows = tail_payload(ref, ids, count=4, problems=tail_consistency)
+    assert not tail_consistency, "; ".join(tail_consistency)
+
+    # And the check can FAIL: a reference whose prefixes disagree with its own
+    # full forwards must hand back a problem, because that problem is what turns
+    # the dump into a refused one. A print-only warning kept the canonical name,
+    # so a golden the tool already knew was inconsistent was compared against the
+    # Swift port and the mismatch was read as a defect of the port.
+    disagreement = []
+    tail_payload(InconsistentReference(vocabulary=41, width=24), ids, count=4,
+                 problems=disagreement)
+    assert disagreement, "an inconsistent reference produced no problem"
+    assert any("one full forward" in problem for problem in disagreement), disagreement
     assert len(tail["continuation"]) == 4, tail["continuation"]
     assert len(tail["positions"]) == 4, (
         f"{len(tail['positions'])} position row(s) for a 4-long continuation"
@@ -1444,20 +1450,27 @@ def run(argv):
         return 0
 
     def resolve_ids():
+        """`(ids, source_text)`: the ids to run on and the text they came from.
+
+        The text travels with them because `provenance.prompt` records it -- see
+        `prompt_payload`. Literal ids have no text, so they answer `None` rather
+        than a fabricated one.
+        """
         if args.ids_file:
             parts = open(args.ids_file).read().strip().split(",")
-            return [int(part) for part in parts if part.strip()]
+            return [int(part) for part in parts if part.strip()], None
         if args.ids:
-            return [int(part) for part in args.ids.split(",") if part.strip()]
+            return [int(part) for part in args.ids.split(",") if part.strip()], None
         if args.prompt_file:
             text = open(args.prompt_file).read()
-            return ref.tokenize(text)
-        return ref.tokenize(ref.render(args.prompt, args.effort))
+            return ref.tokenize(text), text
+        rendered = ref.render(args.prompt, args.effort)
+        return ref.tokenize(rendered), rendered
 
     if args.command == "prompt":
-        ids = resolve_ids()
+        ids, source_text = resolve_ids()
         print(f"prompt: {len(ids)} token(s)")
-        payload, rows = prompt_payload(ref, ids)
+        payload, rows = prompt_payload(ref, ids, source_text=source_text)
         # The reader probes `_fp32` FIRST, so an FP32 run has to write that name
         # or it is invisible to the gate it exists for.
         canonical_json = suffixed(args.out, args.dtype)
@@ -1482,16 +1495,23 @@ def run(argv):
         return status
 
     if args.command == "tail":
-        ids = resolve_ids()
+        ids, _source_text = resolve_ids()
         print(f"prompt: {len(ids)} token(s)")
-        payload, rows = tail_payload(ref, ids, count=args.continuation)
+        # The one-forward consistency check belongs in the CONTRACT problems, not
+        # in a warning beside them: a dump whose own producer saw a stored row
+        # disagree with its position is not a golden, and writing it under the
+        # gate's name made the Swift port answer for the reference's arithmetic.
+        consistency = []
+        payload, rows = tail_payload(
+            ref, ids, count=args.continuation, problems=consistency
+        )
         canonical_json = suffixed(args.out, args.dtype)
         canonical_bin = suffixed(args.bin_out, args.dtype)
         canonical_index = (
             canonical_bin[: -len(".bin")] + ".index.json"
             if canonical_bin.endswith(".bin") else canonical_bin + ".index.json"
         )
-        problems = tail_problems(payload, ref.width, count=args.continuation)
+        problems = tail_problems(payload, ref.width, count=args.continuation) + consistency
         status = report(problems, canonical_json, args.diagnostics_only)
         out_path = refused_name(canonical_json) if status else canonical_json
         out_bin = refused_name(canonical_bin) if status else canonical_bin
