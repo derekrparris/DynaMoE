@@ -907,17 +907,30 @@ public enum ChatPromptFormatter {
             return terminator
         }
         let markers = Inkling2PromptMarkers.familyDefault
-        guard let lastOpen = decoded.range(of: markers.model, options: .backwards)?.lowerBound
+        guard let lastOpen = decoded.range(of: markers.model, options: .backwards)?.upperBound
         else { return terminator }
-        let lastClose = decoded.range(of: markers.endMessage, options: .backwards)?.lowerBound
-        // No closer at all means the block is still open, which is the frozen
-        // tool call's shape. The OPEN test alone decides: a frozen payload is raw
-        // argument JSON, so an end-sampling marker inside it is payload text
-        // rather than a seal, and reading it as a seal wrote a turn with an open
-        // message block -- the shape the template never produces. A turn whose
-        // closer really does come last keeps its own bytes untouched.
-        let blockIsOpen = lastClose.map { lastOpen > $0 } ?? true
-        return blockIsOpen ? markers.endMessage + terminator : terminator
+        // Where the last block ends is `Inkling2MarkerScan`'s question, and this
+        // was the FIFTH copy of the closer scan -- a backwards search for the
+        // last one. That search reads a marker inside a FROZEN CALL's argument as
+        // the block's end: a `file_write` whose content quotes
+        // `<|end_message|>` has its quoted marker after the block's own opener, so
+        // the open block read as sealed, the turn was closed with the end-sampling
+        // marker alone, and `splitRenderedAssistantTurn` refuses that shape -- the
+        // pinned prefix is lost, silently. A payload ends where its JSON object
+        // ends, which is the one rule every other reader here already uses.
+        switch Inkling2MarkerScan.blockEnd(
+            in: decoded, from: lastOpen, payload: true, markers: markers
+        ) {
+        case .closer:
+            // A turn whose closer really does come last keeps its own bytes.
+            return terminator
+        case .payloadOpen, .payloadAbandoned, .unwritten:
+            // The frozen tool call's shape: the JSON may have closed without its
+            // closer, or still be arriving. Either way the block is OPEN, and the
+            // end-sampling marker alone writes a turn with an open message block
+            // -- the shape the template never produces.
+            return markers.endMessage + terminator
+        }
     }
 
     /// Where a harness-authored instruction lands relative to the turn before it.

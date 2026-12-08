@@ -100,6 +100,10 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         ]}
         """
         let request = try decodeRequest(body)
+        // The DEFAULT arm: the label is the id the result arrived with (the
+        // message carries no explicit `name`), which is what every family but one
+        // has always rendered. Resolving it is `namesToolResults`, a per-family
+        // decision rather than a protocol rule.
         let split = try OpenAIAdapter.splitMessages(request.messages)
         let system = split.systemPrompt
         let turns = split.turns
@@ -108,10 +112,19 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         XCTAssertEqual(turns[0].text, "run the tests")
         XCTAssertTrue(turns[1].text.contains("shell_run"))
         XCTAssertTrue(turns[1].text.contains("make test"))
-        // The result names the TOOL its call declared, not the opaque id.
-        XCTAssertEqual(turns[2].kind, .toolResult(name: "shell_run"))
-        XCTAssertTrue(turns[2].text.contains("Function result (shell_run)"))
+        XCTAssertEqual(turns[2].kind, .toolResult(name: "call_1"))
+        XCTAssertTrue(turns[2].text.contains("Function result (call_1)"))
         XCTAssertTrue(turns[2].text.contains("all green"))
+
+        // The arm Inkling 2 takes: its tool message header is the TOOL'S NAME, so
+        // the id is resolved against the assistant turn's declared call.
+        let named = try OpenAIAdapter.splitMessages(
+            request.messages, namesToolResults: true
+        )
+        XCTAssertEqual(named.turns[2].kind, .toolResult(name: "shell_run"))
+        XCTAssertTrue(named.turns[2].text.contains("Function result (shell_run)"))
+        XCTAssertTrue(named.turns[2].text.contains("all green"))
+        XCTAssertEqual(named.turns.map(\.role), turns.map(\.role))
     }
 
     // MARK: - Finish reasons
@@ -239,6 +252,9 @@ final class OpenAIAdapterLogicTests: XCTestCase {
             supportsThinkingLevels: levels,
             supportsVision: vision,
             visionCost: visionCost,
+            // DeepSeek V4.1 labels a tool result with the id it arrives with;
+            // only Inkling 2's template wants the resolved name.
+            toolResultsNameTheTool: false,
             weightsSizeGB: 475.25
         )
     }

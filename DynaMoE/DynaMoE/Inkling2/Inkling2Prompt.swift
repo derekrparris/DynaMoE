@@ -1050,7 +1050,10 @@ nonisolated public struct Inkling2Prompt: Sendable {
         for part in parts {
             switch part {
             case .text(let text):
-                output += rtok + markers.contentText + text + markers.endMessage
+                // The body is somebody else's text -- a user prompt, a tool
+                // payload, a system block -- so its marker literals are DATA and
+                // are neutralized by `textBlock`. See `escaped`.
+                output += textBlock(text, roleMarker: rtok)
             case .image(let grid):
                 guard role == "user" || role == "tool" else {
                     throw Inkling2PromptError.imageNotSupportedHere(role)
@@ -1069,6 +1072,69 @@ nonisolated public struct Inkling2Prompt: Sendable {
             }
         }
         return output
+    }
+
+    /// One TEXT block: the role marker, `<|content_text|>`, the body, and
+    /// `<|end_message|>`.
+    ///
+    /// The one place that shape is built. A tool message is the same shape with
+    /// the tool's name inside the role marker, so `Inkling2ToolDialect.resultTurn`
+    /// -- what the LIVE agent loop appends -- calls this rather than assembling
+    /// the markers itself. The live continuation is what the pinned prompt was
+    /// recorded from, so a rebuilt history that rendered a result differently
+    /// from this is a lost prefix, and a body escaped in one path but not the
+    /// other is a lost prefix too.
+    func textBlock(_ text: String, roleMarker: String) -> String {
+        roleMarker + markers.contentText + escaped(text) + markers.endMessage
+    }
+
+    /// Neutralizes this family's marker literals in text whose author is not the
+    /// model, so a marker cannot forge a block boundary.
+    ///
+    /// The same rule DeepSeek V4.1's renderer applies, for the same reason: a
+    /// zero-width no-break space after the leading `<` keeps the visible text
+    /// intact (a reader sees `<|end_message|>`, the tokenizer no longer sees the
+    /// added token) and breaks the exact spelling. Every marker in
+    /// `Inkling2PromptMarkers` is an ADDED TOKEN, so a literal one inside a
+    /// content block CLOSES it: a `shell_run` of a page, or a `file_read` of a
+    /// source file, carrying `<|end_message|>` used to end the tool block it
+    /// landed in and let the rest of somebody else's bytes speak as the model.
+    ///
+    /// It lives HERE rather than only in the sanitizer because the sanitizer's
+    /// pass is chosen by TOOL NAME: a local-file tool takes the narrow pass on
+    /// purpose (so an edit anchor still matches the file on disk), which by
+    /// design leaves family markers live, and a tool payload can also arrive
+    /// from an API client whose own path never sanitized it. This is the layer
+    /// that knows which text is untrusted, so it is the layer that closes the
+    /// hole -- `PromptMarkers`'s note names the trade the narrow pass makes, and
+    /// this is the other half of it.
+    ///
+    /// Applied to user, system and tool bodies and NOT to the model's own
+    /// assistant turns: those are the turn's generation and what the pinned
+    /// prefix was recorded from, and rendering them differently would lose the
+    /// prefix (the same asymmetry `DeepSeekV41PromptDialect` uses).
+    public func escaped(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let literals = [
+            markers.system, markers.user, markers.model, markers.tool,
+            markers.contentText, markers.contentImage, markers.contentThinking,
+            markers.contentModelEndSampling, markers.endMessage, markers.beginOfText,
+            markers.imagePlaceholder, markers.contentInvokeToolJSON,
+            markers.contentInvokeToolText, markers.contentXML, markers.contentToolError
+        ]
+        .filter { !$0.isEmpty }
+        // Longest first, so a literal that is a prefix of another cannot shorten
+        // the one that should have matched.
+        .sorted { $0.count > $1.count }
+        var out = text
+        for literal in literals {
+            guard let first = literal.first else { continue }
+            out = out.replacingOccurrences(
+                of: literal,
+                with: String(first) + "\u{FEFF}" + String(literal.dropFirst())
+            )
+        }
+        return out
     }
 
     /// Every attachment's grid in RENDER ORDER, which is the order the marker

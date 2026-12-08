@@ -8175,6 +8175,128 @@ the model-bound device/graph suites, which this round did not change; the log is
 `python3 Tools/plan_lint.py` reports **0 findings** and every touched `Tools/*.py --selftest` exits 0. The three
 refusals alone: `-only-testing:DynaMoETests/Inkling2ImageDecodeRefusalTests`.
 
+### Slice 129: The eighteenth PR review, the routed scale nothing published, and the frame that jumped backwards
+
+**What it is.** An eighteenth consolidated review of this PR (#108): five reviews distilled into four
+"must fix or must claim" items, one real defect, seven latent notes and a PR-description gap. All five
+behaviour findings are fixed, six of the seven latent notes are fixed, and the seventh is recorded with the
+reason it cannot be closed here. Two of the four must-fix items were contradictions between a comment and
+its own code, which is why they read as "small" and had gone unnoticed.
+
+**`route_scale` answered 1 where its own comment forbids a default (MEDIUM, the review's #1).**
+`resolveRouteScale` returned `1` for "neither spelling published" while the paragraph above it said that
+defaulting a checkpoint to 1.0 "answers it in prose with every routed expert multiplied by one". The
+published value is **8.0**, so a config that lost the key (a converter, a hand-edit) loaded clean, validated
+and ran a different model. `routeScale` also appeared in no check in `validate()` -- only in the field and
+the decode call -- so a stated `-8.0`, `0` or NaN reached the router as written. Badly, `(nil, nil)` is now
+a refusal (`missingField`, naming both spellings) and `validate` requires it finite and positive. A JSON
+`null` counts as absent, so the tolerant-reader case that used `route_scale: null` to prove "null is not the
+wrong kind" had to move to `q_bias`/`hidden_act` -- the reader's rule is unchanged and is still asserted.
+
+**Log scaling could be declared ON and answered OFF (MEDIUM, the review's #2).** `tau = 1 + alpha *
+log(max((p + 1) / floor, 1))`, so `alpha == 0` is `tau == 1`: scaling off. `log_scaling_alpha` defaulted to
+`0` when absent and `validate` accepted `>= 0`, i.e. it asserted scaling was on with the coefficient that
+turns it off. The published pair is **8192 / 0.1** (1.2502 at 100k positions). An alpha is now REQUIRED
+whenever the floor is published, and `validate` requires it strictly positive and finite; a floor of 0 is
+still the checkpoint saying it does not scale, and there alpha stays unread.
+
+**Both API routes changed every other family's tool-result prompt (MUST CLAIM, the #3).** The adapters
+resolved a tool result's call id to the tool's NAME for the log label, which was needed for this family's
+`<|message_tool|>NAME<|content_text|>` header -- and it fired for Qwen, Ling, Gemma, Spark, DeepSeek V4.1 and
+Nanbeige too, whose replayed conversations then rendered bytes they never had. The label is also what picks
+the sanitizer's narrow or broad pass, so client-supplied text was deciding a security pass for every family.
+`LoadedModelInfo.toolResultsNameTheTool` makes it a fact about the LOADED checkpoint (`modelConfig?
+.isInkling2Model`), `splitMessages(_:namesToolResults:)` defaults to `false`, and the routes pass the fact:
+this family resolves the id, everything else renders exactly what it rendered before (its own `name`, else
+the id). Both adapter cases now pin BOTH arms rather than only the resolved one.
+
+**A tool payload's markers were live syntax because the pass is chosen by tool name (MEDIUM, the #4).** The
+narrow sanitizer pass leaves family markers alone on purpose (an edit anchor must still match the file on
+disk), and `shell_run`/`file_read` take it -- so a page or a source file carrying `<|end_message|>` closed
+the tool block it landed in and the rest of those bytes spoke as the model. DeepSeek V4.1 answers this in
+its RENDERER rather than in the sanitizer, and this family now does the same: `Inkling2Prompt.escaped`
+inserts a zero-width no-break space after the leading `<` of every marker in the vocabulary, and
+`Inkling2Prompt.textBlock` applies it to user, system and tool bodies -- never to the model's own assistant
+turn, which is the generation the pin was recorded from. `Inkling2ToolDialect.resultTurn` (the LIVE loop's
+builder) now builds through `textBlock`, so the live continuation and the history rebuild are one function
+and cannot drift; the published-checkpoint turn proves it end to end: **241 spliced == 241 re-encoded**,
+210 of 241 positions resumed, answer intact.
+
+**The marker scan's first-closer fallback really was not monotone, and the fix needs two halves (the #5).**
+The review's shape reproduces. `before <|end_message|> after`, cut one character at a time, renders
+`before <|end_message|> after` at offset 76 and then `before  after` at 77 (the closer consumed, the prose after it appended by the call
+branch), and the deciding closer at 106 jumps back to the marker-inclusive answer -- a snapshot that SHRANK,
+which `safeStreamDelta` answers with "" for the rest of the turn. The cause is not the fallback itself but
+`rest.isEmpty` counting as a decision: a frame that ends exactly ON a closer has not decided anything, and
+the `before  after` step is the caller consuming that closer and settling what followed it. So `closerEndsBlock`
+is the one rule now (a successor opener follows, or the turn is over), `boundary` reports `decided`, and both
+callers stop after an undecided closer WITHOUT advancing. The review's own suggestion -- answer "not decided"
+while streaming -- was tried first and is recorded here because it FAILED: measured on the existing corpus,
+the prose `Inkling2MarkerScanTests` had already sent disappeared one character later, because settling
+nothing of a block whose kind is undecided also throws away the text before its marker. The corpus case is
+what caught it; `testACloserWithNoSuccessorYetOnlyGrowsWhileTheTurnStreams` is the witness for this shape and
+fails on the pre-fix code at offset 77.
+
+**Six latent notes, fixed one line each.** (1) `vision_config` and `mtp_config` were never crossed by
+`refuseMalformedOptionalFields`, and `int()` answers nil for a fractional JSON number, so
+`native_patch_size: 20.5` took the `?? 20` fallback -- a tower geometry the checkpoint never wrote, and one
+that happens to satisfy the `cellSize` guard. Both sub-spec decodes now call the same table. (2) `unpackRows`
+failed open twice: a short bank returned ONE row and only `count > 1` sliced, so a full layer whose bank lost
+a row fed the same vector to Q, K and V (`runVisit` takes `reads[0]` three times when `reads.count == 1`).
+It throws now, and a one-row read is one row rather than "whatever the tensor is". (3) `assistantTurnSeal` was
+a fifth closer scan, searching BACKWARDS for the last one, so a frozen call whose argument quotes the closer
+read as sealed and its block was written open -- the shape `splitRenderedAssistantTurn` refuses. It asks
+`blockEnd` now, like every other reader. (4) `inkling_gate_vector_f32` had no row bound: the row is a
+threadgroup index and `outVector` is `rank` floats, so a wider grid wrote past the output AND read a whole
+BF16 row past the matrix. The bound is a `rank` constant, checked first (before any barrier), and the kernel
+case dispatches `rank + 2` groups against two sentinel rows. (5) An FP8 projection whose width is not a
+multiple of 32 makes the kernels RETURN EARLY, i.e. answer zeros, and an MSL kernel cannot refuse; the store
+already refuses that shape when it is built, so the same invariant is now stated where the dispatch is
+decided. (6) `kvBytesPerTokenPerFullVisit` priced K+V for ONE head -- 8x under at the published 8 heads of
+128 -- and nothing read it, which is exactly why the dead figure was corrected instead of left for the next
+reader.
+
+**Recorded and NOT fixed: `unpaddedVocabSize ?? vocabSize`.** A checkpoint that pads its unembedding without
+declaring `unpadded_vocab_size` lets the sampler read the padding rows. The band is not otherwise knowable
+from the config -- the padding rows are real rows of a real table, and the only other witness is
+`tokenizer.json`'s own vocabulary, which the load path hashes but does not parse -- so a "fix" here would be
+a guess that could refuse a legal checkpoint. What it takes is spelled out rather than deferred: parse
+`tokenizer.json`'s model vocab at load and refuse the pair when it is SHORTER than `vocab_size` with no
+declared padding.
+
+**The PR description omitted four shared changes.** The FIFO/`SlotDrain` rewrite, the two preparation-window
+caches (slices 109/110), the `TestServerPorts` registry and the two Metal kernel bounds fixes are all visible
+to other families -- the queue and the caches to every turn, the registry to every app-hosted suite, the
+kernels to DeepSeek V4.1 and to the dense path -- and a reviewer reading "nothing else changes" could not
+see any of them. All four are in the description now, in a section that says which side of the family
+boundary each one sits on.
+
+**Verification.** The eight suites this slice touches (`Inkling2ConfigTests` 31, `Inkling2MarkerScanTests` 19,
+`Inkling2QueryUnpackingTests` 3, `ChatPromptFormatterConversationTests` 29,
+`ChatPromptFormatterTurnTerminatorTests` 23, `ChatPromptFormatterTerminatorVocabularyTests` 5,
+`OpenAIAdapterLogicTests` 45, `AnthropicAdapterLogicTests` 4) run **159, 0 failures**; the gate-vector kernel
+case passes at 64 x 4608 to **1.98e-07** with its sentinel rows untouched; and the published-checkpoint tool
+turn -- the family's only end-to-end tool witness, and the case slice 128 had to stop inside at `-Onone` --
+was run at `-O` to **66.4 s, green**, with `splice == reencode true`, 210 of 241 positions resumed and the
+answer intact. Every new case was then proven able to fail: eight defects (the routed-scale default, its
+missing validation, the log-alpha branch, the log-alpha validation, the fail-open query bank, the unescaped
+text block, the backward closer scan and the missing sub-spec check) were injected in two builds and each
+named case went red, then green again after the revert.
+
+The full Inkling2 sweep at `-O` (52 classes, the heavy host cases included -- the trap slice 128 was stopped
+by) ran **530 tests, 73 skipped, 1 failure in 40m35s**, and the failure was this slice's own: 
+`Inkling2PromptTests.testAQuotedRoleMarkerIsNotAnAlreadyTemplatedPrompt` required a user message's quoted
+`<|message_user|>` to reach the model VERBATIM, which is exactly the shape the new escaping neutralizes. The
+case's intent -- the question survives and the template still applies -- is kept, and its assertion now
+demands the neutralized form plus exactly ONE literal marker in the whole prompt; it is green (14/14) after
+the change. So the escaping's blast radius is one pinned assertion, and that assertion was asking for the
+injectable bytes. The shared side is green too: the twelve suites the tool-result label and the prompt
+escaping reach (`OpenAIAdapterLogicTests`, `AnthropicAdapterLogicTests`, `ReasoningRoundTripTests`,
+`ServerQueueLogicTests`, `TestServerPortTests`, `ServerRequestLogLogicTests`, `ServerHardeningLogicTests`,
+`ServerToolArgumentTests`, `TurnToolMaskTests`, `PrefixAsOfDateTests`, `ServerStreamSafetyTests`,
+`ServingIdentityTests`, `ModelDogfoodAndPrefixCacheTests`) run **248 tests, 8 skipped, 0 failures**.
+`python3 Tools/plan_lint.py` reports 0 findings.
+
 ## 6. Verification commands
 
 Use fully qualified destinations and three-part test identifiers. On this machine prefix with `DEVELOPER_DIR` if `xcode-select` points to Command Line Tools. Always inspect per-case passed lines.

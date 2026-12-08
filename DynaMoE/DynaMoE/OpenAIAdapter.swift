@@ -1477,7 +1477,9 @@ enum OpenAIAdapter {
     /// re-tokenizes the whole conversation every turn, so each turn's prompt
     /// can no longer extend the previous turn's pinned prompt+generation and
     /// multi-turn requests fully re-prefill.
-    static func splitMessages(_ messages: [OpenAIChatRequest.Message]) throws -> ServerPromptSplit {
+    static func splitMessages(
+        _ messages: [OpenAIChatRequest.Message], namesToolResults: Bool = false
+    ) throws -> ServerPromptSplit {
         let systemTexts = messages
             .filter { $0.role == "system" || $0.role == "developer" }
             .compactMap(\.contentText)
@@ -1490,9 +1492,13 @@ enum OpenAIAdapter {
         }
 
         var split = ServerPromptSplit(systemPrompt: systemPrompt)
-        // A tool result names its call by id, and the family templates want the
-        // TOOL'S NAME (Inkling 2's tool message header is the name). The id is
-        // resolved against the calls earlier assistant turns declared.
+        // A tool result names its call by id, and exactly one family's template
+        // wants the tool's NAME: Inkling 2 writes `<|message_tool|>NAME<|content_text|>`.
+        // The id is resolved against the calls earlier assistant turns declared,
+        // and ONLY when that family is the one rendering -- see the same note in
+        // `AnthropicAdapter.splitMessages`. Every other family labels a result
+        // with the id or the explicit `name` it always did, so its replayed
+        // conversations render the same bytes they rendered before.
         var toolNamesByID: [String: String] = [:]
         for message in conversation {
             // A picture belongs to the turn it was sent with. Only a user turn can
@@ -1520,8 +1526,12 @@ enum OpenAIAdapter {
                     lines.append("\(content)")
                 }
                 if let calls = message.toolCalls, !calls.isEmpty {
-                    for call in calls {
-                        if let id = call.id, !id.isEmpty { toolNamesByID[id] = call.function.name }
+                    // Only recorded when a result will actually read it -- see
+                    // the note on `toolNamesByID` above.
+                    if namesToolResults {
+                        for call in calls {
+                            if let id = call.id, !id.isEmpty { toolNamesByID[id] = call.function.name }
+                        }
                     }
                     let rendered = calls.map { call in
                         var obj: [String: String] = ["name": call.function.name]
@@ -1549,10 +1559,19 @@ enum OpenAIAdapter {
             case "tool", "function":
                 // Same guard as the Anthropic route: an empty `name`, an empty id
                 // or an empty resolved name would render `Function result ():`.
-                let resolved = message.name
-                    ?? message.toolCallId.flatMap { toolNamesByID[$0] }
-                    ?? message.toolCallId ?? ""
-                let label = resolved.isEmpty ? "tool" : resolved
+                let label: String
+                if namesToolResults {
+                    let resolved = message.name
+                        ?? message.toolCallId.flatMap { toolNamesByID[$0] }
+                        ?? message.toolCallId ?? ""
+                    label = resolved.isEmpty ? "tool" : resolved
+                } else {
+                    // The explicit `name` first, then the id: what this route has
+                    // always sent, and the id is what a call's tool-result turns
+                    // reference. Resolving it to a NAME is the Inkling 2 shape.
+                    let resolved = message.name ?? message.toolCallId ?? ""
+                    label = resolved.isEmpty ? "tool" : resolved
+                }
                 let args = message.contentText ?? "(no result)"
                 // A TOOL RESULT, not an ordinary user turn: the family decides how
                 // one is rendered (Nanbeige wraps it in `<tool_response>` inside a

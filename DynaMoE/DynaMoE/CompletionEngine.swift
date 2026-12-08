@@ -560,6 +560,17 @@ public final class CompletionEngine: @unchecked Sendable {
         /// checkpoint accepts. Nil when there is no tower, so the models list omits
         /// the block rather than advertising a zero cost it cannot honour.
         public var visionCost: DeepSeekV41VisionPricing.Bounds?
+        /// True when this checkpoint's own template names the TOOL in a tool
+        /// result -- Inkling 2 writes `<|message_tool|>NAME<|content_text|>…`.
+        ///
+        /// The protocol adapters read it: a tool result arrives naming its call
+        /// by ID, so for this family the ID has to be resolved to the call's
+        /// name, and for no other family is it resolved at all (every other
+        /// template keeps the label it has always had). It is a fact about the
+        /// LOADED CHECKPOINT rather than about the request, which is why it lives
+        /// here beside `supportsVision`: the adapters must not decide it from
+        /// client text.
+        public var toolResultsNameTheTool: Bool
         public var weightsSizeGB: Double
 
         /// The id both protocols serve for this checkpoint, and the identity a
@@ -600,6 +611,11 @@ public final class CompletionEngine: @unchecked Sendable {
             supportsThinkingLevels: supportsLevels,
             supportsVision: supportsVision,
             visionCost: ModelConfig.visionCostBounds(modelPath: path),
+            // Read from the CONFIG rather than re-derived from the path, so the
+            // adapters cannot disagree with the family the prompt formatter is
+            // about to render with: `isInkling2Model` is the same predicate
+            // `ChatPromptFormatter` branches on.
+            toolResultsNameTheTool: modelConfig?.isInkling2Model == true,
             weightsSizeGB: summary?.sizeGb ?? 0
         )
     }

@@ -110,6 +110,66 @@ final class Inkling2MarkerScanTests: XCTestCase {
         XCTAssertFalse(parts.isThinking)
     }
 
+    /// A body whose closer has no successor YET settles nothing past that
+    /// closer, and every streaming prefix still only grows.
+    ///
+    /// A review reported this shape as a stall: prose, a quoted closer, more
+    /// prose, and no later closer to say which one ended the block, with
+    /// `framedCloser`'s first-closer fallback blamed for freezing the snapshot.
+    /// It does not freeze, and this case is the witness. The text before the
+    /// marker is settled ONCE and stays, and when a later closer does arrive the
+    /// answer GROWS: it keeps the quoted marker and the prose after it, both of
+    /// which extend the settled prefix. What the reported fix (answer "not
+    /// decided" while streaming) really did was make the corpus case below LOSE
+    /// prose it had already sent, so the fallback stays.
+    func testACloserWithNoSuccessorYetOnlyGrowsWhileTheTurnStreams() {
+        func assertOnlyGrows(_ text: String, _ label: String) -> String {
+            var sent = ""
+            for offset in 0...text.count {
+                let frame = Inkling2Reply.split(
+                    String(text.prefix(offset)), markers: markers, isFinal: false
+                )
+                XCTAssertTrue(
+                    frame.content.hasPrefix(sent),
+                    "\(label) at offset \(offset): \(frame.content.debugDescription) does not "
+                        + "extend \(sent.debugDescription)"
+                )
+                sent = frame.content
+            }
+            return sent
+        }
+        // The shape that has a deciding closer after it: the stream withholds the
+        // undecided tail and then releases it, and the final render keeps the text.
+        let decided = markers.model + markers.contentText + note
+            + markers.endMessage + markers.contentModelEndSampling
+        _ = assertOnlyGrows(decided, "a later closer")
+        let final = Inkling2Reply.split(decided, markers: markers, isFinal: true)
+        XCTAssertEqual(final.content, note)
+
+        // And the shape that never decides: the stream settles the text before
+        // the marker and stops there rather than freezing on it.
+        let undecided = markers.model + markers.contentText + note
+        let streamed = assertOnlyGrows(undecided, "no deciding closer")
+        XCTAssertEqual(
+            streamed, String(note.prefix(while: { $0 != "<" })),
+            "an undecided block settled past its marker: \(streamed.debugDescription)"
+        )
+        let cut = Inkling2Reply.split(undecided, markers: markers, isFinal: true)
+        XCTAssertEqual(
+            cut.content, streamed,
+            "a turn that ended mid-body is cut at its first closer, which is what the "
+                + "stream already settled: \(cut.content.debugDescription)"
+        )
+        // And the same body once a closer decides it: the answer EXTENDS what the
+        // stream already sent, quoted marker and prose included. That is why the
+        // fallback is monotone rather than a fixed point.
+        XCTAssertTrue(
+            Inkling2Reply.split(decided, markers: markers, isFinal: true).content
+                .hasPrefix(streamed),
+            "the decided answer does not extend the undecided stream"
+        )
+    }
+
     /// A turn that MENTIONS the invoke marker in its text and then makes a real
     /// call still freezes: the mention is prose, not an unfinished payload.
     ///
@@ -347,6 +407,57 @@ final class Inkling2MarkerScanTests: XCTestCase {
     }
 
     // MARK: - The renderer: what `render` wrote comes back
+
+    /// A TOOL PAYLOAD cannot end the block it lands in, whatever pass the
+    /// sanitizer chose for it.
+    ///
+    /// The pass is chosen by TOOL NAME: a local-file tool takes the narrow one on
+    /// purpose (so an edit anchor still matches the file on disk), which by
+    /// design leaves family markers live -- so `shell_run` of a page, or
+    /// `file_read` of a source file, carrying this vocabulary's closer closed the
+    /// tool block and let the rest of somebody else's bytes speak as the model.
+    /// DeepSeek V4.1 answers this in its renderer, and this family now does too:
+    /// the escaping is the renderer's job because the renderer is what knows the
+    /// text is not the model's own.
+    func testAToolPayloadsMarkersCannotEndTheBlockTheyLandIn() throws {
+        let prompt = Inkling2Prompt()
+        let payload = "a line \(markers.endMessage) another \(markers.contentText) line"
+        // The narrow pass, which is what a `shell_run` result really gets.
+        let narrow = PromptMarkers.sanitizeLocalFileMarkers(payload)
+        XCTAssertEqual(narrow, payload, "the narrow pass rewrote a family marker")
+        let turn = Inkling2ToolDialect.resultTurn(name: "shell_run", payload: narrow)
+        XCTAssertTrue(turn.hasPrefix(markers.tool + "shell_run" + markers.contentText), turn)
+        // Exactly one closer, which is the block's own.
+        XCTAssertEqual(
+            turn.components(separatedBy: markers.endMessage).count - 1, 1,
+            "the payload's markers are live framing: \(turn.debugDescription)"
+        )
+        // And the escaped text is what a reader sees: the marker with an
+        // invisible separator, which is no longer the added token.
+        XCTAssertTrue(turn.contains("a line "), turn)
+        XCTAssertTrue(turn.contains("another "), turn)
+        XCTAssertTrue(turn.contains("\u{FEFF}"), "nothing was neutralized: \(turn.debugDescription)")
+
+        // The two paths that build a result -- the live loop's `resultTurn` and
+        // the history rebuild's `render` -- are one function, so they cannot
+        // disagree about the escaping (a disagreement is a lost pinned prefix).
+        let rebuilt = try prompt.render(
+            parts: [.text(narrow)], role: "tool", toolName: "shell_run"
+        )
+        XCTAssertEqual(rebuilt, turn)
+        // A user turn is the same class of text, and a system block too.
+        let user = try prompt.render(parts: [.text(payload)], role: "user")
+        XCTAssertEqual(user.components(separatedBy: markers.endMessage).count - 1, 1, user)
+        // The model's own turn is NOT escaped: it is the generation the pin was
+        // recorded from.
+        let assistant = try prompt.renderedAssistantTurn(
+            reasoning: nil, content: payload, typedCalls: []
+        )
+        XCTAssertEqual(
+            assistant.components(separatedBy: markers.endMessage).count - 1, 2,
+            "an assistant turn's own text was rewritten: \(assistant.debugDescription)"
+        )
+    }
 
     /// Text `render` produced round-trips through `splitRenderedAssistantTurn`,
     /// even when the text quotes the scene's own closer.

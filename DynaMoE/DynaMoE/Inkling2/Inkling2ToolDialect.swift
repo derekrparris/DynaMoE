@@ -356,9 +356,19 @@ nonisolated public enum Inkling2ToolDialect {
 
     /// A tool result as the next turn sees it: the family's own tool message,
     /// the tool's name after the role marker, and the payload as a text block.
+    ///
+    /// The LIVE continuation's builder, and it builds through
+    /// `Inkling2Prompt.textBlock` -- the same function the history rebuild's
+    /// `render(parts:role:)` uses. That is the point rather than convenience:
+    /// the live continuation is what the pinned prompt was recorded from, so a
+    /// payload escaped here and not there is a different byte string and the
+    /// follow-up re-prefills the whole conversation. It is also what makes the
+    /// payload safe: the block neutralizes this family's marker literals, and a
+    /// tool payload is exactly the text whose author is somebody else.
     public static func resultTurn(
         name: String, payload: String, markers: Inkling2PromptMarkers = .familyDefault
     ) -> String {
-        markers.tool + name + markers.contentText + payload + markers.endMessage
+        Inkling2Prompt(markers: markers)
+            .textBlock(payload, roleMarker: markers.tool + name)
     }
 }

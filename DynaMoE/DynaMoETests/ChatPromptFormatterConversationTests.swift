@@ -844,6 +844,45 @@ final class ChatPromptFormatterTurnTerminatorTests: XCTestCase {
             "a turn that already closed its block is not sealed twice"
         )
     }
+
+    /// A frozen call whose ARGUMENT quotes the block's own closer is still open.
+    ///
+    /// The seal was a fifth copy of the closer scan, searching BACKWARDS for the
+    /// last one -- so a `file_write` whose content carries `<|end_message|>` put
+    /// the last closer after the block's opener, the open block read as sealed,
+    /// and the turn was written back with the end-sampling marker alone: the
+    /// shape `splitRenderedAssistantTurn` refuses, i.e. the pinned prefix gone on
+    /// the next turn. Where a block ends is `Inkling2MarkerScan`'s question, and
+    /// a payload ends where its JSON OBJECT ends.
+    func testAFrozenCallWhoseArgumentQuotesTheCloserIsStillSealed() throws {
+        let markers = Inkling2PromptMarkers.familyDefault
+        let inkling = try config("inkling2_loop")
+        let frozen = markers.model + "file_write" + markers.contentInvokeToolJSON
+            + "{\"name\":\"file_write\",\"args\":{\"path\":\"a.txt\",\"content\":\"before "
+            + markers.endMessage + " after\"}}"
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnSeal(
+                forRawDecodedTurn: frozen, modelConfig: inkling
+            ),
+            markers.endMessage + markers.contentModelEndSampling,
+            "the quoted marker was read as the block's end"
+        )
+        // The same call once it really closed is sealed exactly as before.
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnSeal(
+                forRawDecodedTurn: frozen + markers.endMessage, modelConfig: inkling
+            ),
+            markers.contentModelEndSampling
+        )
+        // And a completed TEXT turn whose body quotes the closer is not re-sealed.
+        let text = markers.model + markers.contentText + "before " + markers.endMessage
+            + " after" + markers.endMessage
+        XCTAssertEqual(
+            ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: text, modelConfig: inkling),
+            markers.contentModelEndSampling,
+            "a turn that closed its block was closed again"
+        )
+    }
 }
 
 /// The tag the stale fallback appended is not merely the wrong name for this

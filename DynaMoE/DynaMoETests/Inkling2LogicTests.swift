@@ -590,6 +590,116 @@ final class Inkling2ConfigTests: XCTestCase {
         }
     }
 
+    /// A checkpoint that publishes NEITHER spelling of the routed scale is
+    /// refused, and so is one whose value cannot mean a scale.
+    ///
+    /// `(nil, nil)` used to answer `1`, which is the one outcome the case above
+    /// exists to prevent: the published value is 8.0, so a config that lost the
+    /// key (a converter, a hand-edited file) loaded clean, validated and
+    /// multiplied every routed expert by one. Nothing else in the file implies
+    /// the number, so there is no honest default. The second half is the same
+    /// class one level down: `route_scale` was read and never validated, so a
+    /// stated `0`, a negative or a NaN reached the router as written.
+    func testTheRouteScaleMustBePublishedAndPositive() throws {
+        let neither = Self.smallJSON.replacingOccurrences(
+            of: "\"route_scale\": 8.0,\n", with: ""
+        )
+        XCTAssertNotEqual(neither, Self.smallJSON, "the fixture no longer carries route_scale")
+        XCTAssertThrowsError(try config(neither)) { error in
+            guard case Inkling2ConfigError.missingField(let field)? =
+                error as? Inkling2ConfigError else {
+                return XCTFail("expected a missing-field refusal, got \(error)")
+            }
+            XCTAssertTrue(field.contains("route_scale"), field)
+        }
+        // An HF-spelled checkpoint that lost the OTHER spelling is the same
+        // absence, so the refusal cannot be satisfied by renaming the key.
+        for bad in ["0", "-8.0"] {
+            let text = Self.smallJSON.replacingOccurrences(
+                of: "\"route_scale\": 8.0", with: "\"route_scale\": \(bad)"
+            )
+            XCTAssertThrowsError(try config(text), "route_scale \(bad) was accepted") { error in
+                guard case Inkling2ConfigError.invalidField(let field, let detail)? =
+                    error as? Inkling2ConfigError else {
+                    return XCTFail("expected a field refusal for \(bad), got \(error)")
+                }
+                XCTAssertEqual(field, "route_scale")
+                XCTAssertTrue(detail.contains(bad), detail)
+            }
+        }
+        // The published value still loads, so the guard did not refuse the model.
+        XCTAssertEqual(try config().routeScale, 8)
+    }
+
+    /// Attention's log scaling cannot be declared ON and answered OFF.
+    ///
+    /// `tau = 1 + alpha * log(max((p + 1) / floor, 1))`, so a floor without an
+    /// alpha took `?? 0` and ran `tau == 1` -- unscaled -- while `validate`
+    /// asserted scaling was on. The published pair is 8192 and 0.1, which is a
+    /// 1.2502 query scale at 100k positions; `alpha == 0` stated outright is the
+    /// same contradiction and is refused with it.
+    func testLogScalingCannotBeDeclaredOnAndAnsweredOff() throws {
+        let noAlpha = Self.smallJSON.replacingOccurrences(
+            of: "\"log_scaling_alpha\": 0.1,", with: ""
+        )
+        XCTAssertNotEqual(noAlpha, Self.smallJSON, "the fixture no longer carries the alpha")
+        XCTAssertThrowsError(try config(noAlpha)) { error in
+            guard case Inkling2ConfigError.missingField(let field)? =
+                error as? Inkling2ConfigError else {
+                return XCTFail("expected a missing-field refusal, got \(error)")
+            }
+            XCTAssertTrue(field.contains("log_scaling_alpha"), field)
+        }
+        let zero = Self.smallJSON.replacingOccurrences(
+            of: "\"log_scaling_alpha\": 0.1", with: "\"log_scaling_alpha\": 0.0"
+        )
+        XCTAssertThrowsError(try config(zero)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, _)? =
+                error as? Inkling2ConfigError else {
+                return XCTFail("expected a field refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "log_scaling_n_floor/log_scaling_alpha")
+        }
+        XCTAssertEqual(try config().logScalingAlpha, 0.1)
+    }
+
+    /// `vision_config` and `mtp_config` cross the same malformed-value check as
+    /// the text tower.
+    ///
+    /// They did not, and `int()` answers nil for a fractional JSON number, so
+    /// `native_patch_size: 20.5` took the `?? 20` fallback and loaded a tower
+    /// geometry the checkpoint never wrote -- one that happens to satisfy the
+    /// `cellSize` guard, which is what made it invisible.
+    func testASubSpecsMalformedFieldIsRefusedRatherThanDefaulted() throws {
+        let vision = Self.smallJSON.replacingOccurrences(
+            of: "\"text_config\": {",
+            with: "\"vision_config\": {\"hidden_size\": 8, \"num_hidden_layers\": 2, "
+                + "\"num_attention_heads\": 2, \"native_patch_size\": 20.5}, \"text_config\": {"
+        )
+        XCTAssertNotEqual(vision, Self.smallJSON, "the fixture no longer carries text_config")
+        XCTAssertThrowsError(try config(vision)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, let detail)? =
+                error as? Inkling2ConfigError else {
+                return XCTFail("expected a field refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "vision_config.native_patch_size")
+            XCTAssertTrue(detail.contains("integer"), detail)
+        }
+        let mtp = Self.smallJSON.replacingOccurrences(
+            of: "\"text_config\": {",
+            with: "\"mtp_config\": {\"hidden_size\": 8, \"num_hidden_layers\": 1, "
+                + "\"num_attention_heads\": 2, \"num_key_value_heads\": 2, \"head_dim\": 4, "
+                + "\"block_size\": 2.5}, \"text_config\": {"
+        )
+        XCTAssertThrowsError(try config(mtp)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, _)? =
+                error as? Inkling2ConfigError else {
+                return XCTFail("expected a field refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "mtp_config.block_size")
+        }
+    }
+
     /// `hidden_act` is allow-listed because the checkpoint publishes it, but this
     /// decoder's feed-forward is SwiGLU, so any other activation is a graph it
     /// cannot run: refused by name instead of silently answered with silu.
@@ -748,12 +858,16 @@ final class Inkling2ConfigTests: XCTestCase {
             XCTAssertEqual(field, "text_config.local_layer_ids")
         }
         // A JSON `null` is how a checkpoint spells an ABSENT optional field, so
-        // it is not a wrong type: `vision_config: null` must still decode.
-        let nulled = Self.smallJSON.replacingOccurrences(
-            of: #""route_scale": 8.0"#,
-            with: #""route_scale": null, "hidden_act": null"#
+        // it is not a wrong type and must still decode. (`route_scale` is not the
+        // fixture here: an absent routed scale is now refused on its own account,
+        // because defaulting it to 1 answers a different model -- see
+        // `testTheRouteScaleMustBePublishedAndPositive`.)
+        let withNulls = Self.smallJSON.replacingOccurrences(
+            of: #""use_gate_bias": true"#,
+            with: #""use_gate_bias": null, "hidden_act": null, "q_bias": null"#
         )
-        XCTAssertNoThrow(try config(nulled))
+        XCTAssertNotEqual(withNulls, Self.smallJSON, "the fixture no longer carries use_gate_bias")
+        XCTAssertNoThrow(try config(withNulls))
         // And a NUMERIC STRING is still read, which is the leniency the reader
         // already had: this is about the wrong KIND, not about strictness.
         let numericString = Self.smallJSON.replacingOccurrences(
@@ -2771,6 +2885,59 @@ final class Inkling2QueryUnpackingTests: XCTestCase {
         XCTAssertEqual(Set(rows), Set(0..<24))
         XCTAssertEqual(rows.count, 48, "four logical messages per core layer")
     }
+
+    /// A query bank SHORT of the rows its layer kind claims is refused, not
+    /// answered with one row reinterpreted three ways.
+    ///
+    /// `unpackRows` failed open twice over: a short tensor returned `[tensor]`
+    /// (one row), and `count > 1` was the only case that sliced at all -- so a
+    /// FULL layer whose bank had lost a row fed the SAME vector to Q, K and V,
+    /// because `runVisit` takes `reads[0]` for all three when `reads.count == 1`.
+    /// The arithmetic stays plausible and no caller can tell, which is why the
+    /// bank's row count (a config/catalog fact,
+    /// `Inkling2QueryUnpacking.attentionInputQueryCount`) has to be enforced here.
+    func testAShortQueryBankIsRefusedRatherThanReusedForEveryRead() throws {
+        let config = try Inkling2Config.decode(
+            jsonData: Data(Inkling2ConfigTests.smallJSON.utf8)
+        )
+        let forward = try Inkling2CPUForward(config: config, weights: QueryBankOnlySource())
+        let width = config.hiddenSize
+        let bank = (0..<(3 * width)).map { Float($0) }
+        let rows = try forward.unpackRows(bank, count: 3)
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertEqual(rows.map(\.count), [width, width, width])
+        XCTAssertEqual(rows[1].first, bank[width], "row 1 is not the bank's second row")
+        // One row short of what the layer's kind claims.
+        XCTAssertThrowsError(try forward.unpackRows(Array(bank.prefix(2 * width)), count: 3)) { error in
+            guard case Inkling2ForwardError.shapeMismatch(let detail)? =
+                error as? Inkling2ForwardError else {
+                return XCTFail("expected a shape refusal, got \(error)")
+            }
+            XCTAssertTrue(detail.contains("3 row"), detail)
+        }
+        // A ONE-row read is one row, not "whatever the tensor is": the old
+        // `count > 1` guard handed a three-row bank back whole for a sliding
+        // layer, where the scalar read rule then truncated it silently.
+        let single = try forward.unpackRows(bank, count: 1)
+        XCTAssertEqual(single.count, 1)
+        XCTAssertEqual(single[0].count, width)
+    }
+}
+
+/// A weight source that answers nothing: `unpackRows` reads only the config's
+/// hidden width, so the case above needs a forward and no weights at all.
+private struct QueryBankOnlySource: Inkling2WeightSource {
+    func matrix(_ role: Inkling2TensorRole, layer: Int?) throws -> [Float] {
+        throw Inkling2ForwardError.missingWeight(role.rawValue)
+    }
+    func shape(_ role: Inkling2TensorRole, layer: Int?) throws -> [Int] {
+        throw Inkling2ForwardError.missingWeight(role.rawValue)
+    }
+    func expertMatrix(
+        _ role: Inkling2TensorRole, layer: Int, expert: Int
+    ) throws -> Inkling2PackedExpertMatrix {
+        throw Inkling2ForwardError.missingWeight(role.rawValue)
+    }
 }
 
 // MARK: - Expert layout
@@ -4279,6 +4446,13 @@ final class Inkling2PromptTests: XCTestCase {
     /// `tool_declare`. Both front doors route a plain turn through
     /// `formatPrompt` (`/v1/chat/completions` and the in-app send path), so a
     /// pasted transcript or a question about the template lost all of it.
+    ///
+    /// The question's WORDS still survive, and its QUOTED marker does not: every
+    /// marker in this vocabulary is an added token, so a literal one in a user
+    /// body closes the block it landed in and lets the rest of the text speak as
+    /// the next message -- which is why `Inkling2Prompt.escaped` neutralizes them
+    /// in every body but the model's own. This assertion used to require the
+    /// marker to appear verbatim, which is the shape that forgery needs.
     func testAQuotedRoleMarkerIsNotAnAlreadyTemplatedPrompt() throws {
         let markers = Inkling2PromptMarkers.familyDefault
         let quoted = "why does " + markers.user + " appear before every message?"
@@ -4293,7 +4467,19 @@ final class Inkling2PromptTests: XCTestCase {
         XCTAssertTrue(rendered.hasPrefix(markers.system), rendered)
         XCTAssertTrue(rendered.contains("You are helpful."), rendered)
         XCTAssertTrue(rendered.contains("Thinking effort level: 0.9"), rendered)
-        XCTAssertTrue(rendered.contains(quoted), "the question itself must survive")
+        // The words around the quote are still there ...
+        XCTAssertTrue(rendered.contains("why does "), "the question itself must survive")
+        XCTAssertTrue(rendered.contains("appear before every message?"), rendered)
+        // ... and the marker is neutralized rather than literal, which is what
+        // `Inkling2Prompt.escaped` does: one zero-width no-break space after the
+        // leading `<`, so a reader sees the marker and the tokenizer does not.
+        let neutralized = String(markers.user.prefix(1)) + "\u{FEFF}"
+            + String(markers.user.dropFirst())
+        XCTAssertTrue(rendered.contains(neutralized), rendered)
+        XCTAssertEqual(
+            rendered.components(separatedBy: markers.user).count - 1, 1,
+            "the quoted marker is live framing: \(rendered.debugDescription)"
+        )
         XCTAssertNotEqual(rendered, quoted, "a quoted marker disabled the template")
     }
 

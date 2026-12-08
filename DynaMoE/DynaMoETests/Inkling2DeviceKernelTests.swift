@@ -7217,13 +7217,21 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             options: .storageModeShared
         ))
         let roundedDown = downBytes.dropFirst(2).map { Float(bitPattern: UInt32($0) << 16) }
+        // Two SENTINEL rows past the projection's last one: the grid below is
+        // `rank + 2`, so a kernel without a row bound writes into them. A guard
+        // that is only ever dispatched at exactly `rank` cannot be seen to fail,
+        // so the fixture runs WIDER than the projection on purpose.
+        let sentinel = Float(-1_234_567)
         let currentBuffer = try buffer(device, current)
         let messageBuffer = try buffer(device, message)
-        let outputBuffer = try buffer(device, [Float](repeating: 0, count: rank))
+        let outputBuffer = try buffer(
+            device, [Float](repeating: sentinel, count: rank + 2)
+        )
         let widthBuffer = try buffer(device, [UInt32(width)])
         let epsBuffer = try buffer(device, [Float(1e-6)])
         let offsetBuffer = try buffer(device, [UInt64(2 * MemoryLayout<UInt16>.stride)])
-        try run("inkling_gate_vector_f32", threads: (rank, 1, 1), threadgroup: (64, 1, 1),
+        let rankBuffer = try buffer(device, [UInt32(rank)])
+        try run("inkling_gate_vector_f32", threads: (rank + 2, 1, 1), threadgroup: (64, 1, 1),
                 threadgroupMemory: 32 * MemoryLayout<Float>.stride, byThreadgroup: true) { encoder in
             encoder.setBuffer(currentBuffer, offset: 0, index: 0)
             encoder.setBuffer(messageBuffer, offset: 0, index: 1)
@@ -7232,8 +7240,14 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             encoder.setBuffer(widthBuffer, offset: 0, index: 4)
             encoder.setBuffer(epsBuffer, offset: 0, index: 5)
             encoder.setBuffer(offsetBuffer, offset: 0, index: 6)
+            encoder.setBuffer(rankBuffer, offset: 0, index: 7)
         }
-        let actual = read(outputBuffer, rank)
+        let written = read(outputBuffer, rank + 2)
+        XCTAssertEqual(
+            Array(written.dropFirst(rank)), [sentinel, sentinel],
+            "a threadgroup past the row bound wrote into the output"
+        )
+        let actual = Array(written.prefix(rank))
         let joined = Inkling2Math.rmsNorm(current, eps: 1e-6)
             + Inkling2Math.rmsNorm(message, eps: 1e-6)
         let expected = Inkling2Math.linear(roundedDown, joined, rows: rank)

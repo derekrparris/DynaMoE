@@ -2163,6 +2163,18 @@ nonisolated public final class Inkling2MetalForward {
                         + "\(entry.rows)x\(entry.columns), the caller asked for \(rows)x\(columns)"
                 )
             }
+            // The kernels are 32-value blocks and RETURN EARLY on a width that is
+            // not a multiple of 32 (`inDim % 32u != 0u`), which an MSL kernel
+            // cannot refuse: the projection would answer ZEROS. The store refuses
+            // such a shape when it is built, so this is the same invariant stated
+            // where the dispatch is decided -- a silent zero is the one outcome a
+            // shape check has to catch.
+            guard rows % 32 == 0, columns % 32 == 0 else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "\(role.rawValue) layer \(layer): the FP8 projection is 32-value block "
+                        + "scaled, so both sides must be a multiple of 32; got \(rows)x\(columns)"
+                )
+            }
             if positions > 8 {
                 throw Inkling2ForwardError.unsupported(
                     "a batched projection is one to eight positions, got \(positions)"
@@ -5656,6 +5668,7 @@ nonisolated public final class Inkling2MetalForward {
         arena.bind(UInt32(width), to: encoder, index: 4)
         arena.bind(config.rmsNormEps, to: encoder, index: 5)
         arena.bind(UInt64(down.offset), to: encoder, index: 6)
+        arena.bind(UInt32(rank), to: encoder, index: 7)
         encoder.setThreadgroupMemoryLength(32 * MemoryLayout<Float>.stride, index: 0)
         Self.bumpDispatch()
         encoder.dispatchThreadgroups(
@@ -6357,7 +6370,7 @@ nonisolated public final class Inkling2MetalForward {
         var attentionQueries = 0
         if layer > 0 {
             let packed = try weights.hostMatrix(.attnResAttnQuery, layer: layer - 1)
-            let queries = host.unpackRows(packed, count: isFull ? 3 : 1)
+            let queries = try host.unpackRows(packed, count: isFull ? 3 : 1)
             attentionQueries = queries.count
             let reads = host.blockRead(blockStates: blockStates, partial: hidden, queries: queries)
             qRead = reads[0]

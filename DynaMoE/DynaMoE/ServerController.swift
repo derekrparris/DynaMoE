@@ -2312,7 +2312,12 @@ final class ServerController: ObservableObject {
         // Ignoring them answered a different request than the one sent, with a 200.
         try OpenAIAdapter.refuseUnsupportedResponseShape(apiRequest)
         let info = try requireLoadedModel()
-        let split = try OpenAIAdapter.splitMessages(apiRequest.messages)
+        // `namesToolResults` is the LOADED family's own fact: only a template that
+        // writes the tool's name into its tool message (Inkling 2) wants the id
+        // resolved, and every other family keeps the label it has always rendered.
+        let split = try OpenAIAdapter.splitMessages(
+            apiRequest.messages, namesToolResults: info.toolResultsNameTheTool
+        )
         let hasTools = !(apiRequest.tools ?? []).isEmpty && toolsEnabled
         let thinkingRequested = apiRequest.enableThinking ?? true
         let thinkingEffort = try OpenAIAdapter.thinkingEffort(
@@ -2420,7 +2425,9 @@ final class ServerController: ObservableObject {
         // answered a different request than the one sent, with a 200.
         try AnthropicAdapter.refuseUnsupportedRequestFields(apiRequest)
         let info = try requireLoadedModel()
-        let split = try AnthropicAdapter.splitMessages(apiRequest.messages)
+        let split = try AnthropicAdapter.splitMessages(
+            apiRequest.messages, namesToolResults: info.toolResultsNameTheTool
+        )
         let hasTools = !(apiRequest.tools ?? []).isEmpty && toolsEnabled
         let thinkingRequested = apiRequest.thinking?.type == "enabled"
         let thinkingEffort = try AnthropicAdapter.thinkingEffort(

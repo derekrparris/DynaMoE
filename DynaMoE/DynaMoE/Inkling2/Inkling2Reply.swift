@@ -182,7 +182,7 @@ nonisolated public enum Inkling2Reply {
                 // on the wire.
                 let openers = Inkling2MarkerScan.structuralOpeners(markers)
                 if let boundary = Inkling2MarkerScan.boundary(
-                    in: text, from: bodyStart, markers: markers
+                    in: text, from: bodyStart, markers: markers, isFinal: isFinal
                 ) {
                     let body = String(text[bodyStart..<boundary.range.lowerBound])
                     // An image block's body is the image PLACEHOLDER token, not
@@ -192,10 +192,19 @@ nonisolated public enum Inkling2Reply {
                     // refuses a content that already carries one.
                     if isThinking { reasoning += body }
                     else if marker != markers.contentImage { content += body }
-                    // A closer is consumed; another opener is left for the loop
-                    // top, which knows what it means.
-                    cursor = boundary.isCloser
-                        ? boundary.range.upperBound : boundary.range.lowerBound
+                    // A closer that could still turn out to be interior ends the
+                    // FRAME, not the block: nothing after it is settled, because
+                    // the next character decides whether it ended the block or
+                    // sat inside it. Settling past it made the snapshot jump
+                    // forwards and back -- `before <|end_message|> after` read one
+                    // byte at a time -- and `safeStreamDelta` answers "" for a
+                    // turn whose snapshot stopped extending.
+                    guard boundary.isCloser else {
+                        cursor = boundary.range.lowerBound
+                        continue
+                    }
+                    guard boundary.decided else { break walk }
+                    cursor = boundary.range.upperBound
                 } else {
                     // Still being written. Everything except a suffix that could
                     // still become one of those markers is settled text.
@@ -225,7 +234,7 @@ nonisolated public enum Inkling2Reply {
             // which opens another block.
             var boundary: Range<String.Index>?
             switch Inkling2MarkerScan.blockEnd(
-                in: text, from: cursor, payload: true, markers: markers
+                in: text, from: cursor, payload: true, markers: markers, isFinal: isFinal
             ) {
             case .closer(let end):
                 boundary = end
@@ -235,7 +244,7 @@ nonisolated public enum Inkling2Reply {
                 // resumes past the object, and whatever opens next ends the
                 // attempt.
                 boundary = Inkling2MarkerScan.boundary(
-                    in: text, from: resume, markers: markers
+                    in: text, from: resume, markers: markers, isFinal: isFinal
                 )?.range
             case .payloadOpen:
                 // The payload is still arriving, so NOTHING of this block is
@@ -249,13 +258,13 @@ nonisolated public enum Inkling2Reply {
                 // what an unfinished call is.
                 guard isFinal else { break walk }
                 boundary = Inkling2MarkerScan.boundary(
-                    in: text, from: cursor, markers: markers
+                    in: text, from: cursor, markers: markers, isFinal: isFinal
                 )?.range
             case .unwritten:
                 // No closer yet: another block's own opener may have ended this
                 // one, and the marker scan below finds it.
                 boundary = Inkling2MarkerScan.boundary(
-                    in: text, from: cursor, markers: markers
+                    in: text, from: cursor, markers: markers, isFinal: isFinal
                 )?.range
             }
             guard let boundary else { break walk }
@@ -285,6 +294,12 @@ nonisolated public enum Inkling2Reply {
             } else {
                 content += body
             }
+            // A closer that could still turn out to be interior ends the FRAME,
+            // not the block (see the content-block branch): everything after it
+            // is undecided, so the loop stops with what precedes it settled.
+            guard Inkling2MarkerScan.closerEndsBlock(
+                boundary, in: text, isFinal: isFinal, markers: markers
+            ) else { break walk }
             cursor = text.index(boundary.lowerBound, offsetBy: markers.endMessage.count)
         }
         return Inkling2ReplyParts(

@@ -864,7 +864,7 @@ nonisolated public final class Inkling2CPUForward {
         var vRead = hidden
         if layer > 0 {
             let packed = try weights.matrix(.attnResAttnQuery, layer: layer - 1)
-            let queries = unpackRows(packed, count: isFull ? 3 : 1)
+            let queries = try unpackRows(packed, count: isFull ? 3 : 1)
             attentionQueries = queries.count
             let reads = blockRead(blockStates: blockStates, partial: hidden, queries: queries)
             qRead = reads[0]
@@ -982,10 +982,30 @@ nonisolated public final class Inkling2CPUForward {
         )
     }
 
-    func unpackRows(_ tensor: [Float], count: Int) -> [[Float]] {
+    /// One packed query bank as its rows, each exactly `hiddenSize` wide.
+    ///
+    /// This FAILS CLOSED, and it used to fail open twice over: a short tensor
+    /// returned `[tensor]` (one row), and `count > 1` was the only case that
+    /// sliced at all, so a full layer whose query bank lost a row read the SAME
+    /// vector for Q, K and V. Nothing downstream could tell -- `runVisit` takes
+    /// `reads[0]` for all three when `reads.count == 1` -- so the visit computed
+    /// a plausible number from one read instead of three. The row count is a
+    /// config/catalog fact (`Inkling2QueryUnpacking.attentionInputQueryCount`),
+    /// so a bank that disagrees with it is a broken checkpoint, not a shape to
+    /// answer approximately.
+    func unpackRows(_ tensor: [Float], count: Int) throws -> [[Float]] {
         let width = config.hiddenSize
-        guard count > 1 else { return [tensor] }
-        guard tensor.count >= count * width else { return [tensor] }
+        let (needed, overflow) = count.multipliedReportingOverflow(by: width)
+        guard !overflow, count > 0 else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "a query bank of \(count) rows x \(width) does not fit a number"
+            )
+        }
+        guard tensor.count >= needed else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "a query bank holds \(tensor.count) values for \(count) row(s) of \(width)"
+            )
+        }
         return (0..<count).map { row in
             Array(tensor[(row * width)..<((row + 1) * width)])
         }

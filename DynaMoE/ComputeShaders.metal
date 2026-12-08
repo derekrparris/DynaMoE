@@ -17335,11 +17335,20 @@ kernel void inkling_gate_vector_f32(
     // The tensor's byte offset inside its shard: not 256-byte aligned, so it
     // travels as a constant rather than as the bind offset.
     constant uint64_t& downOffset [[buffer(6)]],
+    // The projection's ROW count, which is what bounds this grid. `outVector` is
+    // `rank` floats and `row` is a threadgroup index, so a grid wider than
+    // `rank` wrote past the end of the output AND read a whole BF16 row past the
+    // end of the matrix. The host dispatches exactly `rank` threadgroups, so
+    // this states the kernel's own bound rather than repairing a live overrun --
+    // and it stays FIRST, because a threadgroup may only leave the dispatch
+    // before any barrier.
+    constant uint32_t& rank [[buffer(7)]],
     threadgroup float* sharedWarpSums [[threadgroup(0)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgSize [[threads_per_threadgroup]],
     uint row [[threadgroup_position_in_grid]]
 ) {
+    if (row >= rank) { return; }
     float currentSquares = 0.0f;
     float messageSquares = 0.0f;
     for (uint i = tid; i < width; i += tgSize) {

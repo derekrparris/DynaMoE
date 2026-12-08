@@ -101,7 +101,8 @@ nonisolated public enum Inkling2MarkerScan {
         from bodyStart: String.Index,
         payload: Bool,
         limit: String.Index? = nil,
-        markers: Inkling2PromptMarkers = .familyDefault
+        markers: Inkling2PromptMarkers = .familyDefault,
+        isFinal: Bool = true
     ) -> BlockEnd {
         let end = min(limit ?? text.endIndex, text.endIndex)
         guard bodyStart < end else { return .unwritten }
@@ -173,8 +174,12 @@ nonisolated public enum Inkling2MarkerScan {
             }
         }
         guard let firstCloser else { return .unwritten }
+        // The fallback is reported as a closer either way; a caller that settles
+        // text asks `closerEndsBlock` before advancing past it.
         return .closer(
-            framedCloser(in: text, first: firstCloser, limit: end, markers: markers)
+            framedCloser(
+                in: text, first: firstCloser, limit: end, markers: markers, isFinal: isFinal
+            ).range
         )
     }
 
@@ -210,10 +215,15 @@ nonisolated public enum Inkling2MarkerScan {
     /// starting, and this one can never be completed.
     ///
     /// `isCloser` says which kind the answer is, so a caller can consume a closer
-    /// and leave another opener for its own loop.
+    /// and leave another opener for its own loop, and `decided` says whether that
+    /// closer really ends the block or is only where the text stops today
+    /// (`closerEndsBlock`). A caller that settles text must not settle PAST an
+    /// undecided one: the next character can make it interior, and a snapshot may
+    /// not take text back.
     static func boundary(
-        in text: String, from start: String.Index, markers: Inkling2PromptMarkers
-    ) -> (range: Range<String.Index>, isCloser: Bool)? {
+        in text: String, from start: String.Index, markers: Inkling2PromptMarkers,
+        isFinal: Bool = true
+    ) -> (range: Range<String.Index>, isCloser: Bool, decided: Bool)? {
         var first: Range<String.Index>?
         for opener in structuralOpeners(markers) {
             guard let found = text.range(of: opener, range: start..<text.endIndex) else { continue }
@@ -223,19 +233,34 @@ nonisolated public enum Inkling2MarkerScan {
         }
         guard let first else { return nil }
         guard text[first.lowerBound...].hasPrefix(markers.endMessage) else {
-            return (first, false)
+            return (first, false, true)
         }
-        return (framedCloser(in: text, first: first, limit: text.endIndex, markers: markers), true)
+        let framed = framedCloser(
+            in: text, first: first, limit: text.endIndex, markers: markers, isFinal: isFinal
+        )
+        return (framed.range, true, framed.decided)
     }
 
-    /// The first closer that could END a block rather than sit inside it.
+    /// The first closer that could END a block rather than sit inside it, and
+    /// whether it really does.
     ///
     /// A closer followed by more text is that text's data -- the model wrote the
     /// marker, then kept writing -- because no block can follow a body except
-    /// another marker that opens one. When no closer is followed by one of those,
-    /// the first closer is answered: the turn is not a shape this family's
-    /// framing describes, and the caller's own guards (a block that does not
-    /// parse, a residue that is not a marker) refuse it.
+    /// another marker that opens one. When NO closer is followed by one of those,
+    /// the first closer is answered as a FALLBACK with `decided == false`: the
+    /// turn is not (yet) a shape this family's framing describes, and the caller
+    /// decides what to do with an end it cannot commit to.
+    ///
+    /// `decided` is what keeps a STREAM honest, and it is why `rest.isEmpty` is
+    /// not enough. A frame that ends exactly ON a closer used to count as decided
+    /// -- the closer was the block's end because nothing followed it yet -- and
+    /// the NEXT character could make that same closer interior (`before
+    /// <|end_message|> after`, one byte at a time). The snapshot then jumped
+    /// forwards to the marker-inclusive answer and back, and
+    /// `ServerController.safeStreamDelta` answers "" for every delta of a turn
+    /// whose snapshot stopped extending: the reviewer's `before  after` stall.
+    /// Nothing after an undecided closer is settled, and a frame that ends on one
+    /// settles only what precedes it.
     ///
     /// The successor set is every opener EXCEPT another closer: two closers in a
     /// row is not a shape this template writes, so the second is data rather
@@ -246,18 +271,35 @@ nonisolated public enum Inkling2MarkerScan {
         in text: String,
         first: Range<String.Index>,
         limit: String.Index,
-        markers: Inkling2PromptMarkers
-    ) -> Range<String.Index> {
+        markers: Inkling2PromptMarkers,
+        isFinal: Bool
+    ) -> (range: Range<String.Index>, decided: Bool) {
         let successors = structuralOpeners(markers).filter { $0 != markers.endMessage }
         var cursor = first.lowerBound
         while let candidate = text.range(of: markers.endMessage, range: cursor..<limit) {
-            let rest = text[candidate.upperBound...]
-            if rest.isEmpty || successors.contains(where: { rest.hasPrefix($0) }) {
-                return candidate
+            // `rest.isEmpty` is a decision only once the turn is over: while it
+            // is streaming, the next character decides whether this closer ended
+            // the block or sits inside it.
+            if closerEndsBlock(candidate, in: text, isFinal: isFinal, markers: markers) {
+                return (candidate, true)
             }
             cursor = candidate.upperBound
         }
-        return first
+        return (first, false)
+    }
+
+    /// True when `closer` can be the END of its block: the marker that opens the
+    /// next one comes right after it, or -- once the turn is over -- nothing
+    /// does. One rule, asked by `framedCloser` and by the reduction, so an
+    /// undecided end cannot mean two things.
+    static func closerEndsBlock(
+        _ closer: Range<String.Index>, in text: String, isFinal: Bool,
+        markers: Inkling2PromptMarkers = .familyDefault
+    ) -> Bool {
+        let rest = text[closer.upperBound...]
+        if rest.isEmpty { return isFinal }
+        let successors = structuralOpeners(markers).filter { $0 != markers.endMessage }
+        return successors.contains { rest.hasPrefix($0) }
     }
 
     /// How the search for a payload's closing brace ended.

@@ -201,7 +201,25 @@ nonisolated struct Inkling2JSON {
             "architectures": .strings, "model_type": .string,
             "dtype": .string, "torch_dtype": .string,
             "vision_config": .object, "mtp_config": .object,
-            "quantization_config": .object, "loop_config": .object
+            "quantization_config": .object, "loop_config": .object,
+            // `vision_config`'s own fields. They live in this ONE table rather
+            // than in a second copy beside `Inkling2VisionSpec.decode`, and the
+            // decode calls this check on the nested object: the two sub-specs
+            // are decoded BEFORE the object is ever seen here, so without these
+            // entries a `native_patch_size: 20.5` reached `?? 20` and loaded a
+            // tower geometry the checkpoint never declared.
+            "temporal_patch_size": .int, "native_patch_size": .int,
+            "adapter_merge_size": .int, "projection_hidden_dim": .int,
+            "projector_bias": .bool, "hidden_size": .int,
+            "num_hidden_layers": .int, "num_attention_heads": .int,
+            "mlp_ratio": .float, "posemb_grid_size": .int, "layer_norm_eps": .float,
+            "text_hidden_size": .int,
+            // `mtp_config`'s own fields, same rule. `max_position_embeddings` and
+            // `local_layer_ids` are already above: the table is keyed by NAME and
+            // applied to each object, so one entry serves both.
+            "num_key_value_heads": .int, "head_dim": .int,
+            "rope_theta": .float, "target_layer_ids": .ints,
+            "block_size": .int, "markov_rank": .int, "markov_head_type": .string
         ]
         for (key, kind) in kinds.sorted(by: { $0.key < $1.key }) {
             guard json.has(key), !json.isNull(key) else { continue }
@@ -584,8 +602,17 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         return (0..<numHiddenLayers).map { (($0 + 1) % block == 0) ? "hybrid" : "hybrid_sliding" }
     }
 
-    /// Rows per KV head per token in BF16/FP16: key and value.
-    public var kvBytesPerTokenPerFullVisit: Int { 2 * headDim * 2 }
+    /// Bytes one token of KV costs a single FULL-ATTENTION visit: K and V, every
+    /// KV head, `headDim` wide, at BF16/FP16.
+    ///
+    /// The `numKeyValueHeads` factor is not optional: this priced `2 * headDim *
+    /// 2`, i.e. ONE head's K and V, which is eight times under at the published
+    /// geometry (8 KV heads of 128). Nothing read it -- `Inkling2MemoryPlan`
+    /// prices the same term with the head count in `bytesPerPosition` -- so the
+    /// error could not surface, which is exactly why a dead figure that
+    /// disagrees with the live one is worth correcting rather than leaving for
+    /// the next reader to trust.
+    public var kvBytesPerTokenPerFullVisit: Int { 2 * numKeyValueHeads * headDim * 2 }
 
     // MARK: Loading
 
@@ -696,6 +723,29 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             visionSpec = try Inkling2VisionSpec.decode(visionJSON, textHiddenSize: hiddenSize)
         }
 
+        // Log-scaled attention's two numbers, resolved together because either
+        // alone is a different model. `tau = 1 + alpha * log(max((p + 1) / floor, 1))`,
+        // so `alpha == 0` is `tau == 1`: SCALING OFF. A checkpoint that declares
+        // a floor (scaling is on) but no alpha used to take `?? 0` and quietly
+        // run unscaled -- the published pair is `8192` and `0.1`, which is a
+        // 1.2502 query scale at 100k positions. A floor of 0 is the checkpoint
+        // saying it does not scale, and there alpha is meaningless.
+        let logScalingNFloor = text.int("log_scaling_n_floor") ?? 0
+        let publishedAlpha = text.float("log_scaling_alpha")
+        let logScalingAlpha: Float
+        if logScalingNFloor > 0 {
+            guard let publishedAlpha else {
+                throw Inkling2ConfigError.missingField(
+                    "text_config.log_scaling_alpha (log_scaling_n_floor is "
+                        + "\(logScalingNFloor), so attention IS log-scaled and a missing "
+                        + "coefficient would run it unscaled)"
+                )
+            }
+            logScalingAlpha = publishedAlpha
+        } else {
+            logScalingAlpha = publishedAlpha ?? 0
+        }
+
         // The loop's bounds, resolved ONCE: they are the schedule's own numbers
         // and the sidecar's target ids are visit indices, so the two have to be
         // read from the same values.
@@ -771,8 +821,8 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             useValueNormNoGamma: text.bool("use_value_norm_no_gamma") ?? true,
             dRel: text.int("d_rel") ?? 0,
             relExtent: text.int("rel_extent") ?? 0,
-            logScalingNFloor: text.int("log_scaling_n_floor") ?? 0,
-            logScalingAlpha: text.float("log_scaling_alpha") ?? 0,
+            logScalingNFloor: logScalingNFloor,
+            logScalingAlpha: logScalingAlpha,
             qkL2ClipThreshold: text.float("qk_l2_clip_threshold") ?? 0,
             relL2ClipThreshold: text.float("rel_l2_clip_threshold") ?? 0,
             layerTypes: layerTypes,
@@ -1058,9 +1108,17 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 "d_rel/rel_extent", "both must be positive: relative attention is this model's only position signal"
             )
         }
-        guard logScalingNFloor > 0, logScalingAlpha >= 0 else {
+        // `alpha > 0` rather than `>= 0`: this guard asserts that attention IS
+        // log-scaled (it requires a floor), and `alpha == 0` is the coefficient
+        // that turns it off -- `tau = 1 + 0 * log(...)` is 1 at every position.
+        // Allowing it here let a config state scaling was on and answer unscaled.
+        // NaN is refused by the same comparison, which is why it is spelled
+        // `> 0` rather than `!(alpha <= 0)`.
+        guard logScalingNFloor > 0, logScalingAlpha > 0, logScalingAlpha.isFinite else {
             throw Inkling2ConfigError.invalidField(
-                "log_scaling_n_floor/log_scaling_alpha", "a positive floor and a non-negative alpha"
+                "log_scaling_n_floor/log_scaling_alpha",
+                "\(logScalingNFloor)/\(logScalingAlpha): a positive floor and a positive "
+                    + "alpha (zero alpha is log scaling turned off, which the floor contradicts)"
             )
         }
         guard qkL2ClipThreshold > 0, relL2ClipThreshold > 0 else {
@@ -1086,6 +1144,18 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             // logical width is even by construction.
             throw Inkling2ConfigError.invalidField(
                 "intermediate_size", "\(moeIntermediateSize) must be a positive even width"
+            )
+        }
+        // The routed scale is a multiplier on the normalized expert weights, so
+        // zero, a negative and a NaN are all "a scale the checkpoint did not
+        // mean" and each one reaches the router unexamined otherwise. The
+        // published value is 8.0; `<= 0` is false for NaN, which is why the
+        // finite test is separate.
+        guard routeScale.isFinite, routeScale > 0 else {
+            throw Inkling2ConfigError.invalidField(
+                "route_scale",
+                "\(routeScale): the routed experts are multiplied by this, so it must be "
+                    + "a positive finite number (the checkpoint publishes 8.0)"
             )
         }
         guard gateRank > 0 else {
@@ -1179,12 +1249,21 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
     /// loader picked would be a scale the checkpoint did not mean -- and
     /// defaulting an HF-spelled checkpoint to 1.0 answers it in prose with every
     /// routed expert multiplied by one.
+    ///
+    /// NEITHER spelling is a refusal for that same reason, and this case used to
+    /// answer `1`. The published value is `8.0`, so a checkpoint that lost the
+    /// key (a converter, a hand-edited config) loaded clean, validated and ran
+    /// with every routed expert multiplied by one -- precisely the model the
+    /// paragraph above says a default must not answer. Nothing else in the file
+    /// implies the scale, so there is no honest value to fall back to.
     static func resolveRouteScale(_ text: Inkling2JSON) throws -> Float {
         let own = text.float("route_scale")
         let hf = text.float("routed_scaling_factor")
         switch (own, hf) {
         case (nil, nil):
-            return 1
+            throw Inkling2ConfigError.missingField(
+                "text_config.route_scale (or its HF spelling routed_scaling_factor)"
+            )
         case (let value?, nil), (nil, let value?):
             return value
         case (let own?, let hf?):
@@ -1295,6 +1374,11 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
             ],
             where: "vision_config"
         )
+        // Before any `?? default` below sees them: `int()` refuses a fractional
+        // value, so `native_patch_size: 20.5` used to arrive as nil and load the
+        // 20 the fallback names -- a tower geometry the checkpoint never wrote,
+        // and one that happens to satisfy the `cellSize` guard.
+        try Inkling2JSON.refuseMalformedOptionalFields(in: json, where: "vision_config")
         guard let hidden = json.int("hidden_size"),
               let layers = json.int("num_hidden_layers"),
               let heads = json.int("num_attention_heads") else {
@@ -1415,6 +1499,10 @@ nonisolated public struct Inkling2MTPSpec: Sendable, Equatable {
             ],
             where: "mtp_config"
         )
+        // Same rule as `vision_config`: the sidecar's numbers size a draft
+        // graph, and a malformed one would be answered by a default nobody
+        // published.
+        try Inkling2JSON.refuseMalformedOptionalFields(in: json, where: "mtp_config")
         guard let hidden = json.int("hidden_size"),
               let layers = json.int("num_hidden_layers"),
               let heads = json.int("num_attention_heads"),
