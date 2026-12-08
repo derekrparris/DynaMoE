@@ -73,3 +73,18 @@ enum TestServerPort {
         deepSeekModelId,
     ]
 }
+
+/// The server a suite started never answered `/health`.
+///
+/// An ERROR rather than an `XCTSkip` on purpose: a missing model snapshot is a
+/// reason to skip, a server that failed to start on a port the suite OWNS is
+/// not. Skipping is how a leftover listener deletes every wire-level case while
+/// the run reads green.
+struct LocalServerNeverAnswered: Error, CustomStringConvertible {
+    let port: Int
+
+    var description: String {
+        "the local server never answered /health on port \(port): a bind error or a crashed "
+            + "server, not a reason to skip these cases"
+    }
+}

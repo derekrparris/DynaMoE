@@ -881,10 +881,13 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
             [.text("before  after")],
             "with no picture a sentinel is data: stripped, and the words kept"
         )
+        // Empty, but still a TEXT part: slice 124 keeps an empty typed block
+        // rather than dropping the turn, because the checkpoint's template
+        // writes one and a dropped turn re-renders a prompt the model never saw.
         XCTAssertEqual(
             ChatPromptFormatter.inklingContentParts(text: sentinel, grids: []),
-            [],
-            "a turn of nothing but a sentinel is nothing"
+            [.text("")],
+            "a turn of nothing but a sentinel keeps an empty block"
         )
         XCTAssertEqual(
             ChatPromptFormatter.inklingContentParts(
@@ -972,7 +975,11 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
                 turns: [ChatPromptFormatter.ConversationTurn(role: .user, text: "hi")],
                 images: [3: [ServerImagePart(payload: .inline(png, mediaType: "image/png"))]]
             )
-        )
+        ) { error in
+            // Names the turn, so a wrong refusal (a placeholder complaint, say)
+            // cannot pass for this one.
+            XCTAssertTrue("\(error)".contains("turn 3"), "\(error)")
+        }
     }
 
     /// The sentinel check is per TURN. A mismatch in one turn cannot be
@@ -1001,11 +1008,13 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
                 images: [0: [part]]
             )
         )
-        // A turn with sentinels and NO picture is refused even when its
-        // neighbour has a picture and no sentinel: the union check downstream
-        // would balance the two totals, drop the first turn's text and move its
-        // rows onto the second.
-        XCTAssertThrowsError(
+        // A turn with sentinels and NO picture is NOT a mismatch (slice 124):
+        // there is no placeholder for a sentinel to be when that turn carries no
+        // picture, so a literal one -- file text, a fetched page, a tool payload
+        // -- is data. The renderer strips it and the words survive, which is why
+        // refusing it would refuse a request the renderer serves and make the
+        // answer depend on whether some OTHER turn carried a picture.
+        XCTAssertNoThrow(
             try ServerController.attachImageGrids(
                 turns: [
                     ChatPromptFormatter.ConversationTurn(role: .user, text: "two \(sentinel)\(sentinel)"),
@@ -1013,9 +1022,7 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
                 ],
                 images: [1: [part]]
             )
-        ) { error in
-            XCTAssertTrue("\(error)".contains("placeholder"), "\(error)")
-        }
+        )
     }
 
     // MARK: The composer gate
@@ -1060,24 +1067,31 @@ final class Inkling2VisionPlumbingTests: XCTestCase {
             "a config that promises a tower the snapshot has not shipped is not vision"
         )
 
-        let anchors = [
-            "model.visual.backbone.embeddings.patch_embedding.weight",
-            "model.visual.backbone.embeddings.class_embedding",
-            "model.visual.backbone.embeddings.position_embedding",
-            "model.visual.backbone.ln_pre.weight",
-            "model.visual.backbone.layers.0.self_attn.q_proj.weight",
-            "model.visual.backbone.layers.0.mlp.c_fc.weight",
-            "model.visual.proj_in.weight",
-            "model.visual.proj_out.weight"
-        ]
-        let index: [String: Any] = [
-            "weight_map": Dictionary(
-                uniqueKeysWithValues: anchors.map { ($0, "model-00001-of-00001.safetensors") }
-            )
-        ]
-        try JSONSerialization.data(withJSONObject: index)
-            .write(to: root.appendingPathComponent("model.safetensors.index.json"))
-        ModelConfig.invalidateVisionCache()
+        // The names come from the catalog's OWN table, which is the point: the
+        // gate and `catalog.validate` must ask for the same tower.
+        let required = Inkling2WeightCatalog.visionTensorNames(blockCount: 1)
+        XCTAssertEqual(required.count, 8 + 18, "the gate must cover every block tensor")
+        let blockTensor = "model.visual.backbone.layers.0.mlp.c_proj.bias"
+        XCTAssertTrue(required.contains(blockTensor))
+
+        func writeIndex(_ names: [String]) throws {
+            let index: [String: Any] = [
+                "weight_map": Dictionary(
+                    uniqueKeysWithValues: names.map { ($0, "model-00001-of-00001.safetensors") }
+                )
+            ]
+            try JSONSerialization.data(withJSONObject: index)
+                .write(to: root.appendingPathComponent("model.safetensors.index.json"))
+            ModelConfig.invalidateVisionCache()
+        }
+
+        try writeIndex(required.filter { $0 != blockTensor })
+        XCTAssertFalse(
+            ModelConfig.supportsVision(modelPath: root.path),
+            "a tower missing one block tensor is not a tower, exactly as validate refuses it"
+        )
+
+        try writeIndex(required)
         XCTAssertFalse(
             ModelConfig.supportsVision(modelPath: root.path),
             "a name in the index proves nothing while the shard it names is missing"

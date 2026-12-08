@@ -13567,6 +13567,40 @@ extension CompletionEngine {
                     refusals.append("\(layout.rawValue): shard \(shard)'s file origin is unknown")
                     continue
                 }
+                // And the arena reads ONE file, while a fill carries FOUR
+                // file-absolute ranges (w13 weights and scales, w2 weights and
+                // scales). A repack that put any of the other three banks in a
+                // different shard -- or in a shard whose origin is unknown --
+                // would fill the slot from the wrong bytes and report a hit, so
+                // the whole bucket has to agree with the file this arena opened.
+                // Checked here rather than per fill because it is a property of
+                // the layout, and a refusal costs the arena (the host graph
+                // still runs) rather than a wrong number.
+                let bankRoles: [Inkling2TensorRole] = [
+                    .expertW13, .expertW13Scale, .expertW2, .expertW2Scale
+                ]
+                var offendingShard: String?
+                for other in (layersPerLayout[layout] ?? []).sorted() {
+                    for role in bankRoles {
+                        guard let ref = weights.catalog.tensor(role, layer: other),
+                              let index = ref.shardIndex,
+                              weights.knowsFileOrigin(of: index),
+                              let file = summary.shards.first(where: { $0.index == index }),
+                              file.filename == namesake.filename else {
+                            offendingShard = "\(role.rawValue) on layer \(other)"
+                            break
+                        }
+                    }
+                    if offendingShard != nil { break }
+                }
+                if let offendingShard {
+                    refusals.append(
+                        "\(layout.rawValue): \(offendingShard) is not in "
+                            + "\(namesake.filename) with a known file origin, and the arena "
+                            + "preads one file"
+                    )
+                    continue
+                }
                 // The whole layout's bank set when the plan can afford it, and
                 // one POSITION's working set otherwise.
                 //

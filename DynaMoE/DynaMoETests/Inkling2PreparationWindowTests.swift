@@ -113,8 +113,14 @@ final class Inkling2PreparationWindowTests: XCTestCase {
     /// then replace the shard buffers this launch has already captured.
     func testARealLaunchIsBusyWhileItsTaskIsStillUnregistered() async throws {
         let loaded = try inkling2ConfigureAppOrderEngine()
-        defer { inkling2UnconfigureAppOrderEngine() }
-        withExtendedLifetime(loaded) {}
+        // `_ = loaded.engine` INSIDE the defer is what holds the checkpoint for
+        // the case: a `withExtendedLifetime` placed before the turn extends
+        // nothing, and an engine released mid-turn unmaps the `bytesNoCopy`
+        // shard buffers the runtime is reading.
+        defer {
+            inkling2UnconfigureAppOrderEngine()
+            _ = loaded.engine
+        }
 
         let engine = CompletionEngine.shared
         XCTAssertFalse(engine.isActive, "the slot must be free before this case launches anything")
@@ -187,8 +193,14 @@ final class Inkling2PreparationWindowTests: XCTestCase {
     /// the ledger never sees the launch.
     func testARefusedLaunchLeavesTheEngineLaunchable() async throws {
         let loaded = try inkling2ConfigureAppOrderEngine()
-        defer { inkling2UnconfigureAppOrderEngine() }
-        withExtendedLifetime(loaded) {}
+        // `_ = loaded.engine` INSIDE the defer is what holds the checkpoint for
+        // the case: a `withExtendedLifetime` placed before the turn extends
+        // nothing, and an engine released mid-turn unmaps the `bytesNoCopy`
+        // shard buffers the runtime is reading.
+        defer {
+            inkling2UnconfigureAppOrderEngine()
+            _ = loaded.engine
+        }
 
         let engine = CompletionEngine.shared
         let request = try makeRequest(tokenizer: loaded.tokenizer)

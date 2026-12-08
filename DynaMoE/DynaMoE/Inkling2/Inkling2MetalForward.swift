@@ -41,12 +41,18 @@ nonisolated public final class Inkling2DeviceWeights {
     /// A tuple because every dispatch site binds the fields positionally; the
     /// alias exists so the mixture can carry eight of them through a resolution
     /// pass before encoding anything.
+    ///
+    /// `fileOffsetsAreValid` is false when a load passed no `shardFileOrigins`
+    /// for one of the bank's two shards. The two offsets below are then
+    /// meaningless, and a `pread` reader that used them would read a plausible
+    /// range of the wrong bytes rather than failing -- so the expert arena
+    /// refuses them instead of defaulting the origin to 0.
     public typealias ExpertBank = (
         buffer: MTLBuffer, baseOffset: UInt64, expertOffset: UInt64,
         rowStride: Int, scaleBuffer: MTLBuffer, scaleBaseOffset: UInt64,
         scaleExpertOffset: UInt64, scaleRowStride: Int,
         layout: Inkling2ExpertQuantLayout, amax: Float, denominator: Float,
-        fileWeightOffset: UInt64, fileScaleOffset: UInt64
+        fileWeightOffset: UInt64, fileScaleOffset: UInt64, fileOffsetsAreValid: Bool
     )
 
     /// Everything `expertBank` derives that does not depend on the expert.
@@ -70,6 +76,9 @@ nonisolated public final class Inkling2DeviceWeights {
         public let scaleBaseOffset: UInt64
         public let fileWeightBase: UInt64
         public let fileScaleBase: UInt64
+        /// Whether the load passed an origin for both of this bank's shards.
+        /// False makes the two offsets above meaningless, never zero-based.
+        public let fileOffsetsAreValid: Bool
         /// NVFP4's per-expert amax, or nil for MXFP8 (which has none).
         public let amax: [Float]?
         /// NVFP4's one outer-scale denominator.
@@ -108,8 +117,16 @@ nonisolated public final class Inkling2DeviceWeights {
     /// The small vectors this graph needs as VALUES (the relative bank, the
     /// convolution taps, the clip scales) are read from the shards on the host,
     /// and a visit asks for the same ones on every position: without this, one
-    /// turn re-decoded them 48 times per token. Guarded because the executor
-    /// runs on a turn's own task while another turn can be preparing.
+    /// turn re-decoded them 48 times per token.
+    ///
+    /// Guarded because the executor is reachable from more than one task: a
+    /// turn runs on its own detached task, and the measurement probes (a profile
+    /// pass, a parity capture) resolve matrices from the task that times them.
+    /// The arenas and route tables below are NOT behind this lock because they
+    /// are single-flight instead -- `installExpertArena` runs before a turn is
+    /// registered and `mixtureTables` is only mutated from the visit that owns
+    /// the executor -- and `Inkling2ExpertArena` carries its own lock rather than
+    /// relying on that.
     private let cacheLock = NSLock()
     private var matrixCache: [String: [Float]] = [:]
     /// Bank headers, keyed by role and layer, under the same lock.
@@ -262,7 +279,8 @@ nonisolated public final class Inkling2DeviceWeights {
             header.scaleBuffer, header.scaleBaseOffset,
             scaleOffset,
             header.scaleColumns, header.layout, amax, denominator,
-            header.fileWeightBase &+ weightOffset, header.fileScaleBase &+ scaleOffset
+            header.fileWeightBase &+ weightOffset, header.fileScaleBase &+ scaleOffset,
+            header.fileOffsetsAreValid
         )
     }
 
@@ -355,6 +373,7 @@ nonisolated public final class Inkling2DeviceWeights {
             scaleBaseOffset: scaleBaseOffset,
             fileWeightBase: (fileOrigins[shard] ?? 0) + baseOffset,
             fileScaleBase: (fileOrigins[scaleShard] ?? 0) + scaleBaseOffset,
+            fileOffsetsAreValid: fileOrigins[shard] != nil && fileOrigins[scaleShard] != nil,
             amax: amax,
             denominator: denominator
         )
@@ -415,15 +434,21 @@ nonisolated public final class Inkling2DeviceWeights {
         let expertScaleOffset = UInt64(expert) * UInt64(scaleRows) * UInt64(scaleColumns) * UInt64(scaleWidth)
         // The same two ranges as FILE offsets, which is what a `pread` reader
         // (the expert arena) needs: the buffer's offsets are relative to a
-        // segment once the shard was segmented.
-        let fileWeight = (fileOrigins[shard] ?? 0) + baseOffset + expertByteOffset
-        let fileScale = (fileOrigins[scaleShard] ?? 0) + scaleBaseOffset + expertScaleOffset
+        // segment once the shard was segmented. They are only meaningful when
+        // the load passed an origin for both shards, which is what the flag
+        // reports: an unknown origin is NOT 0, because a reader would then read
+        // a plausible range of the wrong bytes and report a hit over them.
+        let origin = fileOrigins[shard]
+        let scaleOrigin = fileOrigins[scaleShard]
+        let fileWeight = (origin ?? 0) + baseOffset + expertByteOffset
+        let fileScale = (scaleOrigin ?? 0) + scaleBaseOffset + expertScaleOffset
         return (
             buffer, baseOffset, expertByteOffset,
             columns,
             scaleBuffer, scaleBaseOffset,
             expertScaleOffset,
-            scaleColumns, layout, amax, denominator, fileWeight, fileScale
+            scaleColumns, layout, amax, denominator, fileWeight, fileScale,
+            origin != nil && scaleOrigin != nil
         )
     }
 }
@@ -1807,6 +1832,11 @@ nonisolated public final class Inkling2MetalForward {
                     installed.arena.canonicalSlot(layer: layer, expert: expert) != nil {
                     let gateUp = try weights.expertBank(.expertW13, layer: layer, expert: expert)
                     let down = try weights.expertBank(.expertW2, layer: layer, expert: expert)
+                    // Same rule as the residency path: a range whose shard had
+                    // no known origin is not a file range, and the arena reads
+                    // ONE file. Refused rather than filled from offset 0.
+                    guard gateUp.fileOffsetsAreValid, down.fileOffsetsAreValid
+                    else { continue }
                     requests.append(Inkling2ExpertArena.FillRequest(
                         layer: layer, expert: expert,
                         gateUpSourceOffset: gateUp.fileWeightOffset,
@@ -5873,6 +5903,12 @@ nonisolated public final class Inkling2MetalForward {
                     downWeightRowStride: bank.down.rowStride,
                     downScaleRowStride: bank.down.scaleRowStride
                 ) {
+                // A range is only a FILE range when both of the bank's shards
+                // had a known origin. Defaulting that to 0 fills the slot from a
+                // plausible offset in the wrong place and reports a hit, so an
+                // unreadable range is left on the mmap instead.
+                guard bank.gateUp.fileOffsetsAreValid, bank.down.fileOffsetsAreValid
+                else { continue }
                 indices.append(index)
                 requests.append(Inkling2ExpertArena.FillRequest(
                     layer: layer, expert: experts[index],
@@ -6593,9 +6629,13 @@ nonisolated public final class Inkling2MetalForward {
             // ring BEFORE it encodes its first position, because a growth is a
             // reallocation and the in-flight buffer is bound to the old one.
             let needed = state.committedPositions + appends * (1 + reserveAhead)
+            // A local ring never holds more than its window, so ONE chunk of
+            // slack is all any driver can use -- the same `ringReserveRows` the
+            // memory plan prices and `ensureRingCapacity` caps at, rather than
+            // this driver's own `window + appends`.
             let capped = state.isFullAttention
                 ? needed
-                : min(needed, state.window + appends)
+                : min(needed, state.window + Inkling2MemoryPlan.ringReserveRows)
             try state.reserveRing(width: width, rows: capped)
         }
 

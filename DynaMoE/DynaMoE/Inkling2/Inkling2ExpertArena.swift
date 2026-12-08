@@ -230,6 +230,10 @@ nonisolated public enum Inkling2ArenaError: Error, Equatable, CustomStringConver
     /// The bucket is chosen positionally (`Inkling2MemoryPlan.expertLayout`), so
     /// this is what a checkpoint that moved the NVFP4/MXFP8 split looks like.
     case geometryDisagrees(layout: String, first: Int, other: Int)
+    /// A fixed-map arena was asked for a pair its map does not pack and it has
+    /// no scratch slot to read it through. A routing bug, refused by name rather
+    /// than read into whoever holds that slot.
+    case pairNotInFixedMap(layer: Int, expert: Int)
 
     public var description: String {
         switch self {
@@ -242,6 +246,9 @@ nonisolated public enum Inkling2ArenaError: Error, Equatable, CustomStringConver
         case let .geometryDisagrees(layout, first, other):
             return "\(layout) experts of layer \(other) do not match layer \(first)'s slot "
                 + "geometry, so one arena cannot hold both"
+        case let .pairNotInFixedMap(layer, expert):
+            return "the expert arena's fixed map does not pack (\(layer), \(expert)) and it has "
+                + "no scratch slot, so there is nowhere to read it"
         }
     }
 }
@@ -1041,6 +1048,17 @@ nonisolated public struct Inkling2RouteEntry: Sendable, Equatable {
 /// by the executor with pread. That split is what makes the policy testable
 /// without a checkpoint.
 nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
+    /// Guards every table below.
+    ///
+    /// `@unchecked Sendable` is a promise the compiler cannot check, and what it
+    /// rests on -- a single-flight engine, so one turn owns the executor -- is a
+    /// property of the CALLER and not of this type. The executor's own
+    /// `matrixCache` and `bankHeaders` are locked for the same reason (a
+    /// measurement probe resolves matrices from the task that times them), and a
+    /// cache whose tables are only safe by convention is the sort of claim this
+    /// port has had to withdraw before. A recursive lock, because the composed
+    /// entries (`slot` asks `resident` then `didFill`) nest.
+    private let lock = NSRecursiveLock()
     public let capacity: Int
     public let geometry: Inkling2ExpertSlotGeometry
     /// How many misses the admission rule may read without keeping them. A
@@ -1124,6 +1142,8 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// dispatch that addressed it would compute a plausible number from whoever
     /// holds that slot -- the failure this port refuses to serve.
     public var isComplete: Bool {
+        lock.lock()
+        defer { lock.unlock() }
         guard let canonical else { return false }
         return canonical.pairCount <= capacity && canonicalFilled >= canonical.pairCount
     }
@@ -1133,6 +1153,8 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     public var slotCount: Int { capacity + scratchSlots }
 
     public var statistics: Inkling2ArenaCounters {
+        lock.lock()
+        defer { lock.unlock() }
         var snapshot = counters
         snapshot.slotsAllocated = residents.compactMap { $0 }.count
         return snapshot
@@ -1140,6 +1162,8 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
 
     /// The slot holding (layer, expert), if any, marking it most recently used.
     public func resident(layer: Int, expert: Int) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
         // A fixed map makes this a bounds check and a comparison instead of a
         // scan of the recency list -- the scan slice 47 priced at 10.29 us a
         // visit once the arena held its whole set.
@@ -1192,7 +1216,9 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// nothing to evict), so an `order` scan answered false for every pair a
     /// whole-set arena held.
     public func isResident(layer: Int, expert: Int) -> Bool {
-        residents.contains { $0?.layer == layer && $0?.expert == expert }
+        lock.lock()
+        defer { lock.unlock() }
+        return residents.contains { $0?.layer == layer && $0?.expert == expert }
     }
 
     /// The slot to fill for (layer, expert): an empty one, a scratch one when
@@ -1200,8 +1226,13 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// (counted as an eviction). The caller fills it and then calls `didFill`;
     /// `isScratch(slot:)` is the bypass signal -- a scratch slot keeps no
     /// expert, so `didFill` must be told `kept: false` for it.
-    public func slotForFill(layer: Int, expert: Int) -> Int {
-        take(layer: layer, expert: expert).slot
+    public func slotForFill(layer: Int, expert: Int) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let taken = take(layer: layer, expert: expert) else {
+            throw Inkling2ArenaError.pairNotInFixedMap(layer: layer, expert: expert)
+        }
+        return taken.slot
     }
 
     /// One miss's slot, and whether that slot KEEPS the expert.
@@ -1210,7 +1241,7 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// needs it: a fill resolves every request of one visit before reading any of
     /// them, and with nothing written into `residents` between two reservations
     /// every miss of the batch would pick the same free slot (slice 34).
-    private func take(layer: Int, expert: Int) -> (slot: Int, kept: Bool) {
+    private func take(layer: Int, expert: Int) -> (slot: Int, kept: Bool)? {
         counters.misses += 1
         // A fixed map means the slot is decided by the PAIR, so there is nothing
         // to choose and nothing to evict: a whole-set arena never overflows, and
@@ -1226,11 +1257,14 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
                 // filter's bypass -- or refused by name when there is nowhere
                 // to put it.
                 counters.bypassed += 1
+                // A `preconditionFailure` here killed the process on a routing
+                // bug from a type whose every other refusal is a named error.
+                // The miss this call counted is given back: nothing was asked
+                // of the arena that it could answer, so counting it would make a
+                // refused request look like a cache miss.
                 guard scratchSlots > 0 else {
-                    preconditionFailure(
-                        "canonical arena asked to hold (\(layer), \(expert)), which its fixed map "
-                            + "does not pack, and it has no scratch slot"
-                    )
+                    counters.misses -= 1
+                    return nil
                 }
                 let slot = capacity + scratchCursor
                 scratchCursor = (scratchCursor + 1) % scratchSlots
@@ -1306,6 +1340,8 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         bytes: UInt64, preadNanoseconds: UInt64,
         kept: Bool = true
     ) {
+        lock.lock()
+        defer { lock.unlock() }
         if kept, slot < capacity {
             residents[slot] = Inkling2ResidentExpert(
                 layer: layer, expert: expert, slot: slot,
@@ -1351,6 +1387,8 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// miss or before a slot buffer was attached -- a caller must fill first, so
     /// a kernel is never handed a slot that holds another expert's bytes.
     public func residentSlot(layer: Int, expert: Int) -> (buffer: MTLBuffer, address: Inkling2ExpertSlotGeometry.SlotAddress, slot: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
         guard let buffer = slotBuffer,
               let slot = residents.firstIndex(where: { $0?.layer == layer && $0?.expert == expert })
         else { return nil }
@@ -1359,6 +1397,8 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
 
     /// Gives the arena a device buffer of `capacity * geometry.slotBytes`.
     public func attachSlotBuffer(_ buffer: MTLBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
         slotBuffer = buffer
     }
 
@@ -1375,8 +1415,12 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
         gateUpSourceOffset: UInt64, gateUpScaleSourceOffset: UInt64,
         downSourceOffset: UInt64, downScaleSourceOffset: UInt64
     ) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
         if let hit = resident(layer: layer, expert: expert) { return hit }
-        let taken = take(layer: layer, expert: expert)
+        guard let taken = take(layer: layer, expert: expert) else {
+            throw Inkling2ArenaError.pairNotInFixedMap(layer: layer, expert: expert)
+        }
         let slot = taken.slot
         guard let buffer = slotBuffer else {
             // Bookkeeping only: the caller fills the slot itself.
@@ -1474,6 +1518,8 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     public func fill(
         _ requests: [FillRequest], reader: Inkling2ArenaShardReader
     ) throws -> [Int] {
+        lock.lock()
+        defer { lock.unlock() }
         guard !requests.isEmpty else { return [] }
         var slots: [Int] = []
         slots.reserveCapacity(requests.count)
@@ -1482,7 +1528,11 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
             if let hit = resident(layer: request.layer, expert: request.expert) {
                 slots.append(hit)
             } else {
-                let taken = take(layer: request.layer, expert: request.expert)
+                guard let taken = take(layer: request.layer, expert: request.expert) else {
+                    throw Inkling2ArenaError.pairNotInFixedMap(
+                        layer: request.layer, expert: request.expert
+                    )
+                }
                 slots.append(taken.slot)
                 misses.append((request, taken.slot, taken.kept))
             }
@@ -1587,6 +1637,8 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     }
 
     public func evictAll() {
+        lock.lock()
+        defer { lock.unlock() }
         residents = Array(repeating: nil, count: capacity)
         order.removeAll()
         canonicalFilled = 0
@@ -1598,17 +1650,23 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
     /// arena's own line reads "0 hit(s)" on a walk that served 9,216 of them --
     /// a statement about host lookups that reads like the cache never ran.
     public func recordDeviceAddresses(_ count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
         counters.hits += count
     }
 
     /// Records an expert whose bank this arena cannot hold (see
     /// `Inkling2ArenaCounters.incompatible`). The caller falls back to the mmap.
     public func recordIncompatible() {
+        lock.lock()
+        defer { lock.unlock() }
         counters.incompatible += 1
     }
 
     /// One line for the load log / the profile.
     public func describe() -> String {
+        lock.lock()
+        defer { lock.unlock() }
         let stats = statistics
         let gigabytes = Double(stats.bytesRead) / 1_073_741_824
         return "expert arena \(capacity) slot(s) of \(geometry.slotBytes) B: "

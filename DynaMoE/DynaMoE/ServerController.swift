@@ -1869,7 +1869,9 @@ final class ServerController: ObservableObject {
             let parts = images[index] ?? []
             guard !parts.isEmpty else { continue }
             guard index >= 0, index < turns.count else {
-                throw ServerAPIError.badRequest("An image was attached to a conversation turn that does not exist.")
+                throw ServerAPIError.badRequest(
+                    "An image was attached to conversation turn \(index), which does not exist."
+                )
             }
             var grids: [Inkling2ImageGrid] = []
             for part in parts {
@@ -1938,7 +1940,9 @@ final class ServerController: ObservableObject {
             let parts = images[index] ?? []
             guard !parts.isEmpty else { continue }
             guard index >= 0, index < turns.count else {
-                throw ServerAPIError.badRequest("An image was attached to a conversation turn that does not exist.")
+                throw ServerAPIError.badRequest(
+                    "An image was attached to conversation turn \(index), which does not exist."
+                )
             }
             var markerTexts: [String] = []
             for part in parts {

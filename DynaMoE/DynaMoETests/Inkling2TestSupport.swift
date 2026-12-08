@@ -332,8 +332,17 @@ struct Inkling2ServerFixture {
 
     /// Stops the server, restores every default, gives the shared engine its
     /// empty state, then drops the checkpoint last.
+    ///
+    /// `stop()` only INVOKES the cancels; it does not wait for a turn to notice
+    /// one. Unconfiguring the engine under a turn that is still winding down
+    /// frees the `bytesNoCopy` shard buffers it is reading, which surfaces as a
+    /// SIGSEGV far from here -- `Inkling2QueueWaitTests` documents the same
+    /// hazard and waits on the turn's own task. So the slot is awaited first,
+    /// which is a no-op when nothing is running.
     func restore() async {
         await ServerController.shared.stop()
+        let idle = await CompletionEngine.shared.awaitIdle(boundedBy: 120)
+        XCTAssertTrue(idle, "a cancelled turn must give the single-flight slot back")
         let defaults = UserDefaults.standard
         for (key, value) in savedDefaults {
             if let value { defaults.set(value, forKey: key) }
@@ -399,21 +408,9 @@ func inkling2StartServerFixture(
     // Not a skip. This helper OWNS the port it bound, so a server that never
     // answers is a bind error or a crash -- and skipping is how that deletes
     // every wire-level case in the suites that use it while the run reads green
-    // (the same rule `Inkling2DeviceKernelTests` states for its own server).
-    throw Inkling2ServerNeverAnswered(port: port)
-}
-
-/// The server a suite started never answered `/health`.
-///
-/// An ERROR rather than an `XCTSkip` on purpose: a missing model snapshot is a
-/// reason to skip, a server that failed to start is not.
-struct Inkling2ServerNeverAnswered: Error, CustomStringConvertible {
-    let port: Int
-
-    var description: String {
-        "the local server never answered /health on port \(port): a bind error or a crashed "
-            + "server, not a reason to skip these cases"
-    }
+    // (the same rule `Inkling2DeviceKernelTests` states for its own server, and
+    // the error is shared with the DeepSeek suites for the same reason).
+    throw LocalServerNeverAnswered(port: port)
 }
 
 /// The store appends on a background queue, so a row assertion polls.

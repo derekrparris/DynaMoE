@@ -95,11 +95,13 @@ nonisolated public enum Inkling2ToolDialect {
     public static func actionContinuationInstruction(
         markers: Inkling2PromptMarkers = .familyDefault
     ) -> String {
+        // Written NAME-FIRST by hand, not re-encoded: `compact` sorts an
+        // object's keys, so building `["name":…, "args":…]` as a dictionary
+        // rendered `{"args":…,"name":…}` while `instructions()` and the turn
+        // renderer write `{"name":…,"args":…}`. An example the model copies is
+        // worth nothing if it is not the shape the parser is reading.
         let example = markers.model + "file_read" + markers.contentInvokeToolJSON
-            + Inkling2TemplateJSON.compact(.object([
-                "name": .string("file_read"),
-                "args": .object(["path": .string("/Users/example.txt")])
-            ]))
+            + "{\"name\":\"file_read\",\"args\":{\"path\":\"/Users/example.txt\"}}"
             + markers.endMessage
         return "If you intended to take an action, execute it now by emitting one complete "
             + "call block like \(example). Do not echo the schema template itself. Otherwise, "
@@ -117,8 +119,8 @@ nonisolated public enum Inkling2ToolDialect {
     /// never finished asking for is worse than showing the fragment.
     static func callBlocks(
         in text: String, markers: Inkling2PromptMarkers
-    ) -> [(name: String, arguments: [String: Any], raw: String)] {
-        var calls: [(name: String, arguments: [String: Any], raw: String)] = []
+    ) -> [(name: String, arguments: [String: Any], raw: String, argumentsJSON: String?)] {
+        var calls: [(name: String, arguments: [String: Any], raw: String, argumentsJSON: String?)] = []
         var cursor = text.startIndex
         while let open = text.range(of: markers.model, range: cursor..<text.endIndex) {
             // ONE message block at a time: `<|message_model|> ... <|end_message|>`.
@@ -136,7 +138,8 @@ nonisolated public enum Inkling2ToolDialect {
             if let call = callBlock(in: body, markers: markers) {
                 calls.append((
                     name: call.name, arguments: call.arguments,
-                    raw: String(text[open.lowerBound..<close.upperBound])
+                    raw: String(text[open.lowerBound..<close.upperBound]),
+                    argumentsJSON: call.argumentsJSON
                 ))
             }
             // Not a call block: keep scanning after it, and leave the bytes.
@@ -159,7 +162,9 @@ nonisolated public enum Inkling2ToolDialect {
         for call in calls {
             guard let range = remaining.range(of: call.raw) else { continue }
             output += remaining[..<range.lowerBound]
-            output += canonicalBlock(name: call.name, arguments: call.arguments)
+            output += canonicalBlock(
+                name: call.name, arguments: call.arguments, argumentsJSON: call.argumentsJSON
+            )
             remaining = remaining[range.upperBound...]
         }
         output += remaining
@@ -173,7 +178,7 @@ nonisolated public enum Inkling2ToolDialect {
     /// disagree about what this model called.
     static func callBlock(
         in body: Substring, markers: Inkling2PromptMarkers
-    ) -> (name: String, arguments: [String: Any])? {
+    ) -> (name: String, arguments: [String: Any], argumentsJSON: String?)? {
         guard let invoke = body.range(of: markers.contentInvokeToolJSON) else { return nil }
         let name = body[body.startIndex..<invoke.lowerBound]
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -184,16 +189,26 @@ nonisolated public enum Inkling2ToolDialect {
               let declared = object[nameKey] as? String,
               declared == name,
               let arguments = object[argumentsKey] as? [String: Any] else { return nil }
-        return (name, arguments)
+        // The arguments' own TEXT, when the payload keeps it, so the canonical
+        // block does not narrow `3.0` to `3` or reorder a nested object: the
+        // shared parser reads the canonical block, and a bridged dictionary has
+        // already lost both.
+        return (name, arguments, Inkling2TemplateJSON.callArguments(fromPayload: payload))
     }
 
     /// The call in the canonical block the shared parser reads.
     ///
-    /// The arguments are re-encoded with sorted keys rather than handed to
-    /// `JSONSerialization`: this text reaches a client and is compared against a
-    /// re-render of the same turn, and a Swift dictionary's iteration order is
-    /// per-process, so the unsorted form is neither reproducible nor testable.
-    static func canonicalBlock(name: String, arguments: [String: Any]) -> String {
+    /// `argumentsJSON`, when the caller has it, is the payload's own `args` text
+    /// (order and number lexemes kept), which is what stops `3.0` becoming `3`.
+    /// Re-encoding the parsed dictionary is the fallback -- a rebuilt call has
+    /// only typed arguments -- and that path sorts the keys rather than handing
+    /// them to `JSONSerialization`: this text reaches a client and is compared
+    /// against a re-render of the same turn, and a Swift dictionary's iteration
+    /// order is per-process, so the unsorted form is neither reproducible nor
+    /// testable.
+    static func canonicalBlock(
+        name: String, arguments: [String: Any], argumentsJSON: String? = nil
+    ) -> String {
         let fields = arguments.mapValues { MCPJSONValue(any: $0) }
         // A canonical delimiter inside a STRING value would end the block early
         // for every reader that scans for it: the shared parser's non-greedy
@@ -203,7 +218,7 @@ nonisolated public enum Inkling2ToolDialect {
         // escape for `/`, so the parsed value is unchanged while the delimiter
         // is no longer literal text. Only this re-encode is escaped -- the
         // template renderer's quoting stays byte-identical to `json.dumps`.
-        let json = Inkling2TemplateJSON.compact(.object(fields))
+        let json = (argumentsJSON ?? Inkling2TemplateJSON.compact(.object(fields)))
             .replacingOccurrences(of: "</", with: "<\\/")
         return canonicalOpen + canonicalFunctionOpen + name + ">" + json + canonicalFunctionClose
             + canonicalClose

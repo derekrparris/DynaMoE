@@ -1319,11 +1319,14 @@ public struct ModelConfig: Codable {
                   let config = try? Inkling2Config.decode(
                       contentsOf: directory.appendingPathComponent("config.json")
                   ),
-                  config.vision != nil {
-            // Same rule as above, and the anchors are the catalog's own names, so
-            // the gate cannot disagree with the tower about which tensors are
-            // vision.
-            supported = Inkling2Preflight.visionTowerIsPresent(snapshotDir: directory)
+                  let vision = config.vision {
+            // Same rule as above, and the required names are the catalog's own
+            // table keyed by the declared block count, so the gate cannot ask for
+            // a smaller tower than the load refuses.
+            supported = Inkling2Preflight.visionTowerIsPresent(
+                snapshotDir: directory,
+                blockCount: vision.numHiddenLayers
+            )
         }
         visionCache.setObject(
             StampedSupportBox(supported: supported, stamp: supported ? nil : stamp),

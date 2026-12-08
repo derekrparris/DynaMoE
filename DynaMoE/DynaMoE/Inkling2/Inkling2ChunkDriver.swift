@@ -412,9 +412,16 @@ extension Inkling2MetalForward {
                 ? config.numKeyValueHeads * config.headDim
                 : config.swaNumKeyValueHeads * config.swaHeadDim
             let needed = state.committedPositions + appends * count
+            // A LOCAL ring never holds more than its window -- `finishAppend`
+            // trims to it on every push -- so `window + ringReserveRows` is all
+            // the slack any chunk can use, and it is what the memory plan prices
+            // and what `ensureRingCapacity` caps at. Reserving
+            // `window + appends * count` laid the ring out past the budget (24
+            // rows for a core visit against the 8 priced, ~3.75 MiB across the
+            // 30 local visits) for slack no append can reach.
             let capped = state.isFullAttention
                 ? needed
-                : min(needed, state.window + appends * count)
+                : min(needed, state.window + Inkling2MemoryPlan.ringReserveRows)
             try state.reserveRing(width: width, rows: capped)
         }
 

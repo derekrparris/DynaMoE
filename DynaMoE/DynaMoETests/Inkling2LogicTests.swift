@@ -601,6 +601,34 @@ final class Inkling2ConfigTests: XCTestCase {
         XCTAssertNil(fromJSON.int("fraction"))
         XCTAssertEqual(fromJSON.int("integer"), 6)
         XCTAssertEqual(fromJSON.int("floatInteger"), 6)
+        // `float` and `ints` coerced a JSON boolean the same way `int` did
+        // (`true as? Float` is 1.0, `[true, false] as? [Int]` is [1, 0]), so a
+        // boolean in `rms_norm_eps` would run every norm at eps 1.0 and one in
+        // `local_layer_ids` would reshape the schedule.
+        XCTAssertEqual(json.float("floatInteger"), 6)
+        XCTAssertNil(json.float("truth"), "true is not a float")
+        XCTAssertNil(json.float("falsehood"))
+        XCTAssertNil(fromJSON.float("truth"))
+        XCTAssertNil(fromJSON.float("falsehood"))
+        XCTAssertEqual(fromJSON.float("fraction"), 0.5)
+    }
+
+    /// The list reader refuses a boolean ELEMENT rather than reading `[true,
+    /// false]` as the ids `[1, 0]`.
+    func testTheJSONListReaderRefusesBooleanElements() {
+        let data = Data("""
+        {"ids": [1, 2, 3], "booleans": [true, false], "mixed": [1, true],
+         "fractions": [1, 2.5], "single": 4}
+        """.utf8)
+        guard let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return XCTFail("the fixture is not valid JSON")
+        }
+        let json = Inkling2JSON(decoded)
+        XCTAssertEqual(json.ints("ids"), [1, 2, 3])
+        XCTAssertNil(json.ints("booleans"), "a boolean element is not an id")
+        XCTAssertNil(json.ints("mixed"), "one boolean poisons the whole list")
+        XCTAssertNil(json.ints("fractions"), "a fractional element is not an id")
+        XCTAssertEqual(json.ints("single"), [4], "a scalar is a one-element list")
     }
 }
 
@@ -3126,9 +3154,9 @@ final class Inkling2MemoryPlanTests: XCTestCase {
             )
         )
         let arena = Inkling2ExpertArena(capacity: 2, geometry: geometry)
-        func load(_ layer: Int, _ expert: Int) -> Int {
+        func load(_ layer: Int, _ expert: Int) throws -> Int {
             if let slot = arena.resident(layer: layer, expert: expert) { return slot }
-            let slot = arena.slotForFill(layer: layer, expert: expert)
+            let slot = try arena.slotForFill(layer: layer, expert: expert)
             arena.didFill(
                 slot: slot, layer: layer, expert: expert,
                 gateUpSourceOffset: UInt64(expert), downSourceOffset: UInt64(expert),
@@ -3136,13 +3164,13 @@ final class Inkling2MemoryPlanTests: XCTestCase {
             )
             return slot
         }
-        let a = load(0, 0)
-        let b = load(0, 1)
+        let a = try load(0, 0)
+        let b = try load(0, 1)
         XCTAssertNotEqual(a, b)
         // A again: a hit, and it becomes the most recently used.
-        XCTAssertEqual(load(0, 0), a)
+        XCTAssertEqual(try load(0, 0), a)
         // A third pair must evict B (the least recently used), not A.
-        let c = load(0, 2)
+        let c = try load(0, 2)
         XCTAssertEqual(c, b, "the LRU pair's slot is the one reused")
         XCTAssertNil(arena.resident(layer: 0, expert: 1), "B was evicted")
         XCTAssertNotNil(arena.resident(layer: 0, expert: 0), "A survived, it was used more recently")
@@ -3181,10 +3209,10 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         )
         /// One arena with every slot spent, filled in pair order so slot `i`
         /// holds pair `i`.
-        func spent(_ capacity: Int) -> Inkling2ExpertArena {
+        func spent(_ capacity: Int) throws -> Inkling2ExpertArena {
             let arena = Inkling2ExpertArena(capacity: capacity, geometry: geometry)
             for pair in 0..<capacity {
-                let slot = arena.slotForFill(layer: pair / 128, expert: pair % 128)
+                let slot = try arena.slotForFill(layer: pair / 128, expert: pair % 128)
                 arena.didFill(
                     slot: slot, layer: pair / 128, expert: pair % 128,
                     gateUpSourceOffset: 0, downSourceOffset: 0, bytes: 0, preadNanoseconds: 0
@@ -3196,10 +3224,10 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         /// a cached answer cannot hide the walk.
         func hitsPerVisit(
             _ capacity: Int, perVisit: Int = 8, visits: Int, rounds: Int = 5
-        ) -> Double {
+        ) throws -> Double {
             var best = Double.greatestFiniteMagnitude
             for _ in 0..<rounds {
-                let arena = spent(capacity)
+                let arena = try spent(capacity)
                 var processed = 0
                 let started = DispatchTime.now().uptimeNanoseconds
                 for visit in 0..<visits {
@@ -3222,8 +3250,8 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         /// arena has never held (a stride through a prime-sized space, so no key
         /// repeats), which is what makes "every lookup must miss" an invariant
         /// the probe can hold rather than a hope about the generator.
-        func missesPerVisit(_ capacity: Int, perVisit: Int = 8, visits: Int) -> Double {
-            let arena = spent(capacity)
+        func missesPerVisit(_ capacity: Int, perVisit: Int = 8, visits: Int) throws -> Double {
+            let arena = try spent(capacity)
             var processed = 0
             let started = DispatchTime.now().uptimeNanoseconds
             for visit in 0..<visits {
@@ -3235,7 +3263,7 @@ final class Inkling2MemoryPlanTests: XCTestCase {
                     let layer = drawn / 128
                     let expert = drawn % 128
                     if arena.resident(layer: layer, expert: expert) != nil { continue }
-                    let slot = arena.slotForFill(layer: layer, expert: expert)
+                    let slot = try arena.slotForFill(layer: layer, expert: expert)
                     arena.didFill(
                         slot: slot, layer: layer, expert: expert,
                         gateUpSourceOffset: 0, downSourceOffset: 0, bytes: 0, preadNanoseconds: 0
@@ -3251,10 +3279,10 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         // set the arena plan affords on this machine.
         let workingSet = 352
         let wholeSet = 2_568
-        let workingHits = hitsPerVisit(workingSet, visits: 2_000)
-        let wholeHits = hitsPerVisit(wholeSet, visits: 2_000)
-        let workingMisses = missesPerVisit(workingSet, visits: 500)
-        let wholeMisses = missesPerVisit(wholeSet, visits: 500)
+        let workingHits = try hitsPerVisit(workingSet, visits: 2_000)
+        let wholeHits = try hitsPerVisit(wholeSet, visits: 2_000)
+        let workingMisses = try missesPerVisit(workingSet, visits: 500)
+        let wholeMisses = try missesPerVisit(wholeSet, visits: 500)
         print(
             "\u{1F50E} [inkling2 policy] lookup per visit (8 experts): "
                 + String(
@@ -3321,7 +3349,7 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         // One visit's resolve pass: fill all four experts, then bind them.
         var bases: [Int] = []
         for expert in 0..<4 {
-            let slot = arena.slotForFill(layer: 0, expert: expert)
+            let slot = try arena.slotForFill(layer: 0, expert: expert)
             arena.didFill(
                 slot: slot, layer: 0, expert: expert,
                 gateUpSourceOffset: UInt64(expert), downSourceOffset: UInt64(expert),
@@ -3392,7 +3420,7 @@ final class Inkling2MemoryPlanTests: XCTestCase {
             device.makeBuffer(length: 2 * geometry.slotBytes, options: .storageModeShared)
         )
         arena.attachSlotBuffer(buffer)
-        let slot = arena.slotForFill(layer: 1, expert: 2)
+        let slot = try arena.slotForFill(layer: 1, expert: 2)
         arena.didFill(
             slot: slot, layer: 1, expert: 2, gateUpSourceOffset: 0, downSourceOffset: 0,
             bytes: UInt64(geometry.slotBytes), preadNanoseconds: 1
@@ -3757,7 +3785,7 @@ final class Inkling2CanonicalSlotTests: XCTestCase {
         for layer in [6, 11] {
             for expert in 0..<4 {
                 XCTAssertNil(arena.resident(layer: layer, expert: expert))
-                let slot = arena.slotForFill(layer: layer, expert: expert)
+                let slot = try arena.slotForFill(layer: layer, expert: expert)
                 XCTAssertEqual(
                     slot, arena.canonicalSlot(layer: layer, expert: expert),
                     "the fill did not take the fixed slot"
@@ -3783,6 +3811,29 @@ final class Inkling2CanonicalSlotTests: XCTestCase {
         }
         // A pair the arena does not pack is a miss and must not be served.
         XCTAssertNil(arena.resident(layer: 7, expert: 0))
+        // And asking to FILL one is a named refusal, not a process kill: the
+        // arena has no scratch slot to read it through, so there is nowhere to
+        // put the bytes (`take` used to answer this with a `preconditionFailure`
+        // in a type whose every other refusal is an error).
+        XCTAssertThrowsError(try arena.slotForFill(layer: 7, expert: 0)) { error in
+            XCTAssertEqual(
+                error as? Inkling2ArenaError, .pairNotInFixedMap(layer: 7, expert: 0)
+            )
+        }
+        XCTAssertThrowsError(
+            try arena.fill(
+                [Inkling2ExpertArena.FillRequest(
+                    layer: 7, expert: 0,
+                    gateUpSourceOffset: 0, gateUpScaleSourceOffset: 0,
+                    downSourceOffset: 0, downScaleSourceOffset: 0
+                )],
+                reader: try Inkling2ArenaShardReader(url: URL(fileURLWithPath: "/dev/null"))
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? Inkling2ArenaError, .pairNotInFixedMap(layer: 7, expert: 0)
+            )
+        }
         let stats = arena.statistics
         XCTAssertEqual(stats.misses, 8)
         XCTAssertEqual(stats.evictions, 0, "a fixed map never evicts")
@@ -3799,7 +3850,7 @@ final class Inkling2CanonicalSlotTests: XCTestCase {
         let geometry = try geometry()
         let arena = Inkling2ExpertArena(capacity: 4, geometry: geometry)
         for expert in 0..<4 {
-            let slot = arena.slotForFill(layer: 0, expert: expert)
+            let slot = try arena.slotForFill(layer: 0, expert: expert)
             arena.didFill(
                 slot: slot, layer: 0, expert: expert,
                 gateUpSourceOffset: UInt64(expert), downSourceOffset: UInt64(expert),
@@ -9264,7 +9315,7 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
             // takes for a single expert, so this is the shipped state machine.
             let arena = arenas[request.arena]
             if arena.resident(layer: request.layer, expert: request.expert) != nil { continue }
-            let slot = arena.slotForFill(layer: request.layer, expert: request.expert)
+            let slot = try arena.slotForFill(layer: request.layer, expert: request.expert)
             arena.didFill(
                 slot: slot, layer: request.layer, expert: request.expert,
                 gateUpSourceOffset: 0, downSourceOffset: 0, bytes: 0, preadNanoseconds: 0,
@@ -9437,7 +9488,7 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
         for request in requests where request.arena >= 0 && request.arena < arenas.count {
             let arena = arenas[request.arena]
             if arena.resident(layer: request.layer, expert: request.expert) != nil { continue }
-            let slot = arena.slotForFill(layer: request.layer, expert: request.expert)
+            let slot = try arena.slotForFill(layer: request.layer, expert: request.expert)
             // The serial path's `slot()` does this; a bypassed slot must not
             // become a resident, and its bytes are still billed.
             arena.didFill(
@@ -9488,9 +9539,9 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
         /// a miss takes a slot (`slotForFill` is the "already known to miss"
         /// step, and calling it for a resident would count a miss that never
         /// happened).
-        func ask(_ expert: Int) {
+        func ask(_ expert: Int) throws {
             if arena.resident(layer: 0, expert: expert) != nil { return }
-            let slot = arena.slotForFill(layer: 0, expert: expert)
+            let slot = try arena.slotForFill(layer: 0, expert: expert)
             arena.didFill(
                 slot: slot, layer: 0, expert: expert,
                 gateUpSourceOffset: 0, downSourceOffset: 0, bytes: 1, preadNanoseconds: 0,
@@ -9500,11 +9551,11 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
         // Two experts fill the arena, a third is asked for once: it has neither
         // more requests than either resident nor a free slot, so it is read into
         // a scratch slot and is a miss again next time.
-        ask(0)
-        ask(1)
+        try ask(0)
+        try ask(1)
         // One ask for a third expert has neither a free slot nor more requests
         // than either resident: it is read through scratch and does not stay.
-        ask(2)
+        try ask(2)
         var stats = arena.statistics
         XCTAssertEqual(stats.hits, 0, "a bypassed expert must not become a hit")
         XCTAssertEqual(stats.bypassed, 1, "the cold ask went through scratch")
@@ -9515,13 +9566,13 @@ final class Inkling2ArenaPolicyTests: XCTestCase {
         XCTAssertFalse(arena.isResident(layer: 0, expert: 2), "a bypass leaves no residency")
         // The SECOND ask gives it two requests against the residents' one, which
         // is the moment admission lets it in -- over the coldest resident.
-        ask(2)
+        try ask(2)
         XCTAssertTrue(arena.isResident(layer: 0, expert: 2), "a twice-wanted expert installs")
         stats = arena.statistics
         XCTAssertEqual(stats.evictions, 1, "exactly one resident made way")
         XCTAssertEqual(stats.bypassed, 1, "only the first ask was dropped")
         // And now it is a resident, so the next ask is a hit.
-        ask(2)
+        try ask(2)
         XCTAssertEqual(arena.statistics.hits, 1, "the installed expert is a hit")
     }
 

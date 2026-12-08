@@ -7608,6 +7608,297 @@ A trap worth carrying from the runs: the seal case lives in `ChatPromptFormatter
 exit 0 -- slice 106's silent-zero trap, hit here by a three-part identifier that named a real class and a
 test that was in the next class up the file.
 
+### Slice 121: The tenth PR review, the thumbnail that quietly resized, and the encoder left open
+
+**What it is.** A tenth consolidated review, run against the tree rather than the plan, which found the
+defect classes the previous nine had not: a decode path that answered a request the caller had refused, an
+ImageIO option that silently resized, two resource lifetimes with no owner, and three staged buffers sized
+by one geometry and used by another.
+
+**The image decoder downscaled what it was told to refuse (MEDIUM).** `Inkling2ImagePixels.decode` passed
+`kCGImageSourceThumbnailMaxPixelSize: maximumSourceSide` unconditionally, and ImageIO takes that as "fit the
+picture inside this box": an OVERSIZED source came back as a perfectly legal 4,096-side image instead of the
+`tooLarge` refusal the function exists to give, so the limit was enforced only for pictures small enough not
+to need it. The option is now passed only when the source's own dimensions are known and legal -- it is what
+applies the EXIF orientation transform at a legal size -- and the decoded result is checked against the
+limit either way.
+
+**`num_hidden_layers` was used before it was bounded (MEDIUM).** The `0..<numHiddenLayers` schedule default
+traps on a Range whose lower bound is above its upper, and an absurd count allocated before `validate` ever
+saw it; both were reachable from a decoded `config.json`. The count is refused by name (1...1000) before
+anything derives from it.
+
+**Two encoders could be left open, and a row could be copied from an empty array (MEDIUM).** A throw from the
+read, the query or the norm weight inside one segment left its `MTLCommandEncoder` open, and Metal asserts on
+releasing one -- a Debug-build abort rather than an error a caller can handle -- so the encoder is ended on
+every path (`ended` keeps the success path from being a second end). And a ring append of an EMPTY row ran
+`memcpy(dst, source.baseAddress!, 0)`, where `baseAddress` is nil because there is nothing to take an address
+of: the copy is now conditional on `count > 0`, which is exactly when the force-unwrap is a proof.
+
+**The arena's two counters disagreed with themselves (LOW-MEDIUM).** `fill` split a batch's read bytes evenly
+across its misses, so the per-fill sum was up to `misses.count - 1` bytes short of the read total; the
+remainder now goes to the first few misses, the way the TIME split already did.
+
+**Three staged buffers were sized by the wrong geometry (MEDIUM).** The INT8 workspace sizes its scale
+staging by the workspace's WIDEST visit (`stagedCapacity * scaleHeads`) while the row guard above it derives
+its capacity from this visit's key buffer, so a visit narrower than the widest passed the guard with more
+rows than the scale buffers hold; both are now checked against their own lengths before either is bound. The
+route tables name a slot per expert, so `installExpertArena` and `removeExpertArena` now clear them: a
+re-install can keep the capacity and change the map, and a table addressing a slot that no longer exists is
+a device read of another expert's bytes.
+
+**And the reply's block boundary was the wrong question (MEDIUM).** `Inkling2Reply` searched only for
+`<|end_message|>`, so a model message that never wrote one -- a frozen tool call -- swallowed the following
+block and emitted its role and content markers as ordinary text. The boundary is now the nearer of the
+closer and every structural marker, which is the same rule the content branch already used.
+
+**Also:** `Inkling2Math.linear`'s pointer walk gained the bounds precondition its scalar twin had by being
+Swift, and the three golden producers plus `plan_lint.py` were corrected where they disagreed with the tree.
+
+### Slice 122: The eleventh PR review, the barrier that was not there, and a block that could start anywhere
+
+**What it is.** An eleventh review, this one concentrated on the Metal layer and on one host invariant the
+walk enforced and the block path did not.
+
+**A missing threadgroup barrier, and it was only wrong for ONE row (HIGH).** `inkling_block_read_f32` had lane
+0 write the per-row inverses and every lane read them, ordered only by a LATER reduction's own barrier --
+which is no barrier at all when `rows == 1`, because nothing runs between the write and the first read. The
+symptom is a row of NaNs that appears only for a single-row batch, which is exactly the shape a decode step
+takes. One barrier closes it for every row count.
+
+**A route stride that is even but not a multiple of four (MEDIUM).** The expert-row kernel's NVFP4 branch
+applies an alignment rule to the activation base it computes from the route; the MXFP8 branch did not, and an
+even-but-not-four stride leaves those loads misaligned, which Metal answers with rubbish rather than a fault.
+The same check now covers both branches.
+
+**A block could start at a position the sequence had not reached (MEDIUM).** `Inkling2CPUForward`'s chunk form
+took `startPosition` on trust. A block is a run of consecutive positions appended to ONE sequence, so a start
+that disagrees with what has been committed makes every retained KV row read as a different position (the
+distance is `position - (windowStart + row)`) with nothing to throw: the cache stays self-consistent and the
+answer is confidently wrong. The walk refused the same mismatch by name; the block path now does too.
+
+**Also:** the arena's file-offset check is computed with checked arithmetic (both terms are header-controlled,
+so `fileOffset + length` trapped before the bounds compare could refuse it), the image refusal now reports the
+SIDE that exceeded the limit instead of an area pair against a side limit (a 5000x100 picture was reported as
+500,000 pixels against a 16,777,216 limit -- under the limit it was refused for), the memory plan's
+per-expert price says which layouts it averages and why that cancels, and the loop-message buffers are priced.
+
+### Slice 123: The twelfth PR review, and the arithmetic a downloaded config could drive past `Int`
+
+**What it is.** A twelfth review whose production findings were all one shape -- a number read from
+`config.json` used as an operand before it was bounded -- plus a large test-only sweep this slice does not
+claim (36 files, mostly fixtures that could not fail, campaigns listed under slice 96's hangover).
+
+**The visit total and the loop's span (MEDIUM).** `executedVisitCount` multiplies the core's span by the pass
+count, and both come from the file: a bound at `Int.min` or `Int.max` trapped in that multiply before
+`validate`'s range check ran. The span is now checked with saturating arithmetic and the visit total with
+checked arithmetic, so an unvalidated config is refused by name instead of dying on the product; the
+convolution depth is priced in the same place, because it multiplies every visit's state.
+
+**A zero-width aligner produced zeros rather than a refusal (MEDIUM).** `projection_hidden_dim` defaults to 0
+and the aligner's two projections are that wide, so a tower that declared one ran and emitted all-zero
+residual rows -- a picture the model saw as nothing -- instead of failing. Refused by name.
+
+**The image processor's cell, and the tower's (LOW-MEDIUM).** The prompt prices a picture in `cellSize`-pixel
+cells while the tower cuts each cell into `towerCellSize` ones, so a checkpoint where the two differ is
+refused by name rather than priced with one and encoded with the other.
+
+**Also:** the chunk driver's comment now says why both encoders are called with their host clear off (the
+batch fill is the ordered clear), and the vision spec's `towerCellSize`/`languagePositions` gained the docs
+their arithmetic needed.
+
+### Slice 124: The thirteenth PR review, the empty turn that was dropped, and the usage tail that forgot its cache split
+
+**What it is.** A thirteenth review of the prompt, the front door and the wire, with one theme: three places
+that re-derived a decision the app already had a rule for, and drifted from it.
+
+**Six call sites re-derived the assistant turn's seal (HIGH).** `ContentView.startAutoregressiveGeneration`'s
+continuations each built the closing tag by hand, and only one of them knew about a frozen Inkling 2 tool
+call's open message block -- so a turn cut inside `<|message_model|>…<|content_invoke_tool_json|>{"name":…`
+was sealed with the end-sampling marker alone, a shape the template never writes, which
+`splitRenderedAssistantTurn` then refused: the history rebuild re-wrapped the family's control markers as
+content and the prefix was lost. `ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn:modelConfig:promptDialect:)`
+is now the one rule (the terminator plus the block's own closer when the last role marker comes after the last
+end marker), and all six sites call it.
+
+**An empty user or tool turn was dropped, and the checkpoint's template keeps it (MEDIUM).** The template
+writes `<|message_user|><|content_text|><|end_message|>` for an empty message; omitting the turn rendered a
+prompt the model never saw, which is a prefix break for every recorded turn after it.
+
+**The streaming usage tail was the one writer that forgot the cache split (LOW-MEDIUM).** The chat route's
+usage object carries `prompt_tokens_details.cached_tokens` whenever a turn reused rows; the
+`stream_options.include_usage` chunk built its object by hand and omitted it, so the same turn reported two
+different usage shapes depending on the transport. One rule now.
+
+**Also:** the server's sentinel balance is checked per turn only when that turn CARRIES pictures -- a lone
+sentinel in a turn with none is data the renderer strips, so refusing it made a request depend on whether some
+other turn had a picture -- and `PromptMarkers`' begin-of-text note says what both files agree on.
+
+### Slice 125: The fourteenth PR review, the torn block, and the INT8 tail the writer and the reader disagreed about
+
+**What it is.** A fourteenth review whose findings were about state left behind by a FAILED path, and about
+two definitions of one stored row.
+
+**A throw inside a block left a torn sequence (HIGH).** `Inkling2CPUForward`'s block form commits KV rows and
+convolution histories one position at a time, so a throw anywhere in the schedule left the shared sequence
+holding rows for the positions that ran and none for the one that failed. `tokenHistory` is only recorded
+AFTER a successful return, so it still sat at `startPosition`: `isConsistent` failed and `reusablePrefix`
+answered 0, i.e. a full re-prefill on the next turn -- but only sometimes, because the chunk DRIVER rolls a
+failed chunk back and this path did not. The block now rolls itself back on any exit that is not the
+successful one.
+
+**Two products were taken before the guard that exists to refuse them (MEDIUM).** Both rings allocate
+`capacity * width` (and `capacity * heads` for the scale region), and both numbers are downloaded or
+budget-derived: computing the product above the positivity guard traps on the multiply in exactly the case the
+guard is for. Both are checked now.
+
+**A zero-width append could commit a zeroed row (MEDIUM).** `resizeRing` early-returns on a zero width, so a
+pre-existing ring receiving a zero-width key skipped the resize, read the OLD `ringWidth` at the row guard,
+passed it and committed a row of nothing while the position count advanced. Checked before the resize.
+
+**The INT8 ring's writer and reader now agree about the tail (MEDIUM, unreachable on this checkpoint).** Each
+head quantizes `ringWidth / headCount` elements, which stops short of the row whenever the width is not a
+whole multiple -- and the READER maps a trailing element into the LAST head
+(`min(index / headWidth, factor - 1)`), so those bytes were dequantized as zeros against a scale. The last
+head now absorbs the remainder, and `start` is clamped as well as `end` because a width smaller than the head
+count would otherwise form a reversed `Range` and trap.
+
+**Also:** the arena's batch fill documents why a returned slot list can name a slot a later request of the
+SAME batch took (the caller already refuses a batch at or past capacity), and `CompletionEngine` now says in
+Console.app when the arenas exist but are not whole-set, because the status string that carries it is only
+read by tests and an operator saw a slow model instead of a failed preload.
+
+### Slice 126: The fifteenth PR review, a composer gate weaker than its loader, and an arena that read one file from four shards
+
+**What it is.** The review that produced this slice, run against the tree with the family's own gates already
+green (device-graph parity at all 48 visits, the answer gates, the refusal-by-name paths, `cargo test` 22/22,
+`plan_lint` 0). Its findings were one capability gate weaker than the loader it guards, one arena fail-open on
+a shard layout the published checkpoint does not have, a config coercion the previous commit had fixed in two
+of four readers, three test-infrastructure hazards, and a page of small but real contract items. It is also
+where the plan's own slice record is brought up to date: the tenth through fourteenth reviews had landed in
+five commits with no record, which `plan_lint`'s "no gap" check could not see because it can only check the
+numbers that are THERE.
+
+**The composer's vision gate was a hand-written subset of what `validate` refuses (MEDIUM).** `visionTowerIsPresent`
+required eight anchor names and only block 0, while `catalog.validate` requires ten model-level roles
+(including `cls_position_embedding` and `ln_pre.bias`) and all `num_hidden_layers` blocks of eighteen tensors
+each -- and the gate's own doc claimed it was "every tower tensor the catalog requires". A snapshot that
+published one block and stopped therefore opened the attachment button, and the launch then refused the turn
+by name. The names now live in ONE table (`Inkling2WeightCatalog.visionModelTensors` / `visionBlockTensors`),
+which `classify` resolves names through, which `validate` iterates, and which
+`visionTensorNames(blockCount:)` expands for the gate -- so the composer cannot ask for a smaller tower than
+the loader refuses. The gate case now derives its fixture from that table and asserts BOTH directions: all but
+one block tensor closes the gate, and the whole list plus the shard opens it.
+
+**The arena bound one file and passed four file-absolute ranges (MEDIUM).** A fill carries the w13 weight and
+scale and the w2 weight and scale, all four resolved as `fileOrigins[shard] ?? 0 + offset`, while the reader
+opens exactly one file -- the `.expertW13` shard's -- and `knowsFileOrigin` was asked only about that shard. A
+repack whose scale bank or `w2` bank lived in another shard, or in one whose origin the load did not pass,
+filled the slot from the wrong bytes and reported a HIT: unreachable on the single-shard published checkpoint
+and fail-open everywhere else, which is the opposite of the comment above the guard. The install now requires
+every bank of every layer in the layout to be in the SAME file with a known origin, refusing the arena (and
+saying which tensor) rather than the checkpoint; `ExpertBank` carries `fileOffsetsAreValid`, so a fill whose
+origin is unknown is left on the mmap instead of read from offset 0; and the guard's premise is written down
+where it is asserted.
+
+**`float` and `ints` still coerced a JSON boolean (MEDIUM).** The previous commit stopped `int`/`bool` reading
+`true` as 1 through `NSNumber`, and left the two readers beside them: `true as? Float` is 1.0, so
+`rms_norm_eps: true` ran every RMS norm at eps 1.0 with nothing to validate it, and `[true, false] as? [Int]`
+is `[1, 0]`, so `local_layer_ids: [true, false]` silently reshaped the schedule. Both refuse a boolean now
+(`CFBooleanGetTypeID` for the scalar, a whole-list scan for the array), and the reader case pins the three
+spellings through both a native dictionary and `JSONSerialization`.
+
+**Three test-infrastructure hazards (MEDIUM).**
+`Inkling2ServerFixture.restore()` called `configure(nil…)` straight after `stop()`, and `stop()` only INVOKES
+the cancels: unconfiguring the engine under a turn still winding down frees the `bytesNoCopy` shard buffers it
+is reading. `Inkling2QueueWaitTests` already documents that hazard and waits on the turn's own task; the
+fixture now waits on `awaitIdle` first, which is a no-op when nothing is running. Two window cases in
+`Inkling2PreparationWindowTests` and both dogfood cases held the checkpoint with
+`withExtendedLifetime(loaded) {}` placed BEFORE the turn, which extends nothing; they now read
+`_ = loaded.engine` inside the `defer`, which is the sibling files' convention and the only placement that
+holds the engine to the end of the case. The dogfood cancellation case's hang watchdog ran
+`try? await Task.sleep` and then `noteFired()`: cancelling the watchdog made the sleep throw, `try?` swallowed
+it, and the guard marked itself fired on every run -- so "did the guard fire" was always true. The sleep's
+cancellation now returns instead.
+
+**The DeepSeek published-turn wire cases still skipped on a failed bind (MEDIUM).** They were migrated onto
+`TestServerPorts` but kept `XCTSkipUnless(listening)`, which is the shape that table exists to eliminate: a
+leftover process on 8810-8821 deletes all twelve cases while the run reads green. They now throw, through the
+same `LocalServerNeverAnswered` the Inkling fixture raises (one error type for both families, in
+`TestServerPorts.swift`, rather than two spellings of the same sentence).
+
+**The small but real items.**
+- The INT8 store kernel's comment claimed a ragged tail was "unquantized on both sides" while the host writer
+  gives the LAST head the remainder (slice 125) and the reader maps trailing elements into the last head's
+  scale. The shader stopped each head at `headWidth` and so left the tail zeroed against a scale; it now
+  absorbs the remainder like the host, and the kernel case's `expected` function -- which encoded the same
+  wrong rule under a comment saying the opposite -- was corrected with it.
+- The chunk driver reserved `window + appends * count` rows for a local ring (24 for a core visit) while the
+  plan prices `window + ringReserveRows` (8), so the ring was laid out past the budget (~3.75 MiB across the
+  30 local visits) for slack no append can reach: `finishAppend` trims to the window on every push, so one
+  chunk of slack is all any driver can use. Capped at the priced reserve, which is also `ensureRingCapacity`'s
+  own cap, and the plan's doc now states that invariant instead of describing two call sites.
+- `Inkling2ExpertArena` is `@unchecked Sendable` and had no lock on any table mutation, while the executor's
+  own `matrixCache`/`bankHeaders` are locked "because another turn can be preparing". The tables are behind an
+  `NSRecursiveLock` now (recursive because `slot` asks `resident` then `didFill`), and the executor's comment
+  says what actually protects `expertArenas`/`mixtureTables` (single-flight install) rather than implying a
+  lock it does not have.
+- `take`'s `preconditionFailure` for a fixed-map arena asked for a pair its map does not pack is a named
+  `Inkling2ArenaError.pairNotInFixedMap` thrown by `slot`, `fill` and `slotForFill` -- a process kill for a
+  routing bug, from a type whose every other refusal is an error. The miss it had already counted is given
+  back, so a refused request does not read as a cache miss.
+- `scaleInputWidth`/`packedInputWidth` round up with checked arithmetic (the one unchecked product in a
+  method full of them, on a value a hostile config controls), the outer-scale denominator is checked by its
+  ELEMENT COUNT rather than by `shape != [1]` AND `elementCount != 1` -- which could never decide on the shape
+  and let a `[1, 1]` pass a message saying "expected [1]" -- and `validate` refuses a vision block the config
+  does not declare, which was catalogued, priced by the plan and never read.
+- `describe(expertSlots:)` prints `conv` and `loop msgs` in MB (the load log was printing `0.00 GB` for a
+  3.8 MB and a 442 KB term beside an `mb()` helper written for exactly that), and the profile's arena line is
+  labelled LIFETIME, because its counters are cumulative over the arena's life and sat beside a per-turn table.
+- `Inkling2ToolDialect`'s action-continuation example rendered `{"args":…,"name":…}` because it built the
+  object as a dictionary and `compact` sorts keys, while `instructions()` and the turn renderer write
+  name-first; the example is now the literal shape the parser reads. `canonicalBlock` prefers the payload's
+  OWN `args` text when the caller has it, so a `3.0` argument no longer becomes `3`, and a rebuilt call (which
+  has only typed arguments) still sorts its keys.
+- `Inkling2VisionTests`' "a picture on a turn that does not exist" case asserted only that something threw; it
+  now names the turn, and `attachImageGrids`/`attachImageMarkers` say which index was wrong so it can.
+
+**Two assertions from slice 124 were still red, and the review never saw them.** `Inkling2VisionPlumbingTests`
+is a class the earlier runs filtered by FILE name (`Inkling2VisionTests`), so its nine cases were the ones
+nobody ran: slice 124 relaxed the sentinel rule (a turn with NO pictures is not checked, because the renderer
+strips a lone sentinel there as data) and kept an empty typed block instead of dropping an empty turn, and two
+assertions still pinned the old rules -- `[.text("")]` against `[]` for a turn of nothing but a sentinel, and a
+required THROW for "two sentinels and no picture beside a neighbour with one". Both now assert what ships,
+with the reason at the assertion rather than only in the production comment.
+
+**Verification (`-derivedDataPath /tmp/dd_inkling_126`, Debug, `TEST BUILD SUCCEEDED`).**
+`Inkling2ConfigTests` **22 of 22**, including the new `testTheJSONListReaderRefusesBooleanElements` and the
+extended reader case (`float` refuses `true`/`false` through both a native dictionary and
+`JSONSerialization`); `Inkling2MemoryPlanTests` **18 of 18**; `Inkling2CanonicalSlotTests` **3 of 3**,
+including the two new refusals (`slotForFill` and `fill` on a pair the fixed map does not pack throw
+`pairNotInFixedMap`, and the refused request gives its counted miss back); `Inkling2ArenaPolicyTests` **1 ran of 6, 5 skipped** (checkpoint-gated); `Inkling2VisionPlumbingTests` **9 of 9**, including
+`testTheGateOpensOnlyWhenTheTowerHasShipped`, which now derives its index from
+`Inkling2WeightCatalog.visionTensorNames(blockCount: 1)` and asserts that dropping ONE block tensor closes the
+gate; `Inkling2VisionTests` **19, 1 skipped** (two published-checkpoint cases at 158.3 s and 172.7 s);
+`Inkling2ToolPromptTests` **12 of 12**, `Inkling2ReplyTests` **17 of 17**, `Inkling2VisitProfileTests` **11,
+8 skipped**, `Inkling2HarnessInstructionTests` **4 of 4**, `TestServerPortTests` **4 of 4**, and the INT8
+store kernel case (`testTheDeviceStoresTheInt8RowTheHostRuleWould`) **1 of 1**, which is the case the host
+writer's remainder rule had made wrong. `Inkling2CatalogValidationTests` **10 of 10**,
+`Inkling2SyntheticForwardTests` **7 of 7** and `Inkling2PublishedTensorTests` **5, 2 skipped** cover the
+catalog table refactor (a role dropped from either table is now a `validate` failure AND a gate failure, which
+is the whole point of sharing it).
+
+The two changes with a published-checkpoint premise were run against it rather than argued:
+`Inkling2QueueWaitTests` **12 of 12** (the fixture's new `awaitIdle` before `configure(nil…)` -- including
+the two cases that stop a real server mid-turn), `Inkling2DogfoodTests`' cancellation and budget cases **2 of
+2** (the cancellation stopped after **1 frame in 1.0 s**, so the watchdog fix is exercised in the
+`didFire == false` direction, which the old `try?` made unreachable), and
+`Inkling2DeviceKernelTests.testTheDeviceMLPHalfMatchesTheHost` **1 of 1 in 656.5 s**, whose log line is the
+evidence that the new one-file guard does not refuse a real checkpoint: `arena 2560x4.27 MB + 8 scratch
+(10.71 GB) nvfp4 ... [whole set] + 512x7.83 MB + 8 scratch (3.98 GB) mxfp8 ... [whole set], preloaded 3072
+pair(s) 14.59 GB in 1.14 s`. `python3 Tools/plan_lint.py` reports **0 findings** over 58 slice headings and
+68 global records.
+
 ## 6. Verification commands
 
 Use fully qualified destinations and three-part test identifiers. On this machine prefix with `DEVELOPER_DIR` if `xcode-select` points to Command Line Tools. Always inspect per-case passed lines.

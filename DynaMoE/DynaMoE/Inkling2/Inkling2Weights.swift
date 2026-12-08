@@ -870,22 +870,15 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
 
         case .vision:
             guard let rest = remainder(of: name, prefix: "model.visual.") else { return nil }
-            switch rest {
-            case "backbone.embeddings.class_embedding": return slot(.visionClassEmbedding)
-            case "backbone.embeddings.cls_position_embedding": return slot(.visionClsPositionEmbedding)
-            case "backbone.embeddings.patch_embedding.weight": return slot(.visionPatchEmbedding)
-            case "backbone.embeddings.position_embedding": return slot(.visionPositionEmbedding)
-            case "backbone.ln_pre.weight": return slot(.visionNormPreWeight)
-            case "backbone.ln_pre.bias": return slot(.visionNormPreBias)
-            case "proj_in.weight": return slot(.visionProjIn)
-            case "proj_out.weight": return slot(.visionProjOut)
-            default: break
+            if let entry = visionModelTensors.first(where: { $0.name == rest }) {
+                return slot(entry.role)
             }
             guard let blockRest = remainder(of: rest, prefix: "backbone.layers.") else { return nil }
             let parts = blockRest.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2, let block = Int(parts[0]), block >= 0 else { return nil }
-            guard let role = visionBlockRole(String(parts[1])) else { return nil }
-            return slot(role, layer: block)
+            guard let entry = visionBlockTensors.first(where: { $0.name == String(parts[1]) })
+            else { return nil }
+            return slot(entry.role, layer: block)
 
         case .sidecar:
             switch name {
@@ -960,29 +953,63 @@ nonisolated public struct Inkling2WeightCatalog: Sendable {
         }
     }
 
-    /// The body of a `model.visual.backbone.layers.N.` name.
-    static func visionBlockRole(_ body: String) -> Inkling2TensorRole? {
-        switch body {
-        case "ln_1.weight": return .visionBlockLn1Weight
-        case "ln_1.bias": return .visionBlockLn1Bias
-        case "ln_2.weight": return .visionBlockLn2Weight
-        case "ln_2.bias": return .visionBlockLn2Bias
-        case "ls_1.gamma": return .visionBlockScale1
-        case "ls_2.gamma": return .visionBlockScale2
-        case "self_attn.q_proj.weight": return .visionBlockQProjWeight
-        case "self_attn.q_proj.bias": return .visionBlockQProjBias
-        case "self_attn.k_proj.weight": return .visionBlockKProjWeight
-        case "self_attn.k_proj.bias": return .visionBlockKProjBias
-        case "self_attn.v_proj.weight": return .visionBlockVProjWeight
-        case "self_attn.v_proj.bias": return .visionBlockVProjBias
-        case "self_attn.out_proj.weight": return .visionBlockOutProjWeight
-        case "self_attn.out_proj.bias": return .visionBlockOutProjBias
-        case "mlp.c_fc.weight": return .visionBlockFcWeight
-        case "mlp.c_fc.bias": return .visionBlockFcBias
-        case "mlp.c_proj.weight": return .visionBlockProjWeight
-        case "mlp.c_proj.bias": return .visionBlockProjBias
-        default: return nil
+    /// The vision tower's model-level tensors, in the checkpoint's own spelling
+    /// after the `model.visual.` prefix.
+    ///
+    /// ONE table serves three readers: `classify` resolves a name through it,
+    /// `validate` refuses a checkpoint that is missing any of its roles, and
+    /// `Inkling2Preflight.visionTowerIsPresent` builds the composer's gate from
+    /// the same names. That is the point: the gate used to be a hand-written
+    /// subset (eight names, block 0 only) whose doc claimed it was "every tower
+    /// tensor the catalog requires", so a partial publication opened the
+    /// attachment button and the launch then refused the turn in `validate`.
+    static let visionModelTensors: [(role: Inkling2TensorRole, name: String)] = [
+        (.visionClassEmbedding, "backbone.embeddings.class_embedding"),
+        (.visionClsPositionEmbedding, "backbone.embeddings.cls_position_embedding"),
+        (.visionPatchEmbedding, "backbone.embeddings.patch_embedding.weight"),
+        (.visionPositionEmbedding, "backbone.embeddings.position_embedding"),
+        (.visionNormPreWeight, "backbone.ln_pre.weight"),
+        (.visionNormPreBias, "backbone.ln_pre.bias"),
+        (.visionProjIn, "proj_in.weight"),
+        (.visionProjOut, "proj_out.weight")
+    ]
+
+    /// The vision tower's per-block tensors, in the checkpoint's own spelling
+    /// after the `model.visual.backbone.layers.N.` prefix. Same three readers,
+    /// so a block the tower cannot run without cannot be dropped from the gate.
+    static let visionBlockTensors: [(role: Inkling2TensorRole, name: String)] = [
+        (.visionBlockLn1Weight, "ln_1.weight"),
+        (.visionBlockLn1Bias, "ln_1.bias"),
+        (.visionBlockLn2Weight, "ln_2.weight"),
+        (.visionBlockLn2Bias, "ln_2.bias"),
+        (.visionBlockScale1, "ls_1.gamma"),
+        (.visionBlockScale2, "ls_2.gamma"),
+        (.visionBlockQProjWeight, "self_attn.q_proj.weight"),
+        (.visionBlockQProjBias, "self_attn.q_proj.bias"),
+        (.visionBlockKProjWeight, "self_attn.k_proj.weight"),
+        (.visionBlockKProjBias, "self_attn.k_proj.bias"),
+        (.visionBlockVProjWeight, "self_attn.v_proj.weight"),
+        (.visionBlockVProjBias, "self_attn.v_proj.bias"),
+        (.visionBlockOutProjWeight, "self_attn.out_proj.weight"),
+        (.visionBlockOutProjBias, "self_attn.out_proj.bias"),
+        (.visionBlockFcWeight, "mlp.c_fc.weight"),
+        (.visionBlockFcBias, "mlp.c_fc.bias"),
+        (.visionBlockProjWeight, "mlp.c_proj.weight"),
+        (.visionBlockProjBias, "mlp.c_proj.bias")
+    ]
+
+    /// Every vision tensor name a checkpoint with `blockCount` tower blocks has
+    /// to publish, in the index's spelling. The composer's gate asks for this
+    /// whole list, so its answer cannot be weaker than `validate`'s.
+    public static func visionTensorNames(blockCount: Int) -> [String] {
+        var names = visionModelTensors.map { "model.visual." + $0.name }
+        guard blockCount > 0 else { return names }
+        for block in 0..<blockCount {
+            for entry in visionBlockTensors {
+                names.append("model.visual.backbone.layers.\(block).\(entry.name)")
+            }
         }
+        return names
     }
 
     /// The body of a sidecar `layers.N.` name.
@@ -1295,29 +1322,33 @@ extension Inkling2WeightCatalog {
 
         // Vision: the tower is either complete or refused. The markers are one
         // added token (`<|unused_200054|>`) whose embedding lives in the main
-        // embedding table, so the tower's own files are the check.
+        // embedding table, so the tower's own files are the check. The required
+        // roles come from `Inkling2WeightCatalog.visionModelTensors` /
+        // `visionBlockTensors`, the same tables `visionTowerIsPresent` builds the
+        // composer's gate from.
         if let vision = config.vision {
-            let required: [Inkling2TensorRole] = [
-                .visionClassEmbedding, .visionClsPositionEmbedding, .visionPatchEmbedding,
-                .visionPositionEmbedding, .visionNormPreWeight, .visionNormPreBias,
-                .visionProjIn, .visionProjOut
-            ]
-            for role in required where tensor(role, scope: .vision) == nil {
+            for role in Self.visionModelTensors.map(\.role)
+            where tensor(role, scope: .vision) == nil {
                 problems.append("vision: missing \(role.rawValue)")
             }
             for block in 0..<vision.numHiddenLayers {
-                for role in [Inkling2TensorRole.visionBlockLn1Weight, .visionBlockLn1Bias,
-                             .visionBlockLn2Weight, .visionBlockLn2Bias,
-                             .visionBlockScale1, .visionBlockScale2,
-                             .visionBlockQProjWeight, .visionBlockQProjBias,
-                             .visionBlockKProjWeight, .visionBlockKProjBias,
-                             .visionBlockVProjWeight, .visionBlockVProjBias,
-                             .visionBlockOutProjWeight, .visionBlockOutProjBias,
-                             .visionBlockFcWeight, .visionBlockFcBias,
-                             .visionBlockProjWeight, .visionBlockProjBias]
+                for role in Self.visionBlockTensors.map(\.role)
                 where tensor(role, scope: .vision, layer: block) == nil {
                     problems.append("vision block \(block): missing \(role.rawValue)")
                 }
+            }
+            // A block the config does not declare is not merely unused: it is
+            // catalogued, priced by the memory plan and never read, so a
+            // checkpoint that publishes `layers.23.*` against 0...22 loads clean
+            // and pays for a tower nobody runs. Refused by name, like a text
+            // tensor naming a layer past `num_hidden_layers`.
+            for slot in slots where slot.scope == .vision {
+                guard let block = slot.layer, block < 0 || block >= vision.numHiddenLayers
+                else { continue }
+                problems.append(
+                    "vision: \(slot.ref.name) names block \(block) of "
+                        + "\(vision.numHiddenLayers)"
+                )
             }
         } else if !slots.filter({ $0.scope == .vision }).isEmpty {
             problems.append(
@@ -1668,9 +1699,17 @@ extension Inkling2WeightCatalog {
             if let amax = tensor(.expertW13Amax, layer: layer), amax.shape != [experts] {
                 problems.append("layers.\(layer): w13 amax is \(amax.shape), expected [\(experts)]")
             }
+            // ONE value, whatever it is spelled: the check used to be
+            // `shape != [1]` AND `elementCount != 1`, so the shape test could
+            // never decide and a `[1, 1]` denominator passed a message that says
+            // "expected [1]". The count is the property this reads, so it is the
+            // property asserted.
             if let denominator = tensor(.expertW13OuterScaleDenominator, layer: layer),
-               denominator.shape != [1], denominator.elementCount != 1 {
-                problems.append("layers.\(layer): w13 outer scale denominator is \(denominator.shape), expected [1]")
+               denominator.elementCount != 1 {
+                problems.append(
+                    "layers.\(layer): w13 outer scale denominator is \(denominator.shape), "
+                        + "expected one value"
+                )
             }
             // `w2` publishes its OWN amax and denominator: the two banks are
             // folded with different outer scales, and a missing or short w2
@@ -1678,9 +1717,17 @@ extension Inkling2WeightCatalog {
             if let amax = tensor(.expertW2Amax, layer: layer), amax.shape != [experts] {
                 problems.append("layers.\(layer): w2 amax is \(amax.shape), expected [\(experts)]")
             }
+            // ONE value, whatever it is spelled: the check used to be
+            // `shape != [1]` AND `elementCount != 1`, so the shape test could
+            // never decide and a `[1, 1]` denominator passed a message that says
+            // "expected [1]". The count is the property this reads, so it is the
+            // property asserted.
             if let denominator = tensor(.expertW2OuterScaleDenominator, layer: layer),
-               denominator.shape != [1], denominator.elementCount != 1 {
-                problems.append("layers.\(layer): w2 outer scale denominator is \(denominator.shape), expected [1]")
+               denominator.elementCount != 1 {
+                problems.append(
+                    "layers.\(layer): w2 outer scale denominator is \(denominator.shape), "
+                        + "expected one value"
+                )
             }
         }
         return problems
@@ -1792,13 +1839,20 @@ nonisolated public enum Inkling2ExpertQuantLayout: String, Sendable, Equatable {
     public var requiresAmaxDenominator: Bool { self == .nvfp4 }
 
     /// Bytes one logical input row occupies, for `inputWidth` logical values.
+    ///
+    /// Rounded up with `addingReportingOverflow`, like every other product on
+    /// this path: `inputWidth` comes out of `config.json`, so a hostile value
+    /// must saturate into the shape check that refuses it rather than trap in
+    /// the refusal path.
     public func packedInputWidth(_ inputWidth: Int) -> Int {
-        (inputWidth + valuesPerByte - 1) / valuesPerByte
+        let (sum, overflow) = inputWidth.addingReportingOverflow(valuesPerByte - 1)
+        return overflow ? Int.max : sum / valuesPerByte
     }
 
     /// Scale entries one logical input row carries.
     public func scaleInputWidth(_ inputWidth: Int) -> Int {
-        (inputWidth + blockSize - 1) / blockSize
+        let (sum, overflow) = inputWidth.addingReportingOverflow(blockSize - 1)
+        return overflow ? Int.max : sum / blockSize
     }
 
     /// Infers the layout from storage dtypes and shapes. The two layouts are

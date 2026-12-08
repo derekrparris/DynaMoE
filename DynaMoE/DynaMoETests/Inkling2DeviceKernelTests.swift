@@ -6306,7 +6306,15 @@ final class Inkling2DeviceKernelTests: XCTestCase {
             var scales = [UInt16](repeating: 0, count: heads)
             let width = max(1, row.count / heads)
             for head in 0..<heads {
-                let range = (head * width)..<min(row.count, (head + 1) * width)
+                // The LAST head absorbs the remainder, which is the host ring
+                // writer's span and the span the reader maps a trailing element
+                // into. This expectation used to stop every head at `width` and
+                // leave the tail at zero, contradicting the comment above it.
+                let start = min(head * width, row.count)
+                let end = head == heads - 1
+                    ? row.count
+                    : min(row.count, (head + 1) * width)
+                let range = start..<max(start, end)
                 guard !range.isEmpty else { continue }
                 let factor = Inkling2KVQuantization.scale(row[range])
                 let inverse = 1 / factor

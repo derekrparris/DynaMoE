@@ -15444,11 +15444,15 @@ kernel void inkling_kv_store_int8_f32(
     uint headDim = kvWidth / heads;
     if (headDim == 0) { return; }
     uint base = group * headDim;
-    // The elements this head owns, as a COUNT: `(head * headWidth) ..<
-    // min(width, (head + 1) * headWidth)` in the host rule, so a width that is
-    // not a multiple of `heads` leaves the same ragged tail unquantized on both
-    // sides. `d` indexes the head's own slice, not the row.
-    uint count = min(headDim, kvWidth - base);
+    // The elements this head owns, as a COUNT, and the LAST head absorbs the
+    // remainder when the width is not a whole multiple of `heads`. That is the
+    // host writer's span (`head == headCount - 1 ? ringWidth : ...`) and the
+    // span the reader maps a trailing element into
+    // (`min(index / headWidth, factor - 1)`). Stopping every head at `headDim`
+    // instead left the tail bytes unwritten while the reader still
+    // dequantized them against the last head's scale -- zeros against a scale,
+    // i.e. a silently wrong row. `d` indexes the head's own slice, not the row.
+    uint count = group == heads - 1 ? kvWidth - base : headDim;
     uint64_t rowBase = (uint64_t)slot * kvWidth;
 
     float keyPeak = 0.0f;

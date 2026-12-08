@@ -171,10 +171,12 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// Rows of slack a LOCAL visit's ring is allocated and priced with, on top of
     /// its window: one chunk of positions.
     ///
-    /// Both device drivers reserve `window + appends` before a chunk encodes
+    /// Both device drivers reserve their rings before a chunk encodes
     /// (`Inkling2ChunkDriver`, `Inkling2MetalForward`), and `append` asks for
     /// `ringCount + 1` rows before the post-push trim, so a ring that held exactly
-    /// `window` rows would be a row short on every push. 8 is the turn runner's
+    /// `window` rows would be a row short on every push. Because a local ring
+    /// never holds more than its window, ONE chunk of slack is enough for any
+    /// driver, and both reserve at most `window + this`. 8 is the turn runner's
     /// default `prefillChunk`.
     public static let ringReserveRows = 8
 
@@ -288,8 +290,8 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             "dense \(gb(denseWeightBytes))",
             "experts \(expertSlots)×\(mb(bytesPerExpertSlot))",
             "kv \(gb(cacheBytes)) @\(contextLength) tok (\(kvElementBytes)-byte)",
-            "conv \(gb(convolutionStateBytes))",
-            "loop msgs \(gb(loopMessageBytes))/position",
+            "conv \(mb(convolutionStateBytes))",
+            "loop msgs \(mb(loopMessageBytes))/position",
             "total \(gb(requiredBytes(expertSlots: expertSlots)))"
         ]
         // A tower is not part of a text turn's budget and the sidecar is its own,
@@ -700,26 +702,21 @@ nonisolated public struct Inkling2Preflight: Sendable, Equatable {
 
     /// Whether the snapshot really ships the vision tower, decided by FILE
     /// presence rather than the config's promise: the composer's attachment
-    /// button must stay closed for a half-finished download. Every tower tensor
-    /// the catalog requires has to resolve to a shard that exists.
-    public static func visionTowerIsPresent(snapshotDir: URL) -> Bool {
+    /// button must stay closed for a half-finished download.
+    ///
+    /// `blockCount` is `vision_config.num_hidden_layers`, and the required names
+    /// are `Inkling2WeightCatalog.visionTensorNames(blockCount:)` -- the catalog's
+    /// OWN table, so the gate cannot ask for less than `catalog.validate` refuses.
+    /// It used to be a hand-written list of eight anchors that covered block 0
+    /// only; a snapshot that published the first block and stopped was offered as
+    /// vision and then refused by name at launch.
+    public static func visionTowerIsPresent(snapshotDir: URL, blockCount: Int) -> Bool {
         let indexURL = snapshotDir.appendingPathComponent("model.safetensors.index.json")
         guard let data = try? Data(contentsOf: indexURL),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let weightMap = object["weight_map"] as? [String: String] else {
             return false
         }
-        // The tower's anchors: one per stage the catalog cannot run without.
-        let required: [String] = [
-            "model.visual.backbone.embeddings.patch_embedding.weight",
-            "model.visual.backbone.embeddings.class_embedding",
-            "model.visual.backbone.embeddings.position_embedding",
-            "model.visual.backbone.ln_pre.weight",
-            "model.visual.backbone.layers.0.self_attn.q_proj.weight",
-            "model.visual.backbone.layers.0.mlp.c_fc.weight",
-            "model.visual.proj_in.weight",
-            "model.visual.proj_out.weight"
-        ]
         // The names are EXACT, so a checkpoint that renamed a block keeps the
         // composer closed. There used to be a "renamed block prefix" fallback here
         // and it could not work: it searched the TENSOR names for a sibling and
@@ -729,7 +726,7 @@ nonisolated public struct Inkling2Preflight: Sendable, Equatable {
         // never be a file. A real fallback would have to resolve the sibling's
         // shard through `weightMap`, and a checkpoint nobody has published is not
         // worth guessing at from the one that is.
-        for name in required {
+        for name in Inkling2WeightCatalog.visionTensorNames(blockCount: blockCount) {
             guard let shard = weightMap[name] else { return false }
             let shardURL = snapshotDir.appendingPathComponent(shard)
             guard FileManager.default.fileExists(atPath: shardURL.path) else { return false }

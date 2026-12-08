@@ -105,6 +105,11 @@ nonisolated struct Inkling2JSON {
 
     func float(_ key: String) -> Float? {
         guard let value = raw[key] else { return nil }
+        // Same rule as `int`: a JSON `true` arrives as `__NSCFBoolean`, which
+        // bridges to 1.0 through `NSNumber.floatValue`, so `rms_norm_eps: true`
+        // would run every RMS norm at eps 1.0 with nothing to validate it
+        // against. A malformed field is refused, not coerced.
+        if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
         if let f = value as? Float { return f }
         if let d = value as? Double { return Float(d) }
         if let n = value as? NSNumber { return n.floatValue }
@@ -133,6 +138,16 @@ nonisolated struct Inkling2JSON {
 
     func ints(_ key: String) -> [Int]? {
         guard let value = raw[key] else { return nil }
+        // A JSON boolean element bridges to 1/0 like the scalars above, so
+        // `local_layer_ids: [true, false]` would silently become the two ids
+        // [1, 0] and reshape the schedule. Refused whole-list, on the same rule
+        // as a fractional entry.
+        if let list = value as? [Any], list.contains(where: { element in
+            guard let n = element as? NSNumber else { return false }
+            return CFGetTypeID(n) == CFBooleanGetTypeID()
+        }) {
+            return nil
+        }
         if let list = value as? [Int] { return list }
         // Every branch must either convert the WHOLE list or refuse it: a
         // `compactMap` silently drops a fractional entry, which shortens the

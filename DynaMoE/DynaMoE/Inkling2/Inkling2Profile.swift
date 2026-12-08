@@ -238,9 +238,9 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
     public private(set) var wallNanoseconds: UInt64 = 0
     /// Routed experts the visits ran, summed.
     public private(set) var experts: Int = 0
-    /// Bytes those experts' banks occupy, from the published strides. This
-    /// family has no expert arena yet, so it is the WHOLE read volume a
-    /// residency policy would have to move -- not a measured fault count.
+    /// Bytes those experts' banks occupy, from the published strides: the WHOLE
+    /// read volume a residency policy has to move, not a measured fault count.
+    /// `arena` below is what the installed arena actually read.
     public private(set) var expertBytes: UInt64 = 0
     /// `attn_res` queries the visits asked for, summed.
     public private(set) var attentionQueries: Int = 0
@@ -416,8 +416,11 @@ nonisolated public final class Inkling2VisitProfile: @unchecked Sendable {
         line += "; " + parts.joined(separator: " | ")
         line += "; drain \(rate(drain)) of which queue \(rate(queueWait)), device \(rate(device))"
         if let arena {
+            // LIFETIME counters, and labelled so: the arena's figures are
+            // cumulative over its whole life, so an unlabelled copy beside this
+            // visit's per-turn stage table read as a per-position number.
             line += String(
-                format: "; arena %d hit(s) / %d miss(es) / %d eviction(s), %.1f MB read in %.1f ms (%.1f%% hit)",
+                format: "; arena (lifetime) %d hit(s) / %d miss(es) / %d eviction(s), %.1f MB read in %.1f ms (%.1f%% hit)",
                 arena.hits, arena.misses, arena.evictions,
                 Double(arena.bytesRead) / 1_048_576,
                 Double(arena.preadNanoseconds) / 1_000_000,

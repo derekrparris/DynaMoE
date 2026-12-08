@@ -86,7 +86,13 @@ final class Inkling2DogfoodTests: XCTestCase {
     /// (measured 4.8 s on an M5 Max).
     func testCancellingARealTurnStopsItAndGivesTheSlotBack() async throws {
         let loaded = try inkling2ConfigureAppOrderEngine()
-        defer { inkling2UnconfigureAppOrderEngine() }
+        // The engine is held to the END of the case: `inkling2Unconfigure` drops
+        // `shardBuffers`, and a turn still in flight reads those `bytesNoCopy`
+        // mmaps. Reading `loaded.engine` inside the defer is what keeps it alive.
+        defer {
+            inkling2UnconfigureAppOrderEngine()
+            _ = loaded.engine
+        }
 
         let rendered = try Inkling2Prompt().render(
             turns: [.user([.text("Count upward from one, one number per line: 1, 2, 3,")])],
@@ -125,7 +131,12 @@ final class Inkling2DogfoodTests: XCTestCase {
         // contradiction that made a slow-first-frame run read as red.
         let watchdogState = Inkling2CancelWatchdog()
         let watchdog = Task.detached {
-            try? await Task.sleep(nanoseconds: 120_000_000_000)
+            // `try?` here used to swallow the CANCELLATION of this very task and
+            // then run `noteFired()`, so the hang guard reported that it fired on
+            // every run -- the assertion below could never tell a slow first
+            // frame from a 120 s hang. A cancelled sleep returns instead.
+            do { try await Task.sleep(nanoseconds: 120_000_000_000) }
+            catch { return }
             watchdogState.noteFired()
             turnTask.cancel()
         }
@@ -202,7 +213,13 @@ final class Inkling2DogfoodTests: XCTestCase {
     /// gate has always sent and what OpenAI clients act on.
     func testAPromptPastTheProvisionedCacheIsRefusedAsAClientError() throws {
         let loaded = try inkling2ConfigureAppOrderEngine()
-        defer { inkling2UnconfigureAppOrderEngine() }
+        // The engine is held to the END of the case: `inkling2Unconfigure` drops
+        // `shardBuffers`, and a turn still in flight reads those `bytesNoCopy`
+        // mmaps. Reading `loaded.engine` inside the defer is what keeps it alive.
+        defer {
+            inkling2UnconfigureAppOrderEngine()
+            _ = loaded.engine
+        }
 
         let ceiling = loaded.config.maxPositionEmbeddings
         let tooLong = ceiling + 1

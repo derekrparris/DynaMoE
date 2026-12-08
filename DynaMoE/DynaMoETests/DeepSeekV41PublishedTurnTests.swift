@@ -3666,9 +3666,12 @@ final class DeepSeekV41PublishedTurnTests: XCTestCase {
                 }
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
-            try XCTSkipUnless(
-                listening, "the local server never answered /health on port \(port)"
-            )
+            // NOT a skip: the caller owns the port it bound, so a server that
+            // never answers is a bind error or a crash. Skipping here is how a
+            // leftover listener on one of these numbers would delete every
+            // wire-level case while the run still reads green -- which is the
+            // exact shape `TestServerPorts.swift` was written to eliminate.
+            guard listening else { throw LocalServerNeverAnswered(port: port) }
             try await body(store)
         } catch {
             await ServerController.shared.stop()
