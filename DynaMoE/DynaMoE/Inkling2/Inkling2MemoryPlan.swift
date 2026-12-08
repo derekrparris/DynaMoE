@@ -32,6 +32,15 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// (INT8) storage, 4 for FP32. The precision enum lives outside this type
     /// because it is internal to the app module.
     public let kvElementBytes: Int
+    /// Bytes of FP16 scale one (token, KV head) carries on each of K and V in
+    /// the INT8 store, and ZERO for the stores that have no scales.
+    ///
+    /// This is a real term, not a rounding: the INT8 record is
+    /// `2 * heads * headDim` bytes of elements PLUS `2 * heads * 2` bytes of
+    /// scale, and the plan priced only the first. The omission was admitted at
+    /// the call site at ~1.5%, which is 1.5% of the context
+    /// `affordableContextLength` promised and the executor then had to allocate.
+    public let kvScaleBytesPerHead: Int
     /// K+V bytes one token costs across every full-attention visit: the
     /// growing part of the cache, which is what a context budget is spent on.
     public let bytesPerPosition: Int
@@ -289,7 +298,8 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         var parts = [
             "dense \(gb(denseWeightBytes))",
             "experts \(expertSlots)×\(mb(bytesPerExpertSlot))",
-            "kv \(gb(cacheBytes)) @\(contextLength) tok (\(kvElementBytes)-byte)",
+            "kv \(gb(cacheBytes)) @\(contextLength) tok (\(kvElementBytes)-byte"
+                + (kvScaleBytesPerHead > 0 ? "+scales)" : ")"),
             "conv \(mb(convolutionStateBytes))",
             "loop msgs \(mb(loopMessageBytes))/position",
             "total \(gb(requiredBytes(expertSlots: expertSlots)))"
@@ -342,7 +352,8 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         config: Inkling2Config,
         catalog: Inkling2WeightCatalog?,
         contextLength: Int,
-        kvElementBytes: Int = 2
+        kvElementBytes: Int = 2,
+        kvScaleBytesPerHead: Int = 0
     ) -> Inkling2MemoryPlan {
         let context = max(0, contextLength)
         // Every term below is a product of config values or of a shard header's
@@ -373,20 +384,27 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             }
             return value
         }
-        // One attention visit's K+V per token: two tensors of `kvHeads * headDim`.
-        // The FP8 mode is DynaMoE's own storage contract (symmetric INT8 plus an
-        // FP16 scale), so its element is one byte and its scales are priced
-        // separately, as the plan's table notes.
-        let recordPerToken = priced(
-            "the KV record", 2, config.numKeyValueHeads, config.headDim, max(1, kvElementBytes)
-        )
+        // One attention visit's K+V per token: two tensors of `kvHeads * headDim`
+        // ELEMENTS plus the FP16 scale each (token, KV head) carries in the
+        // INT8 store. The scale is `scaleBytesPerHead` per head per tensor, so
+        // the record is the sum of the two terms rather than the elements
+        // alone -- pricing only the elements under-priced INT8 by the ~1.5% the
+        // call site used to admit, i.e. the cache was provisioned past the
+        // budget by that much.
+        func recordForToken(heads: Int, headDim: Int) -> Int {
+            let elements = priced("the KV record", 2, heads, headDim, max(1, kvElementBytes))
+            let scales = priced("the KV scales", 2, heads, max(0, kvScaleBytesPerHead))
+            return accrued("the KV record", elements, scales)
+        }
         // A LOCAL visit stores its rows in the sliding geometry, which need not
         // be the same width as the full-attention one (`swa_num_key_value_heads`
         // x `swa_head_dim`). Pricing both halves with one record makes the ring
         // estimate wrong on any checkpoint where the two disagree.
-        let localRecordPerToken = priced(
-            "the KV record", 2, config.swaNumKeyValueHeads, config.swaHeadDim,
-            max(1, kvElementBytes)
+        let recordPerToken = recordForToken(
+            heads: config.numKeyValueHeads, headDim: config.headDim
+        )
+        let localRecordPerToken = recordForToken(
+            heads: config.swaNumKeyValueHeads, headDim: config.swaHeadDim
         )
         // Full-attention visits: a FULL physical layer appears once per pass it
         // participates in, so the count comes from the schedule, not from
@@ -507,14 +525,27 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         return Inkling2MemoryPlan(
             contextLength: context,
             kvElementBytes: max(1, kvElementBytes),
+            kvScaleBytesPerHead: max(0, kvScaleBytesPerHead),
             bytesPerPosition: priced("the KV per position", fullVisitCount, recordPerToken),
-            kvStagingBytesPerPosition: priced(
-                "the KV staging", 2,
-                max(
-                    priced("the KV staging", config.numKeyValueHeads, config.headDim),
-                    priced("the KV staging", config.swaNumKeyValueHeads, config.swaHeadDim)
+            // The staging copy is K and V at the element width PLUS their two
+            // scale blocks, at the WIDER geometry (the workspace sizes one
+            // buffer for both attention kinds): `Inkling2MetalForward`'s
+            // `stagedBytes`/`scaleBytes` are the same two products.
+            kvStagingBytesPerPosition: accrued(
+                "the KV staging",
+                priced(
+                    "the KV staging", 2,
+                    max(
+                        priced("the KV staging", config.numKeyValueHeads, config.headDim),
+                        priced("the KV staging", config.swaNumKeyValueHeads, config.swaHeadDim)
+                    ),
+                    max(1, kvElementBytes)
                 ),
-                max(1, kvElementBytes)
+                priced(
+                    "the KV staging scales", 2,
+                    max(config.numKeyValueHeads, config.swaNumKeyValueHeads),
+                    max(0, kvScaleBytesPerHead)
+                )
             ),
             fullAttentionCacheBytes: full,
             localRingBytes: rings,

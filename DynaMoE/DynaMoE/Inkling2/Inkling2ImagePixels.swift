@@ -119,6 +119,19 @@ nonisolated public enum Inkling2ImagePixels {
         public var languagePositions: Int { grid.languagePositions }
     }
 
+    /// Whether the plain-image fallback can be used for a source whose
+    /// thumbnail ImageIO refused: only when there is no rotation to apply.
+    ///
+    /// The fallback path (`CGImageSourceCreateImageAtIndex`) does not apply
+    /// EXIF orientation, so anything but `1`/absent would reach the tower on its
+    /// side. It is a function rather than an inline test because a picture
+    /// ImageIO will not thumbnail is not something a test can manufacture on
+    /// demand, and the refusal is the part worth witnessing: `1` is
+    /// `kCGImagePropertyOrientation`'s own value for "as stored".
+    static func fallbackAcceptsOrientation(_ orientation: Int?) -> Bool {
+        (orientation ?? 1) == 1
+    }
+
     /// Decodes `data` (any format ImageIO reads) into upright RGB, applying EXIF
     /// orientation and the alpha composite.
     ///
@@ -176,8 +189,8 @@ nonisolated public enum Inkling2ImagePixels {
             // picture on its side. Rather than do that silently, accept the
             // fallback only for an upright source (orientation 1 or absent,
             // where there is nothing to apply) and refuse anything else.
-            let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-            guard orientation == 1,
+            let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+            guard Self.fallbackAcceptsOrientation(orientation),
                   let plain = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 throw Inkling2ImagePixelsError.orientationUnsupported
             }

@@ -471,8 +471,15 @@ nonisolated public struct Inkling2TensorRef: Sendable, Equatable {
     /// shard-bounds check in `Inkling2SnapshotWeights` instead, which is where a
     /// wrong shape belongs.
     public var elementCount: Int {
+        // A non-positive dimension is a malformed shape and is worth ZERO
+        // elements, not one. The old `max(1, next)` folded `[128, 0, 1024]` into
+        // a tensor with 128x1x1024 elements, so a corrupt header named a range
+        // the shard does not have and the bounds check passed. The catalog
+        // refuses the shape itself in `validate`; this is the saturating count a
+        // caller can still price.
         shape.reduce(1) { partial, next in
-            let (product, overflow) = partial.multipliedReportingOverflow(by: max(1, next))
+            guard next > 0, partial > 0 else { return 0 }
+            let (product, overflow) = partial.multipliedReportingOverflow(by: next)
             return overflow ? Int.max : product
         }
     }
@@ -1134,6 +1141,19 @@ extension Inkling2WeightCatalog {
         problems.append(contentsOf: duplicateRoles.map { "two tensors claim one role: \($0)" })
         problems.append(contentsOf: outOfRangeLayers)
         problems.append(contentsOf: unconsumed.map { "unconsumed tensor: \($0)" })
+        // A dimension of zero or less is a MALFORMED shape, and it used to be
+        // folded into 1 by `elementCount`, so a corrupt header named a tensor
+        // with elements the shard does not have and the bounds check passed. A
+        // shape is a downloaded number, so it is refused by name here the way
+        // an unrepresentable byte count is.
+        for slot in slots {
+            if let bad = slot.ref.shape.first(where: { $0 <= 0 }) {
+                problems.append(
+                    "non-positive dimension: \(slot.ref.name) is \(slot.ref.shape), not a shape "
+                        + "(\(bad))"
+                )
+            }
+        }
         // Byte counts are shard-header claims and saturate at Int.max, and the
         // memory plan accumulates them: a total that does not fit is refused
         // here by name rather than priced as a saturated slot.
@@ -1363,6 +1383,20 @@ extension Inkling2WeightCatalog {
         // `mtp_config` -- including the published one -- for a phase nothing
         // runs. A catalog that DOES carry a sidecar is checked in full.
         let hasSidecar = !slots.filter({ $0.scope == .sidecar }).isEmpty
+        // A sidecar tensor's layer is a DRAFT BLOCK index, and a block the
+        // config does not declare is catalogued, priced and never read -- the
+        // same defect the vision half is refused for above. Checked before the
+        // role list because a malformed index is not a missing role.
+        if let mtp = config.mtp {
+            for slot in slots where slot.scope == .sidecar {
+                guard let layer = slot.layer, layer < 0 || layer >= mtp.numHiddenLayers else {
+                    continue
+                }
+                problems.append(
+                    "mtp: \(slot.ref.name) names block \(layer) of \(mtp.numHiddenLayers)"
+                )
+            }
+        }
         if let mtp = config.mtp, hasSidecar {
             for layer in 0..<mtp.numHiddenLayers {
                 for role in [Inkling2TensorRole.draftInputNorm, .draftPostAttentionNorm,

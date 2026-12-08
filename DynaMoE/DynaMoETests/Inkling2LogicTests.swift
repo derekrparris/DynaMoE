@@ -693,6 +693,157 @@ final class Inkling2ConfigTests: XCTestCase {
         XCTAssertNil(json.ints("fractions"), "a fractional element is not an id")
         XCTAssertEqual(json.ints("single"), [4], "a scalar is a one-element list")
     }
+
+    // MARK: A malformed OPTIONAL field is refused, not defaulted
+
+    /// The readers refuse a wrong type, and every optional call site then wrote
+    /// `reader(key) ?? default` -- which ERASED the refusal, because the reader
+    /// answers nil for "absent" and "the wrong kind" alike.
+    ///
+    /// Measured consequences before the fix: `route_scale: "8x"` loaded as 1.0
+    /// (every routed expert scaled by one), `n_layers_per_attn_res_block: 5.5`
+    /// as 6 (a different residual grouping and visit plan), and
+    /// `local_layer_ids: [1, 2.5, 3]` as `[]` (a different schedule). The file's
+    /// own reader tests state the intent ("refused rather than coerced"); this
+    /// is the half that makes it true for the fields a config may omit.
+    func testAMalformedOptionalFieldIsRefusedRatherThanDefaulted() {
+        let cases: [(original: String, replacement: String, field: String)] = [
+            (#""route_scale": 8.0"#, #""route_scale": "8x""#, "text_config.route_scale"),
+            (
+                #""n_layers_per_attn_res_block": 6"#,
+                #""n_layers_per_attn_res_block": 5.5"#,
+                "text_config.n_layers_per_attn_res_block"
+            ),
+            (
+                #""sconv_kernel_size": 4"#,
+                #""sconv_kernel_size": [4]"#,
+                "text_config.sconv_kernel_size"
+            )
+        ]
+        for entry in cases {
+            let json = Self.smallJSON.replacingOccurrences(
+                of: entry.original, with: entry.replacement
+            )
+            XCTAssertNotEqual(json, Self.smallJSON, "the fixture for \(entry.field) did not apply")
+            XCTAssertThrowsError(try config(json), "\(entry.field) was coerced") { error in
+                guard case Inkling2ConfigError.invalidField(let field, let detail)? =
+                    error as? Inkling2ConfigError else {
+                    return XCTFail("expected a field refusal for \(entry.field), got \(error)")
+                }
+                XCTAssertEqual(field, entry.field, detail)
+                XCTAssertTrue(detail.contains("refused"), detail)
+            }
+        }
+        // A list with a fractional entry is the list reader's own refusal, and
+        // it used to be erased into `[]` -- a different schedule, not an error.
+        let ids = Self.smallJSON.replacingOccurrences(
+            of: #""sconv_kernel_size": 4"#,
+            with: #""sconv_kernel_size": 4, "local_layer_ids": [1, 2.5, 3]"#
+        )
+        XCTAssertThrowsError(try config(ids)) { error in
+            guard case Inkling2ConfigError.invalidField(let field, _)? =
+                error as? Inkling2ConfigError else {
+                return XCTFail("expected a field refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "text_config.local_layer_ids")
+        }
+        // A JSON `null` is how a checkpoint spells an ABSENT optional field, so
+        // it is not a wrong type: `vision_config: null` must still decode.
+        let nulled = Self.smallJSON.replacingOccurrences(
+            of: #""route_scale": 8.0"#,
+            with: #""route_scale": null, "hidden_act": null"#
+        )
+        XCTAssertNoThrow(try config(nulled))
+        // And a NUMERIC STRING is still read, which is the leniency the reader
+        // already had: this is about the wrong KIND, not about strictness.
+        let numericString = Self.smallJSON.replacingOccurrences(
+            of: #""route_scale": 8.0"#, with: #""route_scale": "8""#
+        )
+        XCTAssertEqual(try config(numericString).routeScale, 8)
+    }
+
+    /// A softcap is a DIVISOR: `tanh(x / 0) * 0` turns every positive logit into
+    /// 0 and a zero logit into NaN, and the MLP softcaps are the same rule one
+    /// layer down. Zero, negative and non-finite are all refused by name.
+    func testASoftcapThatDividesByZeroIsRefused() {
+        for (key, value) in [
+            ("final_logit_softcapping", "0"), ("mlp_gate_softcap", "0"),
+            ("mlp_up_softcap", "-2.0"), ("final_logit_softcapping", "1e40")
+        ] {
+            let pattern = #""\#(key)": [0-9.eE+-]+"#
+            guard let range = Self.smallJSON.range(
+                of: pattern, options: .regularExpression
+            ) else {
+                return XCTFail("the fixture has no \(key)")
+            }
+            let json = Self.smallJSON.replacingCharacters(
+                in: range, with: #""\#(key)": \#(value)"#
+            )
+            XCTAssertThrowsError(try config(json), "\(key) \(value) was accepted") { error in
+                guard case Inkling2ConfigError.invalidField(let field, let detail)? =
+                    error as? Inkling2ConfigError else {
+                    return XCTFail("expected a field refusal, got \(error)")
+                }
+                XCTAssertTrue(
+                    field.contains(key) || field.contains("softcap"), "\(field): \(detail)"
+                )
+            }
+        }
+        XCTAssertThrowsError(try config(
+            Self.smallJSON.replacingOccurrences(
+                of: #""rms_norm_eps": 1e-06"#, with: #""rms_norm_eps": 0"#
+            )
+        )) { error in
+            guard case Inkling2ConfigError.invalidField(let field, _)? =
+                error as? Inkling2ConfigError else {
+                return XCTFail("expected a field refusal, got \(error)")
+            }
+            XCTAssertEqual(field, "rms_norm_eps")
+        }
+    }
+
+    /// The image token is an EMBEDDING row: a checkpoint that publishes a tower
+    /// and an id past the vocabulary would read outside the table on its first
+    /// picture (the kernels clamp the index, so nothing traps).
+    func testTheImageTokenMustBeAnEmbeddingRow() throws {
+        // smallJSON has no tower, so the id is not consulted: any value decodes.
+        XCTAssertNoThrow(try config(
+            Self.smallJSON.replacingOccurrences(
+                of: #""image_token_id": 15"#, with: #""image_token_id": 999"#
+            )
+        ))
+        let withTower = Self.smallJSON.replacingOccurrences(
+            of: #""text_config": {"#,
+            with: """
+            "vision_config": {
+              "model_type": "inkling2_vision", "text_hidden_size": 64,
+              "temporal_patch_size": 2, "native_patch_size": 20,
+              "adapter_merge_size": 2, "projection_hidden_dim": 16,
+              "projector_bias": false, "hidden_size": 32, "num_hidden_layers": 1,
+              "num_attention_heads": 4, "mlp_ratio": 4.0, "posemb_grid_size": 4,
+              "layer_norm_eps": 1e-05
+            },
+            "text_config": {
+            """
+        )
+        XCTAssertNotNil(try config(withTower).vision, "the tower fixture did not decode")
+        for (value, accepted) in [("15", true), ("31", true), ("32", false), ("-1", false)] {
+            let json = withTower.replacingOccurrences(
+                of: #""image_token_id": 15"#, with: #""image_token_id": \#(value)"#
+            )
+            if accepted {
+                XCTAssertNoThrow(try config(json), "image_token_id \(value)")
+            } else {
+                XCTAssertThrowsError(try config(json), "image_token_id \(value)") { error in
+                    guard case Inkling2ConfigError.invalidField(let field, _)? =
+                        error as? Inkling2ConfigError else {
+                        return XCTFail("expected a field refusal, got \(error)")
+                    }
+                    XCTAssertEqual(field, "image_token_id")
+                }
+            }
+        }
+    }
 }
 
 // MARK: - Primitives: element formats
@@ -1219,6 +1370,46 @@ final class Inkling2KVStorageTests: XCTestCase {
                 XCTAssertLessThanOrEqual(abs(difference), step, "\(entry.row) within one step")
             }
         }
+    }
+
+    /// One scale per KV HEAD is the rule the ring writers apply and the reader
+    /// dequantizes with, and the golden above only ever had one head's worth of
+    /// row -- so it could not see a wrong head span or a wrong scale stride.
+    ///
+    /// A ten-element row over four heads is the case that separates the rules:
+    /// the spans are 2/2/2/4 (the LAST head absorbs the remainder, which is
+    /// where the reader's `min(index / headWidth, heads - 1)` maps it too).
+    func testTheStoredRuleCarriesOneScalePerHead() {
+        let row: [Float] = [1, -132, 2, 4, 8, 16, 32, 64, 128, 256]
+        XCTAssertEqual(
+            Inkling2KVQuantization.headSpans(width: row.count, heads: 4),
+            [0..<2, 2..<4, 4..<6, 6..<10]
+        )
+        let (values, scales) = Inkling2KVQuantization.stored(row, heads: 4)
+        XCTAssertEqual(values.count, row.count)
+        XCTAssertEqual(scales.count, 4)
+        let factors = scales.map { Float(Float16(bitPattern: $0)) }
+        // Each head's factor is ITS span's maximum over 127, so the remainder
+        // is visible: head 0's 132 is not the row's 256. Compared through
+        // `Float16` because that is the storage the scale has.
+        XCTAssertEqual(factors[0], Float(Float16(132.0 / 127)))
+        XCTAssertEqual(factors[1], Float(Float16(4.0 / 127)))
+        XCTAssertEqual(factors[2], Float(Float16(16.0 / 127)))
+        XCTAssertEqual(factors[3], Float(Float16(256.0 / 127)))
+        // The reader's own head mapping, applied element by element.
+        let headWidth = max(1, row.count / 4)
+        for index in row.indices {
+            let head = min(index / headWidth, 3)
+            let restored = Inkling2KVQuantization.load(values[index], scale: scales[head])
+            XCTAssertLessThanOrEqual(
+                abs(restored - row[index]), factors[head] + 1e-6,
+                "element \(index) did not round-trip against head \(head)"
+            )
+        }
+        // And the one-scale form is a DIFFERENT rule on this row, which is what
+        // makes the golden above unable to pin the head spans.
+        let oneScale = Inkling2KVQuantization.stored(row)
+        XCTAssertNotEqual(oneScale.values, values, "the two rules agreed on a row that separates them")
     }
 
     /// Clamping is what keeps a value in range when the scale is floored: a
@@ -2675,8 +2866,59 @@ final class Inkling2CatalogValidationTests: XCTestCase {
         XCTAssertEqual(absurd.elementCount, Int.max)
         // A missing dimension stays 1, as it always did.
         XCTAssertEqual(tensor("model.llm.norm.weight", [], "BF16").elementCount, 1)
-        XCTAssertEqual(tensor("model.llm.norm.weight", [0], "BF16").elementCount, 1)
         XCTAssertEqual(tensor("model.llm.embed.weight", [3, 4], "BF16").elementCount, 12)
+        // A ZERO or NEGATIVE dimension is not a 1: `max(1, next)` folded
+        // `[128, 0, 1024]` into a tensor with elements the shard does not have,
+        // so the bounds check passed and a bind read past the file. The count
+        // is zero and the catalog refuses the shape by name.
+        XCTAssertEqual(tensor("model.llm.norm.weight", [0], "BF16").elementCount, 0)
+        XCTAssertEqual(tensor("model.llm.embed.weight", [128, 0, 1024], "BF16").elementCount, 0)
+        XCTAssertEqual(tensor("model.llm.embed.weight", [128, -3], "BF16").elementCount, 0)
+    }
+
+    /// The shape refusal the count above serves: a header with a zero dimension
+    /// is named at load instead of priced.
+    func testANonPositiveDimensionIsRefusedByName() throws {
+        let config = try config()
+        let catalog = Inkling2WeightCatalog(
+            mainFile: checkpoint(config, overrides: ["model.llm.embed.weight": [0, 64]]),
+            layerCount: config.numHiddenLayers
+        )
+        let found = catalog.validate(config: config)
+        XCTAssertTrue(
+            found.contains { $0.contains("non-positive dimension") && $0.contains("embed.weight") },
+            "\(found)"
+        )
+    }
+
+    /// A sidecar tensor's layer is a DRAFT BLOCK index, and a block the config
+    /// does not declare is catalogued, priced and never read -- the same defect
+    /// the vision half is refused for.
+    func testASidecarBlockPastTheDraftCountIsRefused() throws {
+        let json = Inkling2ConfigTests.smallJSON.replacingOccurrences(
+            of: #""text_config": {"#,
+            with: """
+            "mtp_config": {
+              "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+              "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 16,
+              "max_position_embeddings": 64, "block_size": 2, "markov_rank": 2,
+              "target_layer_ids": [5, 11, 17, 24]
+            },
+            "text_config": {
+            """
+        )
+        let config = try config(json)
+        XCTAssertEqual(config.mtp?.numHiddenLayers, 2)
+        let catalog = Inkling2WeightCatalog(
+            mainFile: [],
+            sidecar: [tensor("layers.99.self_attn.q_proj.weight", [16, 16], "BF16")],
+            layerCount: config.numHiddenLayers
+        )
+        let found = catalog.validate(config: config)
+        XCTAssertTrue(
+            found.contains { $0.contains("mtp:") && $0.contains("names block 99 of 2") },
+            "\(found)"
+        )
     }
 
     // MARK: Dense shapes
@@ -3713,6 +3955,47 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         XCTAssertEqual(long.localRingBytes, windowed.localRingBytes)
     }
 
+    /// The INT8 record is one byte an element PLUS an FP16 scale per (token, KV
+    /// head) on each of K and V, and the plan priced only the elements -- about
+    /// 1.5% under, which is 1.5% of the context `affordableContextLength` then
+    /// promised. The staging copy has the same two terms at the WIDER geometry,
+    /// so the products are asserted exactly rather than as a ratio.
+    func testTheINT8StorePricesItsScales() throws {
+        let config = try config()
+        let heads = config.numKeyValueHeads, dim = config.headDim
+        let wideHeads = max(config.numKeyValueHeads, config.swaNumKeyValueHeads)
+        let int8 = Inkling2MemoryPlan.make(
+            config: config, catalog: nil, contextLength: 128,
+            kvElementBytes: 1, kvScaleBytesPerHead: 2
+        )
+        XCTAssertEqual(
+            int8.kvStagingBytesPerPosition,
+            2 * heads * dim * 1 + 2 * wideHeads * 2,
+            "one byte an element plus a scale per head on K and V"
+        )
+        // FP32 has no scales: the same plan must not grow by a byte range it
+        // never allocates.
+        let fp32 = Inkling2MemoryPlan.make(
+            config: config, catalog: nil, contextLength: 128,
+            kvElementBytes: 4, kvScaleBytesPerHead: 0
+        )
+        XCTAssertEqual(fp32.kvStagingBytesPerPosition, 2 * heads * dim * 4)
+        XCTAssertEqual(fp32.kvScaleBytesPerHead, 0)
+        // The growing cache carries the scales too, so the per-position price is
+        // strictly greater than the element-only plan's.
+        let withoutScales = Inkling2MemoryPlan.make(
+            config: config, catalog: nil, contextLength: 128, kvElementBytes: 1
+        )
+        XCTAssertGreaterThan(int8.bytesPerPosition, withoutScales.bytesPerPosition)
+        XCTAssertEqual(
+            int8.bytesPerPosition - withoutScales.bytesPerPosition,
+            2 * heads * 2 * (try config.makeVisitPlan().filter(\.isFullAttention).count),
+            "the full visits' scales are what the old price left out"
+        )
+        XCTAssertTrue(int8.describe(expertSlots: 4).contains("+scales"))
+        XCTAssertFalse(fp32.describe(expertSlots: 4).contains("+scales"))
+    }
+
     /// A NEGATIVE dimension must refuse the plan, not grant more positions.
     ///
     /// `make` cannot throw and `multipliedReportingOverflow` only catches an
@@ -4284,6 +4567,95 @@ final class Inkling2RenderedTurnSplitTests: XCTestCase {
         XCTAssertEqual(String(again.dropFirst(effort.count)), body)
     }
 
+    /// The reduction is a ROUND TRIP on rendered turns: rendering what it
+    /// returns reproduces the bytes it was given.
+    ///
+    /// This is the property the prefix pin depends on -- a resumed turn is
+    /// `split` then re-render, and a rendering that comes back different loses
+    /// the prefix silently -- and it is stated over a corpus rather than one
+    /// shape, because the accepted shapes each take a different branch: text
+    /// quoting a marker, a call whose argument carries one, nested arguments, a
+    /// turn with no blocks at all, and an answer that quotes the dialect. A
+    /// review suspected `splitRenderedAssistantTurn` accepted a shape it could
+    /// not rebuild; this case is where that would show up, and every entry has
+    /// to hold.
+    func testEveryRenderedTurnRebuildsByteForByte() throws {
+        let markers = prompt.markers
+        let note = "before \(markers.endMessage) after"
+        let turns: [(name: String, reasoning: String?, content: String,
+                     calls: [Inkling2ToolCall])] = [
+            ("reasoning and answer", "the reasoning", "the answer", []),
+            ("answer only", "", "the answer", []),
+            // No blocks at all renders as an EMPTY text block, which the
+            // reducer accepts only because nothing else in the turn suppresses
+            // it -- the empty-content guard's own carve-out.
+            ("an empty turn", nil, "", []),
+            ("reasoning only", "the reasoning", "", []),
+            ("a call", "", "", [
+                Inkling2ToolCall(
+                    name: "read_file", arguments: ["path": .string("/tmp/a")]
+                )
+            ]),
+            ("a call with nested arguments", "", "", [
+                Inkling2ToolCall(
+                    name: "read_file",
+                    arguments: [
+                        "b": .int(1),
+                        "a": .object(["z": .int(3), "y": .array([.int(1)])])
+                    ]
+                )
+            ]),
+            ("two calls", "", "", [
+                Inkling2ToolCall(name: "first", arguments: [:]),
+                Inkling2ToolCall(name: "second", arguments: ["path": .string("b")])
+            ]),
+            ("an answer quoting the closer", "", note, []),
+            (
+                "an answer quoting the invoke marker and an open brace", "",
+                "the shape is \(markers.contentInvokeToolJSON){ and it never closes", []
+            ),
+            ("an answer quoting a content marker", "", "a \(markers.contentText) b", []),
+            (
+                "a call whose argument carries the closer", "", "",
+                [Inkling2ToolCall(name: "file_write", arguments: ["content": .string(note)])]
+            )
+        ]
+        for turn in turns {
+            let text = try prompt.render(turn: .assistant(
+                reasoning: turn.reasoning, content: turn.content, calls: turn.calls
+            ))
+            let parts = prompt.splitRenderedAssistantTurn(text)
+            let reduced = try XCTUnwrap(parts, "\(turn.name) was refused")
+            let again = try prompt.render(turn: .assistant(
+                reasoning: reduced.reasoning, content: reduced.content, calls: reduced.calls
+            ))
+            XCTAssertEqual(again, text, "\(turn.name) did not rebuild byte for byte")
+        }
+        // The end-sampling marker alone is the one assistant shape with no role
+        // marker to find, and the one whose content is NIL rather than `""`:
+        // `render` writes the marker alone for a nil content and an EMPTY text
+        // block for `""`, so reducing the bare marker to `""` re-rendered bytes
+        // the model never wrote and a turn that ended without saying anything
+        // lost its pinned prefix.
+        let bare = try XCTUnwrap(prompt.splitRenderedAssistantTurn(markers.contentModelEndSampling))
+        XCTAssertNil(bare.reasoning)
+        XCTAssertNil(bare.content, "the bare marker is not an empty text block")
+        XCTAssertTrue(bare.calls.isEmpty)
+        XCTAssertEqual(
+            try prompt.render(turn: .assistant(
+                reasoning: bare.reasoning, content: bare.content, calls: bare.calls
+            )),
+            markers.contentModelEndSampling
+        )
+        // And the empty text block is its own shape, which the corpus above
+        // round-trips as `""`.
+        let emptyBlock = markers.model + markers.contentText + markers.endMessage
+            + markers.contentModelEndSampling
+        XCTAssertEqual(
+            try XCTUnwrap(prompt.splitRenderedAssistantTurn(emptyBlock)).content, ""
+        )
+    }
+
     func testACallTurnIsReducedToCallsRatherThanText() throws {
         let markers = prompt.markers
         let body = markers.model + "read_file" + markers.contentInvokeToolJSON
@@ -4291,7 +4663,12 @@ final class Inkling2RenderedTurnSplitTests: XCTestCase {
             + markers.endMessage + markers.contentModelEndSampling
         let parts = try XCTUnwrap(prompt.splitRenderedAssistantTurn(body))
         XCTAssertNil(parts.reasoning)
-        XCTAssertEqual(parts.content, "")
+        // A call-only turn opens no text block, so the content is NIL rather
+        // than an empty string. Before the type carried that distinction, `""`
+        // happened to re-render the same bytes (the renderer skips an empty
+        // content beside calls); the bare end-sampling marker is where it did
+        // not.
+        XCTAssertNil(parts.content)
         XCTAssertEqual(parts.calls.map(\.name), ["read_file"])
         XCTAssertEqual(parts.calls.first?.arguments["path"], MCPJSONValue.string("/tmp/a"))
     }
@@ -5239,6 +5616,7 @@ final class Inkling2PublishedConfigTests: XCTestCase {
         let priced = Inkling2MemoryPlan(
             contextLength: 32_768,
             kvElementBytes: 2,
+            kvScaleBytesPerHead: 0,
             bytesPerPosition: 32_768,
             kvStagingBytesPerPosition: 32_768,
             fullAttentionCacheBytes: rows,
@@ -5638,6 +6016,115 @@ final class Inkling2PublishedTensorTests: XCTestCase {
         // Every byte of the main file is one of the two classes.
         let total = Double(catalog.nonExpertBytes + catalog.expertBankBytes) / 1e9
         XCTAssertEqual(total, 19.526, accuracy: 0.01)
+    }
+
+    // MARK: - The expert layout the checkpoint DECLARES
+
+    /// The published checkpoint's own expert-layout declaration, checked against
+    /// the port's inference on the checkpoint's own stored metadata.
+    ///
+    /// `Inkling2Conformance.expertLayout` claims that the two layouts are told
+    /// apart by what only one of them has, and until slice 128 the only committed
+    /// witness was a SYNTHETIC fixture whose expected values came from the rule
+    /// it exercised. This case is the reference half. It carries two independent
+    /// facts read off the snapshot by `Tools/inkling2_expert_layouts.py`:
+    ///
+    ///   * `hf_quant_config.json`'s `model.parameter_groups`: the group owning
+    ///     each layer's `mlp.experts.*` tensors declares `compute_dtype` `nvfp4`
+    ///     for layers 0...19 (scale_dtype `float8_e4m3fn`) and `mxfp8` for
+    ///     20...23 (scale_dtype `ue8m0`);
+    ///   * the shard HEADERS' dtypes and trailing (packed) dimensions for
+    ///     `w13_weight`, `w13_weight_scale`, `w2_weight` and `w2_weight_scale`.
+    ///
+    /// It runs with no snapshot, so a clean checkout re-checks it. The point is
+    /// the disagreement it would catch: a checkpoint that declares one layout
+    /// and stores the other's bytes must be refused at load, not measured by
+    /// whichever half the first layer happened to fall in.
+    func testThePublishedCheckpointsExpertLayoutsAreTheOnesItDeclares() throws {
+        struct Declared {
+            let layers: Range<Int>
+            let layout: Inkling2ExpertQuantLayout
+            let valueDtype: String
+            let scaleDtype: String
+            /// Stored (packed) trailing dimension of the expert banks.
+            let w13Width: Int
+            let w13ScaleWidth: Int
+            let w2Width: Int
+            let w2ScaleWidth: Int
+        }
+        let declared = [
+            Declared(
+                layers: 0..<20, layout: .nvfp4, valueDtype: "U8", scaleDtype: "F8_E4M3",
+                w13Width: 1_152, w13ScaleWidth: 144, w2Width: 576, w2ScaleWidth: 72
+            ),
+            Declared(
+                layers: 20..<24, layout: .mxfp8, valueDtype: "F8_E4M3", scaleDtype: "U8",
+                w13Width: 2_304, w13ScaleWidth: 72, w2Width: 1_152, w2ScaleWidth: 36
+            )
+        ]
+        let config = try Inkling2Config.decode(
+            jsonData: Data(Inkling2ConfigTests.smallJSON.utf8)
+        )
+        // The checkpoint's logical widths, which is what the packing rule takes.
+        let hidden = 2_304, intermediate = 1_152, experts = 128
+        for row in declared {
+            // The stored widths ARE the rule applied to the logical ones, so a
+            // row above whose numbers came from anywhere else fails here first.
+            XCTAssertEqual(row.layout.packedInputWidth(hidden), row.w13Width)
+            XCTAssertEqual(row.layout.scaleInputWidth(hidden), row.w13ScaleWidth)
+            XCTAssertEqual(row.layout.packedInputWidth(intermediate), row.w2Width)
+            XCTAssertEqual(row.layout.scaleInputWidth(intermediate), row.w2ScaleWidth)
+            for layer in row.layers {
+                let prefix = "model.llm.layers.\(layer).mlp.experts."
+                func ref(_ suffix: String, _ dtype: String, _ width: Int) -> Inkling2TensorRef {
+                    Inkling2TensorRef(
+                        name: prefix + suffix, dtype: dtype,
+                        shape: [experts, hidden, width], shardIndex: 0, byteOffset: 0
+                    )
+                }
+                let result = Inkling2ExpertQuantLayout.infer(
+                    w13: ref("w13_weight", row.valueDtype, row.w13Width),
+                    w13Scale: ref("w13_weight_scale", row.scaleDtype, row.w13ScaleWidth),
+                    w2: ref("w2_weight", row.valueDtype, row.w2Width),
+                    w2Scale: ref("w2_weight_scale", row.scaleDtype, row.w2ScaleWidth),
+                    config: config
+                )
+                let inferred = try result.get()
+                XCTAssertEqual(
+                    inferred, row.layout,
+                    "layer \(layer) stores \(row.valueDtype)/\(row.scaleDtype) "
+                        + "and the checkpoint declares \(row.layout.rawValue)"
+                )
+                // The two layouts differ in what a byte means, so the input
+                // strides they imply cannot be the same either: this is the
+                // property the catalog's expert check refuses on.
+                XCTAssertEqual(inferred.valuesPerByte, row.layout == .nvfp4 ? 2 : 1)
+                XCTAssertEqual(inferred.blockSize, row.layout == .nvfp4 ? 16 : 32)
+            }
+        }
+        // And a checkpoint that declared one layout while storing the other's
+        // bytes is REFUSED rather than answered with the first branch: the two
+        // halves are mixed here, which is the shape a botched conversion takes.
+        let mixed = Inkling2ExpertQuantLayout.infer(
+            w13: Inkling2TensorRef(
+                name: "model.llm.layers.0.mlp.experts.w13_weight", dtype: "U8",
+                shape: [experts, hidden, 1_152], shardIndex: 0, byteOffset: 0
+            ),
+            w13Scale: Inkling2TensorRef(
+                name: "model.llm.layers.0.mlp.experts.w13_weight_scale", dtype: "U8",
+                shape: [experts, hidden, 72], shardIndex: 0, byteOffset: 0
+            ),
+            w2: Inkling2TensorRef(
+                name: "model.llm.layers.0.mlp.experts.w2_weight", dtype: "U8",
+                shape: [experts, hidden, 576], shardIndex: 0, byteOffset: 0
+            ),
+            w2Scale: Inkling2TensorRef(
+                name: "model.llm.layers.0.mlp.experts.w2_weight_scale", dtype: "F8_E4M3",
+                shape: [experts, hidden, 72], shardIndex: 0, byteOffset: 0
+            ),
+            config: config
+        )
+        XCTAssertThrowsError(try mixed.get(), "U8 values with a U8 scale bank is neither layout")
     }
 }
 

@@ -8041,6 +8041,140 @@ largest POSITIVE gate, where the two rules differ by 4x, and passes. Three later
 `Inkling2VisionTests` (18) and `Inkling2MarkerScanTests` (13). Every `Tools/*.py --selftest` exits 0 and
 `python3 Tools/plan_lint.py` reports **0 findings**.
 
+### Slice 128: The seventeenth PR review, the prose mention that masked a turn, and a config that answered its own defaults
+
+**What it is.** A seventeenth consolidated review of this PR (#108): no blockers, three mediums that matter, four
+low-mediums and six lows, plus three "also reported, not independently confirmed". **Thirteen of the sixteen are
+fixed here; one is recorded as NOT REPRODUCIBLE with the corpus that failed to reproduce it (and that corpus found
+a different reduction defect, which IS fixed); one is only PARTLY closable on this machine** -- the image refusals
+now have witnesses, while the four exact-bytes tool-template goldens still need a dump whose producer requires a
+pinned `transformers` environment no clean checkout has. Everything below is from that list; the two the review
+ranked first are the two that lose a turn's answer silently.
+
+**A prose mention of the invoke marker with an open brace masked the rest of the turn (MEDIUM, the review's #1).**
+`Inkling2MarkerScan.blockEnd` found a payload's end by scanning from the invoke marker to the end of the TEXT, so
+`<|content_invoke_tool_json|>{` written in reasoning and never closed left the depth at 1 for ever: a later real
+call read `.payloadOpen`, `callBlocks` returned nothing, nothing froze, nothing executed, and `split` withheld
+every frame after it. Two bounds, each at the layer that owns the rule. A block that OPENS with a content marker
+is content by construction (`contentOpeners`), so the JSON rule never runs over a reasoning or text body at all --
+every block in this family begins with a role marker, so the marker right after it is what says which kind it is.
+And the payload scan is bounded by the BLOCK: it now answers `.closed` / `.open` / `.interrupted`, giving up at
+the first structural marker met OUTSIDE a JSON string (a payload's brace always closes before its block does),
+because a quoted marker is data and an unquoted one can only be framing. Both halves have their own case: the
+review's exact trace in reasoning, the same trace in plain prose, and a call whose argument quotes the closer --
+which is the case that must NOT be cut, so the new bound is proven to still respect string state.
+
+**The claimed streaming shrink was not reproducible, and the corpus that failed to reproduce it found a different
+one (MEDIUM, the review's #2).** The review said a frame could emit the canonical call and the next re-render the
+same bytes as prose, so `safeStreamDelta` would answer "" for the rest of the turn. Every prefix of eight shapes
+is now enumerated in both channels (`testEveryStreamingPrefixOfATurnOnlyGrowsAcrossTheShapesThatHaveBitten`): a
+call whose argument carries the closer, a call followed by prose and another closer, a text block quoting the
+marker before a call, a reasoning block mentioning it with an open brace, two calls, an unclosed payload before a
+call, a call whose payload closes and then keeps writing, and a text block after the call. **All eight are
+append-only at every offset**, so the reported shrink is recorded as not reproducible rather than "fixed"; the
+reason it cannot happen through the call path is structural -- the JSON scan's first depth-0 return is monotone
+over prefixes, so `.closer` is stable, and `.payloadAbandoned` bodies that grew never parse as a call. The corpus
+did find a real reduction defect one layer over: `splitRenderedAssistantTurn` returned `content: ""` for a turn
+that wrote NO text block, and `render` writes the end-sampling marker ALONE for a nil content but an empty
+`content_text` block for `""` -- so a resumed turn that had ended without saying anything re-rendered bytes the
+model never wrote and lost its pinned prefix. The tuple's content is `String?` now (every caller already hands it
+to `.assistant(content:)`, which takes an optional), the bare marker reduces to nil, and
+`testEveryRenderedTurnRebuildsByteForByte` states the round trip over ten rendered turns.
+
+**A malformed OPTIONAL config value answered its own default (MEDIUM, the #3).** `Inkling2JSON`'s readers refuse
+a wrong type, and every optional call site then wrote `reader(key) ?? default`, which erased the refusal: the
+review's three are exactly right -- `route_scale: "8x"` loaded as 1.0 (every routed expert scaled by one),
+`n_layers_per_attn_res_block: 5.5` as 6 (a different residual grouping and visit plan), `local_layer_ids: [1, 2.5,
+3]` as `[]` (a different schedule). `refuseMalformedOptionalFields` is one table of key -> kind, checked per object
+(`config.json`, `text_config`, `text_config.loop_config`) before any of those call sites runs, so the call sites
+stay as they are and the refusal is enforced once. A JSON `null` is treated as ABSENT (it is how a checkpoint
+spells a nullable field) and a NUMERIC STRING is still read (the reader's existing leniency is about the wrong
+KIND, not strictness) -- both asserted, so the rule cannot drift into either. Two validation holes of the same
+class went with it: a softcap of 0 is a DIVISOR (`tanh(x / 0) * 0` turns every positive logit into 0 and a zero
+logit into NaN), so `final_logit_softcapping`, `mlp_gate_softcap` and `mlp_up_softcap` must be finite and positive
+along with `rms_norm_eps`; and `image_token_id` must be an embedding row whenever the checkpoint declares a tower,
+because the kernels CLAMP an out-of-range index instead of failing.
+
+**The expert-layout gate's evidence was a fixture, so the reference is committed now (the #7).**
+`Inkling2Conformance.expertLayout` is `.verifiedAgainstReference`, and its only committed witness asserted the
+inference rule against values the same rule produced; the real-checkpoint case skips without the 19.5 GB snapshot.
+`Tools/inkling2_expert_layouts.py` reads TWO independent facts off the snapshot -- `hf_quant_config.json`'s
+`compute_dtype` for the group owning each layer's experts, and the shard HEADERS' dtypes and packed widths -- and
+`testThePublishedCheckpointsExpertLayoutsAreTheOnesItDeclares` carries that table (layers 0...19 `nvfp4`, 20...23
+`mxfp8`) and loops all 24 layers, so a checkpoint that declares one layout and stores the other's bytes is refused
+rather than measured by whichever half its first layer fell in. It runs with no snapshot and no reference
+environment, and it pins the stored widths as the packing rule applied to the checkpoint's logical ones, plus a
+mixed half that must THROW.
+
+**The low-mediums, each at the layer that owns it.** `Tools/plan_lint.py` had three false negatives in the shapes
+this document actually uses: a path written `` `X.swift:290, 295` `` or `` `X.swift:12 (the loop)` `` was not
+counted at all (only `:digits` was accepted), a `Tools/` script nested in a subdirectory was unmatched by the flat tool pattern, and a
+record spelled `**Progress: Phase 7, slice 3**` did not match the record pattern at all -- so it escaped both the
+misfiling check and the phase's own 1..N check. All three patterns are widened and a probe proves each fires
+(`:290, 295` counted, the subdir script found, the comma-scoped record reported as misfiled), while this document
+still lints **0 findings**. `Tools/inkling2_vision_goldens.py` now validates the payload before writing it: a NaN
+is a float to every other check, `json.dump` writes the bare literal `NaN`, Swift's reader fails to parse the dump,
+and the gate's `try?` turned it into a SKIP under the canonical name -- the producer REFUSES now (exit 1, nothing
+written) and its `--selftest` proves the check sees a NaN, a wrong-typed element and a `True`, and leaves finite
+rows alone. `Inkling2ImagePixels`'s three refusals had no witness anywhere (every case fed it a picture that
+decoded): garbage bytes, a source over the SIDE limit built in memory, and the already-decoded path are asserted,
+and the fallback's orientation rule became `fallbackAcceptsOrientation` so the refusal that has no manufacturable
+trigger is still witnessed. What this does NOT close is the exact-bytes half: `Inkling2ToolPromptTests`' four
+template cases still `XCTSkip` without `/tmp/inkling2_tool_goldens.json`, whose producer renders the checkpoint's
+OWN `chat_template.jinja` through `transformers`' `render_jinja_template` -- not available here, and a transcription
+of the template would be the fixture-asserting-itself defect this list has already paid for twice. The structural
+assertions (`hasPrefix` + `contains`) remain the clean-checkout coverage, and that gap is a machine limit rather
+than an open defect.
+
+**The lows.** The INT8 KV record is one byte an element PLUS an FP16 scale per (token, KV head) on each of K and V,
+and `Inkling2MemoryPlan` priced only the elements while its comment said the scales were "priced separately" --
+`kvScaleBytesPerHead` is a real term in both the growing cache and the executor's staging copy now (the staging
+arithmetic is asserted exactly, and the old price's whole error is the full visits' scales). `Inkling2KVQuantization.stored`
+carried ONE scale per row, which production runs nowhere: `headSpans(width:heads:)` is the rule both the host ring
+writer and the reader's `min(index / headWidth, heads - 1)` apply, `stored(_:heads:)` pins it, and a ten-element
+row over four heads proves the remainder goes to the LAST head. The remaining content markers
+(`content_tool_error`, `content_invoke_tool_text`, `content_xml`, `content_image`) fell through to the CALL branch
+of `Inkling2Reply.split`, which rendered them as prose with their marker in front -- control syntax on the wire,
+which is the one thing that reduction exists to prevent; they are content blocks now (bodies shown, markers
+consumed) and an `content_image` body is dropped rather than shown, because it is the placeholder ID the engine
+expands into a span. `Inkling2DevicePosition`'s four history accessors indexed `historyNext[visit][index]`
+unguarded while `historyWidth` answered a fallback for the same pair, so an index a decoded plan supplied was
+quiet in one and a crash in the next. `README.md` said `Inkling2/` has 22 files and the suite 102; both counts
+were one short.
+
+**The three unconfirmed, all real.** The DSpark sidecar's tensor indices had no layer bound, so `layers.99.*`
+against a two-block `mtp_config` catalogued, priced and never read -- refused by name now, like the vision blocks
+beside it. `Inkling2TensorRef.elementCount` folded a 0 or NEGATIVE dimension to 1, so `[128, 0, 1024]` named
+elements the shard does not have and the bounds check passed; the count is 0 for a non-positive dimension and
+`validate` refuses the shape. And `splitRenderedAssistantTurn`'s nil-vs-empty content is the paragraph above.
+
+**Verification.** Two focused runs on `/tmp/dd_pr108` (Debug, `** TEST BUILD SUCCEEDED **`; the app target built
+first, which is what type-checks every production change): **293 executed, 4 skipped, 0 failures** across
+twenty-one classes. The eight classes this round changed: `Inkling2MarkerScanTests` **17** (three new -- the
+review's reasoning trace, the same trace in plain prose, and a quoted closer the new bound must NOT cut -- plus the
+eight-shape prefix corpus), `Inkling2ReplyTests` **20** (the other content markers, and a content marker ending an
+unclosed block), `Inkling2ConfigTests` **26** (the malformed-optional table with its null and numeric-string arms,
+the divide-by-zero softcaps, and the image token), `Inkling2RenderedTurnSplitTests` **7** (the ten-turn
+byte-for-byte corpus and the bare marker's nil), `Inkling2KVStorageTests` **36** (the per-head rule),
+`Inkling2MemoryPlanTests` **20** (the INT8 scales), `Inkling2CatalogValidationTests` **12** (the zero dimension and
+the sidecar block), `Inkling2PublishedTensorTests` **8** (the committed layout reference). The rest:
+`Inkling2ImageDecodeRefusalTests` **4** (new class -- the three refusals and the orientation rule),
+`Inkling2SequenceMirrorWidthTests` **2** (the unguarded accessors), `Inkling2PublishedConfigTests` **9** (the
+PUBLISHED `config.json` through the new strict kind table, which is what proves the rule cannot refuse a real
+checkpoint), `Inkling2IdentityTests` **6**, `Inkling2PromptTests` **14**, `Inkling2ToolPromptTests` **13, 4 skipped**
+(dump-gated), `Inkling2ExpertLayoutTests` **2**, `Inkling2TensorTableTests` **3**, `Inkling2ElementFormatTests` **6**,
+and the shared path's `OpenAIAdapterLogicTests` **45** / `AnthropicAdapterLogicTests` **31** /
+`ServerHardeningLogicTests` **7** / `TestServerPortTests` **5**.
+
+A broad `DynaMoETests` run was started on the same products and **stopped after 1,610 cases**, with one red: the
+plan's own long-standing `testQwen38FlashNextForward` (model- and hardware-bound, outside this port). It was stopped
+inside `Inkling2DeviceKernelTests.testATurnAnswersAfterAToolResultOnThePublishedCheckpoint` -- a published-checkpoint
+CPU forward that is 64.6 s at `-O` and is pathological at Debug's `-Onone`, which is the trap AGENTS.md records for
+measurement runs. That case and the classes after it alphabetically are covered by the focused runs above except for
+the model-bound device/graph suites, which this round did not change; the log is `/tmp/pr108_broad.log`.
+`python3 Tools/plan_lint.py` reports **0 findings** and every touched `Tools/*.py --selftest` exits 0. The three
+refusals alone: `-only-testing:DynaMoETests/Inkling2ImageDecodeRefusalTests`.
+
 ## 6. Verification commands
 
 Use fully qualified destinations and three-part test identifiers. On this machine prefix with `DEVELOPER_DIR` if `xcode-select` points to Command Line Tools. Always inspect per-case passed lines.
@@ -8121,7 +8255,7 @@ Use the same derived-data path for `build-for-testing` and `test-without-buildin
 
 This was the order session one was told to take. All six steps shipped; the list is kept because its rule is still the rule.
 
-1. Phase 0's reference/golden tooling and synthetic checkpoint -- the producers the gates name are committed scripts under `Tools/` (`inkling2_goldens.py`, `inkling2_logits_ref.py`, `inkling2_compare_logits.py`, `inkling2_synthetic.py`, `inkling2_synthetic_golden.py`, `inkling2_reference_profile.py`, `inkling2_tool_goldens.py`, `inkling2_vision_goldens.py`); slices 83 and 84 are where the ones the logit gates named became one tool each.
+1. Phase 0's reference/golden tooling and synthetic checkpoint -- the producers the gates name are committed scripts under `Tools/` (`inkling2_goldens.py`, `inkling2_logits_ref.py`, `inkling2_compare_logits.py`, `inkling2_synthetic.py`, `inkling2_synthetic_golden.py`, `inkling2_reference_profile.py`, `inkling2_tool_goldens.py`, `inkling2_vision_goldens.py`, and slice 128's `inkling2_expert_layouts.py`, which needs no reference environment at all -- it reads the snapshot's own `hf_quant_config.json` and shard headers); slices 83 and 84 are where the ones the logit gates named became one tool each.
 2. Identity, strict config, tensor catalog, preflight and primitives -- `Inkling2Config.swift`, `Inkling2Weights.swift`, `Inkling2Primitives.swift`, `Inkling2MemoryPlan.swift`, `Inkling2CheckpointIdentity.swift`.
 3. The host reference graph and its stage goldens -- `Inkling2Forward.swift`, `Inkling2Conformance.swift`, and the golden suites spread through `Inkling2LogicTests.swift`.
 4. Native packed expert GEMV, then the single-position Metal graph -- `Inkling2MetalForward.swift` and the `inkling_expert_row_f32` family.

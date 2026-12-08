@@ -36,6 +36,16 @@
 //  marker, or by nothing, because an interior marker in a text body is followed
 //  by more text and no block can follow that.
 //
+//  Two bounds keep that rule from swallowing a turn, and both came from review:
+//
+//    * A block that OPENS with a content marker is content by construction, so
+//      the JSON rule never runs over its body. A reasoning block that mentioned
+//      the invoke marker and left a `{` open used to mask every call after it.
+//    * The payload scan is bounded by the BLOCK. It gives up at the first
+//      structural marker met outside a JSON string, because a payload's brace
+//      always closes before its block does. Scanning to the end of the text made
+//      one unbalanced brace hide the rest of the turn for ever.
+//
 //  Pure logic: no weights, no state. Nothing here decides whether a block IS a
 //  call -- `Inkling2ToolDialect.callBlock` still owns that -- only where the
 //  bytes of one block stop.
@@ -44,6 +54,20 @@
 import Foundation
 
 nonisolated public enum Inkling2MarkerScan {
+
+    /// Every content marker this family can put after a role marker, in one
+    /// place: the blocks whose BODY is content rather than a call payload.
+    ///
+    /// A block that opens with one of these is never a call, whatever its body
+    /// goes on to quote -- `split`, `blockEnd` and the prompt's own reducer all
+    /// ask this one question, which is what stops a reasoning block that
+    /// mentions the invoke marker from being read as a payload.
+    static func contentOpeners(_ markers: Inkling2PromptMarkers) -> [String] {
+        [
+            markers.contentText, markers.contentThinking, markers.contentImage,
+            markers.contentInvokeToolText, markers.contentXML, markers.contentToolError
+        ]
+    }
 
     /// How one message block ends, as far as the text so far says.
     public enum BlockEnd: Equatable {
@@ -82,7 +106,17 @@ nonisolated public enum Inkling2MarkerScan {
         let end = min(limit ?? text.endIndex, text.endIndex)
         guard bodyStart < end else { return .unwritten }
         let firstCloser = text.range(of: markers.endMessage, range: bodyStart..<end)
-        if payload {
+        // A block that OPENS with a content marker is content by construction,
+        // whatever its body goes on to quote. This is the structural half of the
+        // prose rule below: every block in this family begins with a role
+        // marker, so the marker right after it is what says which kind it is --
+        // and a reasoning block that mentions the invoke marker (a model
+        // explaining the dialect, a file it read) is not a call, so the JSON
+        // rule must not run over its text at all.
+        let opensContent = contentOpeners(markers).contains {
+            text[bodyStart...].hasPrefix($0)
+        }
+        if payload, !opensContent {
             // The payload's own region: the invoke marker has to precede a
             // closer for this block to be a call at all. A payload's first
             // closer is usually INSIDE one of its strings, which is the defect
@@ -102,14 +136,39 @@ nonisolated public enum Inkling2MarkerScan {
                     payloadStart = text.index(after: payloadStart)
                 }
                 if payloadStart == end || text[payloadStart] == "{" {
-                    guard let objectEnd = jsonObjectEnd(
-                        in: text, from: invoke.upperBound, limit: end
-                    ) else { return .payloadOpen }
-                    if let closer = text.range(of: markers.endMessage, range: objectEnd..<end),
-                       text[objectEnd..<closer.lowerBound].allSatisfy({ $0.isWhitespace }) {
-                        return .closer(closer)
+                    // Bounded by the BLOCK, not by the end of the turn: the
+                    // scan gives up at the first structural marker it meets
+                    // outside a JSON string, because that marker arrived before
+                    // the brace closed and a payload's brace always closes
+                    // before its block does. Scanning to the end of the text
+                    // instead left one unbalanced `{` after a prose mention of
+                    // the marker with depth 1 for ever, so every later frame of
+                    // that turn read `.payloadOpen`, `callBlocks` returned
+                    // nothing, no call froze and the reduction withheld the rest
+                    // of the stream.
+                    switch jsonObjectEnd(
+                        in: text, from: invoke.upperBound, limit: end,
+                        boundaries: structuralOpeners(markers)
+                    ) {
+                    case .closed(let objectEnd):
+                        if let closer = text.range(of: markers.endMessage, range: objectEnd..<end),
+                           text[objectEnd..<closer.lowerBound].allSatisfy({ $0.isWhitespace }) {
+                            return .closer(closer)
+                        }
+                        return .payloadAbandoned(resume: objectEnd)
+                    case .open:
+                        return .payloadOpen
+                    case .interrupted(let at):
+                        // The object never closed before framing resumed, so the
+                        // invoke marker was prose. The block ends the way any
+                        // other body does: at its own closer, or at the opener
+                        // that ended it.
+                        if text[at...].hasPrefix(markers.endMessage) {
+                            let close = text.index(at, offsetBy: markers.endMessage.count)
+                            return .closer(at..<close)
+                        }
+                        return .payloadAbandoned(resume: at)
                     }
-                    return .payloadAbandoned(resume: objectEnd)
                 }
             }
         }
@@ -125,12 +184,16 @@ nonisolated public enum Inkling2MarkerScan {
     /// -- another role marker, a content marker, or the sampler's end marker --
     /// and which comes first says whether the block was closed or abandoned.
     /// The list is shared so the readers cannot drift apart on what counts.
+    ///
+    /// EVERY content marker is here, not only text and thinking: the vocabulary
+    /// also has `content_image`, `content_invoke_tool_text`, `content_xml` and
+    /// `content_tool_error`, and a block that opens with one of those ends where
+    /// the next one begins exactly the same way. Leaving them out meant such a
+    /// block's marker was read as part of the previous block's body and reached
+    /// the client as control syntax.
     static func structuralOpeners(_ markers: Inkling2PromptMarkers) -> [String] {
-        [
-            markers.endMessage, markers.model, markers.contentText,
-            markers.contentThinking, markers.contentModelEndSampling,
-            markers.beginOfText
-        ]
+        [markers.endMessage, markers.model, markers.contentModelEndSampling, markers.beginOfText]
+            + contentOpeners(markers)
     }
 
     /// The boundary a block that is NOT a payload ends at: the first structural
@@ -169,21 +232,27 @@ nonisolated public enum Inkling2MarkerScan {
     ///
     /// A closer followed by more text is that text's data -- the model wrote the
     /// marker, then kept writing -- because no block can follow a body except
-    /// another role marker or the sampler's own end marker. When no closer is
-    /// followed by one of those, the first closer is answered: the turn is not a
-    /// shape this family's framing describes, and the caller's own guards (a
-    /// block that does not parse, a residue that is not a marker) refuse it.
+    /// another marker that opens one. When no closer is followed by one of those,
+    /// the first closer is answered: the turn is not a shape this family's
+    /// framing describes, and the caller's own guards (a block that does not
+    /// parse, a residue that is not a marker) refuse it.
+    ///
+    /// The successor set is every opener EXCEPT another closer: two closers in a
+    /// row is not a shape this template writes, so the second is data rather
+    /// than the first's successor. Every content marker counts, because any of
+    /// them may open the block that follows -- a text block quoting the closer
+    /// before a `content_tool_error` block used to be cut at the wrong marker.
     private static func framedCloser(
         in text: String,
         first: Range<String.Index>,
         limit: String.Index,
         markers: Inkling2PromptMarkers
     ) -> Range<String.Index> {
+        let successors = structuralOpeners(markers).filter { $0 != markers.endMessage }
         var cursor = first.lowerBound
         while let candidate = text.range(of: markers.endMessage, range: cursor..<limit) {
             let rest = text[candidate.upperBound...]
-            if rest.isEmpty || rest.hasPrefix(markers.model)
-                || rest.hasPrefix(markers.contentModelEndSampling) {
+            if rest.isEmpty || successors.contains(where: { rest.hasPrefix($0) }) {
                 return candidate
             }
             cursor = candidate.upperBound
@@ -191,23 +260,43 @@ nonisolated public enum Inkling2MarkerScan {
         return first
     }
 
-    /// The index just past the JSON object that starts at `start`, or nil while
-    /// it is still arriving (or if `start` does not lead to an object).
+    /// How the search for a payload's closing brace ended.
+    public enum JSONObjectEnd: Equatable {
+        /// The object closed: the index just past its `}`.
+        case closed(String.Index)
+        /// The text ran out while the object was still arriving.
+        case open
+        /// A structural marker arrived, outside a JSON string, before the brace
+        /// closed. A payload's brace always closes before its block does, so the
+        /// marker that got here first means this block was never a payload: the
+        /// invoke marker that started it was prose.
+        case interrupted(String.Index)
+    }
+
+    /// The end of the JSON object that starts at `start`, or why it has none.
     ///
     /// String literals and escapes are tracked, so a `}` or a control marker
     /// inside a quoted value cannot end the object early. This is what lets a
     /// call block's end be located by PARSING its payload rather than by
     /// scanning for the next marker: a marker inside a JSON string is data, not
     /// framing.
+    ///
+    /// `boundaries` is what bounds the scan to the BLOCK rather than to the rest
+    /// of the turn. A marker only counts when the scan is not inside a string,
+    /// so a quoted marker is still data; outside a string it can only be
+    /// framing (a JSON object holds no unquoted marker-shaped token), and it
+    /// means the object is never going to close as far as this block is
+    /// concerned.
     public static func jsonObjectEnd(
-        in text: String, from start: String.Index, limit: String.Index? = nil
-    ) -> String.Index? {
+        in text: String, from start: String.Index, limit: String.Index? = nil,
+        boundaries: [String] = []
+    ) -> JSONObjectEnd {
         let end = min(limit ?? text.endIndex, text.endIndex)
         var index = start
         while index < end, text[index].isWhitespace {
             index = text.index(after: index)
         }
-        guard index < end, text[index] == "{" else { return nil }
+        guard index < end, text[index] == "{" else { return .open }
         var depth = 0
         var inString = false
         var escaped = false
@@ -223,10 +312,17 @@ nonisolated public enum Inkling2MarkerScan {
                 depth += 1
             } else if character == "}" {
                 depth -= 1
-                if depth == 0 { return text.index(after: index) }
+                if depth == 0 { return .closed(text.index(after: index)) }
+            } else if character == "<",
+                      boundaries.contains(where: { text[index...].hasPrefix($0) }) {
+                // Every marker in this vocabulary opens with `<`, so the ten-way
+                // comparison runs on that character and not on every byte of a
+                // payload -- this scan is repeated per streaming frame, and a
+                // tool argument can be kilobytes.
+                return .interrupted(index)
             }
             index = text.index(after: index)
         }
-        return nil
+        return .open
     }
 }

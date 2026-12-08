@@ -136,7 +136,7 @@ Its context is 1,048,576 architectural positions; what you can actually use is w
 
 ### Inkling 2 Mini
 
-`thinkingmachines/Inkling-2-Mini` is a 24-layer decoder executed as a **fixed 48-visit loop** (layers 0-5 once, 6-17 three times, 18-23 once). Its runtime lives in `DynaMoE/DynaMoE/Inkling2/` (22 files), for the same reason DeepSeek's does: the generic loop assumes ordinary GQA, RoPE, one residual topology and per-layer KV, and none of that describes this graph. The weights are shared across loop passes while KV and the four convolution histories are per visit, so the executor state is 48 bundles: eight visits own a growing full-attention cache and forty are bounded chronological rings.
+`thinkingmachines/Inkling-2-Mini` is a 24-layer decoder executed as a **fixed 48-visit loop** (layers 0-5 once, 6-17 three times, 18-23 once). Its runtime lives in `DynaMoE/DynaMoE/Inkling2/` (23 files), for the same reason DeepSeek's does: the generic loop assumes ordinary GQA, RoPE, one residual topology and per-layer KV, and none of that describes this graph. The weights are shared across loop passes while KV and the four convolution histories are per visit, so the executor state is 48 bundles: eight visits own a growing full-attention cache and forty are bounded chronological rings.
 
 * **No RoPE.** Positions enter through a relative-distance bias bank (extent 1,024) plus a logarithmic query scale on full-attention layers, and every attention carries a learned sink.
 * **Block attention residuals** every six physical layers, plus **cross-pass message gates** that move state between loop passes through rank-64 controllers.
@@ -335,9 +335,9 @@ DynaMoE/
 │   │   ├── InferenceEngine.swift    # GPU pipeline abstractions, tensor metadata and sampler
 │   │   ├── DiagLog.swift            # os.Logger facade (subsystem DRP.DynaMoE)
 │   │   ├── DeepSeekV41/             # 33 files: the DeepSeek-V4.1 runtime (see Model Families)
-│   │   ├── Inkling2/               # 22 files: the Inkling 2 runtime (see Model Families)
+│   │   ├── Inkling2/               # 23 files: the Inkling 2 runtime (see Model Families)
 │   │   └── Subagents/              # 19 files: scheduler, run store, backends, inspector, approvals
-│   ├── DynaMoETests/               # 102 XCTest files: pure logic plus opt-in model-bound cases
+│   ├── DynaMoETests/               # 103 XCTest files: pure logic plus opt-in model-bound cases
 │   └── DynaMoEUITests/              # UI tests
 ├── GeneratedFFI/                   # Auto-generated Swift UniFFI bindings
 │   ├── dynamoe_core.swift           # High-level Swift wrapper around the Rust engine

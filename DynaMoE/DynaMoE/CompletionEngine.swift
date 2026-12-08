@@ -873,9 +873,10 @@ public final class CompletionEngine: @unchecked Sendable {
                 config: inklingConfig, catalog: catalog,
                 contextLength: inklingConfig.maxPositionEmbeddings,
                 // Priced for what the sequence actually holds, so the INT8
-                // choice buys the context it claims. The per-head scales are
-                // ~1.5% of an INT8 record and deliberately not re-priced here.
-                kvElementBytes: inklingStorage.bytesPerElement
+                // choice buys the context it claims: the elements AND the FP16
+                // scale each (token, KV head) carries on K and V.
+                kvElementBytes: inklingStorage.bytesPerElement,
+                kvScaleBytesPerHead: inklingStorage.scaleBytesPerHead
             )
             // The budget the plan is priced against, from the SAME function the
             // generic engine uses: `unrestricted` is three quarters of this
@@ -1196,7 +1197,8 @@ public final class CompletionEngine: @unchecked Sendable {
                         let arenaPlan = Inkling2MemoryPlan.make(
                             config: inklingConfig, catalog: catalog,
                             contextLength: contextLength,
-                            kvElementBytes: inklingStorage.bytesPerElement
+                            kvElementBytes: inklingStorage.bytesPerElement,
+                            kvScaleBytesPerHead: inklingStorage.scaleBytesPerHead
                         )
                         let arenaStatus = Self.installInklingExpertArenas(
                             executor: executor, weights: deviceWeights,

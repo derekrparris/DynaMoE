@@ -132,8 +132,13 @@ def check_paths(plan, root):
 
     A path may be written bare (`Inkling2Forward.swift`), qualified
     (`DynaMoE/DynaMoETests/Inkling2QueueWaitTests.swift`) or with a line
-    suffix (`Inkling2Forward.swift:290-295`); the suffix is not part of the
-    name, and a qualified path resolves from the repository root as written.
+    suffix; the suffix is not part of the name, and a qualified path resolves
+    from the repository root as written. The suffix is whatever follows the
+    extension inside the SAME inline-code span, because a reader writes
+    `Inkling2Config.swift:290, 295` and `Inkling2Forward.swift:12 (the loop)`
+    as readily as `:290-295` -- and the first cut accepted only `:digits`, so
+    those two spellings were not counted AT ALL: a real path named in the plan
+    was neither checked nor admitted as missing.
     A line's marker covers the paths on that line that are ABSENT: `as built`
     means the responsibility moved (the line names where), `not built` means
     the work is unfinished.  A marker on a line whose paths all exist is a
@@ -144,7 +149,7 @@ def check_paths(plan, root):
                 "DynaMoE/DynaMoE/DeepSeekV41/", "DynaMoE/DynaMoETests/"]
     path_pattern = re.compile(
         r"`((?:DynaMoE/)?(?:DynaMoETests/|DynaMoE/)?"
-        r"(?:Inkling2|DeepSeekV41)[A-Za-z0-9_/]*\.swift)(?::\d+(?:-\d+)?)?`"
+        r"(?:Inkling2|DeepSeekV41)[A-Za-z0-9_/]*\.swift)[^`]*`"
     )
     checked = 0
     for number, line in enumerate(plan.split("\n"), start=1):
@@ -169,8 +174,10 @@ def check_tools(plan, root):
     # Backticks are how the prose names a script; a fenced usage block prints the
     # same path without them, and those were not checked at all. Both spellings are
     # accepted, and the pattern requires a real extension so an inline path in a
-    # URL or a directory listing cannot claim a script.
-    pattern = re.compile(r"\b(Tools/[A-Za-z0-9_.\-]+\.(?:py|sh))")
+    # URL or a directory listing cannot claim a script. The path may carry a
+    # SUBDIRECTORY: `Tools/sparkle-bin/...` and any future `Tools/<group>/x.py`
+    # were unmatched by the flat form, i.e. unchecked.
+    pattern = re.compile(r"\b(Tools/[A-Za-z0-9_./\-]+\.(?:py|sh))")
     for number, line in enumerate(plan.split("\n"), start=1):
         for name in sorted(set(pattern.findall(line))):
             checked += 1
@@ -228,14 +235,19 @@ def check_numbering(plan):
     # be terminated by a comma, a period, the closing `**`, or nothing. Requiring
     # a column-zero `**` and a trailing comma meant a duplicate written as
     # `- **Progress: slice 41,**` was invisible to the duplicate and gap scans.
+    # The scope may carry the comma `**Progress: Phase 7, slice 3**` uses, and a
+    # trailing one is stripped before it is read -- with the old pattern that
+    # spelling did not match the record at all, so a phase-local record written
+    # that way escaped BOTH the misfiling check and the phase's own 1..N check.
     record = re.compile(
-        r"^[\s>]*(?:[-*+]\s+|\d+\.\s+)?\*\*(Progress|Status): ([A-Za-z0-9 ]*?)slice "
+        r"^[\s>]*(?:[-*+]\s+|\d+\.\s+)?\*\*(Progress|Status): ([A-Za-z0-9 ,]*?)slice "
         r"(\d+)(?=\s*(?:[,.)]|\*\*|$))",
         re.M,
     )
     global_numbers, scoped = [], {}
     for match in record.finditer(plan):
-        scope, number = match.group(2).strip(), int(match.group(3))
+        scope = re.sub(r"[,\s]+$", "", match.group(2).strip())
+        number = int(match.group(3))
         if not scope:
             global_numbers.append(number)
             continue

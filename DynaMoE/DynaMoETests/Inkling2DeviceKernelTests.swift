@@ -20527,4 +20527,41 @@ final class Inkling2SequenceMirrorWidthTests: XCTestCase {
             }
         }
     }
+
+    /// A visit or history index the mirror does not own answers ZERO rather
+    /// than trapping.
+    ///
+    /// `historyWidth` already answered a fallback for the same pair, so the
+    /// input was quiet in one accessor and a crash in the next four -- and these
+    /// are reached from a decoded visit plan, where an index is a number this
+    /// process did not compute.
+    func testAnUnknownVisitOrHistoryAnswersZeroRatherThanTrapping() throws {
+        let config = try Inkling2Config.decode(
+            jsonData: Data(Inkling2ConfigTests.smallJSON.utf8)
+        )
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device")
+        }
+        let position = try Inkling2DevicePositionState(
+            device: device, config: config, visitCount: config.executedVisitCount
+        )
+        let visitCount = config.executedVisitCount
+        let historyCount = position.historyWidths.count
+        for (visit, index) in [
+            (visitCount, 0), (-1, 0), (0, historyCount), (0, -1), (Int.max, 0)
+        ] {
+            XCTAssertEqual(position.historyRows(visit: visit, index: index), 0)
+            XCTAssertEqual(position.historyBase(visit: visit, index: index), 0)
+            XCTAssertEqual(position.historyWriteRow(visit: visit, index: index), 0)
+            position.noteDevicePush(visit: visit, index: index)
+        }
+        // A pair the mirror DOES own still advances exactly as before.
+        XCTAssertEqual(position.historyRows(visit: 0, index: 0), 0)
+        position.noteDevicePush(visit: 0, index: 0)
+        XCTAssertEqual(position.historyRows(visit: 0, index: 0), 1)
+        XCTAssertEqual(
+            position.historyWriteRow(visit: 0, index: 0),
+            1 % max(1, position.historyDepth)
+        )
+    }
 }

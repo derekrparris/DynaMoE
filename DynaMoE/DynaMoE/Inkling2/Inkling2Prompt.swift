@@ -798,7 +798,7 @@ nonisolated public struct Inkling2Prompt: Sendable {
     /// byte the way `Inkling2ToolDialect.renderCall` writes it.
     public func renderedAssistantTurn(
         reasoning: String?,
-        content: String,
+        content: String?,
         calls: [(name: String, arguments: [String: String])]
     ) throws -> String {
         try render(turn: .assistant(
@@ -818,7 +818,7 @@ nonisolated public struct Inkling2Prompt: Sendable {
     /// model wrote). One renderer, so the two shapes cannot drift.
     public func renderedAssistantTurn(
         reasoning: String?,
-        content: String,
+        content: String?,
         typedCalls: [(name: String, arguments: [String: MCPJSONValue])]
     ) throws -> String {
         try render(turn: .assistant(
@@ -917,12 +917,21 @@ nonisolated public struct Inkling2Prompt: Sendable {
     /// -- a prefix that quietly stops matching.
     public func splitRenderedAssistantTurn(
         _ text: String
-    ) -> (reasoning: String?, content: String, calls: [Inkling2ToolCall])? {
+    ) -> (reasoning: String?, content: String?, calls: [Inkling2ToolCall])? {
         // An assistant turn with no blocks at all renders as the end-sampling
-        // marker alone (no model message is opened), so it has no body start to
-        // find -- and refusing a shape this renderer writes is what makes a
-        // caller's own rendering fail to round-trip into an un-reused prefix.
-        if text == markers.contentModelEndSampling { return (nil, "", []) }
+        // marker alone (no model message is opened: `render` writes a text block
+        // only for a NON-nil content), so it has no body start to find -- and
+        // refusing a shape this renderer writes is what makes a caller's own
+        // rendering fail to round-trip into an un-reused prefix.
+        //
+        // The content is NIL here, not `""`: the two are different renderings --
+        // nil is the marker alone, `""` is an empty `content_text` block -- and
+        // returning `""` for the bare marker re-rendered it as a block the model
+        // never wrote, so a turn that ended without saying anything lost its
+        // pinned prefix on the following turn. The tuple's content is optional
+        // for that one distinction, and every caller already hands it straight
+        // to `.assistant(content:)`, which takes `String?`.
+        if text == markers.contentModelEndSampling { return (nil, nil, []) }
         guard let bodyStart = assistantTurnBodyStart(in: text) else { return nil }
         var rest = text[bodyStart...]
         var reasoning: String?
@@ -982,7 +991,7 @@ nonisolated public struct Inkling2Prompt: Sendable {
         // carrying one could not be rebuilt byte for byte -- which is exactly
         // the prefix-mismatch this round trip exists to refuse.
         if content == "", reasoning != nil || !calls.isEmpty { return nil }
-        return (reasoning, content ?? "", calls)
+        return (reasoning, content, calls)
     }
 
     /// One block's body and everything after its closer.

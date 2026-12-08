@@ -131,6 +131,67 @@ final class Inkling2MarkerScanTests: XCTestCase {
         XCTAssertTrue(Inkling2ToolDialect.shouldFreeze(text, markers: markers))
     }
 
+    /// A prose mention of the invoke marker that leaves a `{` OPEN, followed by a
+    /// real call: the call still parses, freezes and runs.
+    ///
+    /// This is the review's trace. The mention is inside a REASONING block, so
+    /// the structural rule answers it -- a block that opens with a content
+    /// marker is content, whatever its body quotes -- and the malformed mention
+    /// cannot mask anything.
+    func testAReasoningMentionOfTheInvokeMarkerWithAnOpenBraceDoesNotHideALaterCall() {
+        let text = markers.model + markers.contentThinking
+            + "the dialect writes \(markers.contentInvokeToolJSON){ and then its payload"
+            + markers.endMessage
+            + rawCall(
+                name: "shell_run",
+                json: #"{"name":"shell_run","args":{"command":"ls"}}"#
+            )
+        let calls = Inkling2ToolDialect.callBlocks(in: text, markers: markers)
+        XCTAssertEqual(calls.count, 1, "an unbalanced brace in reasoning hid the real call")
+        XCTAssertEqual(calls.first?.name, "shell_run")
+        XCTAssertTrue(Inkling2ToolDialect.shouldFreeze(text, markers: markers))
+        // And the reduction settles the call rather than withholding the rest of
+        // the turn, which is what a persisted `.payloadOpen` did.
+        let parts = Inkling2Reply.split(text, markers: markers, isFinal: false)
+        XCTAssertTrue(
+            parts.content.hasPrefix(Inkling2ToolDialect.canonicalOpen),
+            "content: \(parts.content)"
+        )
+    }
+
+    /// The same trace in PLAIN prose, where no content marker says the block is
+    /// text: the payload scan has to give up at the block's own closer, because
+    /// a payload's brace always closes before its block does.
+    ///
+    /// This is the other half of the rule, and it is what the scan bound is for:
+    /// bounded by the end of the TEXT instead, the depth stayed at 1 for every
+    /// later frame, `callBlocks` returned nothing and no call froze.
+    func testAnUnbalancedBraceInPlainProseDoesNotMaskTheRestOfTheTurn() {
+        let text = markers.model
+            + "an example payload starts \(markers.contentInvokeToolJSON){ and never closes"
+            + markers.endMessage
+            + rawCall(
+                name: "shell_run",
+                json: #"{"name":"shell_run","args":{"command":"ls"}}"#
+            )
+        let calls = Inkling2ToolDialect.callBlocks(in: text, markers: markers)
+        XCTAssertEqual(calls.count, 1, "an unbalanced brace in prose masked the real call")
+        XCTAssertTrue(Inkling2ToolDialect.shouldFreeze(text, markers: markers))
+    }
+
+    /// A quoted closer INSIDE a JSON string is still data, so the scan's new
+    /// bound must not cut a call at the first marker it meets: the marker only
+    /// counts when it is outside a string.
+    func testAQuotedCloserDoesNotInterruptAPayload() {
+        let json = "{\"name\":\"file_write\",\"args\":{"
+            + "\"path\":\"a.txt\",\"content\":\"x \(markers.endMessage) y\"}}"
+        let text = rawCall(name: "file_write", json: json)
+        let calls = Inkling2ToolDialect.callBlocks(in: text, markers: markers)
+        XCTAssertEqual(calls.count, 1, "the quoted closer cut the payload")
+        XCTAssertEqual(calls.first?.arguments["content"] as? String, "x \(markers.endMessage) y")
+        XCTAssertTrue(Inkling2ToolDialect.shouldFreeze(text, markers: markers))
+    }
+
     // MARK: - The reduction: the snapshot only ever grows
 
     /// Every streaming prefix of a call whose argument carries the marker
@@ -164,6 +225,88 @@ final class Inkling2MarkerScanTests: XCTestCase {
             "the final answer does not extend the last streamed snapshot: "
                 + "\(full.content.debugDescription) after \(sent.debugDescription)"
         )
+    }
+
+    /// The same property over a corpus of the shapes that have bitten: a call
+    /// whose argument carries the closer, a call followed by prose and another
+    /// closer, a text block that quotes the marker before a real call, a
+    /// reasoning block that mentions the invoke marker with an open brace, two
+    /// calls in a row, and a payload that never closes before a real call.
+    ///
+    /// A review claimed a streaming frame could still SHRINK -- a frame emitting
+    /// the canonical call and the next re-rendering the same bytes as prose --
+    /// and could not produce an input for it. Every prefix of every shape is
+    /// enumerated here, for BOTH channels, so a shrink anywhere in this corpus
+    /// fails with the offset that caused it. The property is the contract
+    /// `safeStreamDelta` needs: a snapshot may hold a suffix back, never take
+    /// one back.
+    func testEveryStreamingPrefixOfATurnOnlyGrowsAcrossTheShapesThatHaveBitten() {
+        let call = rawCall(name: "file_write", json: payload(name: "file_write", note: note))
+        let plainCall = rawCall(
+            name: "shell_run", json: #"{"name":"shell_run","args":{"command":"ls"}}"#
+        )
+        let shapes: [(name: String, text: String)] = [
+            ("marker in the argument", call),
+            ("call then prose then a closer", call + "trailing prose" + markers.endMessage),
+            (
+                "text quoting the marker, then a call",
+                markers.model + markers.contentText + "see \(markers.contentInvokeToolJSON){"
+                    + markers.endMessage + plainCall
+            ),
+            (
+                "reasoning mentioning the marker with an open brace",
+                markers.model + markers.contentThinking
+                    + "example \(markers.contentInvokeToolJSON){"
+                    + markers.endMessage + plainCall
+            ),
+            ("two calls", plainCall + plainCall),
+            (
+                "an unclosed payload before a call",
+                markers.model + "file_write" + markers.contentInvokeToolJSON
+                    + "{\"name\":\"file_write\",\"args\":{"
+                    + markers.endMessage + plainCall
+            ),
+            (
+                "a call whose payload closes then text",
+                markers.model + "file_write" + markers.contentInvokeToolJSON
+                    + "{\"name\":\"file_write\",\"args\":{}} and more"
+                    + markers.endMessage + plainCall
+            ),
+            ("a text block after the call", plainCall + markers.model + markers.contentText
+                + "the answer" + markers.endMessage)
+        ]
+        for shape in shapes {
+            let full = Inkling2Reply.split(shape.text, markers: markers, isFinal: true)
+            var sentReasoning = ""
+            var sentContent = ""
+            for offset in 0...shape.text.count {
+                let prefix = String(shape.text.prefix(offset))
+                let parts = Inkling2Reply.split(prefix, markers: markers, isFinal: false)
+                XCTAssertTrue(
+                    parts.content.hasPrefix(sentContent),
+                    "\(shape.name) at offset \(offset): content "
+                        + "\(parts.content.debugDescription) does not extend "
+                        + "\(sentContent.debugDescription)"
+                )
+                XCTAssertTrue(
+                    parts.reasoning.hasPrefix(sentReasoning),
+                    "\(shape.name) at offset \(offset): reasoning "
+                        + "\(parts.reasoning.debugDescription) does not extend "
+                        + "\(sentReasoning.debugDescription)"
+                )
+                sentContent = parts.content
+                sentReasoning = parts.reasoning
+            }
+            XCTAssertTrue(
+                full.content.hasPrefix(sentContent),
+                "\(shape.name): the final answer does not extend the last streamed snapshot: "
+                    + "\(full.content.debugDescription) after \(sentContent.debugDescription)"
+            )
+            XCTAssertTrue(
+                full.reasoning.hasPrefix(sentReasoning),
+                "\(shape.name): the final reasoning does not extend the last streamed one"
+            )
+        }
     }
 
     /// The final render of a call that never closed its payload keeps what the

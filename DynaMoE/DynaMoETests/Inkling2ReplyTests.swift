@@ -245,6 +245,54 @@ final class Inkling2ReplyTests: XCTestCase {
     /// Text that is not this family's rendering -- a client's plain echo, a
     /// continuation from another dialect -- comes back untouched and says so, so
     /// the caller keeps its own splitter.
+    /// The vocabulary's OTHER content markers are blocks, not prose with a tag
+    /// in front: their bodies are shown, their markers are not.
+    ///
+    /// They used to fall through to the CALL branch, which rendered the marker
+    /// and the body as the model's text -- this family's control syntax on the
+    /// wire, which is the one thing this reduction exists to prevent.
+    func testTheOtherContentMarkersAreConsumedRatherThanShownRaw() {
+        let text = markers.model
+            + markers.contentToolError + "permission denied" + markers.endMessage
+            + markers.model + markers.contentInvokeToolText + "a call in text form"
+            + markers.endMessage
+            + markers.model + markers.contentXML + "<x/>" + markers.endMessage
+            + markers.model + markers.contentImage + markers.imagePlaceholder + markers.endMessage
+            + markers.model + markers.contentText + "the answer" + markers.endMessage
+            + markers.contentModelEndSampling
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertTrue(parts.recognized)
+        XCTAssertTrue(parts.content.contains("permission denied"), "content: \(parts.content)")
+        XCTAssertTrue(parts.content.contains("a call in text form"), "content: \(parts.content)")
+        XCTAssertTrue(parts.content.hasSuffix("the answer"), "content: \(parts.content)")
+        for marker in [
+            markers.contentToolError, markers.contentInvokeToolText, markers.contentXML
+        ] {
+            XCTAssertFalse(parts.content.contains(marker), "content carries \(marker)")
+        }
+        // An image block's body is the PLACEHOLDER token, not text: showing it
+        // would put an id on the wire that asks for a picture nobody attached,
+        // and a later image turn refuses a content that already carries one.
+        XCTAssertFalse(
+            parts.content.contains(markers.imagePlaceholder),
+            "content: \(parts.content)"
+        )
+        XCTAssertFalse(parts.content.contains(markers.contentImage))
+    }
+
+    /// A content marker opens a block, so it also ENDS the one before it: a text
+    /// block that never wrote its closer must not swallow the `content_tool_error`
+    /// block (and its marker) into the answer.
+    func testAContentMarkerEndsAnUnclosedBlockBeforeIt() {
+        let text = markers.model + markers.contentText + "the answer"
+            + markers.model + markers.contentToolError + "denied" + markers.endMessage
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertTrue(parts.recognized)
+        XCTAssertFalse(parts.content.contains(markers.contentToolError), "content: \(parts.content)")
+        XCTAssertTrue(parts.content.contains("the answer"))
+        XCTAssertTrue(parts.content.contains("denied"), "content: \(parts.content)")
+    }
+
     func testTextWithoutTheRoleMarkerIsLeftAlone() {
         let text = "Red, blue and yellow."
         let parts = Inkling2Reply.split(text, markers: markers)
@@ -328,8 +376,17 @@ final class Inkling2ReplyTests: XCTestCase {
         XCTAssertEqual(parts.content, "")
         let reduced = try XCTUnwrap(prompt.splitRenderedAssistantTurn(rendered))
         XCTAssertNil(reduced.reasoning)
-        XCTAssertEqual(reduced.content, "")
+        // NIL, not `""`: the marker alone is a turn that opened no text block,
+        // and `""` re-rendered as an empty `content_text` block the model never
+        // wrote -- which moved the prompt off its pinned prefix.
+        XCTAssertNil(reduced.content)
         XCTAssertTrue(reduced.calls.isEmpty)
+        XCTAssertEqual(
+            try prompt.render(turn: .assistant(
+                reasoning: reduced.reasoning, content: reduced.content, calls: reduced.calls
+            )),
+            rendered
+        )
     }
 
     /// Prose BEFORE a role marker stays unrecognized on purpose: the reduction

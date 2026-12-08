@@ -83,6 +83,11 @@ nonisolated struct Inkling2JSON {
     init(_ raw: [String: Any]) { self.raw = raw }
 
     func has(_ key: String) -> Bool { raw[key] != nil }
+
+    /// A JSON `null` is how a checkpoint spells an ABSENT optional field, so it
+    /// is not a value of the wrong kind.
+    func isNull(_ key: String) -> Bool { raw[key] is NSNull }
+
     var keys: Set<String> { Set(raw.keys) }
 
     func int(_ key: String) -> Int? {
@@ -132,6 +137,91 @@ nonisolated struct Inkling2JSON {
             if n.int64Value == 1, n.doubleValue == 1 { return true }
         }
         return nil
+    }
+
+    /// Every key this decoder reads OPTIONALLY, paired with the kind of value
+    /// it means.
+    ///
+    /// The readers above answer nil for both "the key is absent" and "the value
+    /// is the wrong kind", and every optional call site then takes `?? default`.
+    /// That erased the refusal the readers were written to give: a real
+    /// checkpoint with `route_scale: "8x"` loaded as 1.0 and every routed expert
+    /// was scaled by one, `n_layers_per_attn_res_block: 5.5` loaded as 6 and
+    /// moved the residual grouping and the visit plan, and
+    /// `local_layer_ids: [1, 2.5, 3]` loaded as `[]` and reshaped the schedule.
+    /// A per-call-site `??` cannot see the difference, so the difference is
+    /// established ONCE here and the call sites stay as they are.
+    static func refuseMalformedOptionalFields(in json: Inkling2JSON, where where_: String) throws {
+        enum Kind {
+            case int, float, bool, ints, strings, string, object
+            var expected: String {
+                switch self {
+                case .int: return "an integer"
+                case .float: return "a number"
+                case .bool: return "a boolean"
+                case .ints: return "a list of integers (or one integer)"
+                case .strings: return "a list of strings"
+                case .string: return "a string"
+                case .object: return "an object"
+                }
+            }
+        }
+        let kinds: [String: Kind] = [
+            // The loop's bounds are read from two spellings each; a malformed
+            // one would otherwise be answered by the derived default.
+            "core_start": .int, "core_end": .int, "num_passes": .int, "gate_rank": .int,
+            "is_varloop": .bool,
+            "loop_layer_index_start": .int, "loop_layer_index_end": .int,
+            "loop_num_passes": .int, "loop_gate_rank": .int,
+            // The schedule's own shape.
+            "n_layers_per_attn_res_block": .int, "layer_types": .strings,
+            "local_layer_ids": .ints, "number_of_conv_states": .int,
+            "attn_res_normalize_values": .bool,
+            // Context and vocabulary.
+            "max_position_embeddings": .int, "model_max_length": .int,
+            "unpadded_vocab_size": .int, "eos_token_id": .ints,
+            // Attention geometry.
+            "swa_num_attention_heads": .int, "swa_num_key_value_heads": .int,
+            "swa_head_dim": .int, "sliding_window_size": .int, "sliding_window": .int,
+            "q_bias": .bool, "o_bias": .bool, "use_value_norm_no_gamma": .bool,
+            "log_scaling_n_floor": .int, "log_scaling_alpha": .float,
+            "qk_l2_clip_threshold": .float, "rel_l2_clip_threshold": .float,
+            "rms_norm_eps": .float, "d_rel": .int, "rel_extent": .int,
+            "conv_kernel_size": .int, "sconv_kernel_size": .int,
+            "final_logit_softcapping": .float, "hidden_act": .string,
+            // The mixture.
+            "n_routed_experts": .int, "num_local_experts": .int,
+            "num_experts_per_tok": .int, "n_shared_experts": .int,
+            "intermediate_size": .int, "moe_intermediate_size": .int,
+            "route_scale": .float, "routed_scaling_factor": .float,
+            "mlp_gate_softcap": .float, "mlp_up_softcap": .float,
+            "scoring_func": .string, "use_gate_bias": .bool,
+            // Root-level fields.
+            "image_token_id": .int, "pad_token_id": .ints,
+            "architectures": .strings, "model_type": .string,
+            "dtype": .string, "torch_dtype": .string,
+            "vision_config": .object, "mtp_config": .object,
+            "quantization_config": .object, "loop_config": .object
+        ]
+        for (key, kind) in kinds.sorted(by: { $0.key < $1.key }) {
+            guard json.has(key), !json.isNull(key) else { continue }
+            let readable: Bool
+            switch kind {
+            case .int: readable = json.int(key) != nil
+            case .float: readable = json.float(key) != nil
+            case .bool: readable = json.bool(key) != nil
+            case .ints: readable = json.ints(key) != nil
+            case .strings: readable = json.strings(key) != nil
+            case .string: readable = json.string(key) != nil
+            case .object: readable = json.object(key) != nil
+            }
+            guard readable else {
+                throw Inkling2ConfigError.invalidField(
+                    "\(where_).\(key)",
+                    "the value is not \(kind.expected); a malformed field is refused, not replaced by a default"
+                )
+            }
+        }
     }
 
     func string(_ key: String) -> String? { raw[key] as? String }
@@ -530,10 +620,15 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
         guard identifies(object) else { throw Inkling2ConfigError.notInkling2 }
         let root = Inkling2JSON(object)
         try refuseUnknownKeys(in: root, allowing: Self.rootKeys, where: "config.json")
+        // A wrong-TYPED optional value used to be erased by the `?? default` at
+        // the call site, so the field's refusal was unreachable. Checked here,
+        // once per object, before any of those call sites runs.
+        try Inkling2JSON.refuseMalformedOptionalFields(in: root, where: "config.json")
         guard let text = root.object("text_config") else {
             throw Inkling2ConfigError.missingField("text_config")
         }
         try refuseUnknownKeys(in: text, allowing: Self.textKeys, where: "text_config")
+        try Inkling2JSON.refuseMalformedOptionalFields(in: text, where: "text_config")
 
         func requireInt(_ json: Inkling2JSON, _ key: String, where where_: String) throws -> Int {
             guard let value = json.int(key) else {
@@ -544,6 +639,7 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
 
         let loop = text.object("loop_config") ?? Inkling2JSON([:])
         try refuseUnknownKeys(in: loop, allowing: Self.loopKeys, where: "text_config.loop_config")
+        try Inkling2JSON.refuseMalformedOptionalFields(in: loop, where: "text_config.loop_config")
         // The feed-forward is SwiGLU with softcaps, so the activation is not a
         // knob here. `hidden_act` is allow-listed because a real checkpoint
         // publishes it, but an allow-listed key nothing READS is exactly what
@@ -1024,6 +1120,39 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                 throw Inkling2ConfigError.invalidField(
                     "vision_config.projection_hidden_dim",
                     "\(vision.projectionHiddenDim) is not a width; the aligner would produce all-zero output"
+                )
+            }
+        }
+        // The numbers a kernel DIVIDES by. `softcap(x, 0)` is `tanh(x / 0) * 0`:
+        // every positive logit becomes 0 and a zero logit becomes NaN, so the
+        // sampler reads a distribution that is not the model's. The two MLP
+        // softcaps are the same rule one layer down. They are checked as finite
+        // as well, because a config that spells `Infinity` is not a width either.
+        guard rmsNormEps.isFinite, rmsNormEps > 0 else {
+            throw Inkling2ConfigError.invalidField(
+                "rms_norm_eps",
+                "\(rmsNormEps) must be a positive number: rsqrt(mean + eps) is infinite for a zero row otherwise"
+            )
+        }
+        guard finalLogitSoftcapping.isFinite, finalLogitSoftcapping > 0,
+              mlpGateSoftcap.isFinite, mlpGateSoftcap > 0,
+              mlpUpSoftcap.isFinite, mlpUpSoftcap > 0 else {
+            throw Inkling2ConfigError.invalidField(
+                "final_logit_softcapping/mlp_gate_softcap/mlp_up_softcap",
+                "a softcap of \(finalLogitSoftcapping)/\(mlpGateSoftcap)/\(mlpUpSoftcap) "
+                    + "divides by zero: tanh(x / cap) * cap turns a positive value into 0 and 0 into NaN"
+            )
+        }
+        // The image token is an EMBEDDING row the prompt expansion writes, so it
+        // has to be a row the table has. The default is a hard-coded id from the
+        // published checkpoint; a different checkpoint that publishes a tower and
+        // not this id would otherwise read past the embedding on its first
+        // picture, silently (the kernels clamp the index).
+        if vision != nil {
+            guard imageTokenID >= 0, imageTokenID < vocabSize else {
+                throw Inkling2ConfigError.invalidField(
+                    "image_token_id",
+                    "\(imageTokenID) is outside the embedding table (0..<\(vocabSize))"
                 )
             }
         }

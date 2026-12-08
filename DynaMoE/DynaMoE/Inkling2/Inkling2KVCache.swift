@@ -93,6 +93,54 @@ nonisolated public enum Inkling2KVQuantization {
         return Int8(max(-127, min(127, scaled)))
     }
 
+    /// The element range each of `heads` scales covers in a row of `width`.
+    ///
+    /// ONE scale per (token, KV HEAD) is the contract both writers use, and the
+    /// spans are the part worth sharing: a row whose width is not a whole
+    /// multiple of the head count puts the remainder on the LAST head, which is
+    /// the same span the reader's `min(index / headWidth, heads - 1)` maps a
+    /// trailing element into. A width smaller than the head count leaves the
+    /// extra heads empty rather than reversing a range.
+    public static func headSpans(width: Int, heads: Int) -> [Range<Int>] {
+        let headCount = max(1, heads)
+        guard width > 0 else { return Array(repeating: 0..<0, count: headCount) }
+        let headWidth = max(1, width / headCount)
+        var spans: [Range<Int>] = []
+        spans.reserveCapacity(headCount)
+        for head in 0..<headCount {
+            let start = min(head * headWidth, width)
+            let end = head == headCount - 1 ? width : min(width, (head + 1) * headWidth)
+            spans.append(start < end ? start..<end : start..<start)
+        }
+        return spans
+    }
+
+    /// One row through the whole round trip at the width the ring stores it:
+    /// one scale per KV head, the spans `headSpans` gives.
+    ///
+    /// `stored(_:)` below answers the ONE-scale form, which is what a one-head
+    /// row carries and what the hand-computed golden has always asserted. That
+    /// was the whole rule production ran nowhere: a golden built on it could not
+    /// see a wrong head span or a wrong scale stride, which is exactly what a
+    /// reader and a writer disagreeing about looks like. This form is the one
+    /// the ring writer applies (through the same `headSpans`).
+    public static func stored(
+        _ row: [Float], heads: Int
+    ) -> (values: [Int8], scales: [UInt16]) {
+        var values = [Int8](repeating: 0, count: row.count)
+        let spans = headSpans(width: row.count, heads: heads)
+        var scales = [UInt16](repeating: 0, count: spans.count)
+        for (head, range) in spans.enumerated() where !range.isEmpty {
+            let factor = scale(row[range])
+            let inverse = 1 / factor
+            scales[head] = Float16(factor).bitPattern
+            for element in range {
+                values[element] = store(row[element], inverseScale: inverse)
+            }
+        }
+        return (values, scales)
+    }
+
     /// A stored byte and its FP16 scale, read back as the attention kernels read it.
     public static func load(_ stored: Int8, scale: UInt16) -> Float {
         Float(stored) * Float(Float16(bitPattern: scale))
@@ -1002,27 +1050,15 @@ nonisolated public final class Inkling2VisitState {
         // the scale region is addressed by (slot, head) and sized by it, so a
         // count taken from anywhere else could write past the end.
         let headCount = max(1, int8Ring?.heads ?? heads)
-        let headWidth = max(1, ringWidth / headCount)
-        for head in 0..<headCount {
-            // The LAST head absorbs any remainder when the width is not a whole
-            // multiple of `headCount`, which is the same span the reader's
-            // `min(index / headWidth, factor - 1)` maps a trailing element into.
-            // Without this the writer's ranges stop at `headCount * headWidth`
-            // and the trailing elements are never quantized, while the reader
-            // still dequantizes them against the last head's scale -- zeros
-            // against a scale, which is a silently wrong row. Published configs
-            // always divide evenly, so the two sides agreeing is what makes the
-            // day one does not still produce a row rather than a gap.
-            //
-            // `start` is clamped, not just `end`: a width SMALLER than the head
-            // count (`headWidth == 1`) would otherwise form `head..<ringWidth`
-            // with `head > ringWidth`, and `Range` traps on a reversed bound.
-            let start = min(head * headWidth, ringWidth)
-            let end = head == headCount - 1
-                ? ringWidth
-                : min(ringWidth, (head + 1) * headWidth)
-            guard start < end else { continue }
-            let range = start..<end
+        // The spans come from `headSpans`, the same rule `stored(_:heads:)`
+        // pins: the LAST head absorbs any remainder when the width is not a
+        // whole multiple of `headCount` (the reader maps a trailing element
+        // there too), and a width smaller than the head count leaves the extra
+        // heads empty rather than reversing a range.
+        for (head, range) in Inkling2KVQuantization.headSpans(
+            width: ringWidth, heads: headCount
+        ).enumerated()
+        where !range.isEmpty {
             var factor: Float = 0
             for element in range {
                 factor = max(factor, abs(element < row.count ? row[element] : 0))

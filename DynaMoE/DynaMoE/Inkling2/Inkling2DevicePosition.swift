@@ -147,10 +147,24 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
         return historyWidths[index]
     }
 
+    /// How many rows `visit`'s `index` history has received, or nil when the
+    /// pair names no history this mirror owns.
+    ///
+    /// `historyWidth` answered a FALLBACK for an unknown pair while these four
+    /// indexed the array unguarded, so the same bad input was a quiet default in
+    /// one accessor and a trap in the next. A visit/index out of range is a
+    /// caller's bug that must not be a crash on the load path: every accessor
+    /// below answers the same way `historyWidth` does.
+    private func historyCount(visit: Int, index: Int) -> Int? {
+        guard historyNext.indices.contains(visit),
+              historyNext[visit].indices.contains(index) else { return nil }
+        return historyNext[visit][index]
+    }
+
     /// The rows a convolution of this history may read: the host's
     /// `history.count`, capped at the depth.
     public func historyRows(visit: Int, index: Int) -> Int {
-        min(historyNext[visit][index], historyDepth)
+        min(historyCount(visit: visit, index: index) ?? 0, historyDepth)
     }
 
     /// The first row of the mirror's rotation. With `next` rows pushed the
@@ -161,8 +175,9 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
         // point at and nothing downstream asks for one (`historyRows` answers 0
         // there). The modulo is guarded rather than the caller, because this is
         // the one place both a zero depth and a non-zero `next` reach it.
-        guard historyDepth > 0 else { return 0 }
-        let next = historyNext[visit][index]
+        guard historyDepth > 0, let next = historyCount(visit: visit, index: index) else {
+            return 0
+        }
         guard next >= historyDepth else { return 0 }
         return (next - historyDepth) % historyDepth
     }
@@ -170,11 +185,16 @@ nonisolated public final class Inkling2DeviceSequenceMirrors {
     /// The row a push writes: the oldest one, overwritten in place, exactly as
     /// the host's `removeFirst` drops it.
     public func historyWriteRow(visit: Int, index: Int) -> Int {
-        guard historyDepth > 0 else { return 0 }
-        return historyNext[visit][index] % historyDepth
+        guard historyDepth > 0, let next = historyCount(visit: visit, index: index) else {
+            return 0
+        }
+        return next % historyDepth
     }
 
-    public func noteDevicePush(visit: Int, index: Int) { historyNext[visit][index] += 1 }
+    public func noteDevicePush(visit: Int, index: Int) {
+        guard let next = historyCount(visit: visit, index: index) else { return }
+        historyNext[visit][index] = next + 1
+    }
 
     public func isMirrored(visit: Int) -> Bool { mirrored[visit] }
 

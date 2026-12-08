@@ -579,7 +579,12 @@ public enum ChatPromptFormatter {
                     }
                     let text = turn.text
                     let reasoning: String?
-                    let content: String
+                    // Optional because a turn that wrote NO text block (the
+                    // model ended without saying anything) renders as the
+                    // end-sampling marker alone, and re-rendering it with `""`
+                    // would put an empty `content_text` block in the prompt that
+                    // the pinned sequence does not hold.
+                    let content: String?
                     var calls: [Inkling2ToolCall] = []
                     if let parts = Inkling2Prompt().splitRenderedAssistantTurn(text) {
                         // Already a rendering of this family's assistant turn: the

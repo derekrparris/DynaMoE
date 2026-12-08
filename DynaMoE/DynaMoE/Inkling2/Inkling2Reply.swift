@@ -161,8 +161,18 @@ nonisolated public enum Inkling2Reply {
             }
             let isThinking = rest.hasPrefix(markers.contentThinking)
             let isText = rest.hasPrefix(markers.contentText)
-            if isThinking || isText {
-                let marker = isThinking ? markers.contentThinking : markers.contentText
+            // The vocabulary's OTHER content markers. They are blocks like any
+            // other, so their bodies are the model's own content; consuming the
+            // marker is what keeps this family's control syntax off the wire,
+            // which is this reduction's whole contract. The four used to fall
+            // through to the call branch, which rendered them as prose WITH
+            // their marker in front.
+            let otherContent = Inkling2MarkerScan.contentOpeners(markers)
+                .first { $0 != markers.contentThinking && $0 != markers.contentText
+                    && rest.hasPrefix($0) }
+            if isThinking || isText || otherContent != nil {
+                let marker = isThinking ? markers.contentThinking
+                    : (isText ? markers.contentText : (otherContent ?? ""))
                 let bodyStart = text.index(cursor, offsetBy: marker.count)
                 // Where this block really ends: its own closer, or -- when the
                 // model never wrote one -- the next structural marker, which
@@ -175,7 +185,13 @@ nonisolated public enum Inkling2Reply {
                     in: text, from: bodyStart, markers: markers
                 ) {
                     let body = String(text[bodyStart..<boundary.range.lowerBound])
-                    if isThinking { reasoning += body } else { content += body }
+                    // An image block's body is the image PLACEHOLDER token, not
+                    // text: it is the id the engine expands into a span, so
+                    // showing it would put a token on the wire that asks for a
+                    // picture nobody attached, and a later image turn then
+                    // refuses a content that already carries one.
+                    if isThinking { reasoning += body }
+                    else if marker != markers.contentImage { content += body }
                     // A closer is consumed; another opener is left for the loop
                     // top, which knows what it means.
                     cursor = boundary.isCloser
@@ -188,7 +204,8 @@ nonisolated public enum Inkling2Reply {
                         trailingMarkerPrefixLength(body, marker: $0)
                     }.max() ?? 0
                     let settled = String(body.dropLast(held))
-                    if isThinking { reasoning += settled } else { content += settled }
+                    if isThinking { reasoning += settled }
+                    else if marker != markers.contentImage { content += settled }
                     break
                 }
                 continue

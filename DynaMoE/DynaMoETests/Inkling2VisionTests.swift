@@ -1282,3 +1282,85 @@ extension Inkling2VisionTests {
         )
     }
 }
+
+// MARK: - The three ways a picture is refused
+
+/// `Inkling2ImagePixels.decode` has three refusals and none of them had a
+/// witness: every case that touched the decoder fed it a picture that decoded.
+/// The DeepSeek sibling's equivalents ARE asserted, which is what made the gap
+/// visible -- a decoder whose only tested input is a valid one cannot tell a
+/// refusal from a silent resize, and the resize is the one that matters here
+/// because this family's processor never scales a source.
+///
+/// Pure logic, no checkpoint, no server: the oversized PNG is built in memory
+/// (a 4,097-pixel wide strip is a few kilobytes), so this runs on a clean
+/// checkout.
+final class Inkling2ImageDecodeRefusalTests: XCTestCase {
+
+    /// Bytes ImageIO cannot make a source out of.
+    func testGarbageBytesAreRefusedAsUndecodable() {
+        let data = Data("this is not a picture".utf8)
+        XCTAssertThrowsError(try Inkling2ImagePixels.decode(data)) { error in
+            XCTAssertEqual(error as? Inkling2ImagePixelsError, .undecodable)
+        }
+        // And an empty input is the same refusal rather than a zero-size RGB.
+        XCTAssertThrowsError(try Inkling2ImagePixels.decode(Data())) { error in
+            XCTAssertEqual(error as? Inkling2ImagePixelsError, .undecodable)
+        }
+    }
+
+    /// A source over the SIDE limit is refused BEFORE it is decoded, and the
+    /// error names the side rather than an area (the earlier message told an
+    /// operator a 5,000x100 refusal was 500,000 pixels against a 16M limit).
+    ///
+    /// The regression this pins: asking ImageIO for a `maximumSourceSide`
+    /// thumbnail made it DOWNSCALE an oversized source and hand back a legal
+    /// picture, so the limit never fired and the prompt paid for a picture that
+    /// was not the one attached.
+    func testAnOversizedSourceIsRefusedOnItsSide() throws {
+        let side = Inkling2ImagePixels.maximumSourceSide + 1
+        let png = try inklingTestPNG(width: side, height: 1)
+        XCTAssertThrowsError(try Inkling2ImagePixels.decode(png)) { error in
+            XCTAssertEqual(
+                error as? Inkling2ImagePixelsError,
+                .tooLarge(side: side, limit: Inkling2ImagePixels.maximumSourceSide)
+            )
+        }
+    }
+
+    /// The same limit on the already-decoded path, which is what a caller that
+    /// hands a `CGImage` meets.
+    func testAnOversizedDecodedImageIsRefusedOnItsSide() throws {
+        let side = Inkling2ImagePixels.maximumSourceSide + 1
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try XCTUnwrap(
+            CGContext(
+                data: nil, width: side, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+        )
+        let image = try XCTUnwrap(context.makeImage())
+        XCTAssertThrowsError(try Inkling2ImagePixels.decode(image)) { error in
+            XCTAssertEqual(
+                error as? Inkling2ImagePixelsError,
+                .tooLarge(side: side, limit: Inkling2ImagePixels.maximumSourceSide)
+            )
+        }
+    }
+
+    /// The fallback path cannot apply EXIF orientation, so only an upright
+    /// source may take it. A picture ImageIO refuses to thumbnail cannot be
+    /// manufactured on demand, which is why the rule is a function: the refusal
+    /// is what has to be witnessed, not the thumbnail failure.
+    func testTheOrientationFallbackAcceptsOnlyAnUprightSource() {
+        XCTAssertTrue(Inkling2ImagePixels.fallbackAcceptsOrientation(nil))
+        XCTAssertTrue(Inkling2ImagePixels.fallbackAcceptsOrientation(1))
+        // The eight EXIF orientations: only 1 is "as stored".
+        for orientation in [2, 3, 4, 5, 6, 7, 8] {
+            XCTAssertFalse(
+                Inkling2ImagePixels.fallbackAcceptsOrientation(orientation),
+                "orientation \(orientation) would reach the tower on its side"
+            )
+        }
+    }
+}

@@ -73,6 +73,7 @@ digest is not, and holds the key table above to the payload the producer writes.
 """
 import argparse
 import json
+import math
 import os
 import re
 import struct
@@ -156,6 +157,52 @@ PAYLOAD_KEYS = {
 FNV_OFFSET_BASIS = 0xCBF29CE484222325
 FNV_PRIME = 0x100000001B3
 FNV_MASK = 0xFFFFFFFFFFFFFFFF
+
+
+def _non_finite(row):
+    """The entries of a numeric row that are not finite numbers.
+
+    A NaN passes every other check here (it IS a float, and every comparison
+    with it is False), and then `json.dump` writes the literal `NaN`, which is
+    not JSON: Swift's reader fails to parse the dump, its `try?` turns that into
+    a SKIP, and `Inkling2VisionTests` then reports nothing under a dump name
+    that says the comparison ran. So the producer refuses instead -- a missing
+    dump is a visible skip, a malformed one is a silent one.
+    """
+    return [
+        value for value in row
+        if not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+    ]
+
+
+def payload_problems(payload):
+    """Every reason this payload must not be written, in one pass.
+
+    The sibling producers (`inkling2_goldens.py`, `inkling2_synthetic_golden.py`,
+    `inkling2_logits_ref.py`) all validate before/while writing; this one did
+    not, which is how a non-finite reference value became a skipped gate.
+    """
+    problems = []
+    if not math.isfinite(payload["pixelChecksum"]):
+        problems.append("pixelChecksum is not finite")
+    for name in ("pixelSamples", "embeddings", "preLayernorm", "poolerOutput"):
+        bad = [index for index, row in enumerate(payload[name]) if _non_finite(row)]
+        if bad:
+            problems.append(f"{name} rows {bad[:4]} carry a non-finite value")
+    for index, layer in enumerate(payload["layers"]):
+        bad = [row for row, values in enumerate(layer) if _non_finite(values)]
+        if bad:
+            problems.append(f"layer {index} rows {bad[:4]} carry a non-finite value")
+    interpolation = payload["interpolation"]
+    for row, values in enumerate(interpolation["indices"]):
+        if _non_finite(values):
+            problems.append(f"interpolation indices row {row} carries a non-finite value")
+    for row, values in enumerate(interpolation["weights"]):
+        if _non_finite(values):
+            problems.append(f"interpolation weights row {row} carries a non-finite value")
+    return problems
 
 
 def pixel(cell: int, row: int, column: int, channel: int) -> float:
@@ -351,6 +398,12 @@ def main(argv=None):
         f"the payload's keys differ from this file's table by "
         f"{sorted(set(payload) ^ PAYLOAD_KEYS)}"
     )
+    problems = payload_problems(payload)
+    if problems:
+        print("refusing to write %s: the dump is not readable JSON" % output, file=sys.stderr)
+        for problem in problems:
+            print("  " + problem, file=sys.stderr)
+        return 1
     json.dump(payload, open(output, "w"))
     print("wrote", output)
     print(f"  cells {CELL_ROWS}x{CELL_COLS} -> patch grid {patch_grid[0]}x{patch_grid[1]} "
@@ -449,6 +502,40 @@ def selftest():
     # different ORDER does not.
     assert pixel_digest([1.0, 2.0]) == pixel_digest([1.0, 2.0])
     assert pixel_digest([1.0, 2.0]) != pixel_digest([2.0, 1.0])
+
+    # A non-finite value must be REFUSED, not written: `json.dump` spells NaN as
+    # the bare literal `NaN`, which is not JSON, and the Swift gate's `try?`
+    # answers a skip under the canonical dump name. The check has to see a NaN,
+    # a wrong-typed element and a finite row it must leave alone.
+    finite_payload = {
+        "pixelChecksum": 1.0,
+        "pixelSamples": [[0.0, -1.0]],
+        "embeddings": [[0.0]],
+        "preLayernorm": [[0.0]],
+        "poolerOutput": [[0.0]],
+        "layers": [[[0.0]]],
+        "interpolation": {"indices": [[0, 1]], "weights": [[0.25, 0.75]]},
+    }
+    assert payload_problems(finite_payload) == [], payload_problems(finite_payload)
+    for broken, needle in (
+        (("pixelChecksum", float("nan")), "pixelChecksum"),
+        (("pixelSamples", [[0.0, float("nan")]]), "pixelSamples"),
+        (("embeddings", [[0.0], [float("inf")]]), "embeddings"),
+        (("preLayernorm", [["zero"]]), "preLayernorm"),
+        (("layers", [[[0.0], [float("-inf")]]]), "layer 0"),
+        (("poolerOutput", [[True]]), "poolerOutput"),
+    ):
+        candidate = {key: (value if not isinstance(value, list) else list(value))
+                     for key, value in finite_payload.items()}
+        if isinstance(broken[1], list):
+            candidate[broken[0]] = broken[1]
+        else:
+            candidate[broken[0]] = broken[1]
+        found = payload_problems(candidate)
+        assert any(needle in problem for problem in found), (needle, found)
+    candidate = dict(finite_payload)
+    candidate["interpolation"] = {"indices": [[0, 1]], "weights": [[float("nan")]]}
+    assert payload_problems(candidate), "a non-finite interpolation weight was not refused"
 
     # The doc's table against the payload's keys, both directions: every key the
     # prose promises is written, and every written key is described.

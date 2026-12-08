@@ -249,6 +249,16 @@ nonisolated public enum Inkling2Conformance {
     /// parameter-group labels. The two layouts are told apart by what only one
     /// of them has (a U8 value bank with E4M3 scales is NVFP4; the reverse is
     /// MXFP8), and the input strides are checked against that.
+    ///
+    /// The committed witness is the PUBLISHED CHECKPOINT's own declaration,
+    /// not only the synthetic fixture this line used to rest on: the
+    /// checkpoint's `hf_quant_config.json` names layers 0...19 `nvfp4` and
+    /// 20...23 `mxfp8`, its shard headers carry the dtypes and the packed
+    /// widths, and `Tools/inkling2_expert_layouts.py` prints the table
+    /// `testThePublishedCheckpointsExpertLayoutsAreTheOnesItDeclares` carries.
+    /// The two halves are uniform, which is why the table is two runs rather
+    /// than twenty-four rows; the case still loops every layer so a checkpoint
+    /// with a mixed half would be refused rather than measured by the first.
     public static let expertLayout: Gate = .verifiedAgainstReference
 
     /// Every gate in the ledger, so the summary cannot miss one.
