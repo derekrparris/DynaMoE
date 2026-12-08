@@ -15788,7 +15788,12 @@ kernel void inkling_route_plan_f32(
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= topK) { return; }
-    InklingRouteEntry entry = table[indices[gid]];
+    // `indices` comes from the router's top-k, which already folds a failed
+    // round to expert 0; guard it again here because this kernel DEREFERENCES
+    // it, and one stray sentinel would read an entry past the table.
+    uint index = indices[gid];
+    if (index == 0xFFFFFFFFu) { index = 0u; }
+    InklingRouteEntry entry = table[index];
     entry.weight = weights[gid];
     plan[gid] = entry;
 }
@@ -16984,7 +16989,12 @@ kernel void inkling_router_topk_f32(
     threadgroup uint32_t* warpIds =
         (threadgroup uint32_t*)(shared + 32 + rankStride + 32 + 16);
     for (uint e = tid; e < numExperts; e += tgSize) {
-        rank[e] = rowScores[e] + rowBias[e];
+        float steered = rowScores[e] + rowBias[e];
+        // A non-finite rank makes `simd_max` undefined and `rank[e] > bestRank`
+        // false on every lane, so a round could leave the sentinel as its winner
+        // and the caller would read an out-of-range bank. Folded to -infinity --
+        // which no real score can be -- the way the mixture's top-k folds it.
+        rank[e] = isfinite(steered) ? steered : -INFINITY;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -17024,7 +17034,14 @@ kernel void inkling_router_topk_f32(
                 uint id = warpIds[w];
                 if (r > best || (r == best && id < bestId)) { best = r; bestId = id; }
             }
-            chosen[i] = bestId;
+            // Every remaining expert in this round was unusable (all -infinity
+            // or NaN), so `simd_min` could only return the sentinel. It must
+            // never reach the caller AS an expert id: expert 0 is in range and
+            // deterministic, and `rowScores[indices[i]]` reads it below, so the
+            // sentinel would be an out-of-bounds read (and `inkling_route_plan`
+            // an out-of-range table lookup). This is the clamp the mixture's
+            // top-k kernel applies for the same reason.
+            chosen[i] = bestId == 0xFFFFFFFFu ? 0u : bestId;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

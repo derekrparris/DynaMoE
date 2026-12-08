@@ -494,12 +494,20 @@ internal enum CompletionLaunchError: Error, LocalizedError, Sendable {
     /// outright, or with the requested max_tokens headroom). Message carries
     /// the token counts and budget numbers the caller can act on.
     case promptTooLong(String)
+    /// The request's own shape is unserviceable for a reason other than length
+    /// -- an attached picture against a checkpoint with no vision tower, pixels
+    /// that do not fill their declared size, a prompt whose image markers and
+    /// attachments disagree. A 400, not a 503: no retry changes the answer, and
+    /// the caller can fix it by changing what it sent.
+    case invalidRequest(String)
 
     /// Chat-shaped launch failures the remote caller can fix (bad request),
     /// as opposed to server-side conditions (model not loaded, engine busy).
     var isClientError: Bool {
-        if case .promptTooLong = self { return true }
-        return false
+        switch self {
+        case .promptTooLong, .invalidRequest: return true
+        case .engineNotReady: return false
+        }
     }
 
     var errorDescription: String? {
@@ -507,6 +515,8 @@ internal enum CompletionLaunchError: Error, LocalizedError, Sendable {
         case let .engineNotReady(message):
             return message
         case let .promptTooLong(message):
+            return message
+        case let .invalidRequest(message):
             return message
         }
     }

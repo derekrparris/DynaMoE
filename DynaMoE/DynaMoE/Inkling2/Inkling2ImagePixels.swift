@@ -26,6 +26,10 @@ import ImageIO
 nonisolated public enum Inkling2ImagePixelsError: LocalizedError, Equatable {
     case undecodable
     case tooLarge(side: Int, limit: Int)
+    /// The picture only decodes through a path that cannot apply its EXIF
+    /// orientation, so it would reach the tower on its side. Refused rather than
+    /// silently transposed.
+    case orientationUnsupported
 
     public var errorDescription: String? {
         switch self {
@@ -33,6 +37,8 @@ nonisolated public enum Inkling2ImagePixelsError: LocalizedError, Equatable {
             return "That image could not be decoded."
         case .tooLarge(let side, let limit):
             return "That image is \(side) pixels on its longest side; the limit is \(limit)."
+        case .orientationUnsupported:
+            return "That image carries an orientation this decoder cannot apply without resizing it; re-save it upright."
         }
     }
 }
@@ -57,7 +63,16 @@ nonisolated public struct Inkling2ImageGrid: Sendable, Equatable {
 
     public var isValid: Bool { cellRows > 0 && cellColumns > 0 }
     /// Language-token positions the picture costs, one per cell.
-    public var languagePositions: Int { cellRows * cellColumns }
+    ///
+    /// Saturating rather than trapping: the source decoder bounds a picture to
+    /// `maximumSourceSide`, so a real grid never overflows, but this is a public
+    /// computed property and a crafted pair must not crash the process. A
+    /// saturating value still reads as "too many positions" to every budget
+    /// below, which refuses the turn rather than admitting it.
+    public var languagePositions: Int {
+        let (value, overflow) = cellRows.multipliedReportingOverflow(by: cellColumns)
+        return overflow ? Int.max : value
+    }
 }
 
 nonisolated public enum Inkling2ImagePixels {
@@ -144,9 +159,22 @@ nonisolated public enum Inkling2ImagePixels {
         if sourceWidth != nil, sourceHeight != nil {
             options[kCGImageSourceThumbnailMaxPixelSize] = maximumSourceSide
         }
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-            ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            throw Inkling2ImagePixelsError.undecodable
+        let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        let image: CGImage
+        if let thumbnail {
+            image = thumbnail
+        } else {
+            // The plain-image fallback does NOT apply EXIF orientation, so a
+            // rotated source would decode transposed and the tower would see a
+            // picture on its side. Rather than do that silently, accept the
+            // fallback only for an upright source (orientation 1 or absent,
+            // where there is nothing to apply) and refuse anything else.
+            let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            guard orientation == 1,
+                  let plain = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                throw Inkling2ImagePixelsError.orientationUnsupported
+            }
+            image = plain
         }
         guard max(image.width, image.height) <= maximumSourceSide else {
             throw Inkling2ImagePixelsError.tooLarge(

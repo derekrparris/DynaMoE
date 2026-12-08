@@ -210,11 +210,28 @@ nonisolated public enum Inkling2Reply {
                 markers.beginOfText
             ]
             var boundary: Range<String.Index>?
-            for opener in openers {
-                guard let found = text.range(of: opener, range: cursor..<text.endIndex)
-                else { continue }
-                if boundary == nil || found.lowerBound < boundary!.lowerBound {
-                    boundary = found
+            // When the block carries the invoke marker, its body is a JSON
+            // payload and the block ends where that OBJECT ends -- not at the
+            // first structural marker after it. A marker inside a JSON string
+            // value (`{"path":"<|end_message|>"}`) is DATA, and a scan that
+            // treated it as framing cut the call in half and showed the rest of
+            // the payload as prose. Parsing the object's end keeps an interior
+            // marker where it belongs; the object must then close with only
+            // whitespace before the closer, so a payload still arriving (or one
+            // that is not this block's) falls through to the marker scan.
+            if let invoke = text.range(of: markers.contentInvokeToolJSON, range: cursor..<text.endIndex),
+               let objectEnd = jsonObjectEnd(in: text, from: invoke.upperBound),
+               let closer = text.range(of: markers.endMessage, range: objectEnd..<text.endIndex),
+               text[objectEnd..<closer.lowerBound].allSatisfy({ $0.isWhitespace }) {
+                boundary = closer
+            }
+            if boundary == nil {
+                for opener in openers {
+                    guard let found = text.range(of: opener, range: cursor..<text.endIndex)
+                    else { continue }
+                    if boundary == nil || found.lowerBound < boundary!.lowerBound {
+                        boundary = found
+                    }
                 }
             }
             guard let boundary else { break }
@@ -247,6 +264,41 @@ nonisolated public enum Inkling2Reply {
             recognized: true,
             isThinking: !reasoning.isEmpty && content.isEmpty
         )
+    }
+
+    /// The index just past the JSON object that starts at `start`, or nil while
+    /// it is still arriving (or if `start` does not lead to an object).
+    ///
+    /// String literals and escapes are tracked, so a `}` or a control marker
+    /// inside a quoted value cannot end the object early. This is what lets a
+    /// call block's end be located by PARSING its payload rather than by scanning
+    /// for the next marker: a marker inside a JSON string is data, not framing.
+    private static func jsonObjectEnd(in text: String, from start: String.Index) -> String.Index? {
+        var index = start
+        while index < text.endIndex, text[index].isWhitespace {
+            index = text.index(after: index)
+        }
+        guard index < text.endIndex, text[index] == "{" else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        while index < text.endIndex {
+            let character = text[index]
+            if inString {
+                if escaped { escaped = false }
+                else if character == "\\" { escaped = true }
+                else if character == "\"" { inString = false }
+            } else if character == "\"" {
+                inString = true
+            } else if character == "{" {
+                depth += 1
+            } else if character == "}" {
+                depth -= 1
+                if depth == 0 { return text.index(after: index) }
+            }
+            index = text.index(after: index)
+        }
+        return nil
     }
 
     /// The text with every tool-call block removed, in both the canonical form

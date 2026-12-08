@@ -15,10 +15,20 @@ weights would test neither reader.
 
     /tmp/inkling_venv/bin/python Tools/inkling2_synthetic.py <output-dir>
 """
-import json, os, struct, sys
+import argparse, json, os, struct, sys
 import numpy as np
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/inkling2_synth"
+# Parse the output directory rather than reading `sys.argv[1]` raw: a flag
+# (`-h`, a mistyped option) would otherwise be taken as a directory name and the
+# fixture would be written to a path like `./--help`.
+_parser = argparse.ArgumentParser(
+    description="Write a small, structurally complete Inkling 2 Mini checkpoint."
+)
+_parser.add_argument(
+    "output", nargs="?", default="/tmp/inkling2_synth",
+    help="directory to write the fixture into (default: /tmp/inkling2_synth)",
+)
+OUT = _parser.parse_args().output
 
 # Geometry: 12 layers, a 6-layer core looped three times (24 visits), one full
 # layer per six, two experts of top-1, and widths that keep every scale stride

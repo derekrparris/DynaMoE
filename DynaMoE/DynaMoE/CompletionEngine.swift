@@ -812,13 +812,13 @@ public final class CompletionEngine: @unchecked Sendable {
             // model never saw.
             if !request.images.isEmpty {
                 guard inklingConfig.vision != nil else {
-                    throw CompletionLaunchError.engineNotReady(
+                    throw CompletionLaunchError.invalidRequest(
                         "⚠️ Inkling 2 Mini's checkpoint publishes no vision_config, so an attached "
                             + "image cannot be seen."
                     )
                 }
                 for (index, image) in request.images.enumerated() where !image.isWellFormed {
-                    throw CompletionLaunchError.engineNotReady(
+                    throw CompletionLaunchError.invalidRequest(
                         "⚠️ Image \(index + 1) is \(image.width)x\(image.height) but carries "
                             + "\(image.rgb.count) bytes, so its pixels cannot be bound."
                     )
@@ -928,7 +928,7 @@ public final class CompletionEngine: @unchecked Sendable {
                 let marker = UInt32(clamping: inklingConfig.imageTokenID)
                 let placeholders = request.promptTokenIds.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
                 guard placeholders == request.images.count else {
-                    throw CompletionLaunchError.engineNotReady(
+                    throw CompletionLaunchError.invalidRequest(
                         "⚠️ Inkling 2's prompt has \(placeholders) image placeholder(s) but "
                             + "\(request.images.count) image(s) were attached, so the pictures "
                             + "have no place to go."
@@ -1251,7 +1251,7 @@ public final class CompletionEngine: @unchecked Sendable {
                 inklingTurnSpans = []
             } else {
                 guard let spec = inklingConfig.vision else {
-                    throw CompletionLaunchError.engineNotReady(
+                    throw CompletionLaunchError.invalidRequest(
                         "⚠️ Inkling 2 Mini's checkpoint publishes no vision_config, so an attached "
                             + "image cannot be seen."
                     )
@@ -1299,7 +1299,7 @@ public final class CompletionEngine: @unchecked Sendable {
                 }
                 if !carriedImageSpans.isEmpty, !request.images.isEmpty,
                    carriedImageSpans.count != request.images.count {
-                    throw CompletionLaunchError.engineNotReady(
+                    throw CompletionLaunchError.invalidRequest(
                         "⚠️ This continuation carries \(carriedImageSpans.count) image span(s) but "
                             + "\(request.images.count) image(s) were attached."
                     )
@@ -1309,7 +1309,7 @@ public final class CompletionEngine: @unchecked Sendable {
                     where index < request.images.count
                         && !span.sha256.isEmpty && !request.images[index].sha256.isEmpty
                         && span.sha256 != request.images[index].sha256 {
-                        throw CompletionLaunchError.engineNotReady(
+                        throw CompletionLaunchError.invalidRequest(
                             "⚠️ Image \(index + 1) of this continuation is not the picture its "
                                 + "prompt was built with, so its rows cannot be reused."
                         )
@@ -2114,7 +2114,7 @@ public final class CompletionEngine: @unchecked Sendable {
                     // rows go, and the same picture has to be the one that went there.
                     if !turnImages.isEmpty {
                         guard turnImages.count == carriedSpans.count else {
-                            throw CompletionLaunchError.engineNotReady(
+                            throw CompletionLaunchError.invalidRequest(
                                 "⚠️ This continuation carries \(carriedSpans.count) image span(s) "
                                     + "but \(turnImages.count) image(s) were attached."
                             )
@@ -2122,7 +2122,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         for (index, span) in carriedSpans.enumerated()
                         where !span.sha256.isEmpty && !turnImages[index].sha256.isEmpty
                             && span.sha256 != turnImages[index].sha256 {
-                            throw CompletionLaunchError.engineNotReady(
+                            throw CompletionLaunchError.invalidRequest(
                                 "⚠️ Image \(index + 1) of this continuation is not the picture its "
                                     + "prompt was built with, so its rows cannot be reused."
                             )

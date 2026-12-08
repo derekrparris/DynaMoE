@@ -42,22 +42,37 @@ nonisolated public enum Inkling2ToolDialect {
 
     /// The tool-format block appended to the system prompt for this family.
     ///
-    /// The template's own spelling is taught, built from the marker constants
-    /// rather than typed: a rendered view strips tag-like text, so a literal
-    /// copied from one is how a dialect ends up teaching a tag the tokenizer
-    /// does not have.
+    /// NOTHING here is a control marker. This block lands inside the system
+    /// message's content block (`<|message_system|><|content_text|>…<|end_message|>`),
+    /// and this vocabulary's markers are ADDED TOKENS: one written inside a
+    /// content block CLOSES it. A worked example in the family's own markers
+    /// therefore ended the system content at its first token, turned the example
+    /// into a real assistant call to `example_function_name`, and left the rules
+    /// that followed as loose text with a stray closer -- a prompt shape the
+    /// checkpoint's own `chat_template.jinja` never produces. The model is
+    /// fine-tuned on that template and already writes the model-role marker, the
+    /// tool's name, the invoke marker, the JSON and the end-message marker when
+    /// it decides to call, so this teaches the SHAPE in words plus the JSON
+    /// payload (ordinary text) instead of a block the tokenizer would misread.
+    ///
+    /// `markers` is kept in the signature so a future plain-text spelling has a
+    /// seam and every call site reads the same; nothing is printed from it.
     public static func instructions(markers: Inkling2PromptMarkers = .familyDefault) -> String {
-        let model = markers.model
-        let invoke = markers.contentInvokeToolJSON
-        let end = markers.endMessage
+        _ = markers
         return """
         # Tool Call Format
 
-        You can call tools. When you do, write ONLY the call block: one model message per call,
-        whose text is the tool's name, then the invoke marker and a JSON object holding the
-        tool's name and its arguments.
+        You can call tools. A call is ONE model message: begin it with this model's
+        model-role marker, then write the tool's exact name, then the invoke-tool-JSON
+        content marker, then a JSON object holding the tool's name and its arguments,
+        then the end-message marker. The JSON object has exactly two keys:
 
-        \(model)example_function_name\(invoke){"name":"example_function_name","args":{"example_parameter_1":"value_1"}}\(end)
+          "name" - the tool's name, an exact match to one of the available tools
+          "args" - an object holding the tool's arguments, keyed by their JSON names
+
+        For example, to call `example_function_name` with one argument, the JSON is:
+
+          {"name":"example_function_name","args":{"example_parameter_1":"value_1"}}
 
         Reminder:
         - The name MUST be an exact match to one of the available tools
@@ -74,37 +89,38 @@ nonisolated public enum Inkling2ToolDialect {
     ///
     /// Every other family's version names ChatML's own tags (`<tool_call>`,
     /// `<function=name>`, `<parameter=…>`). Those are not this vocabulary's
-    /// tokens, so that nudge was teaching a dialect the model cannot emit --
-    /// while the same turn also framed itself in `<|im_start|>`. Both spellings
-    /// come from the markers here.
+    /// tokens, so that nudge was teaching a dialect the model cannot emit. Like
+    /// `instructions()`, this sentence lands inside a content block (the harness
+    /// frames it as a system message), so the framing is named in WORDS rather
+    /// than printed as live markers, which would close the frame.
     public static func truncatedCallInstruction(
         markers: Inkling2PromptMarkers = .familyDefault
     ) -> String {
-        let model = markers.model
-        let invoke = markers.contentInvokeToolJSON
-        let end = markers.endMessage
+        _ = markers
         return "Your previous tool call was cut off before it could be parsed. Re-emit the "
             + "ENTIRE call now, complete and correctly formatted: one model message carrying "
-            + "the tool's exact name, then \(invoke) and a JSON object holding `name` and "
-            + "`args`, then \(end). Do not echo the schema template itself."
+            + "the tool's exact name, then the invoke-tool-JSON content marker and a JSON "
+            + "object holding `name` and `args`, then the end-message marker. Do not echo "
+            + "the schema template itself."
     }
 
-    /// The sentence the recovered-action nudge carries for this family: one
-    /// complete call block in its own shape, spelled with the markers so the
-    /// example is a call the tokenizer can actually produce.
+    /// The sentence the recovered-action nudge carries for this family.
+    ///
+    /// Same rule as `instructions()` and `truncatedCallInstruction`: this lands
+    /// inside a system content block, so it names the call's framing in words
+    /// and shows only the JSON payload. A worked example carrying the live
+    /// `model` / `end_message` markers would close the frame and forge the very
+    /// call it is asking for. The JSON is written NAME-FIRST by hand, because
+    /// `compact` sorts an object's keys and the example must match the shape the
+    /// parser reads.
     public static func actionContinuationInstruction(
         markers: Inkling2PromptMarkers = .familyDefault
     ) -> String {
-        // Written NAME-FIRST by hand, not re-encoded: `compact` sorts an
-        // object's keys, so building `["name":…, "args":…]` as a dictionary
-        // rendered `{"args":…,"name":…}` while `instructions()` and the turn
-        // renderer write `{"name":…,"args":…}`. An example the model copies is
-        // worth nothing if it is not the shape the parser is reading.
-        let example = markers.model + "file_read" + markers.contentInvokeToolJSON
-            + "{\"name\":\"file_read\",\"args\":{\"path\":\"/Users/example.txt\"}}"
-            + markers.endMessage
-        return "If you intended to take an action, execute it now by emitting one complete "
-            + "call block like \(example). Do not echo the schema template itself. Otherwise, "
+        _ = markers
+        return "If you intended to take an action, execute it now: emit one complete call "
+            + "block -- the tool's exact name, then the invoke-tool-JSON content marker, "
+            + "then a JSON object like {\"name\":\"file_read\",\"args\":{\"path\":\"/Users/example.txt\"}}, "
+            + "then the end-message marker. Do not echo the schema template itself. Otherwise, "
             + "just reply to the user and end your turn."
     }
 
@@ -220,8 +236,18 @@ nonisolated public enum Inkling2ToolDialect {
         // template renderer's quoting stays byte-identical to `json.dumps`.
         let json = (argumentsJSON ?? Inkling2TemplateJSON.compact(.object(fields)))
             .replacingOccurrences(of: "</", with: "<\\/")
-        return canonicalOpen + canonicalFunctionOpen + name + ">" + json + canonicalFunctionClose
-            + canonicalClose
+        // The name sits between `<function=` and `>`, where the shared parser's
+        // `[^>]*` stops at the first `>`. A `>` or `<` in a tool name would close
+        // the tag early (or open one where a name belongs), so both are
+        // neutralized -- the same concern the payload's `</` escape answers. A
+        // real tool name never carries either character, so this cannot rename a
+        // call the executor could have run; it only stops a name from rewriting
+        // the block's framing.
+        let safeName = name
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+        return canonicalOpen + canonicalFunctionOpen + safeName + ">" + json
+            + canonicalFunctionClose + canonicalClose
     }
 
     /// One call in the family's own block, for a stored turn whose raw call

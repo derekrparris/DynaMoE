@@ -352,8 +352,16 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // so a bad header cannot trap.
         var refusal: String?
         func priced(_ label: String, _ factors: Int...) -> Int {
-            guard let value = Self.product(factors) else {
-                refusal = refusal ?? "\(label) does not fit a number"
+            // A byte term is never NEGATIVE. `multipliedReportingOverflow` only
+            // catches an OVERFLOW, so a downloaded config or shard header with a
+            // negative dimension (a KV head count, a head width) produced a
+            // negative product -- and a negative term SUBTRACTS from the budget,
+            // so `affordableContextLength` promised MORE positions than the
+            // machine can pay for. Negative is refused the same way an
+            // unrepresentable product already is: the plan records why and every
+            // affordability answer returns its floor.
+            guard let value = Self.product(factors), value >= 0 else {
+                refusal = refusal ?? "\(label) does not fit a number (or is negative)"
                 return Int.max
             }
             return value

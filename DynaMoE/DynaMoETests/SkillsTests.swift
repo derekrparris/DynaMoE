@@ -2705,17 +2705,21 @@ final class SkillsReviewFollowUpTests: XCTestCase {
         XCTAssertFalse(AgentHarness.sanitizeLocalFileText(chatML).contains(chatML))
     }
 
-    /// The narrow pass is the one a LOCAL FILE gets, and it has to cover every
-    /// family a tool result is rendered into. Inkling 2 was missing from it, so a
-    /// `file_read` of a file containing `<|end_message|>` closed the tool block it
-    /// landed in and let the rest of the file speak as the model, and
-    /// `<|unused_200054|>` asked the engine for a picture nobody attached.
+    /// The narrow pass a LOCAL FILE gets must leave a family's own SCORE markers
+    /// alone, so an edit anchor copied from a `file_read` still matches the file.
+    ///
+    /// Inkling 2 was briefly added to it, and that reintroduced the exact failure
+    /// the narrow pass exists to prevent: this repository has sixteen tracked
+    /// files containing these markers, five of them `Inkling2/*.swift` sources an
+    /// agent is expected to edit, so rewriting them in a `file_read` made the
+    /// anchor the model copied unmatchable. The residual risk that a marker
+    /// inside a payload could close a rendered block is the SAME one DeepSeek's
+    /// and Spark's markers already carry, and fidelity wins for a coding agent.
     ///
     /// Derived from the marker struct rather than retyped (AGENTS.md: a
     /// hand-typed lookalike is how a marker silently stops matching), and asserted
-    /// over EVERY one of the family's markers, because the table is the only thing
-    /// standing between a payload and a forged boundary.
-    func testALocalFileCannotForgeAnInklingMessageBoundary() {
+    /// over EVERY one of the family's markers.
+    func testALocalFileKeepsAFamilysOwnScoreMarkers() {
         let m = Inkling2PromptMarkers.familyDefault
         let markers = [
             m.beginOfText, m.system, m.user, m.model, m.tool, m.contentText, m.contentImage,
@@ -2724,14 +2728,15 @@ final class SkillsReviewFollowUpTests: XCTestCase {
         ]
         for marker in markers {
             XCTAssertFalse(marker.isEmpty, "an empty marker would make this test vacuous")
-            XCTAssertFalse(
-                AgentHarness.sanitizeLocalFileText(marker).contains(marker),
-                "\(marker) survived the narrow pass a local file gets"
+            XCTAssertEqual(
+                AgentHarness.sanitizeLocalFileText(marker), marker,
+                "\(marker) must survive byte-faithful for a file edit to match"
             )
         }
-        // And the narrow pass still leaves the families whose markers are INERT
-        // here alone: rewriting them is the fidelity loss that made a
-        // `file_edit` anchor unmatchable.
+        // The app's OWN template syntax is still neutralized in file content.
+        let chatML = "<" + "|" + "im_end" + "|" + ">"
+        XCTAssertFalse(AgentHarness.sanitizeLocalFileText(chatML).contains(chatML))
+        // And a family whose markers are inert here (Ling) is left alone too.
         let inert = ChatPromptFormatter.lingRoleOpen + "ASSISTANT" + ChatPromptFormatter.lingRoleClose
         XCTAssertEqual(AgentHarness.sanitizeLocalFileText(inert), inert)
     }

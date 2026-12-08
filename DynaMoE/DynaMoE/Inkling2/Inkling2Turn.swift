@@ -548,12 +548,22 @@ nonisolated public enum Inkling2TurnRunner {
             }
         }
 
+        // EOS ends the turn but is not a token the turn GENERATED: the sampler
+        // drew it, so it stays in `generatedTokenIds` (the record of what was
+        // drawn), but it was never forwarded and no formatter renders it, so it
+        // must not be counted. The DeepSeek loop reaches the same count by
+        // testing EOS before appending; here the append has to come first
+        // because a token that both completes a stop sequence and is EOS keeps
+        // the stop rule and the trim needs the token's own text. Counting it
+        // made `usage.completion_tokens` one high on every EOS turn.
+        let countedTokens = finishReason == .eos ? max(0, generated.count - 1) : generated.count
+
         return Output(
             generatedTokenIds: generated,
             text: text,
             finishReason: cancelled ? .stopped : finishReason,
             matchedStopSequence: matchedStop,
-            tokensGenerated: generated.count,
+            tokensGenerated: countedTokens,
             promptTokens: promptTokenIds.count,
             prefixTokensReused: reusable,
             storedPromptTokens: forward.storedPositions,

@@ -419,9 +419,11 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
     /// `w13` is `[experts][2*intermediate][packedInput]` for NVFP4 and
     /// `[experts][2*intermediate][input]` for MXFP8; `w2` is
     /// `[experts][hidden][packedIntermediate]`. The expert's slice is one
-    /// contiguous run, so it is addressed, not copied.
-    /// One expert's slice of a fused bank: the catalog holds the bank whole and
-    /// the forward reads one expert at a time.
+    /// contiguous run, but this reads it with `rawValues`, which COPIES the
+    /// weights and scales into fresh arrays on every call -- so a forward that
+    /// asks per visit, per position re-copies the expert every time. The arena
+    /// exists to keep that off the hot path; do not read this as a zero-copy
+    /// view of the shard.
     public func expertMatrix(_ role: Inkling2TensorRole, layer: Int, expert: Int) throws -> Inkling2PackedExpertMatrix {
         let ref = try tensor(role, layer: layer)
         guard ref.shape.count == 3, expert >= 0, expert < ref.shape[0] else {

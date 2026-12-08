@@ -1013,6 +1013,10 @@ nonisolated public struct Inkling2Prompt: Sendable {
     /// carrying a picture).
     func render(parts: [Inkling2ContentPart], role: String, toolName: String = "") throws -> String {
         let rtok = roleMarker(role, toolName: toolName)
+        // An unknown role renders with NO role marker -- content that belongs to
+        // nobody, a prompt shape the template never writes. Refuse it by name
+        // (`unknownRole` existed but was never thrown, so this was silent).
+        guard !rtok.isEmpty else { throw Inkling2PromptError.unknownRole(role) }
         var output = ""
         for part in parts {
             switch part {

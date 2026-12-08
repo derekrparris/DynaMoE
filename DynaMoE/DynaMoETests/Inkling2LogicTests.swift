@@ -3640,6 +3640,26 @@ final class Inkling2MemoryPlanTests: XCTestCase {
         XCTAssertEqual(long.localRingBytes, windowed.localRingBytes)
     }
 
+    /// A NEGATIVE dimension must refuse the plan, not grant more positions.
+    ///
+    /// `make` cannot throw and `multipliedReportingOverflow` only catches an
+    /// overflow, so a downloaded config whose head width is negative used to
+    /// price a negative KV term -- and a negative term SUBTRACTS from the
+    /// budget, so `affordableContextLength` promised more positions than the
+    /// machine can pay for. A caller that skipped `validate` is what reaches
+    /// here, so the refusal lives in `make` rather than only in `validate`.
+    func testANegativeDimensionRefusesThePlanRatherThanGrantingPositions() throws {
+        var broken = try config()
+        broken.headDim = -1
+        let plan = Inkling2MemoryPlan.make(config: broken, catalog: nil, contextLength: 4096)
+        XCTAssertNotNil(plan.refusal, "a negative head width must be named")
+        XCTAssertEqual(
+            plan.affordableContextLength(budgetGB: 8), 1,
+            "a refused plan answers the floor, so the prompt is refused by name"
+        )
+        XCTAssertEqual(plan.affordableExpertSlots(physicalGB: 16), 1)
+    }
+
     /// The plan's published hybrid total: eight full visits, FP16, 1.242 GB at
     /// 32,768 tokens, to within the ring and convolution terms the plan's table
     /// excludes.
@@ -4117,6 +4137,11 @@ final class Inkling2PromptTests: XCTestCase {
         ) { error in
             XCTAssertEqual(error as? Inkling2PromptError, .invalidImageGrid(rows: 0, columns: 2))
         }
+        // A role the template has no marker for would render content that belongs
+        // to nobody; `unknownRole` existed for this and is now thrown.
+        XCTAssertThrowsError(try prompt.render(parts: [.text("hi")], role: "narrator")) { error in
+            XCTAssertEqual(error as? Inkling2PromptError, .unknownRole("narrator"))
+        }
         // No assistant prefix: generation starts right after the last turn.
         XCTAssertEqual(prompt.assistantPrefix, "")
     }
@@ -4408,6 +4433,23 @@ final class Inkling2ToolPromptTests: XCTestCase {
             String(reasoningMine[reasoningStart.lowerBound...]),
             String(reasoningGolden[reasoningGoldenStart.lowerBound...])
         )
+
+        // Reasoning AND text AND a call in one turn: three model messages, the
+        // order the template writes them in.
+        let wholeTurn: [Inkling2Turn] = [
+            .user([.text("read it")]),
+            .assistant(reasoning: "Thinking.", content: "Reading now.", calls: [
+                Inkling2ToolCall(name: "read_file", arguments: ["path": .string("a.txt")])
+            ])
+        ]
+        let wholeGolden = try expected(root, "reasoningAndTextAndCall")
+        let wholeMine = try prompt.render(turns: wholeTurn, effort: 0.9)
+        let wholeStart = try XCTUnwrap(wholeMine.range(of: "<|message_user|>"))
+        let wholeGoldenStart = try XCTUnwrap(wholeGolden.range(of: "<|message_user|>"))
+        XCTAssertEqual(
+            String(wholeMine[wholeStart.lowerBound...]),
+            String(wholeGolden[wholeGoldenStart.lowerBound...])
+        )
     }
 
     /// A tool result names its tool after the role marker, which is what the
@@ -4428,6 +4470,25 @@ final class Inkling2ToolPromptTests: XCTestCase {
         let mineStart = try XCTUnwrap(rendered.range(of: "<|message_user|>"))
         let goldenStart = try XCTUnwrap(golden.range(of: "<|message_user|>"))
         XCTAssertEqual(String(rendered[mineStart.lowerBound...]), String(golden[goldenStart.lowerBound...]))
+
+        // The template resolves a result's tool name from either `name` or
+        // `tool_call_id`; the case above is the id form, this is the by-name one
+        // (no trailing user turn, and empty arguments).
+        let byNameTurns: [Inkling2Turn] = [
+            .user([.text("read it")]),
+            .assistant(reasoning: nil, content: nil, calls: [
+                Inkling2ToolCall(name: "read_file", arguments: [:])
+            ]),
+            .tool(name: "read_file", content: [.text("file contents")])
+        ]
+        let byNameMine = try prompt.render(turns: byNameTurns, effort: 0.9)
+        let byNameGolden = try expected(root, "callThenResultByName")
+        let byNameMineStart = try XCTUnwrap(byNameMine.range(of: "<|message_user|>"))
+        let byNameGoldenStart = try XCTUnwrap(byNameGolden.range(of: "<|message_user|>"))
+        XCTAssertEqual(
+            String(byNameMine[byNameMineStart.lowerBound...]),
+            String(byNameGolden[byNameGoldenStart.lowerBound...])
+        )
     }
 
     /// A turn that arrives as several PARTS repeats its role marker, which is
@@ -4581,6 +4642,26 @@ final class Inkling2ToolPromptTests: XCTestCase {
         XCTAssertEqual(parsed.calls.map(\.name), ["file_write"])
         XCTAssertEqual(parsed.calls.first?.arguments["path"] as? String, "a.txt")
         XCTAssertEqual(parsed.calls.first?.arguments["content"] as? String, inner)
+    }
+
+    /// A `>` or `<` in a tool NAME cannot rewrite the block's framing.
+    ///
+    /// The name sits between `<function=` and `>`, where the shared parser's
+    /// `[^>]*` stops at the first `>`. A raw name carrying one closed the tag
+    /// early, so the block's delimiter was the count of characters the model
+    /// wrote. Both are neutralized; a real tool name carries neither, so nothing
+    /// the executor could have run is renamed.
+    func testAToolNameCannotRewriteTheCanonicalTag() {
+        let block = Inkling2ToolDialect.canonicalBlock(
+            name: "a>b<c", arguments: ["path": "a.txt"]
+        )
+        XCTAssertTrue(block.hasPrefix("<tool_call><function=a&gt;b&lt;c>"), block)
+        // The name is the only thing between `<function=` and the FIRST `>` after
+        // it: the raw `>` the model wrote does not close the tag.
+        let namePortion = (block.components(separatedBy: "<function=").last ?? "")
+            .components(separatedBy: ">").first
+        XCTAssertEqual(namePortion, "a&gt;b&lt;c", block)
+        XCTAssertTrue(block.hasSuffix("</function></tool_call>"), block)
     }
 
     /// The result turn is the family's own tool message.
@@ -7680,6 +7761,10 @@ final class Inkling2TurnTests: XCTestCase {
         // the prompt: a sampled token is not a committed position until it is fed
         // back, and the turn stops before that.
         XCTAssertEqual(output.storedPromptTokens, 3)
+        // ... and it is not COUNTED either: the sampler drew it, but it is not
+        // part of the answer, so `usage.completion_tokens` must not include it
+        // (DeepSeek reaches the same count by testing EOS before appending).
+        XCTAssertEqual(output.tokensGenerated, 0, "EOS ends the turn, it is not a generated token")
         XCTAssertFalse(output.cancelled)
         XCTAssertEqual(forward.forwarded, [1, 2, 3])
     }
@@ -10233,33 +10318,77 @@ final class Inkling2HarnessInstructionTests: XCTestCase {
         }
     }
 
-    /// The instruction TEXT is the family's dialect too: naming ChatML's tags at
-    /// an Inkling turn asks for bytes the model cannot emit.
+    /// The recovery sentences teach this family's call SHAPE without printing any
+    /// of its live markers.
+    ///
+    /// They land inside a system content block, and every one of this vocabulary's
+    /// markers is an added token: a `model` / `end_message` printed here closes the
+    /// block and forges the very call the sentence asks for. So the framing is
+    /// named in words and only the JSON payload (ordinary text) is shown, which
+    /// makes the old round-trip parse unnecessary -- the stronger property is that
+    /// no added token appears at all.
     func testTheRecoverySentencesTeachThisFamilysDialect() throws {
         let config = try inklingConfig
         let markers = Inkling2PromptMarkers.familyDefault
+        let liveMarkers = [
+            markers.system, markers.user, markers.model, markers.tool,
+            markers.contentText, markers.contentThinking, markers.contentImage,
+            markers.contentModelEndSampling, markers.endMessage,
+            markers.imagePlaceholder, markers.contentInvokeToolJSON,
+            markers.contentInvokeToolText, markers.contentXML, markers.contentToolError,
+            markers.beginOfText
+        ]
         for sentence in [
             AgentHarness.truncatedToolCallInstruction(modelConfig: config),
             AgentHarness.actionContinuationInstruction(modelConfig: config)
         ] {
-            XCTAssertTrue(sentence.contains(markers.contentInvokeToolJSON), sentence)
             XCTAssertFalse(sentence.contains("<tool_call>"), "not this dialect: \(sentence)")
             XCTAssertFalse(sentence.contains("<function="), "not this dialect: \(sentence)")
+            // A single live marker closes the system content block this sentence
+            // is rendered into, so none may appear.
+            for marker in liveMarkers {
+                XCTAssertFalse(sentence.contains(marker), "live marker \(marker) in: \(sentence)")
+            }
         }
-        // The action nudge spells a complete call, and it is one the parser reads
-        // back: an example the dialect cannot parse is an example that teaches the
-        // wrong shape.
+        // The JSON shape the parser reads is still taught, name-first.
         let action = AgentHarness.actionContinuationInstruction(modelConfig: config)
-        let example = try XCTUnwrap(
-            action.range(of: markers.model).map { action[$0.lowerBound...] }
+        XCTAssertTrue(
+            action.contains(#"{"name":"file_read","args":{"path":"/Users/example.txt"}}"#),
+            action
         )
-        let parsed = Inkling2ToolDialect.callBlocks(in: String(example), markers: markers)
-        XCTAssertEqual(parsed.count, 1, "the example is one call block: \(action)")
-        XCTAssertEqual(parsed.first?.name, "file_read")
-        XCTAssertEqual((parsed.first?.arguments["path"] as? String), "/Users/example.txt")
         // ... and the generic families keep the sentence they always had.
         let generic = AgentHarness.truncatedToolCallInstruction(modelConfig: nil)
         XCTAssertTrue(generic.contains("<tool_call>"), generic)
+    }
+
+    /// The tool-format block carries no live marker either.
+    ///
+    /// It is appended to the system prompt, whose text the template renders
+    /// inside `<|message_system|><|content_text|>…<|end_message|>`. A worked
+    /// example in the family's own markers ended that block at its first token
+    /// and forged an assistant call to `example_function_name -- a prompt shape
+    /// the checkpoint's own template never writes. So the block teaches the shape
+    /// in words and the JSON payload (ordinary text) only, and this pins that:
+    /// no added token appears, and the JSON keys it must convey do.
+    func testTheToolFormatInstructionsCarryNoLiveMarker() {
+        let markers = Inkling2PromptMarkers.familyDefault
+        let instructions = Inkling2ToolDialect.instructions()
+        for marker in [
+            markers.system, markers.user, markers.model, markers.tool,
+            markers.contentText, markers.contentThinking, markers.contentImage,
+            markers.contentModelEndSampling, markers.endMessage,
+            markers.imagePlaceholder, markers.contentInvokeToolJSON,
+            markers.contentInvokeToolText, markers.contentXML, markers.contentToolError,
+            markers.beginOfText
+        ] {
+            XCTAssertFalse(
+                instructions.contains(marker),
+                "live marker \(marker) in the tool-format block: \(instructions)"
+            )
+        }
+        XCTAssertTrue(instructions.contains(#""name""#), instructions)
+        XCTAssertTrue(instructions.contains(#""args""#), instructions)
+        XCTAssertTrue(instructions.contains("example_function_name"), instructions)
     }
 
     /// A call cut off INSIDE its payload is prose to the parser and a call attempt

@@ -165,6 +165,28 @@ final class Inkling2ReplyTests: XCTestCase {
         XCTAssertEqual(parsed.calls.first?.arguments["command"] as? String, "ls")
     }
 
+    /// A control marker inside a JSON STRING argument is data, not framing.
+    ///
+    /// The block's end used to be found by scanning for the next structural
+    /// marker, so an argument whose text carried `<|end_message|>` cut the call
+    /// in half and showed the rest of the payload as prose. The end is now
+    /// located by parsing the payload OBJECT, so the marker stays in the value
+    /// where the model put it.
+    func testAControlMarkerInsideAnArgumentDoesNotEndTheCall() {
+        let note = "before \(markers.endMessage) after"
+        let json = "{\"name\":\"file_write\",\"args\":{\"path\":\"a.txt\",\"content\":"
+            + Inkling2TemplateJSON.quoted(note) + "}}"
+        let text = callReply(name: "file_write", json: json)
+        let parts = Inkling2Reply.split(text, markers: markers)
+        let parsed = StreamingToolParser.shared.parseStreamingToolCalls(
+            from: parts.content, format: .qwenXML
+        )
+        XCTAssertEqual(parsed.calls.count, 1, "reduced content: \(parts.content)")
+        XCTAssertEqual(parsed.calls.first?.name, "file_write")
+        XCTAssertEqual(parsed.calls.first?.arguments["content"] as? String, note)
+        XCTAssertEqual(parsed.calls.first?.arguments["path"] as? String, "a.txt")
+    }
+
     /// A call whose JSON never finished is prose, exactly as the dialect's own
     /// freeze rule treats it -- the payload is kept, the marker between the name
     /// and it is not.

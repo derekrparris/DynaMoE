@@ -4171,7 +4171,7 @@ behaviour was deliberately removed ARE safe to rewrite, but not in this slice.
 
 **What was run, and what "the suite" means here.** Phase 9 item 1 asks for "full model-independent
 Swift and Rust suites, all Inkling suites, [and] relevant server suites" with evidence of executed
-cases. That is not the same as running one class: the target is 91 files and 343 classes, and the
+cases. That is not the same as running one class: the target is 102 files and 306 classes, and the
 last time anything recorded a full run was the 16 GB machine's partial pass. So:
 
 | Run | Command shape | Result |

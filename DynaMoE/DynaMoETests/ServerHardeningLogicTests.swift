@@ -139,6 +139,18 @@ final class ServerHardeningLogicTests: XCTestCase {
         let busy = ServerController.wireLaunchError(CompletionLaunchError.engineNotReady("busy"))
         XCTAssertEqual(busy.status, .serviceUnavailable)
         XCTAssertNil(busy.code)
+
+        // A request-SHAPE failure that is not about length (an image the loaded
+        // checkpoint cannot see, a malformed buffer, a marker/attachment
+        // mismatch) is a 400 the caller can fix, not a 503 it would retry -- and
+        // it must not borrow the `context_length_exceeded` code, which says
+        // something else.
+        let shape = ServerController.wireLaunchError(
+            CompletionLaunchError.invalidRequest("an attached image cannot be seen")
+        )
+        XCTAssertEqual(shape.status, .badRequest)
+        XCTAssertEqual(shape.wireType, .invalidRequest)
+        XCTAssertNil(shape.code)
     }
 
     func testLevelCapableTurnsDefaultToHighWhenTheClientOmitsAnEffort() {

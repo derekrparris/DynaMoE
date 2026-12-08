@@ -90,4 +90,41 @@ final class TestServerPortTests: XCTestCase {
             "a declared port is missing from `all`, so no case can check it"
         )
     }
+
+    /// No test file may spell a server port as a raw literal.
+    ///
+    /// A hand-written number is invisible to the table, so it can collide with a
+    /// real entry and silently delete one suite's coverage -- the exact failure
+    /// this registry exists to prevent. Every port site must read a
+    /// `TestServerPort` constant, so this scans the sibling sources for a
+    /// `port:`/`port =` literal and names any it finds.
+    func testNoTestFileSpellsAServerPortAsALiteral() throws {
+        let directory = (#filePath as NSString).deletingLastPathComponent
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory)
+            .filter { $0.hasSuffix(".swift") }
+            // The table declares numbers and this file scans for them; neither is
+            // a bind site.
+            .filter { $0 != "TestServerPorts.swift" && $0 != "TestServerPortTests.swift" }
+        let pattern = try NSRegularExpression(pattern: "\\bport\\s*[:=]\\s*([0-9]{4,5})\\b")
+        var offenders: [String] = []
+        for file in files {
+            guard let text = try? String(contentsOfFile: directory + "/" + file, encoding: .utf8)
+            else { continue }
+            let range = NSRange(text.startIndex..., in: text)
+            pattern.enumerateMatches(in: text, range: range) { match, _, _ in
+                guard let match, let found = Range(match.range, in: text) else { return }
+                // A commented-out bind site is not a bind site.
+                let lineStart = text[text.startIndex..<found.lowerBound].lastIndex(of: "\n")
+                    .map { text.index(after: $0) } ?? text.startIndex
+                let prefix = text[lineStart..<found.lowerBound]
+                    .trimmingCharacters(in: .whitespaces)
+                if prefix.hasPrefix("//") { return }
+                offenders.append("\(file): \(text[found])")
+            }
+        }
+        XCTAssertTrue(
+            offenders.isEmpty,
+            "spell these through TestServerPort so they cannot collide: \(offenders)"
+        )
+    }
 }

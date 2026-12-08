@@ -5746,6 +5746,60 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         XCTAssertGreaterThan(first.weights[slot3], first.weights[slot5])
     }
 
+    /// A round whose every expert is NaN or -infinity must not publish the
+    /// `0xFFFFFFFF` sentinel as an expert INDEX.
+    ///
+    /// `inkling_router_topk_f32` starts `bestRank` at -infinity and `bestIndex`
+    /// at the sentinel; when a round has no usable score `simd_min` returns the
+    /// sentinel, which then reached `rowScores[indices[i]]` (an out-of-bounds
+    /// read) and `inkling_route_plan_f32` (an out-of-range table lookup). The
+    /// kernel now folds non-finite ranks to -infinity and clamps the winning id,
+    /// so every published index is a real expert.
+    func testTheRouterNeverPublishesTheSentinelAsAnExpertIndex() throws {
+        let (device, _, _) = try environment()
+        let numExperts = 8, topK = 3, positions = 3
+        let nan = Float.nan
+        let scores: [Float] =
+            [Float](repeating: nan, count: numExperts)                       // all NaN
+            + [Float](repeating: -.infinity, count: numExperts)              // all -infinity
+            + [nan, nan, 0.5, nan, nan, nan, nan, nan]                       // one finite score
+
+        let scoresBuffer = try buffer(device, scores)
+        let biasBuffer = try buffer(device, [Float](repeating: 0, count: numExperts))
+        let indicesBuffer = try buffer(device, [UInt32](repeating: 99, count: positions * topK))
+        let weightsBuffer = try buffer(device, [Float](repeating: 0, count: positions * topK))
+        let scalarBuffers = try [UInt32(numExperts), UInt32(topK)].map { try buffer(device, [$0]) }
+        let scaleBuffer = try buffer(device, [Float(2.0)])
+        let biasOffsetBuffer = try buffer(device, [UInt64(0)])
+        let rankStride = ((numExperts + 63) / 64) * 64
+        try run("inkling_router_topk_f32", threads: (positions, 1, 1), threadgroup: (64, 1, 1),
+                threadgroupMemory: (32 + rankStride + 32 + 16 + 16) * MemoryLayout<Float>.stride,
+                byThreadgroup: true) { encoder in
+            encoder.setBuffer(scoresBuffer, offset: 0, index: 0)
+            encoder.setBuffer(biasBuffer, offset: 0, index: 1)
+            encoder.setBuffer(indicesBuffer, offset: 0, index: 2)
+            encoder.setBuffer(weightsBuffer, offset: 0, index: 3)
+            for (index, b) in scalarBuffers.enumerated() { encoder.setBuffer(b, offset: 0, index: 4 + index) }
+            encoder.setBuffer(scaleBuffer, offset: 0, index: 6)
+            encoder.setBuffer(biasOffsetBuffer, offset: 0, index: 7)
+        }
+        let indices = Array(UnsafeBufferPointer(
+            start: indicesBuffer.contents().bindMemory(to: UInt32.self, capacity: positions * topK),
+            count: positions * topK
+        ))
+        for (slot, index) in indices.enumerated() {
+            XCTAssertLessThan(
+                Int(index), numExperts,
+                "slot \(slot) published \(index), which is not an expert id"
+            )
+        }
+        // The one finite score still wins its position's selection (the output
+        // is sorted ascending by id, so the two clamped slots land before it).
+        let finitePosition = 2
+        let finiteRow = Array(indices[(finitePosition * topK)..<((finitePosition + 1) * topK)])
+        XCTAssertTrue(finiteRow.contains(2), "a lone finite score must be selected: \(finiteRow)")
+    }
+
     // MARK: Device against the host graph
 
     /// One real checkpoint's attention stage, on the device and through the
