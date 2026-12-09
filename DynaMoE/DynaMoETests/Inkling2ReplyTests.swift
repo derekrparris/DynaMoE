@@ -248,6 +248,52 @@ final class Inkling2ReplyTests: XCTestCase {
         }
     }
 
+    /// The two shapes a review found in the walker above, kept as its own corpus
+    /// so a regression fails on the exact frame: both made the snapshot longer
+    /// without EXTENDING what had been sent, which `safeStreamDelta` answers
+    /// with "" for the rest of the turn.
+    ///
+    /// The pair is checked frame against frame, not only final against prefix:
+    /// the defect is a step backwards between two adjacent frames, and an
+    /// end-to-end comparison can pass while one intermediate frame shrinks.
+    func testAMultiBlockTurnStaysAppendOnlyWhenItsCloserArrives() {
+        let shapes = [
+            // A prose block the model never closed, followed by a content block
+            // whose closer is what makes the first block's fallback end arrive.
+            markers.model + "Sure, let me check."
+                + markers.model + markers.contentText + "Hi" + markers.endMessage,
+            // The same shape one frame earlier: the second block's invoke marker
+            // completes while the first block is still unsettled, which used to
+            // read the first block as an unfinished payload and take its prose
+            // back.
+            markers.model + "lead " + markers.model + "f"
+                + markers.contentInvokeToolJSON + "{",
+            // ... and with a thinking block in front instead of a role marker.
+            markers.model + "lead " + markers.model + markers.contentThinking + "hmm",
+        ]
+        for text in shapes {
+            var lastContent = ""
+            var lastReasoning = ""
+            for offset in markers.model.count...text.count {
+                let prefix = String(text.prefix(offset))
+                let parts = Inkling2Reply.split(prefix, markers: markers)
+                XCTAssertTrue(parts.recognized, "offset \(offset): \(prefix.debugDescription)")
+                XCTAssertTrue(
+                    parts.content.hasPrefix(lastContent),
+                    "offset \(offset): content \(parts.content.debugDescription) "
+                        + "does not extend \(lastContent.debugDescription)"
+                )
+                XCTAssertTrue(
+                    parts.reasoning.hasPrefix(lastReasoning),
+                    "offset \(offset): reasoning \(parts.reasoning.debugDescription) "
+                        + "does not extend \(lastReasoning.debugDescription)"
+                )
+                lastContent = parts.content
+                lastReasoning = parts.reasoning
+            }
+        }
+    }
+
     // MARK: - Everything else is left alone
 
     /// Text that is not this family's rendering -- a client's plain echo, a

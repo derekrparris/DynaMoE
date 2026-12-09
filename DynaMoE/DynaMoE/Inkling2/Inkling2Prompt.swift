@@ -266,8 +266,17 @@ nonisolated enum Inkling2TemplateJSON {
         return output + "\""
     }
 
-    /// The template's `args` object for a call payload
-    /// `{"name":…,"args":{…}}`, whose text is known.
+    /// The template's `args` object for a call payload whose text is known.
+    ///
+    /// Two shapes reach here, and both are the model's own text:
+    ///
+    /// * the template's wrapper `{"name":…,"args":{…}}`, which is what a
+    ///   recorded generation carries, and
+    /// * the BARE args object `{…}`, which is what a caller holding a parsed
+    ///   call's `rawArguments` has (the subagent backend's wire call). Treating
+    ///   it as a wrapper is not a harmless miss: an arguments object with a key
+    ///   literally named `args` rendered THAT value as the whole call and dropped
+    ///   every other argument.
     ///
     /// The template sorts only the TOP level (`args | dictsort`) and writes
     /// each value with `tojson(separators=(",", ":"))`, whose default is
@@ -278,9 +287,17 @@ nonisolated enum Inkling2TemplateJSON {
     /// its own order and number lexemes kept, and only the top level is
     /// re-sorted.
     static func callArguments(fromPayload payload: String) -> String? {
-        guard case .object(let members)? = Inkling2RawJSON.parse(payload[...]),
-              case .object(let fields)? = members.first(where: { $0.key == "args" })?.value
-        else { return nil }
+        guard case .object(let members)? = Inkling2RawJSON.parse(payload[...]) else { return nil }
+        let isWrapper = members.contains { $0.key == "args" }
+            && members.contains { $0.key == "name" }
+        let fields: [Inkling2RawJSON.Member]
+        if isWrapper {
+            guard case .object(let inner)? = members.first(where: { $0.key == "args" })?.value
+            else { return nil }
+            fields = inner
+        } else {
+            fields = members
+        }
         let sorted = fields.sorted { keyOrder($0.key, $1.key) }
         return "{" + sorted.map { quoted($0.key) + ":" + Inkling2RawJSON.pythonJSON($0.value) }
             .joined(separator: ",") + "}"
@@ -622,12 +639,28 @@ nonisolated public struct Inkling2ToolCall: Sendable, Equatable {
     /// only typed arguments) falls back to the sorted re-encode.
     public let rawArguments: String?
 
+    /// The WHOLE call block as the model wrote it -- the tool's name, the invoke
+    /// marker and the payload, without the surrounding role marker or closer.
+    ///
+    /// `rawArguments` cannot reproduce a recorded turn: `render` always writes
+    /// the wrapper itself (`{"name":…,"args":…}`) and sorts the top level of
+    /// `args`, which is the TEMPLATE's rule, while a pin holds the model's RAW
+    /// generation. A payload the model wrote as `{"args":{…},"name":…}` or with
+    /// an unsorted `args` therefore re-rendered into a different byte string,
+    /// and the follow-up's prompt stopped matching its pin at the first
+    /// differing argument -- a silent re-prefill of everything after it.
+    /// Keeping the block verbatim makes the replay an echo: the turn the model
+    /// actually saw is the turn written back.
+    public let rawBlock: String?
+
     public init(
-        name: String, arguments: [String: MCPJSONValue], rawArguments: String? = nil
+        name: String, arguments: [String: MCPJSONValue], rawArguments: String? = nil,
+        rawBlock: String? = nil
     ) {
         self.name = name
         self.arguments = arguments
         self.rawArguments = rawArguments
+        self.rawBlock = rawBlock
     }
 }
 
@@ -760,6 +793,13 @@ nonisolated public struct Inkling2Prompt: Sendable {
             // has only typed arguments, so it is re-encoded (the documented
             // approximation).
             for call in calls {
+                // A block that still has its own text is written back as it
+                // was: the pin holds the raw generation, and any re-encoding --
+                // even the template's own sort -- is a different byte string.
+                if let raw = call.rawBlock {
+                    output += markers.model + raw + markers.endMessage
+                    continue
+                }
                 let name = Inkling2TemplateJSON.compact(.string(call.name))
                 let arguments: String
                 if let raw = call.rawArguments,
@@ -912,14 +952,12 @@ nonisolated public struct Inkling2Prompt: Sendable {
     /// an empty thinking block). The caller then renders it as content, exactly
     /// as it did before.
     ///
-    /// It CANONICALIZES rather than echoing: the parts are what the template
-    /// renders, so re-rendering them is the turn the pinned prompt holds -- not
-    /// necessarily the input bytes. A raw model-written call payload is
-    /// re-encoded with its top-level arguments sorted (pinned by
-    /// `testAReplayedCallKeepsItsNestedArguments`), and a turn missing its
-    /// end-sampling marker is given one. That is the point of the reduction:
-    /// the recorded generation is raw, the pinned prompt is the template's
-    /// rendering of it, and re-rendering reconstructs the latter. Refusing is
+    /// It CANONICALIZES the reasoning and text blocks -- they are what the
+    /// template renders -- but ECHOES a call block: the pin holds the model's
+    /// RAW generation, so re-encoding a payload (even with the template's own
+    /// top-level sort) produces a byte string the pin does not contain, and the
+    /// follow-up then re-prefills from the first differing argument. A turn
+    /// missing its end-sampling marker is given one. Refusing is
     /// still deliberate for the shapes above: a reduction of a shape the
     /// template never writes would put a WRONG turn in the prompt instead of
     /// an un-reused one, and the two failures look identical from the outside
@@ -990,7 +1028,11 @@ nonisolated public struct Inkling2Prompt: Sendable {
                     Inkling2ToolCall(
                         name: call.name,
                         arguments: call.arguments.mapValues { MCPJSONValue(any: $0) },
-                        rawArguments: payload
+                        rawArguments: payload,
+                        // The block itself, so the replay is an echo of the
+                        // generation the pin holds rather than a re-encoding of
+                        // it. See `Inkling2ToolCall.rawBlock`.
+                        rawBlock: body
                     )
                 )
                 rest = after

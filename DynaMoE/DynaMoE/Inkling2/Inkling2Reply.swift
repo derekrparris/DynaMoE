@@ -239,7 +239,11 @@ nonisolated public enum Inkling2Reply {
             // frame could still replace it with the canonical call.
             var proseEnd: String.Index?
             switch Inkling2MarkerScan.blockEnd(
-                in: text, from: cursor, payload: true, markers: markers, isFinal: isFinal
+                in: text, from: cursor, payload: true, markers: markers, isFinal: isFinal,
+                // This is the one caller whose answer is a SNAPSHOT a client has
+                // already seen a prefix of, so an end that arrives later must not
+                // re-read text an earlier frame settled.
+                settlesInOrder: true
             ) {
             case .closer(let end):
                 boundary = end

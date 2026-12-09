@@ -901,7 +901,9 @@ final class Inkling2VisitProfileTests: XCTestCase {
                 : (off: second.millis, on: first.millis))
         }
         let savings = pairs.map { $0.off - $0.on }.sorted()
-        let median = savings[savings.count / 2]
+        // The documented rule, not a local copy: an upper-middle median of an
+        // even count biases the reported saving upward.
+        let median = inkling2Median(savings)
         for (round, pair) in pairs.enumerated() {
             print(String(
                 format: "🔎 [inkling2 fp8] round %d: bf16 %.2f ms, fp8 %.2f ms, %.2f ms",

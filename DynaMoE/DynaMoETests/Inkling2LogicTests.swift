@@ -4542,11 +4542,21 @@ final class Inkling2PromptTests: XCTestCase {
              #"{"e":10000000000.0,"m":3,"n":3.0,"tiny":1.5e-07}"#),
             (#"{"name":"f","args":{"x": 0.1, "y": -0.0, "z": 1e16, "w": 123456789012345678901}}"#,
              #"{"w":123456789012345678901,"x":0.1,"y":-0.0,"z":1e+16}"#),
-            // `args` is missing, not an object, or not JSON: the caller falls
+            // A bare arguments object is a payload too: the subagent backend
+            // hands over `ParsedToolCall.rawArguments`, which is the text
+            // between the function tags rather than the template's wrapper.
+            // Sorting its top level is the same rule the wrapper's `args` gets.
+            (#"{"b": 1, "a": {"z": 3.0, "y": [1, 2.5]}}"#,
+             #"{"a":{"z":3.0,"y":[1,2.5]},"b":1}"#),
+            // ... and an arguments object that HAPPENS to have a key named
+            // `args` is not the wrapper: the wrapper needs `name` too, and
+            // reading this one as a wrapper dropped `path`.
+            (#"{"path":"/tmp/a","args":{"x":1},"limit":5}"#,
+             #"{"args":{"x":1},"limit":5,"path":"/tmp/a"}"#),
+            // `args` is not an object, or not JSON: the caller falls
             // back to its own re-encode rather than rendering half a call.
             (#"{"name":"f","args":[1, 2]}"#, nil),
             (#"{"name":"f","args":{"a": }}"#, nil),
-            (#"{"name":"f"}"#, nil),
         ]
         for (payload, expected) in cases {
             XCTAssertEqual(
@@ -4556,8 +4566,9 @@ final class Inkling2PromptTests: XCTestCase {
     }
 
     /// And the payload travels from a stored turn's own text into the render:
-    /// a nested object keeps its order and `3.0` stays a float.
-    func testAReplayedCallKeepsItsNestedArguments() throws {
+    /// a recorded call block is replayed BYTE FOR BYTE, because the pin holds
+    /// the raw generation rather than the template's re-encoding of it.
+    func testAReplayedCallIsAnEchoOfTheRecordedBlock() throws {
         let markers = Inkling2PromptMarkers.familyDefault
         let payload = #"{"name":"read_file","args":{"b":1,"a":{"z":3.0,"y":[1,2.5]}}}"#
         let text = markers.model + "read_file" + markers.contentInvokeToolJSON
@@ -4568,9 +4579,7 @@ final class Inkling2PromptTests: XCTestCase {
             try prompt.render(turn: .assistant(
                 reasoning: nil, content: "", calls: parts.calls
             )),
-            markers.model + "read_file" + markers.contentInvokeToolJSON
-                + #"{"name":"read_file","args":{"a":{"z":3.0,"y":[1,2.5]},"b":1}}"#
-                + markers.endMessage + markers.contentModelEndSampling
+            text + markers.contentModelEndSampling
         )
     }
 

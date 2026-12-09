@@ -15132,6 +15132,15 @@ final class Inkling2DeviceKernelTests: XCTestCase {
         print("🔎 [inkling2 turn] host: \(hostArm.ids) \(hostArm.text.debugDescription) in \(String(format: "%.1f", hostSeconds)) s")
         print("🔎 [inkling2 turn] device: \(deviceArm.ids) \(deviceArm.text.debugDescription) in \(String(format: "%.1f", deviceSeconds)) s")
         XCTAssertFalse(hostArm.ids.isEmpty, "the host turn produced no tokens")
+        // The two arms are only two arms if the second really ran on the device:
+        // a device half that failed to build leaves the host graph running, and
+        // the equality below then passes trivially while the timings read as a
+        // 1.0x result.
+        XCTAssertTrue(
+            CompletionEngine.shared.inklingDeviceHalfStatus == "cached"
+                || CompletionEngine.shared.inklingDeviceHalfStatus.hasPrefix("built at"),
+            "the device arm ran no device half: \(CompletionEngine.shared.inklingDeviceHalfStatus)"
+        )
         XCTAssertEqual(deviceArm.ids, hostArm.ids, "the device visit runner changed the answer")
         withExtendedLifetime(engine) {}
     }

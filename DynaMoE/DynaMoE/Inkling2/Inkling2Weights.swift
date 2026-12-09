@@ -1209,7 +1209,10 @@ extension Inkling2WeightCatalog {
                 isFullAttention: !config.isLocalLayer(layer)
             )
             // A single query is stored as a 1-D vector, a three-query read as [3, hidden].
-            if let ref, (ref.shape.count == 1 ? 1 : ref.shape[0]) != expectedRows {
+            // `shape.first` rather than `shape[0]`: a safetensors tensor may be
+            // rank 0, and indexing it here crashed at turn launch where the
+            // shape checks a few lines below would have refused it by name.
+            if let ref, (ref.shape.count == 1 ? 1 : ref.shape.first ?? 0) != expectedRows {
                 problems.append(
                     "attn_res.attn_queries.\(layer - 1) is \(ref.shape), expected \(expectedRows) row(s): layer \(layer) is \(config.isLocalLayer(layer) ? "sliding" : "full") attention"
                 )

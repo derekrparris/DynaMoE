@@ -492,6 +492,18 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
                 role == .expertW13 ? .expertW13OuterScaleDenominator : .expertW2OuterScaleDenominator,
                 layer: layer
             )
+            // `bytes(of:)` validates only the tensor's OWN extent, and the read
+            // below is always one element: a zero-element bank would read four
+            // bytes past the validated range (a fault at the end of a shard),
+            // and a two-element one would silently take the first. The catalog
+            // refuses both, and this method keeps its own guards for callers
+            // that built a source without validating.
+            guard denominatorRef.elementCount == 1 else {
+                throw Inkling2ForwardError.shapeMismatch(
+                    "the \(role.rawValue) outer-scale denominator bank holds "
+                        + "\(denominatorRef.elementCount) value(s); exactly one is required"
+                )
+            }
             let denominators = Self.decode(
                 try Self.rawValues(try bytes(of: denominatorRef), count: 1, dtype: denominatorRef.dtype),
                 dtype: denominatorRef.dtype, count: 1

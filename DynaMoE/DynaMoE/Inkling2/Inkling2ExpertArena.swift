@@ -1280,9 +1280,12 @@ nonisolated public final class Inkling2ExpertArena: @unchecked Sendable {
                 // bug from a type whose every other refusal is a named error.
                 // The miss this call counted is given back: nothing was asked
                 // of the arena that it could answer, so counting it would make a
-                // refused request look like a cache miss.
+                // refused request look like a cache miss. The bypass goes back
+                // with it -- a bypass is a miss that was READ and not kept, and
+                // a refusal reads nothing.
                 guard scratchSlots > 0 else {
                     counters.misses -= 1
+                    counters.bypassed -= 1
                     return nil
                 }
                 let slot = capacity + scratchCursor

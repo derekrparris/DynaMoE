@@ -240,9 +240,20 @@ nonisolated public final class Inkling2VisionForward {
             return value
         }
 
-        func matrix(_ role: Inkling2TensorRole, _ layer: Int? = nil) throws -> [Float] {
+        func matrix(
+            _ role: Inkling2TensorRole, _ layer: Int? = nil, expecting expected: [Int]? = nil
+        ) throws -> [Float] {
             let shape = try weights.shape(role, layer: layer)
             let label = "\(role.rawValue)\(layer.map { " \($0)" } ?? "")"
+            // The SHAPE, not only its product: a transposed projection has the
+            // same element count, reads in full, and every count-based check
+            // below passes it -- while `linear` reads it row-major as the other
+            // orientation and the tower answers noise.
+            if let expected, shape != expected {
+                throw Inkling2VisionError.shapeMismatch(
+                    "\(label) is \(shape), expected \(expected)"
+                )
+            }
             let count = try priced(label, shape)
             let values = try weights.matrix(role, layer: layer)
             guard values.count == count else {
@@ -254,6 +265,9 @@ nonisolated public final class Inkling2VisionForward {
         }
 
         patchEmbedding = try matrix(.visionPatchEmbedding)
+        // The position table's rank is the checkpoint's own business -- the
+        // published tower stores it flattened -- so its element count is what is
+        // checked (`require` below), unlike a projection, which is a matrix.
         positionEmbedding = try matrix(.visionPositionEmbedding)
         classEmbedding = try matrix(.visionClassEmbedding)
         clsPositionEmbedding = try matrix(.visionClsPositionEmbedding)
@@ -262,6 +276,18 @@ nonisolated public final class Inkling2VisionForward {
         var loaded: [Block] = []
         loaded.reserveCapacity(spec.numHiddenLayers)
         for layer in 0..<spec.numHiddenLayers {
+            // The MLP's width is not in the config, and deriving it from the fc
+            // WEIGHT's count cannot see a transposed weight (the product is the
+            // same either way). The bias is one-dimensional, so it is the
+            // authority, and both weights are then checked against the shape
+            // they must have.
+            let fcBias = try matrix(.visionBlockFcBias, layer)
+            guard !fcBias.isEmpty else {
+                throw Inkling2VisionError.shapeMismatch(
+                    "block \(layer) fc bias is empty, so the MLP width is unknown"
+                )
+            }
+            let feedWidth = fcBias.count
             loaded.append(Block(
                 ln1Weight: try matrix(.visionBlockLn1Weight, layer),
                 ln1Bias: try matrix(.visionBlockLn1Bias, layer),
@@ -269,21 +295,28 @@ nonisolated public final class Inkling2VisionForward {
                 ln2Bias: try matrix(.visionBlockLn2Bias, layer),
                 scale1: try matrix(.visionBlockScale1, layer),
                 scale2: try matrix(.visionBlockScale2, layer),
-                qWeight: try matrix(.visionBlockQProjWeight, layer),
+                qWeight: try matrix(.visionBlockQProjWeight, layer, expecting: [hidden, hidden]),
                 qBias: try matrix(.visionBlockQProjBias, layer),
-                kWeight: try matrix(.visionBlockKProjWeight, layer),
+                kWeight: try matrix(.visionBlockKProjWeight, layer, expecting: [hidden, hidden]),
                 kBiass: try matrix(.visionBlockKProjBias, layer),
-                vWeight: try matrix(.visionBlockVProjWeight, layer),
+                vWeight: try matrix(.visionBlockVProjWeight, layer, expecting: [hidden, hidden]),
                 vBias: try matrix(.visionBlockVProjBias, layer),
-                oWeight: try matrix(.visionBlockOutProjWeight, layer),
+                oWeight: try matrix(.visionBlockOutProjWeight, layer, expecting: [hidden, hidden]),
                 oBias: try matrix(.visionBlockOutProjBias, layer),
-                fcWeight: try matrix(.visionBlockFcWeight, layer),
-                fcBias: try matrix(.visionBlockFcBias, layer),
-                projWeight: try matrix(.visionBlockProjWeight, layer),
+                fcWeight: try matrix(
+                    .visionBlockFcWeight, layer, expecting: [feedWidth, hidden]
+                ),
+                fcBias: fcBias,
+                projWeight: try matrix(
+                    .visionBlockProjWeight, layer, expecting: [hidden, feedWidth]
+                ),
                 projBias: try matrix(.visionBlockProjBias, layer)
             ))
         }
         blocks = loaded
+        // Same reasoning as the position table: the aligner's tensors are
+        // published in whatever rank the checkpoint chose, and the count check
+        // below is what validates them.
         inWeight = try matrix(.visionProjIn)
         outWeight = try matrix(.visionProjOut)
 
@@ -466,6 +499,12 @@ nonisolated public final class Inkling2VisionForward {
         }
 
         for (index, block) in blocks.enumerated() {
+            // The tower is the most expensive step of an image turn (minutes on
+            // the host graph, and the server accepts pictures far larger than
+            // the composer's cap), so a stopped turn has to be able to stop it.
+            // Between blocks is the only place a synchronous encode can be
+            // interrupted without unwinding the caller's state mid-layer.
+            try Task.checkCancellation()
             hiddenStates = runBlock(block, states: hiddenStates, angles: angles)
             onStage?("layer\(index)", hiddenStates)
         }
@@ -626,17 +665,27 @@ nonisolated public enum Inkling2VisionMath {
     }
 
     /// `y = weight @ vector`, weight `[rows][columns]` row-major.
+    ///
+    /// A pair that cannot fill the shape answers zeros instead of reading out of
+    /// bounds or summing a short row: the tower's initializer has already
+    /// refused every such checkpoint, so this is the guard for a crafted direct
+    /// call, and a short dot product would be the one failure that looks like a
+    /// plausible number.
     public static func linear(
         _ weight: [Float], rows: Int, columns: Int, _ vector: [Float]
     ) -> [Float] {
+        let (needed, overflow) = rows.multipliedReportingOverflow(by: columns)
+        guard rows > 0, columns > 0, !overflow,
+              weight.count >= needed, vector.count >= columns else {
+            return [Float](repeating: 0, count: max(0, rows))
+        }
         var output = [Float](repeating: 0, count: rows)
-        let count = min(columns, vector.count)
         vector.withUnsafeBufferPointer { input in
             weight.withUnsafeBufferPointer { matrix in
                 for row in 0..<rows {
                     var total: Float = 0
                     let base = row * columns
-                    for column in 0..<count {
+                    for column in 0..<columns {
                         total += matrix[base + column] * input[column]
                     }
                     output[row] = total
@@ -648,17 +697,29 @@ nonisolated public enum Inkling2VisionMath {
 
     /// The 2x2 bilinear taps of one axis, matching `F.interpolate`'s
     /// `align_corners=false` half-pixel centres with border padding.
+    ///
+    /// A size of zero makes the centre infinite and a `side` at `Int.max` rounds
+    /// past it, and both used to TRAP in the float-to-int conversion; this is
+    /// public, and nothing sensible can be interpolated from either, so the
+    /// answer is one tap at zero.
     static func axisTaps(index: Int, size: Int, side: Int) -> (taps: [Int], weights: [Float]) {
+        guard size > 0, side > 0 else { return ([0, 0], [1, 0]) }
         let source = (Float(index) + 0.5) * Float(side) / Float(size) - 0.5
-        let base = Int(source.rounded(.down))
+        guard source.isFinite else { return ([0, 0], [1, 0]) }
+        // The DISTANCE stays in Float space, from the unclamped base: clamping
+        // the base before subtracting moved a border tap's weight onto its
+        // neighbour. Only the tap INDEX is converted, and only inside the table,
+        // because `Int(Float)` traps past `Int.max`.
+        let base = source.rounded(.down)
         var taps: [Int] = []
         var weights: [Float] = []
         for offset in 0...1 {
-            let raw = base + offset
-            let clamped = min(max(raw, 0), side - 1)
-            let distance = abs(source - Float(base) - Float(offset))
-            taps.append(clamped)
-            weights.append(max(0, 1 - distance))
+            let raw = base + Float(offset)
+            let tap = raw <= 0
+                ? 0
+                : (raw >= Float(side - 1) ? side - 1 : Int(raw))
+            taps.append(tap)
+            weights.append(max(0, 1 - abs(source - raw)))
         }
         return (taps, weights)
     }
@@ -687,33 +748,41 @@ nonisolated public enum Inkling2VisionMath {
     public static func ropeAngles(
         row: Int, column: Int, headDim: Int, theta: Float
     ) -> (cos: [Float], sin: [Float]) {
+        // A negative width is not a shape: the arrays below would trap. The
+        // caller has a validated head width, so this is the crafted-call guard.
+        guard headDim > 0 else { return ([], []) }
         let spatial = headDim / 2
-        let frequencies = spatial / 2
+        let frequencies = max(1, spatial / 2)
         var cos = [Float](repeating: 1, count: headDim)
         var sin = [Float](repeating: 0, count: headDim)
-        guard frequencies > 0 else { return (cos, sin) }
-        for index in 0..<frequencies {
+        guard spatial > 0 else { return (cos, sin) }
+        // Every pair, not `frequencies * 2`: an odd `spatial` (a head dim that is
+        // 2 mod 4) used to leave its last pair at the identity, silently.
+        for pair in 0..<spatial {
+            let half = pair / frequencies
+            let index = pair % frequencies
             let inverse = pow(theta, -Float(index) / Float(frequencies))
-            let horizontal = Float(column) * inverse
-            let vertical = Float(row) * inverse
-            let pairs = [horizontal, vertical]
-            for (half, angle) in pairs.enumerated() {
-                let pair = half * frequencies + index
-                cos[pair * 2] = Foundation.cos(angle)
-                cos[pair * 2 + 1] = cos[pair * 2]
-                sin[pair * 2] = Foundation.sin(angle)
-                sin[pair * 2 + 1] = sin[pair * 2]
-            }
+            // The first half carries the column coordinate, the second the row.
+            let angle = (half == 0 ? Float(column) : Float(row)) * inverse
+            cos[pair * 2] = Foundation.cos(angle)
+            cos[pair * 2 + 1] = cos[pair * 2]
+            sin[pair * 2] = Foundation.sin(angle)
+            sin[pair * 2 + 1] = sin[pair * 2]
         }
         return (cos, sin)
     }
 
     /// Rotates one head's interleaved pairs `(x1, x2) -> (-x2, x1)`.
+    ///
+    /// Nothing happens when the head slice or the angle table is too short: a
+    /// half-rotated head is worse than an unrotated one, and indexing `cos`
+    /// without the check crashed the process.
     public static func rotateInPlace(
         _ values: inout [Float], head: Int, headDim: Int, cos: [Float], sin: [Float]
     ) {
+        guard headDim > 0, head >= 0 else { return }
         let base = head * headDim
-        guard base + headDim <= values.count else { return }
+        guard base + headDim <= values.count, cos.count >= headDim, sin.count >= headDim else { return }
         var dimension = 0
         while dimension + 1 < headDim {
             let first = values[base + dimension]

@@ -102,11 +102,22 @@ nonisolated public enum Inkling2MarkerScan {
         payload: Bool,
         limit: String.Index? = nil,
         markers: Inkling2PromptMarkers = .familyDefault,
-        isFinal: Bool = true
+        isFinal: Bool = true,
+        settlesInOrder: Bool = false
     ) -> BlockEnd {
         let end = min(limit ?? text.endIndex, text.endIndex)
         guard bodyStart < end else { return .unwritten }
         let firstCloser = text.range(of: markers.endMessage, range: bodyStart..<end)
+        // The first thing that opens ANOTHER block bounds every scan that looks
+        // inside this one: a marker from the block after this one is not this
+        // block's business. Without the bound the payload search below reached
+        // into a later block and re-read an already-settled prose block as an
+        // unfinished call the moment that block's invoke marker completed --
+        // its content went from "lead " back to "", and `safeStreamDelta`
+        // answers "" for every delta after a snapshot shrinks.
+        let nextOpener = firstStructuralOpener(
+            in: text, from: bodyStart, limit: end, markers: markers
+        )
         // A block that OPENS with a content marker is content by construction,
         // whatever its body goes on to quote. This is the structural half of the
         // prose rule below: every block in this family begins with a role
@@ -122,7 +133,7 @@ nonisolated public enum Inkling2MarkerScan {
             // closer for this block to be a call at all. A payload's first
             // closer is usually INSIDE one of its strings, which is the defect
             // this whole file exists to answer, so the bound is the marker.
-            let payloadLimit = firstCloser?.lowerBound ?? end
+            let payloadLimit = min(firstCloser?.lowerBound ?? end, nextOpener?.lowerBound ?? end)
             if let invoke = text.range(
                 of: markers.contentInvokeToolJSON, range: bodyStart..<payloadLimit
             ) {
@@ -174,6 +185,21 @@ nonisolated public enum Inkling2MarkerScan {
             }
         }
         guard let firstCloser else { return .unwritten }
+        // The streaming reducer asks for a cut that settles in ORDER, because a
+        // snapshot may not take text back: the frames before this closer had no
+        // closer to read, so they split at the next block's opener and already
+        // sent that prose. Returning the closer now would re-read the span
+        // between the opener and the closer as one opaque body -- a snapshot
+        // that is longer but no longer extends what was sent, which stalls the
+        // rest of the stream. Cutting at the opener reproduces the earlier
+        // reading exactly.
+        //
+        // It is OFF by default because the other readers want the opposite: a
+        // rendered turn may QUOTE any marker, and `splitRenderedAssistantTurn`
+        // has to rebuild the body the renderer wrote.
+        if settlesInOrder, let nextOpener, nextOpener.lowerBound < firstCloser.lowerBound {
+            return .payloadAbandoned(resume: nextOpener.lowerBound)
+        }
         // The fallback is reported as a closer either way; a caller that settles
         // text asks `closerEndsBlock` before advancing past it.
         //
@@ -208,6 +234,23 @@ nonisolated public enum Inkling2MarkerScan {
     static func structuralOpeners(_ markers: Inkling2PromptMarkers) -> [String] {
         [markers.endMessage, markers.model, markers.contentModelEndSampling, markers.beginOfText]
             + contentOpeners(markers)
+    }
+
+    /// The first structural opener at or after `start`, bounded by `limit`.
+    ///
+    /// The same set `boundary` scans, without its closer refinement: a caller
+    /// that only needs "where does the NEXT block begin" must not be told that a
+    /// quoted closer ends this one.
+    static func firstStructuralOpener(
+        in text: String, from start: String.Index, limit: String.Index,
+        markers: Inkling2PromptMarkers
+    ) -> Range<String.Index>? {
+        var first: Range<String.Index>?
+        for opener in structuralOpeners(markers) {
+            guard let found = text.range(of: opener, range: start..<limit) else { continue }
+            if first == nil || found.lowerBound < first!.lowerBound { first = found }
+        }
+        return first
     }
 
     /// The boundary a block that is NOT a payload ends at: the first structural

@@ -261,8 +261,12 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // so it answers the floor and the prompt is refused by name.
         guard refusal == nil else { return 1 }
         // Past the ceiling the declaration wins, because the plan has no geometry
-        // beyond it.
-        guard budgetGB.isFinite else { return contextLength }
+        // beyond it. NaN is not "past the ceiling": it is a budget nobody
+        // computed, and treating it like +infinity provisioned the full
+        // declaration (1,048,576 positions here, i.e. the whole KV staging) on a
+        // machine whose real budget may be a gigabyte. The floor is the safe
+        // answer, and the prompt preflight is what refuses by name.
+        guard budgetGB.isFinite else { return budgetGB.isNaN ? 1 : contextLength }
         let budget = max(0.0, budgetGB * 1_073_741_824)
         func fits(_ positions: Int) -> Bool {
             Double(fixedBytes(positions: positions)) - Double(denseWeightBytes) <= budget
@@ -719,8 +723,20 @@ nonisolated public struct Inkling2Preflight: Sendable, Equatable {
         requestedReplyTokens: Int
     ) throws -> Inkling2Preflight {
         let available = max(0, contextLength)
+        // Validated BEFORE the arithmetic below: this is the function that
+        // refuses bad counts by name, and `available - promptTokens` traps on
+        // Int.min while `promptTokens + 1` traps on Int.max -- a crash in the
+        // one place whose whole job is a named refusal.
+        guard promptTokens >= 0 else {
+            throw Inkling2PreflightError.promptTooLong(
+                promptTokens: promptTokens,
+                availableTokens: available
+            )
+        }
         let reply = min(max(0, requestedReplyTokens), max(0, available - promptTokens))
-        guard promptTokens >= 0, promptTokens + 1 <= available else {
+        // `promptTokens < available` is `promptTokens + 1 <= available` without
+        // the addition, so a huge count is refused rather than overflowed.
+        guard promptTokens < available else {
             throw Inkling2PreflightError.promptTooLong(
                 promptTokens: promptTokens,
                 availableTokens: available

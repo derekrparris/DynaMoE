@@ -607,6 +607,18 @@ nonisolated public final class Inkling2VisitState {
     /// host-side mutation -- a push, a reset, a rollback, a write-back -- so a
     /// kind of interleaving the flag does not know about still re-uploads.
     public private(set) var historiesAreDeviceOwned = false
+    /// True once a cut was taken that `rollbackIsExact` could not have reproduced.
+    ///
+    /// The predicates below read the COUNTS to decide whether anything has been
+    /// dropped, and a count cannot see an earlier inexact cut: window 4 with five
+    /// appended positions holds 1...4, a cut to 2 leaves row 1 at windowStart 1,
+    /// and a later query for 1 then sees `committed <= window` and answers
+    /// "exact" while a fresh run to 1 would hold position 0. A caller that
+    /// ignored one `false` answer can never be told the truth by arithmetic
+    /// again, so the fact is REMEMBERED instead: once a cut was inexact, every
+    /// later answer is `false` until `reset()`, which is the one move the
+    /// documentation says a `false` has.
+    private var cutInexactly = false
 
     /// Marks this visit's histories as the device loop's, once it has mirrored
     /// them.
@@ -852,6 +864,8 @@ nonisolated public final class Inkling2VisitState {
     /// every position past `historyDepth` and reset a cache nothing was wrong
     /// with.
     public func ringCutIsExact(to positions: Int) -> Bool {
+        // A cut that was already taken inexactly is not undone by a count.
+        guard !cutInexactly else { return false }
         let target = max(0, min(positions, committedPositions))
         // Removing no row is always exact: a count is not a value.
         guard target < committedPositions else { return true }
@@ -879,6 +893,10 @@ nonisolated public final class Inkling2VisitState {
     @discardableResult
     public func rollback(to positions: Int) -> Int {
         let target = max(0, min(positions, committedPositions))
+        // Remember a cut that cannot be reproduced, so no later count-based
+        // query can call this state exact. Asked BEFORE the cut, while the
+        // answer still describes the state being cut.
+        if !rollbackIsExact(to: target) { cutInexactly = true }
         let removed = truncateRing(to: target)
         // Only a cut that removed something moved the histories off the
         // device's mirror. Clearing the flag on a no-op would hand a
@@ -993,6 +1011,7 @@ nonisolated public final class Inkling2VisitState {
         ringCount = 0
         committedPositions = 0
         windowStart = 0
+        cutInexactly = false
         convolutionHistory = convolutionHistory.map { _ in [] }
         historiesAreDeviceOwned = false
     }

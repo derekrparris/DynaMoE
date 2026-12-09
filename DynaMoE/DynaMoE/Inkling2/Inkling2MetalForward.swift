@@ -2235,6 +2235,19 @@ nonisolated public final class Inkling2MetalForward {
             )
             return
         }
+        // The BF16 GEMV family reads the shard's raw bytes as BF16, so a
+        // checkpoint that stores this projection another way must not reach it:
+        // an F16 or F32 tensor would be interpreted as BF16 bit patterns -- a
+        // plausible wrong answer with no error. The catalog's dtype check is
+        // the global "some kernel can read this" set, and this is the narrower
+        // question the dispatch actually has to answer. The attention gate
+        // makes the same check for its three matrices.
+        let dtype = try weights.dtype(role, layer: layer)
+        guard dtype.uppercased().contains("BF16") || dtype.uppercased().contains("BFLOAT16") else {
+            throw Inkling2ForwardError.unsupported(
+                "the projection kernel reads BF16 weights and \(role.rawValue) is \(dtype)"
+            )
+        }
         let (weightBuffer, weightOffset) = try weights.tensor(role, layer: layer)
         try gemv(
             encoder: encoder, weight: weightBuffer, weightOffset: weightOffset,

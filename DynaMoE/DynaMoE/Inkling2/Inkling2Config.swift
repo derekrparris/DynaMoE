@@ -1167,9 +1167,17 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
                     + "(zero alpha is log scaling turned off, which the floor contradicts)"
             )
         }
-        guard qkL2ClipThreshold > 0, relL2ClipThreshold > 0 else {
+        // Finite as well as positive: `Inkling2JSON.float` turns an oversized
+        // number (or the string "inf") into +infinity, and `min(inf / (norm +
+        // eps), 1)` is always 1 -- a checkpoint that declared a clip would run
+        // UNCLIPPED, silently. Every other float knob that divides or multiplies
+        // (routeScale, the softcaps, rmsNormEps, logScalingAlpha) is checked the
+        // same way.
+        guard qkL2ClipThreshold.isFinite, qkL2ClipThreshold > 0,
+              relL2ClipThreshold.isFinite, relL2ClipThreshold > 0 else {
             throw Inkling2ConfigError.invalidField(
-                "qk_l2_clip_threshold/rel_l2_clip_threshold", "both must be positive"
+                "qk_l2_clip_threshold/rel_l2_clip_threshold",
+                "\(qkL2ClipThreshold)/\(relL2ClipThreshold): both must be positive and finite"
             )
         }
         guard numRoutedExperts > 0, numExpertsPerToken > 0, numExpertsPerToken <= numRoutedExperts else {
@@ -1220,6 +1228,18 @@ nonisolated public struct Inkling2Config: Sendable, Equatable {
             throw Inkling2ConfigError.invalidField(
                 "eos_token_id",
                 "\(eosTokenID) is outside the vocabulary the sampler reads (0..<\(unpaddedVocabSize))"
+            )
+        }
+        // EVERY id, not only the first: the turn is handed the whole list
+        // (`Inkling2Turn` stops on `eosTokenIds.contains`) and `CompletionEngine`
+        // clamps each to UInt32, so a -1 became token 0 and the turn ended the
+        // first time the model drew it. A list is legal and a bad entry in it
+        // must be refused by name, not clamped into a real token.
+        for id in eosTokenIDs where id < 0 || id >= unpaddedVocabSize {
+            throw Inkling2ConfigError.invalidField(
+                "eos_token_id",
+                "\(id) is outside the vocabulary the sampler reads "
+                    + "(0..<\(unpaddedVocabSize)); every id in \(eosTokenIDs) must be inside it"
             )
         }
         if let vision {

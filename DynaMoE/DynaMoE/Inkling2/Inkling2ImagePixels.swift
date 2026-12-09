@@ -251,7 +251,19 @@ nonisolated public enum Inkling2ImagePixels {
     /// `premultiplied + background * (255 - alpha) / 255`, so the alpha
     /// multiply is already done by the draw.
     public static func composite(rgba: [UInt8], width: Int, height: Int) -> RGB {
-        var rgb = [UInt8](repeating: 0, count: width * height * 3)
+        // A crafted pair must not trap or read past the buffer: this is public,
+        // `width * height * 3` overflows for large dimensions, and the body
+        // indexes `rgba[row * width * 4 + channel]`. An empty result is one
+        // `isWellFormed` rejects, which is how every other refusal in this file
+        // reads; the internal caller always passes a matching triple.
+        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+        let (needed, rgbaOverflow) = pixels.multipliedReportingOverflow(by: 4)
+        let (outputCount, rgbOverflow) = pixels.multipliedReportingOverflow(by: 3)
+        guard !overflow, !rgbaOverflow, !rgbOverflow,
+              width >= 0, height >= 0, rgba.count >= needed else {
+            return RGB(rgb: [], width: max(0, width), height: max(0, height))
+        }
+        var rgb = [UInt8](repeating: 0, count: outputCount)
         for row in 0..<height {
             for column in 0..<width {
                 let index = row * width + column
