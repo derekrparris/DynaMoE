@@ -384,22 +384,30 @@ nonisolated public enum Inkling2Reply {
                 in: text, from: open.upperBound, payload: true, markers: markers
             ) {
             case .closer(let close):
-                if text[open.upperBound..<close.lowerBound].contains(markers.contentInvokeToolJSON) {
+                let body = text[open.upperBound..<close.lowerBound]
+                if body.contains(markers.contentInvokeToolJSON),
+                   Inkling2ToolDialect.callBlock(in: body, markers: markers) != nil {
                     // Delete it only if it really IS a call. "Mentions the marker"
                     // is not the same claim: a block explaining the dialect, or a
                     // call whose JSON did not parse, is the model's own prose and
                     // deleting it would remove text from the history.
-                    if Inkling2ToolDialect.callBlock(
-                        in: text[open.upperBound..<close.lowerBound], markers: markers
-                    ) != nil {
-                        kept += " "
-                    } else {
-                        kept += text[open.lowerBound..<close.upperBound]
-                    }
+                    kept += " "
+                    cursor = close.upperBound
+                } else if let nested = Inkling2MarkerScan.nestedRoleMarker(
+                    in: text, bodyStart: open.upperBound, closer: close.lowerBound,
+                    markers: markers
+                ) {
+                    // This closer belongs to a block nested inside the one being
+                    // read, so the nested block is kept and read on its own: it
+                    // may be the call this span swallowed, and keeping the span
+                    // whole would leave that call in the history as prose while
+                    // the reply renders it again from its record.
+                    kept += text[open.lowerBound..<nested]
+                    cursor = nested
                 } else {
                     kept += text[open.lowerBound..<close.upperBound]
+                    cursor = close.upperBound
                 }
-                cursor = close.upperBound
             case .payloadAbandoned(let resume):
                 // The payload closed and no closer followed it, so the call is
                 // one the model never finished: its bytes are the model's own

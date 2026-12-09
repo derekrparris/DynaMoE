@@ -205,6 +205,11 @@ nonisolated public struct Inkling2CheckpointIdentity: Sendable, Equatable {
             // (every leaf is caught above), and folding it as text keeps an
             // unforeseen value visible instead of empty.
             return "x'\(String(describing: value))'"
+        case .foreignReference:
+            // A reference into another runtime's object graph, whose children
+            // are that runtime's business: no field of this config is one, so
+            // it folds as opaque text rather than pretending to enumerate it.
+            return "x'\(String(describing: value))'"
         @unknown default:
             return "x'\(String(describing: value))'"
         }

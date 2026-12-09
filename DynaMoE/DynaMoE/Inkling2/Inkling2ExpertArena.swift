@@ -355,11 +355,11 @@ nonisolated public final class Inkling2ArenaShardReader: @unchecked Sendable {
         // A range wider than `chunkBytes` becomes several reads at the SAME
         // destination offset the range would have written, so the bytes are
         // identical to the unsplit read by construction.
-        var pieces: [Inkling2ReadPiece] = []
-        pieces.reserveCapacity(ranges.count * 2)
+        var builtPieces: [Inkling2ReadPiece] = []
+        builtPieces.reserveCapacity(ranges.count * 2)
         for range in ranges {
             guard chunkBytes > 0, range.length > chunkBytes else {
-                pieces.append(Inkling2ReadPiece(
+                builtPieces.append(Inkling2ReadPiece(
                     fileOffset: range.fileOffset,
                     destination: range.destination,
                     length: range.length
@@ -369,7 +369,7 @@ nonisolated public final class Inkling2ArenaShardReader: @unchecked Sendable {
             var done = 0
             while done < range.length {
                 let length = min(chunkBytes, range.length - done)
-                pieces.append(Inkling2ReadPiece(
+                builtPieces.append(Inkling2ReadPiece(
                     fileOffset: range.fileOffset + done,
                     destination: range.destination.advanced(by: done),
                     length: length
@@ -377,6 +377,9 @@ nonisolated public final class Inkling2ArenaShardReader: @unchecked Sendable {
                 done += length
             }
         }
+        // Immutable before it is shared: the reads below run concurrently, and a
+        // captured `var` is a mutable capture even when every access is a read.
+        let pieces = builtPieces
         let failure = Inkling2ReadFailure()
         let readOne: @Sendable (Int) -> Void = { index in
             let piece = pieces[index]

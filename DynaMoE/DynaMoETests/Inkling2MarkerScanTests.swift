@@ -513,6 +513,43 @@ final class Inkling2MarkerScanTests: XCTestCase {
         )
     }
 
+    /// A complete call after an UNCLOSED message block still parses and freezes.
+    ///
+    /// The model can write a role marker, never close it, and go on writing.
+    /// Where that block ends is the closer of the block NESTED inside it, so a
+    /// reader that advanced past that closer skipped the call: its name parsed
+    /// as the whole nested span, it was not a call, the turn never froze and the
+    /// tool never ran.
+    func testACallAfterAnUnclosedBlockStillParsesAndFreezes() {
+        let text = markers.model + "prose with no closer "
+            + rawCall(
+                name: "shell_run", json: #"{"name":"shell_run","args":{"command":"ls"}}"#
+            )
+        let calls = Inkling2ToolDialect.callBlocks(in: text, markers: markers)
+        XCTAssertEqual(calls.count, 1, "the unclosed block swallowed the call after it")
+        XCTAssertEqual(calls.first?.name, "shell_run")
+        XCTAssertTrue(Inkling2ToolDialect.shouldFreeze(text, markers: markers))
+    }
+
+    /// And the history rebuild REMOVES that call instead of keeping it as prose.
+    ///
+    /// Keeping it would put the call into the next prompt twice -- once as the
+    /// text it stayed as, once rendered from the turn's own record -- which is
+    /// the thing this function exists to prevent.
+    func testRemovingCallBlocksRemovesACallAfterAnUnclosedBlock() {
+        let text = "lead " + markers.model + "prose with no closer "
+            + rawCall(
+                name: "shell_run", json: #"{"name":"shell_run","args":{"command":"ls"}}"#
+            )
+            + " tail"
+        let kept = Inkling2Reply.removingCallBlocks(text, markers: markers)
+        XCTAssertTrue(kept.contains("lead"), "kept: \(kept)")
+        XCTAssertTrue(kept.contains("prose with no closer"), "kept: \(kept)")
+        XCTAssertTrue(kept.contains("tail"), "kept: \(kept)")
+        XCTAssertFalse(kept.contains("shell_run"), "the call stayed in the history: \(kept)")
+        XCTAssertFalse(kept.contains("command"), "the call's arguments stayed: \(kept)")
+    }
+
     // MARK: - A schedule's size is bounded before it is built
 
     /// A pass count whose visit total is merely enormous is refused BY NAME.

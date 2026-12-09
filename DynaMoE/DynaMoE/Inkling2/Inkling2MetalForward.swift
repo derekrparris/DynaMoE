@@ -7494,7 +7494,7 @@ nonisolated public final class Inkling2MetalForward {
     }
 }
 
-extension Array {
+nonisolated extension Array {
     /// A bounds-checked read, for a caller that hands four optional bindings and
     /// may hand none.
     subscript(safe index: Int) -> Element? {

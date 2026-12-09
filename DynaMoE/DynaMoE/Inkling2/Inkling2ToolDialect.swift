@@ -161,9 +161,19 @@ nonisolated public enum Inkling2ToolDialect {
                         raw: String(text[open.lowerBound..<close.upperBound]),
                         argumentsJSON: call.argumentsJSON
                     ))
+                    cursor = close.upperBound
+                } else if let nested = Inkling2MarkerScan.nestedRoleMarker(
+                    in: text, bodyStart: open.upperBound, closer: close.lowerBound,
+                    markers: markers
+                ) {
+                    // The closer belonged to a block NESTED inside this one -- the
+                    // model opened a message and never closed it -- so the nested
+                    // block is read on its own rather than skipped with it.
+                    cursor = nested
+                } else {
+                    // Not a call block: keep scanning after it, and leave the bytes.
+                    cursor = close.upperBound
                 }
-                // Not a call block: keep scanning after it, and leave the bytes.
-                cursor = close.upperBound
             case .payloadOpen:
                 // Still being written: the next delta re-parses it.
                 return calls
@@ -223,7 +233,7 @@ nonisolated public enum Inkling2ToolDialect {
         // block does not narrow `3.0` to `3` or reorder a nested object: the
         // shared parser reads the canonical block, and a bridged dictionary has
         // already lost both.
-        return (name, arguments, Inkling2TemplateJSON.callArguments(fromPayload: payload))
+        return (name, arguments, Inkling2TemplateJSON.callArguments(fromPayload: payload, wrapped: true))
     }
 
     /// The call in the canonical block the shared parser reads.

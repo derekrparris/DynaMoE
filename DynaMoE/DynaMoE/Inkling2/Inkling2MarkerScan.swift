@@ -253,6 +253,38 @@ nonisolated public enum Inkling2MarkerScan {
         return first
     }
 
+    /// The role marker a `.closer` answer really belongs to, when the block it
+    /// spans was never framed.
+    ///
+    /// A body can contain another MESSAGE BLOCK: the model wrote a role marker,
+    /// never closed it, and went on writing. The closer the scan found is then
+    /// the NESTED block's own, and a reader that walks blocks to execute or
+    /// delete calls skips a complete call by advancing past it -- the call's
+    /// name parses as the whole nested span, so it is not a call, the turn never
+    /// freezes, the tool never runs, and the history keeps the call as prose
+    /// while the reply renders it again from its record.
+    ///
+    /// A block that opens with a CONTENT marker is left alone: it is content by
+    /// construction, and a call example quoted inside it is a different
+    /// question (the reply reducer settles it one way, the executor reads it the
+    /// other) than an unframed block that swallowed the next one.
+    ///
+    /// An invoke marker BEFORE the nested role marker means that marker sits
+    /// inside a call's name or payload, so the closer is that call's own.
+    static func nestedRoleMarker(
+        in text: String, bodyStart: String.Index, closer: String.Index,
+        markers: Inkling2PromptMarkers
+    ) -> String.Index? {
+        guard !contentOpeners(markers).contains(where: { text[bodyStart...].hasPrefix($0) }),
+              let nested = text.range(of: markers.model, range: bodyStart..<closer)
+        else { return nil }
+        if let invoke = text.range(of: markers.contentInvokeToolJSON, range: bodyStart..<closer),
+           invoke.lowerBound < nested.lowerBound {
+            return nil
+        }
+        return nested.lowerBound
+    }
+
     /// The boundary a block that is NOT a payload ends at: the first structural
     /// marker at or after `start`, with one refinement.
     ///

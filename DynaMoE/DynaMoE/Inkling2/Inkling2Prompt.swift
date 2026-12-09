@@ -268,15 +268,18 @@ nonisolated enum Inkling2TemplateJSON {
 
     /// The template's `args` object for a call payload whose text is known.
     ///
-    /// Two shapes reach here, and both are the model's own text:
+    /// Two shapes reach here, and both are the model's own text. `wrapped` says
+    /// WHICH one the caller holds, because the payload cannot say it:
     ///
-    /// * the template's wrapper `{"name":…,"args":{…}}`, which is what a
-    ///   recorded generation carries, and
-    /// * the BARE args object `{…}`, which is what a caller holding a parsed
-    ///   call's `rawArguments` has (the subagent backend's wire call). Treating
-    ///   it as a wrapper is not a harmless miss: an arguments object with a key
-    ///   literally named `args` rendered THAT value as the whole call and dropped
-    ///   every other argument.
+    /// * `true` -- the template's wrapper `{"name":…,"args":{…}}`, which is what
+    ///   the dialect's parser reads after the invoke marker, and
+    /// * `false` -- the BARE args object `{…}`, which is what a caller holding a
+    ///   parsed call's `rawArguments` has (the subagent backend's wire call, the
+    ///   renderer replaying a stored turn).
+    ///
+    /// Inferring it from the keys (`args` and `name` both present) is not a
+    /// harmless heuristic: a tool whose own parameters include `name` and `args`
+    /// rendered THAT value as the whole call and dropped every sibling argument.
     ///
     /// The template sorts only the TOP level (`args | dictsort`) and writes
     /// each value with `tojson(separators=(",", ":"))`, whose default is
@@ -286,12 +289,10 @@ nonisolated enum Inkling2TemplateJSON {
     /// an integral double decodes as an Int -- so the payload is re-read with
     /// its own order and number lexemes kept, and only the top level is
     /// re-sorted.
-    static func callArguments(fromPayload payload: String) -> String? {
+    static func callArguments(fromPayload payload: String, wrapped: Bool) -> String? {
         guard case .object(let members)? = Inkling2RawJSON.parse(payload[...]) else { return nil }
-        let isWrapper = members.contains { $0.key == "args" }
-            && members.contains { $0.key == "name" }
         let fields: [Inkling2RawJSON.Member]
-        if isWrapper {
+        if wrapped {
             guard case .object(let inner)? = members.first(where: { $0.key == "args" })?.value
             else { return nil }
             fields = inner
@@ -803,7 +804,7 @@ nonisolated public struct Inkling2Prompt: Sendable {
                 let name = Inkling2TemplateJSON.compact(.string(call.name))
                 let arguments: String
                 if let raw = call.rawArguments,
-                   let faithful = Inkling2TemplateJSON.callArguments(fromPayload: raw) {
+                   let faithful = Inkling2TemplateJSON.callArguments(fromPayload: raw, wrapped: false) {
                     arguments = faithful
                 } else {
                     var fields: [String] = []

@@ -187,7 +187,7 @@ nonisolated public final class Inkling2ChunkScratch {
     }
 }
 
-extension Inkling2MetalForward {
+nonisolated extension Inkling2MetalForward {
     /// Whether a prefill chunk batches the two rails slice 69 left per position
     /// (slice 74): the relative/sink projections and the three controller gates.
     ///

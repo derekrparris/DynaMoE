@@ -8570,6 +8570,70 @@ struct ContentView: View {
                     // if Settings changed while the turn was generating.
                     let stepCap = self.agentStepCap
 
+                    // How this family frames tool results, and what it puts between
+                    // a sealed assistant turn and them. ONE definition for the two
+                    // places that append results to a prompt: the tool continuation
+                    // below, and the loop-guard synthesis turn, which used to append
+                    // them BARE -- raw result text after a single newline, outside
+                    // any message block on Inkling 2 and outside the `tool▁output`
+                    // pair on DeepSeek V4.1 -- because it had its own (absent) copy
+                    // of this decision.
+                    func framedToolResponses(
+                        _ responses: [String]
+                    ) -> (turn: String, separator: String) {
+                        if modelConfig?.isGemma4Model == true {
+                            return (AgentHarness.shared.formatGemmaToolResponseTurn(
+                                responses: responses, thinkingEnabled: thinkingEnabled
+                            ), "")
+                        } else if modelConfig?.isLingModel == true {
+                            return (AgentHarness.shared.formatLingToolResponseTurn(
+                                responses: responses, thinkingEnabled: thinkingEnabled
+                            ), "\n")
+                        } else if modelConfig?.isSparkModel == true {
+                            return (AgentHarness.shared.formatSparkToolResponseTurn(
+                                responses: responses, includeAssistantPrefix: true,
+                                thinkingEnabled: thinkingEnabled
+                            ), "\n")
+                        } else if modelConfig?.isDeepSeekV41Model == true {
+                            // The payload inside the checkpoint's own `tool▁output`
+                            // pair. The model answered the same from every container
+                            // measured in `#27`, so the family's own spelling is
+                            // used. The turn it returns ends by opening the next
+                            // assistant turn: `formatPrompt` passes an
+                            // already-templated prompt through verbatim, so nothing
+                            // downstream would add that marker.
+                            return (AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(
+                                responses: responses,
+                                thinkingEnabled: thinkingEnabled,
+                                promptDialect: CompletionEngine.shared.promptDialect
+                            ), "")
+                        } else if modelConfig?.isInkling2Model == true {
+                            // The checkpoint's own tool message: the tool's name
+                            // after the role marker, then the payload as a text
+                            // block. No assistant prefix -- the template ends a
+                            // prompt after the last message, so generation begins
+                            // right after the result's end marker.
+                            let turn = responses.map { response in
+                                // The result JSON names its tool; the name is also
+                                // what the model saw in the call block, so a
+                                // result that lost it is named "tool" rather
+                                // than attributed to some other tool.
+                                let name = (try? JSONSerialization.jsonObject(
+                                    with: Data(response.utf8)
+                                ) as? [String: Any])?["tool"] as? String ?? "tool"
+                                return Inkling2ToolDialect.resultTurn(
+                                    name: name,
+                                    payload: AgentHarness.renderToolResultForModel(response)
+                                )
+                            }.joined()
+                            return (turn, "")
+                        } else {
+                            return (AgentHarness.shared.formatToolResponseTurn(
+                                responses: responses, includeThinkSuffix: thinkingEnabled
+                            ), "\n")
+                        }
+                    }
+
                     // If not finished and steps remaining, invoke next step
                     if !anyCompleted && !toolFailureLoop,
                        AgentStepBudget.allowsAnotherStep(step: agentStep, cap: stepCap) {
@@ -8583,59 +8647,8 @@ struct ContentView: View {
                         let allResponses = toolResponses + relayResponses
 
                         let isGemma4Continuation = (modelConfig?.isGemma4Model == true)
-                        let toolResponseTurn: String
-                        if isGemma4Continuation {
-                            toolResponseTurn = AgentHarness.shared.formatGemmaToolResponseTurn(
-                                responses: allResponses,
-                                thinkingEnabled: thinkingEnabled
-                            )
-                        } else if modelConfig?.isLingModel == true {
-                            toolResponseTurn = AgentHarness.shared.formatLingToolResponseTurn(
-                                responses: allResponses,
-                                thinkingEnabled: thinkingEnabled
-                            )
-                        } else if modelConfig?.isSparkModel == true {
-                            toolResponseTurn = AgentHarness.shared.formatSparkToolResponseTurn(
-                                responses: allResponses,
-                                includeAssistantPrefix: true,
-                                thinkingEnabled: thinkingEnabled
-                            )
-                        } else if modelConfig?.isDeepSeekV41Model == true {
-                            // The payload inside the checkpoint's own `tool▁output` pair. The
-                            // model answered the same from every container measured in `#27`,
-                            // so the family's own spelling is used. The turn it returns ends
-                            // by opening the next assistant turn: `formatPrompt` passes an
-                            // already-templated prompt through verbatim, so nothing
-                            // downstream would add that marker.
-                            toolResponseTurn = AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(
-                                responses: allResponses,
-                                thinkingEnabled: thinkingEnabled,
-                                promptDialect: CompletionEngine.shared.promptDialect
-                            )
-                        } else if modelConfig?.isInkling2Model == true {
-                            // The checkpoint's own tool message: the tool's name after the
-                            // role marker, then the payload as a text block. No assistant
-                            // prefix -- the template ends a prompt after the last message,
-                            // so generation begins right after the result's end marker.
-                            toolResponseTurn = allResponses.map { response in
-                                // The result JSON names its tool; the name is also
-                                // what the model saw in the call block, so a
-                                // result that lost it is named "tool" rather
-                                // than attributed to some other tool.
-                                let name = (try? JSONSerialization.jsonObject(
-                                    with: Data(response.utf8)
-                                ) as? [String: Any])?["tool"] as? String ?? "tool"
-                                return Inkling2ToolDialect.resultTurn(
-                                    name: name,
-                                    payload: AgentHarness.renderToolResultForModel(response)
-                                )
-                            }.joined()
-                        } else {
-                            toolResponseTurn = AgentHarness.shared.formatToolResponseTurn(
-                                responses: allResponses,
-                                includeThinkSuffix: thinkingEnabled
-                            )
-                        }
+                        let (toolResponseTurn, continuationSeparator) =
+                            framedToolResponses(allResponses)
                         let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                         // Gemma keeps the tool call and its response in one model turn (no
                         // <turn|> between them), so the assistant text is not closed here and
@@ -8643,7 +8656,6 @@ struct ContentView: View {
                         // closes the call turn with its end-of-sentence marker and the result
                         // follows it directly, which is the shape the published probe used.
                         let assistantEndTag = isGemma4Continuation ? "" : endTag
-                        let continuationSeparator = (isGemma4Continuation || modelConfig?.isDeepSeekV41Model == true || modelConfig?.isInkling2Model == true) ? "" : "\n"
                         let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: assistantEndTag)
                         let staleNextPrompt = formattedPrompt + assistantTurnText + continuationSeparator + toolResponseTurn
                         // tools_load/tools_unload may have changed the registry THIS step;
@@ -8713,7 +8725,19 @@ struct ContentView: View {
                         if (shouldForceSynthesis || escalateToSynthesis) && !ranCompleteTool {
                             let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                             let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
-                            let toolResponseContext = toolResponses.map { AgentHarness.renderToolResultForModel($0) }.joined(separator: "\n")
+                            // The results are framed exactly as the continuation above
+                            // frames them. Appending them bare put raw result text
+                            // outside any message block on Inkling 2 and outside the
+                            // `tool▁output` pair on DeepSeek V4.1, and the directive
+                            // that follows would then be read as part of the tool's
+                            // own payload rather than as a new message.
+                            let synthesisToolSuffix: String
+                            if toolResponses.isEmpty {
+                                synthesisToolSuffix = "\n"
+                            } else {
+                                let (toolTurn, toolSeparator) = framedToolResponses(toolResponses)
+                                synthesisToolSuffix = toolSeparator + toolTurn
+                            }
                             let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
                                 """
                                 IMPORTANT: All tool use is now DISABLED for this task. You consumed your search budget by repeatedly searching, or your recent tool calls carried empty arguments or failed outright (a bad path, a missing binary) and could not advance the task. The run was forcibly ended to protect the conversation from looping.
@@ -8723,7 +8747,7 @@ struct ContentView: View {
                                 modelConfig: modelConfig,
                                 in: .afterSealedTurn
                             )
-                            let staleSynthesisPrompt = formattedPrompt + assistantTurnText + "\n" + toolResponseContext + synthesisDirective
+                            let staleSynthesisPrompt = formattedPrompt + assistantTurnText + synthesisToolSuffix + synthesisDirective
                             let synthesisPrompt = AgentHarness.shared.refreshingLoadedToolsSection(
                                 inPrompt: staleSynthesisPrompt,
                                 mode: turnMode
@@ -8734,7 +8758,7 @@ struct ContentView: View {
                                 generatedTokenIds: generatedTokenIds,
                                 turnText: finalDecoded,
                                 endTag: endTag,
-                                suffix: "\n" + toolResponseContext + synthesisDirective,
+                                suffix: synthesisToolSuffix + synthesisDirective,
                                 encode: { try tokenizer.encode(text: $0) }
                             )
                             await MainActor.run {

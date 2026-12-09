@@ -379,7 +379,7 @@ public protocol Inkling2DeviceWritableRing: AnyObject {}
 /// names the slot, the blit fills it, and the counts advance in the same call
 /// so the attention's mapping and the cache's own bookkeeping describe the same
 /// window (slice 45).
-public struct Inkling2RingReservation: Equatable, Sendable {
+nonisolated public struct Inkling2RingReservation: Equatable, Sendable {
     /// The slot the new row occupies.
     public let slot: Int
     /// The slot the OLDEST row occupies after the append: the base a reader

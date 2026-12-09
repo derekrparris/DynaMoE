@@ -8297,6 +8297,68 @@ escaping reach (`OpenAIAdapterLogicTests`, `AnthropicAdapterLogicTests`, `Reason
 `ServingIdentityTests`, `ModelDogfoodAndPrefixCacheTests`) run **248 tests, 8 skipped, 0 failures**.
 `python3 Tools/plan_lint.py` reports 0 findings.
 
+### Slice 130: The nineteenth PR review, a synthesis turn that appended results bare, and a call skipped after an unclosed block
+
+**What it is.** A nineteenth review of this PR (#108): four findings, two of them real defects in code this
+branch added. All four are fixed, and none needed a new feature -- each was a place where two readers of the
+same bytes had drifted apart.
+
+**The loop-guard synthesis turn appended tool results BARE (MEDIUM, the review's #1).**
+`ContentView.startAutoregressiveGeneration` has two places that append tool results to a prompt: the tool
+continuation, which picks a family-specific wrapper and separator, and the forced-synthesis turn that ends a
+looping run. The second one concatenated `AgentHarness.renderToolResultForModel` output after a single
+newline, so on Inkling 2 the raw result text and the directive that follows it landed OUTSIDE any
+`<|message_tool|>NAME<|content_text|>…<|end_message|>` block (and outside DeepSeek V4.1's `tool▁output`
+pair): the model read the harness's instruction as part of the tool's own payload. The per-family decision is
+now ONE nested function, `framedToolResponses(_:)`, used by both sites, and the synthesis suffix is the same
+string in the prompt and in the spliced token suffix (they must be, or the pin and the prompt disagree). An
+empty result list keeps the single newline the old code always wrote.
+
+**A complete call after an UNCLOSED block was skipped (MEDIUM, the review's #2).**
+`Inkling2ToolDialect.callBlocks` and `Inkling2Reply.removingCallBlocks` both ask `Inkling2MarkerScan.blockEnd`
+where a block ends. A model that writes a role marker, never closes it, and goes on writing leaves a body
+holding another message block, and the closer the scan answers with is the NESTED block's. Advancing past it
+skipped the call inside: its name parsed as the whole nested span, so it was not a call, the turn never froze,
+the tool never ran -- and the history kept the call as prose while the reply rendered it again from its
+record. `Inkling2MarkerScan.nestedRoleMarker(in:bodyStart:closer:markers:)` is the one rule both readers use:
+resume at the nested role marker, but only when the block did not open with a CONTENT marker (such a block is
+content by construction) and no invoke marker precedes the nested one (then the closer is that call's own).
+The obvious one-line fix -- pass `settlesInOrder: true` -- was deliberately NOT taken: it resumes at ANY
+structural opener, which for a content block is its own first marker, and the executor would then treat a
+call example quoted inside a text block as a real call. The reply reducer already reads it that way; extending
+that to execution is a different decision than this one, and the content-opener rule exists to prevent
+exactly it.
+
+**`callArguments` inferred its payload's shape from its keys (LOW, the review's #3).**
+`Inkling2TemplateJSON.callArguments(fromPayload:)` decided "this is the template's `{"name":…,"args":…}`
+wrapper" by the presence of those two keys. The BARE arguments object comes from `rawArguments` (the subagent
+backend's wire call, the renderer replaying a stored turn), so a tool whose own parameters include `name` and
+`args` rendered THAT value as the whole call and dropped every sibling argument. The caller now says which
+shape it holds -- `wrapped: true` from `Inkling2ToolDialect.callBlock`, `wrapped: false` from
+`Inkling2Prompt.render` -- and the keys are not consulted. The case that used to pass only because the
+heuristic happened to agree is now pinned with the misclassified object.
+
+**Four isolation warnings, one mutable capture and one switch (LOW, the review's #4).**
+`nonisolated` is stated on the four declarations that omitted it under
+`SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` (`extension Inkling2MetalForward` in
+`Inkling2ChunkDriver.swift`, `Inkling2RingReservation` in `Inkling2KVCache.swift`, the
+`Inkling2WeightSource` extension in `Inkling2Forward.swift`, and `Array.subscript(safe:)` in
+`Inkling2MetalForward.swift`); `Inkling2ArenaShardReader.read` builds into `builtPieces` and shares
+`let pieces` with the `DispatchQueue.concurrentPerform` closure, because a captured `var` is a mutable capture
+even when every access is a read; and `canonicalForm` names `Mirror.DisplayStyle.foreignReference` explicitly
+instead of folding it into `@unknown default`. A rebuild with the touched sources forced shows none of those
+warnings at those sites; what remains in those files (unused `try` results, an unused local in
+`framedCloser`, a pre-existing isolation warning in `Inkling2Prompt`) predates this slice and is untouched.
+
+**Verification.** The sixteen suites the review's own pass ran, re-run after the fixes: **295 executed, 4
+skipped, 0 failures**. The four skips are `Inkling2ToolPromptTests`' local-dump cases, which skip without the
+checkpoint dump and did so before. The two new marker-scan cases are
+`Inkling2MarkerScanTests/testACallAfterAnUnclosedBlockStillParsesAndFreezes` and
+`…/testRemovingCallBlocksRemovesACallAfterAnUnclosedBlock`, and each was proven able to fail: with the rule
+temporarily disabled in one build the first reports **0 calls** (3 assertion failures) and the second finds
+the call's name and arguments still in the history (2), and both are green again after restoring it (21/21).
+`python3 Tools/plan_lint.py` reports 0 findings.
+
 ## 6. Verification commands
 
 Use fully qualified destinations and three-part test identifiers. On this machine prefix with `DEVELOPER_DIR` if `xcode-select` points to Command Line Tools. Always inspect per-case passed lines.

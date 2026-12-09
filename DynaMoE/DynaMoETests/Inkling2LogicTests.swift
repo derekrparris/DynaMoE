@@ -4535,32 +4535,39 @@ final class Inkling2PromptTests: XCTestCase {
     ///     "{" + ",".join(json.dumps(k) + ":" + json.dumps(v, separators=(",", ":"))
     ///                    for k, v in sorted(args.items())) + "}"
     func testACallsArgumentsReRenderAsPythonsJSON() {
-        let cases: [(payload: String, expected: String?)] = [
-            (#"{"name":"read_file","args":{"b": 1, "a": {"z": 3.0, "y": [1, 2.5]}}}"#,
+        let cases: [(payload: String, wrapped: Bool, expected: String?)] = [
+            (#"{"name":"read_file","args":{"b": 1, "a": {"z": 3.0, "y": [1, 2.5]}}}"#, true,
              #"{"a":{"z":3.0,"y":[1,2.5]},"b":1}"#),
-            (#"{"name":"f","args":{"n": 3.0, "m": 3, "e": 1e10, "tiny": 1.5e-7}}"#,
+            (#"{"name":"f","args":{"n": 3.0, "m": 3, "e": 1e10, "tiny": 1.5e-7}}"#, true,
              #"{"e":10000000000.0,"m":3,"n":3.0,"tiny":1.5e-07}"#),
-            (#"{"name":"f","args":{"x": 0.1, "y": -0.0, "z": 1e16, "w": 123456789012345678901}}"#,
+            (#"{"name":"f","args":{"x": 0.1, "y": -0.0, "z": 1e16, "w": 123456789012345678901}}"#, true,
              #"{"w":123456789012345678901,"x":0.1,"y":-0.0,"z":1e+16}"#),
             // A bare arguments object is a payload too: the subagent backend
             // hands over `ParsedToolCall.rawArguments`, which is the text
             // between the function tags rather than the template's wrapper.
             // Sorting its top level is the same rule the wrapper's `args` gets.
-            (#"{"b": 1, "a": {"z": 3.0, "y": [1, 2.5]}}"#,
+            (#"{"b": 1, "a": {"z": 3.0, "y": [1, 2.5]}}"#, false,
              #"{"a":{"z":3.0,"y":[1,2.5]},"b":1}"#),
             // ... and an arguments object that HAPPENS to have a key named
             // `args` is not the wrapper: the wrapper needs `name` too, and
             // reading this one as a wrapper dropped `path`.
-            (#"{"path":"/tmp/a","args":{"x":1},"limit":5}"#,
+            (#"{"path":"/tmp/a","args":{"x":1},"limit":5}"#, false,
              #"{"args":{"x":1},"limit":5,"path":"/tmp/a"}"#),
+            // The same tool with a key named `name` as well: which shape this is
+            // cannot be read off the keys at all, so the caller says it. The
+            // heuristic this replaced took this for a wrapper and rendered only
+            // `{"x":1}` as the whole call.
+            (#"{"name":"f","args":{"x":1},"limit":5}"#, false,
+             #"{"args":{"x":1},"limit":5,"name":"f"}"#),
             // `args` is not an object, or not JSON: the caller falls
             // back to its own re-encode rather than rendering half a call.
-            (#"{"name":"f","args":[1, 2]}"#, nil),
-            (#"{"name":"f","args":{"a": }}"#, nil),
+            (#"{"name":"f","args":[1, 2]}"#, true, nil),
+            (#"{"name":"f","args":{"a": }}"#, true, nil),
         ]
-        for (payload, expected) in cases {
+        for (payload, wrapped, expected) in cases {
             XCTAssertEqual(
-                Inkling2TemplateJSON.callArguments(fromPayload: payload), expected, payload
+                Inkling2TemplateJSON.callArguments(fromPayload: payload, wrapped: wrapped),
+                expected, payload
             )
         }
     }

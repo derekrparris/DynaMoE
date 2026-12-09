@@ -56,7 +56,7 @@ nonisolated public protocol Inkling2WeightSource {
     func row(_ role: Inkling2TensorRole, layer: Int?, index: Int) throws -> [Float]
 }
 
-public extension Inkling2WeightSource {
+nonisolated public extension Inkling2WeightSource {
     /// The default slices `matrix`; a source backed by a file overrides it to
     /// read the row instead of the whole table, which is what makes a per-token
     /// embedding read cost 9 KB rather than 900 MB.
