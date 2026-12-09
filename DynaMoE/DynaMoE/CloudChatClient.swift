@@ -682,7 +682,11 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                 continue
                             }
                             if sentCacheKey,
-                               Self.shouldRetryWithoutCacheKey(status: http.statusCode, body: body) {
+                               Self.shouldRetryWithoutCacheKey(
+                                   status: http.statusCode,
+                                   body: body,
+                                   reasoningEffortIsSent: sentReasoningEffort
+                               ) {
                                 includeCacheKey = false
                                 retriedWithoutCacheKey = true
                                 cacheKeyRejectionStatus = http.statusCode
@@ -1010,14 +1014,23 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// `prompt_cache_key` re-uploads the entire prompt (base64 images included)
     /// once per agent step and fails again. Those names are refused here for
     /// the same reason the model and tool names are.
-    nonisolated static func shouldRetryWithoutCacheKey(status: Int, body: String) -> Bool {
+    ///
+    /// `reasoningEffortIsSent` is the resolved answer for the request that was
+    /// just refused. A body about the reasoning effort is not about the cache
+    /// key only while that field is actually in the request: once it is absent
+    /// (no ladder, or already latched off) the reasoning retry cannot clear
+    /// anything, and dropping the key is the only recovery left.
+    nonisolated static func shouldRetryWithoutCacheKey(
+        status: Int,
+        body: String,
+        reasoningEffortIsSent: Bool = false
+    ) -> Bool {
         guard status == 400 || status == 422 else { return false }
         let lower = body.lowercased()
         if namesCacheKeyField(lower) { return true }
-        // A body about the reasoning effort is not about the cache key, and
-        // retrying without the key re-uploads the whole prompt for nothing.
+        // Retrying without the key re-uploads the whole prompt for nothing.
         // The reasoning retry (below) is the one that can clear this.
-        if CloudReasoningProbe.namesReasoningEffortField(lower) { return false }
+        if reasoningEffortIsSent, CloudReasoningProbe.namesReasoningEffortField(lower) { return false }
         if CloudTurnFailure.indicatesContextOverflow(lower) { return false }
         if CloudTurnFailure.indicatesImageRejection(lower) { return false }
         // Words that name a different part of the request. "function" is here

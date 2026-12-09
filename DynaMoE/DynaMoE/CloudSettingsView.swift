@@ -1043,8 +1043,18 @@ struct CloudProvidersSettingsView: View {
                 // first, then one probe per registered model still lacking an
                 // answer. The probe is a deliberately-refused request: a 4xx
                 // never reaches inference, so it normally costs nothing. The
-                // budget and the stop rule bound a provider having a bad day.
-                var reasoning: [String: CloudReasoningLadder] = [:]
+                // budget, the deadline and the stop rule bound a provider
+                // having a bad day.
+                //
+                // It starts from what an earlier pass already learned for the
+                // models being registered, because this pass may not answer
+                // for all of them (a 429, a transport error, the budget).
+                // Replacing the store with a partial map erased ladders that
+                // were still true. Entries for retired models are dropped
+                // here, which is the one thing a replacement bought.
+                var reasoning: [String: CloudReasoningLadder] = CloudReasoningPolicy
+                    .observedLadders(forProviderId: provider.id)
+                    .filter { chatIdSet.contains($0.key) }
                 for entry in catalog where chatIdSet.contains(entry.id) {
                     if let values = entry.reasoningEffortValues {
                         reasoning[entry.id] = CloudReasoningLadder(options: values, source: .catalog)
@@ -1059,10 +1069,14 @@ struct CloudProvidersSettingsView: View {
                 let overrides = CloudReasoningPolicy.overrides(forProviderId: provider.id)
                 var learned: Set<String> = []
                 var probeBudget = 40
+                // A count is not a time bound: forty probes at the request
+                // timeout is minutes of a card reading "testing". The deadline
+                // keeps a slow provider from making Test & Sync look hung.
+                let probeDeadline = Date().addingTimeInterval(30)
                 var stopProbing = false
                 for modelId in chatIds where !stopProbing && reasoning[modelId] == nil {
                     if overrides[modelId] != nil { continue }
-                    guard probeBudget > 0 else { break }
+                    guard probeBudget > 0, Date() < probeDeadline else { break }
                     probeBudget -= 1
                     switch await client.probeReasoningLadder(model: modelId) {
                     case .ladder(let options):

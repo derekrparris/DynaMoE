@@ -527,7 +527,7 @@ defaults write DRP.DynaMoE dynamoe_cloud_synthetic_no_tools \
   "hf:some-org/some-model; hf:other-org/alias"
 ```
 
-For cloud models the Thinking control becomes a **Reasoning** menu when the provider's effort ladder is known (published by its catalog, named in a refusal, or typed in Settings): it lists the provider's own values plus **Default**, which omits the field so the provider decides. With no known ladder the control stays hidden and the provider's default applies. Provider-reported reasoning (`reasoning_content`) still streams into the usual thinking accordion either way.
+For cloud models the Thinking control becomes a **Reasoning** menu: it lists the provider's own values plus **Default**, which omits the field so the provider decides. The ladder comes from the provider's catalog when it publishes one, from a refusal that names it, or from a per-model override typed in Settings. With no known ladder the menu still appears, offering only Default and a shortcut to the Cloud Providers settings; the provider's default applies. **Test & Sync Models** probes each registered model with a deliberately invalid effort value (normally an unbilled `4xx` whose error body names the accepted set), and selecting a cloud model sends that same probe automatically -- once per model per process -- when nothing is known about it yet; a provider that accepts the unknown value bills at most one output token. Provider-reported reasoning (`reasoning_content`) still streams into the usual thinking accordion either way.
 
 ### Setup
 

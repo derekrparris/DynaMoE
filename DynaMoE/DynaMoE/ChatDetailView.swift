@@ -55,8 +55,9 @@ struct ChatDetailView: View {
     /// (Spark X2.6's `reasoning_effort`). When false, the plain On/Off menu shows.
     var supportsThinkingLevels: Bool = false
     /// The reasoning-effort values a CLOUD model accepts, in canonical order.
-    /// Empty hides the control, which is today's behaviour for every cloud
-    /// model with no known ladder.
+    /// Empty does not hide the control: a cloud conversation always gets the
+    /// Reasoning menu, and with no known ladder it offers Default plus a
+    /// pointer to Settings, where the ladder is discovered or typed.
     var cloudReasoningOptions: [String] = []
 
     /// The conversation's chosen effort, in the provider's own spelling. nil

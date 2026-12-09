@@ -221,7 +221,22 @@ final class CloudReasoningLogicTests: XCTestCase {
     func testReasoningRefusalIsNotRetriedAsACacheKeyProblem() {
         let body = "reasoning_effort is not supported by this model"
         XCTAssertTrue(OpenAICloudChatService.shouldRetryWithoutReasoningEffort(status: 400, body: body))
-        XCTAssertFalse(OpenAICloudChatService.shouldRetryWithoutCacheKey(status: 400, body: body))
+        XCTAssertFalse(
+            OpenAICloudChatService.shouldRetryWithoutCacheKey(
+                status: 400,
+                body: body,
+                reasoningEffortIsSent: true
+            ),
+            "while the effort is in the request, its own retry is the one to try"
+        )
+        XCTAssertTrue(
+            OpenAICloudChatService.shouldRetryWithoutCacheKey(
+                status: 400,
+                body: body,
+                reasoningEffortIsSent: false
+            ),
+            "with no effort sent, the reasoning retry cannot clear anything and the blind retry is the only recovery"
+        )
         XCTAssertFalse(
             OpenAICloudChatService.shouldRetryWithoutReasoningEffort(status: 400, body: "invalid model"),
             "only a body naming the field earns the retry"
