@@ -3171,8 +3171,26 @@ nonisolated public final class Inkling2MetalForward {
 
         // Price both command buffers' bindings before anything is staged: a
         // binding past the device's ceiling returns zeros with no error at all.
+        //
+        // The attention front buffer is not just the three projections: the
+        // input-norm gains are bound there on every path, and when the message
+        // gates fold in, `encodeAttentionGates` encodes NINE controller
+        // matrices into the same encoder. Pricing only the projections left
+        // those bindings unchecked, which fails exactly the silent way the guard
+        // exists for. The MLP front prices its own controller trio the same way.
+        var attentionFrontRoles: [Inkling2TensorRole] = [.attnWqDu, .attnWkDv, .attnWvDv]
+        attentionFrontRoles += isFull
+            ? [.qInputNorm, .kInputNorm, .vInputNorm]
+            : [.attnNorm]
+        if messageGates != nil || deviceSource?.messages != nil {
+            attentionFrontRoles += [
+                .controllerAttnDown, .controllerAttnForget, .controllerAttnGain,
+                .controllerKDown, .controllerKForget, .controllerKGain,
+                .controllerVDown, .controllerVForget, .controllerVGain,
+            ]
+        }
         try guardDenseBinding(
-            "attention front", roles: [.attnWqDu, .attnWkDv, .attnWvDv], layer: layer
+            "attention front", roles: attentionFrontRoles, layer: layer
         )
         try guardDenseBinding(
             "attention tail", roles: [.attnGate, .attnWoUd], layer: layer

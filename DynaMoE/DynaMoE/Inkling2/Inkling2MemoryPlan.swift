@@ -412,10 +412,22 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // participates in, so the count comes from the schedule, not from
         // `fullAttentionLayers.count`. The published schedule has one full layer
         // per six and the core's three passes repeat layers 6...17: eight visits.
-        let plan = (try? config.makeVisitPlan()) ?? []
-        // A plan that cannot be built is a config error `validate` already
-        // refuses, so this is the fallback for a caller that skipped validation.
-        // It prices EVERY executed visit as full attention: the conservative
+        // A plan that cannot be built is a config error, and `validate` does not
+        // catch every one of them (it never checks that core_start/core_end are
+        // block multiples, which `makeVisitPlan` refuses). Swallowing the error
+        // priced such a checkpoint optimistically -- zero rings, every visit
+        // full attention -- and the forward then refused it, so the budget
+        // answers and the load disagreed about the same model. Recording the
+        // refusal makes every affordability answer return its floor instead.
+        let plan: [Inkling2VisitPlan]
+        do {
+            plan = try config.makeVisitPlan()
+        } catch {
+            refusal = refusal ?? "the visit schedule cannot be built: \(error)"
+            plan = []
+        }
+        // An empty plan (the refusal above, or a caller that skipped validation)
+        // prices EVERY executed visit as full attention: the conservative
         // direction, where the physical layer count under-prices a looped core.
         let fullVisitCount = plan.isEmpty
             ? config.executedVisitCount
@@ -442,8 +454,15 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         // `ringAllocationFloorRows`, so a window under eight (where
         // `window + ringReserveRows` is under 16) would otherwise be priced below
         // what the ring allocates.
+        //
+        // And it is the WINDOW, not `min(context, window)`: `ensureRingCapacity`
+        // grows a local ring towards `window + ringReserveRows` regardless of how
+        // few positions the provisioned context can hold, so on exactly the small
+        // machines where the two differ the plan charged less than the ring
+        // allocates. The published checkpoint provisions far more than its
+        // window, where the two forms are identical.
         let ringRows = max(
-            accrued("the ring cache", min(context, config.slidingWindowSize), Self.ringReserveRows),
+            accrued("the ring cache", config.slidingWindowSize, Self.ringReserveRows),
             Self.ringAllocationFloorRows
         )
         let rings = priced("the ring cache", localVisitCount, ringRows, localRecordPerToken)
@@ -715,13 +734,20 @@ nonisolated public struct Inkling2Preflight: Sendable, Equatable {
     /// size, so only the offsets it declares can tell a finished file from a
     /// half-written one.
     ///
-    /// Returns nil when there is no index to check (a packed repack, say).
+    /// Returns nil when there is no index to check (a packed repack, say) --
+    /// but an index that EXISTS and cannot be read or parsed is an ISSUE, not
+    /// an absence: it is the file this check takes its shard list from, so a
+    /// truncated one used to skip the whole check and let a half-downloaded
+    /// shard it no longer names reach the graph.
     public static func shardIssues(snapshotDir: URL) -> [String]? {
         let indexURL = snapshotDir.appendingPathComponent("model.safetensors.index.json")
-        guard let data = try? Data(contentsOf: indexURL),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard FileManager.default.fileExists(atPath: indexURL.path) else { return nil }
+        guard let data = try? Data(contentsOf: indexURL) else {
+            return ["model.safetensors.index.json: unreadable"]
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let weightMap = object["weight_map"] as? [String: String] else {
-            return nil
+            return ["model.safetensors.index.json: not a safetensors index (no weight_map)"]
         }
         var issues: [String] = []
         for name in Set(weightMap.values).sorted() {

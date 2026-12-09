@@ -133,13 +133,17 @@ final class AnthropicAdapterLogicTests: XCTestCase {
         XCTAssertTrue(turns[2].text.contains("all green"))
 
         // The arm Inkling 2 takes: its tool message header is the TOOL'S NAME, so
-        // the id is resolved against the assistant turn's `tool_use` block.
+        // the id is resolved against the assistant turn's `tool_use` block -- and
+        // the payload travels BARE, because that template writes the name itself
+        // (`<|message_tool|>NAME<|content_text|>`). A "Tool result (…)" wrapper
+        // here would be a second copy of the name in a vocabulary the template
+        // never writes, and it is what the in-app path does not send either.
         let named = try AnthropicAdapter.splitMessages(
             request.messages, namesToolResults: true
         ).turns
         XCTAssertEqual(named[2].kind, .toolResult(name: "shell_run"))
-        XCTAssertTrue(named[2].text.contains("Tool result (shell_run)"))
-        XCTAssertTrue(named[2].text.contains("all green"))
+        XCTAssertEqual(named[2].text, "all green")
+        XCTAssertFalse(named[2].text.contains("Tool result ("))
         // Both arms keep the result's payload and the turn's shape; only the
         // label differs, which is what makes the flag safe to leave off.
         XCTAssertEqual(

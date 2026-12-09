@@ -17,8 +17,9 @@ table the Swift case carries:
 
 Only the safetensors headers are read (a few kilobytes a shard), so 19.5 GB is
 not loaded and no reference environment is needed. The snapshot path defaults to
-the hub's `models--thinkingmachines--Inkling-2-Mini` snapshot, and any other
-directory may be passed.
+the PINNED `models--thinkingmachines--Inkling-2-Mini` revision (through the
+shared resolver, so an unpinned substitution refuses unless
+INKLING_ALLOW_OTHER_SNAPSHOT=1), and any other directory may be passed.
 
 The test's point is the disagreement it would catch: a checkpoint that declares
 `nvfp4` and stores E4M3 values is a bug in the declaration OR in the port's
@@ -32,6 +33,8 @@ import re
 import struct
 import sys
 
+from inkling2_snapshot import resolve_snapshot, snapshot_from_environment
+
 
 def header(path):
     with open(path, "rb") as handle:
@@ -43,12 +46,16 @@ def main(argv):
     if len(argv) > 1:
         snapshot = argv[1]
     else:
-        hub = os.path.expanduser("~/.cache/huggingface/hub")
-        root = os.path.join(hub, "models--thinkingmachines--Inkling-2-Mini", "snapshots")
-        if not os.path.isdir(root):
-            print("no snapshot under", root, file=sys.stderr)
+        # The PINNED revision, through the shared resolver, like every other
+        # producer: choosing "whatever sorted last" let this table describe a
+        # different snapshot than the dumps and gates it is pasted beside, with
+        # nothing in its output saying which one it read. The resolver refuses an
+        # unpinned substitution unless INKLING_ALLOW_OTHER_SNAPSHOT=1, and labels
+        # the run when it makes one.
+        snapshot = resolve_snapshot(snapshot_from_environment(), argv=argv[1:])
+        if not os.path.isdir(snapshot):
+            print("no snapshot at", snapshot, file=sys.stderr)
             return 1
-        snapshot = os.path.join(root, sorted(os.listdir(root))[-1])
     index = json.load(open(os.path.join(snapshot, "model.safetensors.index.json")))
     weight_map = index["weight_map"]
     quant = json.load(open(os.path.join(snapshot, "hf_quant_config.json")))

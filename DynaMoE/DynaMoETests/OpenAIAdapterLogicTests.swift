@@ -117,13 +117,18 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         XCTAssertTrue(turns[2].text.contains("all green"))
 
         // The arm Inkling 2 takes: its tool message header is the TOOL'S NAME, so
-        // the id is resolved against the assistant turn's declared call.
+        // the id is resolved against the assistant turn's declared call -- and
+        // the payload travels BARE, because that template writes the name itself
+        // (`<|message_tool|>NAME<|content_text|>`). A "Function result (…)"
+        // wrapper here would be a second copy of the name in a vocabulary the
+        // template never writes, and it is what the in-app path does not send
+        // either.
         let named = try OpenAIAdapter.splitMessages(
             request.messages, namesToolResults: true
         )
         XCTAssertEqual(named.turns[2].kind, .toolResult(name: "shell_run"))
-        XCTAssertTrue(named.turns[2].text.contains("Function result (shell_run)"))
-        XCTAssertTrue(named.turns[2].text.contains("all green"))
+        XCTAssertEqual(named.turns[2].text, "all green")
+        XCTAssertFalse(named.turns[2].text.contains("Function result ("))
         XCTAssertEqual(named.turns.map(\.role), turns.map(\.role))
     }
 

@@ -41,6 +41,7 @@ and that a missing checkpoint or prompt is the named refusal `main` prints.
 import json
 import os
 import sys
+import tempfile
 
 from inkling2_snapshot import SNAPSHOT_ENV, snapshot_from_environment
 
@@ -178,14 +179,20 @@ def selftest():
         else:
             raise AssertionError("a missing checkpoint was not refused by name")
 
-        SNAPSHOT = saved_snapshot
-        PROMPT_PATH = "/nonexistent/inkling2-prompt.txt"
-        try:
-            main()
-        except SystemExit as error:
-            assert "no prompt at" in str(error), error
-        else:
-            raise AssertionError("a missing prompt was not refused by name")
+        # The prompt arm needs a snapshot that EXISTS, or `main` refuses the
+        # snapshot first and the assertion below reads the wrong sentence -- which
+        # is what happened on every machine without the checkpoint, i.e. exactly
+        # the machine this mode advertises. An empty scratch directory is enough:
+        # the prompt is refused right after the snapshot check, before torch.
+        with tempfile.TemporaryDirectory() as scratch:
+            SNAPSHOT = scratch
+            PROMPT_PATH = "/nonexistent/inkling2-prompt.txt"
+            try:
+                main()
+            except SystemExit as error:
+                assert "no prompt at" in str(error), error
+            else:
+                raise AssertionError("a missing prompt was not refused by name")
     finally:
         SNAPSHOT, PROMPT_PATH = saved_snapshot, saved_prompt
 

@@ -414,7 +414,12 @@ nonisolated public enum Inkling2ActivationQuantizer {
             let blockAmax = block.reduce(Float(0)) { max($0, abs($1)) }
             let scale = roundUpPowerOfTwo(blockAmax / 448.0)
             let scaleCode = Inkling2Element.encodeE8M0(scale)
-            let decodedScale = Inkling2Element.decodeE8M0(scaleCode)
+            // The same zero-byte rule the readers use: byte 0 is +0.0, not the
+            // format's 2^-127. Decoding it the format's way here made this
+            // quantizer hand out NON-ZERO codes for a block whose scale byte says
+            // zero, i.e. it disagreed with its own dequantizer and with both
+            // device kernels.
+            let decodedScale = Inkling2Element.decodeScale(scaleCode, as: .e8m0)
             blockScales.append(scaleCode)
             for value in block {
                 let scaled = decodedScale > 0 ? value / decodedScale : 0
@@ -509,12 +514,19 @@ nonisolated public enum Inkling2Math {
 
     /// `tau = 1 + alpha * log(max((position + 1) / floor, 1))`, applied on
     /// full-attention layers only.
+    ///
+    /// A floor of 0 (or a non-positive alpha) is scaling OFF and answers 1: the
+    /// config calls alpha meaningless there, and this used to read it anyway
+    /// through `max(1, floor)`, so a checkpoint declaring `floor: 0` beside a
+    /// negative alpha ran with a negative query scale (tau -22 at position 100)
+    /// instead of the unscaled graph the same comment promised.
     public static func logScale(
         position: Int,
         alpha: Float,
         floor: Int
     ) -> Float {
-        let ratio = Float(position + 1) / Float(max(1, floor))
+        guard floor > 0, alpha > 0 else { return 1 }
+        let ratio = Float(position + 1) / Float(floor)
         return 1 + alpha * log(max(ratio, 1))
     }
 

@@ -41,15 +41,44 @@ func inkling2MetalShardBuffers(_ summary: ModelSummary, device: MTLDevice) throw
         coalescesExpertBanks: true
     )
     var buffers: [UInt32: MTLBuffer] = [:]
+    var unmapped: [String] = []
     for shard in segmented.shards {
         let length = Int(shard.length)
-        guard length > 0, length <= Int(device.maxBufferLength),
-              let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)) else { continue }
-        if let buffer = device.makeBuffer(
-            bytesNoCopy: pointer, length: length, options: .storageModeShared, deallocator: nil
-        ) { buffers[shard.index] = buffer }
+        guard length > 0 else { continue }
+        guard length <= Int(device.maxBufferLength),
+              let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+              let buffer = device.makeBuffer(
+                bytesNoCopy: pointer, length: length, options: .storageModeShared, deallocator: nil
+              ) else {
+            unmapped.append(shard.filename)
+            continue
+        }
+        buffers[shard.index] = buffer
+    }
+    // FAILED LOUDLY, not skipped: a case that runs against a partially mapped
+    // checkpoint fails later in a numeric assertion that names neither this
+    // allocation nor the memory pressure behind it. The sibling Nanbeige support
+    // already asserts its count for the same reason.
+    guard unmapped.isEmpty else {
+        throw Inkling2ShardMappingFailed(
+            shards: unmapped, deviceLimit: Int(device.maxBufferLength)
+        )
     }
     return buffers
+}
+
+/// A segmented shard the test could not map, so every case after it would
+/// compare against a partial model.
+struct Inkling2ShardMappingFailed: LocalizedError {
+    let shards: [String]
+    let deviceLimit: Int
+
+    var errorDescription: String? {
+        "\(shards.count) shard(s) could not be mapped as Metal buffers "
+            + "(\(shards.prefix(4).joined(separator: ", "))"
+            + (shards.count > 4 ? ", ..." : "") + "; the device limit is \(deviceLimit) bytes). "
+            + "A numeric failure after this would name the wrong cause."
+    }
 }
 
 /// The snapshot suffix the port's rules, bindings and goldens were checked on.

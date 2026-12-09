@@ -155,7 +155,7 @@ What it supports, and what it costs:
   refused; a moved graph or tokenizer is refused by name instead of answering out of a graph nobody checked.
   The identity is content rather than a revision id, because two hub revisions of this model are the same
   bytes here - a directory-keyed check would have refused the one `main` names.
-* **KV in FP32 or INT8**, chosen in Settings per turn. INT8 is one signed byte plus an FP16 scale per KV head and token, read directly by the device attention - and it is the *cheaper* form at depth, not the cheaper-but-slower one: on a 32,768-position walk INT8 runs **1763 s (56.6 ms per position) against FP32's 1832 s (59.8-60.2)**, at a quarter of the KV bytes, with the same greedy token. Both forms batch their prefill.
+* **KV in FP32 or INT8**, chosen in Settings per turn. INT8 is one signed byte plus an FP16 scale per KV head and token, read directly by the device attention - and it is the *cheaper* form at depth, not the cheaper-but-slower one: on a 32,768-position walk INT8 runs **1763 s (53.8 ms per position) against FP32's 1832 s (55.9 ms per position)**, at a quarter of the KV bytes, with the same greedy token. Both forms batch their prefill.
 
 Closed by decision: **DSpark** (the checkpoint's draft head) is not wired and will not be. Phase 8's gate
 requires widths 2-8 to beat ordinary decode after every cost, and the deciding numbers come from the

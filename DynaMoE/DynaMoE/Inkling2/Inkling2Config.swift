@@ -1418,9 +1418,18 @@ nonisolated public struct Inkling2VisionSpec: Sendable, Equatable {
 
     /// ViT tokens the same picture produces: each language cell is
     /// `adapterMergeSize^2` native subpatches of `nativePatchSize` pixels.
+    ///
+    /// Saturated like `languagePositions`, and for the same reason: the
+    /// positions count already answers `Int.max` for a crafted pair, and
+    /// multiplying that by the merge area trapped -- re-introducing exactly the
+    /// crash the saturation exists to prevent.
     public func towerTokens(width: Int, height: Int) -> Int {
-        languagePositions(width: width, height: height)
-            * max(1, adapterMergeSize) * max(1, adapterMergeSize)
+        let positions = languagePositions(width: width, height: height)
+        let merge = max(1, adapterMergeSize)
+        let (perCell, mergeOverflow) = merge.multipliedReportingOverflow(by: merge)
+        guard !mergeOverflow else { return Int.max }
+        let (tokens, overflow) = positions.multipliedReportingOverflow(by: perCell)
+        return overflow ? Int.max : tokens
     }
 
     /// Rows the tower emits per language position: one merged output row.

@@ -30,11 +30,18 @@ final class Inkling2VisionTests: XCTestCase {
     // MARK: Goldens
 
     private func dump() throws -> [String: Any] {
-        guard FileManager.default.fileExists(atPath: Self.dumpPath),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: Self.dumpPath)),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        // ABSENCE is a skip; a file that exists but cannot be read or parsed is
+        // a FAILURE. The producer writes in place, so an interrupted run leaves
+        // a truncated dump, and `try?` on both steps reported that as "no dump"
+        // -- the only tower gate silently not running.
+        guard FileManager.default.fileExists(atPath: Self.dumpPath) else {
             throw XCTSkip("no vision dump at \(Self.dumpPath): run Tools/inkling2_vision_goldens.py")
         }
+        let data = try Data(contentsOf: URL(fileURLWithPath: Self.dumpPath))
+        let object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "the vision dump at \(Self.dumpPath) is not a JSON object (truncated?)"
+        )
         // The dump records which checkpoint produced its numbers, and a dump
         // from another revision would fail every stage and blame the tower.
         try inkling2RequireReferenceSnapshot(object)
@@ -83,6 +90,26 @@ final class Inkling2VisionTests: XCTestCase {
             }
         }
         return values
+    }
+
+    /// FNV-1a 64 over the picture as little-endian Float32, the same reduction
+    /// `Tools/inkling2_vision_goldens.py`'s `pixel_digest` performs.
+    ///
+    /// The sum beside it is permutation-blind: a transposed fill, a reordered
+    /// cell or two swapped pixels all collide under it, and only the digest over
+    /// the tensor's own byte order can tell a picture from its shuffle. The
+    /// producer has always dumped it; nothing on this side read it.
+    static func pixelDigest(_ pixels: [Float]) -> String {
+        var digest: UInt64 = 0xCBF2_9CE4_8422_2325
+        let prime: UInt64 = 0x0000_0100_0000_01B3
+        for value in pixels {
+            var bits = value.bitPattern.littleEndian
+            for _ in 0..<4 {
+                digest = (digest ^ UInt64(bits & 0xFF)) &* prime
+                bits >>= 8
+            }
+        }
+        return String(format: "%016llx", digest)
     }
 
     private func floats(_ value: Any?) -> [Float] {
@@ -762,6 +789,10 @@ final class Inkling2VisionTests: XCTestCase {
         XCTAssertEqual(pixels.count, goldens["pixelCount"] as? Int)
         let checksum = Float(pixels.reduce(0.0) { $0 + Double($1) })
         XCTAssertEqual(checksum, (goldens["pixelChecksum"] as? NSNumber)?.floatValue ?? .nan, accuracy: 0.01)
+        XCTAssertEqual(
+            Self.pixelDigest(pixels), goldens["pixelDigest"] as? String,
+            "the picture's ORDER, which the sum cannot see"
+        )
 
         // The resample, independently of the tower.
         let referenceIndices = (goldens["interpolation"] as? [String: Any])?["indices"] as? [[Int]] ?? []

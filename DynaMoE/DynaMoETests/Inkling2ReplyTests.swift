@@ -131,7 +131,15 @@ final class Inkling2ReplyTests: XCTestCase {
             + #"{"command": "ls"}"#
             + markers.model + markers.contentText + "the answer" + markers.endMessage
         let full = Inkling2Reply.split(text, markers: markers)
-        XCTAssertEqual(full.content, "the answer")
+        // The abandoned attempt is kept as PROSE -- the same bytes
+        // `removingCallBlocks` keeps -- with the invoke marker dropped, and the
+        // next block's text follows it. That is the documented rule for a call
+        // the model never framed, and this assertion used to demand the bytes be
+        // dropped, which no frame could satisfy without shrinking the stream.
+        // What must never happen is the next block's role/content markers
+        // landing in `content` (below), or a later frame taking any of this back
+        // (the prefix loop).
+        XCTAssertEqual(full.content, #"shell_run {"command": "ls"}the answer"#)
         for marker in [markers.model, markers.contentText, markers.contentInvokeToolJSON] {
             XCTAssertFalse(full.content.contains(marker), "content carries \(marker)")
         }

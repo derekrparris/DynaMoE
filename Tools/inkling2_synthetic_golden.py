@@ -168,11 +168,21 @@ def capture(fixture):
     with torch.no_grad():
         out = model(torch.tensor([IDS]))
 
+    # The checkpoint PADS its unembedding (`vocab_size` 128 against
+    # `unpadded_vocab_size` 120) and the port returns only the unpadded rows, so
+    # the reference's padded tail is not this model's output. Keeping it made
+    # every comparison fail on width alone (`rel()` answers infinity when the
+    # counts differ), i.e. the golden could never pass once it was regenerated.
+    logits = out.logits[0, -1].float()
+    text_config = getattr(model.config, "text_config", model.config)
+    unpadded = getattr(text_config, "unpadded_vocab_size", None)
+    if isinstance(unpadded, int) and 0 < unpadded <= logits.numel():
+        logits = logits[:unpadded]
     return {
         "ids": list(IDS),
         "visits": [entry["output"] for entry in visits],
         "postAttention": [entry["output"] for entry in post_attention],
-        "logits": out.logits[0, -1].float().tolist(),
+        "logits": logits.tolist(),
     }
 
 

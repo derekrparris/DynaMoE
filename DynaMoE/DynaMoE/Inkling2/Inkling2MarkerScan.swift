@@ -176,6 +176,15 @@ nonisolated public enum Inkling2MarkerScan {
         guard let firstCloser else { return .unwritten }
         // The fallback is reported as a closer either way; a caller that settles
         // text asks `closerEndsBlock` before advancing past it.
+        //
+        // A structural opener before the closer is deliberately NOT treated as
+        // abandoning the block here. A body may QUOTE any marker -- the
+        // renderer writes its body verbatim, and `splitRenderedAssistantTurn`
+        // has to rebuild a turn whose answer contains one -- so an opener
+        // inside a body is indistinguishable from the next block's, and cutting
+        // at it refused text this family's own renderer produced. The cost is
+        // the other reading (two blocks where the first was never closed); the
+        // reply reducer bounds that by settling decided prose in order.
         return .closer(
             framedCloser(
                 in: text, first: firstCloser, limit: end, markers: markers, isFinal: isFinal

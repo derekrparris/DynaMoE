@@ -61,7 +61,12 @@ nonisolated public struct Inkling2VisionLayout: Sendable, Equatable {
     /// A grid with a positive side on both axes: the only one `encode` can run.
     public var isValid: Bool { cellRows > 0 && cellColumns > 0 }
 
-    public var cellSize: Int { merge * patchSize }
+    public var cellSize: Int {
+        // Saturated like every other derived count here: both sides come from a
+        // downloaded config and a crafted pair must not trap.
+        let (value, overflow) = merge.multipliedReportingOverflow(by: patchSize)
+        return overflow ? Int.max : value
+    }
     public var cellCount: Int { product(cellRows, cellColumns) }
     public var patchRows: Int { product(cellRows, merge) }
     public var patchColumns: Int { product(cellColumns, merge) }
@@ -90,23 +95,54 @@ nonisolated public struct Inkling2VisionLayout: Sendable, Equatable {
     /// then row-block then col-block), with the reference's 1-based numbering
     /// for patches and `(0, 0)` for the class token.
     public func position(ofPatch index: Int) -> (row: Int, column: Int) {
-        let perCell = merge * merge
+        // Both divisors and both products are guarded: this is a public value and
+        // a crafted grid (`cellColumns == 0`, a saturated side) must not trap, the
+        // same rule `languagePositions` states. A valid grid answers exactly what
+        // it always did.
+        let side = max(1, merge)
+        let columns = max(1, cellColumns)
+        let (perCell, overflow) = side.multipliedReportingOverflow(by: side)
+        guard !overflow else { return (1, 1) }
         let cell = index / perCell
         let within = index % perCell
-        let rowBlock = within / merge
-        let columnBlock = within % merge
+        let rowBlock = within / side
+        let columnBlock = within % side
         return (
-            (cell / cellColumns) * merge + rowBlock + 1,
-            (cell % cellColumns) * merge + columnBlock + 1
+            saturatingSum(saturatingProduct(cell / columns, side), rowBlock, 1),
+            saturatingSum(saturatingProduct(cell % columns, side), columnBlock, 1)
         )
     }
 
     /// The pixel offset of one 20x20 patch's first value inside `pixelValues`.
     public func pixelOffset(cell: Int, rowBlock: Int, columnBlock: Int) -> Int {
-        let perCell = cellSize * cellSize * channels
-        return cell * perCell
-            + rowBlock * patchSize * cellSize * channels
-            + columnBlock * patchSize * channels
+        // Every term is a checked product and the sum saturates (see
+        // `position(ofPatch:)`); `product` already answers `Int.max` on
+        // overflow, so the arithmetic below cannot trap.
+        let perCell = product(cellSize, cellSize, channels)
+        let rowStep = product(patchSize, cellSize, channels)
+        let columnStep = product(patchSize, channels)
+        var total = 0
+        for term in [product(cell, perCell), product(rowBlock, rowStep), product(columnBlock, columnStep)] {
+            let (value, overflow) = total.addingReportingOverflow(term)
+            total = overflow ? Int.max : value
+        }
+        return total
+    }
+
+    /// `a * b`, saturated instead of trapping.
+    private func saturatingProduct(_ a: Int, _ b: Int) -> Int {
+        let (value, overflow) = a.multipliedReportingOverflow(by: b)
+        return overflow ? Int.max : value
+    }
+
+    /// `a + b + c`, saturated instead of trapping.
+    private func saturatingSum(_ a: Int, _ b: Int, _ c: Int) -> Int {
+        var total = a
+        for addend in [b, c] {
+            let (value, overflow) = total.addingReportingOverflow(addend)
+            total = overflow ? Int.max : value
+        }
+        return total
     }
 }
 
@@ -381,7 +417,10 @@ nonisolated public final class Inkling2VisionForward {
 
         // 2. Position embeddings: bilinear resample of the learned square table,
         // one gather per patch, weighted 2x2.
-        let side = spec.posembGridSize
+        // Floored exactly as the initializer's own check floors it: the table
+        // was sized for `max(1, side)`, so reading the raw field here let a
+        // mutated spec clamp every tap to -1 and index before the table.
+        let side = max(1, spec.posembGridSize)
         for index in 0..<patchCount {
             let position = layout.position(ofPatch: index)
             let (tapIndices, tapWeights) = Inkling2VisionMath.interpolationTaps(

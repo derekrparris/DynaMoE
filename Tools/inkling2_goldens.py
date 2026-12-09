@@ -85,6 +85,7 @@ import sys
 from collections import Counter
 
 from inkling2_snapshot import (
+    resolve_file_argument,
     resolve_snapshot,
     snapshot_from_environment,
     snapshot_name,
@@ -116,17 +117,42 @@ def refuse_dtype_overwrite(path, dtype):
     dtype, so a `--dtype bfloat16` run would silently become the float32
     yardstick they compare against.
     """
-    try:
+    if holds_other_dtype(path, dtype):
         with open(path) as handle:
-            existing = json.load(handle)
-    except (OSError, ValueError):
-        return
-    recorded = (existing.get("provenance") or {}).get("dtype")
-    if recorded and recorded != dtype:
+            recorded = (json.load(handle).get("provenance") or {}).get("dtype")
         raise SystemExit(
             f"{path} holds a {recorded} dump; this run is {dtype}. "
             "Move it aside or pass a different output path."
         )
+
+
+def holds_other_dtype(path, dtype):
+    """Whether `path` is a dump recorded for a DIFFERENT dtype than this run's.
+
+    The same rule `refuse_dtype_overwrite` enforces before a write, asked before
+    a DELETE: a refused run clears the gate's canonical name, and clearing a
+    file another dtype's run wrote would destroy the yardstick the guard above
+    exists to preserve.
+    """
+    try:
+        with open(path) as handle:
+            existing = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    recorded = (existing.get("provenance") or {}).get("dtype")
+    return bool(recorded) and recorded != dtype
+
+
+def refused_name(path):
+    """`.../x.json` -> `.../x.refused.json`, the name a refused run writes.
+
+    The same spelling `inkling2_logits_ref.py` uses, so a reader cannot tell
+    which producer made a `.refused` file. Appending to the whole path instead
+    (`x.json.refused`) lost the extension and made the two disagree.
+    """
+    stem, extension = os.path.splitext(path)
+    return stem + ".refused" + extension
+
 DEFAULT_PROMPT = "The capital of France is"
 
 # The name patterns candidates are pooled by. The three class names are quoted
@@ -868,7 +894,8 @@ def run_reference(argv):
         ids = [int(part) for part in args.ids.split(",") if part.strip()]
         text = None
     else:
-        source = open(args.prompt_file).read() if args.prompt_file else args.prompt
+        source = open(resolve_file_argument(args.prompt_file, "--prompt-file")).read() \
+            if args.prompt_file else args.prompt
         text, ids = render_prompt(source, args.effort)
     print(f"prompt: {len(ids)} token(s)")
 
@@ -1007,19 +1034,32 @@ def run_reference(argv):
     # stale bias dump is removed below -- an older run's numbers are not this
     # run's either.
     refused = bool(problems) and not args.diagnostics_only
-    out_path = args.out + ".refused" if refused else args.out
+    # Resolved ONCE, before any use: the write, the dtype guard and the removal
+    # below all have to name the same file, and `--out /tmp` or a `~` the shell
+    # did not expand used to fail inside `open()` with an error naming neither
+    # the argument nor the tool.
+    args.out = resolve_file_argument(args.out, "--out")
+    args.bias_out = resolve_file_argument(args.bias_out, "--bias-out")
+    out_path = refused_name(args.out) if refused else args.out
     refuse_dtype_overwrite(out_path, args.dtype)
     with open(out_path, "w") as handle:
         json.dump(payload, handle)
     print(f"wrote {out_path}: {len(payload['visits'])} visit(s), {len(logits)} logit(s), "
           f"{len(payload['messages'])} message entry(ies)")
     if refused:
-        try:
-            os.remove(args.out)
-        except OSError:
-            pass
+        # The canonical name is cleared so a partial dump is never read as
+        # verified -- but NOT when it belongs to another dtype: that dump is a
+        # different run's yardstick, and the guard above exists to keep it. Only
+        # the refused path was checked before.
+        if holds_other_dtype(args.out, args.dtype):
+            print(f"kept {args.out}: it holds another dtype's dump")
+        else:
+            try:
+                os.remove(args.out)
+            except OSError:
+                pass
 
-    bias_path = args.bias_out + ".refused" if refused else args.bias_out
+    bias_path = refused_name(args.bias_out) if refused else args.bias_out
     if bias_payload:
         refuse_dtype_overwrite(bias_path, args.dtype)
         with open(bias_path, "w") as handle:
@@ -1033,10 +1073,13 @@ def run_reference(argv):
             json.dump(bias_payload, handle)
         print(f"wrote {bias_path}: {len(capture.bias)} bias row(s)")
         if refused:
-            try:
-                os.remove(args.bias_out)
-            except OSError:
-                pass
+            if holds_other_dtype(args.bias_out, args.dtype):
+                print(f"kept {args.bias_out}: it holds another dtype's dump")
+            else:
+                try:
+                    os.remove(args.bias_out)
+                except OSError:
+                    pass
     else:
         print(f"no bias capture, so {args.bias_out} was not written")
         # ... and the PREVIOUS run's file is removed. It is another run's numbers
@@ -1044,11 +1087,17 @@ def run_reference(argv):
         # capture fail as a numeric mismatch (`XCTUnwrap` succeeded on the stale
         # file and the comparison then disagreed) -- the failure pointing at the
         # arithmetic when the capture was the problem.
-        try:
-            os.remove(args.bias_out)
-            print(f"removed the stale {args.bias_out} from an earlier run")
-        except OSError:
-            pass
+        # The same dtype rule as above: a stale dump of THIS run's dtype is
+        # another run's numbers under this gate's name, but another dtype's is a
+        # yardstick this run must not clear.
+        if holds_other_dtype(args.bias_out, args.dtype):
+            print(f"kept {args.bias_out}: it holds another dtype's dump")
+        else:
+            try:
+                os.remove(args.bias_out)
+                print(f"removed the stale {args.bias_out} from an earlier run")
+            except OSError:
+                pass
     return 1 if problems and not args.diagnostics_only else 0
 
 

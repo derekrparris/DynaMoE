@@ -165,6 +165,17 @@ def check_paths(plan, root):
         elif absent and not marked:
             for path in absent:
                 findings.append(f"line {number}: `{path}` does not exist (mark the line `as built` or `not built`)")
+        elif absent and "as built" in line and len(absent) == len(paths):
+            # `as built` promises the responsibility MOVED and that the line
+            # names where. A line where nothing it names exists keeps that
+            # promise vacuously, which is how a typo of a real file is silenced:
+            # the misspelt path is merely absent, exactly like an unbuilt one.
+            # `not built` makes no such promise and is left alone.
+            for path in absent:
+                findings.append(
+                    f"line {number}: marked `as built`, but no path on it exists -- "
+                    f"if `{path}` is a typo the marker is silencing it"
+                )
     return findings, checked
 
 
@@ -239,9 +250,12 @@ def check_numbering(plan):
     # trailing one is stripped before it is read -- with the old pattern that
     # spelling did not match the record at all, so a phase-local record written
     # that way escaped BOTH the misfiling check and the phase's own 1..N check.
+    # `(` is a terminator too: `**Progress: slice 1 (duplicate)**` is a record,
+    # and leaving it out made exactly that spelling invisible to the duplicate
+    # scan -- the one thing a repeated record is written to show.
     record = re.compile(
         r"^[\s>]*(?:[-*+]\s+|\d+\.\s+)?\*\*(Progress|Status): ([A-Za-z0-9 ,]*?)slice "
-        r"(\d+)(?=\s*(?:[,.)]|\*\*|$))",
+        r"(\d+)(?=\s*(?:[,.)(]|\*\*|$))",
         re.M,
     )
     global_numbers, scoped = [], {}

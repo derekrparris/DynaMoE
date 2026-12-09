@@ -1163,10 +1163,16 @@ def selftest():
     # path: recording the absolute path made all four consumers skip on every
     # machine, including the one that wrote the dump, and nothing here checked
     # it. All three payloads carry it, so all three are asked.
+    #
+    # `provenance_problems` COLLECTS into the list it is given and returns None,
+    # so `assert not provenance_problems(payload, [])` could never fail. The
+    # list is the answer.
     for label, payload in (("prompt", prompt), ("tail", tail), ("greedy", greedy)):
-        assert not provenance_problems(payload, []), (
+        problems = []
+        provenance_problems(payload, problems)
+        assert not problems, (
             f"the {label} dump's provenance would be refused by its gate: "
-            + "; ".join(provenance_problems(payload, []))
+            + "; ".join(problems)
         )
 
     # Every check must reject the defect it exists for: a checker that accepts

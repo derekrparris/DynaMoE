@@ -247,12 +247,22 @@ nonisolated public enum Inkling2Reply {
                 // The object closed and no closer followed it, so this was never
                 // a framed call and every marker inside it was data. Framing
                 // resumes past the object, and whatever opens next ends the
-                // attempt. At the FINAL render those bytes are prose -- the same
-                // bytes `removingCallBlocks` keeps -- so they are appended
-                // below instead of being dropped with the unframed call.
+                // attempt. Those bytes are prose -- the same bytes
+                // `removingCallBlocks` keeps -- so they are appended below
+                // instead of being dropped with the unframed call.
                 boundary = Inkling2MarkerScan.boundary(
                     in: text, from: resume, markers: markers, isFinal: isFinal
                 )?.range
+                // Once another block's OPENER ends the attempt, no later frame
+                // can turn these bytes into a call, so the prose is DECIDED and
+                // is emitted in order by the boundary branch below rather than
+                // at the final render. Holding it to `isFinal` put it BEFORE
+                // text an earlier frame had already streamed (the next block's
+                // own), so the final snapshot stopped extending what was sent
+                // and `safeStreamDelta` answered "" for the rest of the turn.
+                // While the attempt is still followed by a closer -- or by
+                // nothing -- it can still become a call, so it stays withheld
+                // until the render is final.
                 if isFinal { proseEnd = boundary?.lowerBound ?? text.endIndex }
             case .payloadOpen:
                 // The payload is still arriving, so NOTHING of this block is
@@ -278,21 +288,32 @@ nonisolated public enum Inkling2Reply {
             }
             guard let boundary else {
                 if let proseEnd {
-                    content += text[cursor..<proseEnd].replacingOccurrences(
+                    // The tail may be a PARTIAL marker (`<|message_mo`), which
+                    // the next frame completes into framing. Settling it now
+                    // would put it on the wire as text and the next frame would
+                    // take it back, so it is held exactly as the
+                    // unterminated-block branch above holds it.
+                    let prose = text[cursor..<proseEnd].replacingOccurrences(
                         of: markers.contentInvokeToolJSON, with: " "
                     )
+                    let held = Inkling2MarkerScan.structuralOpeners(markers).map {
+                        trailingMarkerPrefixLength(prose, marker: $0)
+                    }.max() ?? 0
+                    content += String(prose.dropLast(held))
                 }
                 break walk
             }
             // Another block opened first: this one can never be completed (a
-            // later frame cannot take the marker back), so it stays dropped and
-            // the loop top reads the marker that ended it.
+            // later frame cannot take the marker back), so the bytes up to it
+            // are DECIDED prose and are emitted in order here -- not only at the
+            // final render. Holding them back put them BEFORE text an earlier
+            // frame had already streamed (the next block's own), and the final
+            // snapshot then stopped extending what was sent, which stalls the
+            // turn for every later delta.
             guard text[boundary.lowerBound...].hasPrefix(markers.endMessage) else {
-                if let proseEnd {
-                    content += text[cursor..<proseEnd].replacingOccurrences(
-                        of: markers.contentInvokeToolJSON, with: " "
-                    )
-                }
+                content += text[cursor..<boundary.lowerBound].replacingOccurrences(
+                    of: markers.contentInvokeToolJSON, with: " "
+                )
                 cursor = boundary.lowerBound
                 continue
             }
