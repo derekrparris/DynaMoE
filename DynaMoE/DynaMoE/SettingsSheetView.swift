@@ -103,6 +103,11 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// Where the selected tab is remembered. A control that opens Settings for
+    /// one specific fact writes this before opening, so the window lands on
+    /// the pane holding it instead of the default tab.
+    static let selectedDefaultsKey = "dynamoe_settings_selected_tab"
+
     var icon: String {
         switch self {
         case .general: return "gearshape"
@@ -172,7 +177,14 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 struct SettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
-    @State private var selectedTab: SettingsTab = .models
+    /// Persisted rather than `@State`: a deep link from the chat window sets
+    /// the key before opening Settings, and an already-open window must follow
+    /// it too. Remembering the last tab is the side effect, and a welcome one.
+    @AppStorage(SettingsTab.selectedDefaultsKey) private var selectedTabRaw: String = SettingsTab.models.rawValue
+    private var selectedTab: SettingsTab {
+        get { SettingsTab(rawValue: selectedTabRaw) ?? .models }
+        nonmutating set { selectedTabRaw = newValue.rawValue }
+    }
     @State private var sidebarSearchText: String = ""
     @State private var isPromptSavedFeedback: Bool = false
     @State private var repackingModelId: String? = nil
@@ -513,7 +525,10 @@ struct SettingsSheetView: View {
 
     // MARK: - Sidebar & Detail Shell
     private var settingsSidebar: some View {
-        List(selection: $selectedTab) {
+        List(selection: Binding(
+            get: { selectedTab },
+            set: { selectedTab = $0 }
+        )) {
             ForEach(filteredSettingsTabs) { tab in
                 Label {
                     Text(tab.rawValue)

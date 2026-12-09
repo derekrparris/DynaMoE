@@ -54,6 +54,40 @@ struct ChatDetailView: View {
     /// Whether the model's chat template exposes graded thinking levels
     /// (Spark X2.6's `reasoning_effort`). When false, the plain On/Off menu shows.
     var supportsThinkingLevels: Bool = false
+    /// The reasoning-effort values a CLOUD model accepts, in canonical order.
+    /// Empty hides the control, which is today's behaviour for every cloud
+    /// model with no known ladder.
+    var cloudReasoningOptions: [String] = []
+
+    /// The conversation's chosen effort, in the provider's own spelling. nil
+    /// renders "Default" and the request omits the field. Read through the
+    /// session binding this view already owns, so the composer needs no extra
+    /// callback just to store one field.
+    private var cloudReasoningEffort: String? {
+        session?.cloudReasoningEffort
+    }
+
+    /// The stored effort only when the current ladder still offers it. A stale
+    /// value (the model's ladder changed under an old conversation) renders as
+    /// Default here and is dropped at send time by the same rule.
+    private var selectedCloudReasoningEffort: String? {
+        guard let effort = cloudReasoningEffort,
+              cloudReasoningOptions.contains(effort) else { return nil }
+        return effort
+    }
+
+    private func setCloudReasoningEffort(_ effort: String?) {
+        $session.wrappedValue?.cloudReasoningEffort = effort
+    }
+
+    /// Whether this conversation's backend is a cloud provider, independent of
+    /// whether a ladder is known: the menu is shown for every cloud model so
+    /// the control lives where the local Thinking menu does.
+    private var isCloudConversation: Bool {
+        isCloudModelActive
+            || CloudModelAddress.isCloudPath(session?.selectedModelPath)
+            || CloudModelAddress.isCloudModelId(session?.selectedModelId)
+    }
     /// Whether the active model can be sent images. Cloud models opt in per model
     /// in Settings; local weights report true only for a checkpoint that ships a
     /// vision tower, and the composer refuses an attachment for every other
@@ -1486,11 +1520,71 @@ struct ChatDetailView: View {
                         // Thinking dropdown beside Model Selector (shown only if the loaded
                         // model supports thinking). Level-capable models (Spark X2.6's
                         // `reasoning_effort`) get High/Low/Off instead of plain on/off.
-                        // Cloud reasoning follows the provider's own default:
-                        // the OpenAI-compatible surface has no portable
-                        // on/off switch, so the control is hidden rather than
-                        // pretending to change anything.
-                        if supportsThinking && !isCloudModelActive && supportsThinkingLevels {
+                        // A CLOUD model has no portable thinking switch, but a
+                        // provider that publishes -- or names in a refusal -- an
+                        // effort ladder gets its own menu. The values are the
+                        // provider's own words (`max`, `none`), which the
+                        // engine's two-level ThinkingEffort cannot represent,
+                        // so this branch is deliberately separate.
+                        if isCloudConversation {
+                            Menu {
+                                Button(action: {
+                                    setCloudReasoningEffort(nil)
+                                }) {
+                                    HStack {
+                                        if selectedCloudReasoningEffort == nil {
+                                            Image(systemName: "checkmark")
+                                        }
+                                        Label("Default (Provider Decides)", systemImage: "cloud")
+                                    }
+                                }
+                                if cloudReasoningOptions.isEmpty {
+                                    Divider()
+                                    Button("No effort levels discovered") {}
+                                        .disabled(true)
+                                    if let onOpenSettings {
+                                        Button(action: {
+                                            // The reasoning controls live on the
+                                            // Cloud Providers pane; land there
+                                            // rather than on the default tab.
+                                            UserDefaults.standard.set(
+                                                SettingsTab.cloud.rawValue,
+                                                forKey: SettingsTab.selectedDefaultsKey
+                                            )
+                                            onOpenSettings()
+                                        }) {
+                                            Label("Configure in Settings…", systemImage: "slider.horizontal.3")
+                                        }
+                                    }
+                                }
+                                ForEach(cloudReasoningOptions, id: \.self) { option in
+                                    Button(action: {
+                                        setCloudReasoningEffort(option)
+                                    }) {
+                                        HStack {
+                                            if selectedCloudReasoningEffort == option {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label(
+                                                CloudReasoningVocabulary.displayName(for: option),
+                                                systemImage: "brain"
+                                            )
+                                        }
+                                    }
+                                }
+                            } label: {
+                                thinkingMenuLabel(
+                                    selectedCloudReasoningEffort.map {
+                                        "Reasoning \(CloudReasoningVocabulary.displayName(for: $0))"
+                                    } ?? (cloudReasoningOptions.isEmpty ? "Reasoning" : "Reasoning Default"),
+                                    isOn: selectedCloudReasoningEffort != nil
+                                )
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("Reasoning effort this cloud model accepts; Default omits the field so the provider decides")
+                            .transition(.opacity.combined(with: .scale))
+                        } else if supportsThinking && !isCloudModelActive && supportsThinkingLevels {
                             let activeEffort: ThinkingEffort? = isThinkingEnabled ? (thinkingEffort ?? .high) : nil
                             Menu {
                                 Button(action: {

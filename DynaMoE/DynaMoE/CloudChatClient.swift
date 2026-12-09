@@ -42,15 +42,21 @@ public nonisolated struct CloudModelCatalogEntry: Equatable, Sendable {
     public let id: String
     public let contextWindowTokens: Int?
     public let maxOutputTokens: Int?
+    /// The reasoning-effort values the provider publishes for this model, in
+    /// canonical order; nil when the catalog is silent (unknown) and an EMPTY
+    /// array when it states there is no reasoning control at all.
+    public let reasoningEffortValues: [String]?
 
     public init(
         id: String,
         contextWindowTokens: Int? = nil,
-        maxOutputTokens: Int? = nil
+        maxOutputTokens: Int? = nil,
+        reasoningEffortValues: [String]? = nil
     ) {
         self.id = id
         self.contextWindowTokens = contextWindowTokens
         self.maxOutputTokens = maxOutputTokens
+        self.reasoningEffortValues = reasoningEffortValues
     }
 }
 
@@ -78,11 +84,24 @@ nonisolated protocol CloudChatServicing: Sendable {
     /// only knows how to read ids inherits the default below and reports no
     /// limits, which keeps the registration behaviour it already had.
     func fetchModelCatalog() async throws -> [CloudModelCatalogEntry]
+
+    /// Asks one model which reasoning-effort values it accepts.
+    ///
+    /// A provider is not obliged to publish a ladder anywhere, so the only
+    /// universal source is its own refusal: the request carries a value no
+    /// provider accepts and the error body usually names the real set. A
+    /// service without this ability answers `.noLadder`, so the caller keeps
+    /// whatever it already knew instead of inventing options.
+    func probeReasoningLadder(model: String) async -> CloudReasoningProbeOutcome
 }
 
 extension CloudChatServicing {
     func fetchModelCatalog() async throws -> [CloudModelCatalogEntry] {
         try await fetchModelIds().map { CloudModelCatalogEntry(id: $0) }
+    }
+
+    func probeReasoningLadder(model: String) async -> CloudReasoningProbeOutcome {
+        .noLadder
     }
 }
 
@@ -231,6 +250,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// latch keyed by endpoint leaks state between tests and between cases of
     /// one test, which is why the singleton needed a `reset()` seam at all.
     private let cacheHintMemory: CloudCacheHintMemory
+    /// The reasoning-refusal latch, injected for the same isolation reason.
+    private let reasoningMemory: CloudReasoningMemory
+    /// The provider this endpoint belongs to, so a refusal the provider states
+    /// can be recorded where Settings and the send path will read it. nil in
+    /// tests that build a bare service, which keeps them off UserDefaults.
+    private let providerId: String?
 
     init(
         chatURL: URL,
@@ -239,13 +264,17 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         requestTimeout: TimeInterval,
         session: URLSession? = nil,
         cacheHints: CloudCacheHints = .affinity,
-        cacheHintMemory: CloudCacheHintMemory = .shared
+        cacheHintMemory: CloudCacheHintMemory = .shared,
+        reasoningMemory: CloudReasoningMemory = .shared,
+        providerId: String? = nil
     ) {
         self.chatURL = chatURL
         self.modelsURL = modelsURL
         self.apiKey = apiKey
         self.cacheHints = cacheHints
         self.cacheHintMemory = cacheHintMemory
+        self.reasoningMemory = reasoningMemory
+        self.providerId = providerId
 
         if let session {
             self.session = session
@@ -292,6 +321,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         let tools: [ToolDefinition]?
         let toolChoice: String?
         let promptCacheKey: String?
+        let reasoningEffort: String?
 
         enum CodingKeys: String, CodingKey {
             case model, messages, stream, temperature, stop, tools
@@ -301,6 +331,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             case maxTokens = "max_tokens"
             case toolChoice = "tool_choice"
             case promptCacheKey = "prompt_cache_key"
+            case reasoningEffort = "reasoning_effort"
         }
     }
 
@@ -402,7 +433,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         cacheKeyIsSent: Bool? = nil,
         affinityIsSent: Bool? = nil,
         sessionIdIsSent: Bool? = nil,
-        sessionAffinityIsSent: Bool? = nil
+        sessionAffinityIsSent: Bool? = nil,
+        reasoningEffortIsSent: Bool? = nil
     ) throws -> URLRequest {
         let wantsCacheKey = cacheKeyIsSent
             ?? (includeCacheKey && willSendCacheKey(params: params, model: model))
@@ -412,6 +444,16 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         let sendSessionAffinity = sessionAffinityIsSent
             ?? affinityIsSent
             ?? (includeAffinity && willSendAffinityHeader(.sessionAffinity, params: params))
+        // The effort is gated on the already-resolved decision for the same
+        // reason the cache key is: a refusal latched mid-turn must stop the
+        // field on the turn's LATER steps, even though the params value was
+        // fixed when the run began.
+        let sendReasoningEffort = reasoningEffortIsSent
+            ?? (params.reasoningEffort != nil
+                && reasoningMemory.acceptsReasoningEffort(
+                    endpoint: chatURL.absoluteString,
+                    model: model
+                ))
         let body = Body(
             model: model,
             messages: messages,
@@ -424,7 +466,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             stop: (params.stop?.isEmpty == false) ? params.stop : nil,
             tools: (tools?.isEmpty == false) ? tools : nil,
             toolChoice: (tools?.isEmpty == false) ? "auto" : nil,
-            promptCacheKey: wantsCacheKey ? params.sessionKey : nil
+            promptCacheKey: wantsCacheKey ? params.sessionKey : nil,
+            reasoningEffort: sendReasoningEffort ? params.reasoningEffort : nil
         )
         var request = URLRequest(url: chatURL)
         request.httpMethod = "POST"
@@ -477,6 +520,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     var includeCacheKey = true
                     var includeSessionId = true
                     var includeSessionAffinity = true
+                    var includeReasoningEffort = true
                     // Remembered only when the retry WITHOUT the field
                     // succeeds AND the refusal named the field. A 400 is not
                     // proof the field was the reason: an unknown model name, a
@@ -491,10 +535,16 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     var cacheKeyRejectionBody: String?
                     var retriedWithoutAffinity: Set<CloudAffinityHeader> = []
                     var affinityRejectionStatus: Int?
-                    // Five attempts: the initial one plus one per optional
+                    // The same discipline for `reasoning_effort`: a refusal is
+                    // only remembered once a request WITHOUT it is accepted and
+                    // the refusal named the field.
+                    var retriedWithoutReasoningEffort = false
+                    var reasoningRejectionStatus: Int?
+                    var reasoningRejectionBody: String?
+                    // Six attempts: the initial one plus one per optional
                     // hint (`stream_options`, `x-session-affinity`,
-                    // `x-session-id`, `prompt_cache_key`).
-                    for _ in 0..<5 {
+                    // `x-session-id`, `prompt_cache_key`, `reasoning_effort`).
+                    for _ in 0..<6 {
                         // Resolved BEFORE the send and reused by the retry
                         // predicate below: the latch is process-wide, so a
                         // concurrent request declaring this endpoint
@@ -504,6 +554,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                         let sentCacheKey = includeCacheKey && self.willSendCacheKey(params: params, model: model)
                         let sentSessionId = includeSessionId && self.willSendAffinityHeader(.sessionId, params: params)
                         let sentSessionAffinity = includeSessionAffinity && self.willSendAffinityHeader(.sessionAffinity, params: params)
+                        let sentReasoningEffort = includeReasoningEffort
+                            && params.reasoningEffort != nil
+                            && self.reasoningMemory.acceptsReasoningEffort(
+                                endpoint: self.chatURL.absoluteString,
+                                model: model
+                            )
                         // Encoding happens before URLSession is touched: a
                         // throw here is a local fault with no request to bill.
                         let request: URLRequest
@@ -517,7 +573,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                 includeCacheKey: includeCacheKey,
                                 cacheKeyIsSent: sentCacheKey,
                                 sessionIdIsSent: sentSessionId,
-                                sessionAffinityIsSent: sentSessionAffinity
+                                sessionAffinityIsSent: sentSessionAffinity,
+                                reasoningEffortIsSent: sentReasoningEffort
                             )
                         } catch {
                             let failure = CloudTurnFailure.transport(
@@ -616,6 +673,14 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                 affinityRejectionStatus = http.statusCode
                                 continue
                             }
+                            if sentReasoningEffort,
+                               Self.shouldRetryWithoutReasoningEffort(status: http.statusCode, body: body) {
+                                includeReasoningEffort = false
+                                retriedWithoutReasoningEffort = true
+                                reasoningRejectionStatus = http.statusCode
+                                reasoningRejectionBody = body
+                                continue
+                            }
                             if sentCacheKey,
                                Self.shouldRetryWithoutCacheKey(status: http.statusCode, body: body) {
                                 includeCacheKey = false
@@ -652,6 +717,27 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                         // the body's model, tools, size, or a transient gateway
                         // condition; a vague 400 is not evidence about this
                         // endpoint's schema, and the latch outlives the turn.
+                        if retriedWithoutReasoningEffort {
+                            let named = CloudReasoningProbe.namesReasoningEffortField(
+                                reasoningRejectionBody ?? ""
+                            )
+                            if named {
+                                self.reasoningMemory.declineReasoningEffort(
+                                    endpoint: self.chatURL.absoluteString,
+                                    model: model
+                                )
+                                if let providerId = self.providerId {
+                                    CloudReasoningPolicy.recordRefusal(
+                                        model: model,
+                                        providerId: providerId
+                                    )
+                                }
+                            }
+                            DiagLog.info(
+                                "CloudReasoning",
+                                "endpoint=\(self.chatURL.host ?? "provider") rejected reasoning_effort status=\(reasoningRejectionStatus ?? 0) retry_without_it_succeeded=true latched=\(named)"
+                            )
+                        }
                         if retriedWithoutCacheKey {
                             let named = Self.namesCacheKeyField(cacheKeyRejectionBody ?? "")
                             if named {
@@ -928,6 +1014,10 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         guard status == 400 || status == 422 else { return false }
         let lower = body.lowercased()
         if namesCacheKeyField(lower) { return true }
+        // A body about the reasoning effort is not about the cache key, and
+        // retrying without the key re-uploads the whole prompt for nothing.
+        // The reasoning retry (below) is the one that can clear this.
+        if CloudReasoningProbe.namesReasoningEffortField(lower) { return false }
         if CloudTurnFailure.indicatesContextOverflow(lower) { return false }
         if CloudTurnFailure.indicatesImageRejection(lower) { return false }
         // Words that name a different part of the request. "function" is here
@@ -947,6 +1037,24 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         ]
         if otherParts.contains(where: { lower.contains($0) }) { return false }
         return !transientRefusalMarkers.contains { lower.contains($0) }
+    }
+
+    /// Whether a rejection is worth retrying without `reasoning_effort`.
+    ///
+    /// The opposite posture to `shouldRetryWithoutCacheKey`'s blind retry: the
+    /// field is only dropped when the body NAMES it. A vague 400 could be the
+    /// model, the tools, the message shape or a gateway condition, and dropping
+    /// the operator's chosen effort on one of those would silently change the
+    /// answer they asked for. The two content refusals the chat path recovers
+    /// from itself are refused for the same reason they are there: a context
+    /// overflow or an image rejection is not about this field.
+    nonisolated static func shouldRetryWithoutReasoningEffort(status: Int, body: String) -> Bool {
+        guard status == 400 || status == 422 else { return false }
+        let lower = body.lowercased()
+        guard CloudReasoningProbe.namesReasoningEffortField(lower) else { return false }
+        if CloudTurnFailure.indicatesContextOverflow(lower) { return false }
+        if CloudTurnFailure.indicatesImageRejection(lower) { return false }
+        return true
     }
 
     /// Phrases a gateway uses for a condition that clears by itself. Re-sending
@@ -992,7 +1100,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 entries.append(CloudModelCatalogEntry(
                     id: id,
                     contextWindowTokens: contextWindowTokens(in: entry),
-                    maxOutputTokens: maxOutputTokens(in: entry)
+                    maxOutputTokens: maxOutputTokens(in: entry),
+                    reasoningEffortValues: reasoningEffortValues(in: entry)
                 ))
             }
         }
@@ -1014,7 +1123,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             return CloudModelCatalogEntry(
                 id: id,
                 contextWindowTokens: entry.contextWindowTokens,
-                maxOutputTokens: entry.maxOutputTokens
+                maxOutputTokens: entry.maxOutputTokens,
+                reasoningEffortValues: entry.reasoningEffortValues
             )
         }
     }
@@ -1062,6 +1172,47 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         return nil
     }
 
+    /// Reads whatever a catalog publishes about accepted effort values.
+    ///
+    /// Shapes, in order: models.dev's `reasoning_options` entries of type
+    /// effort, a `variants` object (or array of variant records) whose keys
+    /// name effort levels, this app's own `capabilities.reasoning_effort_values`
+    /// convention, and a bare `reasoning_effort_values` array. `reasoning:
+    /// false` is a definite "no control" and answers an EMPTY list, while
+    /// `reasoning: true` with no values stays nil: unknown, never "any value".
+    private nonisolated static func reasoningEffortValues(in entry: [String: Any]) -> [String]? {
+        if let reasoning = entry["reasoning"] as? Bool, reasoning == false { return [] }
+
+        var values: [String] = []
+        if let options = entry["reasoning_options"] as? [[String: Any]] {
+            for option in options
+            where (option["type"] as? String)?.lowercased() == "effort" {
+                if let list = option["values"] as? [String] {
+                    values.append(contentsOf: list)
+                }
+            }
+        }
+        if let variants = entry["variants"] as? [String: Any] {
+            values.append(contentsOf: variants.keys)
+        }
+        if let variants = entry["variants"] as? [[String: Any]] {
+            for variant in variants
+            where variant["reasoningEffort"] != nil || variant["reasoning_effort"] != nil {
+                if let id = variant["id"] as? String { values.append(id) }
+            }
+        }
+        if let capabilities = entry["capabilities"] as? [String: Any],
+           let list = capabilities["reasoning_effort_values"] as? [String] {
+            values.append(contentsOf: list)
+        }
+        if let list = entry["reasoning_effort_values"] as? [String] {
+            values.append(contentsOf: list)
+        }
+
+        let ordered = CloudReasoningVocabulary.canonicalOrder(values)
+        return ordered.isEmpty ? nil : ordered
+    }
+
     /// Reads a catalog number without inventing one. JSON bridges booleans as
     /// `NSNumber`, so the boolean check has to come first; a non-finite or
     /// oversized value is a units mistake, not capacity.
@@ -1091,6 +1242,54 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
 
     func fetchModelIds() async throws -> [String] {
         try await fetchModelCatalog().map(\.id)
+    }
+
+    /// One deliberately-refused request, to learn a model's effort ladder.
+    ///
+    /// Its own tiny request rather than `makeRequest`: the turn body's shape is
+    /// byte-pinned by tests and a probe must not be able to disturb it. A 4xx
+    /// never reaches inference, so the normal outcome costs nothing; the
+    /// exception is a provider that ACCEPTS the sentinel, which bills one
+    /// output token and teaches us nothing.
+    func probeReasoningLadder(model: String) async -> CloudReasoningProbeOutcome {
+        guard let body = CloudReasoningProbe.probeBody(model: model) else { return .noLadder }
+        var request = URLRequest(url: chatURL)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                bytes.task.cancel()
+                return .noLadder
+            }
+            guard !(200..<300).contains(http.statusCode) else {
+                // Accepted: the field exists but the ladder is unknown. Never
+                // invent options from this.
+                bytes.task.cancel()
+                return .noLadder
+            }
+            let body = await Self.drain(bytes, limit: 4096)
+            switch http.statusCode {
+            case 400, 422:
+                let summary = CloudChatClient.redactedErrorSummary(body, apiKey: apiKey)
+                if let ladder = CloudReasoningProbe.ladder(fromRefusalBody: summary) {
+                    return .ladder(ladder)
+                }
+                return .noLadder
+            case 401, 403, 404, 408, 409, 425, 429, 500...599:
+                // Credentials, quota or the server itself: hammering the rest
+                // of the catalog would only spend the same refusal again.
+                return .stopProbing
+            default:
+                return .noLadder
+            }
+        } catch {
+            return .stopProbing
+        }
     }
 
     private func fetchModelData() async throws -> Data {
@@ -1248,7 +1447,8 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
                 modelsURL: provider.modelsURL,
                 apiKey: apiKey,
                 requestTimeout: requestTimeout,
-                cacheHints: provider.resolvedCacheHints
+                cacheHints: provider.resolvedCacheHints,
+                providerId: provider.id
             )
         case .anthropic:
             self.service = AnthropicCloudChatService()
@@ -1333,6 +1533,13 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
             tools: tools,
             receipt: receipt
         )
+    }
+
+    /// One deliberately-refused request, to learn a model's effort ladder.
+    /// Transport details (and why a 4xx is normally unbilled) live on the
+    /// service's implementation; the flavor stub answers `.noLadder`.
+    public func probeReasoningLadder(model: String) async -> CloudReasoningProbeOutcome {
+        await service.probeReasoningLadder(model: model)
     }
 
     /// One plain completion, collected with the usage it was billed at.

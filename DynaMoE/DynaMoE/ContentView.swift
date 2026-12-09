@@ -535,6 +535,12 @@ struct ContentView: View {
     /// lengths still scanned the growing response, both of which scale with total
     /// history per token.
     @State private var sessionPersistRevision: UInt64 = 0
+    /// Bumped when a background reasoning probe writes its store, so the
+    /// composer re-resolves the ladder without a model scan.
+    @State private var reasoningDiscoveryRevision: UInt64 = 0
+    /// Models this process has already probed, so selecting one repeatedly
+    /// does not re-ask the provider.
+    @State private var reasoningProbedModelKeys: Set<String> = []
     private var sessions: [ChatSession] {
         get { sessionStorage.sessions }
         nonmutating set {
@@ -696,6 +702,27 @@ struct ContentView: View {
         }
         let session = activeSessionBinding.wrappedValue
         return supportsThinkingLevels(modelPath: session?.selectedModelPath, modelId: session?.selectedModelId)
+    }
+
+    /// The reasoning ladder the active conversation's CLOUD model resolves, or
+    /// nil when nothing is known (the composer then keeps today's behaviour).
+    ///
+    /// Resolved from the conversation's model, not the global selection: an
+    /// async send may resume after the user switched chats, the same hazard
+    /// `supportsVision(for:)` documents.
+    var activeCloudReasoningLadder: CloudReasoningLadder? {
+        // Reading the revision is what makes this re-resolve after a
+        // background probe writes the store.
+        _ = reasoningDiscoveryRevision
+        guard let session = activeSessionBinding.wrappedValue,
+              let cloud = cloudModelResolution(for: session) else { return nil }
+        return CloudReasoningPolicy.resolve(modelId: cloud.providerModelId, provider: cloud.provider)
+    }
+
+    /// The active conversation's chosen cloud effort, in the provider's own
+    /// spelling. nil means Default.
+    var cloudReasoningEffortForActiveSession: String? {
+        activeSessionBinding.wrappedValue?.cloudReasoningEffort
     }
 
     /// Whether the active model can be sent images. Cloud providers opt in per
@@ -1367,6 +1394,41 @@ struct ContentView: View {
         // not have one. The cloud sentinel is installed by now, so conversations
         // without an explicit model resolve to it.
         retirePlanModeUnsupportedByActiveBackend()
+        startReasoningDiscovery(
+            provider: resolved.provider,
+            providerModelId: resolved.providerModelId
+        )
+    }
+
+    /// Asks the provider, once per model per process, which reasoning levels it
+    /// accepts, so the composer's menu can appear without a Settings trip.
+    ///
+    /// Only when nothing is known already: a catalog ladder or an operator
+    /// override is a better answer than a probe. The probe is a
+    /// deliberately-refused request (normally unbilled, and the whole reason
+    /// `CloudReasoningProbe` exists); a failure just leaves the menu on
+    /// Default. It runs detached from the activation because a send awaits
+    /// that task and must not wait for discovery.
+    private func startReasoningDiscovery(provider: CloudProvider, providerModelId: String) {
+        guard CloudReasoningPolicy.resolve(modelId: providerModelId, provider: provider) == nil else { return }
+        let key = "\(provider.id)|\(providerModelId)"
+        guard reasoningProbedModelKeys.insert(key).inserted else { return }
+        // Attributes-only, so it cannot prompt; reading the key itself is left
+        // to the send path unless one is already accessible.
+        guard CloudSecretStore.shared.hasCurrentCredential(providerId: provider.id),
+              let client = CloudChatClient.makeStored(provider: provider) else { return }
+        Task { @MainActor in
+            let outcome = await client.probeReasoningLadder(model: providerModelId)
+            guard case .ladder(let options) = outcome else { return }
+            var observed = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
+            observed[providerModelId] = CloudReasoningLadder(options: options, source: .probe)
+            CloudReasoningPolicy.setObserved(observed, forProviderId: provider.id)
+            CloudReasoningPolicy.clearRefusal(model: providerModelId, providerId: provider.id)
+            CloudReasoningMemory.shared.allowReasoningEffort(
+                endpoint: provider.chatCompletionsURL.absoluteString
+            )
+            reasoningDiscoveryRevision &+= 1
+        }
     }
 
     /// Serializes cloud activation against in-flight weights loads and
@@ -1729,6 +1791,63 @@ struct ContentView: View {
         sessions[idx].messages.append(ChatMessage(role: .system, content: text))
     }
 
+    /// Applies the composer's Thinking choice to the conversation and to the
+    /// app-wide defaults.
+    private func setThinking(enabled: Bool, effort: ThinkingEffort?) {
+        let resolvedEffort: ThinkingEffort? = enabled ? effort : nil
+        defaultThinkingEnabled = enabled
+        if let effort {
+            defaultThinkingEffort = effort.rawValue
+        }
+        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
+        let targetIndex: Int? = targetSessionId.flatMap { id -> Int? in
+            sessions.firstIndex(where: { $0.id == id })
+        }
+        if let sid = targetSessionId, let idx = targetIndex {
+            let changed = sessions[idx].isThinkingEnabled != enabled
+                || sessions[idx].thinkingEffort != resolvedEffort
+            sessions[idx].isThinkingEnabled = enabled
+            sessions[idx].thinkingEffort = resolvedEffort
+            if changed {
+                // The system line and the assistant prefix both change from
+                // the next turn; drop the pin so the engine never splices into
+                // a stale prefix.
+                PrefixCacheManager.shared.invalidate(sessionId: sid)
+            }
+        }
+    }
+
+    /// Applies the composer's Agent Tools choice, resolving Plan Mode first.
+    ///
+    /// Plan mode is an agent mode, not a prompt preference: with tools off it
+    /// has no directive, no read tools and no handoff, so the pill would claim
+    /// a mode the turn never runs. Turning the tools off therefore leaves the
+    /// mode with them, and a live turn refuses the change for the same reason
+    /// it refuses a mode flip.
+    private func setAgentTools(_ enabled: Bool) {
+        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
+        var isPlanMode = false
+        if let targetSessionId {
+            let targetIndex: Int? = sessions.firstIndex { $0.id == targetSessionId }
+            if let targetIndex {
+                let mode: AgentMode = sessions[targetIndex].agentMode ?? .code
+                isPlanMode = mode == .plan
+            }
+        }
+        if !enabled, let sid = targetSessionId, isPlanMode {
+            guard !isModeChangeLocked, applyPlanMode(false, sessionId: sid) else {
+                showStatus("⏳ Plan Mode is running — finish the turn before turning agent tools off.", kind: .warning)
+                return
+            }
+            showStatus("⌨️ Tools off — Plan Mode needs the agent's tools, so this conversation is back in Code Mode.", kind: .warning)
+        }
+        defaultAgentToolsEnabled = enabled
+        if let sid = selectedSessionId ?? sessions.first?.id,
+           let idx = sessions.firstIndex(where: { $0.id == sid }) {
+            sessions[idx].isAgentToolsEnabled = enabled
+        }
+    }
+
     var body: some View {
         let levelCapable = activeModelSupportsThinkingLevels
         return ZStack {
@@ -1825,7 +1944,7 @@ struct ContentView: View {
                 )
                 .navigationSplitViewColumnWidth(min: max(180, 220 * zoomManager.zoomScale), ideal: max(210, 260 * zoomManager.zoomScale), max: max(260, 320 * zoomManager.zoomScale))
             } detail: {
-                ChatDetailView(
+                let chatDetail: ChatDetailView = ChatDetailView(
                     session: activeSessionBinding,
                     promptText: $chatPromptText,
                     isGenerating: isGeneratingText && (generatingSessionId == (selectedSessionId ?? sessions.first?.id)),
@@ -1849,6 +1968,7 @@ struct ContentView: View {
                     isThinkingEnabled: isThinkingEnabledForActiveSession,
                     thinkingEffort: levelCapable ? thinkingEffortForActiveSession : nil,
                     supportsThinkingLevels: levelCapable,
+                    cloudReasoningOptions: activeCloudReasoningLadder?.options ?? [],
                     supportsVision: activeModelSupportsVision,
                     windowNotice: visibleStatusNotice,
                     isHistoryUnavailable: !sessionStore.isPersistenceAvailable,
@@ -1892,58 +2012,8 @@ struct ContentView: View {
                     onOpenSettings: {
                         openSettingsWindow()
                     },
-                    onSetThinking: { enabled, effort in
-                        let resolvedEffort: ThinkingEffort? = enabled ? effort : nil
-                        defaultThinkingEnabled = enabled
-                        if let effort {
-                            defaultThinkingEffort = effort.rawValue
-                        }
-                        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
-                        let targetIndex: Int? = targetSessionId.flatMap { id -> Int? in
-                            sessions.firstIndex(where: { $0.id == id })
-                        }
-                        if let sid = targetSessionId, let idx = targetIndex {
-                            let changed = sessions[idx].isThinkingEnabled != enabled
-                                || sessions[idx].thinkingEffort != resolvedEffort
-                            sessions[idx].isThinkingEnabled = enabled
-                            sessions[idx].thinkingEffort = resolvedEffort
-                            if changed {
-                                // The system line and the assistant prefix both
-                                // change from the next turn; drop the pin so the
-                                // engine never splices into a stale prefix.
-                                PrefixCacheManager.shared.invalidate(sessionId: sid)
-                            }
-                        }
-                    },
-                    onToggleAgentTools: { enabled in
-                        // Plan mode is an agent mode, not a prompt preference:
-                        // with tools off it has no directive, no read tools and
-                        // no handoff, so the pill would claim a mode the turn
-                        // never runs. Turning the tools off therefore leaves the
-                        // mode with them, and a live turn refuses the change for
-                        // the same reason it refuses a mode flip.
-                        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
-                        var isPlanMode = false
-                        if let targetSessionId {
-                            let targetIndex: Int? = sessions.firstIndex { $0.id == targetSessionId }
-                            if let targetIndex {
-                                let mode: AgentMode = sessions[targetIndex].agentMode ?? .code
-                                isPlanMode = mode == .plan
-                            }
-                        }
-                        if !enabled, let sid = targetSessionId, isPlanMode {
-                            guard !isModeChangeLocked, applyPlanMode(false, sessionId: sid) else {
-                                showStatus("⏳ Plan Mode is running — finish the turn before turning agent tools off.", kind: .warning)
-                                return
-                            }
-                            showStatus("⌨️ Tools off — Plan Mode needs the agent's tools, so this conversation is back in Code Mode.", kind: .warning)
-                        }
-                        defaultAgentToolsEnabled = enabled
-                        if let sid = selectedSessionId ?? sessions.first?.id,
-                           let idx = sessions.firstIndex(where: { $0.id == sid }) {
-                            sessions[idx].isAgentToolsEnabled = enabled
-                        }
-                    },
+                    onSetThinking: setThinking,
+                    onToggleAgentTools: setAgentTools,
                     onSetPlanMode: { enabled in
                         if let sid = selectedSessionId ?? sessions.first?.id {
                             _ = setPlanMode(enabled, sessionId: sid)
@@ -1963,6 +2033,7 @@ struct ContentView: View {
                         sessions[idx].titleOrigin = .user
                     }
                 )
+                chatDetail
             }
             .toolbar(removing: .title)
             .toolbar {
@@ -5730,6 +5801,19 @@ struct ContentView: View {
             outputLimit: observedLimits?.maxOutput
         )
         let replyBudget = budgetResolution.effective
+        // Resolve the ladder for THIS turn's model and drop a stored value the
+        // ladder no longer offers: a session written before a provider changed
+        // its vocabulary must send nothing rather than a rejected word.
+        let reasoningLadder = CloudReasoningPolicy.resolve(
+            modelId: providerModelId,
+            provider: provider
+        )
+        let selectedReasoning = sessions
+            .first(where: { $0.id == sessionId })?
+            .cloudReasoningEffort
+            .flatMap { effort in
+                reasoningLadder?.options.contains(effort) == true ? effort : nil
+            }
         let params = CloudChatGenerationParams(
             temperature: Double(temperature),
             topP: Double(topP),
@@ -5738,7 +5822,8 @@ struct ContentView: View {
             // The affinity/cache-key value is a hash, never the UUID: a
             // provider only needs a stable opaque token, and an app identifier
             // in a third party's logs buys nothing.
-            sessionKey: CloudSessionKey.hashed(sessionId)
+            sessionKey: CloudSessionKey.hashed(sessionId),
+            reasoningEffort: selectedReasoning
         )
         generationTask = Task(priority: .userInitiated) {
             var currentMessageId = messageId

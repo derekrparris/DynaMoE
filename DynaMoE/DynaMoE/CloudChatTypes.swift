@@ -225,6 +225,12 @@ public nonisolated struct CloudChatGenerationParams: Equatable, Sendable {
     /// before it leaves the machine (see `CloudSessionKey`) so a provider never
     /// receives a raw DynaMoE session UUID.
     public var sessionKey: String?
+    /// The provider's own reasoning-effort spelling ("low", "max", "none").
+    /// nil omits the field entirely, which is the only correct meaning of
+    /// "default": the provider decides, not a guessed value. Deliberately a
+    /// string rather than `ThinkingEffort`: a provider names values the
+    /// engine's two-level enum cannot represent.
+    public var reasoningEffort: String?
 
     public init(
         temperature: Double? = nil,
@@ -232,7 +238,8 @@ public nonisolated struct CloudChatGenerationParams: Equatable, Sendable {
         presencePenalty: Double? = nil,
         maxTokens: Int? = nil,
         stop: [String]? = nil,
-        sessionKey: String? = nil
+        sessionKey: String? = nil,
+        reasoningEffort: String? = nil
     ) {
         self.temperature = temperature
         self.topP = topP
@@ -240,6 +247,7 @@ public nonisolated struct CloudChatGenerationParams: Equatable, Sendable {
         self.maxTokens = maxTokens
         self.stop = stop
         self.sessionKey = sessionKey
+        self.reasoningEffort = reasoningEffort
     }
 }
 

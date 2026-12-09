@@ -826,6 +826,10 @@ public nonisolated enum CloudModelRegistry {
         defaults.removeObject(forKey: noToolsDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: visionDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: CloudContextPolicy.observedLimitsKey(for: provider.id))
+        // Observed ladders and refusals describe the endpoint that answered;
+        // an operator override describes the model and survives, exactly like
+        // a hand-recorded window.
+        CloudReasoningPolicy.clearEndpointState(forProviderId: provider.id, defaults: defaults)
     }
 
     /// Drops every per-provider registration fact: the model list, the
@@ -839,6 +843,7 @@ public nonisolated enum CloudModelRegistry {
         clearEndpointState(for: provider, defaults: defaults)
         defaults.removeObject(forKey: CloudContextPolicy.defaultsKey(for: provider.id))
         defaults.removeObject(forKey: CloudPricingStore.defaultsKey(for: provider.id))
+        CloudReasoningPolicy.clearProviderState(forProviderId: provider.id, defaults: defaults)
     }
 
     /// Unregisters one model without disturbing the rest of the list. A
@@ -879,6 +884,11 @@ public nonisolated enum CloudModelRegistry {
         )
         CloudPricingStore.removePrice(
             forModel: providerModelId,
+            providerId: provider.id,
+            defaults: defaults
+        )
+        CloudReasoningPolicy.removeModel(
+            providerModelId,
             providerId: provider.id,
             defaults: defaults
         )

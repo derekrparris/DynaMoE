@@ -527,7 +527,7 @@ defaults write DRP.DynaMoE dynamoe_cloud_synthetic_no_tools \
   "hf:some-org/some-model; hf:other-org/alias"
 ```
 
-The Thinking toggle is hidden for cloud models: the OpenAI-compatible surface has no portable on/off switch, so the provider's own default applies. Provider-reported reasoning (`reasoning_content`) still streams into the usual thinking accordion.
+For cloud models the Thinking control becomes a **Reasoning** menu when the provider's effort ladder is known (published by its catalog, named in a refusal, or typed in Settings): it lists the provider's own values plus **Default**, which omits the field so the provider decides. With no known ladder the control stays hidden and the provider's default applies. Provider-reported reasoning (`reasoning_content`) still streams into the usual thinking accordion either way.
 
 ### Setup
 
@@ -585,7 +585,7 @@ defaults write DRP.DynaMoE dynamoe_cloud_synthetic_models \
 
 * Entries are separated by `;`, `,`, or newlines; duplicates are dropped.
 * `hf:` ids use the model tail for their display name; provider aliases such as `syn:large:text` are humanized (`Syn Large Text (Synthetic)`).
-* An id containing `thinking` is marked reasoning-capable; anything else is treated as plain chat. This is a convenience heuristic, not provider truth. The Thinking control is hidden for cloud models regardless: reasoning follows the provider's default and its `reasoning_content` deltas are still shown.
+* An id containing `thinking` is marked reasoning-capable; anything else is treated as plain chat. This is a convenience heuristic, not provider truth. The reasoning-effort control is separate from it: it appears only for a model whose provider published or named a ladder, and `reasoning_content` deltas are shown regardless.
 * Tool support defaults to on for every registered model. A model that rejects a `tools` array belongs in `dynamoe_cloud_<provider>_no_tools` (see above); it then runs plain chat with a notice instead of failing mid-loop.
 * Image input is opt-in per model: no provider catalog publishes modalities, so mark the models that accept images in **Settings → Cloud Providers → Registered Cloud Models** (each row has a switch). The list is stored in `dynamoe_cloud_<provider>_vision`. A model marked capable that rejects an image is un-marked automatically and that turn is retried once without the picture. Only error bodies that name the image part itself trigger this (unrelated `400`s never change the flag), and the downgrade is recorded in the transcript so it cannot be missed.
 * A single-model smoke-test hook exists for development: `defaults write DRP.DynaMoE dynamoe_cloud_debug_model "hf:org/model"` registers one model when the main list is empty.
@@ -597,7 +597,7 @@ A cloud model whose persisted id no longer resolves (an unknown provider, a corr
 
 ### Turning a cloud turn into a request
 
-The chat composer's messages become a standard `messages` array (system persona first, then the conversation with speaker labels stripped, system-role UI notices skipped; tool turns replay as an assistant `tool_calls` message followed by one `tool` result per call). `temperature`, `top_p`, `presence_penalty`, and `max_tokens` are forwarded when set. Stop sequences are not: the provider owns chat templating, so its own end-of-turn marker is authoritative. Min-P, Top-K, and the repetition penalty have no remote equivalent and are ignored. The turn is recorded in **Settings → Server → Request Log** with the same row contract as local and on-device turns (one row per agent step).
+The chat composer's messages become a standard `messages` array (system persona first, then the conversation with speaker labels stripped, system-role UI notices skipped; tool turns replay as an assistant `tool_calls` message followed by one `tool` result per call). `temperature`, `top_p`, `presence_penalty`, and `max_tokens` are forwarded when set, and so is `reasoning_effort` when the conversation's cloud model has a known ladder and a value is selected. Stop sequences are not: the provider owns chat templating, so its own end-of-turn marker is authoritative. Min-P, Top-K, and the repetition penalty have no remote equivalent and are ignored. The turn is recorded in **Settings → Server → Request Log** with the same row contract as local and on-device turns (one row per agent step).
 
 ### Image input (vision-capable cloud models)
 

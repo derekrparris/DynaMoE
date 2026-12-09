@@ -83,7 +83,7 @@ struct CloudProvidersSettingsView: View {
                 // context windows are lost with it, and they are typed by hand
                 // from the provider's own price sheet with no other control to
                 // retype them.
-                return "\(provider.displayName) is removed together with its Keychain API key, its registered model list, its no-tools list, its vision marks, and every model price and context window recorded or detected for it. Conversations pinned to its models will ask you to reselect a model."
+                return "\(provider.displayName) is removed together with its Keychain API key, its registered model list, its no-tools list, its vision marks, its reasoning ladders and refusals, and every model price and context window recorded or detected for it. Conversations pinned to its models will ask you to reselect a model."
             case .apiKey(let provider):
                 return "The API key for \(provider.displayName) is deleted from the login Keychain. Its registered models stay in the picker but cannot answer until a new key is saved."
             }
@@ -110,6 +110,14 @@ struct CloudProvidersSettingsView: View {
     /// nothing (an unparseable value) says so on the row it belongs to instead
     /// of appearing to work — and without repeating on every row of a provider.
     @State private var windowFeedback: [String: String] = [:]
+
+    /// Per-provider in-progress reasoning-effort edits, keyed like
+    /// `windowDrafts`; absent means the field reads storage.
+    @State private var reasoningDrafts: [String: [String: String]] = [:]
+
+    /// Confirmation line per MODEL for the reasoning field, so a token the
+    /// store dropped cannot look saved.
+    @State private var reasoningFeedback: [String: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -168,7 +176,7 @@ struct CloudProvidersSettingsView: View {
 
             SettingsRow(
                 title: "Context Window",
-                subtitle: "A model's window sets both when the turn compacts and how large a reply it may ask for (20% of the window). Test & Sync Models records the window and output limit when the provider publishes them; type a value below to override one. A model with no recorded or published window is held to a \(CloudContextPolicy.unknownWindowReplyCeiling.formatted())-token reply budget and compacts only after the provider refuses a request.",
+                subtitle: "A model's window sets both when the turn compacts and how large a reply it may ask for (20% of the window). Test & Sync Models records the window and output limit when the provider publishes them; type a value below to override one. A model with no recorded or published window is held to a \(CloudContextPolicy.unknownWindowReplyCeiling.formatted())-token reply budget and compacts only after the provider refuses a request. Each row also carries the model's reasoning-effort override: comma-separated values the provider accepts, empty to clear it and fall back to what was discovered.",
                 icon: "ruler.fill",
                 iconTint: .cyan
             ) { EmptyView() }
@@ -176,7 +184,7 @@ struct CloudProvidersSettingsView: View {
             // A card header followed by "record it per model below" and nothing
             // below it is a dead end: with no provider registered, say so and
             // point at the action that produces rows.
-            let windowEntries = contextWindowEntries()
+            let windowEntries = registeredModelEntries()
             if windowEntries.isEmpty {
                 SettingsRow(
                     title: "No registered models",
@@ -187,7 +195,7 @@ struct CloudProvidersSettingsView: View {
             } else {
                 ForEach(Array(windowEntries.enumerated()), id: \.element.id) { index, entry in
                     if index > 0 { SettingsRowDivider() }
-                    contextWindowRow(entry)
+                    registeredModelRow(entry)
                 }
             }
 
@@ -264,6 +272,16 @@ struct CloudProvidersSettingsView: View {
                             // (hand-typed prices, recorded windows) survive, so a
                             // re-sync does not lose them.
                             .help("Forgets the registered model list. Recorded model prices and context windows are kept.")
+                    }
+                    if !CloudReasoningPolicy.refusedModels(forProviderId: provider.id).isEmpty {
+                        Button("Forget Reasoning Refusals") {
+                            CloudReasoningPolicy.clearRefusals(forProviderId: provider.id)
+                            CloudReasoningMemory.shared.allowReasoningEffort(
+                                endpoint: provider.chatCompletionsURL.absoluteString
+                            )
+                            LocalModelManager.shared.scanLocalModels()
+                        }
+                        .help("Forgets models this endpoint refused reasoning_effort for. Test & Sync re-probes them too.")
                     }
                 }
             }
@@ -476,7 +494,7 @@ struct CloudProvidersSettingsView: View {
     ///
     /// Identity is provider + upstream id, which is unique because a model id
     /// belongs to exactly one provider.
-    private struct ContextWindowEntry: Identifiable {
+    private struct RegisteredModelEntry: Identifiable {
         var provider: CloudProvider
         var spec: CloudModelSpec
         /// The entry as it is STORED, unparsed — `"128000"` or `"12k"` or nil.
@@ -504,6 +522,12 @@ struct CloudProvidersSettingsView: View {
         /// "no window of its own" and "no window at all" are two different
         /// budgets and one must not be printed as the other.
         var windowSource: CloudContextPolicy.WindowSource
+        /// The reasoning ladder the send path resolves, when one is known.
+        var reasoning: CloudReasoningLadder?
+        /// The operator's override exactly as stored, for the field.
+        var rawReasoningOverride: [String]?
+        /// The endpoint refused `reasoning_effort` for this model by name.
+        var reasoningRefused: Bool
 
         var id: String { "\(provider.id)/\(spec.providerModelId)" }
         /// What the field shows when the user has not typed into it: the stored
@@ -575,6 +599,37 @@ struct CloudProvidersSettingsView: View {
                 return "No window recorded — reply budget \(budget.formatted())."
             }
         }
+
+        /// The override field's text.
+        var reasoningText: String { (rawReasoningOverride ?? []).joined(separator: ", ") }
+
+        /// What the empty reasoning field says: the discovered ladder, the
+        /// refusal, or nothing known.
+        var reasoningPlaceholder: String {
+            if let reasoning, !reasoning.options.isEmpty {
+                return reasoning.options.joined(separator: ", ")
+            }
+            return reasoningRefused ? "refused" : "none"
+        }
+
+        /// One line naming where the ladder came from, so a discovered value
+        /// is never mistaken for an assumed one.
+        var reasoningStatus: String {
+            if let reasoning {
+                let list = reasoning.options.isEmpty ? "none" : reasoning.options.joined(separator: ", ")
+                switch reasoning.source {
+                case .override: return "Effort override: \(list)."
+                case .catalog: return "Effort published by the provider: \(list)."
+                case .probe: return "Effort learned from the provider's refusal: \(list)."
+                case .table: return "Effort assumed: \(list) — run Test & Sync to confirm."
+                case .unknown: return "Effort recorded: \(list)."
+                }
+            }
+            if reasoningRefused {
+                return "The provider refused reasoning_effort for this model; Test & Sync clears that."
+            }
+            return "Effort unknown; Test & Sync probes for it."
+        }
     }
 
     /// Every registered model across every provider, flattened so the window
@@ -585,22 +640,27 @@ struct CloudProvidersSettingsView: View {
     /// is carried on the entry. Reading it per row meant N full splits and
     /// parses for N models on every evaluation, and a text field re-evaluates
     /// its row on every keystroke.
-    private func contextWindowEntries() -> [ContextWindowEntry] {
+    private func registeredModelEntries() -> [RegisteredModelEntry] {
         let globalWindow = CloudContextPolicy.globalWindow(defaults: .standard)
-        return providerStore.providers.flatMap { provider -> [ContextWindowEntry] in
+        return providerStore.providers.flatMap { provider -> [RegisteredModelEntry] in
             // Both views of the same key, read once: the parse view decides the
             // budget, the raw view decides what the field shows and whether a
             // Save may clear it.
             let recordedWindows = CloudContextPolicy.overrides(for: provider.id)
             let rawWindows = CloudContextPolicy.rawOverrides(for: provider.id)
             let observedLimits = CloudContextPolicy.observedLimits(forProviderId: provider.id)
+            // The reasoning stores are read ONCE per provider, then resolved per
+            // model through the same pure precedence chain the send path uses.
+            let observedReasoning = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
+            let reasoningOverrides = CloudReasoningPolicy.overrides(forProviderId: provider.id)
+            let refusedReasoning = CloudReasoningPolicy.refusedModels(forProviderId: provider.id)
             return registeredSpecs(for: provider).map { spec in
                 // `overrides(for:)` already drops anything below
                 // `minimumPlausibleWindow`, so a value it returned is capacity
                 // and the fallback only applies when the model has none.
                 let recorded = recordedWindows[spec.providerModelId]
                 let observed = observedLimits[spec.providerModelId]
-                return ContextWindowEntry(
+                return RegisteredModelEntry(
                     provider: provider,
                     spec: spec,
                     rawRecorded: rawWindows[spec.providerModelId],
@@ -609,7 +669,19 @@ struct CloudProvidersSettingsView: View {
                         recorded: recorded,
                         observed: observed?.contextWindow,
                         fallback: globalWindow
-                    )
+                    ),
+                    reasoning: CloudReasoningPolicy.resolve(
+                        modelId: spec.providerModelId,
+                        override: reasoningOverrides[spec.providerModelId],
+                        refused: refusedReasoning.contains(spec.providerModelId),
+                        observed: observedReasoning[spec.providerModelId],
+                        fallback: CloudReasoningFallback.ladder(
+                            provider: provider,
+                            modelId: spec.providerModelId
+                        )
+                    ),
+                    rawReasoningOverride: reasoningOverrides[spec.providerModelId],
+                    reasoningRefused: refusedReasoning.contains(spec.providerModelId)
                 )
             }
         }
@@ -621,7 +693,7 @@ struct CloudProvidersSettingsView: View {
     /// so a knob nobody can find would leave every cloud model on the
     /// no-window budget.
     @ViewBuilder
-    private func contextWindowRow(_ entry: ContextWindowEntry) -> some View {
+    private func registeredModelRow(_ entry: RegisteredModelEntry) -> some View {
         let provider = entry.provider
         let spec = entry.spec
         // The window the TURN uses (the model's own, else the global fallback),
@@ -673,6 +745,45 @@ struct CloudProvidersSettingsView: View {
                         .frame(maxWidth: 240, alignment: .trailing)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                HStack(spacing: 6) {
+                    TextField(
+                        entry.reasoningPlaceholder,
+                        text: Binding(
+                            get: {
+                                reasoningDrafts[provider.id]?[spec.providerModelId]
+                                    ?? entry.reasoningText
+                            },
+                            set: { newValue in
+                                reasoningDrafts[provider.id, default: [:]][spec.providerModelId] = newValue
+                            }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 140)
+                    .accessibilityLabel("Reasoning effort for \(spec.displayName)")
+
+                    Button("Save") { saveReasoning(for: provider, modelId: spec.providerModelId) }
+                        .controlSize(.small)
+                }
+
+                Text(entry.reasoningStatus)
+                    .font(.system(size: 9))
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                    .frame(maxWidth: 240, alignment: .trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let feedback = reasoningFeedback[entry.id] {
+                    Text(feedback)
+                        .font(.system(size: 9))
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                        .frame(maxWidth: 240, alignment: .trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -693,6 +804,8 @@ struct CloudProvidersSettingsView: View {
         // produced: the recorded number in the subtitle, an empty field.
         windowDrafts = [:]
         windowFeedback = [:]
+        reasoningDrafts = [:]
+        reasoningFeedback = [:]
     }
 
     /// Resolves the string a Save click should persist: an explicit edit draft
@@ -797,6 +910,50 @@ struct CloudProvidersSettingsView: View {
         }
     }
 
+    /// Stores one model's reasoning-effort override (empty clears it).
+    ///
+    /// A successful save also forgets a refusal: the operator is stating what
+    /// the model accepts, which outranks a 400 the endpoint once sent. The
+    /// store's single-key write preserves neighbour entries this build cannot
+    /// decode, the same invariant `saveWindow` relies on.
+    private func saveReasoning(for provider: CloudProvider, modelId: String) {
+        let stored = (CloudReasoningPolicy.overrides(forProviderId: provider.id)[modelId] ?? [])
+            .joined(separator: ", ")
+        let raw = reasoningDrafts[provider.id]?[modelId] ?? stored
+        let words = raw
+            .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "|" })
+            .map(String.init)
+        let feedbackKey = "\(provider.id)/\(modelId)"
+        guard CloudReasoningPolicy.setOverride(
+            model: modelId,
+            options: words,
+            providerId: provider.id
+        ) else {
+            reasoningFeedback[feedbackKey] = "Not saved: the override could not be stored."
+            return
+        }
+        if !words.isEmpty {
+            CloudReasoningPolicy.clearRefusal(model: modelId, providerId: provider.id)
+            // The operator is stating what the model accepts; the process
+            // latch learned from one earlier 400 must not outvote them.
+            CloudReasoningMemory.shared.allowReasoningEffort(
+                endpoint: provider.chatCompletionsURL.absoluteString
+            )
+        }
+        reasoningDrafts[provider.id]?[modelId] = nil
+        if let ladder = CloudReasoningPolicy.resolve(modelId: modelId, provider: provider) {
+            reasoningFeedback[feedbackKey] = ladder.options.isEmpty
+                ? "Saved; the provider publishes no reasoning control for this model."
+                : "Saved; the menu offers \(ladder.options.joined(separator: ", "))."
+        } else {
+            reasoningFeedback[feedbackKey] = "Cleared; no reasoning ladder is known for this model."
+        }
+        // The composer reads the policy while it renders; a scan is the
+        // existing way this pane tells the rest of the app that a cloud fact
+        // changed (the sync does the same).
+        LocalModelManager.shared.scanLocalModels()
+    }
+
     private func saveKey(for provider: CloudProvider) {
         let key = draft(for: provider.id)
         guard !key.isEmpty else { return }
@@ -826,6 +983,17 @@ struct CloudProvidersSettingsView: View {
         AgentHarness.shared.syncSubQDecideAvailability()
     }
 
+    /// Whether a provider record still describes the endpoint a sync started
+    /// against: identity and endpoints, not the whole record, because the
+    /// Prompt Caching picker is a fact about the same server.
+    private func providerIsStillCurrent(_ provider: CloudProvider) -> Bool {
+        providerStore.providers.contains {
+            $0.id == provider.id
+                && $0.openAIBaseURL == provider.openAIBaseURL
+                && $0.anthropicBaseURL == provider.anthropicBaseURL
+        }
+    }
+
     /// Validates the key and registers the provider's live model catalog in
     /// one pass: GET /models both proves the credential and returns every
     /// model the provider serves, so there is nothing for the user to type.
@@ -852,11 +1020,7 @@ struct CloudProvidersSettingsView: View {
             // Prompt Caching picker is a fact about the same server, and
             // flipping it mid-sync used to discard the catalog this request
             // had just fetched.
-            guard providerStore.providers.contains(where: {
-                $0.id == provider.id
-                    && $0.openAIBaseURL == provider.openAIBaseURL
-                    && $0.anthropicBaseURL == provider.anthropicBaseURL
-            }) else {
+            guard providerIsStillCurrent(provider) else {
                 testStates[provider.id] = .untested
                 return
             }
@@ -871,11 +1035,55 @@ struct CloudProvidersSettingsView: View {
                 // models that fail on the first send.
                 let ids = catalog.map(\.id)
                 let chatIds = CloudModelRegistry.chatModelIds(from: ids)
+                let chatIdSet = Set(chatIds)
+
+                // Reasoning discovery runs BEFORE any write, because a probe
+                // pass can outlive the provider record; the guard above is
+                // re-checked after it. What the catalog published is taken
+                // first, then one probe per registered model still lacking an
+                // answer. The probe is a deliberately-refused request: a 4xx
+                // never reaches inference, so it normally costs nothing. The
+                // budget and the stop rule bound a provider having a bad day.
+                var reasoning: [String: CloudReasoningLadder] = [:]
+                for entry in catalog where chatIdSet.contains(entry.id) {
+                    if let values = entry.reasoningEffortValues {
+                        reasoning[entry.id] = CloudReasoningLadder(options: values, source: .catalog)
+                    }
+                }
+                // The operator pressed Test & Sync: that is the request to ask
+                // the provider again, so the in-process latch from an earlier
+                // refusal is dropped before the probes.
+                CloudReasoningMemory.shared.allowReasoningEffort(
+                    endpoint: provider.chatCompletionsURL.absoluteString
+                )
+                let overrides = CloudReasoningPolicy.overrides(forProviderId: provider.id)
+                var learned: Set<String> = []
+                var probeBudget = 40
+                var stopProbing = false
+                for modelId in chatIds where !stopProbing && reasoning[modelId] == nil {
+                    if overrides[modelId] != nil { continue }
+                    guard probeBudget > 0 else { break }
+                    probeBudget -= 1
+                    switch await client.probeReasoningLadder(model: modelId) {
+                    case .ladder(let options):
+                        reasoning[modelId] = CloudReasoningLadder(options: options, source: .probe)
+                        learned.insert(modelId)
+                    case .noLadder:
+                        continue
+                    case .stopProbing:
+                        stopProbing = true
+                    }
+                }
+
+                guard providerIsStillCurrent(provider) else {
+                    testStates[provider.id] = .untested
+                    return
+                }
+
                 // Record what the catalog publishes about the models that are
                 // being registered BEFORE the model list lands, so the composer's
                 // scan and the ceiling resolve against the same facts. A hand
                 // recorded window is a separate store and wins over these.
-                let chatIdSet = Set(chatIds)
                 var observed: [String: CloudContextPolicy.ModelLimits] = [:]
                 for entry in catalog where chatIdSet.contains(entry.id) {
                     let limits = CloudContextPolicy.ModelLimits(
@@ -885,6 +1093,13 @@ struct CloudProvidersSettingsView: View {
                     if !limits.isEmpty { observed[entry.id] = limits }
                 }
                 CloudContextPolicy.setObservedLimits(observed, forProviderId: provider.id)
+                // A model the probe just answered is no longer refused; a
+                // refusal kept because probing stopped early is still the last
+                // thing the endpoint said.
+                for modelId in learned {
+                    CloudReasoningPolicy.clearRefusal(model: modelId, providerId: provider.id)
+                }
+                CloudReasoningPolicy.setObserved(reasoning, forProviderId: provider.id)
                 CloudModelRegistry.setRegisteredModelIds(chatIds, for: provider)
                 // Re-scan so the composer's "Cloud Models" section reflects
                 // the new list without a relaunch.
@@ -951,6 +1166,9 @@ struct CloudProvidersSettingsView: View {
     /// one, so a re-sync must not delete them.
     private func clearModels(for provider: CloudProvider) {
         CloudModelRegistry.setRegisteredModelIds([], for: provider)
+        // Observed reasoning ladders and refusals are endpoint facts, like
+        // observed windows; an operator override is a model fact and stays.
+        CloudReasoningPolicy.clearEndpointState(forProviderId: provider.id)
         testStates[provider.id] = .untested
         clearWindowState(forProviderId: provider.id)
         LocalModelManager.shared.scanLocalModels()
@@ -961,7 +1179,21 @@ struct CloudProvidersSettingsView: View {
         if specs.isEmpty {
             return "Cloud models appear in the chat picker under \"Cloud Models\" once registered."
         }
-        return "\(specs.count) model(s) registered and shown under \"Cloud Models\" in the composer."
+        // Name what discovery knows, so the ladder is visible without opening a
+        // row: how many models have an answer, and how many were refused.
+        let ladders = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
+        let overrides = CloudReasoningPolicy.overrides(forProviderId: provider.id)
+        let refused = CloudReasoningPolicy.refusedModels(forProviderId: provider.id)
+        let known = specs.filter {
+            overrides[$0.providerModelId] != nil || ladders[$0.providerModelId] != nil
+        }.count
+        var text = "\(specs.count) model(s) registered and shown under \"Cloud Models\" in the composer."
+        if known > 0 { text += " Reasoning levels known for \(known)." }
+        if !refused.isEmpty { text += " \(refused.count) refused reasoning_effort." }
+        if known == 0 && refused.isEmpty {
+            text += " Press \"Test & Sync Models\" to probe for reasoning levels."
+        }
+        return text
     }
 
     private func connectionStatusText(for provider: CloudProvider) -> String {
