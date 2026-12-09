@@ -317,6 +317,19 @@ nonisolated public enum Inkling2MarkerScan {
         }
         guard let first else { return nil }
         guard text[first.lowerBound...].hasPrefix(markers.endMessage) else {
+            // A quoted end-sampling marker inside a body is data, exactly like a
+            // quoted closer: a block that goes on to close was never ended by
+            // it, so the closer decides where the body stops.
+            if text[first.lowerBound...].hasPrefix(markers.contentModelEndSampling),
+               let closer = text.range(
+                   of: markers.endMessage, range: first.upperBound..<text.endIndex
+               ) {
+                let framed = framedCloser(
+                    in: text, first: closer, limit: text.endIndex,
+                    markers: markers, isFinal: isFinal
+                )
+                return (framed.range, true, framed.decided)
+            }
             return (first, false, true)
         }
         let framed = framedCloser(
@@ -373,14 +386,15 @@ nonisolated public enum Inkling2MarkerScan {
     }
 
     /// True when `closer` can be the END of its block: the marker that opens the
-    /// next one comes right after it, or -- once the turn is over -- nothing
-    /// does. One rule, asked by `framedCloser` and by the reduction, so an
-    /// undecided end cannot mean two things.
+    /// next one comes right after it -- with framing whitespace allowed between
+    /// them, which the template's own head logic also treats as framing -- or,
+    /// once the turn is over, nothing does. One rule, asked by `framedCloser`
+    /// and by the reduction, so an undecided end cannot mean two things.
     static func closerEndsBlock(
         _ closer: Range<String.Index>, in text: String, isFinal: Bool,
         markers: Inkling2PromptMarkers = .familyDefault
     ) -> Bool {
-        let rest = text[closer.upperBound...]
+        let rest = text[closer.upperBound...].drop(while: { $0.isWhitespace })
         if rest.isEmpty { return isFinal }
         let successors = structuralOpeners(markers).filter { $0 != markers.endMessage }
         return successors.contains { rest.hasPrefix($0) }

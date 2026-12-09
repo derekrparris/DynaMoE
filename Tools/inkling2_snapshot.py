@@ -198,6 +198,11 @@ def resolve_directory_argument(path, what):
         raise SystemExit(
             f"{what} is a file ({resolved}); {what} names a DIRECTORY to write into."
         )
+    if not os.path.isdir(resolved):
+        raise SystemExit(
+            f"{what} is {resolved}, which does not exist; {what} names a DIRECTORY "
+            "that must already be there."
+        )
     return resolved
 
 
@@ -292,6 +297,12 @@ def selftest():
             assert "is a file" in str(error), error
         else:
             raise AssertionError("a file was accepted as a fixture directory")
+        try:
+            resolve_directory_argument(os.path.join(scratch, "not-there"), "the fixture")
+        except SystemExit as error:
+            assert "does not exist" in str(error), error
+        else:
+            raise AssertionError("a nonexistent directory was accepted")
 
         # `snapshot_name` is what a dump records, and it is never a path.
         assert snapshot_name("/a/b/c9d0283") == "c9d0283"

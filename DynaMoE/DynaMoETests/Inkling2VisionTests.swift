@@ -181,6 +181,14 @@ final class Inkling2VisionTests: XCTestCase {
         )
         XCTAssertTrue(edge.indices.allSatisfy { $0 >= 0 && $0 < 32 * 32 })
         XCTAssertEqual(edge.weights.reduce(0, +), 1, accuracy: 1e-5)
+
+        // A crafted side saturates rather than trapping in the index multiply:
+        // `axisTaps` is hardened for the same input, and the product of two
+        // huge-but-clamped taps was the unchecked step behind it.
+        let absurd = Inkling2VisionMath.interpolationTaps(
+            row: 0, column: 0, rows: 1, columns: 1, side: Int.max
+        )
+        XCTAssertTrue(absurd.indices.isEmpty, "\(absurd.indices)")
     }
 
     func testTheAxialRopeLayoutIsInterleavedNotRotateHalf() {
@@ -198,6 +206,15 @@ final class Inkling2VisionTests: XCTestCase {
         var values: [Float] = [1, 2]
         Inkling2VisionMath.rotateInPlace(&values, head: 0, headDim: 2, cos: [0, 0], sin: [1, 1])
         XCTAssertEqual(values, [-2, 1], "rotate_pairwise is (-x2, x1)")
+
+        // The bounds guard must come before the index arithmetic: a crafted head
+        // multiplied past `Int.max` trapped instead of doing nothing.
+        var crafted: [Float] = [1, 2]
+        Inkling2VisionMath.rotateInPlace(
+            &crafted, head: Int.max / 2 + 1, headDim: 4,
+            cos: [1, 1, 1, 1], sin: [0, 0, 0, 0]
+        )
+        XCTAssertEqual(crafted, [1, 2], "a crafted head index must not trap")
     }
 
     // MARK: Pixels
@@ -1354,6 +1371,24 @@ final class Inkling2ImageDecodeRefusalTests: XCTestCase {
         // And an empty input is the same refusal rather than a zero-size RGB.
         XCTAssertThrowsError(try Inkling2ImagePixels.decode(Data())) { error in
             XCTAssertEqual(error as? Inkling2ImagePixelsError, .undecodable)
+        }
+    }
+
+    /// A source ImageIO can open but cannot decode is UNDECODABLE, not a
+    /// rotation problem. The fallback refusal used to answer both with
+    /// `orientationUnsupported`, so a truncated upright picture was reported as
+    /// one that needs re-saving upright. ImageIO may still decode part of a
+    /// truncated PNG, so the assertion is the message rule rather than a throw.
+    func testATruncatedUprightPictureIsNotReportedAsARotationProblem() throws {
+        let png = try inklingTestPNG(width: 8, height: 8)
+        let truncated = Data(png.prefix(max(33, png.count / 2)))
+        do {
+            _ = try Inkling2ImagePixels.decode(truncated)
+        } catch {
+            XCTAssertNotEqual(
+                error as? Inkling2ImagePixelsError, .orientationUnsupported,
+                "a truncated upright picture is not a rotation problem"
+            )
         }
     }
 

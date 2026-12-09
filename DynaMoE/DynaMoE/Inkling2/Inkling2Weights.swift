@@ -1200,6 +1200,18 @@ extension Inkling2WeightCatalog {
                 problems.append("missing \(checkpointLabel(role))")
             }
         }
+        // The bank is read at indices 0 ..< numHiddenLayers - 1 (layer L reads
+        // L - 1), so a tensor at the last index is one no layer reads: an
+        // extra tensor used to be catalogued, shape-checked and silently
+        // ignored, which is the failure the catalog exists to prevent.
+        if config.numHiddenLayers > 0,
+           tensor(.attnResAttnQuery, layer: config.numHiddenLayers - 1) != nil {
+            problems.append(
+                "attn_res.attn_queries.\(config.numHiddenLayers - 1) is present but unread: "
+                    + "the last attention input is layer \(config.numHiddenLayers - 1), "
+                    + "which reads index \(config.numHiddenLayers - 2)"
+            )
+        }
         // The published queries are [layers_with_attention_input][hidden] with
         // three rows on full layers; the row count is the check that catches a
         // swapped mapping.

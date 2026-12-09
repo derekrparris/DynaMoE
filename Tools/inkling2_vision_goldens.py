@@ -403,6 +403,18 @@ def main(argv=None):
         print("refusing to write %s: the dump is not readable JSON" % output, file=sys.stderr)
         for problem in problems:
             print("  " + problem, file=sys.stderr)
+        # The refused numbers go under a `.refused` name and the canonical one is
+        # cleared, the rule the sibling producers follow: leaving the previous
+        # canonical dump in place lets the Swift gate read stale numbers under
+        # the name of a run that just refused.
+        stem, extension = os.path.splitext(output)
+        refused = stem + ".refused" + extension
+        json.dump(payload, open(refused, "w"))
+        print("wrote", refused)
+        try:
+            os.remove(output)
+        except OSError:
+            pass
         return 1
     json.dump(payload, open(output, "w"))
     print("wrote", output)

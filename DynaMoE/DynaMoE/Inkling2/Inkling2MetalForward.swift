@@ -846,7 +846,7 @@ nonisolated public final class Inkling2DeviceWorkspace {
         // wider one. In FP32 storage this is a placeholder byte range: the
         // kernel is never handed it.
         let scaleHeads = max(config.numKeyValueHeads, config.swaNumKeyValueHeads)
-        let scaleBytes = stagedCapacity * scaleHeads * max(1, storage.scaleBytesPerHead)
+        let scaleBytes = max(1, stagedCapacity * scaleHeads * storage.scaleBytesPerHead)
         stagedKeyScales = try make(scaleBytes, "staged key scales")
         stagedValueScales = try make(scaleBytes, "staged value scales")
         queryInput = try make(hiddenBytes, "query input")
@@ -6718,6 +6718,12 @@ nonisolated public final class Inkling2MetalForward {
         guard embedding.count == config.hiddenSize else {
             throw Inkling2ForwardError.shapeMismatch(
                 "the position loop takes a \(config.hiddenSize)-wide embedding, got \(embedding.count)"
+            )
+        }
+        guard position == host.sequence.committedPositions else {
+            throw Inkling2ForwardError.unsupported(
+                "position \(position) is out of order: this sequence has committed "
+                    + "\(host.sequence.committedPositions) positions and a walk appends the next one"
             )
         }
         let steps = try host.schedule()

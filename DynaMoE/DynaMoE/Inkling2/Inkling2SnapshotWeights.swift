@@ -473,6 +473,21 @@ nonisolated public final class Inkling2SnapshotWeights: Inkling2WeightSource {
             w2Scale: role == .expertW2 ? scaleRef : try tensor(.expertW2Scale, layer: layer),
             config: config
         ).get()
+        // The COLUMN count is the last dimension of the scale bank, and it is
+        // the one that decides how many blocks a row has: a short bank reads
+        // the next row's scale for the last block and runs past the array on
+        // the final row. `validate` refuses it at load, and this is the same
+        // guard for a source built without validating.
+        let expectedScaleColumns = layout.scaleInputWidth(
+            try Self.checkedProduct(columns, layout.valuesPerByte, what: "expert row width")
+        )
+        guard scaleColumns == expectedScaleColumns else {
+            throw Inkling2ForwardError.shapeMismatch(
+                "expert \(expert) of the \(role.rawValue) scale bank \(scaleRef.shape) carries "
+                    + "\(scaleColumns) block column(s), expected \(expectedScaleColumns) for a "
+                    + "\(columns)-column weight row"
+            )
+        }
 
         var amax: Float = 1
         var denominator: Float = 1

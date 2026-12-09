@@ -1432,6 +1432,12 @@ def selftest():
          {**payload, "provenance": {**provenance, "snapshot": SNAPSHOT}}, bias_payload, 1024),
         ("a dump with no provenance", {**payload, "provenance": {}}, bias_payload, 1024),
         ("a bias dump with no provenance", payload, {"visits": capture.bias}, 1024),
+        # A NaN is a float and every comparison with it is False, so it passes
+        # every other check here and `json.dump` then writes the literal `NaN`,
+        # which the Swift gates cannot parse -- their `try?` turns it into a
+        # SKIP, i.e. "not run" rather than "wrong".
+        ("a logit that is not finite",
+         {**payload, "logits": [float("nan")] + payload["logits"][1:]}, bias_payload, 1024),
     ]
     # The padding rule itself, which `contract_problems` can only see if it is
     # told the port's width: the padded row is trimmed, a zero width is a
@@ -1469,6 +1475,15 @@ def selftest():
             visits=expected_visits, expected_layers=layers, core_layers=core_layers,
             passes=passes, require_captures=False,
         ), f"diagnostics mode accepted a broken dump: {label}"
+    # The non-finite arm is "wrong", not "missing", so the partial mode must
+    # refuse it too -- a regression to `lambda values: []` would otherwise stay
+    # green everywhere.
+    label, payload_variant, bias_variant, vocabulary = broken[-1]
+    assert contract_problems(
+        payload_variant, bias_payload=bias_variant, vocabulary=vocabulary,
+        visits=expected_visits, expected_layers=layers, core_layers=core_layers,
+        passes=passes, require_captures=False,
+    ), f"diagnostics mode accepted a broken dump: {label}"
 
     print(f"selftest: {len(capture.visits)} visit(s), {len(capture.messages)} message "
           f"entr(ies), {len(capture.bias)} bias row(s), {hidden}-wide, "

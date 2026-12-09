@@ -746,7 +746,7 @@ nonisolated public struct Inkling2Prompt: Sendable {
                 "type": .string(tool.type.isEmpty ? "function" : tool.type)
             ])
         }
-        let json = Inkling2TemplateJSON.compact(.array(specs))
+        let json = escaped(Inkling2TemplateJSON.compact(.array(specs)))
         return markers.system + "tool_declare" + markers.contentXML + json + markers.endMessage
     }
 

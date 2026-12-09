@@ -735,7 +735,12 @@ nonisolated public enum Inkling2VisionMath {
         var weights: [Float] = []
         for verticalTap in 0..<2 {
             for horizontalTap in 0..<2 {
-                indices.append(vertical.taps[verticalTap] * side + horizontal.taps[horizontalTap])
+                let (rowBase, rowOverflow) = vertical.taps[verticalTap]
+                    .multipliedReportingOverflow(by: side)
+                let (index, indexOverflow) = rowBase
+                    .addingReportingOverflow(horizontal.taps[horizontalTap])
+                guard !rowOverflow, !indexOverflow else { return ([], []) }
+                indices.append(index)
                 weights.append(vertical.weights[verticalTap] * horizontal.weights[horizontalTap])
             }
         }
@@ -781,8 +786,10 @@ nonisolated public enum Inkling2VisionMath {
         _ values: inout [Float], head: Int, headDim: Int, cos: [Float], sin: [Float]
     ) {
         guard headDim > 0, head >= 0 else { return }
-        let base = head * headDim
-        guard base + headDim <= values.count, cos.count >= headDim, sin.count >= headDim else { return }
+        let (base, multiplied) = head.multipliedReportingOverflow(by: headDim)
+        let (end, added) = base.addingReportingOverflow(headDim)
+        guard !multiplied, !added, end <= values.count,
+              cos.count >= headDim, sin.count >= headDim else { return }
         var dimension = 0
         while dimension + 1 < headDim {
             let first = values[base + dimension]

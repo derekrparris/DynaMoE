@@ -127,6 +127,12 @@ def main():
 
     arms = {"prompt": ids, "filler16": ids + [FILLER] * 16}
     for length in (8, 9, 12, 13, 16):
+        # A slice past the end is the whole continuation, so an arm longer than
+        # the continuation re-measured a shorter tail under a longer label --
+        # with the default 8-token dump, five labels for one payload.
+        if length > len(continuation):
+            print(f"tail{length}: skipped, the continuation is {len(continuation)} token(s)")
+            continue
         arms[f"tail{length}"] = ids + continuation[:length]
     arms["text16"] = ids + text_tail
 

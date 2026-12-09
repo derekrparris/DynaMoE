@@ -190,9 +190,15 @@ nonisolated public enum Inkling2ImagePixels {
             // fallback only for an upright source (orientation 1 or absent,
             // where there is nothing to apply) and refuse anything else.
             let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue
-            guard Self.fallbackAcceptsOrientation(orientation),
-                  let plain = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            guard Self.fallbackAcceptsOrientation(orientation) else {
                 throw Inkling2ImagePixelsError.orientationUnsupported
+            }
+            // The orientation was not the reason the thumbnail failed, so a
+            // plain decode that also fails is undecodable data -- reporting it
+            // as a rotation problem told the user to re-save an image upright
+            // when what they have is a truncated or corrupt one.
+            guard let plain = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                throw Inkling2ImagePixelsError.undecodable
             }
             image = plain
         }

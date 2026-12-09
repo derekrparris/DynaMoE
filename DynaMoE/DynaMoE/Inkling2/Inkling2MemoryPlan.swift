@@ -77,13 +77,16 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
     /// per-expert amax is not
     /// here -- it is one scalar read into a route entry, never stored in a slot.
     public let bytesPerExpertSlot: Int
-    /// Expert slots the streamer allocates BESIDE the residents: one PER LAYOUT
-    /// per expert of a visit's routing, read through on an admission bypass.
-    /// They are real buffers, and `installInklingExpertArenas` allocates them on
-    /// top of the count this plan returns, so a plan that priced only the
+    /// Bytes of expert scratch the streamer allocates BESIDE the residents: one
+    /// slot PER LAYOUT per expert of a visit's routing, read through on an
+    /// admission bypass. They are real buffers, and `installInklingExpertArenas`
+    /// allocates them on top of the residents, so a plan that priced only the
     /// residents left the arenas' scratch outside the budget it was sized
-    /// against.
-    public let expertScratchSlots: Int
+    /// against. Bytes rather than a slot count because each layout's scratch is
+    /// its OWN slot size: the mean slot this plan carries for the residents
+    /// would under-price the wider layout's share (about 19 MB at the published
+    /// checkpoint).
+    public let expertScratchBytes: Int
     /// Vision tower bytes, counted separately from the text budget.
     public let visionWeightBytes: Int
     /// DSpark sidecar bytes, counted separately again.
@@ -168,10 +171,10 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
         let extraMessages = Self.product([
             loopMessageBytesPerPosition, max(1, chunkPositions) - 1
         ]) ?? Int.max
-        let (arenaSlots, slotOverflow) = slots.addingReportingOverflow(max(0, expertScratchSlots))
-        let arena = slotOverflow
-            ? Int.max
-            : (Self.product([arenaSlots, bytesPerExpertSlot]) ?? Int.max)
+        let arena = Self.sum([
+            Self.product([slots, bytesPerExpertSlot]) ?? Int.max,
+            max(0, expertScratchBytes)
+        ]) ?? Int.max
         return Self.sum([fixedBytes, extraMessages, arena]) ?? Int.max
     }
 
@@ -507,6 +510,7 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
 
         var dense = 0
         var expertSlot = 0
+        var expertSlotByLayer: [Int: Int] = [:]
         var expertLayers: Set<Int> = []
         var vision = 0
         var sidecar = 0
@@ -529,9 +533,11 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
                     // of them), so pricing only the weight bank under-priced a
                     // slot by the scale payload -- about 11% at the published
                     // shape.
-                    expertSlot = accrued(
-                        "an expert slot", expertSlot,
-                        bytes / max(1, slot.ref.shape.first ?? 1)
+                    let perExpert = bytes / max(1, slot.ref.shape.first ?? 1)
+                    expertSlot = accrued("an expert slot", expertSlot, perExpert)
+                    let layer = slot.layer ?? 0
+                    expertSlotByLayer[layer] = accrued(
+                        "an expert slot", expertSlotByLayer[layer] ?? 0, perExpert
                     )
                     // `?? -1` rather than a bare `if let`: a bank with no layer
                     // would otherwise leave the divisor at zero and price a slot
@@ -545,6 +551,25 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
                     dense = accrued("the dense weights", dense, bytes)
                 }
             }
+        }
+
+        // The scratch slots are one per LAYOUT per routed expert, and each
+        // layout's arena is sized from ONE of its layers (the installer refuses
+        // the bucket when the layers disagree), so a layout costs the LARGEST
+        // per-layer slot sum -- not the sum over its layers, and not the plan's
+        // mean slot, which is a unit of account that under-prices the wider
+        // layout.
+        var expertScratchBytes = 0
+        if config.numRoutedExperts > 0 {
+            var slotByLayout: [Inkling2ExpertQuantLayout: Int] = [:]
+            for (layer, bytes) in expertSlotByLayer {
+                let layout = Inkling2MemoryPlan.expertLayout(forLayer: layer, config: config)
+                slotByLayout[layout] = max(slotByLayout[layout] ?? 0, bytes)
+            }
+            expertScratchBytes = Self.product([
+                max(1, config.numExpertsPerToken),
+                Self.sum(Array(slotByLayout.values)) ?? Int.max
+            ]) ?? Int.max
         }
 
         return Inkling2MemoryPlan(
@@ -595,12 +620,7 @@ nonisolated public struct Inkling2MemoryPlan: Sendable, Equatable {
             // per quantized layout and gives each its own scratch slots. Pricing
             // one visit's routing in total left the second layout's allocation
             // outside the budget.
-            expertScratchSlots: config.numRoutedExperts > 0
-                ? priced(
-                    "the expert scratch slots", max(1, config.numExpertsPerToken),
-                    layoutCount(config: config)
-                )
-                : 0,
+            expertScratchBytes: expertScratchBytes,
             visionWeightBytes: vision,
             sidecarWeightBytes: sidecar,
             refusal: refusal

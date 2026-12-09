@@ -499,6 +499,52 @@ final class Inkling2ReplyTests: XCTestCase {
         )
         XCTAssertFalse(prompt.contains("<tool_call>"), "a canonical block survived into the prompt")
     }
+
+    /// Framing whitespace between two blocks is still framing: a newline the
+    /// model wrote after a closer must not leave that closer "undecided", which
+    /// held the following answer back for every frame and then folded it --
+    /// markers included -- into the reasoning at the final render.
+    func testWhitespaceBetweenBlocksDoesNotSwallowTheNextBlock() {
+        let text = markers.model + markers.contentThinking + "r" + markers.endMessage
+            + "\n" + markers.model + markers.contentText + "a" + markers.endMessage
+            + markers.contentModelEndSampling
+        let full = Inkling2Reply.split(text, markers: markers)
+        XCTAssertTrue(full.recognized)
+        XCTAssertEqual(full.reasoning, "r")
+        XCTAssertEqual(full.content, "\na")
+        XCTAssertFalse(full.reasoning.contains(markers.endMessage), "the closer leaked into reasoning")
+        XCTAssertFalse(full.reasoning.contains(markers.model), "the role marker leaked into reasoning")
+        // And it has to hold at every prefix: the streaming consumer only sends
+        // what extends what it already sent.
+        for offset in markers.model.count...text.count {
+            let parts = Inkling2Reply.split(String(text.prefix(offset)), markers: markers)
+            guard parts.recognized else { continue }
+            XCTAssertTrue(
+                full.reasoning.hasPrefix(parts.reasoning),
+                "offset \(offset): reasoning \(parts.reasoning.debugDescription)"
+            )
+            XCTAssertTrue(
+                full.content.hasPrefix(parts.content),
+                "offset \(offset): content \(parts.content.debugDescription)"
+            )
+        }
+    }
+
+    /// A quoted end-sampling marker inside a body is data: the block goes on to
+    /// close, so the text after the quote belongs to the answer rather than
+    /// being cut. The quoted closer keeps its marker the same way, and the
+    /// prompt-side reader of these bytes agrees.
+    func testAQuotedEndSamplingMarkerDoesNotCutTheAnswer() {
+        let text = markers.model + markers.contentText + "before "
+            + markers.contentModelEndSampling + " after" + markers.endMessage
+            + markers.contentModelEndSampling
+        let parts = Inkling2Reply.split(text, markers: markers)
+        XCTAssertEqual(parts.content, "before " + markers.contentModelEndSampling + " after")
+        XCTAssertTrue(parts.reasoning.isEmpty)
+        // The real end marker still ends the turn: nothing after it is shown.
+        let extended = text + "A second turn the model started."
+        XCTAssertEqual(Inkling2Reply.split(extended, markers: markers).content, parts.content)
+    }
 }
 
 // MARK: - The wire

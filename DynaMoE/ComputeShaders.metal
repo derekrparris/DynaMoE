@@ -17858,8 +17858,15 @@ kernel void inkling_quantize_e4m3_block32(
         float value = bf16_to_fp32(src[at]);
         uchar code = 0u;
         if (scale > 0.0f) {
-            code = inkling_e4m3_encode_magnitude(fabs(value) / scale);
-            if (value < 0.0f) { code |= 0x80u; }
+            if (isnan(value)) {
+                code = 0x7Fu;
+            } else {
+                code = inkling_e4m3_encode_magnitude(fabs(value) / scale);
+                if (value < 0.0f
+                    || (value == 0.0f && (as_type<uint>(value) & 0x80000000u) != 0u)) {
+                    code |= 0x80u;
+                }
+            }
         }
         dst[at] = code;
     }

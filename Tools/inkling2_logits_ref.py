@@ -156,6 +156,22 @@ def refuse_dtype_overwrite(path, dtype):
             "Move it aside or pass a different output path."
         )
 
+def holds_other_dtype(path, dtype):
+    """Whether `path` is a dump recorded with a DIFFERENT dtype.
+
+    The same rule `inkling2_goldens.py` applies before it clears a canonical
+    name: a dump of another dtype is a different run's yardstick, and a refused
+    run must not destroy it just because its own output path is free-form.
+    """
+    try:
+        with open(path) as handle:
+            existing = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    recorded = (existing.get("provenance") or {}).get("dtype")
+    return bool(recorded) and recorded != dtype
+
+
 DEFAULT_PROMPT = "The capital of France is"
 DEFAULT_CONTINUATION = 8
 TOP_K = 8
@@ -1237,6 +1253,12 @@ def selftest():
         greedy_problems({"cases": [{**greedy["cases"][0], "ids": ["1", "2"]}]}),
     ))
     broken.append(("no cases at all", greedy_problems({"cases": []})))
+    nan_row = dict(prompt["positions"][0])
+    nan_row["logits"] = [float("nan")] + nan_row["logits"][1:]
+    broken.append((
+        "a row with a non-finite logit",
+        prompt_problems({**prompt, "positions": [nan_row] + prompt["positions"][1:]}, 24),
+    ))
 
     for label, problems in broken:
         assert problems, f"the contract check accepted a broken dump: {label}"
@@ -1542,7 +1564,9 @@ def run(argv):
         out_path = refused_name(args.out) if status else args.out
         refuse_dtype_overwrite(out_path, ref.dtype)
         json.dump(payload, open(out_path, "w"), indent=1, ensure_ascii=False)
-        if status:
+        if status and holds_other_dtype(args.out, ref.dtype):
+            print(f"kept {args.out}: it holds another dtype's dump")
+        elif status:
             remove_quietly(args.out)
         for entry in payload["cases"]:
             print(

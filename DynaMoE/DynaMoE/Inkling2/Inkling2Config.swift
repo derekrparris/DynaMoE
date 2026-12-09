@@ -200,6 +200,7 @@ nonisolated struct Inkling2JSON {
             "image_token_id": .int, "pad_token_id": .ints,
             "architectures": .strings, "model_type": .string,
             "dtype": .string, "torch_dtype": .string,
+            "tie_word_embeddings": .bool,
             "vision_config": .object, "mtp_config": .object,
             "quantization_config": .object, "loop_config": .object,
             // `vision_config`'s own fields. They live in this ONE table rather
