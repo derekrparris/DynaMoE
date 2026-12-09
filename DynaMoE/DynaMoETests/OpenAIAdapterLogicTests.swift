@@ -100,6 +100,10 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         ]}
         """
         let request = try decodeRequest(body)
+        // The DEFAULT arm: the label is the id the result arrived with (the
+        // message carries no explicit `name`), which is what every family but one
+        // has always rendered. Resolving it is `namesToolResults`, a per-family
+        // decision rather than a protocol rule.
         let split = try OpenAIAdapter.splitMessages(request.messages)
         let system = split.systemPrompt
         let turns = split.turns
@@ -108,8 +112,24 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         XCTAssertEqual(turns[0].text, "run the tests")
         XCTAssertTrue(turns[1].text.contains("shell_run"))
         XCTAssertTrue(turns[1].text.contains("make test"))
+        XCTAssertEqual(turns[2].kind, .toolResult(name: "call_1"))
         XCTAssertTrue(turns[2].text.contains("Function result (call_1)"))
         XCTAssertTrue(turns[2].text.contains("all green"))
+
+        // The arm Inkling 2 takes: its tool message header is the TOOL'S NAME, so
+        // the id is resolved against the assistant turn's declared call -- and
+        // the payload travels BARE, because that template writes the name itself
+        // (`<|message_tool|>NAME<|content_text|>`). A "Function result (…)"
+        // wrapper here would be a second copy of the name in a vocabulary the
+        // template never writes, and it is what the in-app path does not send
+        // either.
+        let named = try OpenAIAdapter.splitMessages(
+            request.messages, namesToolResults: true
+        )
+        XCTAssertEqual(named.turns[2].kind, .toolResult(name: "shell_run"))
+        XCTAssertEqual(named.turns[2].text, "all green")
+        XCTAssertFalse(named.turns[2].text.contains("Function result ("))
+        XCTAssertEqual(named.turns.map(\.role), turns.map(\.role))
     }
 
     // MARK: - Finish reasons
@@ -166,6 +186,48 @@ final class OpenAIAdapterLogicTests: XCTestCase {
         XCTAssertFalse(json.contains("toolCalls"), "Swift property name must not leak into the payload")
     }
 
+    /// A turn that reuses its pinned prefix reports the split in OpenAI's own
+    /// field, and a turn that reuses nothing reports only the three numbers it
+    /// always has.
+    ///
+    /// The distinction is the whole contract: an absent `prompt_tokens_details`
+    /// is what every client of this route already parses, so a cold turn's body
+    /// must stay byte-identical, while a resumed one has to say how much it
+    /// skipped or the work it saved is invisible to the caller.
+    func testUsageReportsACacheSplitOnlyWhenTheTurnReusedRows() throws {
+        func wire(_ usage: OpenAIUsage) throws -> [String: Any] {
+            let data = try JSONEncoder().encode(usage)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        let cold = try wire(.init(promptTokens: 181, completionTokens: 16))
+        XCTAssertEqual(cold["prompt_tokens"] as? Int, 181)
+        XCTAssertEqual(cold["completion_tokens"] as? Int, 16)
+        XCTAssertEqual(cold["total_tokens"] as? Int, 197)
+        XCTAssertNil(
+            cold["prompt_tokens_details"],
+            "a turn with nothing pinned must not grow a field"
+        )
+
+        let resumed = try wire(.init(promptTokens: 209, completionTokens: 16, cachedTokens: 197))
+        let details = try XCTUnwrap(
+            resumed["prompt_tokens_details"] as? [String: Any],
+            "a resumed turn's split is OpenAI's nested object, not a flat key"
+        )
+        XCTAssertEqual(details["cached_tokens"] as? Int, 197)
+        XCTAssertEqual(details.count, 1, "the nested object carries the count and nothing else")
+        XCTAssertEqual(resumed["prompt_tokens"] as? Int, 209)
+        XCTAssertEqual(
+            resumed["total_tokens"] as? Int, 225,
+            "cached tokens are a SUBSET of the prompt, so the total must not grow"
+        )
+
+        XCTAssertNil(
+            try wire(.init(promptTokens: 5, completionTokens: 1, cachedTokens: 0))["prompt_tokens_details"],
+            "zero is not a split worth reporting"
+        )
+    }
+
     // MARK: - GET /v1/models
 
     /// A cost block as `CompletionEngine` publishes it for a real tower, carrying
@@ -195,6 +257,9 @@ final class OpenAIAdapterLogicTests: XCTestCase {
             supportsThinkingLevels: levels,
             supportsVision: vision,
             visionCost: visionCost,
+            // DeepSeek V4.1 labels a tool result with the id it arrives with;
+            // only Inkling 2's template wants the resolved name.
+            toolResultsNameTheTool: false,
             weightsSizeGB: 475.25
         )
     }

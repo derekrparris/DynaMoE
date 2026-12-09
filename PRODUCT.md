@@ -34,7 +34,7 @@ locally, with no weights or prompts leaving the Mac.
 
 ## Positioning
 
-Weights are never resident. Storage is treated as the model store, with a
+Weights stream from storage rather than being loaded whole. Storage is treated as the model store, with a
 zero-copy unified-memory bridge (mmap'd SafeTensors shards wrapped directly as
 Metal buffers) and a working-set manager that evicts experts at layer
 boundaries. The speculative decoder (JetSpec) is sized and pruned by the same

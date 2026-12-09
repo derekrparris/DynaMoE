@@ -27,7 +27,8 @@ public enum ChatPromptFormatter {
         modelSupportsThinking: Bool,
         modelConfig: ModelConfig?,
         thinkingEffort: ThinkingEffort? = nil,
-        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
+        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
+        inklingTools: [Inkling2ToolDeclaration] = []
     ) -> String {
         let thinkSuffix: String
         if thinkingEnabled {
@@ -40,7 +41,31 @@ public enum ChatPromptFormatter {
 
         let isLing = (modelConfig?.isLingModel == true)
         let formattedPrompt: String
-        if modelConfig?.isDeepSeekV41Model == true {
+        if modelConfig?.isInkling2Model == true {
+            // Inkling 2: role markers plus typed content blocks, and an effort
+            // line as its own system message. The template has no assistant
+            // prefix -- generation begins after the last message's end marker --
+            // so `thinkingEnabled` moves the EFFORT value, not a suffix.
+            if isAlreadyInklingTemplated(prompt) {
+                formattedPrompt = prompt
+            } else {
+                var turns: [Inkling2Turn] = []
+                if !cleanSystem.isEmpty { turns.append(.system(cleanSystem)) }
+                turns.append(.user([.text(prompt)]))
+                formattedPrompt = Self.inklingRendered(
+                    turns: turns,
+                    effort: Self.inkling2Effort(
+                        thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort
+                    ),
+                    tools: inklingTools,
+                    // Same rule as the conversation fallback: keep the system
+                    // prompt as well as the user's own text.
+                    lastResort: [cleanSystem, prompt]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n\n")
+                )
+            }
+        } else if modelConfig?.isDeepSeekV41Model == true {
             // DeepSeek V4.1: fullwidth-bar role markers, and an effort budget
             // rendered inside the system turn rather than a named thinking level.
             if isAlreadyDeepSeekTemplated(prompt, markers: promptDialect.markers) {
@@ -217,13 +242,22 @@ public enum ChatPromptFormatter {
     /// change this string; otherwise a recorded raw turn stays trusted under a
     /// system prompt it was never generated with. A family with no graded level
     /// contributes the caller's text unchanged.
+    ///
+    /// Inkling 2 is the exception that makes the rule visible: its template
+    /// renders the tool declarations and the effort line as messages of their
+    /// own ahead of the conversation rather than folding them into the system
+    /// text, so this returns that whole header. A digest over `cleanSystem`
+    /// alone would be shared by two requests whose tools, effort or thinking
+    /// differ, and a follow-up would splice a generation produced against a
+    /// different header into its prompt.
     public static func renderedSystemBody(
         cleanSystem: String,
         thinkingEnabled: Bool,
         thinkingEffort: ThinkingEffort?,
         modelConfig: ModelConfig?,
-        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
-    ) -> String {
+        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
+        inklingTools: [Inkling2ToolDeclaration] = []
+    ) throws -> String {
         if modelConfig?.isSparkModel == true {
             return sparkSystemBody(
                 cleanSystem: cleanSystem,
@@ -237,6 +271,17 @@ public enum ChatPromptFormatter {
                 thinkingEnabled: thinkingEnabled,
                 effort: thinkingEffort
             )
+        }
+        if modelConfig?.isInkling2Model == true {
+            let prompt = Inkling2Prompt()
+            var header = cleanSystem
+            if !inklingTools.isEmpty {
+                header += try prompt.toolDeclarationLine(inklingTools)
+            }
+            header += try prompt.effortLine(
+                inkling2Effort(thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort)
+            )
+            return header
         }
         return cleanSystem
     }
@@ -267,6 +312,112 @@ public enum ChatPromptFormatter {
     static let openReasoningSuffix = TurnTextSplitter.canonicalReasoningOpenTag + "\n"
     static let emptyReasoningSuffix =
         TurnTextSplitter.canonicalReasoningOpenTag + "\n\n" + TurnTextSplitter.canonicalReasoningCloseTag + "\n\n"
+
+    /// The Inkling 2 effort line's value. Thinking OFF renders 0.0 (`none`)
+    /// rather than the template's 0.9 default: a turn that asked for no
+    /// reasoning must not be handed the checkpoint's default effort, which is
+    /// the template's fallback only when the caller passes nothing at all.
+    static func inkling2Effort(thinkingEnabled: Bool, thinkingEffort: ThinkingEffort?) -> Float {
+        guard thinkingEnabled else { return 0 }
+        switch thinkingEffort ?? .high {
+        case .low: return Inkling2Effort.value(for: "low") ?? 0.2
+        case .high: return Inkling2Effort.value(for: "high") ?? 0.9
+        }
+    }
+
+    /// Renders an Inkling 2 turn sequence, and says so when it cannot.
+    ///
+    /// `Inkling2Prompt.render` refuses rather than papering over: an effort
+    /// value outside the template's range, a role it does not know, a picture
+    /// on a turn that cannot carry one, a tool result naming no tool. The
+    /// prompt still has to exist for the turn to report anything, so a refusal
+    /// is logged BY NAME and re-attempted with the ONE term a caller can drop
+    /// (the effort value, which is what the range check can reject). Only a
+    /// failure that survives that reaches `lastResort`, which is the caller's
+    /// own text.
+    ///
+    /// The two fallbacks this replaced were silent: `formatPrompt` returned the
+    /// caller's raw text (no system message, no template) and
+    /// `formatConversation` returned the empty string, which reached the engine
+    /// as a prompt of no tokens and surfaced as a misleading "0 tokens" turn
+    /// with nothing naming the render.
+    nonisolated static func inklingRendered(
+        turns: [Inkling2Turn],
+        effort: Float,
+        tools: [Inkling2ToolDeclaration],
+        lastResort: String
+    ) -> String {
+        do {
+            return try Inkling2Prompt().render(turns: turns, effort: effort, tools: tools)
+        } catch {
+            DiagLog.error("prompt", "Inkling 2 prompt render failed: \(String(describing: error))")
+        }
+        if let retried = try? Inkling2Prompt().render(turns: turns, effort: 0, tools: tools) {
+            return retried
+        }
+        DiagLog.error(
+            "prompt",
+            "Inkling 2 prompt render failed again with effort 0; using the caller's text"
+        )
+        return lastResort
+    }
+
+    /// One user or tool turn's text as Inkling 2's typed content parts, with each
+    /// picture placed where the caller marked it.
+    ///
+    /// The checkpoint gives a picture its own content block, so an image is a
+    /// PART and never a marker spliced into the text. The API server's decoders
+    /// keep a message's content order as a `U+FFFC` sentinel per picture, which
+    /// is what decides where the block goes and is never itself emitted; a turn
+    /// with pictures but no sentinel has them move in front, which is the order
+    /// the in-app composer writes and the checkpoint's own prompts use.
+    ///
+    /// A count mismatch on a turn that HAS pictures renders NOTHING, which is
+    /// fail-closed rather than reconciled: an empty turn leaves the prompt
+    /// without the placeholders the attached pictures need, so the engine's own
+    /// picture/placeholder check refuses the turn by name. Both entry points
+    /// check this first; this is the backstop for a caller that assembled turns
+    /// itself.
+    ///
+    /// A turn with NO pictures cannot have a sentinel to reconcile, so a
+    /// literal `U+FFFC` in its text is DATA -- a file's contents, a page, a tool
+    /// payload -- and is stripped rather than counted. Counting it read as a
+    /// mismatch and rendered the turn empty, which is how a tool result
+    /// containing the character silently disappeared; with no picture attached
+    /// there is no placeholder for `expand` to disagree with, so nothing
+    /// downstream refused the turn.
+    nonisolated static func inklingContentParts(
+        text: String,
+        grids: [Inkling2ImageGrid]
+    ) -> [Inkling2ContentPart] {
+        guard !grids.isEmpty else {
+            let plain = text.replacingOccurrences(
+                of: ServerImageParts.imagePlaceholder, with: ""
+            )
+            // Kept even when empty: the checkpoint's template writes an empty
+            // typed block for an empty user or tool message
+            // (`<|message_user|><|content_text|><|end_message|>`), and dropping
+            // the turn instead renders a prompt the model never saw -- a prefix
+            // break for every recorded turn after it.
+            return [.text(plain)]
+        }
+        let chunks = text.components(separatedBy: ServerImageParts.imagePlaceholder)
+        let sentinels = chunks.count - 1
+        guard sentinels == 0 || sentinels == grids.count else { return [] }
+        guard sentinels > 0 else {
+            // No sentinel: the pictures go in front, the order the in-app composer
+            // writes and the order the checkpoint's own prompts use.
+            var parts = grids.map { Inkling2ContentPart.image($0) }
+            if !text.isEmpty { parts.append(.text(text)) }
+            return parts
+        }
+        var parts: [Inkling2ContentPart] = []
+        for (offset, chunk) in chunks.enumerated() {
+            if offset > 0 { parts.append(.image(grids[offset - 1])) }
+            if !chunk.isEmpty { parts.append(.text(chunk)) }
+        }
+        return parts
+    }
 
     /// Whether a *historical* assistant turn is rendered with its reasoning block
     /// open.
@@ -328,9 +479,10 @@ public enum ChatPromptFormatter {
             case assistant
         }
 
-        /// What a turn is, beyond the role it is tagged with. Only DeepSeek V4.1
-        /// distinguishes: the checkpoint has no tool role, so a result is a bare
-        /// `tool▁output` pair after the call turn rather than a turn of its own.
+        /// What a turn is, beyond the role it is tagged with. DeepSeek V4.1 and
+        /// Inkling 2 distinguish: neither checkpoint has a tool role, so a result
+        /// is a bare `tool▁output` pair (DeepSeek) or a `<|message_tool|>NAME`
+        /// block (Inkling) after the call turn rather than a turn of its own.
         /// Every other family keeps rendering `role` + `text` exactly as before,
         /// which is why a tool result still carries `role == .user`.
         public enum Kind: Sendable, Equatable {
@@ -343,11 +495,25 @@ public enum ChatPromptFormatter {
         public var role: Role
         public var text: String
         public var kind: Kind
+        /// The pictures this turn carries, in content order.
+        ///
+        /// Only Inkling 2 renders these: its template gives a picture its own
+        /// typed content block, so the grid is a PART of the turn rather than a
+        /// marker spliced into `text` (which is how DeepSeek V4.1, the only
+        /// other family with a tower, carries one). A family that does not read
+        /// pictures ignores this and keeps rendering `text` alone.
+        public var imageGrids: [Inkling2ImageGrid]
 
-        public init(role: Role, text: String, kind: Kind = .text) {
+        public init(
+            role: Role,
+            text: String,
+            kind: Kind = .text,
+            imageGrids: [Inkling2ImageGrid] = []
+        ) {
             self.role = role
             self.text = text
             self.kind = kind
+            self.imageGrids = imageGrids
         }
     }
 
@@ -372,9 +538,98 @@ public enum ChatPromptFormatter {
         modelSupportsThinking: Bool,
         modelConfig: ModelConfig?,
         thinkingEffort: ThinkingEffort? = nil,
-        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
+        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
+        inklingTools: [Inkling2ToolDeclaration] = []
     ) -> String {
         guard !turns.isEmpty else { return "" }
+
+        if modelConfig?.isInkling2Model == true {
+            // The checkpoint's template renders roles and typed blocks and has
+            // no assistant prefix, so the last turn is whatever the caller put
+            // there -- a completed assistant turn replays with its
+            // end-sampling marker, and generation starts right after it.
+            let splitter = TurnTextSplitter.self
+            var rendered: [Inkling2Turn] = []
+            if !cleanSystem.isEmpty { rendered.append(.system(cleanSystem)) }
+            for turn in turns {
+                switch turn.kind {
+                case .toolResult(let name):
+                    // The payload crosses the same sanitizer the live loop's
+                    // `renderToolResultForModel` applies, in the same order and
+                    // for the same reason the DeepSeek branch below does: this
+                    // family's control syntax is LIVE syntax, and a payload
+                    // carrying `<|end_message|>` would close the tool block it
+                    // landed in and let the rest of a web page speak as the
+                    // model. It also keeps a rebuild byte-identical to the
+                    // prompt the pin recorded, which is what a follow-up needs
+                    // to extend the prefix instead of re-prefilling.
+                    //
+                    // PASS: the local-file narrow pass or the broad one,
+                    // decided by the tool's own name, exactly as the live path
+                    // decides it.
+                    rendered.append(.tool(
+                        name: name,
+                        content: inklingContentParts(
+                            text: AgentHarness.sanitizeToolPayload(turn.text, toolName: name),
+                            grids: turn.imageGrids
+                        )
+                    ))
+                case .text:
+                    guard turn.role == .assistant else {
+                        rendered.append(.user(
+                            inklingContentParts(text: turn.text, grids: turn.imageGrids)
+                        ))
+                        continue
+                    }
+                    let text = turn.text
+                    let reasoning: String?
+                    // Optional because a turn that wrote NO text block (the
+                    // model ended without saying anything) renders as the
+                    // end-sampling marker alone, and re-rendering it with `""`
+                    // would put an empty `content_text` block in the prompt that
+                    // the pinned sequence does not hold.
+                    let content: String?
+                    var calls: [Inkling2ToolCall] = []
+                    if let parts = Inkling2Prompt().splitRenderedAssistantTurn(text) {
+                        // Already a rendering of this family's assistant turn: the
+                        // server spliced in the raw generation, markers and all.
+                        // Reducing it to its parts is what makes the renderer
+                        // reproduce the pinned sequence instead of wrapping it a
+                        // second time, which is the difference between reusing a
+                        // follow-up's answer and re-prefilling it. A call turn
+                        // comes back as calls for the same reason: re-wrapping it
+                        // as text would lose the prefix on every tool round trip.
+                        reasoning = parts.reasoning
+                        content = parts.content
+                        calls = parts.calls
+                    } else if splitter.containsReasoningClose(text) {
+                        let split = splitter.splitThinkingAndResponse(raw: text, promptRequestsThinking: true)
+                        reasoning = split.think.isEmpty ? nil : split.think
+                        content = split.resp
+                    } else {
+                        reasoning = nil
+                        content = text
+                    }
+                    rendered.append(.assistant(reasoning: reasoning, content: content, calls: calls))
+                }
+            }
+            // The fallback keeps the WHOLE conversation, not just its last
+            // turn: `render` refusing is an error path, and answering it with
+            // one message would silently drop the system prompt, the tool
+            // declarations and every earlier turn, so the model would reply to
+            // a conversation that never happened. A plain concatenation is not
+            // the template's shape, but it is the request's content.
+            return inklingRendered(
+                turns: rendered,
+                effort: inkling2Effort(
+                    thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort
+                ),
+                tools: inklingTools,
+                lastResort: ([cleanSystem] + turns.map(\.text))
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+            )
+        }
 
         if modelConfig?.isDeepSeekV41Model == true {
             // A completed assistant turn is rendered from its own content: the
@@ -382,11 +637,35 @@ public enum ChatPromptFormatter {
             // dialect re-opens the channel only for a turn that carried
             // reasoning, and always for the turn being generated now.
             let rendered = turns.map { turn -> DeepSeekV41PromptDialect.Turn in
-                if case .toolResult = turn.kind {
+                if case .toolResult(let toolName) = turn.kind {
                     // The result's payload, in the family's output pair, after the
                     // call turn's closer. No role marker: the checkpoint has no
                     // tool role, and the pair is what the loop appends live.
-                    return .init(isUser: false, text: turn.text, isToolOutput: true)
+                    //
+                    // The payload crosses the same sanitizer the live loop's
+                    // `AgentHarness.renderToolResultForModel` applies, in the
+                    // same order, and that is a load-bearing contract rather
+                    // than tidiness: the live continuation is what the pinned
+                    // prompt was recorded from, so a rebuild that neutralizes a
+                    // marker differently (the dialect escapes it with a BOM,
+                    // the sanitizer rewrites it to `[User]`) ends in a
+                    // different byte string and the follow-up turn loses the
+                    // whole prefix. `testTheLiveContinuationSuffixMatchesTheHistoryRender`
+                    // is the gate.
+                    //
+                    // WHICH pass is part of that contract, not a detail: the
+                    // live loop gives a local-file tool the narrow pass and
+                    // every other tool the broad one, so a rebuild that always
+                    // chose broad rewrote a `file_read` payload the prompt had
+                    // recorded verbatim -- the same lost prefix, plus a file
+                    // the model saw with different bytes than the one on disk.
+                    return .init(
+                        isUser: false,
+                        text: AgentHarness.sanitizeToolPayload(
+                            turn.text, toolName: toolName
+                        ),
+                        isToolOutput: true
+                    )
                 }
                 guard turn.role == .assistant else {
                     return .init(isUser: true, text: turn.text)
@@ -540,6 +819,36 @@ public enum ChatPromptFormatter {
             .contains { trimmed.hasPrefix($0) }
     }
 
+    /// Whether a prompt is already a rendering of this family's template.
+    ///
+    /// Every rendering begins with a ROLE marker: the tool declarations and the
+    /// effort line are their own system messages, so a prompt with no system turn
+    /// still opens `<|message_system|>`, and one carrying nothing but a user turn
+    /// opens `<|message_user|>`. So this is a PREFIX test over those markers, the
+    /// same shape `isAlreadyDeepSeekTemplated` above was hardened to.
+    ///
+    /// It used to be `contains(user marker)`, which made any user text that
+    /// QUOTES a role marker (a pasted transcript, a question about the template)
+    /// look like a rendered prompt and get injected verbatim, dropping the system
+    /// prompt, the effort line and every `tool_declare` message. Reachable from
+    /// `/v1/chat/completions` and from the in-app send path, because both route a
+    /// plain turn through `formatPrompt`.
+    static func isAlreadyInklingTemplated(
+        _ prompt: String,
+        markers: Inkling2PromptMarkers = .familyDefault
+    ) -> Bool {
+        let m = markers
+        let trimmed = prompt.drop { $0.isWhitespace }
+        // No begin-of-text here: this renderer never writes one (the checkpoint's
+        // post-processor adds no BOS either), so a probe for it would pass a
+        // plain user prompt that merely STARTS with the marker through verbatim
+        // -- dropping the system prompt, the effort line and every declaration.
+        // The role markers are what every rendering opens with.
+        return [m.system, m.user]
+            .filter { !$0.isEmpty }
+            .contains { trimmed.hasPrefix($0) }
+    }
+
     /// The tag that closes an assistant turn for this family, or nil when the
     /// family's assistant turns carry no explicit closer. The server drops a
     /// trailing closer from a recorded raw generation before splicing it into
@@ -548,10 +857,147 @@ public enum ChatPromptFormatter {
         modelConfig: ModelConfig?,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
     ) -> String? {
+        // Inkling 2 closes a generated turn with its own end-sampling marker, not
+        // `<|im_end|>`. It is asked BEFORE the Ling branch even though
+        // `isLingModel` now answers false for this family: that predicate is a
+        // substring match on "ling", so the two names collide by construction and
+        // a branch ordered after it is only reachable while the exclusion holds.
+        // The splice drops the closer so the renderer can put it back, and a
+        // family whose closer is misspelled leaves the marker in the text.
+        if modelConfig?.isInkling2Model == true {
+            return Inkling2PromptMarkers.familyDefault.contentModelEndSampling
+        }
         if modelConfig?.isDeepSeekV41Model == true { return promptDialect.markers.endOfSentence }
         if modelConfig?.isLingModel == true { return lingRoleEnd }
         if modelConfig?.isSparkModel == true { return nil }
         if modelConfig?.isGemma4Model == true { return "<turn|>" }
         return "<|im_end|>"
+    }
+
+    /// The terminator a continuation turn must APPEND to seal the assistant's own
+    /// turn with. `assistantTurnCloseTag` answers nil for Spark because its caller
+    /// is deciding what to STRIP from a recorded generation that the template
+    /// already closed; a caller that has to write the closer back needs a value, so
+    /// this spelling fills that one hole and defers every other family to that
+    /// table. Keeping both here is the point: the chat UI hand-rolled this chain at
+    /// six call sites, and by the time the second family needed an arm only one of
+    /// the six had learned about it, so five continuation paths sealed an Inkling 2
+    /// turn with `<|im_end|>`, an id the checkpoint does not carry at all, and
+    /// spliced its pieces into the pinned token prefix.
+    public static func assistantTurnTerminator(
+        modelConfig: ModelConfig?,
+        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
+    ) -> String {
+        // Spark's end-of-sentence marker is the same spelling DeepSeek V4.1 uses,
+        // which is why the arm that used to sit inline looked like a copy-paste
+        // error and is not one.
+        if modelConfig?.isSparkModel == true { return sparkEndOfSentence }
+        return assistantTurnCloseTag(modelConfig: modelConfig, promptDialect: promptDialect) ?? ""
+    }
+
+    /// The terminator a continuation turn writes back, plus the message block's
+    /// own closer when the cut left one open.
+    ///
+    /// A frozen Inkling 2 tool call ends INSIDE its message block: the
+    /// generation is `<|message_model|>name<|content_invoke_tool_json|>{"name":…`
+    /// with no `<|end_message|>` written yet. Sealing that with the end-sampling
+    /// marker alone produces a shape the template never writes, and
+    /// `splitRenderedAssistantTurn` refuses it -- so the history rebuild
+    /// re-wraps the family's control markers as content and the prefix is lost.
+    /// The closer is added only when the block is really open (the last role
+    /// marker comes after the last end marker), so a completed turn is sealed
+    /// exactly as before.
+    public static func assistantTurnSeal(
+        forRawDecodedTurn decoded: String,
+        modelConfig: ModelConfig?,
+        promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
+    ) -> String {
+        let terminator = assistantTurnTerminator(
+            modelConfig: modelConfig, promptDialect: promptDialect
+        )
+        guard modelConfig?.isInkling2Model == true else {
+            return terminator
+        }
+        let markers = Inkling2PromptMarkers.familyDefault
+        guard let lastOpen = decoded.range(of: markers.model, options: .backwards)?.upperBound
+        else { return terminator }
+        // Where the last block ends is `Inkling2MarkerScan`'s question, and this
+        // was the FIFTH copy of the closer scan -- a backwards search for the
+        // last one. That search reads a marker inside a FROZEN CALL's argument as
+        // the block's end: a `file_write` whose content quotes
+        // `<|end_message|>` has its quoted marker after the block's own opener, so
+        // the open block read as sealed, the turn was closed with the end-sampling
+        // marker alone, and `splitRenderedAssistantTurn` refuses that shape -- the
+        // pinned prefix is lost, silently. A payload ends where its JSON object
+        // ends, which is the one rule every other reader here already uses.
+        switch Inkling2MarkerScan.blockEnd(
+            in: decoded, from: lastOpen, payload: true, markers: markers
+        ) {
+        case .closer:
+            // A turn whose closer really does come last keeps its own bytes.
+            return terminator
+        case .payloadOpen, .payloadAbandoned, .unwritten:
+            // The frozen tool call's shape: the JSON may have closed without its
+            // closer, or still be arriving. Either way the block is OPEN, and the
+            // end-sampling marker alone writes a turn with an open message block
+            // -- the shape the template never produces.
+            return markers.endMessage + terminator
+        }
+    }
+
+    /// Where a harness-authored instruction lands relative to the turn before it.
+    public enum HarnessInstructionPosition: Sendable {
+        /// After a SEALED assistant turn, with no assistant prefix: the family's
+        /// next message is the model's own to open. A synthesis directive is this
+        /// one -- it asks for prose, not for a resumed turn.
+        case afterSealedTurn
+        /// Also after a sealed turn, but the instruction asks the model to
+        /// CONTINUE the turn that just ended (re-emit a cut-off call, or take an
+        /// action), so the ChatML families get `<|im_start|>assistant` written
+        /// for them.
+        case insideAssistantTurn
+    }
+
+    /// A harness-authored instruction appended to a sealed turn, in the family's
+    /// OWN frame: the three synthesis directives, the truncated-call nudge and
+    /// the action-continuation nudge all append this.
+    ///
+    /// It exists because those five sites hand-wrote ChatML. For every family
+    /// that is not Inkling 2, ChatML is what its template speaks, so this is the
+    /// same bytes under one name. For Inkling 2 it is neither: its markers are
+    /// `<|message_system|>` and `<|content_text|>`, and `<|im_start|>` is not one
+    /// of the checkpoint's added tokens at all -- so a family-agnostic frame was
+    /// splicing foreign text into a PINNED prompt prefix, and the `\n\n` the
+    /// other families want is whitespace this template never writes.
+    ///
+    /// The suffix carries its own SEPARATOR, because "how a family glues a
+    /// message onto the previous one" is exactly the family knowledge this
+    /// function owns: two newlines before a `<system>` frame, one before a
+    /// ChatML role marker, and NONE at all between this template's messages.
+    public static func harnessInstructionSuffix(
+        _ text: String,
+        modelConfig: ModelConfig?,
+        in position: HarnessInstructionPosition,
+        thinkingEnabled: Bool = false
+    ) -> String {
+        if modelConfig?.isInkling2Model == true {
+            // The checkpoint's template gives every message its own role marker
+            // and closes it with `<|end_message|>`, writes no whitespace between
+            // messages, and has NO assistant prefix: generation starts after the
+            // last message's end marker, so this system turn IS the whole suffix.
+            let markers = Inkling2PromptMarkers.familyDefault
+            return markers.system + markers.contentText + text + markers.endMessage
+        }
+        switch position {
+        case .afterSealedTurn:
+            return "\n\n<system>\n" + text + "\n</system>"
+        case .insideAssistantTurn:
+            return "\n<|im_start|>system\n" + text + "\n<|im_end|>\n<|im_start|>assistant\n"
+                // Built, never typed: this repository's own tooling strips tag-like
+                // text, and a reasoning opener typed literally has already arrived as
+                // the word "thinking". This is the same constant the send path uses for
+                // the turn's reasoning suffix, so the two cannot differ.
+                + (thinkingEnabled ? TurnTextSplitter.canonicalReasoningOpenTag + "\n" : "")
+        }
     }
 }

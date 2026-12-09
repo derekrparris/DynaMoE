@@ -548,4 +548,73 @@ final class AgentRunIntegrationTests: XCTestCase {
         XCTAssertTrue(record?.status.isTerminal == true)
         AgentRunStore.shared.deleteImmediately(runId: subagent.id, sessionId: session)
     }
+
+    // MARK: - Steering a live run
+
+    /// `send_subagent_message` answers "delivered", and that answer is only
+    /// true while the run can still read the note. The same rule refuses a
+    /// finished run. Both halves need a run whose liveness the case controls:
+    /// the legacy canned pipelines finish in milliseconds, so an assertion
+    /// built on one of those was measuring a channel that had already closed.
+    /// A run parked on an approval card is live, deterministic, and is also
+    /// the state in which a coordinator most needs to steer it.
+    func testADirectiveReachesALiveRunAndIsRefusedOnceItHasFinished() async throws {
+        let session = newSession()
+        let subagent = parkedWriteRun(sessionId: session)
+        defer {
+            if let card = parkedCard(for: subagent.id) {
+                SubagentApprovalCenter.shared.reject(card.id)
+            }
+            SubagentManager.shared.clearCompleted()
+            AgentRunStore.shared.deleteImmediately(runId: subagent.id, sessionId: session)
+            AgentRunStore.shared.flush()
+        }
+
+        let parked = await waitUntil(timeout: 10) { self.parkedCard(for: subagent.id) != nil }
+        XCTAssertTrue(parked, "the run must park on the write's card")
+        XCTAssertEqual(subagent.status, .waitingForApproval)
+
+        let sendTool = SendSubagentMessageTool()
+        let live = try await AgentHarness.$executingSessionId.withValue(session) {
+            try await sendTool.execute(
+                arguments: [
+                    "subagent_id": subagent.id.uuidString,
+                    "message": "use the src/ copy instead"
+                ],
+                workingDirectory: nil,
+                maxOutputLength: 4_000
+            )
+        }
+        XCTAssertTrue(live.resultJSON.contains("delivered"), live.resultJSON)
+        XCTAssertEqual(subagent.recordedMessages.count, 1)
+        XCTAssertEqual(subagent.recordedMessages.first?.content, "use the src/ copy instead")
+
+        // Finish the run and release the card it is parked on, so the second
+        // send below meets a terminal run rather than a still-live one.
+        SubagentManager.shared.cancelSession(sessionId: session)
+        if let card = parkedCard(for: subagent.id) {
+            SubagentApprovalCenter.shared.reject(card.id)
+        }
+        let stopped = await waitUntil(timeout: 10) { subagent.status.isTerminal }
+        XCTAssertTrue(stopped)
+
+        let after = try await AgentHarness.$executingSessionId.withValue(session) {
+            try await sendTool.execute(
+                arguments: [
+                    "subagent_id": subagent.id.uuidString,
+                    "message": "one more thing"
+                ],
+                workingDirectory: nil,
+                maxOutputLength: 4_000
+            )
+        }
+        XCTAssertTrue(
+            (after.stderr ?? after.resultJSON).contains("has already finished"),
+            after.resultJSON
+        )
+        XCTAssertEqual(
+            subagent.recordedMessages.count, 1,
+            "a terminal run must not record a directive it cannot consume"
+        )
+    }
 }

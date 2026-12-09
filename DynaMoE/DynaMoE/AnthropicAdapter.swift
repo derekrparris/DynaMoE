@@ -901,7 +901,9 @@ enum AnthropicAdapter {
     /// re-tokenizes the whole conversation every turn, so each turn's prompt
     /// can no longer extend the previous turn's pinned prompt+generation and
     /// multi-turn requests fully re-prefill.
-    static func splitMessages(_ messages: [AnthropicMessagesRequest.Message]) throws -> ServerPromptSplit {
+    static func splitMessages(
+        _ messages: [AnthropicMessagesRequest.Message], namesToolResults: Bool = false
+    ) throws -> ServerPromptSplit {
         guard !messages.isEmpty else {
             throw ServerAPIError.badRequest("messages must contain at least one message")
         }
@@ -915,6 +917,22 @@ enum AnthropicAdapter {
         try rejectUnsupportedPrefill(messages)
 
         var split = ServerPromptSplit()
+        // A tool_result names its call by ID, and exactly one family's template
+        // wants the tool's NAME in its place: Inkling 2 writes
+        // `<|message_tool|>NAME<|content_text|>`, so the id has to be resolved
+        // against the tool_use blocks earlier assistant turns sent.
+        //
+        // `namesToolResults` is FALSE for every other family ON PURPOSE. The
+        // resolved name is a different byte string from the id, and this route
+        // renders prompts for Qwen, Ling, Gemma, Spark, DeepSeek V4.1 and
+        // Nanbeige too -- for them the label in `Tool result (...)` stays
+        // exactly what it has always been, so a replayed conversation renders
+        // exactly what it rendered before this parameter existed. It is also
+        // the conservative choice for the marker sanitizer, whose narrow or
+        // broad pass is chosen by this name: untrusted client text should not
+        // decide that, and the one family that reads this field is also the one
+        // whose renderer neutralizes its own markers.
+        var toolNamesByID: [String: String] = [:]
         for message in messages {
             // A picture belongs to the turn it was sent with, and only a user turn
             // has a place to put one. An image inside a tool result is legal on the
@@ -952,10 +970,33 @@ enum AnthropicAdapter {
                 // made the same conversation render differently from the in-app
                 // path and from `/v1/chat/completions`.
                 for result in results {
-                    let label = result.toolUseId ?? "tool"
+                    // An EMPTY id or an empty resolved name renders
+                    // `Tool result ():`, which reads as a tool named "" rather
+                    // than as the one piece of context this turn lost.
+                    let label: String
+                    if namesToolResults {
+                        let resolved = result.toolUseId.flatMap { toolNamesByID[$0] }
+                            ?? result.toolUseId ?? ""
+                        label = resolved.isEmpty ? "tool" : resolved
+                    } else {
+                        // The same empty-id guard as the arm above: `""` is a
+                        // present-but-useless id and renders `Tool result ():`.
+                        let raw = result.toolUseId ?? ""
+                        label = raw.isEmpty ? "tool" : raw
+                    }
+                    let payload = result.content ?? "(no result)"
                     split.turns.append(.init(
                         role: .user,
-                        text: "Tool result (\(label)):\n\(result.content ?? "(no result)")",
+                        // A family that names the tool in its own template header
+                        // (Inkling 2's `<|message_tool|>NAME<|content_text|>`) gets
+                        // the bare payload, which is what the in-app path and the
+                        // subagent backend send for the same conversation: a
+                        // wrapper there is a second copy of the name in a
+                        // vocabulary the template never writes, and it makes two
+                        // doors render one history differently (so neither can
+                        // reuse the other's prefix). Every other family keeps the
+                        // labelled line it has always rendered.
+                        text: namesToolResults ? payload : "Tool result (\(label)):\n\(payload)",
                         kind: .toolResult(name: label)
                     ))
                 }
@@ -972,6 +1013,15 @@ enum AnthropicAdapter {
                     parts.append(text)
                 }
                 if let uses = message.toolUses, !uses.isEmpty {
+                    // Only recorded when a result will actually read it: the map
+                    // exists for `namesToolResults`, and populating it for a
+                    // family that labels results by id would be a silent second
+                    // answer nobody uses.
+                    if namesToolResults {
+                        for use in uses {
+                            if let id = use.id, !id.isEmpty { toolNamesByID[id] = use.name }
+                        }
+                    }
                     let rendered = uses.map { use in
                         var obj: [String: String] = ["name": use.name]
                         // Keep the opaque tool_use id: the tool_result turns

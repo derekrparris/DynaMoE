@@ -107,6 +107,18 @@ public struct AnyCodable: Codable, Equatable, @unchecked Sendable {
 
 public protocol AgentTool {
     var definition: ToolDefinition { get }
+
+    /// Returns `(resultJSON, stdout, stderr, isCompleted)`.
+    ///
+    /// `isCompleted` is NOT "the call succeeded". It means THIS RESULT ENDS THE
+    /// AGENT RUN, which is what `ToolExecutionStatus.endsAgentRun` reads to
+    /// decide whether to stop looping. `complete` ends the run; a forced
+    /// synthesis ends the run; every research tool returns `false` on success
+    /// and on failure alike, because a search or a fetch is always one more
+    /// step. The success/failure distinction lives in `resultJSON`'s `status`
+    /// field (`AgentHarness.toolSuccessJSON` / `toolErrorJSON`), never here.
+    /// Two scraper cases read this slot as a success flag and could never pass
+    /// (`#99`).
     func execute(arguments: [String: Any], workingDirectory: URL?, maxOutputLength: Int) async throws -> (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool)
 }
 
@@ -1243,6 +1255,18 @@ public final class WebSearchTool: AgentTool {
         ]
     )
 
+    /// The engines `web_search` can answer from, in the order it tries them.
+    /// The raw value is what `search_engine` carries on the wire, so this enum
+    /// is the only place those three strings exist: a test that pins the field
+    /// derives its vocabulary from here instead of retyping it, which is what
+    /// let one case assert `headless_chrome`/`brave_search` against a payload
+    /// that says `yahoo`/`brave`/`wikipedia` (`#99`).
+    public enum Engine: String, CaseIterable, Sendable {
+        case brave
+        case yahoo
+        case wikipedia
+    }
+
     public func execute(arguments: [String: Any], workingDirectory: URL?, maxOutputLength: Int) async throws -> (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool) {
         guard let query = arguments["query"] as? String, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let err = "Missing or empty 'query' parameter."
@@ -1256,22 +1280,22 @@ public final class WebSearchTool: AgentTool {
             // Check for optional custom Brave Search API key
             let braveKey = UserDefaults.standard.string(forKey: "dynamoe_brave_search_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var results: [[String: String]] = []
-            var searchEngineName = "yahoo"
+            var searchEngineName = Engine.yahoo.rawValue
 
             if !braveKey.isEmpty {
                 results = try await searchBrave(query: cleanQuery, apiKey: braveKey, maxResults: maxResults)
-                searchEngineName = "brave"
+                searchEngineName = Engine.brave.rawValue
             }
 
             // De facto search engine: Headless Chrome
             if results.isEmpty {
                 results = try await HeadlessChromeSearchEngine.shared.search(query: cleanQuery, maxResults: maxResults)
-                searchEngineName = "yahoo"
+                searchEngineName = Engine.yahoo.rawValue
             }
 
             if results.isEmpty {
                 results = try await searchWikipedia(query: cleanQuery, maxResults: maxResults)
-                searchEngineName = "wikipedia"
+                searchEngineName = Engine.wikipedia.rawValue
             }
 
             if results.isEmpty {
@@ -1635,6 +1659,30 @@ public final class WebFetchTool: AgentTool {
         return String(ms)
     }
 
+    /// The opening tag of a `techspecs-row` CONTAINER, shared by the Price and
+    /// Finish rules below so the two cannot disagree about what a row is.
+    ///
+    /// The class token is anchored on a whitespace boundary at each end, which
+    /// is load bearing rather than tidy: `techspecs-rowheader` is the class of
+    /// the LABEL CELL inside a row and it begins with the same ten characters,
+    /// so an unanchored `techspecs-row` opened a "row" at the previous row's
+    /// label instead of at a row.
+    static let techspecsRowOpenTag = #"<div[^>]+class=["'](?:[^"']*\s)?techspecs-row(?:\s[^"']*)?["'][^>]*>"#
+
+    /// The pattern for the techspecs row that carries `word` ("Price", "Finish").
+    ///
+    /// The body is a negative lookahead over the same row tag, so a match can
+    /// never cross into a LATER row on its way to the word. That guard is the
+    /// whole fix: with a plain `.*?` the rule opened at whatever row came first
+    /// and ran forward to the first "Price" anywhere below, so on a spec table
+    /// that lists Finish above Price the replacement swallowed every row in the
+    /// gap. The only symptom was a section count one short, and the Finish row
+    /// stopped reaching the model (`#99`).
+    static func techspecsRowPattern(word: String) -> String {
+        let guardBlock = "(?:(?!<div class=\"techspecs-section)(?!" + techspecsRowOpenTag + ").)*?"
+        return "(?is)" + techspecsRowOpenTag + guardBlock + word + #".*?</div>\s*</div>"#
+    }
+
     /// Strips non-content markup, templates, dropdowns, forms, and scripts from page HTML into clean markdown/text
     public static func cleanHTMLStructure(_ html: String) -> String {
         var pageHtml = html
@@ -1698,6 +1746,11 @@ public final class WebFetchTool: AgentTool {
         pageHtml = pageHtml.replacingOccurrences(of: #"\{[A-Z0-9_]+_MAIN[^\}]*\}"#, with: "", options: .regularExpression)
         pageHtml = pageHtml.replacingOccurrences(of: #"\{\{[^}]+\}\}"#, with: "", options: .regularExpression)
 
+        // The same tokens also reach the page WITHOUT braces, carrying a leading dollar when the client-side
+        // template never hydrated: "$price.display.smart". A price is a dollar sign followed by digits, so a rule
+        // that demands a letter start and at least one dotted segment cannot touch currency.
+        pageHtml = pageHtml.replacingOccurrences(of: #"\$[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+"#, with: "", options: .regularExpression)
+
         // Extract primary content body if <main>, <article>, or role="main" exists and is sufficiently rich
         if let mainRange = pageHtml.range(of: "(?is)<(main|article)[^>]*>([\\s\\S]*?)</\\1>", options: .regularExpression) {
             let mainSnippet = String(pageHtml[mainRange])
@@ -1727,7 +1780,8 @@ public final class WebFetchTool: AgentTool {
         pageHtml = convertTablesToMarkdown(html: pageHtml)
 
         // Format techspecs Price row into an explicit, structured section
-        if let priceRegex = try? NSRegularExpression(pattern: #"(?is)<div[^>]+class=[\"'][^\"']*techspecs-row[^\"]*[\"'][^>]*>(?:(?!<div class=\"techspecs-section).)*?Price.*?</div>\s*</div>"#) {
+        let pricePattern = Self.techspecsRowPattern(word: "Price")
+        if let priceRegex = try? NSRegularExpression(pattern: pricePattern) {
             let nsStr = pageHtml as NSString
             let matches = priceRegex.matches(in: pageHtml, range: NSRange(location: 0, length: nsStr.length))
             for match in matches.reversed() {
@@ -1749,7 +1803,8 @@ public final class WebFetchTool: AgentTool {
         }
 
         // Format techspecs Finish row
-        if let finishRegex = try? NSRegularExpression(pattern: #"(?is)<div[^>]+class=[\"'][^\"']*techspecs-row[^\"]*[\"'][^>]*>(?:(?!<div class=\"techspecs-section).)*?Finish.*?</div>\s*</div>"#) {
+        let finishPattern = Self.techspecsRowPattern(word: "Finish")
+        if let finishRegex = try? NSRegularExpression(pattern: finishPattern) {
             let nsStr = pageHtml as NSString
             let matches = finishRegex.matches(in: pageHtml, range: NSRange(location: 0, length: nsStr.length))
             for match in matches.reversed() {
@@ -5640,6 +5695,7 @@ public final class AgentHarness {
         isLingModel: Bool = false,
         isGemma4Model: Bool = false,
         isDeepSeekV41Model: Bool = false,
+        isInkling2Model: Bool = false,
         currentDate: Date = Date()
     ) -> String {
         var prompt = AgentHarness.formattedDateTimeContext(date: currentDate) + "\n\n"
@@ -5663,7 +5719,8 @@ public final class AgentHarness {
         prompt += Self.workerToolCallSyntaxSection(
             isLingModel: isLingModel,
             isGemma4Model: isGemma4Model,
-            isDeepSeekV41Model: isDeepSeekV41Model
+            isDeepSeekV41Model: isDeepSeekV41Model,
+            isInkling2Model: isInkling2Model
         )
         prompt += """
 
@@ -5702,10 +5759,14 @@ public final class AgentHarness {
     private static func workerToolCallSyntaxSection(
         isLingModel: Bool,
         isGemma4Model: Bool,
-        isDeepSeekV41Model: Bool
+        isDeepSeekV41Model: Bool,
+        isInkling2Model: Bool = false
     ) -> String {
         if isDeepSeekV41Model {
             return "\n\n" + DeepSeekV41ToolDialect.instructions() + "\n\n"
+        }
+        if isInkling2Model {
+            return "\n\n" + Inkling2ToolDialect.instructions() + "\n\n"
         }
         if isLingModel {
             return """
@@ -5813,7 +5874,66 @@ public final class AgentHarness {
         return prompt
     }
 
-    public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, mode: AgentMode = .code) -> String {
+    /// The web-research grounding guidance the system prompt carries.
+    ///
+    /// The rules live in one place because the block is embedded in five
+    /// per-family prompt branches. It used to be five inline copies of the same
+    /// paragraph, and that is how the guidance and the tests guarding it drifted
+    /// apart: one commit consolidated thirteen rules into six, four of the five
+    /// copies moved with it, and every assertion pinning the retired headings
+    /// stayed red for hundreds of builds while the duplication went unnoticed.
+    ///
+    /// A rule is now added, removed or reworded once, and
+    /// `testAgentHarnessWebResearchPromptGuardrails` fails if a family stops
+    /// advertising one of the rules it names.
+    public enum WebResearchRule: CaseIterable, Sendable {
+        case liveDataSupersedesFrozenMemory
+        case officialVendorDomainsAreGroundTruth
+        case realNamesAndPricesAreGenuine
+        case noInventedURLsOrGenerations
+        case officialHardwareVersusRumors
+        case verifiedResultsNeedNoResearchLoop
+
+        /// The rule as the prompt renders it, without the leading bullet.
+        public var text: String {
+            switch self {
+            case .liveDataSupersedesFrozenMemory:
+                return "Live web data supersedes frozen pre-training memory. Never dismiss results as \"hallucinated\", \"corrupted\", or \"parody\" because names, specs, or prices are newer or unfamiliar."
+            case .officialVendorDomainsAreGroundTruth:
+                return "Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching."
+            case .realNamesAndPricesAreGenuine:
+                return "Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses."
+            case .noInventedURLsOrGenerations:
+                return "NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search."
+            case .officialHardwareVersusRumors:
+                return "Distinguish official shipping hardware (vendor domains) from speculative rumors (\"rumored\", \"leaked\", \"expected\")."
+            case .verifiedResultsNeedNoResearchLoop:
+                return "When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search."
+            }
+        }
+    }
+
+    /// The rules the Inkling 2 branch carries. Its prompt is the checkpoint's own
+    /// template plus a short reminder, so it names three of the six.
+    public static let inkling2GroundingRules: [WebResearchRule] = [
+        .liveDataSupersedesFrozenMemory,
+        .officialVendorDomainsAreGroundTruth,
+        .noInventedURLsOrGenerations
+    ]
+
+    /// The grounding block exactly as the prompt embeds it, `rules` naming the
+    /// subset a family carries. The lines come back unindented because this is
+    /// interpolated into a multi-line string literal that already contributes
+    /// the prompt's own indentation.
+    public static func webResearchGroundingRules(_ rules: [WebResearchRule] = WebResearchRule.allCases) -> String {
+        var block = "Web Research Grounding Rules:"
+        for rule in rules {
+            block += "\n- " + rule.text
+        }
+        return block
+    }
+
+    public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, mode: AgentMode = .code) -> String {
         var cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanBase.isEmpty {
             cleanBase = "You are an expert AI software engineering and reasoning assistant with direct access to local macOS development tools."
@@ -5931,13 +6051,7 @@ public final class AgentHarness {
             - For any file the user names, use its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename, and never assume the working directory already contains the file.
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 
-            Web Research Grounding Rules:
-            - Live web data supersedes frozen pre-training memory. Never dismiss results as "hallucinated", "corrupted", or "parody" because names, specs, or prices are newer or unfamiliar.
-            - Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching.
-            - Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses.
-            - NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search.
-            - Distinguish official shipping hardware (vendor domains) from speculative rumors ("rumored", "leaked", "expected").
-            - When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search.
+            \(AgentHarness.webResearchGroundingRules())
             </IMPORTANT>
             """
         } else if isGemma4Model {
@@ -5958,14 +6072,20 @@ public final class AgentHarness {
             - For any file the user names, use its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename, and never assume the working directory already contains the file.
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 
-            Web Research Grounding Rules:
-            - Live web data supersedes frozen pre-training memory. Never dismiss results as "hallucinated", "corrupted", or "parody" because names, specs, or prices are newer or unfamiliar.
-            - Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching.
-            - Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses.
-            - NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search.
-            - Distinguish official shipping hardware (vendor domains) from speculative rumors ("rumored", "leaked", "expected").
-            - When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search.
+            \(AgentHarness.webResearchGroundingRules())
             </IMPORTANT>
+            """
+        } else if isInkling2Model {
+            // The checkpoint's own template defines the call shape, so the
+            // instructions teach exactly that block rather than a generic one.
+            prompt += "\n\n" + Inkling2ToolDialect.instructions()
+            prompt += """
+
+
+            \(AgentHarness.webResearchGroundingRules(AgentHarness.inkling2GroundingRules))
+
+            Tool Result Format & Reading Guidance:
+            Tool results arrive as text blocks after the tool's name, not as JSON, and may carry `--- content ---` sections, truncation markers and page hints. Read the content section as the actual file/page text; `next_start_line`/`continuation_hint` mean the result was paged, so call the tool again with that start line rather than assuming the document is broken.
             """
         } else if isDeepSeekV41Model {
             // The checkpoint's own call shape, measured from the published weights
@@ -5977,13 +6097,7 @@ public final class AgentHarness {
             prompt += """
 
 
-            Web Research Grounding Rules:
-            - Live web data supersedes frozen pre-training memory. Never dismiss results as "hallucinated", "corrupted", or "parody" because names, specs, or prices are newer or unfamiliar.
-            - Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching.
-            - Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses.
-            - NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search.
-            - Distinguish official shipping hardware (vendor domains) from speculative rumors ("rumored", "leaked", "expected").
-            - When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search.
+            \(AgentHarness.webResearchGroundingRules())
 
             Tool Result Format & Reading Guidance:
             Tool results arrive inside the tool-output markers as plain text, not JSON, and may carry `--- content ---` sections, truncation markers and page hints. Read the content section as the actual file/page text; `next_start_line`/`continuation_hint` mean the result was paged, so call the tool again with that start line rather than assuming the document is broken.
@@ -6016,13 +6130,7 @@ public final class AgentHarness {
             - For any file the user names, use its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename, and never assume the working directory already contains the file.
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 
-            Web Research Grounding Rules:
-            - Live web data supersedes frozen pre-training memory. Never dismiss results as "hallucinated", "corrupted", or "parody" because names, specs, or prices are newer or unfamiliar.
-            - Official vendor domains (apple.com, developer.apple.com, github.com, etc.) returned by web_search/web_fetch are authentic ground truth. Synthesize directly without re-searching.
-            - Real executive names, benchmark multipliers, lease prices, and hardware specs from web results are genuine — never substitute your own guesses.
-            - NEVER invent URLs, article numbers, or chip generations. Only fetch URLs returned by web_search.
-            - Distinguish official shipping hardware (vendor domains) from speculative rumors ("rumored", "leaked", "expected").
-            - When `web_search` returns a result with is_official_domain: true, that result is verified. When ground_truth_notice is present, synthesize directly — do not loop or re-search.
+            \(AgentHarness.webResearchGroundingRules())
             </IMPORTANT>
             """
         }
@@ -6047,6 +6155,42 @@ public final class AgentHarness {
         return prompt
     }
 
+    /// The line every tool-response dialect puts in front of a result that came
+    /// from a verified official vendor domain.
+    ///
+    /// One literal, because four dialects render it: a family that drifted would
+    /// give the model a different instruction depending on which model happened to
+    /// be loaded, and that is not a per-family decision.
+    nonisolated public static let groundTruthSystemNotice = "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]"
+
+    /// The notice a result JSON earns, or nil.
+    ///
+    /// The two research tools mark the same fact in two shapes, because they
+    /// describe two different things: `web_search` marks each ENTRY
+    /// (`result.results[].is_official_domain`) since one query returns many hosts,
+    /// and `web_fetch` marks the WHOLE result (`result.is_official_domain`) since
+    /// one fetch is one page from one host. Reading only the search shape meant a
+    /// fetch of a vendor's own newsroom, which is exactly the case the notice
+    /// exists for, never got it: the payload still carried `ground_truth_notice`
+    /// and the system prompt still steered on it, but the strongest line the app
+    /// says about authentic content was withheld from the content itself. Both
+    /// shapes are answered here so one tool cannot be the half that is forgotten.
+    ///
+    /// A malformed or already-rendered payload answers nil rather than guessing.
+    nonisolated public static func groundTruthNotice(for resultJSON: String) -> String? {
+        guard let data = resultJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = obj["result"] as? [String: Any] else { return nil }
+        if let results = result["results"] as? [[String: Any]],
+           results.contains(where: { ($0["is_official_domain"] as? Bool) == true }) {
+            return groundTruthSystemNotice
+        }
+        if (result["is_official_domain"] as? Bool) == true {
+            return groundTruthSystemNotice
+        }
+        return nil
+    }
+
     /// The ChatML tool-response turn: one `<|im_start|>user` turn wrapping each
     /// result in `<tool_response>`, then the next assistant turn.
     ///
@@ -6064,12 +6208,8 @@ public final class AgentHarness {
     ) -> String {
         var turn = "<|im_start|>user\n"
         for r in responses {
-            if let data = r.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let result = json["result"] as? [String: Any],
-               let results = result["results"] as? [[String: Any]],
-               results.contains(where: { $0["is_official_domain"] as? Bool == true }) {
-                turn += "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]\n"
+            if let notice = Self.groundTruthNotice(for: r) {
+                turn += notice + "\n"
             }
             if let registration = Self.toolRegistrationNotice(for: r) {
                 turn += registration + "\n"
@@ -6096,12 +6236,8 @@ public final class AgentHarness {
     public func formatLingToolResponseTurn(responses: [String], thinkingEnabled: Bool = true, includeAssistantPrefix: Bool = true) -> String {
         var turn = "<role>OBSERVATION</role>\n"
         for r in responses {
-            if let data = r.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let result = json["result"] as? [String: Any],
-               let results = result["results"] as? [[String: Any]],
-               results.contains(where: { $0["is_official_domain"] as? Bool == true }) {
-                turn += "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]\n"
+            if let notice = Self.groundTruthNotice(for: r) {
+                turn += notice + "\n"
             }
             if let registration = Self.toolRegistrationNotice(for: r) {
                 turn += registration + "\n"
@@ -6116,6 +6252,13 @@ public final class AgentHarness {
     }
 
     /// Spark 2.5 (DeepSeek-style) tool response turn: <｜start▁of▁sentence｜><|Tool|> <tool_response>{result}</tool_response> per result, ending with <｜end▁of▁sentence｜>
+    ///
+    /// Deliberately does NOT inject `groundTruthSystemNotice`. This dialect never
+    /// did, and adding a line to a live family's prompt is a prompt change rather
+    /// than the fixture repair this slice set out to make, so it is recorded in the
+    /// support plan as an open item instead of riding along with it. What Spark
+    /// still receives is the family-independent `[guardrail]` notice that
+    /// `applyWebSearchLoopGuard` writes into the search payload.
     public func formatSparkToolResponseTurn(responses: [String], includeAssistantPrefix: Bool = false, thinkingEnabled: Bool = true) -> String {
         var turn = "<｜start▁of▁sentence｜><|Tool|>"
         for r in responses {
@@ -6152,12 +6295,8 @@ public final class AgentHarness {
         var turn = ""
         let dialect = promptDialect
         for r in responses {
-            if let data = r.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let result = json["result"] as? [String: Any],
-               let results = result["results"] as? [[String: Any]],
-               results.contains(where: { $0["is_official_domain"] as? Bool == true }) {
-                turn += "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]\n"
+            if let notice = Self.groundTruthNotice(for: r) {
+                turn += notice + "\n"
             }
             if let registration = Self.toolRegistrationNotice(for: r) {
                 turn += dialect.escaped(registration) + "\n"
@@ -6185,12 +6324,8 @@ public final class AgentHarness {
     public func formatGemmaToolResponseTurn(responses: [String], toolNames: [String]? = nil, thinkingEnabled: Bool = true) -> String {
         var turn = ""
         for (index, r) in responses.enumerated() {
-            if let data = r.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let result = json["result"] as? [String: Any],
-               let results = result["results"] as? [[String: Any]],
-               results.contains(where: { $0["is_official_domain"] as? Bool == true }) {
-                turn += "[SYSTEM NOTICE: Verified official vendor domain response. Synthesize directly without re-searching.]\n"
+            if let notice = Self.groundTruthNotice(for: r) {
+                turn += notice + "\n"
             }
             if let registration = Self.toolRegistrationNotice(for: r) {
                 turn += Self.sanitizeGemmaToolResponseText(registration) + "\n"
@@ -6302,17 +6437,33 @@ public final class AgentHarness {
 
     /// Turns a `tools_load` / `tools_unload` result into an explicit context registration notice
     /// so the newly enabled (or disabled) schema is visible to the model before its next response.
+    ///
+    /// The two tools answer in DIFFERENT shapes, because they answer different
+    /// questions: `tools_load` takes a batch of names, so it reports one entry per
+    /// tool under `result.tools[]` with that tool's own `registration` flag and
+    /// keeps the schemas in `result.schemas` keyed by name, while `tools_unload`
+    /// unloads one tool and writes `de_registration` and `tool_name` at the top
+    /// level of `result`. This used to read only the top level, which is a shape
+    /// `tools_load` has never emitted, so a successful load produced NO notice at
+    /// all and the model was left to infer from the payload that the tool it had
+    /// just enabled was callable. The unload half worked the whole time, which is
+    /// exactly what made the asymmetry invisible.
     private static func toolRegistrationNotice(for responseJSON: String) -> String? {
         guard let data = responseJSON.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let result = json["result"] as? [String: Any] else { return nil }
 
-        if result["registration"] as? Bool == true,
-           let name = result["tool_name"] as? String {
-            if let schema = result["schema"] as? String, !schema.isEmpty {
-                return "[TOOL_REGISTRATION] Tool \"\(name)\" is now loaded and may be called directly. Schema:\n\(schema)"
+        if let loaded = result["tools"] as? [[String: Any]] {
+            let schemas = result["schemas"] as? [String: Any] ?? [:]
+            let notices: [String] = loaded.compactMap { entry in
+                guard entry["registration"] as? Bool == true,
+                      let name = entry["tool_name"] as? String, !name.isEmpty else { return nil }
+                if let schema = schemas[name] as? String, !schema.isEmpty {
+                    return "[TOOL_REGISTRATION] Tool \"\(name)\" is now loaded and may be called directly. Schema:\n\(schema)"
+                }
+                return "[TOOL_REGISTRATION] Tool \"\(name)\" is now loaded and may be called directly."
             }
-            return "[TOOL_REGISTRATION] Tool \"\(name)\" is now loaded and may be called directly."
+            if !notices.isEmpty { return notices.joined(separator: "\n") }
         }
         if result["de_registration"] as? Bool == true,
            let name = result["tool_name"] as? String {
@@ -6386,53 +6537,85 @@ public final class AgentHarness {
         return false
     }
 
-    /// A recovered-action nudge. Framed as a `<|im_start|>system` directive, not
-    /// a user turn: injecting `<|im_start|>user` made the model answer the harness
-    /// as if the user had spoken, producing a second assistant bubble about
-    /// whether it had intended an action.
-    public func formatActionContinuationTurn(includeThinkSuffix: Bool = false) -> String {
-        var turn = "<|im_start|>system\n"
-        turn += "If you intended to take an action, execute it now by emitting a complete tool call like <tool_call><function=file_read><parameter=path>/Users/example.txt</parameter></function></tool_call>. Do not echo the schema template itself. Otherwise, just reply to the user and end your turn.\n"
-        turn += "<|im_end|>\n<|im_start|>assistant\n"
-        if includeThinkSuffix {
-            turn += "<think>\n"
+    // MARK: - What a recovery turn tells the model
+
+    /// The sentence a truncated-call recovery turn carries, in the family's own
+    /// spelling of a call.
+    ///
+    /// The generic sentence names ChatML's tags. Inkling 2's vocabulary has none
+    /// of them -- it writes a call as a model message plus
+    /// `<|content_invoke_tool_json|>` -- so handing it the ChatML sentence asks
+    /// for bytes it cannot produce, which is a recovery turn that recovers
+    /// nothing. `nil` is the ChatML families, the shape this sentence has always
+    /// been.
+    public static func truncatedToolCallInstruction(modelConfig: ModelConfig?) -> String {
+        if modelConfig?.isInkling2Model == true {
+            return Inkling2ToolDialect.truncatedCallInstruction()
         }
-        return turn
+        return "Your previous tool call was cut off before it could be parsed. Re-emit the "
+            + "ENTIRE call now, complete and correctly formatted: the <tool_call> opener, "
+            + "<function=name> with every needed <parameter=key>value</parameter> block, then "
+            + "</function> and the </tool_call> closer. Do not echo the schema template itself."
     }
 
-    /// Structural check for a tool call that generation abandoned mid-stream:
-    /// a tool-call opener with no closer, or a function tag that never reached a
-    /// closing angle bracket. The parser drops such fragments silently, so the
-    /// turn would otherwise end with the intended action never executed and no
-    /// recovery nudge (observed: a function tag cut off before its parameters).
-    public func hasTruncatedToolCall(in text: String) -> Bool {        if let openRange = text.range(of: StreamingToolParser.qwenToolCallOpen, options: .backwards) {
-            if text.range(of: StreamingToolParser.qwenToolCallClose, range: openRange.upperBound..<text.endIndex) == nil {
-                return true
-            }
+    /// The sentence the recovered-action nudge carries, in the family's own
+    /// spelling of a call. Same rule as `truncatedToolCallInstruction`.
+    public static func actionContinuationInstruction(modelConfig: ModelConfig?) -> String {
+        if modelConfig?.isInkling2Model == true {
+            return Inkling2ToolDialect.actionContinuationInstruction()
         }
-        if let fnRange = text.range(of: StreamingToolParser.qwenFunctionOpen, options: .backwards) {
-            let after = text[fnRange.upperBound...]
-            if after.contains(StreamingToolParser.qwenFunctionClose) || after.contains(">") {
-                return false
-            }
-            return true
-        }
-        return false
+        return "If you intended to take an action, execute it now by emitting a complete tool "
+            + "call like <tool_call><function=file_read><parameter=path>/Users/example.txt"
+            + "</parameter></function></tool_call>. Do not echo the schema template itself. "
+            + "Otherwise, just reply to the user and end your turn."
+    }
+
+    /// A recovered-action nudge. Framed as a SYSTEM directive, not a user turn:
+    /// injecting a user turn made the model answer the harness as if the user had
+    /// spoken, producing a second assistant bubble about whether it had intended
+    /// an action.
+    ///
+    /// The FRAME is `ChatPromptFormatter.harnessInstructionSuffix`'s, which is per
+    /// family; `nil` here means the ChatML families. The SENTENCE is
+    /// `actionContinuationInstruction(modelConfig:)`'s for the same reason: it
+    /// names `<tool_call>`/`<function=name>` to a family whose vocabulary does not
+    /// contain them, which teaches a dialect the model cannot emit.
+    public func formatActionContinuationTurn(includeThinkSuffix: Bool = false) -> String {
+        ChatPromptFormatter.harnessInstructionSuffix(
+            Self.actionContinuationInstruction(modelConfig: nil),
+            modelConfig: nil,
+            in: .insideAssistantTurn,
+            thinkingEnabled: includeThinkSuffix
+        )
     }
 
     /// True when the text carries tool-call markup from ANY dialect the parser accepts:
     /// Qwen XML (`<tool_call>` / `<function=`), the hermetic/Ling JSON bodies that also sit
-    /// inside `<tool_call>`, and Llama 3's `<|python_tag|>` opener. Used to recover a turn
+    /// inside `<tool_call>`, Llama 3's `<|python_tag|>` opener, and Inkling 2's
+    /// `<|content_invoke_tool_json|>`. Used to recover a turn
     /// where the model ATTEMPTED a call that the parser could not turn into a single
-    /// actionable call — a truncated fragment, a wrong dialect, or a body with no usable
-    /// parameter. Without this the agent run ended silently mid-task:
-    /// `hasTruncatedToolCall` misses a call that is closed but malformed, and the recovery
-    /// branch was gated to the first step only.
+    /// actionable call: a truncated fragment, a wrong dialect, or a body with no usable
+    /// parameter, INCLUDING one whose opener closed and whose body was then cut.
+    /// An opener that never reached its `>` is only the narrowest truncation shape,
+    /// and anything cut after `<function=name>` reads as complete there, which is
+    /// why the recovery path asks this broader question instead. Without it the
+    /// agent run ended silently mid-task; the recovery branch was also gated to
+    /// the first step only.
+    ///
+    /// Inkling 2's marker was the one missing, and for it the branch was
+    /// UNREACHABLE: that family's raw decode is `<|message_model|>NAME
+    /// <|content_invoke_tool_json|>{…`, which it only rewrites into the canonical
+    /// block once the payload PARSES -- so a call cut off inside the payload
+    /// matched none of the four markers, and the turn ended as prose with the
+    /// action never taken. The marker is one added token no other family emits,
+    /// so asking unconditionally costs nothing.
     public func hasToolCallMarkup(in text: String) -> Bool {
         text.contains(StreamingToolParser.qwenToolCallOpen)
             || text.contains(StreamingToolParser.qwenFunctionOpen)
             || text.contains(StreamingToolParser.llamaTagOpen)
             || text.contains(StreamingToolParser.gemmaToolCallOpen)
+            || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON)
+            || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolText)
     }
 
     /// Response text with every `<tool_call>…</tool_call>` block removed, so callers can
@@ -6456,13 +6639,12 @@ public final class AgentHarness {
     /// reason as formatActionContinuationTurn: the harness, not the user, is
     /// asking for the call to be re-issued.
     public func formatTruncatedToolCallTurn(includeThinkSuffix: Bool = false) -> String {
-        var turn = "<|im_start|>system\n"
-        turn += "Your previous tool call was cut off before it could be parsed. Re-emit the ENTIRE call now, complete and correctly formatted: the <tool_call> opener, <function=name> with every needed <parameter=key>value</parameter> block, then </function> and the </tool_call> closer. Do not echo the schema template itself.\n"
-        turn += "<|im_end|>\n<|im_start|>assistant\n"
-        if includeThinkSuffix {
-            turn += "<think>\n"
-        }
-        return turn
+        ChatPromptFormatter.harnessInstructionSuffix(
+            Self.truncatedToolCallInstruction(modelConfig: nil),
+            modelConfig: nil,
+            in: .insideAssistantTurn,
+            thinkingEnabled: includeThinkSuffix
+        )
     }
 
     /// Ling mirror of formatTruncatedToolCallTurn.
@@ -7718,10 +7900,10 @@ public final class AgentHarness {
     /// True when the `web_search` result JSON contains at least one official vendor / .gov / .edu
     /// domain, i.e. authentic ground truth that means further searching is pointless.
     private func hasOfficialGroundTruth(in resultJSON: String) -> Bool {
-        guard let obj = try? JSONSerialization.jsonObject(with: Data(resultJSON.utf8)) as? [String: Any],
-              let result = obj["result"] as? [String: Any],
-              let results = result["results"] as? [[String: Any]] else { return false }
-        return results.contains { ($0["is_official_domain"] as? Bool) == true }
+        // One predicate for the fact, so the notice a turn carries and the
+        // guardrail that stops the model re-searching cannot disagree about
+        // whether the app already has ground truth.
+        Self.groundTruthNotice(for: resultJSON) != nil
     }
 
     // MARK: - Helpers & Utilities
@@ -7829,17 +8011,6 @@ public final class AgentHarness {
         return nil
     }
 
-    /// Matches inline `data:...;base64,...` payloads of 256+ base64 characters.
-    private nonisolated static let inlineBase64Regex: NSRegularExpression? = {
-        try? NSRegularExpression(pattern: "data:[a-zA-Z0-9.+/-]{1,64};base64,([A-Za-z0-9+/=]{256,})", options: [])
-    }()
-
-    /// Matches standalone base64 runs of 768+ characters (embedded binary blobs that
-    /// no model can read and that otherwise flood the truncation tail with gibberish).
-    private nonisolated static let longBase64Regex: NSRegularExpression? = {
-        try? NSRegularExpression(pattern: "[A-Za-z0-9+/=]{768,}", options: [])
-    }()
-
     /// The broad pass, for text whose author is NOT the operator: a web page,
     /// an MCP result, a skill body, a subagent report, an error body.
     ///
@@ -7861,29 +8032,30 @@ public final class AgentHarness {
         sanitize(text, markers: PromptMarkers.sanitizeLocalFileMarkers)
     }
 
+    /// The pair `renderToolResultForModel` applies, for a caller that already
+    /// has rendered text and only knows the tool's NAME: the history rebuild in
+    /// `ChatPromptFormatter`.
+    ///
+    /// One definition on purpose. The live continuation is what the pinned
+    /// prompt was recorded from, so a rebuild that neutralized a marker
+    /// differently re-renders the turn into a different byte string and the
+    /// follow-up loses the whole prefix -- and the model reads a different file
+    /// than the one it was shown. An unknown tool gets the broad pass, exactly
+    /// as `renderToolResultForModel` does for a payload it cannot attribute.
+    nonisolated public static func sanitizeToolPayload(_ text: String, toolName: String?) -> String {
+        let markers = toolName.map { localFileContentToolNames.contains($0) } == true
+            ? PromptMarkers.sanitizeLocalFileMarkers
+            : PromptMarkers.sanitizeControlMarkers
+        return PromptMarkers.scrubBinaryPayloads(markers(text))
+    }
+
     private nonisolated static func sanitize(_ text: String, markers: (String) -> String) -> String {
         // Every family's control markers, not just ChatML: a tool result or a
         // skill description carrying a turn marker or a fullwidth role marker
-        // forges a boundary just as well.
-        var s = markers(text)
-        // Scrub inline base64 (data URIs first, then any remaining standalone run)
-        // so binary payloads become compact placeholders instead of garbling context.
-        if let re = Self.inlineBase64Regex {
-            let ns = NSMutableString(string: s)
-            for m in re.matches(in: s as String, options: [], range: NSRange(location: 0, length: ns.length)).reversed() {
-                let b64Len = m.range(at: 1).length
-                ns.replaceCharacters(in: m.range, with: "[inline base64 data omitted (\(b64Len) chars)]")
-            }
-            s = ns as String
-        }
-        if let re2 = Self.longBase64Regex {
-            let ns2 = NSMutableString(string: s)
-            for m2 in re2.matches(in: s as String, options: [], range: NSRange(location: 0, length: ns2.length)).reversed() {
-                ns2.replaceCharacters(in: m2.range, with: "[long base64 run omitted (\(m2.range.length) chars)]")
-            }
-            s = ns2 as String
-        }
-        return s
+        // forges a boundary just as well. The binary scrub lives in
+        // `PromptMarkers` so the history rebuild applies the same pair in the
+        // same order; see `ChatPromptFormatter`'s DeepSeek tool-result branch.
+        PromptMarkers.scrubBinaryPayloads(markers(text))
     }
 
     /// Conservative characters-per-token estimate for mixed prose/code output.

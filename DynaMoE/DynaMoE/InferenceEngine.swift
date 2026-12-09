@@ -1029,7 +1029,17 @@ public final class InferenceEngine {
     /// and the segment is sized to cover its tensors end-to-end; adjacent segments may
     /// share at most one page, which Metal permits. Returns the summary unchanged when
     /// every shard already fits.
-    public static func segmentShardsForMetal(_ summary: ModelSummary, maxBufferLength: UInt64) throws -> ModelSummary {
+    /// - Parameter coalescesExpertBanks: true only for a family whose reader
+    ///   reassembles each expert bank from its per-expert tensors and therefore
+    ///   requires the whole bank in ONE segment (Inkling 2). It defaults to
+    ///   false because every other MoE reader addresses each expert on its own,
+    ///   and applying the bank rule to them adds a refusal plus forced flushes
+    ///   for a constraint they do not have.
+    public static func segmentShardsForMetal(
+        _ summary: ModelSummary,
+        maxBufferLength: UInt64,
+        coalescesExpertBanks: Bool = false
+    ) throws -> ModelSummary {
         guard maxBufferLength > 0 else { return summary }
 
         // Validate every tensor against its referenced shard BEFORE deciding whether
@@ -1088,6 +1098,43 @@ public final class InferenceEngine {
                 curFirst = nil
             }
 
+            // The fused bank each tensor belongs to, if any. An expanded expert
+            // bank is many entries that ONE reader reassembles into a single
+            // tensor -- the Inkling catalog's coalescer, which requires them all
+            // in one shard -- so a bank must never be split across segments.
+            //
+            // This is gated rather than inferred from the name: DeepSeek V4.1
+            // and every Qwen/Gemma MoE checkpoint publish `.experts.<N>.` too,
+            // and their readers address each expert independently. Treating
+            // those as banks would add a hard refusal for the whole set plus
+            // forced flushes that change segment counts, on machines where
+            // segmentation actually happens -- and the failure would read like
+            // a corrupt download.
+            func bankKey(_ t: TensorMetadata) -> String? {
+                guard coalescesExpertBanks else { return nil }
+                // The EXPERT index, not the first number in the name: `layers.4.`
+                // also matches a bare numeric component, and stripping that
+                // would key each expert of a bank separately.
+                guard let expert = t.expertId else { return nil }
+                let marker = ".experts.\(expert)."
+                guard let range = t.name.range(of: marker) else { return nil }
+                var name = t.name
+                name.replaceSubrange(range, with: ".experts.")
+                return "\(name)|\(t.layerIndex.map(String.init) ?? "-")|\(t.dtype)"
+            }
+            // Each bank's whole extent, so the segment can be closed BEFORE a
+            // bank starts rather than in the middle of it: a flush at the first
+            // entry that no longer fits would split exactly what it is meant to
+            // keep together.
+            var bankExtent: [String: (start: UInt64, end: UInt64, name: String)] = [:]
+            for t in tensors where !t.isStreamedTensor {
+                guard let key = bankKey(t) else { continue }
+                if let existing = bankExtent[key] {
+                    bankExtent[key] = (min(existing.start, t.offsetStart), max(existing.end, t.offsetEnd), existing.name)
+                } else {
+                    bankExtent[key] = (t.offsetStart, t.offsetEnd, t.name)
+                }
+            }
             for t in tensors where !t.isStreamedTensor {
                 // A single tensor whose page-aligned span exceeds the buffer limit cannot
                 // be contained by any segment. Without this check it is emitted in an
@@ -1111,8 +1158,23 @@ public final class InferenceEngine {
                     throw MetalSegmentationError.tensorExceedsBufferLimit(
                         name: t.name, alignedSpanBytes: singleSpan, maxBufferLength: maxBufferLength)
                 }
+                // A bank that fits nothing is refused by name here, once, rather
+                // than split later.
+                if let key = bankKey(t), let extent = bankExtent[key],
+                   min(alignUp(extent.end), total) - alignDown(extent.start) > maxBufferLength {
+                    throw MetalSegmentationError.tensorExceedsBufferLimit(
+                        name: extent.name,
+                        alignedSpanBytes: min(alignUp(extent.end), total) - alignDown(extent.start),
+                        maxBufferLength: maxBufferLength
+                    )
+                }
                 if let first = curFirst {
-                    let projected = alignUp(t.offsetEnd) - alignDown(first)
+                    var projected = alignUp(t.offsetEnd) - alignDown(first)
+                    // The bank decides the boundary, not this entry: if the whole
+                    // bank does not fit after `first`, close the segment now.
+                    if let key = bankKey(t), let extent = bankExtent[key] {
+                        projected = max(projected, min(alignUp(extent.end), total) - alignDown(first))
+                    }
                     if projected > maxBufferLength {
                         flush()
                     }
@@ -1168,6 +1230,33 @@ public final class InferenceEngine {
             tensors: newTensors,
             layers: summary.layers
         )
+    }
+
+    /// The byte offset each segmented shard starts at inside the file it came
+    /// from, keyed by the segmented shard's index.
+    ///
+    /// Segmentation makes a tensor's offset relative to its SEGMENT, which is
+    /// right for a Metal buffer -- the buffer's base IS the segment's start --
+    /// and wrong for anything that addresses the FILE. An expert arena fills its
+    /// slots with `pread`, so handing it a segment-relative offset reads a
+    /// plausible range of the wrong bytes and reports no error; the origin has
+    /// to be added back. A segment's buffer starts `origin` bytes into the shard
+    /// it came from, so the two summaries' base addresses carry the answer, and
+    /// an unsplit shard's origin is zero.
+    public static func shardFileOrigins(
+        original: ModelSummary, segmented: ModelSummary
+    ) -> [UInt32: UInt64] {
+        var origins: [UInt32: UInt64] = [:]
+        for shard in original.shards {
+            for candidate in segmented.shards
+            where candidate.filename == shard.filename
+                || candidate.filename.hasPrefix(shard.filename + "#") {
+                origins[candidate.index] = candidate.baseAddress >= shard.baseAddress
+                    ? candidate.baseAddress - shard.baseAddress
+                    : 0
+            }
+        }
+        return origins
     }
 }
 

@@ -90,23 +90,6 @@ final class AgentRunContext {
         harness.availableToolDefinitions(mode: mode)
     }
 
-    func workerSystemPrompt(
-        role: String,
-        baseSystem: String,
-        isLingModel: Bool = false,
-        isGemma4Model: Bool = false,
-        isDeepSeekV41Model: Bool = false
-    ) -> String {
-        harness.buildWorkerSystemPrompt(
-            baseSystem: baseSystem,
-            role: role,
-            mode: mode,
-            isLingModel: isLingModel,
-            isGemma4Model: isGemma4Model,
-            isDeepSeekV41Model: isDeepSeekV41Model
-        )
-    }
-
     func execute(_ call: AgentToolCall) async -> (resultJSON: String, record: ToolCallRecord, isCompleted: Bool) {
         // A run stopped between the model's call and this execution must not
         // perform it. The cancellation lands here as a cancelled task, and the

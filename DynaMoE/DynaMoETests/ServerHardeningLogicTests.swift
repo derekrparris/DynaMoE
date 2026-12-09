@@ -76,6 +76,23 @@ final class ServerHardeningLogicTests: XCTestCase {
         XCTAssertEqual(ServerAPIError.internalError("m").wireType, .api)
     }
 
+    /// A stop is a decision, not congestion: 409 is outside every SDK's retry
+    /// set, so a client does not re-send the request the operator cancelled.
+    /// OpenAI gets this server's `cancelled` type and code; Anthropic has no
+    /// such type, so its envelope carries the nearest legal one.
+    func testCancellationIsNotReportedAsCongestion() {
+        let cancelled = ServerAPIError.cancelled("Generation cancelled")
+        XCTAssertEqual(cancelled.status, .conflict)
+        XCTAssertEqual(cancelled.wireType, .cancelled)
+        XCTAssertEqual(cancelled.openAIWireType, "cancelled")
+        XCTAssertEqual(cancelled.openAICode, "cancelled")
+        XCTAssertEqual(cancelled.anthropicWireType, "api_error")
+        XCTAssertEqual(cancelled.message, "Generation cancelled")
+        // The genuinely-unavailable case keeps the retryable shape: a model that
+        // is still loading is congestion the client may come back from.
+        XCTAssertEqual(ServerAPIError.serviceUnavailable("m").openAIWireType, "overloaded_error")
+    }
+
     func testKVCapacityRejectionCarriesContextLengthCode() {
         // A prompt that cannot fit the KV cache is a context-length error, not a
         // generic bad request: clients classify on the code. The message comes
@@ -122,6 +139,18 @@ final class ServerHardeningLogicTests: XCTestCase {
         let busy = ServerController.wireLaunchError(CompletionLaunchError.engineNotReady("busy"))
         XCTAssertEqual(busy.status, .serviceUnavailable)
         XCTAssertNil(busy.code)
+
+        // A request-SHAPE failure that is not about length (an image the loaded
+        // checkpoint cannot see, a malformed buffer, a marker/attachment
+        // mismatch) is a 400 the caller can fix, not a 503 it would retry -- and
+        // it must not borrow the `context_length_exceeded` code, which says
+        // something else.
+        let shape = ServerController.wireLaunchError(
+            CompletionLaunchError.invalidRequest("an attached image cannot be seen")
+        )
+        XCTAssertEqual(shape.status, .badRequest)
+        XCTAssertEqual(shape.wireType, .invalidRequest)
+        XCTAssertNil(shape.code)
     }
 
     func testLevelCapableTurnsDefaultToHighWhenTheClientOmitsAnEffort() {

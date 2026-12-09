@@ -94,12 +94,33 @@ public nonisolated enum PromptMarkers {
         (DeepSeekV41PromptMarkers.familyDefault.toolCallEnd, "[tool_call_end]"),
         (DeepSeekV41PromptMarkers.familyDefault.toolOutputBegin, "[tool_output]"),
         (DeepSeekV41PromptMarkers.familyDefault.toolOutputEnd, "[/tool_output]"),
+        // Inkling 2's role and content blocks. Its template writes
+        // `<|message_model|>NAME<|content_invoke_tool_json|>{…}<|end_message|>`,
+        // so an `end_message` inside a tool payload closes the block it landed
+        // in and everything after it is read as another message of the same
+        // turn. The image placeholder is here too: it is the token the engine
+        // EXPANDS into a span, so one arriving as text would ask for a picture
+        // nobody attached. Taken from the marker struct rather than retyped.
+        (Inkling2PromptMarkers.familyDefault.system, "[message_system]"),
+        (Inkling2PromptMarkers.familyDefault.user, "[message_user]"),
+        (Inkling2PromptMarkers.familyDefault.model, "[message_model]"),
+        (Inkling2PromptMarkers.familyDefault.tool, "[message_tool]"),
+        (Inkling2PromptMarkers.familyDefault.contentText, "[content_text]"),
+        (Inkling2PromptMarkers.familyDefault.contentImage, "[content_image]"),
+        (Inkling2PromptMarkers.familyDefault.contentThinking, "[content_thinking]"),
+        (Inkling2PromptMarkers.familyDefault.contentModelEndSampling, "[content_model_end_sampling]"),
+        (Inkling2PromptMarkers.familyDefault.endMessage, "[end_message]"),
+        (Inkling2PromptMarkers.familyDefault.imagePlaceholder, "[image_placeholder]"),
+        (Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON, "[content_invoke_tool_json]"),
+        (Inkling2PromptMarkers.familyDefault.contentInvokeToolText, "[content_invoke_tool_text]"),
+        (Inkling2PromptMarkers.familyDefault.contentXML, "[content_xml]"),
+        (Inkling2PromptMarkers.familyDefault.contentToolError, "[content_tool_error]"),
     ]
 
     /// The subset that is control syntax for THIS app's own templates: the
-    /// ChatML pair and the in-app tool tags. Everything else in
-    /// `substitutions` belongs to a model family whose markers are inert
-    /// unless that family is the one rendering.
+    /// ChatML pair and the in-app tool tags. Everything else in `substitutions`
+    /// belongs to a model family whose markers are inert unless that family is
+    /// the one rendering.
     ///
     /// Local file content gets this pass and not the broad one. A file the
     /// model is asked to edit must come back byte-faithful: `ChatPromptFormatter`
@@ -107,6 +128,31 @@ public nonisolated enum PromptMarkers {
     /// meant a `file_read` of this repository returned different text than the
     /// file holds, so a `file_edit` anchor copied from that view could never
     /// match. The broad pass stays on text whose author is not the operator.
+    ///
+    /// A family's own SCORE markers (DeepSeek's, Spark's, Inkling's) are NOT
+    /// here, only in `substitutions`, and that asymmetry is deliberate. Adding
+    /// them here reintroduced the very failure this pass exists to prevent: this
+    /// repository has sixteen tracked files containing Inkling's markers,
+    /// including five `Inkling2/*.swift` sources an agent is expected to edit,
+    /// and rewriting them in a `file_read` meant the anchor the model copied
+    /// could not match the real file. The residual risk that a marker inside a
+    /// tool payload could close a block is the SAME one every other family
+    /// already accepts, and it is the right trade: a coding agent that cannot
+    /// edit its own source is worse than one that might read a boundary in a
+    /// file the operator owns.
+    ///
+    /// **The alternative was considered and rejected, so this is a decision and
+    /// not a default.** "Sanitize only the copy that goes into the prompt, keep a
+    /// byte-faithful copy for edit anchors" cannot work: the model COPY-EDITS,
+    /// so the text it anchors an edit on is the text it was shown, and any
+    /// difference between that view and the real bytes makes the anchor
+    /// unmatchable unless the edit tool remaps every occurrence back -- which is
+    /// the same problem one level deeper, now invisible to the caller. What the
+    /// trade costs is also narrower than it looks: a marker inside a tool CALL's
+    /// JSON argument is data and cannot end the block (`Inkling2MarkerScan`
+    /// parses the object's end), so the exposure is a marker inside free-text
+    /// tool output, which is one more framing risk of the kind every family in
+    /// this app already carries.
     private static let localFileSubstitutions: [(String, String)] = [
         ("<|im_start|>", "[im_start]"),
         ("<|im_end|>", "[im_end]"),
@@ -137,5 +183,46 @@ public nonisolated enum PromptMarkers {
             sanitized = sanitized.replacingOccurrences(of: marker, with: replacement)
         }
         return sanitized
+    }
+
+    // MARK: - Binary payloads
+
+    /// Matches inline `data:...;base64,...` payloads of 256+ base64 characters.
+    private static let inlineBase64Regex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: "data:[a-zA-Z0-9.+/-]{1,64};base64,([A-Za-z0-9+/=]{256,})", options: [])
+    }()
+
+    /// Matches standalone base64 runs of 768+ characters (embedded binary blobs that
+    /// no model can read and that otherwise flood the truncation tail with gibberish).
+    private static let longBase64Regex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: "[A-Za-z0-9+/=]{768,}", options: [])
+    }()
+
+    /// Replaces inline and standalone base64 runs with compact placeholders.
+    ///
+    /// The second half of what a tool result has to survive before it is pasted
+    /// into a prompt. It lives beside the marker table because every caller that
+    /// renders untrusted text applies the two together: the live tool loop
+    /// (`AgentHarness.sanitizeText`) and, since the history rebuild has to
+    /// reproduce that loop byte for byte, `ChatPromptFormatter` as well. A
+    /// second copy of these patterns is exactly how the two paths would drift.
+    public static func scrubBinaryPayloads(_ text: String) -> String {
+        var s = text
+        if let re = inlineBase64Regex {
+            let ns = NSMutableString(string: s)
+            for m in re.matches(in: s as String, options: [], range: NSRange(location: 0, length: ns.length)).reversed() {
+                let b64Len = m.range(at: 1).length
+                ns.replaceCharacters(in: m.range, with: "[inline base64 data omitted (\(b64Len) chars)]")
+            }
+            s = ns as String
+        }
+        if let re2 = longBase64Regex {
+            let ns2 = NSMutableString(string: s)
+            for m2 in re2.matches(in: s as String, options: [], range: NSRange(location: 0, length: ns2.length)).reversed() {
+                ns2.replaceCharacters(in: m2.range, with: "[long base64 run omitted (\(m2.range.length) chars)]")
+            }
+            s = ns2 as String
+        }
+        return s
     }
 }

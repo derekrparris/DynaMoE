@@ -29,10 +29,15 @@
       selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
       shouldUseLaunchSchemeArgsEnv = "YES"
       shouldAutocreateTestPlan = "YES">
+      <!-- Not parallelizable: these suites share the app's singletons
+           (CompletionEngine.shared, ServerController.shared, UserDefaults) and
+           each app-hosted case binds a TCP port, so two workers running at once
+           corrupt each other's state rather than isolating it. A plain Cmd+U run
+           must not depend on the reader remembering -parallel-testing-enabled NO. -->
       <Testables>
          <TestableReference
             skipped = "NO"
-            parallelizable = "YES">
+            parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "AB4C57C830324B5B0082A516"
@@ -43,7 +48,7 @@
          </TestableReference>
          <TestableReference
             skipped = "NO"
-            parallelizable = "YES">
+            parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "AB4C57D230324B5B0082A516"

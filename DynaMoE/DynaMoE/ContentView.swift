@@ -431,6 +431,9 @@ struct ContentView: View {
     @AppStorage("dynamoe_memory_execution_mode") private var memoryExecutionModeRaw: String = MemoryExecutionMode.autoDetect.rawValue
     @AppStorage("dynamoe_memory_budget_mode") private var memoryBudgetModeRaw: String = MemoryBudgetMode.balanced16GB.rawValue
     @AppStorage("dynamoe_kv_cache_precision") private var kvCachePrecisionRaw: String = KVCachePrecision.fp16.rawValue
+    /// Inkling 2's KV storage form, which the turn reads at its own boundary:
+    /// both the sequence and the device staging buffers are built for one form.
+    @AppStorage("dynamoe_inkling_kv_storage") private var inklingKVStorageRaw: String = Inkling2KVStorage.float32.rawValue
     @AppStorage("dynamoe_speculative_prefetch_enabled") private var speculativePrefetchEnabled: Bool = true
     @AppStorage("dynamoe_prefetch_lookahead_depth") private var prefetchLookaheadDepth: Int = 1
     @AppStorage("dynamoe_pin_backbone_weights") private var pinBackboneWeights: Bool = true
@@ -446,6 +449,12 @@ struct ContentView: View {
         Binding(
             get: { KVCachePrecision(rawValue: kvCachePrecisionRaw) ?? .fp16 },
             set: { kvCachePrecisionRaw = $0.rawValue }
+        )
+    }
+    var inklingKVStorageBinding: Binding<Inkling2KVStorage> {
+        Binding(
+            get: { Inkling2KVStorage(rawValue: inklingKVStorageRaw) ?? .float32 },
+            set: { inklingKVStorageRaw = $0.rawValue }
         )
     }
     var memoryExecutionMode: MemoryExecutionMode {
@@ -2195,6 +2204,7 @@ struct ContentView: View {
             memoryExecutionMode: memoryExecutionModeBinding,
             memoryBudgetMode: memoryBudgetModeBinding,
             kvCachePrecision: kvCachePrecisionBinding,
+            inklingKVStorage: inklingKVStorageBinding,
             speculativePrefetchEnabled: $speculativePrefetchEnabled,
             prefetchLookaheadDepth: $prefetchLookaheadDepth,
             currentRssGB: currentRssGB,
@@ -4335,6 +4345,7 @@ struct ContentView: View {
                 isLingModel: modelConfig?.isLingModel == true,
                 isGemma4Model: modelConfig?.isGemma4Model == true,
                 isDeepSeekV41Model: modelConfig?.isDeepSeekV41Model == true,
+                isInkling2Model: modelConfig?.isInkling2Model == true,
                 mode: sessionMode
             )
         }
@@ -4349,11 +4360,19 @@ struct ContentView: View {
         // because a marker there would expand to rows the model never receives.
         // `turnImages` is what the engine encodes, in prompt order, so it must be
         // filled by the same walk that writes the markers.
+        // Pictures in the prompt. Only a family with a vision tower can read
+        // pixels this turn; every other local family keeps the metadata notice,
+        // because a marker there would expand to rows the model never receives.
+        // `turnImages` is what the engine encodes, in prompt order, so it must be
+        // filled by the same walk that writes the markers (DeepSeek V4.1) or the
+        // typed content blocks (Inkling 2).
         let visionMarkers: DeepSeekV41VisionMarkers? = {
             guard modelConfig?.isDeepSeekV41Model == true,
                   ModelConfig.supportsVision(modelPath: activeLoadedModelPath) else { return nil }
             return DeepSeekV41VisionMarkers.familyDefault
         }()
+        let inklingVision = (modelConfig?.isInkling2Model == true
+            && ModelConfig.supportsVision(modelPath: activeLoadedModelPath))
         var turnImages: [TurnImage] = []
         func attachmentFragment(for message: ChatMessage) -> String {
             guard let refs = message.attachments, !refs.isEmpty else { return "" }
@@ -4361,9 +4380,13 @@ struct ContentView: View {
                 return Self.localAttachmentNotice(for: message)
             }
             var fragment = ""
+            var unreadable = 0
             for ref in refs {
                 guard let data = ImageAttachmentStore.shared.data(for: ref),
-                      let pixels = try? DeepSeekV41ImagePixels.decode(data) else { continue }
+                      let pixels = try? DeepSeekV41ImagePixels.decode(data) else {
+                    unreadable += 1
+                    continue
+                }
                 // The picture goes FIRST inside the turn, the way the reference's
                 // prompts place an image before the question about it.
                 fragment += visionMarkers.imagePlaceholder + "\n"
@@ -4378,8 +4401,48 @@ struct ContentView: View {
             }
             // A decode failure leaves the notice rather than an empty turn: the
             // turn still answers about something, and the user's picture is not
-            // silently claimed to have been seen.
-            return fragment.isEmpty ? Self.localAttachmentNotice(for: message) : fragment
+            // silently claimed to have been seen. A MIXED turn -- one picture
+            // read, one not -- keeps its read markers and still says what was
+            // lost, because dropping the notice because something succeeded is
+            // the silent case again.
+            if fragment.isEmpty { return Self.localAttachmentNotice(for: message) }
+            if unreadable > 0 {
+                return fragment + "\n" + CloudMessageAssembler.omittedImagesNotice(
+                    count: unreadable, reason: "could not be read"
+                )
+            }
+            return fragment
+        }
+        // Inkling 2 gives a picture its own typed content block, so a picture is
+        // attached to the turn rather than spliced into its text, and this is the
+        // walk that fills `turnImages` for that family. The grid is the one the
+        // pixels produce, which is what the renderer writes and what the engine's
+        // placeholder expansion prices, so the three cannot disagree about how
+        // many cells the picture became.
+        func inklingImageGrids(for message: ChatMessage) -> (grids: [Inkling2ImageGrid], unreadable: Int) {
+            guard inklingVision, let refs = message.attachments, !refs.isEmpty else {
+                return ([], 0)
+            }
+            var grids: [Inkling2ImageGrid] = []
+            var unreadable = 0
+            for ref in refs {
+                guard let data = ImageAttachmentStore.shared.data(for: ref),
+                      let pixels = try? Inkling2ImagePixels.decode(data),
+                      let cells = try? Inkling2ImagePixels.cells(pixels) else {
+                    unreadable += 1
+                    continue
+                }
+                grids.append(cells.grid)
+                turnImages.append(
+                    TurnImage(
+                        rgb: pixels.rgb,
+                        width: pixels.width,
+                        height: pixels.height,
+                        sha256: ref.sha256
+                    )
+                )
+            }
+            return (grids, unreadable)
         }
         if isDeepSeekV41 {
             // The checkpoint's own turn structure, rendered by the same function
@@ -4605,6 +4668,141 @@ struct ContentView: View {
             } else {
                 promptString += "<|turn>model\n<|channel>thought\n<channel|>"
             }
+        } else if modelConfig?.isInkling2Model == true {
+            // The checkpoint's own turn structure, rebuilt from the stored
+            // session the same way the live continuation renders it: one
+            // `formatConversation` call, so a history replay and a live suffix
+            // cannot drift into two shapes (a tool result rendered differently
+            // from the one the model was trained on loses the prefix pin).
+            let markers = Inkling2PromptMarkers.familyDefault
+            func storedTurnText(_ raw: String, isAssistant: Bool) -> String {
+                var text = raw
+                    .replacingOccurrences(of: "<|im_start|>", with: "")
+                    .replacingOccurrences(of: "<|im_end|>", with: "")
+                    .replacingOccurrences(of: "<|endoftext|>", with: "")
+                    .replacingOccurrences(of: markers.endMessage, with: "")
+                    .replacingOccurrences(of: markers.contentModelEndSampling, with: "")
+                if isAssistant {
+                    text = text
+                        .replacingOccurrences(of: markers.model, with: "")
+                        .replacingOccurrences(of: markers.contentText, with: "")
+                        .replacingOccurrences(of: markers.contentThinking, with: "")
+                }
+                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            var turns: [ChatPromptFormatter.ConversationTurn] = []
+            for msg in sessions[sessionIdx].messages.dropLast() {
+                let cleanMsg = storedTurnText(msg.content, isAssistant: msg.role == .assistant)
+                let hasTools = (msg.toolCalls != nil && !msg.toolCalls!.isEmpty)
+                let hasReasoning = !(msg.thinkingContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let (grids, unreadablePictures) = msg.role == .user
+                    ? inklingImageGrids(for: msg) : ([], 0)
+                // A picture that did not become a grid -- a decode failure, or a
+                // snapshot whose tower is not installed -- must not vanish from
+                // the turn: the model would then be asked about a picture it was
+                // never sent, and nothing in the prompt would say so. Every
+                // other family appends the notice; this branch has to as well,
+                // because its grids are built before the render rather than by
+                // `attachmentFragment`. A MIXED turn names only the pictures it
+                // lost: "no vision support" would be false when one was read.
+                let attachmentNotice: String
+                if unreadablePictures > 0 {
+                    attachmentNotice = "\n\n" + CloudMessageAssembler.omittedImagesNotice(
+                        count: unreadablePictures, reason: "could not be read"
+                    )
+                } else {
+                    attachmentNotice = grids.isEmpty
+                        ? Self.localAttachmentNotice(for: msg) : ""
+                }
+                guard !cleanMsg.isEmpty || hasReasoning || hasTools
+                        || !grids.isEmpty || !attachmentNotice.isEmpty else { continue }
+                if msg.role == .user {
+                    turns.append(.init(
+                        role: .user, text: cleanMsg + attachmentNotice, imageGrids: grids
+                    ))
+                } else if msg.role == .assistant {
+                    let think = (msg.thinkingContent ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let reasoning: String? = think.isEmpty ? nil : think
+                    // A tool turn's call is rendered from its own record, always:
+                    // the reply's `content` carries it in the canonical block
+                    // (what `Inkling2Reply` produces and what every other family
+                    // emits), which is not a shape this template can reproduce,
+                    // so leaving it in place would render the call twice -- once
+                    // as prose inside a text block and once as the family's own
+                    // call block.
+                    //
+                    // And the turn is rendered in the family's OWN SHAPE rather
+                    // than by appending the call block to the text. Appending put
+                    // the call INSIDE `<|content_text|>`, which is a sequence this
+                    // template never writes, while the live continuation writes it
+                    // as its own `<|message_model|>` block -- so a thinking-on tool
+                    // turn re-rendered differently from the prompt its pin
+                    // recorded, and the follow-up lost the whole prefix.
+                    if let calls = msg.toolCalls, !calls.isEmpty {
+                        let prose = Inkling2Reply.removingCallBlocks(cleanMsg, markers: markers)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        // The call is rebuilt with its payload TEXT when the record
+                        // still has it: the renderer prefers it because the parsed
+                        // form has already lost a nested object's order and a
+                        // float's spelling, and a rebuilt turn that differs from
+                        // the recorded generation loses the pinned prefix.
+                        let rendered = (try? Inkling2Prompt().render(turn: .assistant(
+                            reasoning: reasoning,
+                            content: prose,
+                            calls: calls.map {
+                                Inkling2ToolCall(
+                                    name: $0.name,
+                                    arguments: Inkling2ToolDialect.jsonArguments($0.arguments),
+                                    rawArguments: $0.rawArguments.isEmpty ? nil : $0.rawArguments
+                                )
+                            }
+                        ))) ?? prose
+                        turns.append(.init(role: .assistant, text: rendered))
+                    } else {
+                        var body = cleanMsg
+                        if let reasoning {
+                            body = reasoning + TurnTextSplitter.canonicalReasoningCloseTag + body
+                        }
+                        turns.append(.init(role: .assistant, text: body))
+                    }
+                    for call in msg.toolCalls ?? [] {
+                        guard let output = call.output ?? call.error, !output.isEmpty else { continue }
+                        turns.append(.init(
+                            role: .user, text: output, kind: .toolResult(name: call.name)
+                        ))
+                    }
+                }
+            }
+            // The checkpoint's tools ride the template, as `tool_declare`
+            // messages, and the API routes (`ServerController`) and the subagent
+            // backend (`LocalAgentBackend`) both pass this set. The in-app chat
+            // did not, so the SAME conversation had two prompt shapes: the chat
+            // window advertised its tools only through the `<tools>` block in the
+            // system prompt, while a request over `/v1/chat/completions` also
+            // declared them the way this template was trained to read.
+            //
+            // Both are deliberately present here. `<tools>` is the harness's own
+            // contract (`refreshingLoadedToolsSection` rewrites it when
+            // `tools_load`/`tools_unload` changes the registry, and the grammar
+            // mask is built from the same list), so removing it would break
+            // dynamic tool loading in the chat UI; `tool_declare` is the
+            // checkpoint's. Duplicating the schemas costs prefill tokens, and the
+            // alternative was a conversation whose prompt depends on which door
+            // it came through.
+            let inklingTools: [Inkling2ToolDeclaration] = agentToolsEnabled
+                ? AgentHarness.shared.availableToolDefinitions(mode: sessionMode)
+                    .map { Inkling2ToolDeclaration($0) }
+                : []
+            promptString = ChatPromptFormatter.formatConversation(
+                turns: turns,
+                cleanSystem: effectiveSystem,
+                thinkingEnabled: thinkingEnabled,
+                modelSupportsThinking: modelSupportsThinking,
+                modelConfig: modelConfig,
+                thinkingEffort: thinkingEffortLevel,
+                inklingTools: inklingTools
+            )
         } else if isLing {
             let thinkingOption = thinkingEnabled ? "on" : "off"
             if !effectiveSystem.isEmpty {
@@ -7966,15 +8164,17 @@ struct ContentView: View {
                     }
                 }
                 if shouldForceSynthesis {
-                    let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : ((modelConfig?.isDeepSeekV41Model == true) ? CompletionEngine.shared.promptDialect.markers.endOfSentence : "<|im_end|>")) )
+                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
-                    let synthesisDirective = """
-                    \n\n<system>
-                    IMPORTANT: All tool use is now DISABLED for this task. Your turn ended without a usable tool call — your recent calls carried empty arguments and could not be executed, or you emitted a no-op call that cannot advance the task — so the run was ended to protect the conversation from looping.
-                    Using ONLY the tool outputs already shown above in this conversation — plus your own knowledge — now write your complete, self-contained final answer to the user's original question.
-                    Do not emit any tool calls. Do not search again. Just answer.
-                    </system>
-                    """
+                    let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
+                        """
+                        IMPORTANT: All tool use is now DISABLED for this task. Your turn ended without a usable tool call — your recent calls carried empty arguments and could not be executed, or you emitted a no-op call that cannot advance the task — so the run was ended to protect the conversation from looping.
+                        Using ONLY the tool outputs already shown above in this conversation — plus your own knowledge — now write your complete, self-contained final answer to the user's original question.
+                        Do not emit any tool calls. Do not search again. Just answer.
+                        """,
+                        modelConfig: modelConfig,
+                        in: .afterSealedTurn
+                    )
                     let staleSynthesisPrompt = formattedPrompt + assistantTurnText + synthesisDirective
                     let synthesisPrompt = AgentHarness.shared.refreshingLoadedToolsSection(
                         inPrompt: staleSynthesisPrompt,
@@ -8370,6 +8570,70 @@ struct ContentView: View {
                     // if Settings changed while the turn was generating.
                     let stepCap = self.agentStepCap
 
+                    // How this family frames tool results, and what it puts between
+                    // a sealed assistant turn and them. ONE definition for the two
+                    // places that append results to a prompt: the tool continuation
+                    // below, and the loop-guard synthesis turn, which used to append
+                    // them BARE -- raw result text after a single newline, outside
+                    // any message block on Inkling 2 and outside the `tool▁output`
+                    // pair on DeepSeek V4.1 -- because it had its own (absent) copy
+                    // of this decision.
+                    func framedToolResponses(
+                        _ responses: [String]
+                    ) -> (turn: String, separator: String) {
+                        if modelConfig?.isGemma4Model == true {
+                            return (AgentHarness.shared.formatGemmaToolResponseTurn(
+                                responses: responses, thinkingEnabled: thinkingEnabled
+                            ), "")
+                        } else if modelConfig?.isLingModel == true {
+                            return (AgentHarness.shared.formatLingToolResponseTurn(
+                                responses: responses, thinkingEnabled: thinkingEnabled
+                            ), "\n")
+                        } else if modelConfig?.isSparkModel == true {
+                            return (AgentHarness.shared.formatSparkToolResponseTurn(
+                                responses: responses, includeAssistantPrefix: true,
+                                thinkingEnabled: thinkingEnabled
+                            ), "\n")
+                        } else if modelConfig?.isDeepSeekV41Model == true {
+                            // The payload inside the checkpoint's own `tool▁output`
+                            // pair. The model answered the same from every container
+                            // measured in `#27`, so the family's own spelling is
+                            // used. The turn it returns ends by opening the next
+                            // assistant turn: `formatPrompt` passes an
+                            // already-templated prompt through verbatim, so nothing
+                            // downstream would add that marker.
+                            return (AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(
+                                responses: responses,
+                                thinkingEnabled: thinkingEnabled,
+                                promptDialect: CompletionEngine.shared.promptDialect
+                            ), "")
+                        } else if modelConfig?.isInkling2Model == true {
+                            // The checkpoint's own tool message: the tool's name
+                            // after the role marker, then the payload as a text
+                            // block. No assistant prefix -- the template ends a
+                            // prompt after the last message, so generation begins
+                            // right after the result's end marker.
+                            let turn = responses.map { response in
+                                // The result JSON names its tool; the name is also
+                                // what the model saw in the call block, so a
+                                // result that lost it is named "tool" rather
+                                // than attributed to some other tool.
+                                let name = (try? JSONSerialization.jsonObject(
+                                    with: Data(response.utf8)
+                                ) as? [String: Any])?["tool"] as? String ?? "tool"
+                                return Inkling2ToolDialect.resultTurn(
+                                    name: name,
+                                    payload: AgentHarness.renderToolResultForModel(response)
+                                )
+                            }.joined()
+                            return (turn, "")
+                        } else {
+                            return (AgentHarness.shared.formatToolResponseTurn(
+                                responses: responses, includeThinkSuffix: thinkingEnabled
+                            ), "\n")
+                        }
+                    }
+
                     // If not finished and steps remaining, invoke next step
                     if !anyCompleted && !toolFailureLoop,
                        AgentStepBudget.allowsAnotherStep(step: agentStep, cap: stepCap) {
@@ -8383,49 +8647,15 @@ struct ContentView: View {
                         let allResponses = toolResponses + relayResponses
 
                         let isGemma4Continuation = (modelConfig?.isGemma4Model == true)
-                        let toolResponseTurn: String
-                        if isGemma4Continuation {
-                            toolResponseTurn = AgentHarness.shared.formatGemmaToolResponseTurn(
-                                responses: allResponses,
-                                thinkingEnabled: thinkingEnabled
-                            )
-                        } else if modelConfig?.isLingModel == true {
-                            toolResponseTurn = AgentHarness.shared.formatLingToolResponseTurn(
-                                responses: allResponses,
-                                thinkingEnabled: thinkingEnabled
-                            )
-                        } else if modelConfig?.isSparkModel == true {
-                            toolResponseTurn = AgentHarness.shared.formatSparkToolResponseTurn(
-                                responses: allResponses,
-                                includeAssistantPrefix: true,
-                                thinkingEnabled: thinkingEnabled
-                            )
-                        } else if modelConfig?.isDeepSeekV41Model == true {
-                            // The payload inside the checkpoint's own `tool▁output` pair. The
-                            // model answered the same from every container measured in `#27`,
-                            // so the family's own spelling is used. The turn it returns ends
-                            // by opening the next assistant turn: `formatPrompt` passes an
-                            // already-templated prompt through verbatim, so nothing
-                            // downstream would add that marker.
-                            toolResponseTurn = AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(
-                                responses: allResponses,
-                                thinkingEnabled: thinkingEnabled,
-                                promptDialect: CompletionEngine.shared.promptDialect
-                            )
-                        } else {
-                            toolResponseTurn = AgentHarness.shared.formatToolResponseTurn(
-                                responses: allResponses,
-                                includeThinkSuffix: thinkingEnabled
-                            )
-                        }
-                        let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : ((modelConfig?.isDeepSeekV41Model == true) ? CompletionEngine.shared.promptDialect.markers.endOfSentence : "<|im_end|>")) )
+                        let (toolResponseTurn, continuationSeparator) =
+                            framedToolResponses(allResponses)
+                        let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                         // Gemma keeps the tool call and its response in one model turn (no
                         // <turn|> between them), so the assistant text is not closed here and
                         // the response turn is appended with no separator. DeepSeek V4.1
                         // closes the call turn with its end-of-sentence marker and the result
                         // follows it directly, which is the shape the published probe used.
                         let assistantEndTag = isGemma4Continuation ? "" : endTag
-                        let continuationSeparator = (isGemma4Continuation || modelConfig?.isDeepSeekV41Model == true) ? "" : "\n"
                         let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: assistantEndTag)
                         let staleNextPrompt = formattedPrompt + assistantTurnText + continuationSeparator + toolResponseTurn
                         // tools_load/tools_unload may have changed the registry THIS step;
@@ -8493,17 +8723,31 @@ struct ContentView: View {
                             )
                         }
                         if (shouldForceSynthesis || escalateToSynthesis) && !ranCompleteTool {
-                            let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : "<|im_end|>") )
+                            let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                             let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
-                            let toolResponseContext = toolResponses.map { AgentHarness.renderToolResultForModel($0) }.joined(separator: "\n")
-                            let synthesisDirective = """
-                            \n\n<system>
-                            IMPORTANT: All tool use is now DISABLED for this task. You consumed your search budget by repeatedly searching, or your recent tool calls carried empty arguments or failed outright (a bad path, a missing binary) and could not advance the task. The run was forcibly ended to protect the conversation from looping.
-                            Using ONLY the search results and tool outputs already shown above in this conversation — plus your own knowledge — now write your complete, self-contained final answer to the user's original question.
-                            Do not emit any tool calls. Do not search again. Just answer.
-                            </system>
-                            """
-                            let staleSynthesisPrompt = formattedPrompt + assistantTurnText + "\n" + toolResponseContext + synthesisDirective
+                            // The results are framed exactly as the continuation above
+                            // frames them. Appending them bare put raw result text
+                            // outside any message block on Inkling 2 and outside the
+                            // `tool▁output` pair on DeepSeek V4.1, and the directive
+                            // that follows would then be read as part of the tool's
+                            // own payload rather than as a new message.
+                            let synthesisToolSuffix: String
+                            if toolResponses.isEmpty {
+                                synthesisToolSuffix = "\n"
+                            } else {
+                                let (toolTurn, toolSeparator) = framedToolResponses(toolResponses)
+                                synthesisToolSuffix = toolSeparator + toolTurn
+                            }
+                            let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
+                                """
+                                IMPORTANT: All tool use is now DISABLED for this task. You consumed your search budget by repeatedly searching, or your recent tool calls carried empty arguments or failed outright (a bad path, a missing binary) and could not advance the task. The run was forcibly ended to protect the conversation from looping.
+                                Using ONLY the search results and tool outputs already shown above in this conversation — plus your own knowledge — now write your complete, self-contained final answer to the user's original question.
+                                Do not emit any tool calls. Do not search again. Just answer.
+                                """,
+                                modelConfig: modelConfig,
+                                in: .afterSealedTurn
+                            )
+                            let staleSynthesisPrompt = formattedPrompt + assistantTurnText + synthesisToolSuffix + synthesisDirective
                             let synthesisPrompt = AgentHarness.shared.refreshingLoadedToolsSection(
                                 inPrompt: staleSynthesisPrompt,
                                 mode: turnMode
@@ -8514,7 +8758,7 @@ struct ContentView: View {
                                 generatedTokenIds: generatedTokenIds,
                                 turnText: finalDecoded,
                                 endTag: endTag,
-                                suffix: "\n" + toolResponseContext + synthesisDirective,
+                                suffix: synthesisToolSuffix + synthesisDirective,
                                 encode: { try tokenizer.encode(text: $0) }
                             )
                             await MainActor.run {
@@ -8570,17 +8814,19 @@ struct ContentView: View {
                             // once the relay turn launches.
                             let pendingRelay = await self.gatherCompletedSubagentRelayResponses(forSession: sessionId)
                             if !pendingRelay.isEmpty {
-                                let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : "<|im_end|>") )
+                                let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                                 let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
                                 let relayContext = pendingRelay.joined(separator: "\n\n")
-                                let relayDirective = """
-                                \n\n<system>
-                                A delegated subagent has finished its work. Its final report is below. You are the coordinator: the user only talks to you, and you are responsible for presenting subagent results.
-                                Using the report below, write your complete final answer to the user's original question NOW. Do not emit any tool calls.
+                                let relayDirective = ChatPromptFormatter.harnessInstructionSuffix(
+                                    """
+                                    A delegated subagent has finished its work. Its final report is below. You are the coordinator: the user only talks to you, and you are responsible for presenting subagent results.
+                                    Using the report below, write your complete final answer to the user's original question NOW. Do not emit any tool calls.
 
-                                \(relayContext)
-                                </system>
-                                """
+                                    \(relayContext)
+                                    """,
+                                    modelConfig: modelConfig,
+                                    in: .afterSealedTurn
+                                )
                                 let relayPrompt = formattedPrompt + assistantTurnText + relayDirective
                                 let splicedTokens = self.buildSplicedContinuationTokens(
                                     basePromptTokens: promptTokenIds,
@@ -8663,23 +8909,29 @@ struct ContentView: View {
 
                     let continuationTurn: String
                     if modelConfig?.isLingModel == true {
-                        continuationTurn = AgentHarness.shared.formatLingTruncatedToolCallTurn(
+                        // Ling keeps its own frame, so its separator stays here.
+                        continuationTurn = "\n" + AgentHarness.shared.formatLingTruncatedToolCallTurn(
                             thinkingEnabled: thinkingEnabled
                         )
                     } else {
-                        continuationTurn = AgentHarness.shared.formatTruncatedToolCallTurn(
-                            includeThinkSuffix: thinkingEnabled
+                        continuationTurn = ChatPromptFormatter.harnessInstructionSuffix(
+                            AgentHarness.truncatedToolCallInstruction(modelConfig: modelConfig),
+                            modelConfig: modelConfig,
+                            in: .insideAssistantTurn,
+                            thinkingEnabled: thinkingEnabled
                         )
                     }
-                    let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : "<|im_end|>") )
+                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
-                    let nextPrompt = formattedPrompt + assistantTurnText + "\n" + continuationTurn
+                    // The suffix carries its own separator: this family's template
+                    // writes no whitespace between messages, ChatML wants one newline.
+                    let nextPrompt = formattedPrompt + assistantTurnText + continuationTurn
                     let splicedTokens = self.buildSplicedContinuationTokens(
                         basePromptTokens: promptTokenIds,
                         generatedTokenIds: generatedTokenIds,
                         turnText: finalDecoded,
                         endTag: endTag,
-                        suffix: "\n" + continuationTurn,
+                        suffix: continuationTurn,
                         encode: { try tokenizer.encode(text: $0) }
                     )
                     await MainActor.run {
@@ -8726,23 +8978,29 @@ struct ContentView: View {
 
                     let continuationTurn: String
                     if modelConfig?.isLingModel == true {
-                        continuationTurn = AgentHarness.shared.formatLingActionContinuationTurn(
+                        // Ling keeps its own frame, so its separator stays here.
+                        continuationTurn = "\n" + AgentHarness.shared.formatLingActionContinuationTurn(
                             thinkingEnabled: thinkingEnabled
                         )
                     } else {
-                        continuationTurn = AgentHarness.shared.formatActionContinuationTurn(
-                            includeThinkSuffix: thinkingEnabled
+                        continuationTurn = ChatPromptFormatter.harnessInstructionSuffix(
+                            AgentHarness.actionContinuationInstruction(modelConfig: modelConfig),
+                            modelConfig: modelConfig,
+                            in: .insideAssistantTurn,
+                            thinkingEnabled: thinkingEnabled
                         )
                     }
-                    let endTag = (modelConfig?.isGemma4Model == true) ? "<turn|>" : ((modelConfig?.isSparkModel == true) ? "<｜end▁of▁sentence｜>" : ((modelConfig?.isLingModel == true) ? "<|role_end|>" : "<|im_end|>") )
+                    let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                     let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
-                    let nextPrompt = formattedPrompt + assistantTurnText + "\n" + continuationTurn
+                    // The suffix carries its own separator: this family's template
+                    // writes no whitespace between messages, ChatML wants one newline.
+                    let nextPrompt = formattedPrompt + assistantTurnText + continuationTurn
                     let splicedTokens = self.buildSplicedContinuationTokens(
                         basePromptTokens: promptTokenIds,
                         generatedTokenIds: generatedTokenIds,
                         turnText: finalDecoded,
                         endTag: endTag,
-                        suffix: "\n" + continuationTurn,
+                        suffix: continuationTurn,
                         encode: { try tokenizer.encode(text: $0) }
                     )
                     await MainActor.run {
@@ -9017,7 +9275,18 @@ struct ContentView: View {
                 // maxBufferLength, which is far below the shard size. Split any such
                 // shard into per-buffer segments, remapping tensor offsets so the
                 // rest of the engine keeps addressing tensors by (shardIndex, offset).
-                loadedSummary = try InferenceEngine.segmentShardsForMetal(loadedSummary, maxBufferLength: UInt64(device.maxBufferLength))
+                let unsegmentedSummary = loadedSummary
+                loadedSummary = try InferenceEngine.segmentShardsForMetal(
+                    loadedSummary,
+                    maxBufferLength: UInt64(device.maxBufferLength),
+                    coalescesExpertBanks: arch == .inkling2Mini
+                )
+                // Where each segment starts inside its file. A reader that opens
+                // the file itself (the expert arena) addresses it with these;
+                // without them a segmented model reads the wrong bytes silently.
+                let shardFileOrigins = InferenceEngine.shardFileOrigins(
+                    original: unsegmentedSummary, segmented: loadedSummary
+                )
                 var buffers: [UInt32: MTLBuffer] = [:]
                 var mappedGB: Double = 0.0
                 
@@ -9186,7 +9455,7 @@ struct ContentView: View {
                     self.activeLoadedModelPath = filePath
                     // Publish the installed model to the headless engine (chat UI
                     // and API server share this one runtime snapshot).
-                    CompletionEngine.shared.configure(summary: loadedSummary, modelConfig: cfg, tokenizer: tok, shardBuffers: buffers, activeLoadedModelPath: filePath)
+                    CompletionEngine.shared.configure(summary: loadedSummary, modelConfig: cfg, tokenizer: tok, shardBuffers: buffers, activeLoadedModelPath: filePath, shardFileOrigins: shardFileOrigins)
                     // The engine is actually installed now; this is what
                     // `ensureModelLoaded` verifies before an async send.
                     self.installedModelPath = filePath

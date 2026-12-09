@@ -113,6 +113,7 @@ final class ServedModelAliasTests: XCTestCase {
             supportsThinkingLevels: true,
             supportsVision: false,
             visionCost: nil,
+            toolResultsNameTheTool: false,
             weightsSizeGB: 475.25
         )
     }

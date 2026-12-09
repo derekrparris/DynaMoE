@@ -807,6 +807,12 @@ enum KVCacheProvisioning {
 
     /// Bytes the K and V caches together allocate for `maxSeqLen` — the amount
     /// the KV budget is actually spent on.
+    ///
+    /// This is the GENERIC runtime's price, and there is deliberately no second
+    /// variant here: a family with its own storage (Inkling 2's INT8 rows, whose
+    /// scales are FP16 per KV head) prices that cache in its own memory plan,
+    /// which is the number its allocator uses. Two prices for one cache is how a
+    /// budget check and an allocation end up disagreeing.
     static func requiredBytes(maxSeqLen: Int, geometry: Geometry) -> Int {
         let rows = positions(maxSeqLen: maxSeqLen, geometry: geometry)
         return rows * (geometry.kStride + geometry.vStride) * geometry.elementBytes
@@ -814,10 +820,14 @@ enum KVCacheProvisioning {
 
     /// Sequence rows the KV budget alone can hold for `geometry`. Unconstrained
     /// layouts (no linear slots, or a non-finite budget) return `Int.max`.
-    static func affordableSeqLen(geometry: Geometry, budgetGB: Double) -> Int {
+    static func affordableSeqLen(
+        geometry: Geometry, budgetGB: Double
+    ) -> Int {
         let ringSlots = ringSlotCount(geometry)
         let linearSlots = max(0, geometry.totalSlots - ringSlots)
-        let bytesPerLinearPosition = Double((geometry.kStride + geometry.vStride) * geometry.elementBytes)
+        let bytesPerLinearPosition = Double(
+            (geometry.kStride + geometry.vStride) * geometry.elementBytes
+        )
         guard linearSlots > 0, bytesPerLinearPosition > 0, budgetGB.isFinite else { return Int.max }
         let fixedRingBytes = Double(ringSlots * geometry.slidingRingLen) * bytesPerLinearPosition
         let budgetBytes = max(0.0, budgetGB * 1_073_741_824)
@@ -829,7 +839,9 @@ enum KVCacheProvisioning {
     /// passes through unchanged. The floor deliberately wins over the budget,
     /// so callers that must never provision past the budget check
     /// `affordableSeqLen` (and reject) before trusting this raising behavior.
-    static func clampedSeqLen(requested: Int, floor: Int, geometry: Geometry, budgetGB: Double) -> Int {
+    static func clampedSeqLen(
+        requested: Int, floor: Int, geometry: Geometry, budgetGB: Double
+    ) -> Int {
         guard requested > floor, budgetGB.isFinite else { return requested }
         let affordable = affordableSeqLen(geometry: geometry, budgetGB: budgetGB)
         return max(floor, min(requested, affordable))
@@ -1103,7 +1115,7 @@ enum KVCacheProvisioning {
             requestedMaxTokens: requestedMaxTokens,
             policyMaxRows: policyMaxRows
         )
-        let kvGeometry = geometry(
+        let priced = geometry(
             config: config,
             actualLayers: actualLayers,
             totalLoops: totalLoops,
@@ -1119,11 +1131,13 @@ enum KVCacheProvisioning {
             budgetMode: budgetMode,
             residentFootprintGB: residentFootprintGB
         )
-        let affordable = affordableSeqLen(geometry: kvGeometry, budgetGB: budget)
+        let affordable = affordableSeqLen(
+            geometry: priced, budgetGB: budget
+        )
         let provisioned = clampedSeqLen(
             requested: requested,
             floor: affordableFloor(sessionFloor: sessionFloor, affordableRows: affordable),
-            geometry: kvGeometry,
+            geometry: priced,
             budgetGB: budget
         )
         let clamped = provisioned < requested

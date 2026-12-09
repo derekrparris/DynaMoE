@@ -92,6 +92,7 @@ build/
 DynaMoE Architectural Overview.md
 AGENTS.md
 .codex
+.crushrc
 
 # ==========================================
 # Impeccable design context
@@ -114,6 +115,10 @@ AGENTS.md
 
 # Compiled streaming benchmark binary (built from Benchmarks/dynamoe_stream_bench.swift)
 Benchmarks/dynamoe_stream_bench
+
+# Python bytecode from Tools/*.py -- the plan's verification suite runs them
+__pycache__/
+*.pyc
 
 # ==========================================
 # Sparkle auto-update tooling

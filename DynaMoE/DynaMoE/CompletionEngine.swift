@@ -310,8 +310,134 @@ public final class CompletionEngine: @unchecked Sendable {
     private var modelConfig: ModelConfig?
     private var tokenizer: DynaMoeTokenizer?
     private var shardBuffers: [UInt32: MTLBuffer] = [:]
+    /// Where each mapped shard's buffer starts inside its file, so a reader that
+    /// opens the file (an expert arena's `pread`) can address it after
+    /// segmentation. Empty when every buffer is a whole shard.
+    private var shardFileOrigins: [UInt32: UInt64] = [:]
     private var activeLoadedModelPath: String?
     private var cachedPromptDialect: DeepSeekV41PromptDialect?
+    /// The role tensors a generic turn resolves by name, plus the legacy shape
+    /// probe beside them, resolved once per load.
+    ///
+    /// `launchTurn`'s generic branch finds the embedding weight and its scale and
+    /// bias, the final norm or hyper-connection mixer, and the LM head with its
+    /// companions by scanning `summary.tensors` with a predicate per role. That is
+    /// ~40 scans of ~1,200 tensor names and it measured **9.3 ms of a 13 to 24 ms
+    /// preparation window** on the published Nanbeige 4.3 Q8 checkpoint, in front
+    /// of every turn, for a list that cannot change while a checkpoint is loaded.
+    /// The tensors themselves are `TensorMetadata` values, so the answer does not
+    /// depend on the shard buffers at all; the launch still resolves those.
+    struct GenericRoleTensors {
+        /// The legacy 22-layer dense probe the hyperparameter fallbacks read. It
+        /// scans the tensor list three times, which is most of why this type exists.
+        let isNanbeigeShape: Bool
+        let embedWeight: TensorMetadata?
+        let embedScale: TensorMetadata?
+        let embedBias: TensorMetadata?
+        let finalHcNormWeight: TensorMetadata?
+        let finalHcDownWeight: TensorMetadata?
+        let finalHcUpWeight: TensorMetadata?
+        let normTensor: TensorMetadata?
+        /// The LM head, already fallen back to the embedding weight for a tied
+        /// checkpoint, so a caller has one tensor to bind rather than two to choose
+        /// between.
+        let lmHeadWeight: TensorMetadata?
+        let lmHeadScale: TensorMetadata?
+        let lmHeadBias: TensorMetadata?
+
+        static func resolve(summary: ModelSummary, config: ModelConfig?) -> GenericRoleTensors {
+            let isNanbeige = (config?.modelType?.lowercased().contains("nanbeige") == true) ||
+                             (config?.architectures?.contains(where: { $0.lowercased().contains("nanbeige") }) == true) ||
+                             (summary.layerCount == 22 && summary.maxExpertId == 0) ||
+                             (summary.tensors.contains(where: { $0.name.contains("dense_gate_up_proj") })) ||
+                             (summary.tensors.contains(where: { $0.name.hasPrefix("model.layers.0.mlp.gate_proj") }) && summary.layerCount == 22)
+
+            let isEmbedding: (TensorMetadata) -> Bool = { tensor in
+                !tensor.name.contains("visual") && !tensor.name.contains("mtp") &&
+                (tensor.name.contains("embed_tokens") || tensor.name.hasSuffix("embed.weight") ||
+                 tensor.name.hasSuffix("embedding.weight") || tensor.name.contains("wte") ||
+                 tensor.name.contains("word_embeddings") || tensor.category == "Embedding")
+            }
+            let embedWeight = summary.tensors.first(where: { tensor in
+                isEmbedding(tensor) &&
+                !tensor.name.contains("scale") && !tensor.name.contains("scales") &&
+                !tensor.name.contains("bias") && !tensor.name.contains("biases")
+            })
+            let embedScale = summary.tensors.first(where: { tensor in
+                isEmbedding(tensor) && (tensor.name.contains("scale") || tensor.name.contains("scales"))
+            })
+            let embedBias = summary.tensors.first(where: { tensor in
+                isEmbedding(tensor) && (tensor.name.contains("bias") || tensor.name.contains("biases"))
+            })
+
+            let finalHcNormWeight = summary.tensors.first(where: {
+                $0.name == "model.language_model.hyper_connection_mixer.hc_norm.weight" ||
+                $0.name == "language_model.hyper_connection_mixer.hc_norm.weight"
+            })
+            let finalHcDownWeight = summary.tensors.first(where: {
+                $0.name == "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight" ||
+                $0.name == "language_model.hyper_connection_mixer.input_mix_weight_down.weight"
+            })
+            let finalHcUpWeight = summary.tensors.first(where: {
+                $0.name == "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight" ||
+                $0.name == "language_model.hyper_connection_mixer.input_mix_weight_up.weight"
+            })
+            let normTensor = summary.tensors.first(where: {
+                $0.name == "model.language_model.norm.weight" ||
+                $0.name == "language_model.norm.weight" ||
+                $0.name == "model.norm.weight" ||
+                ($0.name.hasSuffix(".norm.weight") && !$0.name.contains("layers.") && !$0.name.contains("mixer"))
+            })
+
+            let lmHeadWeight = summary.tensors.first(where: {
+                ($0.name == "lm_head.weight" ||
+                 $0.name == "language_model.lm_head.weight" ||
+                 $0.name == "model.lm_head.weight" ||
+                 $0.name == "lm_head") &&
+                !$0.name.contains("scale") && !$0.name.contains("scales") &&
+                !$0.name.contains("bias") && !$0.name.contains("biases")
+            }) ?? embedWeight
+            // A tied checkpoint's head IS the embedding, so its companions are the
+            // embedding's. Kept here rather than at the call site because it is the
+            // same question the resolution above answered.
+            let lmHeadIsEmbedding = (lmHeadWeight != nil && lmHeadWeight == embedWeight)
+            let lmHeadScale = summary.tensors.first(where: {
+                $0.name.contains("lm_head") && ($0.name.contains("scale") || $0.name.contains("scales"))
+            }) ?? (lmHeadIsEmbedding ? embedScale : nil)
+            let lmHeadBias = summary.tensors.first(where: {
+                $0.name.contains("lm_head") && ($0.name.contains("bias") || $0.name.contains("biases"))
+            }) ?? (lmHeadIsEmbedding ? embedBias : nil)
+
+            return GenericRoleTensors(
+                isNanbeigeShape: isNanbeige,
+                embedWeight: embedWeight,
+                embedScale: embedScale,
+                embedBias: embedBias,
+                finalHcNormWeight: finalHcNormWeight,
+                finalHcDownWeight: finalHcDownWeight,
+                finalHcUpWeight: finalHcUpWeight,
+                normTensor: normTensor,
+                lmHeadWeight: lmHeadWeight,
+                lmHeadScale: lmHeadScale,
+                lmHeadBias: lmHeadBias
+            )
+        }
+    }
+
+    /// The loaded checkpoint's per-layer descriptors, built once per load.
+    ///
+    /// `InferenceEngine.buildCachedLayers` is a pure function of the summary and
+    /// the config: it splits the tensor list by layer and then runs a predicate
+    /// per role over each layer's tensors. Measured on the published Nanbeige 4.3
+    /// Q8 checkpoint it costs 89.6 ms, and `launchTurn`'s generic branch called it
+    /// once per turn, on the main actor, which was 81% of that branch's whole
+    /// preparation window (`INKLING_2_MINI_SUPPORT_PLAN.md`, "Slice 109"). Nothing
+    /// about it can change while a checkpoint is loaded, so `configure` builds it
+    /// once and `layerDescriptors()` serves it.
+    private var cachedLayerDescriptors: [EngineCachedLayer]?
+    /// The role tensors a generic turn resolves by name, built once per load with
+    /// the descriptors above.
+    private var cachedGenericRoleTensors: GenericRoleTensors?
     /// The DeepSeek-V4.1 runtime, kept across turns.
     ///
     /// Building it is load work, not turn work: it indexes 96k tensors, opens the
@@ -325,6 +451,53 @@ public final class CompletionEngine: @unchecked Sendable {
     /// needs a larger cache and `DeepSeekV41ContextProvisioning` decides how much
     /// larger.
     private var cachedDeepSeekRuntime: (path: String, contextLength: Int, runtime: DeepSeekV41Runtime)?
+
+    /// The Inkling 2 host forward, kept between turns for the same reason as the
+    /// DeepSeek runtime: building it walks the catalog and allocates every
+    /// visit's KV and convolution state, and a fresh one per turn would throw
+    /// the resident sequence away and re-prefill the whole conversation. It is
+    /// the HOST graph (no Metal), so it holds no device memory beyond the shard
+    /// buffers the app already mapped.
+    /// The storage is part of the identity: a sequence built for INT8 holds
+    /// byte rows, and reusing it under a turn that asked for FP32 (or the
+    /// reverse) would serve a cache whose form the reader did not expect.
+    private var cachedInklingForward: (
+        path: String, contextLength: Int, storage: Inkling2KVStorage, forward: Inkling2CPUForward
+    )?
+    /// The device half of the same forward, built beside it from the same
+    /// checkpoint: the host graph is the schedule and the oracle, and the
+    /// executor substitutes a visit. Nil when Metal is unavailable, and the
+    /// turn then runs wholly on the host.
+    private var cachedInklingDevice: (
+        path: String, contextLength: Int, storage: Inkling2KVStorage,
+        executor: Inkling2MetalForward, workspace: Inkling2DeviceWorkspace
+    )?
+
+    /// The Inkling 2 image tower, built on the first image turn and kept.
+    ///
+    /// Its init reads the checkpoint's ~400 vision tensors out of the shards and
+    /// decodes every one into an FP32 array, so a per-turn build would re-read
+    /// most of a gigabyte before the first cell was encoded. Retired with the
+    /// checkpoint, like the forward it shares its weight source with.
+    private var cachedInklingVision: (path: String, forward: Inkling2VisionForward)?
+    /// Encoded image spans for this family, keyed by `snapshot path | sha256`.
+    ///
+    /// The tower is the most expensive step of an image turn -- minutes on the
+    /// host graph -- and a conversation addresses the same few pictures over
+    /// and over, so a digest hit skips it. Bounded like the DeepSeek cache: the
+    /// rows are `textHiddenSize` floats per cell and a full cache of them is
+    /// megabytes.
+    private var cachedInklingImageSpans: [String: Inkling2ImagePrompt.ImageSpan] = [:]
+    private static let inklingImageSpanCacheLimit = 4
+
+    /// Why the last Inkling turn's Metal visit runner was or was not installed.
+    ///
+    /// A host fallback is CORRECT and catastrophically slower (minutes per
+    /// token against a fraction of a second), and the only other evidence is a
+    /// unified-log line. This makes it assertable: a test that expects the
+    /// device path reads it after `launchTurn` returns, and a developer with a
+    /// slow turn can see which of the four reasons applies.
+    private(set) var inklingDeviceHalfStatus = "not attempted"
 
     /// Encoded image spans, keyed by `snapshot path | image sha256`.
     ///
@@ -387,6 +560,17 @@ public final class CompletionEngine: @unchecked Sendable {
         /// checkpoint accepts. Nil when there is no tower, so the models list omits
         /// the block rather than advertising a zero cost it cannot honour.
         public var visionCost: DeepSeekV41VisionPricing.Bounds?
+        /// True when this checkpoint's own template names the TOOL in a tool
+        /// result -- Inkling 2 writes `<|message_tool|>NAME<|content_text|>…`.
+        ///
+        /// The protocol adapters read it: a tool result arrives naming its call
+        /// by ID, so for this family the ID has to be resolved to the call's
+        /// name, and for no other family is it resolved at all (every other
+        /// template keeps the label it has always had). It is a fact about the
+        /// LOADED CHECKPOINT rather than about the request, which is why it lives
+        /// here beside `supportsVision`: the adapters must not decide it from
+        /// client text.
+        public var toolResultsNameTheTool: Bool
         public var weightsSizeGB: Double
 
         /// The id both protocols serve for this checkpoint, and the identity a
@@ -427,6 +611,11 @@ public final class CompletionEngine: @unchecked Sendable {
             supportsThinkingLevels: supportsLevels,
             supportsVision: supportsVision,
             visionCost: ModelConfig.visionCostBounds(modelPath: path),
+            // Read from the CONFIG rather than re-derived from the path, so the
+            // adapters cannot disagree with the family the prompt formatter is
+            // about to render with: `isInkling2Model` is the same predicate
+            // `ChatPromptFormatter` branches on.
+            toolResultsNameTheTool: modelConfig?.isInkling2Model == true,
             weightsSizeGB: summary?.sizeGb ?? 0
         )
     }
@@ -575,13 +764,1117 @@ public final class CompletionEngine: @unchecked Sendable {
         // Only the DeepSeek V4.1 branch below reads pixels. Every other family
         // would take the generic loop, which never looks at `request.images`, so an
         // attachment there would be dropped in silence and the model would answer
-        // about a picture it never saw. Fail closed instead.
-        if let config = modelConfig, !config.isDeepSeekV41Model, !request.images.isEmpty {
+        // about a picture it never saw. Fail closed instead. The two families
+        // whose own branches DO read pixels are exempt.
+        if let config = modelConfig, !config.isDeepSeekV41Model,
+           !config.isInkling2Model, !request.images.isEmpty {
             stateLock.unlock()
             throw CompletionLaunchError.engineNotReady(
                 "❌ \(request.images.count == 1 ? "An image was" : "\(request.images.count) images were") "
                     + "attached, but the loaded model has no vision tower, so it cannot see "
                     + "\(request.images.count == 1 ? "it" : "them")."
+            )
+        }
+        // Inkling 2 is detected natively but its 48-visit loop, relative-position
+        // attention, block attention residuals and cross-pass message gates are
+        // served by a dedicated runtime (see `Inkling2/`). The generic decode
+        // loop cannot bind these tensors and would emit plausible text from the
+        // wrong graph, so this family never falls through to it.
+        //
+        // The runtime is the HOST graph with a DEVICE executor beside it: the
+        // host forward keeps the 48-visit schedule and is the reference, and
+        // `Inkling2MetalForward` runs a visit, a whole position and a chunk of
+        // up to eight prefill positions on the GPU when Metal and the expert
+        // arena allow it (a host-only turn is correct and about 30x slower, and
+        // the fallback is logged by name rather than silent). It is kept between
+        // turns (like the DeepSeek runtime) because its per-visit KV state is
+        // what a follow-up reuses.
+        if let config = modelConfig, config.isInkling2Model {
+            let path = activeLoadedModelPath
+            let loadedSummary = summary
+            let loadedShards = shardBuffers
+            let loadedOrigins = shardFileOrigins
+            stateLock.unlock()
+#if DEBUG
+            // One end of the window this launch is responsible for, standing
+            // inside it: the claim is taken and the turn's task does not exist
+            // yet, and because `launchTurn` is main-actor and synchronous
+            // nothing outside can look in, so a swap's
+            // `awaitGenerationTeardown`, which reads `isActive`, is the only
+            // thing covering it. See `preparationHookForTesting`.
+            Self.preparationHookForTesting?(.preparing)
+#endif
+
+            guard let snapshotDir = path.map({ URL(fileURLWithPath: $0) }) else {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Inkling 2 Mini is loaded but its snapshot directory is unknown."
+                )
+            }
+            let inklingConfig: Inkling2Config
+            do {
+                inklingConfig = try Inkling2Config.decode(
+                    contentsOf: snapshotDir.appendingPathComponent("config.json")
+                )
+            } catch {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Inkling 2 Mini config.json could not be decoded: \(error)"
+                )
+            }
+            // Pictures: the template writes ONE placeholder per attachment and
+            // this family's processor expands it to one marker per 40-pixel
+            // language cell, so the prompt the cache and the sampler see is the
+            // EXPANDED one. A checkpoint without a `vision_config` has no tower,
+            // and silently dropping pixels would answer about a picture the
+            // model never saw.
+            if !request.images.isEmpty {
+                guard inklingConfig.vision != nil else {
+                    throw CompletionLaunchError.invalidRequest(
+                        "⚠️ Inkling 2 Mini's checkpoint publishes no vision_config, so an attached "
+                            + "image cannot be seen."
+                    )
+                }
+                for (index, image) in request.images.enumerated() where !image.isWellFormed {
+                    throw CompletionLaunchError.invalidRequest(
+                        "⚠️ Image \(index + 1) is \(image.width)x\(image.height) but carries "
+                            + "\(image.rgb.count) bytes, so its pixels cannot be bound."
+                    )
+                }
+            }
+            guard !request.promptTokenIds.isEmpty else {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Prompt tokenization produced 0 tokens."
+                )
+            }
+
+            // The KV cache is the authority, not the checkpoint's 1M
+            // declaration: a full-attention visit keeps every position's K/V,
+            // so the rows this turn may hold come from the memory budget and
+            // the plan's own per-position price. Without it a long conversation
+            // grows the process until it is killed; with it the forward refuses
+            // by name, one position past the budget.
+            let catalog = Inkling2WeightCatalog(
+                mainFile: loadedSummary.tensors.map { Inkling2TensorRef(metadata: $0) },
+                layerCount: inklingConfig.numHiddenLayers
+            )
+            // A checkpoint the catalog cannot place is one this engine would run
+            // with tensors silently IGNORED -- a renamed projection, a duplicate
+            // role, a name it does not know -- and every downstream price and
+            // buffer would be built from a model that is not the one on disk.
+            // `unconsumed`'s own doc claimed the load refuses; nothing called
+            // this, so only the tests ever asked.
+            let catalogProblems = catalog.validate(config: inklingConfig)
+            if !catalogProblems.isEmpty {
+                let shown = catalogProblems.prefix(4).joined(separator: "; ")
+                let more = catalogProblems.count > 4 ? " (+\(catalogProblems.count - 4) more)" : ""
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Inkling 2 Mini's checkpoint does not match this engine: \(shown)\(more)"
+                )
+            }
+            // How this turn's KV rows are held. FP32 is the reference graph's
+            // form and the default; `dynamoe_inkling_kv_storage=int8` selects
+            // DynaMoE's signed-byte contract, which the device attention reads
+            // directly (one byte per element plus an FP16 scale per KV head) and
+            // which is what makes a long conversation affordable here. It is read
+            // per turn because both the sequence and the device staging buffers
+            // are built for one storage form.
+            let inklingStorage = Inkling2KVStorage(
+                rawValue: UserDefaults.standard.string(forKey: "dynamoe_inkling_kv_storage") ?? ""
+            ) ?? .float32
+            // What the turn actually holds its rows in. Reporting FP32
+            // unconditionally contradicted the one choice the user made: with
+            // `dynamoe_inkling_kv_storage=int8` the sequence stores signed bytes
+            // plus an FP16 scale per head, which is this engine's FP8 KV mode.
+            let inklingPrecision: KVCachePrecision = inklingStorage == .int8 ? .fp8 : .fp32
+            let memoryPlan = Inkling2MemoryPlan.make(
+                config: inklingConfig, catalog: catalog,
+                contextLength: inklingConfig.maxPositionEmbeddings,
+                // Priced for what the sequence actually holds, so the INT8
+                // choice buys the context it claims: the elements AND the FP16
+                // scale each (token, KV head) carries on K and V.
+                kvElementBytes: inklingStorage.bytesPerElement,
+                kvScaleBytesPerHead: inklingStorage.scaleBytesPerHead
+            )
+            // The budget the plan is priced against, from the SAME function the
+            // generic engine uses: `unrestricted` is three quarters of this
+            // machine's RAM rather than its 36.6 GB constant, and the model's
+            // resident weights and a working reserve come off the top. Taking
+            // the mode's constant at face value on a 16 GB Mac provisioned
+            // 594,534 positions -- 64 GB of KV rows, which the executor's
+            // staging then tried to allocate and the GPU refused. This family
+            // streams its experts, so the charged footprint is the dense
+            // backbone the plan measured, not the checkpoint's file size.
+            let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+            let denseGB = Double(memoryPlan.denseWeightBytes) / 1_073_741_824
+            // `autoDetect` is the ABSENCE of a budget choice, not a budget, and
+            // `budgetGB` read it as `balanced16GB`'s 11.5 GB constant. The generic
+            // path resolves it first (`resolveEffectiveMode`), so on a machine with
+            // room every other family is priced at three quarters of RAM while this
+            // one got the 16 GB number: a conversation that fits for Nanbeige was a
+            // hard 400 here, and Settings' "fits on this machine" promise was false.
+            //
+            // The footprint the mode is resolved against is the dense backbone,
+            // which is what this family keeps resident; its experts stream, so
+            // charging the checkpoint's file size would call every machine
+            // constrained and change nothing.
+            let inklingEffectiveMode = request.memory.executionMode
+                .resolveEffectiveMode(modelFootprintGB: denseGB)
+            let inklingBudgetMode: MemoryBudgetMode =
+                (inklingEffectiveMode == .residentRAM || request.memory.budgetMode == .unrestricted)
+                ? .unrestricted : request.memory.budgetMode
+            let budgetGB = KVCacheProvisioning.budgetGB(
+                physicalGB: physicalGB, modelFootprintGB: denseGB,
+                budgetMode: inklingBudgetMode, residentFootprintGB: denseGB
+            )
+            let contextLength = memoryPlan.affordableContextLength(budgetGB: budgetGB)
+
+            // Price the image expansion BEFORE the tower runs: one placeholder
+            // per image becomes one marker per 40-pixel cell, and the tower is
+            // minutes on the host graph, so an impossible prompt must be
+            // refused now rather than after it. A continuation arrives already
+            // expanded and carries its spans, so its length is its own.
+            let carriedImageSpans = request.imageSpans
+            let imageGrids: [Inkling2ImageGrid] = request.images.map { image in
+                let cell = Inkling2VisionSpec.cellSize
+                return Inkling2ImageGrid(
+                    cellRows: max(1, (image.height + cell - 1) / cell),
+                    cellColumns: max(1, (image.width + cell - 1) / cell)
+                )
+            }
+            let pricedPromptTokens: Int
+            if carriedImageSpans.isEmpty {
+                let marker = UInt32(clamping: inklingConfig.imageTokenID)
+                let placeholders = request.promptTokenIds.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
+                guard placeholders == request.images.count else {
+                    throw CompletionLaunchError.invalidRequest(
+                        "⚠️ Inkling 2's prompt has \(placeholders) image placeholder(s) but "
+                            + "\(request.images.count) image(s) were attached, so the pictures "
+                            + "have no place to go."
+                    )
+                }
+                pricedPromptTokens = request.promptTokenIds.count - placeholders
+                    + imageGrids.reduce(0) { $0 + $1.languagePositions }
+            } else {
+                pricedPromptTokens = request.promptTokenIds.count
+            }
+            // A prompt past the provisioned cache is a REQUEST-SHAPE problem, not
+            // engine state: the caller can shorten the prompt or drop an
+            // attachment, and nothing it retries will change the answer. It was
+            // thrown as `engineNotReady`, which the server maps to 503, so an
+            // SDK was told to retry a request that could never succeed, while
+            // the same condition on the generic path has always been
+            // `promptTooLong` and reaches clients as 400 plus
+            // `context_length_exceeded`. Classified once, in `isClientError`.
+            //
+            // The rule itself lives in `Inkling2Preflight`, which is the one
+            // place that answers "does this prompt fit, and how much reply is
+            // left".
+            //
+            // It answers TWO things, and the second used to be discarded: the
+            // turn then ran with the caller's requested `maxTokens` even when the
+            // prompt left fewer positions than that, so a long conversation wrote
+            // past the provisioned cache and the sequence refused mid-turn. The
+            // budget is carried out of here and applied to the sampling settings
+            // below.
+            let inklingReplyBudget: Int
+            do {
+                inklingReplyBudget = try Inkling2Preflight.check(
+                    promptTokens: pricedPromptTokens,
+                    contextLength: contextLength,
+                    requestedReplyTokens: request.sampling.maxTokens
+                ).replyBudget
+            } catch Inkling2PreflightError.promptTooLong(let prompt, let available) {
+                throw CompletionLaunchError.promptTooLong(
+                    "⚠️ Inkling 2 needs \(prompt) positions for this prompt but its "
+                        + "cache was provisioned for \(available); shorten the prompt or "
+                        + "the attachments."
+                )
+            } catch {
+                // `check` reports only the prompt-length case today; anything a
+                // future rule adds reaches the caller unchanged rather than
+                // being folded into a prompt error.
+                throw error
+            }
+
+            // Build once per checkpoint and keep it: a fresh forward per turn
+            // would drop the resident sequence and re-prefill the conversation.
+            // Keyed by the context it was provisioned for, like the DeepSeek
+            // runtime, because a turn that needs more rows needs a bigger cache.
+            var forward: Inkling2CPUForward?
+            var deviceHalf: (executor: Inkling2MetalForward, workspace: Inkling2DeviceWorkspace)?
+            stateLock.lock()
+            if let cached = cachedInklingForward,
+               cached.path == snapshotDir.path, cached.contextLength >= contextLength,
+               cached.storage == inklingStorage {
+                forward = cached.forward
+                if let device = cachedInklingDevice,
+                   device.path == snapshotDir.path, device.contextLength >= contextLength,
+                   device.storage == inklingStorage,
+                   // The identity of the pair, not just its price: an executor
+                   // built beside a forward that has since been replaced would
+                   // run this turn's schedule against another graph's cache.
+                   device.executor.host === cached.forward {
+                    deviceHalf = (device.executor, device.workspace)
+                    inklingDeviceHalfStatus = "cached"
+                }
+            }
+            stateLock.unlock()
+            if forward == nil {
+                // A half-written download is PRESENT and has a plausible size:
+                // only the offsets a shard's own header declares can tell it from
+                // a finished file. This runs once per checkpoint, where the
+                // forward is built, rather than per turn -- and it is the caller
+                // `Inkling2Preflight.shardIssues` was written for and never had,
+                // so a truncated download reached the graph and failed there
+                // instead of here, with nothing naming the file.
+                if let issues = Inkling2Preflight.shardIssues(snapshotDir: snapshotDir),
+                   !issues.isEmpty {
+                    let shown = issues.prefix(4).joined(separator: "; ")
+                    let more = issues.count > 4 ? "; \(issues.count - 4) more" : ""
+                    DiagLog.warning(
+                        "inkling2.preflight",
+                        "checkpoint incomplete: \(issues.count) shard issue(s): \(shown)"
+                    )
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Inkling 2 Mini's checkpoint is incomplete: \(shown)\(more). "
+                            + "Re-download the model."
+                    )
+                }
+                // WHICH checkpoint this is, before anything is built from it
+                // (slice 82). Every rule this port carries was read off one
+                // publication: the visit plan and the quant layout in the config,
+                // the 1,244 tensor bindings the catalog resolves, the marker
+                // literals, the reference vectors behind each verified gate. A
+                // republished checkpoint keeps every shape valid, so the load
+                // succeeds and those rules answer for a model nobody checked --
+                // which is the failure class `Inkling2Conformance` exists to name
+                // and cannot detect on its own. The identity is content, not the
+                // snapshot directory's name: on this machine `refs/main` and the
+                // validated directory are two names for the same bytes.
+                let identity: Inkling2CheckpointIdentity
+                do {
+                    identity = try Inkling2CheckpointIdentity.compute(
+                        snapshot: snapshotDir, config: inklingConfig, catalog: catalog
+                    )
+                } catch {
+                    // The check itself failing is not a reason to run the turn:
+                    // an identity nobody could compute is an identity nobody
+                    // compared, and this family's failure mode is plausible text
+                    // from an unchecked graph.
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Inkling 2 Mini's checkpoint files could not be read for its "
+                            + "identity check (\(error)), so this turn will not run on a "
+                            + "checkpoint that cannot be identified."
+                    )
+                }
+                DiagLog.info("inkling2.identity", identity.diagnosticLine)
+                switch identity.admission(
+                    acceptingUnvalidated: UserDefaults.standard.bool(
+                        forKey: "dynamoe_inkling2_accept_unvalidated_checkpoint"
+                    )
+                ) {
+                case .serve:
+                    break
+                case .serveRepublished(let changed):
+                    DiagLog.warning(
+                        "inkling2.identity",
+                        "checkpoint republished in \(changed.joined(separator: ", ")): the "
+                            + "graph and the prompts are unchanged, so this turn runs as validated"
+                    )
+                case .serveUnvalidated(let reasons):
+                    // A debug seam, not a preference: revalidating a new
+                    // publication REQUIRES running it, and the reasons say which
+                    // facts moved so the run can be judged. Every build of an
+                    // unvalidated checkpoint shouts about it.
+                    DiagLog.warning(
+                        "inkling2.identity",
+                        "running an UNVALIDATED checkpoint because "
+                            + "dynamoe_inkling2_accept_unvalidated_checkpoint is set -- "
+                            + reasons.joined(separator: "; ")
+                    )
+                case .refuse(let sentence):
+                    throw CompletionLaunchError.engineNotReady(sentence)
+                }
+                let source = Inkling2SnapshotWeights(
+                    config: inklingConfig, catalog: catalog, shardBuffers: loadedShards
+                )
+                let built = try Inkling2CPUForward(
+                    config: inklingConfig,
+                    weights: source,
+                    options: Inkling2ForwardOptions(
+                        maxPositions: contextLength, kvStorage: inklingStorage
+                    )
+                )
+                stateLock.lock()
+                cachedInklingForward = (
+                    path: snapshotDir.path, contextLength: contextLength,
+                    storage: inklingStorage, forward: built
+                )
+                // A device half built beside the PREVIOUS forward is retired
+                // here, in the same critical section: its `host` is the graph
+                // this line replaces, and the rebuild below is `catch`-ed -- so
+                // leaving the old entry would let the next turn that fits the
+                // old context (a SHORTER one) drive an executor whose host graph
+                // and cache are not the ones this turn is running.
+                cachedInklingDevice = nil
+                stateLock.unlock()
+                forward = built
+                // The conformance ledger, said out loud where the plan and the
+                // device half are said out loud (slice 81). `Inkling2Conformance`
+                // claimed the load log printed its unverified gates and nothing
+                // called the ledger at all, so an unmatched numeric rule was
+                // documentation rather than a fact anyone saw. Once per build,
+                // because it is a property of the checkpoint and not of a turn.
+                if Inkling2Conformance.unverifiedSummary.isEmpty {
+                    DiagLog.info("inkling2.conformance", Inkling2Conformance.diagnosticLine)
+                } else {
+                    DiagLog.warning("inkling2.conformance", Inkling2Conformance.diagnosticLine)
+                }
+            }
+            guard let forward else {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Inkling 2 Mini's forward could not be built."
+                )
+            }
+            // The device half, built beside the host one. Its absence is not an
+            // error: the host graph is a complete (slow) turn, and a machine
+            // without Metal still answers. It is LOGGED, though -- a silent
+            // fallback costs this family more than an order of magnitude, so
+            // "why is a turn taking minutes" must have an answer in Console.app.
+            if deviceHalf == nil {
+                if let device = MTLCreateSystemDefaultDevice(),
+                   let queue = device.makeCommandQueue(),
+                   let library = device.makeDefaultLibrary() {
+                    let deviceWeights = Inkling2DeviceWeights(
+                        config: inklingConfig, catalog: catalog, shardBuffers: loadedShards,
+                        fileOrigins: loadedOrigins
+                    )
+                    do {
+                        let executor = try Inkling2MetalForward(
+                            device: device, library: library, queue: queue,
+                            weights: deviceWeights, host: forward
+                        )
+                        let workspace = try Inkling2DeviceWorkspace(
+                            device: device, config: inklingConfig,
+                            stagedPositions: contextLength, storage: inklingStorage
+                        )
+                        // The dense projections in weight-only FP8 (slice 57,
+                        // re-cut in slice 58 and again in slice 59): 2.11 ms of
+                        // the SHIPPED one-commit schedule (6.7% of a 29.6 ms
+                        // position, measured on the journal's 1,032-position
+                        // walk), and 2.25 ms of the per-visit form. The store is
+                        // built only when the measurement seam is off AND this
+                        // machine can hold it beside the plan's own claims: it
+                        // is memory the model does not need in order to run at
+                        // all.
+                        var fp8Status = "off (dynamoe_inkling2_projection_fp8_off)"
+                        if !UserDefaults.standard.bool(
+                            forKey: "dynamoe_inkling2_projection_fp8_off"
+                        ) {
+                            do {
+                                let sources = try Inkling2QuantizedProjections.sources(
+                                    weights: deviceWeights, config: inklingConfig
+                                )
+                                let bytes = Inkling2QuantizedProjections.expectedBytes(sources)
+                                if Inkling2QuantizedProjections.affords(
+                                    bytes: bytes,
+                                    physicalBytes: ProcessInfo.processInfo.physicalMemory
+                                ) {
+                                    let store = try Inkling2QuantizedProjections.quantize(
+                                        sources, device: device, queue: queue, library: library
+                                    )
+                                    executor.quantizedProjections = store
+                                    fp8Status = String(
+                                        format: "%.0f MB in %.0f ms",
+                                        Double(store.bytes) / 1e6, store.seconds * 1_000
+                                    )
+                                } else {
+                                    fp8Status = "off (\(bytes / 1_048_576) MB does not fit)"
+                                }
+                            } catch {
+                                fp8Status = "failed: \(error)"
+                            }
+                        }
+                        // The resident expert arena, sized by the plan. It is
+                        // what makes this family runnable on a 16 GB machine at
+                        // all: the mmap path binds the segments a layer's bank
+                        // and its scales live in, and those are past what the
+                        // device will wire (see `installInklingExpertArenas`).
+                        //
+                        // The plan it is priced from is the one at the context
+                        // this turn PROVISIONS, not the checkpoint's declared
+                        // maximum. The maximum prices rows that will never exist
+                        // -- 64.3 GB of FP32 cache against a 9.6 GB expert
+                        // budget, so `affordableExpertSlots` returns 1 and the
+                        // install divides that one slot into 22 + 1 (0.10 GB)
+                        // across the two layouts. Measured at the provisioned
+                        // context it affords 7, which installs 160 + 7 (0.72 GB)
+                        // for the same budget rule: 7x residency for a term the
+                        // budget was already charging.
+                        let arenaPlan = Inkling2MemoryPlan.make(
+                            config: inklingConfig, catalog: catalog,
+                            contextLength: contextLength,
+                            kvElementBytes: inklingStorage.bytesPerElement,
+                            kvScaleBytesPerHead: inklingStorage.scaleBytesPerHead
+                        )
+                        let arenaStatus = Self.installInklingExpertArenas(
+                            executor: executor, weights: deviceWeights,
+                            summary: loadedSummary, snapshotDir: snapshotDir,
+                            config: inklingConfig, plan: arenaPlan, device: device
+                        )
+                        stateLock.lock()
+                        cachedInklingDevice = (
+                            path: snapshotDir.path, contextLength: contextLength,
+                            storage: inklingStorage, executor: executor, workspace: workspace
+                        )
+                        stateLock.unlock()
+                        deviceHalf = (executor, workspace)
+                        let residentSlots = executor.expertArenas.reduce(0) {
+                            $0 + $1.arena.capacity
+                        }
+                        inklingDeviceHalfStatus = "built at \(contextLength) positions "
+                            + "(\(inklingStorage.rawValue) KV)\(arenaStatus)"
+                            + "; FP8 projections \(fp8Status)"
+                        DiagLog.info(
+                            "inkling2.plan",
+                            "provisioned \(contextLength) position(s) at "
+                                + "\(inklingStorage.rawValue) KV: "
+                                + arenaPlan.describe(expertSlots: residentSlots)
+                                + "; FP8 projections \(fp8Status)"
+                        )
+                    } catch {
+                        inklingDeviceHalfStatus = "failed: \(error)"
+                        DiagLog.warning(
+                            "inkling2.device",
+                            "the Metal visit runner was not built, so this turn runs the host graph: \(error)"
+                        )
+                    }
+                } else {
+                    inklingDeviceHalfStatus = "no Metal device, queue or library"
+                    DiagLog.warning(
+                        "inkling2.device",
+                        "no Metal device, command queue or default library, so this turn runs the host graph"
+                    )
+                }
+            }
+
+            // Bind the pictures. The tower is built once per checkpoint and
+            // kept -- its init decodes every vision tensor into an FP32 array
+            // -- and a digest hit skips the encode entirely.
+            let inklingTurnPromptIds: [UInt32]
+            let inklingImageRows: [Int: [Float]]
+            let inklingTurnSpans: [TurnImageSpan]
+            if request.images.isEmpty && carriedImageSpans.isEmpty {
+                inklingTurnPromptIds = request.promptTokenIds
+                inklingImageRows = [:]
+                inklingTurnSpans = []
+            } else {
+                guard let spec = inklingConfig.vision else {
+                    throw CompletionLaunchError.invalidRequest(
+                        "⚠️ Inkling 2 Mini's checkpoint publishes no vision_config, so an attached "
+                            + "image cannot be seen."
+                    )
+                }
+                var vision: Inkling2VisionForward?
+                stateLock.lock()
+                if let cached = cachedInklingVision, cached.path == snapshotDir.path {
+                    vision = cached.forward
+                }
+                stateLock.unlock()
+                if vision == nil {
+                    let built = try Inkling2VisionForward(config: inklingConfig, weights: forward.weights)
+                    stateLock.lock()
+                    cachedInklingVision = (path: snapshotDir.path, forward: built)
+                    stateLock.unlock()
+                    vision = built
+                }
+                guard let vision else {
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Inkling 2 Mini's vision tower could not be built, so the attached "
+                            + "image cannot be seen."
+                    )
+                }
+                var freshSpans: [String: Inkling2ImagePrompt.ImageSpan] = [:]
+                func encodeSpan(_ image: TurnImage) throws -> Inkling2ImagePrompt.ImageSpan {
+                    let key = image.sha256.isEmpty ? "" : "\(snapshotDir.path)|\(image.sha256)"
+                    if !key.isEmpty {
+                        stateLock.lock()
+                        let hit = cachedInklingImageSpans[key]
+                        stateLock.unlock()
+                        if let hit { return hit }
+                        if let hit = freshSpans[key] { return hit }
+                    }
+                    let pixels = Inkling2ImagePixels.RGB(
+                        rgb: image.rgb, width: image.width, height: image.height
+                    )
+                    let cells = try Inkling2ImagePixels.cells(pixels)
+                    let layout = Inkling2VisionLayout(
+                        cellRows: cells.cellRows, cellColumns: cells.cellColumns, spec: spec
+                    )
+                    let rows = try vision.encode(pixelValues: cells.values, layout: layout)
+                    let span = Inkling2ImagePrompt.ImageSpan(rows: rows, grid: cells.grid)
+                    if !key.isEmpty { freshSpans[key] = span }
+                    return span
+                }
+                if !carriedImageSpans.isEmpty, !request.images.isEmpty,
+                   carriedImageSpans.count != request.images.count {
+                    throw CompletionLaunchError.invalidRequest(
+                        "⚠️ This continuation carries \(carriedImageSpans.count) image span(s) but "
+                            + "\(request.images.count) image(s) were attached."
+                    )
+                }
+                if !carriedImageSpans.isEmpty {
+                    for (index, span) in carriedImageSpans.enumerated()
+                    where index < request.images.count
+                        && !span.sha256.isEmpty && !request.images[index].sha256.isEmpty
+                        && span.sha256 != request.images[index].sha256 {
+                        throw CompletionLaunchError.invalidRequest(
+                            "⚠️ Image \(index + 1) of this continuation is not the picture its "
+                                + "prompt was built with, so its rows cannot be reused."
+                        )
+                    }
+                }
+                var encoded: [Inkling2ImagePrompt.ImageSpan] = []
+                encoded.reserveCapacity(
+                    carriedImageSpans.isEmpty ? request.images.count : carriedImageSpans.count
+                )
+                if carriedImageSpans.isEmpty || !request.images.isEmpty {
+                    for image in request.images {
+                        encoded.append(try encodeSpan(image))
+                    }
+                } else {
+                    for (index, carried) in carriedImageSpans.enumerated() {
+                        let key = carried.sha256.isEmpty ? "" : "\(snapshotDir.path)|\(carried.sha256)"
+                        stateLock.lock()
+                        let hit = key.isEmpty ? nil : cachedInklingImageSpans[key]
+                        stateLock.unlock()
+                        guard let hit else {
+                            throw CompletionLaunchError.engineNotReady(
+                                "⚠️ This turn continues a prompt that already carries an image, "
+                                    + "but image \(index + 1)'s rows are no longer encoded and its "
+                                    + "pixels were not sent again, so they cannot be rebuilt."
+                            )
+                        }
+                        encoded.append(hit)
+                    }
+                }
+                if !freshSpans.isEmpty {
+                    stateLock.lock()
+                    for (key, span) in freshSpans { cachedInklingImageSpans[key] = span }
+                    if cachedInklingImageSpans.count > Self.inklingImageSpanCacheLimit {
+                        // Keep the most recent encodes: a conversation addresses the
+                        // same few pictures over and over, and an unbounded cache of
+                        // multi-megabyte row sets is a leak. Resetting to THIS turn's
+                        // encodes rather than to its last picture is what keeps a
+                        // multi-image turn's every span cached.
+                        cachedInklingImageSpans = freshSpans
+                    }
+                    stateLock.unlock()
+                }
+                if carriedImageSpans.isEmpty {
+                    let plan = try Inkling2ImagePrompt.expand(
+                        tokenIds: request.promptTokenIds,
+                        spans: encoded,
+                        imageTokenID: inklingConfig.imageTokenID,
+                        rowWidth: inklingConfig.hiddenSize
+                    )
+                    guard plan.promptTokens == pricedPromptTokens else {
+                        throw CompletionLaunchError.engineNotReady(
+                            "⚠️ Inkling 2's image expansion produced \(plan.promptTokens) prompt "
+                                + "tokens, but the cell grid priced \(pricedPromptTokens)."
+                        )
+                    }
+                    inklingTurnPromptIds = plan.tokenIds
+                    inklingImageRows = plan.rows
+                    inklingTurnSpans = zip(request.images, plan.spans).map { image, range in
+                        TurnImageSpan(
+                            sha256: image.sha256, width: image.width, height: image.height, range: range
+                        )
+                    }
+                } else {
+                    let plan = try Inkling2ImagePrompt.place(
+                        tokenIds: request.promptTokenIds,
+                        spans: encoded,
+                        at: carriedImageSpans.map(\.range),
+                        imageTokenID: inklingConfig.imageTokenID,
+                        rowWidth: inklingConfig.hiddenSize
+                    )
+                    inklingTurnPromptIds = plan.tokenIds
+                    inklingImageRows = plan.rows
+                    inklingTurnSpans = carriedImageSpans
+                }
+            }
+
+            // Same ordering as the DeepSeek branch: grammar token, then the id.
+            let inklingGrammarToken = GrammarConstrainedSampler.shared.beginGeneration()
+            stateLock.lock()
+            guard held.commit() else {
+                stateLock.unlock()
+                throw CompletionLaunchError.engineNotReady(
+                    "❌ This turn's reservation on the generation slot was given back before it could start. Try again in a moment."
+                )
+            }
+            let myGenerationId = held.ticket
+            currentGenerationId = myGenerationId
+            endedGenerationId = 0
+            activeTurnCancelled = false
+            activeTurnPriority = request.turnPriority
+            stateLock.unlock()
+
+            // The visit runner: when the device half exists, each visit of the
+            // loop runs on the GPU and the host graph keeps the schedule. It is
+            // installed INSIDE the turn task and cleared when that task ends --
+            // the forward is cached across turns, and a runner left behind
+            // would drive a workspace whose turn is over.
+            // `dynamoe_inkling2_device_off` is a debug seam: it forces a turn onto
+            // the host graph even when the device half exists, which is what lets
+            // one test compare the two arms of the SAME process.
+            let deviceHalfForTurn = UserDefaults.standard.bool(forKey: "dynamoe_inkling2_device_off")
+                ? nil : deviceHalf
+            if UserDefaults.standard.bool(forKey: "dynamoe_inkling2_device_off") {
+                inklingDeviceHalfStatus = "disabled by dynamoe_inkling2_device_off"
+            }
+            let inklingVisitRunner: Inkling2CPUForward.VisitRunner? = deviceHalfForTurn.map { half in
+                { layer, pass, hidden, blockStates, messages, position in
+                    try half.executor.runVisit(
+                        layer: layer, pass: pass, hidden: hidden, blockStates: &blockStates,
+                        messages: messages, position: position, workspace: half.workspace
+                    )
+                }
+            }
+            // The position loop (slice 49): one commit for a whole position
+            // instead of one per visit, which the executor can do because it
+            // holds the cross-visit state on the device. `foldsPositionSchedule`
+            // is the executor's own seam, so an A/B can hold it still in one
+            // build; when it is off the turn walks per visit exactly as before.
+            var inklingPositionRunner: Inkling2CPUForward.PositionRunner?
+            if let half = deviceHalfForTurn {
+                if (try? half.executor.canRunPositionSchedule()) == true {
+                    inklingPositionRunner = { position, embedding in
+                        try half.executor.runPosition(
+                            embedding, position: position, workspace: half.workspace
+                        )
+                    }
+                } else {
+                    // A model whose arena is not whole-set keeps the per-visit
+                    // walk: the loop cannot address an expert the arena does not
+                    // hold, and the walk answers the same numbers more slowly.
+                    DiagLog.info(
+                        "inkling2.position",
+                        "per-visit walk: this model has no complete fixed-map expert arena"
+                    )
+                }
+            }
+            // A BLOCK prefill driver exists (`positionsRunner`, slice 67), and
+            // behind it a slot-batched CHUNK driver (slice 69): one schedule per
+            // eight positions with the five dispatches a chunk can share, worth
+            // a measured 8.0-8.1% of time-to-first-token. It is installed only
+            // while `batchesPrefillProjections` is on; with the seam off the
+            // block driver is exactly the per-position loop below, so installing
+            // it would add a hop per chunk and no behavior.
+            // The chunk driver fills each visit's own ring, and storage is the
+            // only thing that changes which: FP32 takes two blits per position,
+            // INT8 the on-device quantize store (slice 80). Both storages batch,
+            // so an INT8 prompt no longer falls back to the walked position loop
+            // (slice 79's behaviour, and the reason slice 80 exists). The form
+            // is passed per call so the forward, its workspace and the driver
+            // cannot disagree about what the sequence holds.
+            let inklingPositionsRunner: Inkling2CPUForward.PositionsRunner? = {
+                guard Inkling2MetalForward.batchesPrefillProjections,
+                      let half = deviceHalfForTurn,
+                      (try? half.executor.canRunPositionSchedule()) == true else { return nil }
+                return { embeddings, positions, wantsLogits in
+                    try half.executor.runPositions(
+                        embeddings: embeddings, positions: positions,
+                        workspace: half.workspace, storage: inklingStorage,
+                        wantsOutput: wantsLogits
+                    )
+                }
+            }()
+            // A host turn that follows a device one writes the device-owned
+            // convolution histories back first: the loop keeps its own rotation
+            // while it runs and the host's rows are a mirror it has moved past.
+            if deviceHalfForTurn == nil, let deviceHalf {
+                deviceHalf.executor.syncHistoriesToHost()
+            }
+            // The unembedding rides with the visit runner: it is 922 MB of BF16
+            // read once per token, which the GPU does at its own request rate
+            // and the host does through a decode. Installed and cleared with the
+            // runner so a turn never drives a workspace that is already gone,
+            // and nil on a host-only turn, which then runs `weights.logits`.
+            let inklingHeadRunner: Inkling2CPUForward.HeadRunner? = deviceHalfForTurn.map { half in
+                { hidden in
+                    try half.executor.headLogits(hidden: hidden, workspace: half.workspace)
+                }
+            }
+            // Phase 6 instrumentation: off unless the debug seam is set. The
+            // executor is cached across turns, so the table is reset per turn
+            // and summarized per turn -- otherwise the second turn reports the
+            // first one's visits as its own.
+            let inklingProfileRequested = UserDefaults.standard.bool(forKey: "dynamoe_inkling2_profile")
+            deviceHalfForTurn?.executor.recordsVisitTiming = inklingProfileRequested
+
+            // A supplied image row is the one thing an id prefix cannot vouch
+            // for: two same-sized pictures expand to identical marker ids, so
+            // an image-bearing prompt never proposes a resume.
+            let reusablePrefix: Int
+            if inklingImageRows.isEmpty {
+                reusablePrefix = forward.reusablePrefix(
+                    proposedPrefix: PrefixCacheManager.shared.findCommonPrefix(
+                        promptTokenIds: inklingTurnPromptIds,
+                        sessionId: request.sessionId
+                    ),
+                    promptTokenIds: inklingTurnPromptIds.map { Int($0) }
+                )
+            } else {
+                reusablePrefix = 0
+            }
+            let prep = TurnPrepInfo(
+                prefixTokensReused: reusablePrefix,
+                promptTokenCount: inklingTurnPromptIds.count,
+                effectiveKVPrecision: inklingPrecision,
+                provisionedSequenceLength: contextLength
+            )
+
+            let engineSelf = self
+            let inklingTokenizer = tokenizer
+            let inklingSampling = request.sampling
+            let inklingPromptIds = inklingTurnPromptIds.map { Int($0) }
+            let inklingPrompt = request.formattedPrompt
+            let inklingStopSequences = request.stopSequences
+            let inklingSessionId = request.sessionId
+            let inklingAsOfDate = request.asOfDate
+            // Every id the checkpoint publishes, not just the first: a config
+            // carrying a list is what `eosTokenIDs` keeps whole, and a turn that
+            // stopped on one of two would run to its cap (or stream the other
+            // marker as content). The published checkpoint declares one.
+            let inklingEos: [UInt32] = inklingConfig.eosTokenIDs.map { UInt32(clamping: $0) }
+            let inklingRunAgentTools = request.agentToolsEnabled && !request.forceSynthesis
+            // The grammar mask's marker vocabulary is Qwen's, so it is NOT
+            // installed for this family (the DeepSeek branch records the same
+            // reason): the checkpoint writes its own call block, and forcing a
+            // `<function=>` shape would fight what it was trained to emit. The
+            // freeze is keyed on that block instead, and argument validation
+            // still happens at execution.
+            let inklingGrammarMaskActive = false
+            let inklingMarkers = Inkling2PromptMarkers.familyDefault
+            let (stream, continuation) = AsyncStream.makeStream(
+                of: CompletionEvent.self, bufferingPolicy: .unbounded
+            )
+            let handleTask = Task.detached(priority: .userInitiated) {
+                func emit(_ event: CompletionEvent) { continuation.yield(event) }
+                let isCurrentGeneration = { (id: UInt64) in
+                    engineSelf.isCurrentGenerationUnchecked(id)
+                }
+                engineSelf.turnDidBegin(myGenerationId)
+                forward.visitRunner = inklingVisitRunner
+                forward.positionRunner = inklingPositionRunner
+                forward.positionsRunner = inklingPositionsRunner
+                forward.headRunner = inklingHeadRunner
+                if let executor = deviceHalfForTurn?.executor { executor.visitProfile.reset() }
+                defer {
+                    forward.visitRunner = nil
+                    forward.positionRunner = nil
+                    forward.positionsRunner = nil
+                    forward.headRunner = nil
+                    if inklingProfileRequested, let executor = deviceHalfForTurn?.executor,
+                       executor.visitProfile.visits > 0 {
+                        DiagLog.info(
+                            "inkling2.profile",
+                            executor.visitProfile.describe(label: "prompt \(inklingPromptIds.count)")
+                        )
+                    }
+                    engineSelf.turnDidEnd(id: myGenerationId)
+                    continuation.finish()
+                }
+                emit(.started)
+
+                let startTime = CFAbsoluteTimeGetCurrent()
+                var lastFrameTime = 0.0
+                let prefillStartedAt = CFAbsoluteTimeGetCurrent()
+                var lastPrefillEmit = 0.0
+                let prefillPositions = max(0, inklingPromptIds.count - reusablePrefix)
+                if prefillPositions > 0 {
+                    emit(.prefillProgress(
+                        status: "Prefilling 0/\(prefillPositions)…",
+                        speed: nil,
+                        rssGB: WorkingSetManager.shared.effectiveResidentMemoryGB
+                    ))
+                }
+                let settings = Inkling2TurnRunner.Settings(
+                    temperature: inklingSampling.temperature,
+                    topP: inklingSampling.topP,
+                    minP: inklingSampling.minP,
+                    topK: inklingSampling.topK,
+                    repetitionPenalty: inklingSampling.repetitionPenalty,
+                    presencePenalty: inklingSampling.presencePenalty,
+                    // The prompt has already claimed its positions, so the reply
+                    // can only have what is left. `min` rather than a refusal: a
+                    // shorter answer is legal, and the preflight has already
+                    // refused the one case that is not (a prompt with no room for
+                    // even one token).
+                    maxTokens: min(inklingSampling.maxTokens, inklingReplyBudget),
+                    eosTokenIds: inklingEos,
+                    stopSequences: inklingStopSequences
+                )
+                // This checkpoint writes its OWN role and block markers instead
+                // of the reasoning tags `TurnTextSplitter` knows, so its visible
+                // answer is divided by `Inkling2Reply` and the generic splitter
+                // is only the fallback for text that is not this family's
+                // rendering at all. The other way round is what put the
+                // reasoning in `content` with `<|message_model|>` in front of
+                // it: measured on the published weights in slice 89, a plain
+                // API call answered with the role marker and
+                // `content_thinking` inside `content` and `reasoning_content`
+                // null.
+                // `isFinal` is threaded through because a STREAMING frame must
+                // not settle the inside of a call whose payload is still
+                // arriving: the marker that looks like its end may be inside a
+                // JSON string, and a frame that showed the fragment would have
+                // to replace it with the call on a later one -- a snapshot that
+                // shrinks, which `ServerController.safeStreamDelta` answers
+                // with "" for the rest of the turn. The turn's own final text is
+                // rendered with the fragment kept, as prose.
+                let splitInklingText:
+                    (String, Bool) -> (thinking: String, resp: String, isThinking: Bool) = { raw, isFinal in
+                    let parts = Inkling2Reply.split(raw, markers: inklingMarkers, isFinal: isFinal)
+                    guard parts.recognized else {
+                        let split = TurnTextSplitter.splitThinkingAndResponse(
+                            raw: raw,
+                            promptRequestsThinking: TurnTextSplitter.promptRequestsThinking(
+                                inklingPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                        )
+                        return (
+                            split.thinkClose || split.thinkOpen ? split.think : "",
+                            split.resp,
+                            split.thinkOpen && !split.thinkClose
+                        )
+                    }
+                    return (parts.reasoning, parts.content, parts.isThinking)
+                }
+                do {
+                    let output = try Inkling2TurnRunner.run(
+                        forward: forward,
+                        promptTokenIds: inklingPromptIds,
+                        imageRows: inklingImageRows,
+                        prefixTokens: reusablePrefix,
+                        settings: settings,
+                        sample: { logits, generated in
+                            var scratch = logits
+                            return scratch.withUnsafeMutableBufferPointer { buffer in
+                                InferenceEngine.sampleNextToken(
+                                    logits: buffer.baseAddress!,
+                                    vocabSize: buffer.count,
+                                    contextTokens: inklingPromptIds.map { UInt32($0) } + generated,
+                                    temperature: inklingSampling.temperature,
+                                    topP: inklingSampling.topP,
+                                    minP: inklingSampling.minP,
+                                    topK: inklingSampling.topK,
+                                    repetitionPenalty: inklingSampling.repetitionPenalty,
+                                    presencePenalty: inklingSampling.presencePenalty,
+                                    frequencyPenalty: inklingSampling.frequencyPenalty,
+                                    logitBias: inklingSampling.logitBias,
+                                    eosTokenIds: inklingEos
+                                )
+                            }
+                        },
+                        constrain: { logits, emittedText in
+                            guard inklingGrammarMaskActive else { return }
+                            logits.withUnsafeMutableBufferPointer { buffer in
+                                guard let base = buffer.baseAddress else { return }
+                                GrammarConstrainedSampler.shared.updateStateAndApplyLogitMask(
+                                    emittedText: emittedText,
+                                    logits: base,
+                                    vocabSize: buffer.count,
+                                    tokenDecoder: { try? inklingTokenizer.decode(ids: [$0]) },
+                                    enforceStructuralTagContinuation: true,
+                                    token: inklingGrammarToken
+                                )
+                            }
+                        },
+                        shouldFreeze: { text in
+                            guard inklingRunAgentTools else { return false }
+                            return Inkling2ToolDialect.shouldFreeze(text, markers: inklingMarkers)
+                        },
+                        decode: { ids in
+                            (try? inklingTokenizer.decode(ids: ids)) ?? ""
+                        },
+                        onPrefill: { done, total in
+                            let now = CFAbsoluteTimeGetCurrent()
+                            let isFinal = done >= total
+                            guard done == 0 || isFinal || now - lastPrefillEmit >= 0.25
+                            else { return }
+                            lastPrefillEmit = now
+                            let elapsed = now - prefillStartedAt
+                            let rate: Double? = done > 0 && elapsed > 0.05
+                                ? Double(done) / elapsed
+                                : nil
+                            if isFinal, let rate { PrefillThroughput.note(tokensPerSecond: rate) }
+                            var text = "Prefilling \(done)/\(total)"
+                            if reusablePrefix > 0 { text += " (+\(reusablePrefix) resident)" }
+                            if let rate {
+                                text += rate >= 10
+                                    ? String(format: " • %.0f pos/s", rate)
+                                    : String(format: " • %.1f pos/s", rate)
+                            }
+                            emit(.prefillProgress(
+                                status: text + "…", speed: rate,
+                                rssGB: WorkingSetManager.shared.effectiveResidentMemoryGB
+                            ))
+                            if isFinal {
+                                emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
+                            }
+                        },
+                        onText: { text, tokens in
+                            let now = CFAbsoluteTimeGetCurrent()
+                            let elapsed = now - startTime
+                            guard tokens == 1 || now - lastFrameTime >= 0.016 || tokens % 4 == 0
+                            else { return }
+                            lastFrameTime = now
+                            let split = splitInklingText(text, false)
+                            emit(.frame(CompletionFrame(
+                                rawText: text,
+                                thinkingText: split.thinking,
+                                responseText: split.resp,
+                                isActivelyThinking: split.isThinking,
+                                tokensGenerated: tokens,
+                                elapsedMs: elapsed * 1000,
+                                tokensPerSecond: elapsed > 0 ? Double(tokens) / elapsed : 0,
+                                timeToFirstTokenSeconds: nil,
+                                thinkingDurationSeconds: nil,
+                                jetSpecActive: false,
+                                jetSpecMeanTau: 0,
+                                jetSpecDraftAccepted: 0,
+                                jetSpecDraftProposed: 0,
+                                residentMemoryGB: WorkingSetManager.shared.effectiveResidentMemoryGB,
+                                residentExpertCount: 0,
+                                totalExpertCount: 0,
+                                cacheHitRatePercent: 0,
+                                prefetchEfficiencyPercent: 0,
+                                pagingLatencyMs: 0
+                            )))
+                        },
+                        isCancelled: {
+                            Task.isCancelled || !isCurrentGeneration(myGenerationId)
+                        }
+                    )
+                    emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
+                    // The pin is a PREFIX of the next prompt or it is worthless.
+                    // `storedPromptTokens` counts positions the sequence holds
+                    // (prompt plus the generated rows it forwarded), so the
+                    // prompt's own share has to have the generated rows taken
+                    // out; and the generated ids are the ones the next turn
+                    // re-renders, not every id the sampler drew (`pinnedGeneratedTokenIds`).
+                    // Using the position count as a prompt length made the pin one
+                    // id longer than the assistant turn the follow-up builds, and
+                    // a mismatch anywhere inside it re-prefilled the whole
+                    // conversation.
+                    let storedPromptOnly = max(
+                        0,
+                        min(
+                            inklingPromptIds.count,
+                            output.storedPromptTokens - output.forwardedGeneratedTokens
+                        )
+                    )
+                    PrefixCacheManager.shared.recordTurn(
+                        promptTokenIds: inklingPromptIds.prefix(storedPromptOnly).map { UInt32($0) },
+                        generatedTokenIds: output.pinnedGeneratedTokenIds,
+                        sessionId: inklingSessionId,
+                        asOfDate: inklingAsOfDate
+                    )
+
+                    if output.cancelled || Task.isCancelled || !isCurrentGeneration(myGenerationId) {
+                        emit(.failedTurn(TurnFailure(
+                            kind: .cancelled,
+                            message: "⏹ Generation stopped by user.",
+                            cancelled: true,
+                            tokensGenerated: output.tokensGenerated,
+                            clearStreamingPlaceholders: false
+                        )))
+                        return
+                    }
+
+                    let split = splitInklingText(output.text, true)
+                    // Agent calls arrive in this checkpoint's own dialect
+                    // (a model message naming the tool, then its JSON). Rewriting
+                    // into the canonical block keeps the executor, HITL gating,
+                    // timeline and history on the one shared path every family
+                    // uses. An incomplete call is left as prose, and the freeze
+                    // above stops the turn at the first COMPLETE one.
+                    var inklingParsedCalls: [ParsedToolCall] = []
+                    var inklingGestureNotices: [Int: String] = [:]
+                    var inklingActionable: [Int] = []
+                    var inklingBroken: [String] = []
+                    if inklingRunAgentTools {
+                        let canonical = Inkling2ToolDialect.canonicalized(output.text, markers: inklingMarkers)
+                        let parsed = StreamingToolParser.shared.parseStreamingToolCalls(
+                            from: canonical, format: .qwenXML
+                        )
+                        let gestures = AgentHarness.splitGestureCalls(parsed.calls)
+                        inklingParsedCalls = parsed.calls
+                        inklingGestureNotices = gestures.skipNotices
+                        inklingActionable = gestures.actionableIndices
+                        inklingBroken = parsed.brokenFragments
+                    }
+                    let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
+                    emit(.finished(TurnResult(
+                        finishReason: output.finishReason,
+                        formattedPrompt: inklingPrompt,
+                        promptTokenIds: inklingPromptIds.map { UInt32($0) },
+                        generatedTokenIds: output.generatedTokenIds,
+                        rawDecodedText: output.text,
+                        thinkingText: split.thinking,
+                        responseText: split.resp,
+                        tokensGenerated: output.tokensGenerated,
+                        elapsedMs: elapsedMs,
+                        tokensPerSecond: output.tokensGenerated > 0 && elapsedMs > 0
+                            ? Double(output.tokensGenerated) / (elapsedMs / 1000) : 0,
+                        timeToFirstTokenSeconds: nil,
+                        thinkingDurationSeconds: nil,
+                        jetSpecActive: false,
+                        jetSpecMeanTau: 0,
+                        jetSpecDraftAccepted: 0,
+                        jetSpecDraftProposed: 0,
+                        residentMemoryGB: WorkingSetManager.shared.effectiveResidentMemoryGB,
+                        residentExpertCount: 0,
+                        totalExpertCount: 0,
+                        cacheHitRatePercent: 0,
+                        prefetchEfficiencyPercent: 0,
+                        pagingLatencyMs: 0,
+                        prefixTokensReused: output.prefixTokensReused,
+                        parsedToolCalls: inklingParsedCalls,
+                        actionableCallIndices: inklingActionable,
+                        gestureSkipNotices: inklingGestureNotices,
+                        brokenFragments: inklingBroken,
+                        matchedStopSequence: output.matchedStopSequence,
+                        imageSpans: inklingTurnSpans
+                    )))
+                } catch {
+                    emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
+                    emit(.failedTurn(TurnFailure(
+                        kind: .forwardPassFailed,
+                        message: "❌ Inkling 2 turn failed: \(error)",
+                        cancelled: Task.isCancelled,
+                        tokensGenerated: 0
+                    )))
+                }
+            }
+#if DEBUG
+            // The far end: everything the turn needs is built and the task is
+            // about to be registered. If the claim were dropped anywhere in
+            // between, this is where a model swap would be free to run
+            // `configure` over the shard buffers captured above.
+            Self.preparationHookForTesting?(.registering)
+#endif
+            stateLock.lock()
+            if currentGenerationId == myGenerationId && endedGenerationId != myGenerationId {
+                currentGenerationTask = handleTask
+            }
+            stateLock.unlock()
+            return CompletionLaunch(
+                prep: prep,
+                handle: CompletionTurnHandle(generationId: myGenerationId, task: handleTask),
+                stream: stream
             )
         }
         // DeepSeek V4.1 is detected natively but its forward pass is served by a
@@ -600,6 +1893,17 @@ public final class CompletionEngine: @unchecked Sendable {
             let loadedSummary = summary
             let loadedShards = shardBuffers
             stateLock.unlock()
+#if DEBUG
+            // This branch's preparation window is the same claim-with-no-task
+            // gap the Inkling branch reports, and it is the one slice 92 named
+            // as unsampled: building the V4.1 runtime resolves 96k tensors,
+            // opens the Engram tables, prices the caches and binds the turn's
+            // pictures. Measured at 2,887 ms of a 6,247 ms turn on the
+            // published checkpoint, against that branch's 232 ms of 1,065. A
+            // model swap landing anywhere in it would call `configure` over
+            // shard buffers this launch has already captured.
+            Self.preparationHookForTesting?(.preparing)
+#endif
 
             guard let snapshotDir = path.map({ URL(fileURLWithPath: $0) }) else {
                 throw CompletionLaunchError.engineNotReady(
@@ -841,7 +2145,7 @@ public final class CompletionEngine: @unchecked Sendable {
                     // rows go, and the same picture has to be the one that went there.
                     if !turnImages.isEmpty {
                         guard turnImages.count == carriedSpans.count else {
-                            throw CompletionLaunchError.engineNotReady(
+                            throw CompletionLaunchError.invalidRequest(
                                 "⚠️ This continuation carries \(carriedSpans.count) image span(s) "
                                     + "but \(turnImages.count) image(s) were attached."
                             )
@@ -849,7 +2153,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         for (index, span) in carriedSpans.enumerated()
                         where !span.sha256.isEmpty && !turnImages[index].sha256.isEmpty
                             && span.sha256 != turnImages[index].sha256 {
-                            throw CompletionLaunchError.engineNotReady(
+                            throw CompletionLaunchError.invalidRequest(
                                 "⚠️ Image \(index + 1) of this continuation is not the picture its "
                                     + "prompt was built with, so its rows cannot be reused."
                             )
@@ -1276,6 +2580,13 @@ public final class CompletionEngine: @unchecked Sendable {
                 // already have finished (it is started above), so a turn that ended
                 // is never registered — `endedGenerationId` is what makes that
                 // visible, because `turnDidEnd` has already cleared the field.
+#if DEBUG
+                // The far end of this branch's preparation window: the runtime
+                // is built, the images are bound, the caches are populated and
+                // the task is about to be registered. See the `.preparing` call
+                // above and `preparationHookForTesting`.
+                Self.preparationHookForTesting?(.registering)
+#endif
                 stateLock.lock()
                 if currentGenerationId == myGenerationId && endedGenerationId != myGenerationId {
                     currentGenerationTask = handleTask
@@ -1302,6 +2613,16 @@ public final class CompletionEngine: @unchecked Sendable {
             throw CompletionLaunchError.engineNotReady("❌ Metal or Tokenizer not ready for text generation. Please load model and tokenizer in Settings.")
         }
         stateLock.unlock()
+#if DEBUG
+        // One end of the GENERIC branch's preparation window: the slot claim is
+        // taken and the turn's task does not exist yet. Every family that is
+        // neither Inkling 2 Mini nor DeepSeek V4.1 takes this branch, and until
+        // now it was the only branch with no hook here, so no case had ever
+        // stood inside its window: a claim given back a line early, or a task
+        // registered too soon, would have passed every test. See
+        // `preparationHookForTesting`.
+        Self.preparationHookForTesting?(.preparing)
+#endif
 
         guard !request.promptTokenIds.isEmpty else {
             throw CompletionLaunchError.engineNotReady("⚠️ Prompt tokenization produced 0 tokens.")
@@ -1333,55 +2654,28 @@ public final class CompletionEngine: @unchecked Sendable {
         let jetSpecBranchingFactor = (userDefaults.object(forKey: "dynamoe_jetspec_branching") == nil) ? 2 : userDefaults.integer(forKey: "dynamoe_jetspec_branching")
         let jetSpecMaxExpertCap = (userDefaults.object(forKey: "dynamoe_jetspec_expert_cap") == nil) ? 8 : userDefaults.integer(forKey: "dynamoe_jetspec_expert_cap")
 
-        // Legacy family probe (hyperparameter fallbacks below consume it).
-        let isNanbeige = (modelConfig?.modelType?.lowercased().contains("nanbeige") == true) ||
-                         (modelConfig?.architectures?.contains(where: { $0.lowercased().contains("nanbeige") }) == true) ||
-                         (summary.layerCount == 22 && summary.maxExpertId == 0) ||
-                         (summary.tensors.contains(where: { $0.name.contains("dense_gate_up_proj") })) ||
-                         (summary.tensors.contains(where: { $0.name.hasPrefix("model.layers.0.mlp.gate_proj") }) && summary.layerCount == 22)
-
-        // Find Embedding Weight & Affine Scales/Biases
-        guard let embedWeight = summary.tensors.first(where: {
-            !$0.name.contains("visual") && !$0.name.contains("mtp") &&
-            ($0.name.contains("embed_tokens") || $0.name.hasSuffix("embed.weight") || $0.name.hasSuffix("embedding.weight") || $0.name.contains("wte") || $0.name.contains("word_embeddings") || $0.category == "Embedding") &&
-            !$0.name.contains("scale") && !$0.name.contains("scales") &&
-            !$0.name.contains("bias") && !$0.name.contains("biases")
-        }), let embedShardBuffer = shardBuffers[embedWeight.shardIndex] else {
+        // The role tensors this branch resolves by name, and the legacy family
+        // probe beside them, all come from the loaded checkpoint and cost 9.3 ms of
+        // per-turn predicate scans to find again. `configure` resolves them once;
+        // see `GenericRoleTensors`.
+        guard let roles = genericRoleTensors() else {
             let err = "❌ Embedding weight tensor not found."
             throw CompletionLaunchError.engineNotReady(err)
         }
+        let isNanbeige = roles.isNanbeigeShape
 
-        let embedScale = summary.tensors.first(where: {
-            !$0.name.contains("visual") && !$0.name.contains("mtp") &&
-            ($0.name.contains("embed_tokens") || $0.name.hasSuffix("embed.weight") || $0.name.hasSuffix("embedding.weight") || $0.name.contains("wte") || $0.name.contains("word_embeddings") || $0.category == "Embedding") &&
-            ($0.name.contains("scale") || $0.name.contains("scales"))
-        })
-        let embedBias = summary.tensors.first(where: {
-            !$0.name.contains("visual") && !$0.name.contains("mtp") &&
-            ($0.name.contains("embed_tokens") || $0.name.hasSuffix("embed.weight") || $0.name.hasSuffix("embedding.weight") || $0.name.contains("wte") || $0.name.contains("word_embeddings") || $0.category == "Embedding") &&
-            ($0.name.contains("bias") || $0.name.contains("biases"))
-        })
+        guard let embedWeight = roles.embedWeight,
+              let embedShardBuffer = shardBuffers[embedWeight.shardIndex] else {
+            let err = "❌ Embedding weight tensor not found."
+            throw CompletionLaunchError.engineNotReady(err)
+        }
+        let embedScale = roles.embedScale
+        let embedBias = roles.embedBias
 
-        // Find Final RMSNorm or Hyper-Connection Mixer
-        let finalHcNormWeight = summary.tensors.first(where: {
-            $0.name == "model.language_model.hyper_connection_mixer.hc_norm.weight" ||
-            $0.name == "language_model.hyper_connection_mixer.hc_norm.weight"
-        })
-        let finalHcDownWeight = summary.tensors.first(where: {
-            $0.name == "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight" ||
-            $0.name == "language_model.hyper_connection_mixer.input_mix_weight_down.weight"
-        })
-        let finalHcUpWeight = summary.tensors.first(where: {
-            $0.name == "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight" ||
-            $0.name == "language_model.hyper_connection_mixer.input_mix_weight_up.weight"
-        })
-
-        let normTensor = summary.tensors.first(where: {
-            $0.name == "model.language_model.norm.weight" ||
-            $0.name == "language_model.norm.weight" ||
-            $0.name == "model.norm.weight" ||
-            ($0.name.hasSuffix(".norm.weight") && !$0.name.contains("layers.") && !$0.name.contains("mixer"))
-        })
+        let finalHcNormWeight = roles.finalHcNormWeight
+        let finalHcDownWeight = roles.finalHcDownWeight
+        let finalHcUpWeight = roles.finalHcUpWeight
+        let normTensor = roles.normTensor
 
         let hasFinalHc = (finalHcNormWeight != nil && finalHcDownWeight != nil && finalHcUpWeight != nil)
         guard hasFinalHc || (normTensor != nil && shardBuffers[normTensor!.shardIndex] != nil) else {
@@ -1390,28 +2684,13 @@ public final class CompletionEngine: @unchecked Sendable {
         }
         let normShardBuffer = normTensor != nil ? shardBuffers[normTensor!.shardIndex] : nil
 
-        // Find LM Head Weight & Affine Scales/Biases
-        let lmHeadTensorCandidate = summary.tensors.first(where: {
-            ($0.name == "lm_head.weight" ||
-             $0.name == "language_model.lm_head.weight" ||
-             $0.name == "model.lm_head.weight" ||
-             $0.name == "lm_head") &&
-            !$0.name.contains("scale") && !$0.name.contains("scales") &&
-            !$0.name.contains("bias") && !$0.name.contains("biases")
-        }) ?? embedWeight
-
-        guard let lmHeadShardBuffer = shardBuffers[lmHeadTensorCandidate.shardIndex] else {
+        guard let lmHeadTensor = roles.lmHeadWeight,
+              let lmHeadShardBuffer = shardBuffers[lmHeadTensor.shardIndex] else {
             let err = "❌ LM Head weight not found."
             throw CompletionLaunchError.engineNotReady(err)
         }
-        let lmHeadTensor = lmHeadTensorCandidate
-
-        let lmHeadScale = summary.tensors.first(where: {
-            $0.name.contains("lm_head") && ($0.name.contains("scale") || $0.name.contains("scales"))
-        }) ?? (lmHeadTensor == embedWeight ? embedScale : nil)
-        let lmHeadBias = summary.tensors.first(where: {
-            $0.name.contains("lm_head") && ($0.name.contains("bias") || $0.name.contains("biases"))
-        }) ?? (lmHeadTensor == embedWeight ? embedBias : nil)
+        let lmHeadScale = roles.lmHeadScale
+        let lmHeadBias = roles.lmHeadBias
 
         // Compile Pipelines with correct kernel names
         guard let embedBF16Function = defaultLibrary.makeFunction(name: "lookup_embeddings_bf16"),
@@ -2137,7 +3416,7 @@ public final class CompletionEngine: @unchecked Sendable {
         let totalLoops: Int = max(1, modelConfig?.effectiveNumLoops ?? (isNanbeige ? 2 : 1))
         let eosTokenId: UInt32 = UInt32(modelConfig?.effectiveEosTokenId ?? (isNanbeige ? 166101 : 248044))
 
-        let cachedLayers = InferenceEngine.shared.buildCachedLayers(summary: summary, config: modelConfig)
+        let cachedLayers = layerDescriptors()
         let actualLayers = cachedLayers.count
         guard actualLayers > 0 else {
             let err = "❌ No layer tensors found in model."
@@ -11741,6 +13020,13 @@ if layer.attnGateProjTensor != nil,
                 matchedStopSequence: matchedStopSequence
             )))
         }
+#if DEBUG
+        // The far end of this branch's preparation window: the prompt is
+        // rendered, the caches are provisioned, the sampler has its generation
+        // and the task is about to be registered. See the `.preparing` call
+        // above and `preparationHookForTesting`.
+        Self.preparationHookForTesting?(.registering)
+#endif
         stateLock.lock()
         if currentGenerationId == myGenerationId && endedGenerationId != myGenerationId {
             currentGenerationTask = handleTask
@@ -11896,6 +13182,50 @@ if layer.attnGateProjTensor != nil,
         activeTurnCancelled = false
         stateLock.unlock()
     }
+
+    /// Tests only: the two ends of a launch's PREPARATION window, i.e. the
+    /// stretch where a turn occupies the engine with a claim and no task.
+    enum PreparationMomentForTesting: String, Sendable {
+        /// The slot claim is taken and the turn's branch has released
+        /// `stateLock`. The launch is committed to running and has no task.
+        case preparing
+        /// Everything the turn needs has been built; the task is about to be
+        /// registered.
+        case registering
+    }
+
+    /// Tests only: runs inside a launch's preparation window, at each end.
+    ///
+    /// That window is unobservable from anywhere else. `launchTurn` is
+    /// main-actor and synchronous, so no other work on this actor runs while a
+    /// turn prepares, and a caller on another task can read only that the slot
+    /// looks claimed, which a RUNNING turn also looks like. The two readings
+    /// differ in exactly the way `EngineTurnSlot.swift` exists to cover: a
+    /// model swap that waits on the registered task alone sees a free engine
+    /// mid-preparation and then replaces the shard buffers `configure` holds
+    /// while the launch is still capturing them. A hook at both ends is how a
+    /// test stands in that gap rather than arguing about it, and the case that
+    /// uses it (`Inkling2PreparationWindowTests`, `DeepSeekV41PreparationWindowTests`)
+    /// is the only place it is set.
+    ///
+    /// The hook must be called with `stateLock` RELEASED, which every production
+    /// call site is. A hook that ran inside the critical section would deadlock
+    /// the first time a test asked the engine a question, because `isActive` and
+    /// `reserveTurnSlot()` both take that same lock. Slice 105 found that by
+    /// moving a hook there on purpose, and the failure mode is a hang rather
+    /// than a red assertion, so the placement is not a matter of convenience.
+    static var preparationHookForTesting: (@MainActor (PreparationMomentForTesting) -> Void)?
+
+    /// Tests only: whether a turn's task is registered right now.
+    ///
+    /// `isActive` folds the slot claim, a registered task and a scoped tool mask
+    /// into one answer, which is what a prober wants and what hides the
+    /// difference between them. This exposes the task half alone.
+    var hasRegisteredTurnForTesting: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentGenerationTask != nil
+    }
 #endif
 
     /// Waits (bounded) for no turn to be active, for model switch/load safety.
@@ -11925,7 +13255,8 @@ if layer.attnGateProjTensor != nil,
         // that reserved and then threw on a path missing its `defer` would
         // wedge this loop forever — a leaked claim must degrade to a timeout,
         // not to a hang, for every later caller. Long enough to never cut a
-        // real turn short (a DeepSeek launch alone is ~17 s), short enough
+        // real turn short (a DeepSeek launch's preparation window alone is
+        // measured at 2.5-2.9 s, and a turn after it is minutes), short enough
         // that a wedge is reported rather than waited out.
         if !(await awaitIdle(boundedBy: Self.unboundedIdleWaitSeconds)) {
             DiagLog.warning(
@@ -12013,20 +13344,42 @@ if layer.attnGateProjTensor != nil,
     }
 
     /// Installs the loaded model snapshot; called from model load/switch.
+    ///
+    /// `shardFileOrigins` is where each mapped shard's buffer starts inside its
+    /// file: after segmentation a buffer's offsets are segment-relative, and a
+    /// reader that opens the file itself (an expert arena's `pread`) needs the
+    /// origin added back. Empty is correct for a model whose shards are whole
+    /// files.
     public func configure(
         summary: ModelSummary?,
         modelConfig: ModelConfig?,
         tokenizer: DynaMoeTokenizer?,
         shardBuffers: [UInt32: MTLBuffer],
-        activeLoadedModelPath: String?
+        activeLoadedModelPath: String?,
+        shardFileOrigins: [UInt32: UInt64] = [:]
     ) {
+        // The layer descriptors are a pure function of what is being configured and
+        // cost 89.6 ms to build, so they are built here, on the load path, rather
+        // than inside the first turn that needs them. Built before the lock: it is
+        // the same work either way, and holding `stateLock` for it would stall
+        // every other reader of the engine's state for that long.
+        let descriptors = summary.map {
+            InferenceEngine.shared.buildCachedLayers(summary: $0, config: modelConfig)
+        }
+        let roles = summary.map {
+            GenericRoleTensors.resolve(summary: $0, config: modelConfig)
+        }
         stateLock.lock()
         self.summary = summary
         self.modelConfig = modelConfig
         self.tokenizer = tokenizer
         self.shardBuffers = shardBuffers
+        self.shardFileOrigins = shardFileOrigins
         self.activeLoadedModelPath = activeLoadedModelPath
         self.cachedPromptDialect = nil
+        // A new checkpoint (or an unload) has different layers, or none.
+        self.cachedLayerDescriptors = descriptors
+        self.cachedGenericRoleTensors = roles
         // A model switch retires the DeepSeek runtime with the checkpoint it was
         // built for; its mapped shards and open tables must not outlive the load.
         // The encoded image spans go with it: their keys carry the old snapshot's
@@ -12034,6 +13387,13 @@ if layer.attnGateProjTensor != nil,
         // nothing while costing tens of megabytes.
         let retired = cachedDeepSeekRuntime
         cachedDeepSeekRuntime = nil
+        // The Inkling forward goes with them: its weights are the loaded shards,
+        // and its per-visit state belongs to the sequence it was building. The
+        // device half holds buffers over the same shards, so it goes too.
+        cachedInklingForward = nil
+        cachedInklingDevice = nil
+        cachedInklingVision = nil
+        cachedInklingImageSpans.removeAll()
         cachedImageSpans.removeAll()
         stateLock.unlock()
         // The prefill rate belongs to the checkpoint that measured it. A spawn
@@ -12041,6 +13401,53 @@ if layer.attnGateProjTensor != nil,
         // one (or over-price a smaller one) until the next prefill corrects it.
         PrefillThroughput.reset()
         retired?.runtime.shutdown()
+    }
+
+    /// The loaded checkpoint's layer descriptors, from the cache `configure` fills.
+    ///
+    /// Falls back to building them when the cache is empty, so a caller that
+    /// configured the engine in a way that skipped the eager build still gets an
+    /// answer rather than an empty layer list.
+    func layerDescriptors() -> [EngineCachedLayer] {
+        stateLock.lock()
+        let cached = cachedLayerDescriptors
+        // The FALLBACK reads the loaded model too, and it is not exempt: a model
+        // switch writes `summary`/`modelConfig`/the caches under one acquisition
+        // of this lock, so a fallback that read them outside it could build the
+        // layer list of the OUTGOING checkpoint from the INCOMING one's config.
+        let loadedSummary = summary
+        let loadedConfig = modelConfig
+        stateLock.unlock()
+        if let cached { return cached }
+        guard let loadedSummary else { return [] }
+        let built = InferenceEngine.shared.buildCachedLayers(
+            summary: loadedSummary, config: loadedConfig
+        )
+        stateLock.lock()
+        cachedLayerDescriptors = built
+        stateLock.unlock()
+        return built
+    }
+
+    /// The role tensors a generic turn binds, from the cache `configure` fills.
+    ///
+    /// Falls back to resolving them when the cache is empty, which is the same
+    /// contract `layerDescriptors()` keeps.
+    func genericRoleTensors() -> GenericRoleTensors? {
+        stateLock.lock()
+        let cached = cachedGenericRoleTensors
+        // Same rule as `layerDescriptors()`: the fallback's inputs are loaded
+        // state, so they come from under the lock as well.
+        let loadedSummary = summary
+        let loadedConfig = modelConfig
+        stateLock.unlock()
+        if let cached { return cached }
+        guard let loadedSummary else { return nil }
+        let built = GenericRoleTensors.resolve(summary: loadedSummary, config: loadedConfig)
+        stateLock.lock()
+        cachedGenericRoleTensors = built
+        stateLock.unlock()
+        return built
     }
 
     /// The prompt dialect for the loaded checkpoint, resolved once from its own
@@ -12061,5 +13468,323 @@ if layer.attnGateProjTensor != nil,
         cachedPromptDialect = resolved
         stateLock.unlock()
         return resolved
+    }
+}
+
+// MARK: - Inkling 2 expert arena
+
+extension CompletionEngine {
+    /// Installs the resident expert arena the Inkling 2 mixture reads, and
+    /// returns the phrase its load log carries (empty when nothing was set up).
+    ///
+    /// The reason this exists at all is a device limit, not a cache preference.
+    /// A mix of the mmap path binds the segments that the layer's fused bank and
+    /// its scales happen to live in, charged WHOLE: on a 16 GB M1 Pro the
+    /// published layer 0 binds its bank's segment (8.66 GiB) and its scales'
+    /// segment (8.57 GiB) in one dispatch -- 17.24 GB together -- and that binding
+    /// returns zeros for every row with no command-buffer error (the support
+    /// plan's Phase 6 slice 19). A slot is one expert's four packed ranges in one buffer
+    /// (4.27 MB), so a resident expert is three orders of magnitude cheaper to
+    /// bind and the projection out of it matches the host rule exactly.
+    ///
+    /// The capacity is the plan's own arithmetic rather than a constant: one slot
+    /// is `geometry.slotBytes`, and `affordableExpertSlots` has already taken the
+    /// KV cache and the dense weights out of the budget it divides. That budget
+    /// of BYTES is then split between the packed layouts in proportion to the
+    /// expert visits each one serves, so the arena that sees 44 of a position's
+    /// 48 visits gets most of it.
+    ///
+    /// One arena per LAYOUT, because one slot is a byte copy at fixed strides.
+    /// The published checkpoint's first twenty layers are NVFP4 and its last four
+    /// MXFP8, and installing only the NVFP4 geometry left those four layers (32
+    /// of a position's 384 expert visits) on the mmap -- which the guard now
+    /// refuses on this machine, so the arena has to cover both or the turn fails.
+    nonisolated static func installInklingExpertArenas(
+        executor: Inkling2MetalForward,
+        weights: Inkling2DeviceWeights,
+        summary: ModelSummary,
+        snapshotDir: URL,
+        config: Inkling2Config,
+        plan: Inkling2MemoryPlan,
+        device: MTLDevice
+    ) -> String {
+        // How many expert visits each layout serves, from the schedule rather
+        // than from a layer count: the loop core's layers run three times.
+        var visitsPerLayout: [Inkling2ExpertQuantLayout: Int] = [:]
+        var firstLayerPerLayout: [Inkling2ExpertQuantLayout: Int] = [:]
+        // The banks a layout can ever be asked for: a SET of physical layers,
+        // because a looped layer appears once per pass and one layer's banks
+        // are already all of them.
+        var layersPerLayout: [Inkling2ExpertQuantLayout: Set<Int>] = [:]
+        let schedule = (try? config.makeVisitPlan()) ?? []
+        if schedule.isEmpty {
+            for layer in 0..<config.numHiddenLayers {
+                let layout = Inkling2MemoryPlan.expertLayout(forLayer: layer, config: config)
+                visitsPerLayout[layout, default: 0] += 1
+                layersPerLayout[layout, default: []].insert(layer)
+                if firstLayerPerLayout[layout] == nil { firstLayerPerLayout[layout] = layer }
+            }
+        } else {
+            for visit in schedule {
+                let layout = Inkling2MemoryPlan.expertLayout(
+                    forLayer: visit.physicalLayer, config: config
+                )
+                visitsPerLayout[layout, default: 0] += 1
+                layersPerLayout[layout, default: []].insert(visit.physicalLayer)
+                if firstLayerPerLayout[layout] == nil {
+                    firstLayerPerLayout[layout] = visit.physicalLayer
+                }
+            }
+        }
+        guard let totalVisits = visitsPerLayout.values.reduce(nil, { ($0 ?? 0) + $1 }),
+              totalVisits > 0 else {
+            return ", no arena (the schedule names no expert visit)"
+        }
+
+        let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        let budgetBytes = UInt64(max(1, plan.affordableExpertSlots(physicalGB: physicalGB)))
+            * UInt64(max(1, plan.bytesPerExpertSlot))
+        let ceiling = min(UInt64(device.maxBufferLength), UInt64(device.recommendedMaxWorkingSetSize))
+        // The measurement seam: a positive slot count replaces the working-set
+        // cap without a rebuild, and is still held under the ceiling, which no
+        // allocation can cross. Zero -- the default -- ships the measured
+        // capacity.
+        let arenaSlotOverride = UserDefaults.standard.integer(
+            forKey: Inkling2ArenaCapacity.overrideDefaultsKey
+        )
+
+        var installed: [String] = []
+        var refusals: [String] = []
+        // Layouts in the checkpoint's own order, so the log line reads top down.
+        let layouts = firstLayerPerLayout.keys.sorted { lhs, rhs in
+            (firstLayerPerLayout[lhs] ?? 0) < (firstLayerPerLayout[rhs] ?? 0)
+        }
+        for layout in layouts {
+            let layer = firstLayerPerLayout[layout] ?? 0
+            let visits = visitsPerLayout[layout] ?? 0
+            do {
+                let gateUp = try weights.expertBank(.expertW13, layer: layer, expert: 0)
+                let down = try weights.expertBank(.expertW2, layer: layer, expert: 0)
+                // Every layer in this bucket has to agree with the one the slot is
+                // sized from, and nothing checked that: the bucket is chosen by
+                // `Inkling2MemoryPlan.expertLayout`'s positional rule, so a
+                // checkpoint that moved the NVFP4/MXFP8 split would price a slot
+                // from another layout's strides and every read through it would be
+                // off by the difference. A disagreement is a REFUSAL by name here,
+                // which costs the device arena and leaves the host graph, rather
+                // than a slot width that is merely wrong.
+                for other in (layersPerLayout[layout] ?? []).sorted() where other != layer {
+                    let otherUp = try weights.expertBank(.expertW13, layer: other, expert: 0)
+                    let otherDown = try weights.expertBank(.expertW2, layer: other, expert: 0)
+                    guard otherUp.rowStride == gateUp.rowStride,
+                          otherUp.scaleRowStride == gateUp.scaleRowStride,
+                          otherDown.rowStride == down.rowStride,
+                          otherDown.scaleRowStride == down.scaleRowStride else {
+                        throw Inkling2ArenaError.geometryDisagrees(
+                            layout: layout.rawValue, first: layer, other: other
+                        )
+                    }
+                }
+                guard let geometry = Inkling2ExpertSlotGeometry.make(
+                    gateUpRows: 2 * config.moeIntermediateSize,
+                    gateUpRowStride: gateUp.rowStride,
+                    gateUpScaleRowStride: gateUp.scaleRowStride,
+                    downRows: config.hiddenSize,
+                    downRowStride: down.rowStride,
+                    downScaleRowStride: down.scaleRowStride
+                ) else {
+                    refusals.append("\(layout.rawValue): no slot geometry")
+                    continue
+                }
+                guard let shard = weights.catalog.tensor(.expertW13, layer: layer)?.shardIndex,
+                      let namesake = summary.shards.first(where: { $0.index == shard }),
+                      let url = inklingArenaFile(named: namesake.filename, in: snapshotDir) else {
+                    refusals.append("\(layout.rawValue): no file to pread")
+                    continue
+                }
+                // Fail closed without the shard's FILE origin. A segmented
+                // tensor offset is segment-relative, and a load that did not pass
+                // `shardFileOrigins` would have this arena read the wrong bytes
+                // and report hits over them -- the exact failure the mmap path
+                // just stopped hiding.
+                guard weights.knowsFileOrigin(of: shard) else {
+                    refusals.append("\(layout.rawValue): shard \(shard)'s file origin is unknown")
+                    continue
+                }
+                // And the arena reads ONE file, while a fill carries FOUR
+                // file-absolute ranges (w13 weights and scales, w2 weights and
+                // scales). A repack that put any of the other three banks in a
+                // different shard -- or in a shard whose origin is unknown --
+                // would fill the slot from the wrong bytes and report a hit, so
+                // the whole bucket has to agree with the file this arena opened.
+                // Checked here rather than per fill because it is a property of
+                // the layout, and a refusal costs the arena (the host graph
+                // still runs) rather than a wrong number.
+                let bankRoles: [Inkling2TensorRole] = [
+                    .expertW13, .expertW13Scale, .expertW2, .expertW2Scale
+                ]
+                var offendingShard: String?
+                for other in (layersPerLayout[layout] ?? []).sorted() {
+                    for role in bankRoles {
+                        guard let ref = weights.catalog.tensor(role, layer: other),
+                              let index = ref.shardIndex,
+                              weights.knowsFileOrigin(of: index),
+                              let file = summary.shards.first(where: { $0.index == index }),
+                              file.filename == namesake.filename else {
+                            offendingShard = "\(role.rawValue) on layer \(other)"
+                            break
+                        }
+                    }
+                    if offendingShard != nil { break }
+                }
+                if let offendingShard {
+                    refusals.append(
+                        "\(layout.rawValue): \(offendingShard) is not in "
+                            + "\(namesake.filename) with a known file origin, and the arena "
+                            + "preads one file"
+                    )
+                    continue
+                }
+                // The whole layout's bank set when the plan can afford it, and
+                // one POSITION's working set otherwise.
+                //
+                // The working-set answer was measured on a 16 GB machine: its
+                // fraction of RAM (6.53 GB across both layouts) ran a position
+                // in 102-118 s with the mixture at 672-857 ms/visit, against
+                // 0.72-0.79 s and 10.8 ms/visit at 1.07 GB, because resident
+                // arena memory displaced the mmap's own pages. The whole-set
+                // answer needs the opposite trade to be safe, which is why the
+                // reserve is a working set: a machine that can hold every bank
+                // AND one more position's worth is not paying for the cache
+                // with its dense pages. `Inkling2ArenaCapacity` owns the rule,
+                // the reserve and the override seam; slice 41 measured both
+                // poles.
+                let workingSet = visits * config.numExpertsPerToken
+                let slots = max(1, geometry.slotBytes)
+                let planned = Int((budgetBytes * UInt64(visits) / UInt64(totalVisits)) / UInt64(slots))
+                let distinct = (layersPerLayout[layout]?.count ?? 0)
+                    * config.numRoutedExperts
+                let ceilingSlots = Int(ceiling / UInt64(slots))
+                // Below one visit's routing the arena can only alias two experts
+                // onto one slot, and the mixture then reads the later fill's
+                // bytes for both. Refused by name instead of installed at a
+                // floor: `slots` clamps so it cannot refuse on its own.
+                guard Inkling2ArenaCapacity.holdsOneVisit(
+                    ceilingSlots: ceilingSlots,
+                    minimum: config.numExpertsPerToken
+                ) else {
+                    refusals.append(
+                        "\(layout.rawValue): the device holds \(ceilingSlots) slot(s), fewer than "
+                            + "one visit's \(config.numExpertsPerToken) routed experts"
+                    )
+                    DiagLog.warning(
+                        "inkling2.arena",
+                        "no \(layout.rawValue) arena: \(ceilingSlots) slot(s) cannot hold one "
+                            + "visit's \(config.numExpertsPerToken) routed experts without "
+                            + "aliasing them"
+                    )
+                    continue
+                }
+                let capacity = Inkling2ArenaCapacity.slots(
+                    workingSet: workingSet,
+                    planned: planned,
+                    ceilingSlots: ceilingSlots,
+                    distinct: distinct,
+                    override: arenaSlotOverride,
+                    // One visit fills this many slots before it encodes, so a
+                    // smaller arena aliases two routed experts onto one slot.
+                    minimum: config.numExpertsPerToken
+                )
+                let reader = try Inkling2ArenaShardReader(url: url)
+                // A whole-set arena gets a FIXED pair-to-slot map (slice 48),
+                // which is what lets the mixture resolve an expert on the device
+                // and lets a visit commit once. Anything smaller keeps the
+                // recency rule, because two pairs sharing a slot would make a
+                // device-addressed read serve one expert's bytes as another's.
+                try executor.installExpertArena(
+                    capacity: capacity, geometry: geometry, reader: reader,
+                    // SORTED: the slot ordinal is the position in this list, so
+                    // an unordered set would put the same pair in a different
+                    // slot from one load to the next.
+                    canonicalLayers: capacity >= distinct
+                        ? (layersPerLayout[layout] ?? []).sorted()
+                        : []
+                )
+                // The allocation is the residents PLUS the scratch slots an
+                // admission bypass is read through -- one per expert of a
+                // visit's routing, since a fill carries the whole visit.
+                let scratch = config.numExpertsPerToken
+                let bytes = (capacity + scratch) * slots
+                installed.append(
+                    "\(capacity)×" + String(format: "%.2f MB", Double(slots) / 1_048_576)
+                        + " + \(scratch) scratch ("
+                        + String(format: "%.2f GB", Double(bytes) / 1_073_741_824) + ") "
+                        + layout.rawValue + " from layer \(layer)"
+                        + " (\(distinct) distinct bank(s), plan \(planned))"
+                        + (capacity >= distinct && distinct > 0 ? " [whole set]" : "")
+                        + (arenaSlotOverride > 0 ? " [override \(arenaSlotOverride)]" : "")
+                )
+                DiagLog.info(
+                    "inkling2.arena",
+                    "resident expert arena for \(layout.rawValue): \(capacity) slot(s) + "
+                        + "\(scratch) scratch of \(slots) bytes = \(bytes) bytes, "
+                        + "admission by frequency, filled by pread from "
+                        + "\(url.lastPathComponent), geometry from layer \(layer), "
+                        + "\(visits) of \(totalVisits) visits, \(distinct) distinct bank(s), "
+                        + "plan \(planned) slot(s)"
+                        + (arenaSlotOverride > 0
+                            ? ", override \(arenaSlotOverride) slot(s)"
+                            : "")
+                )
+            } catch {
+                refusals.append("\(layout.rawValue): \(error)")
+                DiagLog.warning(
+                    "inkling2.arena",
+                    "no \(layout.rawValue) arena, so those experts read the shard mmap: \(error)"
+                )
+            }
+        }
+        guard !installed.isEmpty else {
+            let why = refusals.isEmpty ? "nothing to install" : refusals.joined(separator: "; ")
+            return ", no arena (\(why))"
+        }
+        // A fixed-map arena is only DEVICE-ADDRESSABLE once every pair it packs
+        // is resident (slice 48): an unfilled slot would serve whoever holds it,
+        // which is a plausible number rather than a crash. Filling it here pays
+        // the bytes the first positions would have read anyway, off the walk's
+        // critical path, and it is what turns the mixture's fold on.
+        var preload = ""
+        do {
+            let filled = try executor.preloadExpertArenas()
+            if filled.pairs > 0 {
+                preload = String(
+                    format: ", preloaded %d pair(s) %.2f GB in %.2f s",
+                    filled.pairs, Double(filled.bytes) / 1_073_741_824,
+                    Double(filled.nanoseconds) / 1_000_000_000
+                )
+            }
+        } catch {
+            preload = ", preload refused (\(error))"
+            // The arenas exist but are not whole-set, so the mixture's fold stays
+            // off and every later turn runs the slower two-commit walk. The status
+            // string below carries it, but that string is only read by tests --
+            // say it where an operator sees it (Console.app) so a silent preload
+            // failure does not look like a model that is merely slow.
+            DiagLog.warning(
+                "inkling2.arena",
+                "the expert arena could not be preloaded, so every turn keeps the "
+                    + "two-commit walk: \(error)"
+            )
+        }
+        return ", arena " + installed.joined(separator: " + ") + preload
+            + (refusals.isEmpty ? "" : " (refused " + refusals.joined(separator: "; ") + ")")
+    }
+
+    /// The file a shard's name refers to. A segmented shard is `file#k`, so the
+    /// name before the separator is the file the arena's `pread` opens.
+    private static func inklingArenaFile(named shardName: String, in directory: URL) -> URL? {
+        let file = shardName.split(separator: "#", maxSplits: 1).first.map(String.init) ?? shardName
+        let url = directory.appendingPathComponent(file)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 }

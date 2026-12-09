@@ -36,6 +36,23 @@ enum QueuedTurnEvent: @unchecked Sendable {
     /// Carries the wire-shaped error so both protocol adapters render their
     /// native envelope (status/type included).
     case launchFailed(ServerAPIError)
+
+    /// Whether this event is one of the things a stream can END on. The three
+    /// SSE writers treat exactly these as terminal (`finishedCleanly`), so the
+    /// queue asks its own relay the same question when deciding whether a turn
+    /// that returned without one still owes its client a sentence.
+    var isTerminal: Bool {
+        switch self {
+        case .ping:
+            return false
+        case .launchFailed:
+            return true
+        case .engine(.failedTurn), .engine(.finished):
+            return true
+        case .engine:
+            return false
+        }
+    }
 }
 
 /// FIFO queue over the engine's single-flight generation slot. Each request
@@ -73,9 +90,10 @@ actor TurnExecutionQueue {
     }
 
     /// Chain element for successor turns: resolves only once every earlier
-    /// operation's work has drained. A timed-out operation contributes no
-    /// work, so its chain element resolves when its own predecessor drains.
-    private var tail: Task<Void, Never> = Task {}
+    /// operation's work has drained. It starts RESOLVED, so a request that finds
+    /// the queue empty reads its drain synchronously and claims the slot at once
+    /// instead of sleeping out a poll interval.
+    private var tail = SlotDrain(resolved: true)
     private var enqueuedOperations = 0
     private var completedOperations = 0
     /// Live server-owned operations, each with a cancel invoker. Server
@@ -88,6 +106,36 @@ actor TurnExecutionQueue {
     var pendingCount: Int {
         max(0, enqueuedOperations - completedOperations)
     }
+
+    /// What a request is told when its turn was cancelled before it ran.
+    ///
+    /// The queue cannot tell an operator's shutdown from a caller that went
+    /// away, and both mean the same thing to whoever is still reading: no token
+    /// was generated and nothing is broken. It is deliberately NOT a 500, which
+    /// is what an unmapped `CancellationError` used to produce, and it is the
+    /// same status a cancelled RUNNING turn answers, so one condition reads as
+    /// one thing whichever side of the slot it happened on.
+    nonisolated static let cancelledBeforeTheSlot =
+        "The request was cancelled before it reached the generation slot"
+
+    /// What a client is told when its turn was cancelled while it was RUNNING.
+    ///
+    /// One spelling on purpose: the non-streaming route answers it as a 409
+    /// (`ServerAPIError.cancelled`, `api_error` on Anthropic), both writers
+    /// render it inside a failed-turn frame once the engine reports the
+    /// cancellation, and the queue SYNTHESIZES it when the cancellation arrives
+    /// before the engine can report anything (see `streamTurn`). Two transports
+    /// answering the same condition must not answer two sentences.
+    nonisolated static let cancelledDuringTheTurn = "Generation cancelled"
+
+    /// What a stream is told when its turn returned without saying how it ended
+    /// and nothing cancelled it.
+    ///
+    /// No caller can cause this, so it names a defect in this file rather than a
+    /// condition to work around -- but it is still SAID, because a truncated
+    /// body is the one failure a client cannot tell from a hung server.
+    nonisolated static let streamEndedWithoutSayingHow =
+        "The turn ended without reporting how it finished"
 
     /// Cancels every live server-owned turn (queued or running). Called on
     /// server shutdown only.
@@ -150,23 +198,18 @@ actor TurnExecutionQueue {
     /// on. Returning `.opened` means the slot is genuinely free; callers run work
     /// only then, so the FIFO barrier for real work is untouched.
     nonisolated private static func waitForSlot(
-        _ previous: Task<Void, Never>,
+        _ previous: SlotDrain,
         deadline: Date?,
         slotProbe: @Sendable () async -> Bool,
         slotReserve: @Sendable () async -> TurnSlotClaim?
     ) async throws -> SlotWaitOutcome {
-        let drained = DrainFlag()
-        let watcher = Task.detached(priority: .utility) { [previous, drained] in
-            _ = await previous.value
-            drained.mark()
-        }
-        defer { watcher.cancel() }
-        // `Task.value` awaits ignore cancellation, so an unbounded wait polls the
-        // drained flag rather than awaiting the predecessor directly. With no
-        // deadline (the user asked to wait indefinitely) there is nothing to race,
-        // so await it properly and spend nothing.
+        // `Task.value` awaits ignore cancellation, so the bounded wait polls the
+        // drain rather than awaiting it. The poll is a HAND-OFF, not a cadence:
+        // the first read is synchronous and already true for a drained
+        // predecessor, so the idle case never sleeps — an interval here is the
+        // cost of a genuinely busy queue, not of arriving at an empty one.
         if let deadline {
-            while !drained.isDrained {
+            while !previous.isResolved {
                 try Task.checkCancellation()
                 if Date() >= deadline {
                     return .timedOutBehindTurns
@@ -174,7 +217,7 @@ actor TurnExecutionQueue {
                 try? await Task.sleep(nanoseconds: 20_000_000)
             }
         } else {
-            await previous.value
+            await previous.wait()
         }
         // Same deadline, same cadence: only reached while a generation is actually
         // running, so the idle case costs one MainActor hop. A probe that says free
@@ -217,18 +260,20 @@ actor TurnExecutionQueue {
         onSlotOpened: (@Sendable () -> Void)? = nil
     ) -> (AsyncStream<QueuedTurnEvent>, Task<Void, Never>) {
         let (stream, continuation) = AsyncStream.makeStream(of: QueuedTurnEvent.self, bufferingPolicy: .unbounded)
-        // Read and advance the chain with no suspension in between, exactly as
-        // `perform` does: the gate is built first and waits on `drained`, which the
-        // turn's own task resolves in its `defer`.
+        // Read and advance the chain with no suspension in between: this turn's
+        // own drain IS the new chain element, and it can only resolve after this
+        // turn got past `waitForSlot`, so the FIFO is preserved transitively
+        // without a gate task.
         let previous = tail
         enqueuedOperations += 1
         let deadline = queueWaitTimeout.map { Date().addingTimeInterval($0) }
         let drained = SlotDrain()
-        let gate = Task<Void, Never> { [previous, drained] in
-            await previous.value
-            await drained.wait()
-        }
-        tail = gate
+        // The link is what makes the chain TRANSITIVE: a drain releases only
+        // once the turns ahead of it have, so a turn that gives up early (a
+        // timeout, a cancellation before the slot) cannot let the turns behind
+        // it overtake the ones in front.
+        previous.adopt(successor: drained)
+        tail = drained
 
         let cancelBox = ServerTurnCancelBox()
         let hookID = registerCancelBox(cancelBox)
@@ -256,7 +301,7 @@ actor TurnExecutionQueue {
                 self.completedOperations += 1
                 self.deregisterCancelBox(hookID)
                 heartbeat.cancel()
-                drained.resolve()
+                drained.finishOwnWork()
             }
             let claim: TurnSlotClaim
             do {
@@ -277,17 +322,53 @@ actor TurnExecutionQueue {
                     return
                 }
             } catch {
-                // waitForSlot throws only on cancellation.
+                // `waitForSlot` throws only on cancellation. The stream route has
+                // already committed to `200 text/event-stream`, so the refusal can
+                // only travel as an error frame -- the same shape both timeout
+                // paths above use -- rather than as the silent truncation this
+                // used to be, which the writer recorded as a client disconnect
+                // that never happened.
+                continuation.yield(.launchFailed(
+                    ServerAPIError.cancelled(Self.cancelledBeforeTheSlot)
+                ))
                 continuation.finish()
                 return
             }
             heldClaim = claim
             guard !Task.isCancelled else {
+                // Same condition, one step later: the claim is in hand, and the
+                // `defer` gives it back, but the work was cancelled before it
+                // could start.
+                continuation.yield(.launchFailed(
+                    ServerAPIError.cancelled(Self.cancelledBeforeTheSlot)
+                ))
                 continuation.finish()
                 return
             }
             onSlotOpened?()
-            await work(claim) { continuation.yield($0) }
+            // The writer's `for await` over this relay ends the moment the task
+            // below is cancelled, because cancelling the consumer terminates the
+            // engine stream it is iterating. A turn cancelled while it RUNS
+            // therefore reaches here without ever having said how it ended, and
+            // the relay simply finished: the writer truncated a 200 whose body
+            // had already carried tokens, with no error frame, no `[DONE]`, and
+            // a row recording `.clientDisconnected` -- a disconnect that never
+            // happened. Nothing above this layer can tell "the turn is over"
+            // from "the client stopped reading", so the queue speaks for the
+            // turn here. `stop()` cancels live work BEFORE it drains the server,
+            // so the writer is still connected and can still be told.
+            let spoke = TerminalEventBox()
+            await work(claim) { event in
+                spoke.note(event)
+                continuation.yield(event)
+            }
+            if !spoke.didSpeak {
+                continuation.yield(.launchFailed(
+                    Task.isCancelled
+                        ? ServerAPIError.cancelled(Self.cancelledDuringTheTurn)
+                        : ServerAPIError.internalError(Self.streamEndedWithoutSayingHow)
+                ))
+            }
             continuation.finish()
         }
         cancelBox.set { task.cancel() }
@@ -320,18 +401,19 @@ actor TurnExecutionQueue {
         // only value construction and a nonisolated lock box sit between them. That
         // atomicity is the queue: a successor that read a half-advanced `tail` would
         // chain off the turn BEFORE this one and run alongside it, which the engine
-        // then refuses as a second active turn. Building the gate before the work
-        // task is what makes it possible — the gate waits on `drained`, which the
-        // task resolves in its own `defer`.
+        // then refuses as a second active turn. This turn's own drain is the new
+        // chain element and resolves in its `defer`, after its work, which it can
+        // only reach once its own predecessor drained, so the ordering is transitive.
         let previous = tail
         enqueuedOperations += 1
         let deadline = queueWaitTimeout.map { Date().addingTimeInterval($0) }
         let drained = SlotDrain()
-        let gate = Task<Void, Never> { [previous, drained] in
-            await previous.value
-            await drained.wait()
-        }
-        tail = gate
+        // The link is what makes the chain TRANSITIVE: a drain releases only
+        // once the turns ahead of it have, so a turn that gives up early (a
+        // timeout, a cancellation before the slot) cannot let the turns behind
+        // it overtake the ones in front.
+        previous.adopt(successor: drained)
+        tail = drained
 
         let cancelBox = ServerTurnCancelBox()
         let hookID = registerCancelBox(cancelBox)
@@ -344,7 +426,7 @@ actor TurnExecutionQueue {
                 heldClaim?.release()
                 self.completedOperations += 1
                 self.deregisterCancelBox(hookID)
-                drained.resolve()
+                drained.finishOwnWork()
             }
             let outcome = try await Self.waitForSlot(
                 previous, deadline: deadline, slotProbe: slotProbe, slotReserve: slotReserve
@@ -374,41 +456,80 @@ actor TurnExecutionQueue {
     }
 }
 
-/// Lock-guarded one-shot flag so a queue slot wait can poll its
-/// predecessor's drain without a data race.
+/// One-shot completion signal for a queued turn, and the queue's chain element.
 ///
-/// `nonisolated` because every one of these boxes is touched from the queue
-/// actor and from a nonisolated static wait: the target builds with
-/// `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`, so leaving them unannotated
-/// makes them main-actor types called across an isolation boundary from the
-/// queue's critical path.
-private nonisolated final class DrainFlag: @unchecked Sendable {
+/// The FIFO gate has to exist BEFORE the turn's task does — that is what lets the
+/// queue read and advance its chain without a suspension in between. This box IS
+/// that chain element: a turn resolves its own on the way out, and its successor
+/// polls `isResolved` instead of awaiting a `Task`, because `Task.value` ignores
+/// cancellation and a drained predecessor has to be readable SYNCHRONOUSLY.
+///
+/// That synchronous read is the whole point of it being a box rather than a
+/// `Task`: with a `Task` the successor needed a detached watcher to publish the
+/// drain, so a request arriving at an IDLE queue still waited one poll interval
+/// for a watcher to be scheduled — measured at 33.5-34.2 ms on every request
+/// (`Inkling2QueueWaitTests.testAnIdleQueueBarelyDelaysARequest`), i.e. 7.5% of a
+/// prefix-resumed turn's 443 ms. Resolving twice is free, and a resolve that
+/// lands before the wait still releases it.
+private nonisolated final class SlotDrain: @unchecked Sendable {
     private let lock = NSLock()
-    private var drained = false
+    private var resolved: Bool
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    /// The chain element chained AFTER this one, so a release travels in order.
+    private var successor: SlotDrain?
+    /// How many turns AHEAD of this one have not released yet. A drain resolves
+    /// only when its own work is finished AND this reaches zero, which is what
+    /// makes the chain transitive: a turn that gives up early (a queue timeout,
+    /// a cancellation before the slot) must not release the turns behind it past
+    /// the turns in front of it, or a later, shorter-budgeted request could claim
+    /// the slot ahead of one it queued behind.
+    private var predecessorsPending = 0
+    /// Whether this turn's own work has finished.
+    private var ownWorkFinished = false
 
-    func mark() {
+    /// A chain element starts unresolved; the queue's SEED starts resolved, so a
+    /// request that finds nothing ahead of it polls zero times instead of
+    /// sleeping once.
+    init(resolved: Bool = false) {
+        self.resolved = resolved
+    }
+
+    /// Links `next` behind this element. The queue calls it for every enqueue in
+    /// the same synchronous stretch that advances `tail`, so a turn cannot be
+    /// chained twice or missed.
+    func adopt(successor next: SlotDrain) {
+        next.notePredecessorAdded()
         lock.lock()
-        drained = true
+        successor = next
+        let alreadyReleased = resolved
+        lock.unlock()
+        // This element may have released BEFORE the link existed, in which case
+        // no `resolve()` is left to propagate it.
+        if alreadyReleased { next.notePredecessorResolved() }
+    }
+
+    /// This turn's own work is done. It still waits for the turns ahead of it.
+    func finishOwnWork() {
+        lock.lock()
+        ownWorkFinished = true
+        let canRelease = predecessorsPending == 0
+        lock.unlock()
+        if canRelease { resolve() }
+    }
+
+    private func notePredecessorAdded() {
+        lock.lock()
+        predecessorsPending += 1
         lock.unlock()
     }
 
-    var isDrained: Bool {
+    private func notePredecessorResolved() {
         lock.lock()
-        defer { lock.unlock() }
-        return drained
+        predecessorsPending = max(0, predecessorsPending - 1)
+        let canRelease = ownWorkFinished && predecessorsPending == 0
+        lock.unlock()
+        if canRelease { resolve() }
     }
-}
-
-/// One-shot completion signal for a queued turn.
-///
-/// The FIFO gate has to exist BEFORE the turn's task does — that is what lets the
-/// queue read and advance its chain without a suspension in between — so the gate
-/// waits on this instead of on `Task.value`. Resolving twice is free, and a
-/// resolve that lands before the wait still releases it.
-private nonisolated final class SlotDrain: @unchecked Sendable {
-    private let lock = NSLock()
-    private var resolved = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     func resolve() {
         lock.lock()
@@ -419,8 +540,18 @@ private nonisolated final class SlotDrain: @unchecked Sendable {
         resolved = true
         let pending = waiters
         waiters = []
+        let next = successor
         lock.unlock()
         for waiter in pending { waiter.resume() }
+        next?.notePredecessorResolved()
+    }
+
+    /// Whether the chain element ahead has drained. Read without hopping, which
+    /// is what keeps the idle case at zero queue wait.
+    var isResolved: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolved
     }
 
     func wait() async {
@@ -441,7 +572,7 @@ private nonisolated final class SlotDrain: @unchecked Sendable {
 /// does not exist yet at enqueue time, so the real cancel closure is
 /// installed right after task creation; `invoke` before that is a no-op.
 ///
-/// `nonisolated` for the same reason as `DrainFlag`: the queue actor installs
+/// `nonisolated` for the same reason as `SlotDrain`: the queue actor installs
 /// and invokes it, and `cancelLiveWork()` must be able to run it from server
 /// shutdown without crossing an actor.
 private nonisolated final class ServerTurnCancelBox: @unchecked Sendable {
@@ -459,6 +590,33 @@ private nonisolated final class ServerTurnCancelBox: @unchecked Sendable {
         let target = cancel
         lock.unlock()
         target?()
+    }
+}
+
+/// Whether a queued turn ever told its client how it ended.
+///
+/// The relay is written from more than one task, since the turn's own work
+/// emits engine events and the queue-wait heartbeat emits pings, and it is READ
+/// from the queue's task after the work returns. The answer therefore crosses
+/// tasks and the lock is what makes that safe rather than merely plausible.
+/// `nonisolated` for the same reason as `SlotDrain`: it is constructed and read
+/// inside the queue's own detached task, which must not hop to the main actor
+/// for it.
+private nonisolated final class TerminalEventBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sawTerminal = false
+
+    func note(_ event: QueuedTurnEvent) {
+        guard event.isTerminal else { return }
+        lock.lock()
+        sawTerminal = true
+        lock.unlock()
+    }
+
+    var didSpeak: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sawTerminal
     }
 }
 
@@ -800,6 +958,9 @@ struct ServerAPIError: Error, HTTPResponseError, LocalizedError, Sendable {
         case requestTimeout = "request_timeout"
         case overloaded = "overloaded_error"
         case api = "api_error"
+        /// A turn the operator stopped. This server's own vocabulary on the
+        /// OpenAI envelope; Anthropic has no such type and gets `api_error`.
+        case cancelled = "cancelled"
     }
 
     let status: HTTPResponse.Status
@@ -872,6 +1033,24 @@ struct ServerAPIError: Error, HTTPResponseError, LocalizedError, Sendable {
         ServerAPIError(status: .serviceUnavailable, wireType: .overloaded, message: message, logSafeMessage: nil, code: nil)
     }
 
+    /// A turn the operator stopped (`ServerController.stop()`).
+    ///
+    /// 409 rather than 503, and a `cancelled` type rather than
+    /// `overloaded_error`: SDKs retry 5xx and `overloaded_error` automatically,
+    /// so answering a deliberate stop as congestion made a client re-send the
+    /// request the operator had just cancelled. 409 is outside every SDK's
+    /// retry set, and Anthropic -- which has no cancellation type -- gets its
+    /// nearest legal one, `api_error`.
+    static func cancelled(_ message: String) -> ServerAPIError {
+        ServerAPIError(
+            status: .conflict,
+            wireType: .cancelled,
+            message: message,
+            logSafeMessage: nil,
+            code: "cancelled"
+        )
+    }
+
     static func internalError(_ message: String) -> ServerAPIError {
         ServerAPIError(status: .internalServerError, wireType: .api, message: message, logSafeMessage: nil, code: nil)
     }
@@ -883,6 +1062,13 @@ struct ServerAPIError: Error, HTTPResponseError, LocalizedError, Sendable {
     /// than in the error.
     var openAIWireType: String {
         wireType == .notFound ? WireType.invalidRequest.rawValue : wireType.rawValue
+    }
+
+    /// The Anthropic spelling of this error's `type`. The protocol has no
+    /// cancellation type, so a cancelled turn answers `api_error` there and the
+    /// message carries the reason.
+    var anthropicWireType: String {
+        wireType == .cancelled ? WireType.api.rawValue : wireType.rawValue
     }
 
     /// The OpenAI spelling of this error's `code`, for the same reason.
@@ -897,7 +1083,7 @@ struct ServerAPIError: Error, HTTPResponseError, LocalizedError, Sendable {
         // Anthropic client's 404 in the OpenAI envelope.
         if ServerController.wireProtocol(for: request) == .anthropic {
             response = try context.responseEncoder.encode(
-                AnthropicErrorEvent(error: .init(type: wireType.rawValue, message: message)),
+                AnthropicErrorEvent(error: .init(type: anthropicWireType, message: message)),
                 from: request,
                 context: context
             )
@@ -1551,6 +1737,10 @@ final class ServerController: ObservableObject {
         var thinkingEffort: ThinkingEffort?
         var hasTools: Bool
         var toolDeclaration: String?
+        /// The same client tools in the shape a template-declared family
+        /// renders (Inkling 2's `tool_declare` message). Empty for every other
+        /// family, whose declaration travels in the system prompt instead.
+        var inklingTools: [Inkling2ToolDeclaration] = []
         var maskSchemas: [GrammarToolSchema]
         var sessionId: UUID
         /// Images attached to specific turns, keyed by that turn's index in
@@ -1590,13 +1780,16 @@ final class ServerController: ObservableObject {
         var images: [TurnImage]
     }
 
-    /// Writes one marker per attachment into its turn and decodes the pixels.
+    /// Writes each attachment into its turn and decodes the pixels.
     ///
     /// This is the server's whole image gate. A checkpoint with no tower is refused
     /// here, by name, rather than downstream where the engine would refuse an
     /// expanded prompt whose placeholders have no rows; a URL is refused rather
-    /// than fetched; and the marker is the checkpoint's own image token, so the
+    /// than fetched; and what lands in the turn is the family's own form, so the
     /// prompt the renderer produces is the same one the in-app composer produces.
+    /// DeepSeek V4.1 takes a one-token marker at the head of the turn; Inkling 2
+    /// takes a typed content block whose grid is the cell count its placeholder
+    /// expands to.
     nonisolated private static func resolveTurnImages(
         _ inputs: TurnPlanInputs,
         info: CompletionEngine.LoadedModelInfo
@@ -1604,14 +1797,134 @@ final class ServerController: ObservableObject {
         guard inputs.images.values.contains(where: { !$0.isEmpty }) else {
             return ResolvedTurnImages(turns: inputs.conversation, images: [])
         }
-        guard info.supportsVision,
-              let marker = ServerImageParts.visionMarker(
-                  modelPath: info.path,
-                  config: CompletionEngine.shared.promptModelConfig
-              ) else {
+        guard info.supportsVision else { throw noVisionTower(info) }
+        if CompletionEngine.shared.promptModelConfig?.isInkling2Model == true {
+            return try attachImageGrids(turns: inputs.conversation, images: inputs.images)
+        }
+        guard let marker = ServerImageParts.visionMarker(
+            modelPath: info.path,
+            config: CompletionEngine.shared.promptModelConfig
+        ) else {
             throw noVisionTower(info)
         }
         return try attachImageMarkers(turns: inputs.conversation, images: inputs.images, marker: marker)
+    }
+
+    /// The bytes an image part carries, or the refusal that names why it has none.
+    nonisolated static func imagePartBytes(_ part: ServerImagePart) throws -> Data {
+        guard let data = part.bytes else {
+            switch part.payload {
+            case let .remoteURL(url):
+                throw ServerAPIError.unsupportedContent(
+                    "This server will not fetch an image from a URL (\(url)). Send the picture "
+                        + "inline as base64 (a `data:image/png;base64,...` URL), which is what the "
+                        + "OpenAI and Anthropic SDKs send."
+                )
+            case let .malformed(reason):
+                throw ServerAPIError.unsupportedContent("An attached image could not be read: \(reason).")
+            case .inline:
+                throw ServerAPIError.unsupportedContent("An attached image carried no bytes.")
+            }
+        }
+        return data
+    }
+
+    /// What Inkling 2's prompt will really occupy once its pictures expand.
+    ///
+    /// The rendered prompt carries ONE placeholder per picture and each expands
+    /// to one marker per 40-pixel cell, so the number the budget is checked
+    /// against and the number the client is told are the expanded size. This is
+    /// the same arithmetic the engine prices with, over the same grids, so the
+    /// usage a turn reports is the prompt it ran.
+    nonisolated static func inklingPromptTokenCount(
+        tokenIds: [UInt32],
+        grids: [Inkling2ImageGrid],
+        imageTokenID: Int
+    ) throws -> Int {
+        let marker = UInt32(clamping: imageTokenID)
+        let placeholders = tokenIds.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
+        guard placeholders == grids.count else {
+            throw ServerAPIError.badRequest(
+                "The attached image could not be placed in the prompt: "
+                    + Inkling2ImagePromptError.placeholderCountMismatch(
+                        placeholders: placeholders, images: grids.count
+                    ).description
+            )
+        }
+        return tokenIds.count - placeholders + grids.reduce(0) { $0 + $1.languagePositions }
+    }
+
+    /// Inkling 2's half of the gate: each picture becomes a typed content block.
+    ///
+    /// The turn's text keeps the `U+FFFC` sentinels its decoder wrote, because
+    /// they are what tells the renderer where each block goes; the renderer
+    /// consumes them and refuses a turn whose sentinel and picture counts
+    /// disagree, which is why nothing is spliced into the text here.
+    nonisolated static func attachImageGrids(
+        turns: [ChatPromptFormatter.ConversationTurn],
+        images: [Int: [ServerImagePart]]
+    ) throws -> ResolvedTurnImages {
+        var turns = turns
+        var decoded: [TurnImage] = []
+        for index in images.keys.sorted() {
+            let parts = images[index] ?? []
+            guard !parts.isEmpty else { continue }
+            guard index >= 0, index < turns.count else {
+                throw ServerAPIError.badRequest(
+                    "An image was attached to conversation turn \(index), which does not exist."
+                )
+            }
+            var grids: [Inkling2ImageGrid] = []
+            for part in parts {
+                let data = try imagePartBytes(part)
+                let pixels: Inkling2ImagePixels.RGB
+                let cells: Inkling2ImagePixels.Cells
+                do {
+                    pixels = try Inkling2ImagePixels.decode(data)
+                    cells = try Inkling2ImagePixels.cells(pixels)
+                } catch {
+                    throw ServerAPIError.unsupportedContent(
+                        "An attached image could not be decoded: \(error.localizedDescription)"
+                    )
+                }
+                grids.append(cells.grid)
+                decoded.append(
+                    TurnImage(
+                        rgb: pixels.rgb,
+                        width: pixels.width,
+                        height: pixels.height,
+                        sha256: ServerImageParts.digest([part])
+                    )
+                )
+            }
+            turns[index].imageGrids = grids
+        }
+        // Per TURN, not just over the whole prompt. The renderer writes nothing
+        // for a turn whose sentinel and picture counts disagree, and the union
+        // check downstream counts the WHOLE prompt -- so a turn with two
+        // sentinels and no picture plus a neighbour with no sentinel and two
+        // pictures balances, drops the first turn's text and moves its rows onto
+        // the second. A turn with pictures and no sentinel is legal (they go in
+        // front), which is the only mismatch allowed.
+        //
+        // A turn with NO pictures is not checked at all: the renderer treats a
+        // lone sentinel there as data (file text, a page, a tool result) and
+        // strips it, so refusing it would refuse a request the renderer serves
+        // -- and would make it depend on whether some OTHER turn carried a
+        // picture.
+        for (index, turn) in turns.enumerated() {
+            let sentinels = turn.text
+                .components(separatedBy: ServerImageParts.imagePlaceholder).count - 1
+            guard turn.imageGrids.isEmpty
+                || sentinels == 0
+                || sentinels == turn.imageGrids.count else {
+                throw ServerAPIError.badRequest(
+                    "Turn \(index) carries \(turn.imageGrids.count) picture(s) but its text "
+                        + "has \(sentinels) image placeholder(s); they have to agree."
+                )
+            }
+        }
+        return ResolvedTurnImages(turns: turns, images: decoded)
     }
 
     /// The placement half of the gate, split out so it can be tested without a
@@ -1628,24 +1941,13 @@ final class ServerController: ObservableObject {
             let parts = images[index] ?? []
             guard !parts.isEmpty else { continue }
             guard index >= 0, index < turns.count else {
-                throw ServerAPIError.badRequest("An image was attached to a conversation turn that does not exist.")
+                throw ServerAPIError.badRequest(
+                    "An image was attached to conversation turn \(index), which does not exist."
+                )
             }
             var markerTexts: [String] = []
             for part in parts {
-                guard let data = part.bytes else {
-                    switch part.payload {
-                    case let .remoteURL(url):
-                        throw ServerAPIError.unsupportedContent(
-                            "This server will not fetch an image from a URL (\(url)). Send the picture "
-                                + "inline as base64 (a `data:image/png;base64,...` URL), which is what the "
-                                + "OpenAI and Anthropic SDKs send."
-                        )
-                    case let .malformed(reason):
-                        throw ServerAPIError.unsupportedContent("An attached image could not be read: \(reason).")
-                    case .inline:
-                        throw ServerAPIError.unsupportedContent("An attached image carried no bytes.")
-                    }
-                }
+                let data = try imagePartBytes(part)
                 let pixels: DeepSeekV41ImagePixels
                 do {
                     pixels = try DeepSeekV41ImagePixels.decode(data)
@@ -1744,9 +2046,16 @@ final class ServerController: ObservableObject {
             currentDate: renderedAsOfDate
         ).trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if inputs.hasTools, let declaration = inputs.toolDeclaration {
+        // A template-declared family (Inkling 2) carries its tools as the
+        // checkpoint's own declaration message, rendered by the template, so
+        // the generic tagged-form paragraph is withheld there: it teaches a call
+        // shape this model was not post-trained to emit. Every other family
+        // keeps it in the system prompt, where it has always lived.
+        let declaresToolsInTemplate = engine.promptModelConfig?.isInkling2Model == true
+        if inputs.hasTools, !declaresToolsInTemplate, let declaration = inputs.toolDeclaration {
             cleanSystem = cleanSystem.isEmpty ? declaration : cleanSystem + "\n\n" + declaration
         }
+        let inklingTools = declaresToolsInTemplate ? inputs.inklingTools : []
 
         let thinkingEnabled = info.supportsThinking && inputs.thinkingRequested
         let thinkingEffort = Self.resolvedThinkingEffort(
@@ -1757,13 +2066,17 @@ final class ServerController: ObservableObject {
         // The digest must cover the system text the model actually sees: changing
         // the level between turns has to invalidate a recorded raw turn, just as
         // changing the system does. Both graded-effort families render the level
-        // into the System block, so `renderedSystemBody` is the authority here.
-        let memorySystem = ChatPromptFormatter.renderedSystemBody(
+        // into the System block, so `renderedSystemBody` is the authority here --
+        // and for a template-declared family it also carries the tool
+        // declarations and the effort line, which the template renders as
+        // messages of their own rather than inside `cleanSystem`.
+        let memorySystem = try ChatPromptFormatter.renderedSystemBody(
             cleanSystem: cleanSystem,
             thinkingEnabled: thinkingEnabled,
             thinkingEffort: thinkingEffort,
             modelConfig: engine.promptModelConfig,
-            promptDialect: engine.promptDialect
+            promptDialect: engine.promptDialect,
+            inklingTools: inklingTools
         )
         // What a follow-up request has to reproduce before its own raw turn can
         // be trusted: the leading history as the client sent it, plus the system
@@ -1798,7 +2111,14 @@ final class ServerController: ObservableObject {
         // extension of the previous turn's prompt+generation and the pinned
         // KV prefix stays reusable across turns.
         let formattedPrompt: String
-        if conversation.count == 1, conversation[0].role == .user {
+        // A single plain user turn renders exactly as before (native template
+        // with zero wrapper noise), but only when it is PLAIN: the single-turn
+        // path takes a string, so a turn carrying Inkling 2's typed content
+        // blocks -- or a leftover picture sentinel -- has to go through the
+        // conversation renderer, which is the only one that places them.
+        if conversation.count == 1, conversation[0].role == .user,
+           conversation[0].imageGrids.isEmpty,
+           !conversation[0].text.contains(ServerImageParts.imagePlaceholder) {
             formattedPrompt = ChatPromptFormatter.formatPrompt(
                 prompt: conversation[0].text,
                 cleanSystem: cleanSystem,
@@ -1806,7 +2126,8 @@ final class ServerController: ObservableObject {
                 modelSupportsThinking: info.supportsThinking,
                 modelConfig: engine.promptModelConfig,
                 thinkingEffort: thinkingEffort,
-                promptDialect: engine.promptDialect
+                promptDialect: engine.promptDialect,
+                inklingTools: inklingTools
             )
         } else {
             formattedPrompt = ChatPromptFormatter.formatConversation(
@@ -1816,7 +2137,8 @@ final class ServerController: ObservableObject {
                 modelSupportsThinking: info.supportsThinking,
                 modelConfig: engine.promptModelConfig,
                 thinkingEffort: thinkingEffort,
-                promptDialect: engine.promptDialect
+                promptDialect: engine.promptDialect,
+                inklingTools: inklingTools
             )
         }
 
@@ -1842,28 +2164,50 @@ final class ServerController: ObservableObject {
         // marker is a 400 here instead of an engine error later.
         var promptTokenCount = promptTokenIds.count
         if !vision.images.isEmpty {
-            guard let spec = ModelConfig.visionSpec(modelPath: info.path) else {
-                throw noVisionTower(info)
-            }
-            do {
-                promptTokenCount = try DeepSeekV41TurnImages.price(
+            if engine.promptModelConfig?.isInkling2Model == true {
+                // One placeholder per picture expands to one marker per 40-pixel
+                // cell, and the grids on the turns are in the order the renderer
+                // wrote them.
+                let path = info.path.map { URL(fileURLWithPath: $0).appendingPathComponent("config.json") }
+                guard let path, let config = try? Inkling2Config.decode(contentsOf: path) else {
+                    throw noVisionTower(info)
+                }
+                promptTokenCount = try Self.inklingPromptTokenCount(
                     tokenIds: promptTokenIds,
-                    images: vision.images.map {
-                        DeepSeekV41ImageInput(
-                            rgb: $0.rgb, width: $0.width, height: $0.height, sha256: $0.sha256
-                        )
-                    },
-                    spec: spec
-                ).promptTokens
-            } catch {
-                throw ServerAPIError.badRequest(
-                    "The attached image could not be placed in the prompt: \(error.localizedDescription)"
+                    grids: vision.turns.flatMap(\.imageGrids),
+                    imageTokenID: config.imageTokenID
                 )
+            } else {
+                guard let spec = ModelConfig.visionSpec(modelPath: info.path) else {
+                    throw noVisionTower(info)
+                }
+                do {
+                    promptTokenCount = try DeepSeekV41TurnImages.price(
+                        tokenIds: promptTokenIds,
+                        images: vision.images.map {
+                            DeepSeekV41ImageInput(
+                                rgb: $0.rgb, width: $0.width, height: $0.height, sha256: $0.sha256
+                            )
+                        },
+                        spec: spec
+                    ).promptTokens
+                } catch {
+                    throw ServerAPIError.badRequest(
+                        "The attached image could not be placed in the prompt: \(error.localizedDescription)"
+                    )
+                }
             }
         }
+        // The same condition the engine's KV-budget rejection reports, so it
+        // carries the same code: a client that has learned to read
+        // `context_length_exceeded` (OpenAI clients do) must not have to tell two
+        // ceilings apart by prose. The status and wire type are unchanged, so
+        // nothing that read this as a plain 400 breaks.
         let promptTokenCap = Self.resolvedMaxPromptTokens
         if promptTokenCount > promptTokenCap {
-            throw ServerAPIError.badRequest("Prompt is too long: \(promptTokenCount) tokens exceeds the server's \(promptTokenCap)-token limit (dynamoe_server_max_prompt_tokens).")
+            throw ServerAPIError.contextLengthExceeded(
+                "Prompt is too long: \(promptTokenCount) tokens exceeds the server's \(promptTokenCap)-token limit (dynamoe_server_max_prompt_tokens)."
+            )
         }
 
         let defaults = UserDefaults.standard
@@ -1969,7 +2313,12 @@ final class ServerController: ObservableObject {
         // Ignoring them answered a different request than the one sent, with a 200.
         try OpenAIAdapter.refuseUnsupportedResponseShape(apiRequest)
         let info = try requireLoadedModel()
-        let split = try OpenAIAdapter.splitMessages(apiRequest.messages)
+        // `namesToolResults` is the LOADED family's own fact: only a template that
+        // writes the tool's name into its tool message (Inkling 2) wants the id
+        // resolved, and every other family keeps the label it has always rendered.
+        let split = try OpenAIAdapter.splitMessages(
+            apiRequest.messages, namesToolResults: info.toolResultsNameTheTool
+        )
         let hasTools = !(apiRequest.tools ?? []).isEmpty && toolsEnabled
         let thinkingRequested = apiRequest.enableThinking ?? true
         let thinkingEffort = try OpenAIAdapter.thinkingEffort(
@@ -1999,6 +2348,7 @@ final class ServerController: ObservableObject {
             thinkingEffort: thinkingEffort,
             hasTools: hasTools,
             toolDeclaration: hasTools ? OpenAIAdapter.toolDeclarationText(apiRequest.tools ?? []) : nil,
+            inklingTools: hasTools ? (apiRequest.tools ?? []).map { Inkling2ToolDeclaration($0) } : [],
             maskSchemas: hasTools ? (apiRequest.tools ?? []).filter { ($0.type ?? "function") == "function" }.map {
                 GrammarToolSchema(name: $0.function.name, schemaJSON: $0.function.parametersData)
             } : [],
@@ -2076,7 +2426,9 @@ final class ServerController: ObservableObject {
         // answered a different request than the one sent, with a 200.
         try AnthropicAdapter.refuseUnsupportedRequestFields(apiRequest)
         let info = try requireLoadedModel()
-        let split = try AnthropicAdapter.splitMessages(apiRequest.messages)
+        let split = try AnthropicAdapter.splitMessages(
+            apiRequest.messages, namesToolResults: info.toolResultsNameTheTool
+        )
         let hasTools = !(apiRequest.tools ?? []).isEmpty && toolsEnabled
         let thinkingRequested = apiRequest.thinking?.type == "enabled"
         let thinkingEffort = try AnthropicAdapter.thinkingEffort(
@@ -2098,6 +2450,7 @@ final class ServerController: ObservableObject {
             thinkingEffort: thinkingEffort,
             hasTools: hasTools,
             toolDeclaration: hasTools ? AnthropicAdapter.toolDeclarationText(apiRequest.tools ?? []) : nil,
+            inklingTools: hasTools ? (apiRequest.tools ?? []).map { Inkling2ToolDeclaration($0) } : [],
             maskSchemas: hasTools ? (apiRequest.tools ?? []).map {
                 GrammarToolSchema(name: $0.name, schemaJSON: $0.inputSchemaData)
             } : [],
@@ -2170,7 +2523,39 @@ final class ServerController: ObservableObject {
     /// Runs a planned turn through the FIFO queue to completion. Shared by
     /// both adapters' non-streaming paths. The slot-open signal stamps the
     /// box's queue wait so it can be split from generation time.
-    nonisolated private static func runTurn(plan: TurnPlan, queue: TurnExecutionQueue, logBox: ServerRequestLogBox?) async throws -> TurnResult {
+    ///
+    /// A turn the queue cancels before it runs answers **409** (`cancelled` on
+    /// OpenAI, `api_error` on Anthropic), not a 500. The queue's own contract is
+    /// that a cancellation stays a `CancellationError` (`ServerQueueLogicTests`
+    /// pins that on both of its arms), so the sentence a CLIENT is told belongs
+    /// here, where the protocol is known: unmapped, the cancellation reached the
+    /// wire as a bodiless 500 on a request that never generated a token, which
+    /// tells a client this server is broken rather than that an operator stopped
+    /// it.
+    ///
+    /// The status was 503 with `overloaded_error` until slice 114. Both are
+    /// statuses every SDK RETRIES, so a stopped request was re-sent by clients
+    /// that never saw the answer, and the operator's stop became a loop. See
+    /// `ServerAPIError.cancelled` for the wire shape.
+    nonisolated private static func runTurn(
+        plan: TurnPlan,
+        queue: TurnExecutionQueue,
+        logBox: ServerRequestLogBox?
+    ) async throws -> TurnResult {
+        do {
+            return try await performTurn(plan: plan, queue: queue, logBox: logBox)
+        } catch is CancellationError {
+            throw ServerAPIError.cancelled(TurnExecutionQueue.cancelledBeforeTheSlot)
+        }
+    }
+
+    /// The queue body `runTurn` wraps. It is unchanged by the cancellation
+    /// mapping above, so a turn's OWN failures keep the answers they always had.
+    nonisolated private static func performTurn(
+        plan: TurnPlan,
+        queue: TurnExecutionQueue,
+        logBox: ServerRequestLogBox?
+    ) async throws -> TurnResult {
         try await queue.perform({ claim in
             try await withTurnToolMask(plan.maskSchemas) {
                 let launch: CompletionLaunch
@@ -2194,7 +2579,7 @@ final class ServerController: ObservableObject {
                             // The throw unwinds before any success-path stamping, so the
                             // tokens generated before the failure must reach the row here.
                             Self.recordFailedTurnTokenCount(logBox: logBox, failure: failure)
-                            if failure.cancelled { throw ServerAPIError.serviceUnavailable("Generation cancelled") }
+                            if failure.cancelled { throw ServerAPIError.cancelled(TurnExecutionQueue.cancelledDuringTheTurn) }
                             throw ServerAPIError.internalError(failure.message)
                         case .finished(let result):
                             Self.recordCompletedTurn(plan: plan, result: result)
@@ -2202,6 +2587,15 @@ final class ServerController: ObservableObject {
                         case .started, .priming, .prefillProgress, .frame:
                             continue
                         }
+                    }
+                    // A cancelled request stops its turn, and cancelling the task
+                    // terminates `launch.stream` before the engine can report
+                    // `.failedTurn(cancelled)`: the loop above simply ends. That is
+                    // a cancellation, not a broken stream, and it used to reach the
+                    // wire as a 500 naming a defect that did not happen -- on a turn
+                    // that had already generated tokens.
+                    if Task.isCancelled {
+                        throw ServerAPIError.cancelled(TurnExecutionQueue.cancelledDuringTheTurn)
                     }
                     throw ServerAPIError.internalError("Generation stream closed without a result")
                 } onCancel: {
@@ -2238,7 +2632,14 @@ final class ServerController: ObservableObject {
             created: Int(Date().timeIntervalSince1970),
             model: plan.modelName,
             choices: [.init(index: 0, message: message, finishReason: finishReason)],
-            usage: .init(promptTokens: plan.promptTokenCount, completionTokens: result.tokensGenerated)
+            usage: .init(
+                promptTokens: plan.promptTokenCount,
+                completionTokens: result.tokensGenerated,
+                // The turn's own count of rows it skipped. A local engine knows
+                // exactly; `prompt_tokens` stays the whole prompt either way,
+                // which is OpenAI's convention for this pair.
+                cachedTokens: result.prefixTokensReused
+            )
         )
     }
 
@@ -2265,7 +2666,11 @@ final class ServerController: ObservableObject {
             created: Int(Date().timeIntervalSince1970),
             model: plan.modelName,
             choices: [.init(text: text, index: 0, finishReason: finishReason)],
-            usage: .init(promptTokens: plan.promptTokenCount, completionTokens: result.tokensGenerated)
+            usage: .init(
+                promptTokens: plan.promptTokenCount,
+                completionTokens: result.tokensGenerated,
+                cachedTokens: result.prefixTokensReused
+            )
         )
     }
 
@@ -2311,6 +2716,16 @@ final class ServerController: ObservableObject {
             row.finishReason = finishReason
             row.toolCalls = toolRecords
             row.responseBody = responseBody
+            // The engine's own count of prompt rows it resumed instead of
+            // prefilling, recorded the way a cloud provider's cache split is: a
+            // subset of the prompt, and absent rather than zero when nothing was
+            // reused, so "no cache detail" never reads as "nothing cached".
+            // Clamped to the prompt for the reason `noteProviderUsage` clamps,
+            // because every reader subtracts this from `inputTokens`.
+            if result.prefixTokensReused > 0 {
+                let prompt = max(0, row.inputTokens ?? result.prefixTokensReused)
+                row.cachedInputTokens = min(max(0, result.prefixTokensReused), prompt)
+            }
         }
     }
 
@@ -2583,7 +2998,11 @@ final class ServerController: ObservableObject {
                     // The row records the log-safe rendering; the wire envelope
                     // below keeps echoing the client's values back to the client.
                     logErrorMessage = apiError.recordableMessage
-                    let envelope = OpenAIErrorEnvelope(error: .init(message: apiError.message, type: apiError.wireType.rawValue, code: apiError.code))
+                    let envelope = OpenAIErrorEnvelope(error: .init(
+                        message: apiError.message,
+                        type: apiError.openAIWireType,
+                        code: apiError.openAICode
+                    ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))
                     }
@@ -2629,9 +3048,9 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? "Generation cancelled" : failure.message
+                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: failure.cancelled ? "Generation cancelled" : failure.message,
+                        message: failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message,
                         type: failure.cancelled ? "cancelled" : "server_error",
                         code: nil
                     ))
@@ -2675,15 +3094,27 @@ final class ServerController: ObservableObject {
                     try await sse(chunkBuffer(.init(role: nil, content: nil, reasoningContent: nil, toolCalls: nil), finishReason: finishReason))
                     // Final usage chunk, when the client asked for it with
                     // `stream_options.include_usage`.
-                    let usageTail = OpenAIUsage(promptTokens: promptTokensBox.get(), completionTokens: result.tokensGenerated)
+                    let usageTail = OpenAIUsage(
+                        promptTokens: promptTokensBox.get(),
+                        completionTokens: result.tokensGenerated,
+                        cachedTokens: result.prefixTokensReused
+                    )
+                    var usagePayload: [String: Any] = [
+                        "prompt_tokens": usageTail.promptTokens,
+                        "completion_tokens": usageTail.completionTokens,
+                        "total_tokens": usageTail.totalTokens,
+                    ]
+                    // The same rule the non-streaming body applies: the nested
+                    // object is present only when the turn reused rows, so a
+                    // client's parser sees one shape per condition rather than
+                    // an empty object to interpret.
+                    if let cached = usageTail.cachedTokens, cached > 0 {
+                        usagePayload["prompt_tokens_details"] = ["cached_tokens": cached]
+                    }
                     if includeUsage, let data = try? JSONSerialization.data(withJSONObject: [
                         "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                         "choices": [],
-                        "usage": [
-                            "prompt_tokens": usageTail.promptTokens,
-                            "completion_tokens": usageTail.completionTokens,
-                            "total_tokens": usageTail.totalTokens,
-                        ],
+                        "usage": usagePayload,
                     ]) {
                         try await sse(ByteBuffer(data: data))
                     }
@@ -2694,7 +3125,11 @@ final class ServerController: ObservableObject {
                 if finishedCleanly { break }
             }
             if !finishedCleanly {
-                // Client disconnect or queue cancellation: abort the engine turn.
+                // Reached only when THIS writer's task was cancelled: the queue
+                // speaks for any turn that would otherwise end without a terminal
+                // event, so a queue cancellation arrives as one. Abort the engine
+                // turn and unwind, because a client that stopped reading has
+                // nothing left to be told.
                 task.cancel()
                 throw CancellationError()
             }
@@ -2873,8 +3308,8 @@ final class ServerController: ObservableObject {
                     logErrorMessage = apiError.recordableMessage
                     let envelope = OpenAIErrorEnvelope(error: .init(
                         message: apiError.message,
-                        type: apiError.wireType.rawValue,
-                        code: apiError.code
+                        type: apiError.openAIWireType,
+                        code: apiError.openAICode
                     ))
                     if let data = try? encoder.encode(envelope) {
                         try await sse(ByteBuffer(data: data))
@@ -2916,9 +3351,9 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? "Generation cancelled" : failure.message
+                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
                     let envelope = OpenAIErrorEnvelope(error: .init(
-                        message: failure.cancelled ? "Generation cancelled" : failure.message,
+                        message: failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message,
                         type: failure.cancelled ? "cancelled" : "server_error",
                         code: nil
                     ))
@@ -2954,17 +3389,23 @@ final class ServerController: ObservableObject {
                     // one of the two reasons a text completion can have.
                     try await sseChunk("", finishReason: OpenAIAdapter.finishReasonString(result.finishReason, hasToolCalls: false))
                     let completionTokens = result.tokensGenerated
+                    // The chat route's usage object always carries the sum, and
+                    // this one is built by hand because its chunk has an empty
+                    // `choices` -- so the cached detail follows the SAME rule as
+                    // there (present only when the turn reused rows) rather than
+                    // being the one writer that forgets it.
+                    var usagePayload: [String: Any] = [
+                        "prompt_tokens": promptTokensBox.get(),
+                        "completion_tokens": completionTokens,
+                        "total_tokens": promptTokensBox.get() + completionTokens,
+                    ]
+                    if result.prefixTokensReused > 0 {
+                        usagePayload["prompt_tokens_details"] = ["cached_tokens": result.prefixTokensReused]
+                    }
                     if includeUsage, let data = try? JSONSerialization.data(withJSONObject: [
                         "id": id, "object": "text_completion", "created": created, "model": model,
                         "choices": [],
-                        "usage": [
-                            "prompt_tokens": promptTokensBox.get(),
-                            "completion_tokens": completionTokens,
-                            // The chat route's usage object always carries the sum;
-                            // this one is built by hand because its chunk has an
-                            // empty `choices`, so the two must not disagree.
-                            "total_tokens": promptTokensBox.get() + completionTokens,
-                        ],
+                        "usage": usagePayload,
                     ]) {
                         try await sse(ByteBuffer(data: data))
                     }
@@ -2975,6 +3416,9 @@ final class ServerController: ObservableObject {
                 if finishedCleanly { break }
             }
             if !finishedCleanly {
+                // Same rule as the chat writer: only this writer's own
+                // cancellation reaches here, because the queue answers for a turn
+                // that ends without a terminal event.
                 task.cancel()
                 throw CancellationError()
             }
@@ -3209,7 +3653,7 @@ final class ServerController: ObservableObject {
                     logErrorMessage = apiError.recordableMessage
                     try await ensureStart()
                     try await closeOpenBlocks()
-                    try await errorEvent(apiError.message, type: apiError.wireType.rawValue)
+                    try await errorEvent(apiError.message, type: apiError.anthropicWireType)
                     finishedCleanly = true
                 case .engine(.started):
                     try await ensureStart()
@@ -3242,10 +3686,10 @@ final class ServerController: ObservableObject {
                 case .engine(.failedTurn(let failure)):
                     logTermination = .errorFrame
                     logFailure = failure
-                    logErrorMessage = failure.cancelled ? "Generation cancelled" : failure.message
+                    logErrorMessage = failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message
                     try await ensureStart()
                     try await closeOpenBlocks()
-                    try await errorEvent(failure.cancelled ? "Generation cancelled" : failure.message)
+                    try await errorEvent(failure.cancelled ? TurnExecutionQueue.cancelledDuringTheTurn : failure.message)
                     finishedCleanly = true
                 case .engine(.finished(let result)):
                     // Same ordering contract as the OpenAI writer: the row's
@@ -3291,7 +3735,11 @@ final class ServerController: ObservableObject {
                 if finishedCleanly { break }
             }
             if !finishedCleanly {
-                // Client disconnect or queue cancellation: abort the engine turn.
+                // Reached only when THIS writer's task was cancelled: the queue
+                // speaks for any turn that would otherwise end without a terminal
+                // event, so a queue cancellation arrives as one. Abort the engine
+                // turn and unwind, because a client that stopped reading has
+                // nothing left to be told.
                 task.cancel()
                 throw CancellationError()
             }

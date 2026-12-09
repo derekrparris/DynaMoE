@@ -91,7 +91,8 @@ final class DeepSeekV41FillThroughputTests: XCTestCase {
         let engine = try DynaMoeEngine(filePath: snapshot.path)
         let indexed = try engine.getSummary()
         let summary = try InferenceEngine.segmentShardsForMetal(
-            indexed, maxBufferLength: UInt64(device.maxBufferLength)
+            indexed, maxBufferLength: UInt64(device.maxBufferLength),
+            coalescesExpertBanks: false
         )
         var buffers: [UInt32: MTLBuffer] = [:]
         for shard in summary.shards {

@@ -980,6 +980,10 @@ final class DynaMoETests: XCTestCase {
         XCTAssertTrue(result.resultJSON.contains("hello world"))
 
         // 4. Continuation turn formatting
+        //
+        // Asserted against the payload the tool ITSELF emitted, not a hand-built
+        // copy of it. This is the only place the real shape is rendered into a
+        // turn, and it is what catches `shell_run` changing what it reports.
         let nextTurn = harness.formatToolResponseTurn(responses: [result.resultJSON])
         XCTAssertTrue(nextTurn.contains("<tool_response>"))
         XCTAssertTrue(nextTurn.contains("hello world"))
@@ -999,9 +1003,17 @@ final class DynaMoETests: XCTestCase {
         }
 
         // 1. Core set is loaded up front; heavier tools are not
+        //
+        // The membership asserted here is the POLICY's, not a hand-copied list.
+        // `grep_search` left the core set and this case went on asserting it was
+        // loaded, so it failed on a state the app had deliberately stopped having.
+        XCTAssertTrue(AgentHarness.coreLoadedToolNames.contains("shell_run"))
+        XCTAssertTrue(AgentHarness.coreLoadedToolNames.contains("tools_discover"))
+        XCTAssertFalse(AgentHarness.coreLoadedToolNames.contains("grep_search"),
+                       "grep_search is loaded on demand; nothing may assume it is core")
         XCTAssertNotNil(harness.loadedTools["shell_run"])
-        XCTAssertNotNil(harness.loadedTools["grep_search"])
         XCTAssertNotNil(harness.loadedTools["tools_discover"])
+        XCTAssertNil(harness.loadedTools["grep_search"])
         XCTAssertNil(harness.loadedTools["web_search"])
         XCTAssertFalse(harness.availableToolDefinitions.contains { $0.function.name == "web_search" })
         XCTAssertTrue(harness.allToolDefinitions.contains { $0.function.name == "web_search" })
@@ -1016,26 +1028,118 @@ final class DynaMoETests: XCTestCase {
         let loader = ToolLoadTool()
         let loadResult = try await loader.execute(arguments: ["name": "web_search"], workingDirectory: nil, maxOutputLength: 4000)
         let loadJSON = try JSONSerialization.jsonObject(with: Data(loadResult.resultJSON.utf8)) as? [String: Any]
-        XCTAssertEqual((loadJSON?["result"] as? [String: Any])?["registration"] as? Bool, true)
+        // `tools_load` answers a BATCH, so the flag lives on the entry, not at the
+        // top level of `result`. Asserting the top level made this case fail on a
+        // shape the tool has never emitted, which is also why the notice built from
+        // that shape never reached a turn (slice 101).
+        let loadedEntries = (loadJSON?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
+        let webSearchEntry = loadedEntries?.first { ($0["tool_name"] as? String) == "web_search" }
+        XCTAssertEqual(webSearchEntry?["registration"] as? Bool, true,
+                       "tools_load reports one entry per tool, each with its own registration flag")
+        XCTAssertEqual(webSearchEntry?["already_loaded"] as? Bool, false)
         XCTAssertNotNil(harness.loadedTools["web_search"])
         XCTAssertTrue(harness.availableToolDefinitions.contains { $0.function.name == "web_search" })
 
-        // 4. formatToolResponseTurn injects the registration notice for the next assistant turn
-        let turn = harness.formatToolResponseTurn(responses: [loadResult.resultJSON])
-        XCTAssertTrue(turn.contains("[TOOL_REGISTRATION]"))
-        XCTAssertTrue(turn.contains("web_search"))
+        // 3b. The turn the model reads announces the registration, built from THIS
+        // payload rather than a hand-built one. A crafted fixture can only ever
+        // prove the notice reads the shape the fixture invented; this reads what
+        // `tools_load` actually wrote.
+        let registrationTurn = harness.formatToolResponseTurn(responses: [loadResult.resultJSON])
+        XCTAssertTrue(registrationTurn.contains("[TOOL_REGISTRATION]"),
+                      "a successful tools_load must announce itself in the turn, not only in the payload")
+        XCTAssertTrue(registrationTurn.contains("web_search"))
 
-        // 5. Fundamental tools are protected from unload
+        // 4. Fundamental tools are protected from unload
         let unloader = ToolUnloadTool()
         let protectResult = try await unloader.execute(arguments: ["name": "shell_run"], workingDirectory: nil, maxOutputLength: 4000)
         XCTAssertTrue(protectResult.resultJSON.contains("\"error\""))
         XCTAssertNotNil(harness.loadedTools["shell_run"])
 
-        // 6. Unload removes the loaded tool again
+        // 5. Unload removes the loaded tool again
         let unloadResult = try await unloader.execute(arguments: ["name": "web_search"], workingDirectory: nil, maxOutputLength: 4000)
         let unloadJSON = try JSONSerialization.jsonObject(with: Data(unloadResult.resultJSON.utf8)) as? [String: Any]
         XCTAssertEqual((unloadJSON?["result"] as? [String: Any])?["de_registration"] as? Bool, true)
         XCTAssertNil(harness.loadedTools["web_search"])
+        XCTAssertTrue(
+            harness.formatToolResponseTurn(responses: [unloadResult.resultJSON])
+                .contains("[TOOL_DEREGISTRATION]"),
+            "an unload must say the tool may no longer be called, from the tool's own payload"
+        )
+    }
+
+    /// A `tools_load` / `tools_unload` result, and a plain tool result, rendered
+    /// into the next assistant turn.
+    ///
+    /// Synchronous because it owns the notice as one unit and reads top to bottom
+    /// without a harness or a temp directory, NOT because an `async` test cannot
+    /// report an assertion. Slice 101 recorded that an async case stops REPORTING
+    /// failures after the first call to a tool-response formatter, and slice 104
+    /// RETRACTED it: twenty-two probe cases raised twenty-six labelled failures
+    /// across three rounds (`formatToolResponseTurn`, `renderToolResultForModel`,
+    /// `await MainActor.run`, `Task.detached`, an unstructured `Task`,
+    /// `DispatchQueue.global()`, `async let`, and failures raised before, between
+    /// and after real tool executions) and every one was reported, including the
+    /// exact slice-101 sequence of fail, format, fail. The two async cases above
+    /// therefore assert their turns again, against the payloads the tools
+    /// THEMSELVES emitted; this case cannot supply that because it hand-builds its
+    /// payloads.
+    ///
+    /// `tools_load` and `tools_unload` answer in DIFFERENT shapes, so both are
+    /// pinned here: a batch of per-tool entries for the load, and a top-level
+    /// `de_registration` / `tool_name` pair for the unload.
+    func testToolLoadAndUnloadTurnsCarryTheirRegistrationNotices() {
+        let loadJSON = AgentHarness.toolSuccessJSON(tool: "tools_load", data: [
+            "tools": [[
+                "tool_name": "web_search",
+                "registration": true,
+                "already_loaded": false
+            ]],
+            "loaded_count": 1,
+            "message": "Tool 'web_search' loaded.",
+            "schemas": ["web_search": "{\"name\":\"web_search\"}"]
+        ])
+        let loadTurn = AgentHarness.shared.formatToolResponseTurn(responses: [loadJSON])
+        XCTAssertTrue(loadTurn.contains("[TOOL_REGISTRATION]"),
+                      "a successful tools_load must announce itself in the turn, not only in the payload")
+        XCTAssertTrue(loadTurn.contains("web_search"))
+        XCTAssertTrue(loadTurn.contains("{\"name\":\"web_search\"}"),
+                      "the notice carries the schema, which is the only channel a loaded tool's interface travels on")
+
+        // Repeating an already-loaded tool's schema is NOT a registration.
+        let alreadyJSON = AgentHarness.toolSuccessJSON(tool: "tools_load", data: [
+            "tools": [[
+                "tool_name": "web_search",
+                "registration": false,
+                "already_loaded": true
+            ]],
+            "loaded_count": 1,
+            "message": "Requested tool(s) were already loaded: 'web_search'."
+        ])
+        let alreadyTurn = AgentHarness.shared.formatToolResponseTurn(responses: [alreadyJSON])
+        XCTAssertFalse(alreadyTurn.contains("[TOOL_REGISTRATION]"),
+                       "an already-loaded tool's repeated schema is not a new registration")
+
+        // The unload half answers a different shape and must keep working.
+        let unloadJSON = AgentHarness.toolSuccessJSON(tool: "tools_unload", data: [
+            "tool_name": "web_search",
+            "de_registration": true,
+            "was_loaded": true,
+            "loaded_count": 7,
+            "message": "Tool 'web_search' unloaded."
+        ])
+        let unloadTurn = AgentHarness.shared.formatToolResponseTurn(responses: [unloadJSON])
+        XCTAssertTrue(unloadTurn.contains("[TOOL_DEREGISTRATION]"),
+                      "an unload must say the tool may no longer be called")
+
+        // The continuation turn's own shape, moved here from the async harness case.
+        let resultJSON = AgentHarness.toolSuccessJSON(tool: "shell_run", data: [
+            "stdout": "hello world",
+            "exit_code": 0
+        ])
+        let nextTurn = AgentHarness.shared.formatToolResponseTurn(responses: [resultJSON])
+        XCTAssertTrue(nextTurn.contains("<tool_response>"))
+        XCTAssertTrue(nextTurn.contains("hello world"))
+        XCTAssertTrue(nextTurn.hasSuffix("<|im_start|>assistant\n"))
     }
 
     func testAgentHarnessProcessExecution() async throws {
@@ -5960,6 +6064,96 @@ final class DynaMoETests: XCTestCase {
         }
     }
 
+    /// An expanded expert bank is one tensor to its reader, so segmentation must
+    /// not split it across two Metal buffers: the Inkling catalog reassembles a
+    /// bank from its per-expert entries and requires them in ONE shard. This is
+    /// the 16 GB M1 Pro case -- on a machine where the whole shard fits, no
+    /// segmentation happens and the bug cannot appear.
+    func testShardSegmentationKeepsAnExpandedExpertBankTogether() throws {
+        let maxBufferLength: UInt64 = 1 << 20
+        let shardLength: UInt64 = 3 << 20
+        let page: UInt64 = 16384
+        let shards = [ShardMetadata(index: 0, filename: "big.safetensors", baseAddress: 0x1_0000_0000, length: shardLength)]
+        func tensor(_ name: String, _ start: UInt64, _ end: UInt64, expert: UInt32?) -> TensorMetadata {
+            TensorMetadata(
+                name: name, shapeDisplay: "[]", dtype: "U8", sizeMb: 1,
+                shardIndex: 0, offsetStart: start, offsetEnd: end,
+                category: "Routed Expert", layerIndex: 0, expertId: expert
+            )
+        }
+        // Filler puts the segment boundary in the middle of the bank: the first
+        // four experts would land in segment 0 and the rest in segment 1 under
+        // the plain size rule alone.
+        var tensors = [tensor("model.llm.layers.0.mlp.experts.w13_weight_amax", 0, 512, expert: nil)]
+        var offset: UInt64 = 512
+        var bankStart = offset + maxBufferLength - (512 + 4 * page + page / 2)
+        tensors.append(tensor("filler.weight", offset, bankStart, expert: nil))
+        offset = bankStart
+        for expert in 0..<8 {
+            tensors.append(tensor(
+                "model.llm.layers.0.mlp.experts.\(expert).w13_weight",
+                offset, offset + page, expert: UInt32(expert)
+            ))
+            offset += page
+        }
+        let summary = ModelSummary(
+            sizeGb: 3, tensorCount: UInt32(tensors.count), layerCount: 1, maxExpertId: 8,
+            shards: shards, tensors: tensors, layers: []
+        )
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: maxBufferLength, coalescesExpertBanks: true
+        )
+        let bank = segmented.tensors.filter { $0.expertId != nil }
+        XCTAssertEqual(bank.count, 8)
+        XCTAssertEqual(
+            Set(bank.map(\.shardIndex)).count, 1,
+            "every expert's entry must be in the same segment: \(bank.map { ($0.name, $0.shardIndex) })"
+        )
+        // And the segments themselves still fit the device.
+        XCTAssertTrue(segmented.shards.allSatisfy { $0.length <= maxBufferLength })
+
+        // A bank larger than one buffer cannot be kept together, so it is refused
+        // by name instead of being split silently.
+        var oversized = [TensorMetadata]()
+        var bigOffset: UInt64 = 0
+        for expert in 0..<4 {
+            oversized.append(tensor(
+                "model.llm.layers.0.mlp.experts.\(expert).w2_weight",
+                bigOffset, bigOffset + (maxBufferLength / 2), expert: UInt32(expert)
+            ))
+            bigOffset += maxBufferLength / 2
+        }
+        let bigSummary = ModelSummary(
+            sizeGb: 3, tensorCount: UInt32(oversized.count), layerCount: 1, maxExpertId: 4,
+            shards: [ShardMetadata(index: 0, filename: "big.safetensors", baseAddress: 0x1_0000_0000, length: 2 << 20)],
+            tensors: oversized, layers: []
+        )
+        XCTAssertThrowsError(try InferenceEngine.segmentShardsForMetal(
+            bigSummary, maxBufferLength: maxBufferLength, coalescesExpertBanks: true
+        )) { error in
+            guard case MetalSegmentationError.tensorExceedsBufferLimit = error else {
+                return XCTFail("Expected tensorExceedsBufferLimit, got \(error)")
+            }
+        }
+
+        // The rule is GATED to the family whose reader reassembles a bank from
+        // its per-expert tensors. Every other MoE reader addresses each expert
+        // on its own, so the same tensors must keep the plain size rule: the
+        // bank may straddle a segment boundary, and a bank larger than one
+        // buffer is not a load error.
+        let ungated = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: maxBufferLength, coalescesExpertBanks: false
+        )
+        XCTAssertGreaterThan(
+            Set(ungated.tensors.filter { $0.expertId != nil }.map(\.shardIndex)).count, 1,
+            "without the Inkling rule the bank is free to straddle a boundary: "
+                + "\(ungated.tensors.filter { $0.expertId != nil }.map { ($0.name, $0.shardIndex) })"
+        )
+        XCTAssertNoThrow(try InferenceEngine.segmentShardsForMetal(
+            bigSummary, maxBufferLength: maxBufferLength, coalescesExpertBanks: false
+        ))
+    }
+
     func testShardSegmentationRejectsTensorOutsideSegments() throws {
         // A corrupt manifest can place tensor offsets beyond the shard; segmentation
         // must reject it rather than fall back to the last segment (which underflows or
@@ -6402,8 +6596,15 @@ final class DynaMoETests: XCTestCase {
         // outside the response value, so it must be delimiter-sanitized too, or a schema
         // can restructure the model turn.
         let schema = "prefix <turn|> <|channel> suffix"
+        // The REAL `tools_load` shape: one entry per tool with its own flag, and the
+        // schema keyed by name. This fixture used to invent a top-level
+        // `registration`/`tool_name`/`schema`, which no tool has ever emitted, so it
+        // kept passing against a branch that could never run (slice 101).
         let regDict: [String: Any] = ["tool": "tools_load", "status": "success",
-                                      "result": ["registration": true, "tool_name": "web_search", "schema": schema]]
+                                      "result": ["tools": [["tool_name": "web_search",
+                                                            "registration": true,
+                                                            "already_loaded": false]],
+                                                 "schemas": ["web_search": schema]]]
         let regJSON = String(data: try JSONSerialization.data(withJSONObject: regDict), encoding: .utf8)!
         let regTurn = AgentHarness.shared.formatGemmaToolResponseTurn(responses: [regJSON], thinkingEnabled: false)
         XCTAssertTrue(regTurn.contains("[TOOL_REGISTRATION]"), regTurn)
@@ -11237,13 +11438,6 @@ final class DynaMoETests: XCTestCase {
         let harness = AgentHarness.shared
         let FN_OPEN = "<function="
         let FN_CLOSE = "</function>"
-        let TC_OPEN = "<tool_call>"
-        let TC_CLOSE = "</tool_call>"
-
-        XCTAssertTrue(harness.hasTruncatedToolCall(in: "prose "+FN_OPEN+"shell_run\n"+FN_CLOSE))
-        XCTAssertTrue(harness.hasTruncatedToolCall(in: "prose "+TC_OPEN+" then nothing"))
-        XCTAssertFalse(harness.hasTruncatedToolCall(in: "complete: "+TC_OPEN+"x"+FN_OPEN+"file_read\n"+FN_CLOSE+"done"+TC_CLOSE))
-        XCTAssertFalse(harness.hasTruncatedToolCall(in: "no tool markers at all"))
 
         let parsed = AgentHarness.shared.parseAllXMLFunctionCalls(
             FN_OPEN + "tools_discover query name=\"shell\" /" + ">optional body" + FN_CLOSE
@@ -11260,6 +11454,92 @@ final class DynaMoETests: XCTestCase {
         XCTAssertTrue(lingTurn.contains("<role>SYSTEM</role>"))
         XCTAssertTrue(lingTurn.contains("<role>ASSISTANT</role>"))
         XCTAssertTrue(lingTurn.contains("<think>"))
+    }
+
+    /// The recovery path asks `hasToolCallMarkup`, not a truncation shape, and that
+    /// predicate had no coverage at all until this case existed. The distinction is
+    /// the point: an opener that never reached its `>` is only the NARROWEST
+    /// truncation, and a call cut off AFTER a well-formed opener is the shape a live
+    /// turn actually produces when generation hits the token cap, so a check that
+    /// only looks for the first misses it. Fixtures are built from the parser's own
+    /// constants so no tag is written out by hand here.
+    func testToolCallMarkupIsRecognisedInEveryDialectAndEveryTruncationShape() {
+        let harness = AgentHarness.shared
+        let fnOpen = StreamingToolParser.qwenFunctionOpen
+        let fnClose = StreamingToolParser.qwenFunctionClose
+        let tcOpen = StreamingToolParser.qwenToolCallOpen
+        let tcClose = StreamingToolParser.qwenToolCallClose
+
+        // A tool-call opener with no closer behind it.
+        XCTAssertTrue(harness.hasToolCallMarkup(in: "prose " + tcOpen + " then nothing"))
+        // An opener that never reached its closing angle bracket.
+        XCTAssertTrue(harness.hasToolCallMarkup(in: "prose " + fnOpen + "shell_run"))
+        // Cut off AFTER a well-formed opener, inside the arguments: the shape that
+        // used to read as complete.
+        XCTAssertTrue(
+            harness.hasToolCallMarkup(
+                in: "prose " + fnOpen + "shell_run>" + "<parameter=command>ls -la"
+            )
+        )
+        // A complete call the parser could not turn into one actionable call.
+        XCTAssertTrue(harness.hasToolCallMarkup(in: fnOpen + "file_read>" + fnClose + tcClose))
+        // The other dialects the parser accepts.
+        XCTAssertTrue(harness.hasToolCallMarkup(in: "x" + StreamingToolParser.llamaTagOpen + "{}"))
+        XCTAssertTrue(harness.hasToolCallMarkup(in: "x" + StreamingToolParser.gemmaToolCallOpen + "{}"))
+        // Ordinary prose must not fire, or every answer would earn a nudge.
+        XCTAssertFalse(harness.hasToolCallMarkup(in: "no tool markers at all"))
+        XCTAssertFalse(harness.hasToolCallMarkup(in: "The function returns a value."))
+    }
+
+    /// Deleting the retired narrow predicate is only safe if nothing it called
+    /// truncated can now go unnoticed, so that rule is kept here as the REFERENCE
+    /// and the replacement is required to be a strict superset of it on a corpus of
+    /// real shapes. A future change that narrows `hasToolCallMarkup` fails here
+    /// rather than reopening the silent mid-task dead end this whole path exists to
+    /// prevent.
+    func testTheBroaderPredicateCoversEverythingTheRetiredOneCalledTruncated() {
+        let harness = AgentHarness.shared
+
+        /// The rule that used to answer this question, kept verbatim as an oracle.
+        func structurallyTruncated(_ text: String) -> Bool {
+            if let openRange = text.range(of: StreamingToolParser.qwenToolCallOpen, options: .backwards) {
+                if text.range(of: StreamingToolParser.qwenToolCallClose, range: openRange.upperBound..<text.endIndex) == nil {
+                    return true
+                }
+            }
+            if let fnRange = text.range(of: StreamingToolParser.qwenFunctionOpen, options: .backwards) {
+                let after = text[fnRange.upperBound...]
+                if after.contains(StreamingToolParser.qwenFunctionClose) || after.contains(">") {
+                    return false
+                }
+                return true
+            }
+            return false
+        }
+
+        let fnOpen = StreamingToolParser.qwenFunctionOpen
+        let fnClose = StreamingToolParser.qwenFunctionClose
+        let tcOpen = StreamingToolParser.qwenToolCallOpen
+        let tcClose = StreamingToolParser.qwenToolCallClose
+        let corpus = [
+            "prose " + tcOpen + " then nothing",
+            "prose " + fnOpen + "shell_run",
+            "prose " + fnOpen + "shell_run\n" + fnClose,
+            "prose " + fnOpen + "shell_run>" + "<parameter=command>ls -la",
+            "complete: " + tcOpen + "x" + fnOpen + "file_read" + fnClose + "done" + tcClose,
+            "no tool markers at all",
+        ]
+
+        for text in corpus {
+            if structurallyTruncated(text) {
+                XCTAssertTrue(
+                    harness.hasToolCallMarkup(in: text),
+                    "the retired rule called this truncated but the live predicate misses it: \(text.debugDescription)"
+                )
+            }
+        }
+        // The corpus has to actually exercise the property, or this proves nothing.
+        XCTAssertEqual(corpus.filter(structurallyTruncated).count, 2)
     }
 
     func testUncalledActionIntentDetection() {
@@ -12327,6 +12607,7 @@ final class DynaMoETests: XCTestCase {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("SubagentMessageTest_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
+        defer { SubagentManager.shared.clearCompleted() }
 
         let subagent = SubagentManager.shared.spawn(
             role: "Documentation Writer",
@@ -12336,7 +12617,27 @@ final class DynaMoETests: XCTestCase {
             workingDirectory: tempDir
         )
 
-        // Send directive message to subagent
+        // A legacy canned pipeline has no channel to read later: it runs its
+        // fixed sequence and finishes. Wait for that instead of messaging
+        // whichever side of the race the scheduler happened to pick: the
+        // directive below is refused because the run is over, and that only
+        // means something if the run is known to be over.
+        var finished = false
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if subagent.status.isTerminal {
+                finished = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(finished, "the legacy pipeline must finish on its own (status: \(subagent.status))")
+
+        // A directive to a finished run is refused AND left unrecorded:
+        // reporting it "delivered" was a promise the run could never keep, and
+        // recording it would claim the run took it. The live half (a run that
+        // is still running and does accept a directive) is covered by
+        // AgentRunIntegrationTests, which can park a run on a card.
         let msgTool = SendSubagentMessageTool()
         let msgResult = try await msgTool.execute(
             arguments: [
@@ -12348,9 +12649,14 @@ final class DynaMoETests: XCTestCase {
         )
 
         XCTAssertFalse(msgResult.isCompleted)
-        XCTAssertTrue(msgResult.resultJSON.contains("delivered"))
-        XCTAssertEqual(subagent.recordedMessages.count, 1)
-        XCTAssertEqual(subagent.recordedMessages.first?.content, "Include Mermaid diagrams for component interactions")
+        XCTAssertTrue(
+            (msgResult.stderr ?? msgResult.resultJSON).contains("has already finished"),
+            msgResult.resultJSON
+        )
+        XCTAssertEqual(
+            subagent.recordedMessages.count, 0,
+            "a terminal run must not record a directive it cannot consume"
+        )
 
         // Test ListSubagentsTool
         let listTool = ListSubagentsTool()
@@ -12811,7 +13117,24 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         }
     }
 
+    /// Live-internet cases are opt-in: `touch /tmp/dynamoe_live_web` (or set
+    /// `DYNAMOE_LIVE_WEB=1`) to run them. xcodebuild does not forward the shell
+    /// environment into an app-hosted test, so the marker file is the reliable
+    /// switch. A default run must not depend on the open internet: these two
+    /// cases were red in every recorded broad run from slice 90 through slice
+    /// 98 while the tools themselves worked, and a case that cannot run is not
+    /// a case that passes (`#99`).
+    private func requireLiveWeb() throws {
+        let viaEnvironment = ProcessInfo.processInfo.environment["DYNAMOE_LIVE_WEB"] == "1"
+        let viaMarker = FileManager.default.fileExists(atPath: "/tmp/dynamoe_live_web")
+        guard viaEnvironment || viaMarker else {
+            throw XCTSkip("live internet is opt-in: touch /tmp/dynamoe_live_web or set DYNAMOE_LIVE_WEB=1")
+        }
+    }
+
     func testHeadlessChromeWebSearchToolExecution() async throws {
+        try requireLiveWeb()
+
         let tool = WebSearchTool()
         let result = try await tool.execute(
             arguments: ["query": "Metal framework Apple Developer"],
@@ -12819,33 +13142,96 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
             maxOutputLength: 4000
         )
 
-        XCTAssertTrue(result.isCompleted, "Tool execution should complete")
+        // `isCompleted` is "this result ends the agent run", not "the call
+        // succeeded" (see `AgentTool.execute`). A search is always one more
+        // step, so a SUCCESSFUL search reports false.
+        XCTAssertFalse(result.isCompleted, "web_search must never end the agent run")
         XCTAssertFalse(result.resultJSON.isEmpty, "Result JSON should not be empty")
 
-        if let data = result.resultJSON.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            XCTAssertNotNil(json["query"], "JSON should contain query")
-            let engine = json["engine"] as? String
-            XCTAssertTrue(engine == "headless_chrome" || engine == "brave_search", "Engine should be headless_chrome or brave_search")
-            if let results = json["results"] as? [[String: Any]] {
-                XCTAssertFalse(results.isEmpty, "Should find at least 1 search result")
-                if let first = results.first {
-                    XCTAssertNotNil(first["title"])
-                    XCTAssertNotNil(first["url"])
-                }
-            }
-        }
+        let data = try XCTUnwrap(result.resultJSON.data(using: .utf8), "Result JSON must be UTF-8")
+        let json = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "web_search must answer with a JSON object"
+        )
+        XCTAssertEqual(json["status"] as? String, "success", "a reachable search answers success, not an error envelope")
+
+        let payload = try XCTUnwrap(json["result"] as? [String: Any], "the envelope nests the payload under result")
+        XCTAssertEqual(payload["query"] as? String, "Metal framework Apple Developer")
+
+        let results = try XCTUnwrap(payload["results"] as? [[String: Any]])
+        XCTAssertFalse(results.isEmpty, "a live search for a common query should find at least 1 result")
+
+        // Derive the engine vocabulary from production rather than retyping it.
+        // This case used to assert "headless_chrome"/"brave_search", which
+        // `WebSearchTool` has never emitted; the wire carries the raw values of
+        // `WebSearchTool.Engine`.
+        let engines = Set(WebSearchTool.Engine.allCases.map(\.rawValue))
+        let engine = try XCTUnwrap(payload["search_engine"] as? String, "a search that found results names its engine")
+        XCTAssertTrue(engines.contains(engine), "search_engine must be one of \(engines.sorted()), got \(engine)")
+
+        let first = try XCTUnwrap(results.first)
+        XCTAssertNotNil(first["title"])
+        XCTAssertNotNil(first["url"])
     }
 
     func testHeadlessChromeDOMExtractionFallback() async throws {
+        try requireLiveWeb()
+
         let tool = WebFetchTool()
         let result = try await tool.execute(
             arguments: ["url": "https://example.com"],
             workingDirectory: nil,
             maxOutputLength: 2000
         )
-        XCTAssertTrue(result.isCompleted)
-        XCTAssertTrue(result.resultJSON.contains("Example") || result.resultJSON.contains("Domain"), "Should retrieve page content")
+
+        XCTAssertFalse(result.isCompleted, "web_fetch must never end the agent run")
+
+        let data = try XCTUnwrap(result.resultJSON.data(using: .utf8), "Result JSON must be UTF-8")
+        let json = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "web_fetch must answer with a JSON object"
+        )
+        XCTAssertEqual(json["status"] as? String, "success", "example.com is reachable and is not a soft-404 page")
+
+        let payload = try XCTUnwrap(json["result"] as? [String: Any], "the envelope nests the payload under result")
+        XCTAssertEqual(payload["url"] as? String, "https://example.com")
+        let content = try XCTUnwrap(payload["content"] as? String)
+        XCTAssertTrue(content.contains("Example") || content.contains("Domain"), "Should retrieve page content")
+    }
+
+    func testWebResearchToolsNeverEndTheAgentRun() {
+        // `isCompleted` means "this result ends the agent run", not "the call
+        // succeeded" (`AgentTool.execute`). The two live cases above read it as
+        // a success flag and asserted true against tools whose every path
+        // returns false, so they could not pass on any machine, network or not.
+        // This case holds the meaning against the one function that implements
+        // it, with no network, and pins the key that DOES carry success.
+        for tool in ["web_search", "web_fetch"] {
+            XCTAssertFalse(
+                ToolExecutionStatus.success.endsAgentRun(toolName: tool, isCompleted: false),
+                "\(tool) success must keep the run going"
+            )
+            XCTAssertFalse(
+                ToolExecutionStatus.error.endsAgentRun(toolName: tool, isCompleted: false),
+                "a failed call cannot end the run"
+            )
+        }
+        XCTAssertTrue(
+            ToolExecutionStatus.success.endsAgentRun(toolName: "complete", isCompleted: false),
+            "complete ends the run without flagging isCompleted"
+        )
+        // The flag is the harness's forced-synthesis stop and is deliberately
+        // tool-agnostic: any successful result may end the run when it is set.
+        // That is exactly why every research tool leaves it false.
+        XCTAssertTrue(
+            ToolExecutionStatus.success.endsAgentRun(toolName: "shell_run", isCompleted: true),
+            "the forced-synthesis stop ends the run by flagging isCompleted"
+        )
+
+        let ok = AgentHarness.toolSuccessJSON(tool: "web_fetch", data: ["url": "https://example.com"])
+        XCTAssertTrue(ok.contains("\"status\" : \"success\""), "the success signal is the envelope's status, not isCompleted")
+        let bad = AgentHarness.toolErrorJSON(tool: "web_fetch", error: "nope")
+        XCTAssertTrue(bad.contains("\"status\" : \"error\""), "the failure signal is the envelope's status")
     }
 
     // MARK: - Current Date & Time System Prompt Tests
@@ -12903,9 +13289,42 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         XCTAssertTrue(prompt.contains("September 7, 2026"))
         XCTAssertTrue(prompt.contains("Current Year: 2026"))
         XCTAssertTrue(prompt.contains("# Tools"))
-        XCTAssertTrue(prompt.contains("grep_search"))
-        XCTAssertTrue(prompt.contains("tools_discover"))
-        XCTAssertFalse(prompt.contains("web_search"), "Unloaded tools must not be advertised in the initial system prompt")
+
+        // "Advertised" means a schema inside the tools block, which is what
+        // progressive disclosure promises: the core tools are offered and every
+        // other installed tool is only named by the discover/load instructions.
+        // The two hand-named assertions this replaces were both wrong about
+        // that: `grep_search` is not core (it is discovered), and `web_search`
+        // does appear in the prompt, in the grounding rules and the date-time
+        // block, as prose that names a tool rather than offering it.
+        guard let toolsStart = prompt.range(of: "<tools>"),
+              let toolsEnd = prompt.range(of: "</tools>", range: toolsStart.upperBound..<prompt.endIndex) else {
+            XCTFail("The system prompt must carry a <tools> block")
+            return
+        }
+        let toolsSection = String(prompt[toolsStart.upperBound..<toolsEnd.lowerBound])
+        let offered = AgentHarness.shared.availableToolDefinitions(mode: .code).map { $0.function.name }
+        XCTAssertGreaterThanOrEqual(offered.count, 2, "The core tools must actually be offered, or the loop below proves nothing")
+        for name in AgentHarness.coreLoadedToolNames where offered.contains(name) {
+            XCTAssertTrue(
+                toolsSection.contains("\"name\":\"\(name)\""),
+                "\(name) is core and loaded, so its schema must be offered in the tools block"
+            )
+        }
+        // The unloaded half is derived from the live catalog rather than naming
+        // two tools by hand, because a schema is only forbidden while the tool
+        // is unloaded: the shared harness means an earlier case in the same
+        // process can legitimately leave a tool loaded, and a hardcoded name
+        // then fails for a reason that has nothing to do with this code.
+        let catalog = AgentHarness.shared.allToolDefinitions.map { $0.function.name }
+        let unloaded = catalog.filter { !offered.contains($0) }
+        XCTAssertFalse(unloaded.isEmpty, "This build has discoverable tools, or the check below is vacuous")
+        for name in unloaded {
+            XCTAssertFalse(
+                toolsSection.contains("\"name\":\"\(name)\""),
+                "\(name) is not loaded, so its schema must not be offered in the tools block"
+            )
+        }
         XCTAssertTrue(prompt.contains("<tool_call>"))
         XCTAssertTrue(prompt.contains("You are an expert engineer."))
     }
@@ -13019,6 +13438,7 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         <main>
             <h1>Mac mini Overview</h1>
             <p>The new Mac mini with M4 and M4 Pro delivers monstrous performance in an impossibly small frame.</p>
+            <p>Starting at $599, or $1,299 fully loaded.</p>
         </main>
         <footer><p>Copyright 2026 Apple Inc.</p></footer>
         </body>
@@ -13029,6 +13449,7 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         XCTAssertFalse(cleaned.contains("MacBook Neo (A18 Pro)"), "Must strip <select> and <option> dropdown navigation clutter")
         XCTAssertFalse(cleaned.contains("{MBN_2026_MAIN}"), "Must strip unrendered JavaScript template strings")
         XCTAssertFalse(cleaned.contains("$price.display.smart"), "Must strip unhydrated template expressions")
+        XCTAssertTrue(cleaned.contains("Starting at $599"), "Must keep a real price that sits beside a template placeholder")
         XCTAssertFalse(cleaned.contains("Subscribe"), "Must strip form and button clutter")
         XCTAssertTrue(cleaned.contains("Mac mini Overview"), "Must preserve primary article/main heading")
         XCTAssertTrue(cleaned.contains("The new Mac mini with M4 and M4 Pro"), "Must preserve main content text")
@@ -13072,17 +13493,59 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
     }
 
     func testAgentHarnessWebResearchPromptGuardrails() {
-        let systemPrompt = AgentHarness.shared.buildSystemPrompt(
-            baseSystem: "Expert assistant.",
-            currentDate: Date()
-        )
+        // The block is composed from `AgentHarness.WebResearchRule` instead of
+        // being retyped per branch, so this walks the five families rather than
+        // pinning one prompt's prose. It fails if a branch stops interpolating
+        // the block, if a family loses a rule it names, or if a rule is added to
+        // the enum and never reaches a prompt.
+        let date = Date()
+        let families: [(name: String, prompt: String, rules: [AgentHarness.WebResearchRule])] = [
+            ("generic", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date), AgentHarness.WebResearchRule.allCases),
+            ("Ling", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date, isLingModel: true), AgentHarness.WebResearchRule.allCases),
+            ("Gemma 4", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date, isGemma4Model: true), AgentHarness.WebResearchRule.allCases),
+            ("DeepSeek V4.1", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date, isDeepSeekV41Model: true), AgentHarness.WebResearchRule.allCases),
+            ("Inkling 2", AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: date, isInkling2Model: true), AgentHarness.inkling2GroundingRules)
+        ]
 
-        XCTAssertTrue(systemPrompt.contains("Web Research & Grounding Guidelines"), "Must include research and grounding guidelines")
-        XCTAssertTrue(systemPrompt.contains("Neutral Queries First"), "Must instruct agent to use neutral queries")
-        XCTAssertTrue(systemPrompt.contains("Strict URL Grounding"), "Must instruct agent to strictly ground URLs from web_search")
-        XCTAssertTrue(systemPrompt.contains("Official vs. Speculative Rumors"), "Must instruct agent to differentiate shipping hardware from rumors")
-        XCTAssertTrue(systemPrompt.contains("Natural Linear Fetching"), "Must instruct agent to use natural linear fetching")
-        XCTAssertTrue(systemPrompt.contains("Multi-Category Technical Specifications"), "Must instruct agent on multi-category spec sheets")
+        for family in families {
+            XCTAssertTrue(
+                family.prompt.contains(AgentHarness.webResearchGroundingRules(family.rules)),
+                "\(family.name) must carry the grounding block for the rules it names"
+            )
+            for rule in family.rules {
+                XCTAssertTrue(family.prompt.contains(rule.text), "\(family.name) must carry the rule \(rule)")
+            }
+        }
+
+        XCTAssertEqual(AgentHarness.inkling2GroundingRules.count, 3, "Inkling 2 carries three of the six rules")
+        XCTAssertTrue(AgentHarness.WebResearchRule.allCases.count > AgentHarness.inkling2GroundingRules.count)
+    }
+
+    func testEveryGroundingRuleNamesTheConceptItPromises() {
+        // A rule that keeps its place but loses its subject is the failure this
+        // guards. The block was consolidated once already (thirteen rules to
+        // six), and the drift that followed was invisible because nothing
+        // checked that a rule still said the thing its name promises.
+        let required: [AgentHarness.WebResearchRule: [String]] = [
+            .liveDataSupersedesFrozenMemory: ["supersedes frozen pre-training memory", "hallucinated"],
+            .officialVendorDomainsAreGroundTruth: ["authentic ground truth"],
+            .realNamesAndPricesAreGenuine: ["Real executive names", "lease prices"],
+            .noInventedURLsOrGenerations: ["NEVER invent URLs", "web_search"],
+            .officialHardwareVersusRumors: ["speculative rumors"],
+            .verifiedResultsNeedNoResearchLoop: ["is_official_domain", "ground_truth_notice"]
+        ]
+        XCTAssertEqual(
+            required.count,
+            AgentHarness.WebResearchRule.allCases.count,
+            "Every rule needs a concept check, or one can be gutted without a failure"
+        )
+        for rule in AgentHarness.WebResearchRule.allCases {
+            let phrases = required[rule] ?? []
+            XCTAssertFalse(phrases.isEmpty, "\(rule) has no concept check")
+            for phrase in phrases {
+                XCTAssertTrue(rule.text.contains(phrase), "\(rule) must still say \"\(phrase)\"")
+            }
+        }
     }
 
     func testWebFetchPreservesStrictSequentialOrder() {
@@ -13162,9 +13625,20 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         XCTAssertFalse(AgentHarness.isOfficialVendorDomain("randomtechblog.xyz"))
 
         let prompt = AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: Date())
-        XCTAssertTrue(prompt.contains("Temporal Grounding & Live Reality"), "Must include temporal grounding guidelines")
-        XCTAssertTrue(prompt.contains("Authoritative Official Domain Reality"), "Must instruct agent to trust official vendor domains as ground truth")
-        XCTAssertTrue(prompt.contains("Never Reject Live Data"), "Must explicitly tell agent not to reject newer hardware models or names as hallucinations")
+        // The three headings this case used to pin ('Temporal Grounding & Live
+        // Reality', 'Authoritative Official Domain Reality', 'Never Reject Live
+        // Data') were consolidated into the grounding rules below, which are
+        // composed rather than retyped. What the vendor-domain half of the case
+        // promises is what the prompt has to say about official domains and
+        // about live data superseding pre-training memory.
+        XCTAssertTrue(
+            prompt.contains(AgentHarness.WebResearchRule.officialVendorDomainsAreGroundTruth.text),
+            "Must instruct agent to trust official vendor domains as ground truth"
+        )
+        XCTAssertTrue(
+            prompt.contains(AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            "Must explicitly tell agent not to reject newer hardware models or names as hallucinations"
+        )
     }
 
     func testWebFetchStructuredSectionsAndAriaGridExtraction() {
@@ -13244,13 +13718,87 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         }
     }
 
+    func testTechspecsRowsKeepEveryRowThatPrecedesPrice() {
+        // The Price rule used to open a "row" at any element whose class merely
+        // STARTED with techspecs-row, and a rowheader label inside a row does
+        // exactly that. From there it ran forward to the first "Price" anywhere
+        // below and replaced the whole span, so every row in the gap vanished.
+        // The fixture above puts Finish above Price and lost it silently; this
+        // one is the general form, with two ordinary rows above a Price row, so
+        // the rule is pinned for any table shape rather than one page's (`#99`).
+        let html = """
+        <div class="techspecs-row" role="row">
+            <div class="techspecs-rowheader" role="rowheader">Chip</div>
+            <ul><li>Apple M5 Max chip</li></ul>
+        </div>
+        <div class="techspecs-row" role="row">
+            <div class="techspecs-rowheader" role="rowheader">Finish</div>
+            <div class="techspecs-column" role="cell">Silver</div>
+        </div>
+        <div class="techspecs-row" role="row">
+            <div class="techspecs-rowheader" role="rowheader">Price</div>
+            <div class="techspecs-column" role="cell">$2499</div>
+            <div class="techspecs-column" role="cell">$5499</div>
+        </div>
+        """
+
+        let cleaned = WebFetchTool.cleanHTMLStructure(html)
+
+        XCTAssertTrue(cleaned.contains("## Chip"), "the row above Finish must survive the Price rule")
+        XCTAssertTrue(cleaned.contains("## Finish"), "Finish must survive a following Price row")
+        XCTAssertTrue(cleaned.contains("## Price"), "Price must still be formatted")
+
+        let positions = ["## Chip", "## Finish", "## Price"].compactMap { cleaned.range(of: $0)?.lowerBound }
+        XCTAssertEqual(positions.count, 3, "all three row headings must be present")
+        XCTAssertEqual(positions, positions.sorted(), "rows must keep their document order")
+    }
+
     func testAgentHarnessStructuredSectionsAndReleaseCyclePromptGuardrails() {
         let prompt = AgentHarness.shared.buildSystemPrompt(baseSystem: "", currentDate: Date())
-        XCTAssertTrue(prompt.contains("Structured Tool Responses"), "Must include structured tool responses in prompt")
-        XCTAssertTrue(prompt.contains("Hardware Model Numbering & Non-Linear Release Cycles"), "Must include release cycle guidance")
-        XCTAssertTrue(prompt.contains("Workstation Engineering Ratings"), "Must include workstation engineering ratings guidance")
-        XCTAssertTrue(prompt.contains("Real Executive Names & Official Quotes"), "Must include executive names guidance")
-        XCTAssertTrue(prompt.contains("Relative Benchmark Multipliers & Monthly Lease Pricing"), "Must include lease and benchmark guidance")
+
+        // Every heading this case used to pin was deleted when the prompt's
+        // thirteen grounding rules were consolidated into six (`d69dc7d`,
+        // "harness updates"). Most of the intents survived inside the surviving
+        // rules, so pinning the heading again would be wrong twice over: the
+        // heading is gone and it was never the thing that mattered. What is
+        // pinned instead is the CARRIER of each retired intent, plus an explicit
+        // list of the ones that really did leave, so nothing disappears quietly.
+        let carriers: [(retired: String, live: String)] = [
+            ("Structured Tool Responses", "# Tool Result Format & Reading Guidance"),
+            ("Temporal Grounding & Live Reality", AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            ("Authoritative Official Domain Reality", AgentHarness.WebResearchRule.officialVendorDomainsAreGroundTruth.text),
+            ("Real Executive Names & Official Quotes", AgentHarness.WebResearchRule.realNamesAndPricesAreGenuine.text),
+            ("Relative Benchmark Multipliers & Monthly Lease Pricing", AgentHarness.WebResearchRule.realNamesAndPricesAreGenuine.text),
+            ("Hardware Model Numbering & Non-Linear Release Cycles", AgentHarness.WebResearchRule.noInventedURLsOrGenerations.text),
+            ("Workstation Engineering Ratings", AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            ("Never Reject Live Data", AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            ("Press Releases & Marketing Phrasing", AgentHarness.WebResearchRule.liveDataSupersedesFrozenMemory.text),
+            ("Strict URL Grounding", AgentHarness.WebResearchRule.noInventedURLsOrGenerations.text),
+            ("Official vs. Speculative Rumors", AgentHarness.WebResearchRule.officialHardwareVersusRumors.text)
+        ]
+
+        // Retired with no prompt-level carrier, and why. Enumerated rather than
+        // omitted so the count below can prove the table covers all thirteen.
+        let retiredWithoutCarrier: [(rule: String, why: String)] = [
+            (
+                "Neutral Queries First",
+                "Search-strategy advice about how to phrase a query; nothing in the toolchain enforces a phrasing, so the rule left with the consolidation."
+            ),
+            (
+                "Natural Linear Fetching",
+                "The behaviour survives and is now documented where it belongs: WebFetchTool's own `query` parameter description tells the model to omit it for the full document in reading order."
+            )
+        ]
+
+        XCTAssertEqual(
+            carriers.count + retiredWithoutCarrier.count,
+            13,
+            "The table must account for every rule the consolidation touched, or a retired intent is silently unaccounted for"
+        )
+
+        for carrier in carriers {
+            XCTAssertTrue(prompt.contains(carrier.live), "\(carrier.retired) lost its carrier in the system prompt")
+        }
     }
 
     func testPressReleaseNoiseStrippingAndGroundTruthNotices() {
@@ -13304,12 +13852,117 @@ final class ModelDogfoodAndPrefixCacheTests: XCTestCase {
         XCTAssertTrue(headings.contains("Pricing and Availability"), "Must extract Pricing and Availability as a structured heading")
 
         // Check tool response framing
+        // The payload is built through the same envelope `web_search` emits
+        // instead of being hand-typed: this assertion was red for nine runs because
+        // the fixture put `is_official_domain` at the TOP level of a result with no
+        // entries, while production reads `result.results[].is_official_domain`.
+        // A fixture in a shape no tool emits can only ever test the fixture.
+        let officialEntry: [String: Any] = [
+            "position": 1,
+            "title": "Apple Newsroom",
+            "url": "https://www.apple.com/newsroom/2026/03/apple-introduces-new-mac-studio/",
+            "domain": "apple.com",
+            "is_official_domain": true,
+            "source": WebSearchTool.Engine.brave.rawValue
+        ]
+        let officialSearchResponse = AgentHarness.toolSuccessJSON(tool: "web_search", data: [
+            "query": "Apple introduces new Mac Studio",
+            "count": 1,
+            "search_engine": WebSearchTool.Engine.brave.rawValue,
+            "results": [officialEntry]
+        ])
         let mockOfficialTurn = AgentHarness.shared.formatToolResponseTurn(
-            responses: ["{\"status\": \"success\", \"is_official_domain\": true, \"result\": {}}"],
+            responses: [officialSearchResponse],
             includeThinkSuffix: true
         )
         XCTAssertTrue(mockOfficialTurn.contains("SYSTEM NOTICE: Verified official vendor domain response"), "Must inject official domain ground truth notice")
         XCTAssertTrue(mockOfficialTurn.hasSuffix("<think>\n"), "Must include think tag suffix")
+    }
+
+    /// Both research tools mark ground truth, in two different shapes, and every
+    /// tool-response dialect has to render it.
+    ///
+    /// `web_search` marks each result ENTRY and `web_fetch` marks the WHOLE result,
+    /// because one query returns many hosts and one fetch is one page from one
+    /// host. The notice was read from the search shape only, which is why a fetch
+    /// of a vendor's own newsroom (the case the notice exists for) went without it.
+    /// This case pins both shapes so neither tool can be the half that is
+    /// forgotten again, and pins all four dialects so one family cannot drift.
+    func testBothResearchToolsCarryTheGroundTruthNotice() {
+        let officialEntry: [String: Any] = [
+            "position": 1,
+            "title": "Apple Newsroom",
+            "url": "https://www.apple.com/newsroom/",
+            "domain": "apple.com",
+            "is_official_domain": true
+        ]
+        let unofficialEntry: [String: Any] = [
+            "position": 1,
+            "title": "A blog",
+            "url": "https://example.com/post",
+            "domain": "example.com",
+            "is_official_domain": false
+        ]
+        let officialSearch = AgentHarness.toolSuccessJSON(tool: "web_search", data: [
+            "query": "Mac Studio",
+            "count": 1,
+            "results": [officialEntry]
+        ])
+        let unofficialSearch = AgentHarness.toolSuccessJSON(tool: "web_search", data: [
+            "query": "Mac Studio",
+            "count": 1,
+            "results": [unofficialEntry]
+        ])
+        let officialFetch = AgentHarness.toolSuccessJSON(tool: "web_fetch", data: [
+            "url": "https://www.apple.com/newsroom/",
+            "domain": "apple.com",
+            "is_official_domain": true,
+            "title": "Apple Newsroom",
+            "content": "CUPERTINO, CALIFORNIA Apple today announced the new Mac Studio."
+        ])
+        let unofficialFetch = AgentHarness.toolSuccessJSON(tool: "web_fetch", data: [
+            "url": "https://example.com/post",
+            "domain": "example.com",
+            "is_official_domain": false,
+            "title": "A blog",
+            "content": "An independent post about the Mac Studio."
+        ])
+
+        // The predicate, before any dialect renders it.
+        XCTAssertEqual(AgentHarness.groundTruthNotice(for: officialSearch), AgentHarness.groundTruthSystemNotice)
+        XCTAssertEqual(
+            AgentHarness.groundTruthNotice(for: officialFetch),
+            AgentHarness.groundTruthSystemNotice,
+            "a fetch of an official vendor domain is the case the notice exists for"
+        )
+        XCTAssertNil(AgentHarness.groundTruthNotice(for: unofficialSearch))
+        XCTAssertNil(AgentHarness.groundTruthNotice(for: unofficialFetch))
+        XCTAssertNil(AgentHarness.groundTruthNotice(for: "not json at all"))
+        XCTAssertNil(AgentHarness.groundTruthNotice(for: "{\"status\": \"success\"}"), "an envelope with no result earns nothing")
+        XCTAssertNil(
+            AgentHarness.groundTruthNotice(for: AgentHarness.toolSuccessJSON(tool: "web_fetch", data: ["is_official_domain": false])),
+            "an explicit false is not ground truth"
+        )
+
+        // Every dialect renders the same line, from the same constant.
+        let dialects: [(String, String)] = [
+            ("chatml", AgentHarness.shared.formatToolResponseTurn(responses: [officialFetch])),
+            ("ling", AgentHarness.shared.formatLingToolResponseTurn(responses: [officialFetch])),
+            ("deepseek", AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(responses: [officialFetch])),
+            ("gemma", AgentHarness.shared.formatGemmaToolResponseTurn(responses: [officialFetch]))
+        ]
+        for (name, turn) in dialects {
+            XCTAssertTrue(turn.contains(AgentHarness.groundTruthSystemNotice), "\(name) dropped the ground truth notice")
+        }
+        let unofficialDialects: [String] = [
+            AgentHarness.shared.formatToolResponseTurn(responses: [unofficialFetch]),
+            AgentHarness.shared.formatLingToolResponseTurn(responses: [unofficialFetch]),
+            AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(responses: [unofficialFetch]),
+            AgentHarness.shared.formatGemmaToolResponseTurn(responses: [unofficialFetch])
+        ]
+        for turn in unofficialDialects {
+            XCTAssertFalse(turn.contains("SYSTEM NOTICE"), "an unofficial fetch must not claim verified ground truth")
+        }
     }
 
     func testLingFlashMoERepackAndLoad() throws {

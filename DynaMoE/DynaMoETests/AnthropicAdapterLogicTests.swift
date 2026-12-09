@@ -118,13 +118,38 @@ final class AnthropicAdapterLogicTests: XCTestCase {
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"all green"}]}
         ]}
         """)
+        // The DEFAULT arm: the label is the id the result arrived with, which is
+        // what every family but one has always rendered. Resolving it to a name
+        // is a per-family decision (`namesToolResults`), not a protocol rule, so
+        // this is the arm a replayed Qwen/Ling/Gemma/Spark/DeepSeek/Nanbeige
+        // conversation takes.
         let turns = try AnthropicAdapter.splitMessages(request.messages).turns
         XCTAssertEqual(turns.map(\.role), [.user, .assistant, .user], "roles must stay native, not flattened into one user block")
         XCTAssertEqual(turns[0].text, "run the tests")
         XCTAssertTrue(turns[1].text.contains("shell_run"))
         XCTAssertTrue(turns[1].text.contains("make test"))
+        XCTAssertEqual(turns[2].kind, .toolResult(name: "toolu_1"))
         XCTAssertTrue(turns[2].text.contains("Tool result (toolu_1)"))
         XCTAssertTrue(turns[2].text.contains("all green"))
+
+        // The arm Inkling 2 takes: its tool message header is the TOOL'S NAME, so
+        // the id is resolved against the assistant turn's `tool_use` block -- and
+        // the payload travels BARE, because that template writes the name itself
+        // (`<|message_tool|>NAME<|content_text|>`). A "Tool result (…)" wrapper
+        // here would be a second copy of the name in a vocabulary the template
+        // never writes, and it is what the in-app path does not send either.
+        let named = try AnthropicAdapter.splitMessages(
+            request.messages, namesToolResults: true
+        ).turns
+        XCTAssertEqual(named[2].kind, .toolResult(name: "shell_run"))
+        XCTAssertEqual(named[2].text, "all green")
+        XCTAssertFalse(named[2].text.contains("Tool result ("))
+        // Both arms keep the result's payload and the turn's shape; only the
+        // label differs, which is what makes the flag safe to leave off.
+        XCTAssertEqual(
+            named.map(\.role), turns.map(\.role),
+            "the flag changed the transcript's shape, not just its label"
+        )
     }
 
     func testRejectsEmptyMessagesAndInvalidRoles() {

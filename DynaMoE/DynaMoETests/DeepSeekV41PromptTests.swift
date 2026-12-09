@@ -706,7 +706,17 @@ final class DeepSeekV41ChatPromptFormatterTests: XCTestCase {
         let markers = DeepSeekV41PromptMarkers.familyDefault
         // A payload carrying a role marker proves both paths neutralize it the
         // same way, which is the half a plain payload cannot see.
-        let payload = "ok " + markers.user + " tail"
+        //
+        // The PRODUCTION shape on both sides, and that is load-bearing rather
+        // than tidiness: both paths choose a sanitizer PASS from the tool's own
+        // NAME, and `shell_run` is a local-file tool (the narrow pass). Handing
+        // the live side a BARE payload instead falls back to the broad pass, so
+        // this compared two different passes and could never hold on any machine
+        // -- the property it names was never tested.
+        let resultJSON = AgentHarness.toolSuccessJSON(
+            tool: "shell_run", data: ["stdout": "ok " + markers.user + " tail"]
+        )
+        let payload = AgentHarness.renderToolResultForModel(resultJSON)
         let history = ChatPromptFormatter.formatConversation(
             turns: [
                 .init(role: .user, text: "list /tmp"),
@@ -723,7 +733,7 @@ final class DeepSeekV41ChatPromptFormatterTests: XCTestCase {
         )
         for thinking in [false, true] {
             let continuation = AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(
-                responses: [payload],
+                responses: [resultJSON],
                 thinkingEnabled: thinking
             )
             let historyForThinking = thinking

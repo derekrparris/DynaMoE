@@ -6195,7 +6195,8 @@ selection differs from its source's on the same keys.
 activation quantization in the dense path, and exactly equal scores break to the
 lower row index where `torch.topk` is unspecified. Neither was measured against real
 weights: the whole slice is synthetic-checkpoint coverage, and the published
-geometry's first real run has not happened.
+geometry's first real run has not happened. *(Superseded by `#29`, which ran it on the published
+checkpoint.)*
 
 ## DSV4.1 #29: THE INDEXER'S KEY CACHE WAS PRICED IN HALF THE WIDTH IT IS ADDRESSED IN
 
@@ -6292,6 +6293,8 @@ equal scores still break to the lower row index where `torch.topk` is unspecifie
 (the real run has no ties to break), and `candidateSelection`'s golden vectors remain
 synthetic: this contribution is the rule and the cache it reads, not a comparison of
 the port's scores against the checkpoint's own `Indexer.forward` at real weights.
+*(Superseded in part by `#30`: the real-weight comparison was done; the FP4 skip and the tie rule
+remain open.)*
 
 ## DSV4.1 #30: THE INDEXER'S SCORES ARE THE REFERENCE'S, AND TWO LONG PREFILLS DO NOT AGREE
 
@@ -6747,6 +6750,8 @@ measures ~10.4 hours for the smallest image the checkpoint accepts, so the compo
 refuses attachments — for a measured reason now, not an assumed one. DSpark is still unwired,
 still a measured loss at every width (`#26`), and cache rewind is still unbuilt. The flag
 advertises the text path that exists, not every head the checkpoint publishes.
+*(Superseded in part by `#38`: the composer now sends a picture; DSpark and cache rewind remain as
+stated.)*
 
 ## DSV4.1 #35: AN IMAGE SPAN NOW REACHES A REAL TURN, AND THE HOST TOWER MEASURES AT TEN HOURS A PICTURE
 
@@ -7878,6 +7883,8 @@ multiply-add and a 64-bit pointer add per key), its load instruction issue, and 
   the chain all cleared, the remaining cost is per-element instruction issue, and the matrix units
   do 512 multiply-adds per instruction. That is a different kernel (8x8 score tiles in registers,
   P x V as an MMA), not another reshape of this one, and it is its own slice.
+  *(Built and measured by `#45`: the MMA form is 0.31-0.56x of the shipped fold, because the matrix
+  units run at the FMA rate and a fragment cannot be rescaled.)*
 
 ### What it does not mean
 
@@ -8296,12 +8303,16 @@ different working sets, and why the composer's number is the one that describes 
   into one submission halves the buffer count (the eight compressed-index layers keep an extra split),
   and the two halves are adjacent in time anyway. That is a pure host-side change, it needs no new
   kernel, and by this table it addresses half of the largest term.
+  *(Measured dead by `#48`: the merge removes a submission, and the idle is the start gap after the
+  commit, not the submission count.)*
 - **Batching already removes the restart term entirely and still loses.** The chunk form runs 5,040
   mixture submissions for the same 1,005 positions -- about 5 buffers a position -- so the 184-257 ms
   of restarts is nearly gone, and yet it measured 345.62-386.90 s against the walk's 255.98-297.98 s.
   Whatever the block form's own cost is, it is therefore at least the restart saving plus its 84 ms
   deficit: **~215 ms/position that `#47` has not explained.** That, not the fill, is where the next
   measurement belongs.
+  *(Superseded by `#50`, which attributed it: the hand-off is 71-75% of a walked position and the
+  probe arms tile it to 96-97%.)*
 - **The vision cost model still prices 2% of a turn** (`#46`), and this slice does not change that: an
   image attachment's user-visible cost is the walk of its span, and the walk is CPU/GPU hand-off.
 
@@ -14350,6 +14361,8 @@ and nowhere else: they are strings the CALLER wrote about the REQUEST, not text 
 - **Not a 400 on a malformed map.** See finding 2.
 - **Not `prediction`, `web_search_options` or `service_tier`.** Still open, still candidates, still
   unable to move an answer; the guide now says so in one line instead of three stale ones.
+  *(Superseded by `#100`: `prediction` and `service_tier` are decoded and discarded, and
+  `web_search_options` is refused by name because dropping it answers a different question.)*
 - **Not `user`.** OpenAI's `user` is a single abuse-monitoring identifier with its own doc note, not a
   map, so folding it into `clientMetadata` would invent a vocabulary. It stays decoded and ignored; the
   field exists now if that changes.
@@ -14572,7 +14585,8 @@ before `tools` and `tool_choice` replaced them.
 
 1. **The absent-field audit has to be repeated per route, and it is not done at five keys.** `#96` listed
    the undecoded chat keys and ranked them by whether they can move an answer. Two of them can, and they
-   were the two that mattered; the three that could not were ranked correctly and are still open. The
+   were the two that mattered; the three that could not were ranked correctly and are still open.
+   *(Closed by `#100`: all three are accounted for, two discarded and one refused.)* The
    lesson is not "audit more", it is that a field which changes the answer and a field which cannot are
    different slices, and closing the cheap one first is what makes the expensive one visible.
 2. **"Mapping is free" was false, and the reason is the response.** Every other deprecated field this
@@ -15235,3 +15249,117 @@ landing back near the short-context rate (weights only) plus a few ms.
 the layout cost more than the arithmetic); "just parallelize it more" as an answer to a per-key cost (the
 local-memory traffic scales with threads, not down with them); or assuming the `simd_sum` per key is the
 bottleneck -- it is ~40 cycles against the ~1 KB of local traffic it replaced.
+
+---
+
+## INKLING 2 MINI: THE SHIPPED LADDER, THE MEASURED NEGATIVES, AND WHAT IS STILL OPEN
+
+`thinkingmachines/Inkling-2-Mini` is a different shape of problem from every family above: a 24-layer decoder
+executed as a FIXED 48-VISIT LOOP (layers 0-5 once, 6-17 three times, 18-23 once), with the weights shared
+across passes while KV and the four convolution histories are per visit. Its journal is
+`INKLING_2_MINI_SUPPORT_PLAN.md` -- a slice record per slice, each with its own arms, controls and refusals -- and
+this section is the digest to read first: what shipped, what it was worth IN PLACE, what was measured and
+rejected so it is not re-proposed, and what is still open by decision rather than omission.
+
+### The ladder, in the order it was earned
+
+Every row is an in-place measurement on the published checkpoint (a real walk or prefill), not a kernel-only
+probe. A decoded position lands at 22.6-25.2 ms once the work below is done, and the same two-token turn
+measures 14.0-14.5 s on the device graph against 427-489 s on the host graph.
+
+| Lever | In place |
+|---|---|
+| The expert arena installed by turns, with a mixture BINDING GUARD (on 16 GB the mmap mixture binds 9.5-17.2 GB of segments per layer and returns zeros) | 280-306 s/position reading zeros -> 0.57-1.47 s, host-exact; a turn ran at last |
+| Split-K global attention (64-row chunks, up to 256 splits) | attention 172.8 -> 14.6 ms/position (11.84x) |
+| The mixture's 32 expert ranges fanned out as ONE read, not eight one-expert waves | mixture 10.55 -> 9.04 ms/visit (1.34x) |
+| A lane owns whole blocks: 6 loads per 16 values instead of 48 | mixture GPU leg 3.42 -> 1.13 ms/visit |
+| Arena admission filter (install only when the candidate has been wanted more often than the coldest resident, counts never decayed) | 799,498 -> 594,352.8 MB read (-25.6%), evictions 168,757 -> 1,082, position 497.7 -> 475.1 ms |
+| One flat ring per visit: a visiting position's window leaves in two contiguous moves | `rowStaging` 1.54/1.28 -> 0.79/0.65 ms/visit, position 462.4/455.2 -> 411.7/415.2 ms |
+| Hold every routed bank when the plan affords it (128 GB machines) | 122.0 -> 109.2 ms/position, 99.4% hit, zero evictions |
+| `bf16_gemv_rows` for the attention family's projections | 109.3 -> 96.1 ms/position (-12.1%) |
+| Scalars through `setBytes`, not one `MTLBuffer` per argument | 97.6 -> 79.3 ms/position (184 allocations a visit at 1.01 us) |
+| KV rows read where the host appended them (shared-mode rings, no staging copy) | 80.0 -> 77.1 ms/position |
+| A visit's attention half as ONE commit (relative states, sink logits and the KV blit in one buffer) | 77.8 -> 66.4-69.3 ms/position |
+| The MLP front rides that same buffer | 67.7-68.0 -> 61.1-61.5 ms/position |
+| The mixture in that buffer too, through the whole-set arena's fixed slots | 59.4/59.5 -> 51.8/51.8 ms/position |
+| The whole 48-visit schedule on ONE command buffer (cross-visit state mirrored on the device) | 52.3/52.3 -> 43.5/43.6 ms/position, 3 commits a position |
+| A prefill asks the unembedding only for the position it samples from | 37.8 -> 36.5 ms/position (1.018-1.039x) |
+| Block prefill: up to eight positions per schedule | 1.07x on an idle machine, 1.7-1.9x on a contended one, 8.0-8.1% off TTFT |
+| INT8 KV: a bindable ring, then a chunk fill that quantizes on the device | 32,768 positions: 56.6 ms/position against FP32's 59.8-60.2 |
+
+Two numbers keep their context rather than being smoothed. The prefill ratio is a PER-POSITION-OVERHEAD win,
+so it grows with the machine's per-submission cost: 1.072x idle and 1.710x contended for the SAME FP32 arm, and
+both are right. And a wide prefill's absolute rate is the arena's fill rather than the batching, which the
+DeepSeek entries `#58`/`#59` above apply to unchanged.
+
+### Defects the measurements found, which no single slice's gates covered
+
+- **The convolution mirror is a ring and both conv kernels read it as linear.** From the fourth position of
+  every turn the oldest tap came from one row past the mirror's slice, nondeterministically: positions 0-3 sat
+  2.6e-07 from the walk and position 4 jumped to 7.2e-02, and the loop was not repeatable at all. The binding
+  now carries its base and depth, the kernels wrap, and 32 positions agree at 2.7e-07-3.8e-07 and repeat to
+  the bit.
+- **Segmentation rewrites a tensor's offset to be segment-relative, which is right for a Metal buffer and
+  wrong for `pread`.** The arena was filling slots from the wrong bytes of the file; `shardFileOrigins`
+  recovers each segment's origin and `knowsFileOrigin` now refuses an arena install without it.
+- **A slot is a byte copy at fixed strides, so a mixed-layout checkpoint needs one arena per layout.** The
+  published checkpoint is NVFP4 for layers 0-19 and MXFP8 for 20-23; a single arena left 32 of a position's
+  384 expert visits on the mmap, and an MXFP8 bank copied into an NVFP4 slot is truncated rows reported as a
+  hit. `Inkling2ExpertSlotGeometry.holds` refuses the mismatch and names the refusals.
+- **A threadgroup length that is not a 16-byte multiple aborts under `MTL_DEBUG_LAYER`.** The attention stages
+  `32 + chunk` floats, so a ONE-row visit (every turn's position 0) staged 132 bytes. The host now rounds up;
+  the kernel addresses from the front and leaves the tail unused.
+
+### Measured and REJECTED -- do not re-propose without a number that reverses these
+
+- **Four output rows per warp on the mixture.** One activation block serves four rows, and it loses
+  monotonically at every width (1.005 / 1.034 / 1.064 / 1.077 ms at 1 / 2 / 4 / 8 rows, bit-identical), so the
+  activation stream is not what limits that kernel. The dispatch is the WIDTH-1 form of the same body, 4%
+  faster (0.960 against 1.000 ms).
+- **Visit-major prefill order.** 46.8 ms/position against 36.5 (+28%): a whole-set arena means a chunk shares
+  no fill to gain, so all visit-major pays is 48 commits a position.
+- **Splitting an expert range into pieces.** 7.4-10.6 GB/s against 7.4-9.2 for one read per range, every arm
+  inside the run-to-run noise and flat at eight experts.
+- **Fusing the controller gates in place.** The host rule is pinned at 1.98e-07 and six dispatches become two,
+  and in place it is worth **-0.8%** (61.3 -> 60.5 ms/position), because a small dispatch costs this port 7-9
+  us of device window. That number CLOSES the small-dispatch work rather than recommending more of it.
+- **INT8 without a bindable ring** -- a float ring copied into a quantized cache: 13.03-13.15 ms of staging
+  copy at the window, 6.17x the rows a deep position reads, projecting to 121-122 ms/position at 32,768
+  against FP32's 33.2-33.3. The ring made INT8 the cheaper form instead.
+- **A speculative verify (DSpark) will not be started here, and that is a closed decision (slice 107).** The checkpoint
+  publishes the three-layer draft block and Phase 8's gate requires widths 2-8 measured against ordinary
+  decode before any of it ships. The PRIOR is the sibling port's measurement -- a narrow verify at
+  0.83-0.89x a walk per position with 50-55% acceptance at width two, i.e. a round that emits ~2 tokens
+  for the cost of walking them -- and it is quoted as a prior, not as this family's result. Slice 107 adopted that prior as the decision, on the record that no width was ever measured for this family.
+
+### Open by decision, named rather than implied
+
+1. **The two activation quantizers** -- NVFP4's two-candidate scale search and MXFP8's E8M0 scales -- are
+   transcribed and mirrored but NOT matched against a reference run of the checkpoint's own quantized experts.
+   They are the conformance ledger's only `unverified` gates, and the load log now says so out loud
+   (`Inkling2Conformance.diagnosticLine`). Before slice 81 the ledger's header claimed the log printed them
+   and nothing called the ledger at all.
+2. **The early-position fidelity step.** Positions 0-3 agree with the FP32 reference about 30x better than
+   every row after them (mean difference 0.011-0.019 against 0.10-1.62, a step at the four-tap convolution's
+   full-receptive-field position). It does not change the answer -- the greedy continuation agrees for eight
+   steps and the agent freeze is exact -- and the cheap next probe is a host-vs-reference comparison at
+   position 5 of one visit's inputs.
+3. **`Tools/inkling2_goldens.py` was never committed**, so the three gates resting on
+   `/tmp/inkling2_host_goldens.json` (`blockResidual`, `middleCycle`, `relativeBias`) cannot be re-checked on a
+   fresh machine -- the same class of loss as the logit dump `#78` above diagnosed.
+   *(Superseded: the tool is committed as of slice 83; what a fresh machine still lacks is the reference
+   environment, not the producer.)*
+4. **DSpark is closed by decision and will not be built** (slice 107; see the rejected list, and its gate stays unmeasured for this family because nothing here will measure it), and
+   Phase 7's tiled PREFILL half stays open on purpose: attention is 1.7% of a visit and the mixture is 62%.
+
+### Reading rules for anything measured here
+
+- **Quote the arm, not the day.** This port's walk totals drifted 462 -> 787 ms/position across slices on arena
+  counters identical to the digit (page cache and machine load), which is why the ladder is made of stage
+  measurements taken inside ONE run and every walk-wide claim names its controls.
+- **A ratio is the result; an absolute is a caveat.** The INT8 chunk measurement's 1.935x was taken with an
+  app, an editor and a 14.59 GB arena churn running, and its walks read 57 ms/position against the 23.5 the
+  same family measures on an idle machine.
+- **Every optimization needs independent parity plus an in-situ win.** The parity bars here are the host graph
+  (1e-6 stage by stage over 48 visits) and, where a numeric rule allows it, the reference implementation's own
+  dumps. A kernel that is faster in isolation and inert in place is not a finding.

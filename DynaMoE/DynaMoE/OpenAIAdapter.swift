@@ -664,12 +664,40 @@ nonisolated struct OpenAICompletionsRequest: Decodable {
 struct OpenAIUsage: Encodable {
     let promptTokens: Int
     let completionTokens: Int
+    /// How many of `promptTokens` this turn was served from the engine's pinned
+    /// KV prefix instead of being prefilled.
+    ///
+    /// OpenAI's own spelling on its own terms: `cached_tokens` is a SUBSET of
+    /// `prompt_tokens`, so a client that ignores the detail still bills the
+    /// whole prompt and one that reads it does not double-count. Nil rather
+    /// than 0 on a cold turn because the protocol only includes
+    /// `prompt_tokens_details` when there is something to report, and an absent
+    /// object is the shape every client of this route already parses.
+    var cachedTokens: Int?
+
     var totalTokens: Int { promptTokens + completionTokens }
 
     enum CodingKeys: String, CodingKey {
         case promptTokens = "prompt_tokens"
         case completionTokens = "completion_tokens"
         case totalTokens = "total_tokens"
+        case promptTokensDetails = "prompt_tokens_details"
+    }
+
+    /// The nested object OpenAI uses for the prompt's cache split.
+    private struct PromptTokensDetails: Encodable {
+        let cachedTokens: Int
+
+        enum CodingKeys: String, CodingKey {
+            case cachedTokens = "cached_tokens"
+        }
+    }
+
+    /// A turn that reused nothing reports only the three numbers it always has,
+    /// so a fresh conversation's body is unchanged by this field's existence.
+    private var promptTokensDetails: PromptTokensDetails? {
+        guard let cachedTokens, cachedTokens > 0 else { return nil }
+        return PromptTokensDetails(cachedTokens: cachedTokens)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -677,6 +705,7 @@ struct OpenAIUsage: Encodable {
         try container.encode(promptTokens, forKey: .promptTokens)
         try container.encode(completionTokens, forKey: .completionTokens)
         try container.encode(totalTokens, forKey: .totalTokens)
+        try container.encodeIfPresent(promptTokensDetails, forKey: .promptTokensDetails)
     }
 }
 
@@ -1448,7 +1477,9 @@ enum OpenAIAdapter {
     /// re-tokenizes the whole conversation every turn, so each turn's prompt
     /// can no longer extend the previous turn's pinned prompt+generation and
     /// multi-turn requests fully re-prefill.
-    static func splitMessages(_ messages: [OpenAIChatRequest.Message]) throws -> ServerPromptSplit {
+    static func splitMessages(
+        _ messages: [OpenAIChatRequest.Message], namesToolResults: Bool = false
+    ) throws -> ServerPromptSplit {
         let systemTexts = messages
             .filter { $0.role == "system" || $0.role == "developer" }
             .compactMap(\.contentText)
@@ -1461,6 +1492,14 @@ enum OpenAIAdapter {
         }
 
         var split = ServerPromptSplit(systemPrompt: systemPrompt)
+        // A tool result names its call by id, and exactly one family's template
+        // wants the tool's NAME: Inkling 2 writes `<|message_tool|>NAME<|content_text|>`.
+        // The id is resolved against the calls earlier assistant turns declared,
+        // and ONLY when that family is the one rendering -- see the same note in
+        // `AnthropicAdapter.splitMessages`. Every other family labels a result
+        // with the id or the explicit `name` it always did, so its replayed
+        // conversations render the same bytes they rendered before.
+        var toolNamesByID: [String: String] = [:]
         for message in conversation {
             // A picture belongs to the turn it was sent with. Only a user turn can
             // carry one: an image on an assistant or tool message has no position
@@ -1487,6 +1526,13 @@ enum OpenAIAdapter {
                     lines.append("\(content)")
                 }
                 if let calls = message.toolCalls, !calls.isEmpty {
+                    // Only recorded when a result will actually read it -- see
+                    // the note on `toolNamesByID` above.
+                    if namesToolResults {
+                        for call in calls {
+                            if let id = call.id, !id.isEmpty { toolNamesByID[id] = call.function.name }
+                        }
+                    }
                     let rendered = calls.map { call in
                         var obj: [String: String] = ["name": call.function.name]
                         // Keep the call id: the tool-result turns below
@@ -1511,15 +1557,37 @@ enum OpenAIAdapter {
                 let body = lines.joined(separator: "\n\n")
                 split.turns.append(.init(role: .assistant, text: body.isEmpty ? "(no content)" : body))
             case "tool", "function":
-                let label = message.name ?? message.toolCallId ?? "tool"
+                // Same guard as the Anthropic route: an empty `name`, an empty id
+                // or an empty resolved name would render `Function result ():`.
+                let label: String
+                if namesToolResults {
+                    let resolved = message.name
+                        ?? message.toolCallId.flatMap { toolNamesByID[$0] }
+                        ?? message.toolCallId ?? ""
+                    label = resolved.isEmpty ? "tool" : resolved
+                } else {
+                    // The explicit `name` first, then the id: what this route has
+                    // always sent, and the id is what a call's tool-result turns
+                    // reference. Resolving it to a NAME is the Inkling 2 shape.
+                    let resolved = message.name ?? message.toolCallId ?? ""
+                    label = resolved.isEmpty ? "tool" : resolved
+                }
                 let args = message.contentText ?? "(no result)"
                 // A TOOL RESULT, not an ordinary user turn: the family decides how
                 // one is rendered (Nanbeige wraps it in `<tool_response>` inside a
                 // user turn, DeepSeek V4.1 uses its own output pair), and only the
                 // turn's KIND can say so, because `role` is `.user` for both.
+                //
+                // A family that names the tool in its own template header
+                // (Inkling 2's `<|message_tool|>NAME<|content_text|>`) gets the
+                // bare payload: that is what the in-app path and the subagent
+                // backend send for the same conversation, and the labelled line
+                // would be a second copy of the name in a vocabulary the
+                // template never writes -- which also makes two doors render one
+                // history differently, so neither can reuse the other's prefix.
                 split.turns.append(.init(
                     role: .user,
-                    text: "Function result (\(label)):\n\(args)",
+                    text: namesToolResults ? args : "Function result (\(label)):\n\(args)",
                     kind: .toolResult(name: label)
                 ))
             default:

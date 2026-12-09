@@ -24,6 +24,7 @@ A comprehensive, practical guide to configuring, tuning, and operating DynaMoE o
    - [Memory Execution Modes (Auto, Full RAM, SSD Streaming)](#memory-execution-modes)
    - [Memory Budget Modes & Limits](#memory-budget-modes--limits)
    - [KV Cache Precision (FP32, FP16, FP8 E4M3/E5M2)](#kv-cache-precision)
+   - [Inkling 2 KV Format (FP32 / INT8)](#inkling-2-kv-format)
    - [Speculative MoE Lookahead Prefetching](#speculative-moe-lookahead-prefetching)
    - [Live Diagnostics & Working Set Metrics](#live-diagnostics--working-set-metrics)
    - [Cache Maintenance: Flush vs. Pre-Fault](#cache-maintenance-flush-vs-pre-fault)
@@ -110,7 +111,7 @@ Upon startup, DynaMoE automatically scans your Hugging Face cache directory (`~/
 - DynaMoE displays each model's detected architecture (e.g. *Hybrid GatedDeltaNet + GQA*, *MoE 512 Experts*, *Dense Transformer*), parameter count, total disk footprint in GB, and quantization type.
 
 ### Default & Last Used Model
-- **Make Default**: Setting a model as the default ensures it is selected automatically when DynaMoE launches fresh.
+- **Set as Default**: Setting a model as the default ensures it is selected automatically when DynaMoE launches fresh (the same menu item reads **Clear Default** while it is the default).
 - **Automatic Fallback**: If no default model is specified, DynaMoE restores the **Last Used Model** across app restarts.
 
 ### Apple Foundation Model (On-Device System Model)
@@ -139,7 +140,7 @@ Typing `/compact` in the composer — on **any** backend, with optional extra em
 Sparse MoE models with hundreds of experts (e.g., Qwen 3.8 Flash Next with 512 routed experts) distribute their tensor weights across dozens of multi-gigabyte `.safetensors` shard files. During token-by-token generation under SSD streaming:
 - Loading non-contiguous expert slices causes random file seeks across multiple shard files, severely throttling NVMe read throughput.
 - **The Solution**: DynaMoE implements contiguous binary repackaging adapted from Dan Woods' Flash-MoE specification.
-- Clicking **Repack Model for Fast Streaming** restructures all expert projections (`gate_proj`, `up_proj`, `down_proj`) into contiguous per-layer binary files (`packed_experts/layer_XX.bin` + `layout.json`).
+- Clicking **FlashMoE Repack** restructures all expert projections (`gate_proj`, `up_proj`, `down_proj`) into contiguous per-layer binary files (`packed_experts/layer_XX.bin` + `layout.json`).
 - Once repacked, an 8-thread POSIX `pread` pool streams the exact active expert bytes directly into shared Metal staging buffers in a single sequential I/O read, achieving peak SSD read performance (>3.5 GB/s on Apple internal SSDs).
 
 > [!TIP]
@@ -298,12 +299,12 @@ DynaMoE features an intelligent **System Prompt Conjunction Engine**:
 JetSpec accelerates token generation by proposing structured trees of candidate tokens in parallel and scoring them all at once using **tree-causal attention masking**.
 
 - **Enable JetSpec**: Toggles the speculative drafting engine.
-- **Tree Depth ($D$)**: How many speculative sequential steps ahead to draft ($1\text{–}6$). Recommended: $2\text{–}3$.
+- **Tree Depth ($D$)**: How many speculative sequential steps ahead to draft ($1\text{–}5$). Recommended: $2\text{–}3$.
 - **Branching Factor ($B$)**: How many alternative candidate paths to expand per node ($1\text{–}4$). Recommended: $2$.
 - **Max Active Expert Cap ($E_{\text{max}}$)**: Dynamic pruning threshold for MoE models. When the union of active experts across candidate tree branches exceeds $E_{\text{max}}$, low-confidence speculative branches are pruned to protect SSD streaming bandwidth. Recommended: $8\text{–}12$.
 
 > [!IMPORTANT]
-> JetSpec is designed for dense models with draft heads or MoE architectures with fast router lookahead. For linear recurrence models (such as Ornith 1.5's Gated DeltaNet layers), JetSpec is disabled by default because state updates are already $O(1)$ and state branching introduces memory overhead.
+> JetSpec requires a routed-expert (MoE) model. It is ineligible for dense checkpoints (a dense checkpoint has one expert and no routing, so every draft node would be verified against a topology that does not exist), for linear-recurrence models such as Ornith 1.5's Gated DeltaNet layers (state updates are already $O(1)$ and state branching adds memory), for Spark models, and for any FP8 KV cache.
 
 ---
 
@@ -332,28 +333,34 @@ The **Memory & SSD** section controls how model weights and runtime caches are a
 
 ### Memory Budget Modes & Limits
 Sets the memory envelope for the process to avoid triggering macOS system-wide memory compression or paging:
-- **Conservative (12GB)**: Best for 16GB Macs with heavy background multitasking.
-- **Balanced (16GB)**: Default for 16GB–24GB Macs.
-- **High Capacity (24GB+)**: Maximizes resident expert caching on 32GB+ systems.
-- **Unrestricted**: No artificial resident set size (RSS) ceiling.
+- **8 GB**: Best for 16GB Macs with heavy background multitasking (about a 6.5 GB working-set target, 480 resident experts).
+- **16 GB**: Default (about an 11.5 GB working-set target, 1,280 resident experts).
+- **Unrestricted**: No expert-eviction target, but the KV budget is still capped at 75% of physical RAM.
 
 ### KV Cache Precision
 Controls the floating-point representation of the autoregressive key-value cache:
 - **FP32**: Full 32-bit precision. Highest numerical fidelity, largest memory footprint.
 - **FP16**: Half precision. 50% memory reduction compared to FP32 with zero noticeable degradation in generation quality. Default for most configurations.
-- **FP8 (E4M3 / E5M2)**: 8-bit quantized KV cache with per-head dynamic scale factors. Reduces KV cache memory by 75%, enabling 32k+ token contexts on 16GB Macs without memory pressure.
+- **FP8**: 8-bit quantized KV cache with one FP16 scale per (token, KV head) for K and V. Reduces KV cache memory by 75%, enabling 32k+ token contexts on 16GB Macs without memory pressure.
+- **Family overrides**: Ling models (Ling 3.0 Tiny and the MLA family) are FP16-only: any other choice is overridden to FP16, because their MLA KV kernels are F16-only. Gemma 4 falls back from FP8 to FP16 when its FP8 kernels are unavailable.
 
-**Long context needs FP8 KV.** The row ceiling is now derived from the checkpoint's own `max_position_embeddings` (capped at 262,144 rows) instead of a flat 32,768, so a long-context model can be driven past 32k when the machine affords it — and the KV budget, not that ceiling, is what decides. The bytes are what bind. A 52-layer dense model with 8 KV heads of 128 costs 4 KB per layer per logical token at FP16 (1024 stride x 2 tensors x 2 bytes), i.e. about 208 KB per token across the 52 layers (52 slots x 1024 stride x 2 tensors x 2 bytes). So a 66 GB checkpoint on a 128 GB Mac leaves roughly 27 GB of KV budget in Unrestricted mode: about 130k rows at FP16, versus about 260k at FP8 (the FP8 cache also carries one scaling byte per 32 values, about 1.6% on top). That FP8 figure sits within a few percent of the 262,144-row policy ceiling, so at FP8 the KV budget stops being the binding constraint before the ceiling does. Past roughly 100k rows, switch the KV cache to FP8 E4M3; below that FP16 is the better trade.
+**Long context needs FP8 KV.** The row ceiling is derived from the checkpoint's own `max_position_embeddings` (floored at 32,768 rows and capped at 262,144) instead of a flat 32,768, so a long-context model can be driven past 32k when the machine affords it, and the KV budget, not that ceiling, is what decides. The bytes are what bind. A 52-layer dense model with 8 KV heads of 128 costs 4 KB per layer per logical token at FP16 (1024 stride x 2 tensors x 2 bytes), i.e. about 208 KB per token across the 52 layers (52 slots x 1024 stride x 2 tensors x 2 bytes). So a 66 GB checkpoint on a 128 GB Mac leaves roughly 27 GB of KV budget in Unrestricted mode: about 130k rows at FP16, versus about 260k at FP8 (the FP8 cache also carries one FP16 scale per (token, KV head) for K and V, about 1.6% on top). That FP8 figure sits within a few percent of the 262,144-row policy ceiling, so at FP8 the KV budget stops being the binding constraint before the ceiling does. Past roughly 100k rows, switch the KV cache to FP8 E4M3; below that FP16 is the better trade.
+
+### Inkling 2 KV Format
+Shown only while an Inkling 2 Mini checkpoint is loaded. Inkling 2 keeps its own KV store rather than the generic FP8 cache above, because the sequence and the GPU staging buffers are built for one form per turn:
+- **FP32**: The reference graph's own form. Default, and what every parity test compares against.
+- **INT8**: One signed byte per element plus an FP16 scale per KV head and token, using DynaMoE's `scale = max(abs(x), 1e-7) / 127` rule. 75% less KV memory, which is what makes a long conversation affordable on a 16 GB Mac - and it is the faster form at depth, not the cheaper-but-slower one: at 32,768 positions a walk runs 56.6 ms per position at INT8 against 59.8-60.2 at FP32, with the same greedy continuation.
+
+The choice applies to the next turn: the cache, the device staging buffers, and the reported context budget are all priced at the form it selects. Switching mid-conversation re-prefills, because the pinned prefix's bytes are only valid in the form that wrote them. Both forms batch their prefill - up to eight positions per schedule - so choosing INT8 costs nothing at the front of a long prompt either.
 
 ### Speculative MoE Lookahead Prefetching
 When running sparse MoE models in SSD streaming mode:
 - **Lookahead Prefetching**: Predicts upcoming layer expert activations and triggers asynchronous kernel paging (`POSIX_MADV_WILLNEED`) via a background thread pool before the GPU finishes the current layer.
-- **Prefetch Depth**: Number of layers ahead to issue prefetch instructions ($1\text{–}4$). Recommended: $2$.
+- **Prefetch Depth**: Number of layers ahead to issue prefetch instructions ($1\text{–}2$, default $1$). Recommended: $2$.
 
 ### Live Diagnostics & Working Set Metrics
 - **DynaMoE Memory**: Total RAM attributable to DynaMoE — Darwin's `phys_footprint` (dirty heap, compressed memory, IOKit/GPU, including the FlashMoE pinned backbone) **plus** the clean file-backed model weights held in the Unified Memory Buffer Cache. Activity Monitor's *Memory* column shows only the footprint, so it omits those multi-GB weight pages; the cache share is reclaimable under memory pressure. The tooltip breaks the total into footprint, cache, and resident pages (RSIZE).
 - **Cache Hit Rate**: Percentage of expert routing requests served directly from RAM without SSD I/O.
-- **Paging Latency**: Time spent by the I/O pool reading expert slices from disk.
 - **Prefetch Efficiency**: Ratio of prefetched pages that were successfully utilized.
 
 ### Cache Maintenance: Flush vs. Pre-Fault
@@ -386,8 +393,13 @@ The **Agent & Tools** section configures DynaMoE's autonomous agent engine, tool
 - **Agent Working Directory**: Defines the sandboxed local filesystem directory for file read/write operations and terminal command execution. DynaMoE restricts file modifications to this directory to protect your operating system.
 
 ### Safety Limits
-- **Max Tool Output Character Length**: Caps the maximum length of `stdout`/`stderr` returned by tools (1,000 to 16,000 characters). Prevents large file dumps from exhausting model context windows.
+- **Max Tool Output (tokens)**: Token budget per tool result (1,000 to 16,000 tokens, `dynamoe_max_tool_output_length`). Observations are rendered as plain text and truncated head/tail at line boundaries, which prevents large file dumps from exhausting the context window.
 - **Max Autonomous Steps**: Hard limit on sequential tool execution cycles (1 to 100 steps) per user prompt. Prevents infinite tool-calling loops. Past about 40 steps a local model usually exhausts the KV budget first, so the run stops with a capacity error rather than the step limit.
+- **Turbo Mode** (`dynamoe_agent_turbo_mode`): when on, state-changing tool calls run without an approval card. It never bypasses a call that edits DynaMoE's own preferences (`defaults write` on the app's domain, a `plutil` edit of its plist, `killall cfprefsd`), and an MCP call is always state-changing.
+- **Grammar-Constrained Tool Sampling** (`dynamoe_agent_grammar_masking`, default on): masks impossible tokens so a tool call cannot be emitted malformed.
+- **Subagents** (`dynamoe_subagent_*`): the delegated-run backend and cloud model, per-provider and per-session cost caps, the local cost limit, queue and approval timeouts, retention (days and run count), notifications, and AFM capacity. See SUBAGENTS.md for what each one bounds.
+- **Codebase Indexing**: builds the local semantic index (Apple `NaturalLanguage` embeddings, a Metal cosine kernel, BM25 and Reciprocal Rank Fusion) that `codebase_search` reads.
+- **Custom Paths & Fallbacks**: loads a model from a folder or a single safetensors file outside the Hugging Face cache, e.g. from an external SSD.
 - **No Limit**: turns the step ceiling off (`dynamoe_agent_max_steps_unlimited`). The slider keeps your last finite number and goes inert, so switching back restores it; the step value label is hidden while the switch is on, since the switch itself says the run is uncapped. A run is then bounded only by the model calling `complete`, a tool loop guard (a failed-call streak, a repeated identical call, or the web-search budget of 6 per run), the model's context limit (the KV budget for local weights, the context window for a cloud provider), or **Stop**. Use it for long autonomous work — a large refactor or a multi-file migration — where a fixed count would cut the agent off mid-task. The cost is transcript growth: every extra step appends an assistant message and lengthens the prompt, so a local model on a small machine will usually hit its KV ceiling long before any count would have stopped it. Also settable via `defaults write DRP.DynaMoE dynamoe_agent_max_steps_unlimited -bool true`.
 
 ### Plan Mode (Read-Only Architect)
@@ -659,8 +671,9 @@ The **Local Inference Server** section turns DynaMoE into a local API server: th
 │  Reasoning in Content: [OFF]                                           │
 │                                                                        │
 │  Connecting Clients:                                                   │
-│  Available Endpoints: POST /v1/chat/completions, POST /v1/messages,    │
-│                       GET /v1/models, GET /health                      │
+│  Available Endpoints: POST /v1/chat/completions (OpenAI) and           │
+│                       POST /v1/messages (Anthropic), streaming +       │
+│                       non-streaming. GET /v1/models, GET /health.      │
 │  Model Name:          [loaded model name] [Copy]                       │
 │  Max Tokens Default:  [Generation tab value]                           │
 └────────────────────────────────────────────────────────────────────────┘
@@ -677,18 +690,19 @@ The **Local Inference Server** section turns DynaMoE into a local API server: th
 - **Queued Turns**, **Requests In Flight**, **Total Requests**: The in-process queue depth (including the running turn), the completions being handled right now, and the total accepted since launch. **Authentication** reports whether an API key is required.
 
 ### Endpoints & Authentication
-- `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic), each streaming (SSE) or non-streaming, plus `GET /v1/models` and `GET /health` (`status`, `model_loaded`, `model`, `engine_active`).
+- `POST /v1/chat/completions` and `POST /v1/completions` (OpenAI), `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic), each streaming (SSE) or non-streaming where the protocol allows, plus `GET /v1/models`, `GET /v1/models/:model_id` and `GET /health` (`status`, `model_loaded`, `model`, `engine_active`). `/v1/responses` and `/v1/embeddings` are deliberately not served and answer 404.
 - Set an API key to require it as `Authorization: Bearer <key>` (OpenAI convention) or `x-api-key: <key>` (Anthropic convention). An empty key accepts any local process. Changes apply immediately.
 
 ### Reasoning in Content
 - **Reasoning in Content** (OpenAI endpoint only): When on, reasoning is folded into `content` inside the model's own reasoning tags instead of being reported as `reasoning_content` deltas, so clients that ignore that extension still display it, and they echo it back on the next turn.
 
 ### Queueing & Guardrails
-- **One turn at a time**: The engine is single-flight, so concurrent requests queue in arrival order and queued streaming clients receive SSE heartbeats so they never idle-timeout while waiting. A request that arrives while an in-app response is generating is answered with `503` once it reaches the front of the queue.
+- **One turn at a time**: The engine is single-flight, so concurrent requests queue in arrival order and queued streaming clients receive SSE heartbeats so they never idle-timeout while waiting. A request that arrives while an in-app response is generating WAITS for the slot, and is rejected with `408` only when the queue deadline expires.
 - **Queue deadline**: `dynamoe_server_queue_timeout` (default 120 seconds) rejects requests that wait too long with `408` (or an SSE error). `0` waits indefinitely.
 - **Prompt ceiling**: `dynamoe_server_max_prompt_tokens` (default 262,144 tokens) rejects oversized prompts with `400` before prefill. `0` disables the check.
 - **KV capacity**: before prefill, the turn is priced against the KV cache this machine can actually provision (RAM minus the model footprint minus a 2.5 GB working reserve, at the configured KV precision and the model's real sliding-window layout). A prompt that cannot fit is rejected with `400` and `"code": "context_length_exceeded"`; the message names the budget, the affordable rows and the reserve involved. The memory budget always wins, so a tools-enabled turn's session reserve is capped to what the machine affords rather than refusing prompts it could serve.
 - **Agent session reserve**: `dynamoe_agent_session_floor` (default 8,192 rows) is the KV headroom a tools-enabled turn keeps for its multi-step loop, in-app and for API clients alike; plain chat turns reserve 2,048. Lower it on a memory-constrained Mac with `defaults write DRP.DynaMoE dynamoe_agent_session_floor -int 4096`. `0` restores the default, and values above the turn's row ceiling are clamped to it.
+- **Request log**: every request writes one row to `~/Library/Application Support/DynaMoE/logs/server-requests.sqlite` (30-day / 20,000-row retention). **Store Request Content** (`dynamoe_server_log_store_bodies`, default off) additionally records request and response bodies; a client that sends `store: false` is never retained regardless of the switch. Authorization headers and the API key never reach a row.
 - **Multi-turn prefix reuse**: A client resends the whole conversation every turn, so the server records the last completed turn (reasoning included) and replays it whenever the echoed history matches, letting a follow-up extend the pinned prompt instead of re-prefilling it. Reuse is refused whenever the history, rendered system prompt or echoed answer no longer match.
 
 ### Client Setup
@@ -811,7 +825,7 @@ For local weights, vision is a property of the checkpoint rather than a switch: 
   - **Thinking Mode (Coder)**: $T=1.00$, $\text{Top-}P=0.95$, $\text{Top-}K=20$, $\text{RepPen}=1.00$, $\text{PresPen}=0.00$.
   - **Instruct Mode (Assistant)**: $T=0.70$, $\text{Top-}P=0.80$, $\text{Top-}K=20$, $\text{RepPen}=1.00$, $\text{PresPen}=1.50$.
 - **Memory Execution Mode**: `Auto (Smart)`.
-- **Memory Budget Mode**: `Balanced (16GB)` or `High Capacity (24GB)`.
+- **Memory Budget Mode**: `16 GB`.
 - **KV Cache Precision**: `FP16`.
 - **Speculative Prefetching**: Enabled (`true`), Lookahead Depth: `2`.
 
@@ -831,7 +845,7 @@ For local weights, vision is a property of the checkpoint rather than a switch: 
 #### Q: Why is repetition penalty set to 1.0 in the Coder profile?
 **A:** In programming, repeating variable names, structural brackets, indentations, and language keywords is required. Applying a repetition penalty $> 1.0$ forces the model to invent erroneous synonyms for identifiers and omit required syntax. Use **Presence Penalty ($0.0\text{–}0.1$)** instead if you want mild topic variety.
 
-#### Q: What does "Repack Model for Fast Streaming" do?
+#### Q: What does "FlashMoE Repack" do?
 **A:** It converts scattered expert weights across multiple SafeTensors shards into contiguous per-layer binary files (`packed_experts/layer_XX.bin`), enabling DynaMoE to stream active MoE experts via high-speed POSIX direct I/O without disk seek latency.
 
 #### Q: How do I restore default settings?
