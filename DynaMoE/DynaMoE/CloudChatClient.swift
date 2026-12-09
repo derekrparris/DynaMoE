@@ -1190,9 +1190,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// Shapes, in order: models.dev's `reasoning_options` entries of type
     /// effort, a `variants` object (or array of variant records) whose keys
     /// name effort levels, this app's own `capabilities.reasoning_effort_values`
-    /// convention, and a bare `reasoning_effort_values` array. `reasoning:
-    /// false` is a definite "no control" and answers an EMPTY list, while
-    /// `reasoning: true` with no values stays nil: unknown, never "any value".
+    /// convention, a bare `reasoning_effort_values` array, Synthetic's
+    /// `reasoning_parameters.efforts`, and OpenCode Zen's
+    /// `capabilities.reasoning.effort`. `reasoning: false` -- and a
+    /// `capabilities.reasoning` object saying `supported: false` -- is a
+    /// definite "no control" and answers an EMPTY list, while a supported
+    /// model with no values stays nil: unknown, never "any value".
     private nonisolated static func reasoningEffortValues(in entry: [String: Any]) -> [String]? {
         if let reasoning = entry["reasoning"] as? Bool, reasoning == false { return [] }
 
@@ -1221,9 +1224,32 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         if let list = entry["reasoning_effort_values"] as? [String] {
             values.append(contentsOf: list)
         }
+        // Two gateways publish the ladder on the model entry itself rather
+        // than in a field this app invented: Synthetic names it as
+        // `reasoning_parameters.efforts`, OpenCode Zen nests it under
+        // `capabilities.reasoning.effort`. Both are authoritative in a way a
+        // probe cannot be -- a probe learns only from a refusal, so a provider
+        // that ACCEPTS an unknown value teaches it nothing.
+        if let parameters = entry["reasoning_parameters"] as? [String: Any] {
+            values.append(contentsOf: effortWords(parameters["efforts"]))
+        }
+        if let capabilities = entry["capabilities"] as? [String: Any],
+           let reasoning = capabilities["reasoning"] as? [String: Any] {
+            if let supported = reasoning["supported"] as? Bool, supported == false { return [] }
+            values.append(contentsOf: effortWords(reasoning["effort"]))
+            values.append(contentsOf: effortWords(reasoning["efforts"]))
+        }
 
         let ordered = CloudReasoningVocabulary.canonicalOrder(values)
         return ordered.isEmpty ? nil : ordered
+    }
+
+    /// A published list of effort words, tolerating a lone string. Anything
+    /// else (an object, a number) is not a ladder and contributes nothing.
+    private nonisolated static func effortWords(_ value: Any?) -> [String] {
+        if let list = value as? [String] { return list }
+        if let single = value as? String { return [single] }
+        return []
     }
 
     /// Reads a catalog number without inventing one. JSON bridges booleans as

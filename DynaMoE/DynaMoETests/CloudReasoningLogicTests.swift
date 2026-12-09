@@ -256,7 +256,12 @@ final class CloudReasoningLogicTests: XCTestCase {
           {"id":"c","capabilities":{"reasoning_effort_values":["medium","minimal"]}},
           {"id":"d","reasoning_effort_values":["high"]},
           {"id":"e","reasoning":false},
-          {"id":"f","reasoning":true}
+          {"id":"f","reasoning":true},
+          {"id":"g","reasoning_parameters":{"efforts":["xhigh","none","low","high"]}},
+          {"id":"h","capabilities":{"reasoning":{"supported":true,"toggle":true,"effort":["low","high","max"]}}},
+          {"id":"i","capabilities":{"reasoning":{"supported":false,"effort":["low","high"]}}},
+          {"id":"j","capabilities":{"reasoning":{"supported":true,"toggle":true}}},
+          {"id":"k","capabilities":{"reasoning":{"supported":true,"effort":"max"}}}
         ]}
         """
         let entries = OpenAICloudChatService.decodeModelCatalog(from: Data(json.utf8))
@@ -270,6 +275,85 @@ final class CloudReasoningLogicTests: XCTestCase {
         XCTAssertEqual(reasoning("d"), ["high"])
         XCTAssertEqual(reasoning("e"), [], "reasoning:false is a definite no, not unknown")
         XCTAssertNil(reasoning("f"), "reasoning:true with no values is unknown, never any value")
+        XCTAssertEqual(
+            reasoning("g"),
+            ["none", "low", "high", "xhigh"],
+            "Synthetic publishes the ladder on the entry itself"
+        )
+        XCTAssertEqual(
+            reasoning("h"),
+            ["low", "high", "max"],
+            "OpenCode Zen nests the ladder under capabilities.reasoning"
+        )
+        XCTAssertEqual(
+            reasoning("i"),
+            [],
+            "a published supported:false is a definite no, and outranks a list beside it"
+        )
+        XCTAssertNil(reasoning("j"), "a toggle with no values is unknown, never any value")
+        XCTAssertEqual(reasoning("k"), ["max"], "a lone word is still a ladder")
+    }
+
+    /// The composer needs an answer it can RESOLVE, not merely a decoded entry:
+    /// these are the payloads the two real gateways return, and neither host has
+    /// a fallback row, so an unresolvable model is exactly the reported symptom
+    /// (a Reasoning menu that offers only Default).
+    func testAGatewaysPublishedLadderReachesTheComposerThroughTheStore() throws {
+        let synthetic = """
+        {"data":[{"id":"hf:zai-org/GLM-5.3","reasoning_parameters":{"efforts":["low","high","max"]}}]}
+        """
+        let openCode = """
+        {"object":"list","data":[{"id":"deepseek-v4.1-flash",
+          "capabilities":{"tools":{"supported":true},
+                          "reasoning":{"supported":true,"toggle":true,"effort":["low","high","max"]}}}]}
+        """
+        for (host, payload, model) in [
+            ("https://api.synthetic.new/openai/v1", synthetic, "hf:zai-org/GLM-5.3"),
+            ("https://opencode.ai/zen/v1", openCode, "deepseek-v4.1-flash")
+        ] {
+            let provider = CloudProvider(
+                id: "gateway",
+                displayName: "Gateway",
+                openAIBaseURL: URL(string: host)!
+            )
+            let defaults = makeDefaults()
+            XCTAssertNil(
+                CloudReasoningPolicy.resolve(modelId: model, provider: provider, defaults: defaults),
+                "nothing is known before the catalog is read, which is why the menu was empty"
+            )
+            let entries = OpenAICloudChatService.decodeModelCatalog(from: Data(payload.utf8))
+            CloudReasoningPolicy.setObserved(
+                CloudReasoningCatalog.ladders(from: entries),
+                forProviderId: provider.id,
+                defaults: defaults
+            )
+            let ladder = CloudReasoningPolicy.resolve(
+                modelId: model,
+                provider: provider,
+                defaults: defaults
+            )
+            XCTAssertEqual(ladder?.options, ["low", "high", "max"], host)
+            XCTAssertEqual(ladder?.source, .catalog, host)
+        }
+    }
+
+    func testACatalogSilentAboutAModelStoresNoLadderForIt() {
+        let entries = [
+            CloudModelCatalogEntry(id: "names-levels", reasoningEffortValues: ["low", "high"]),
+            CloudModelCatalogEntry(id: "says-none", reasoningEffortValues: []),
+            CloudModelCatalogEntry(id: "says-nothing", reasoningEffortValues: nil),
+            CloudModelCatalogEntry(id: "   ", reasoningEffortValues: ["low", "high"])
+        ]
+        let ladders = CloudReasoningCatalog.ladders(from: entries)
+        XCTAssertEqual(ladders["names-levels"]?.options, ["low", "high"])
+        XCTAssertEqual(ladders["names-levels"]?.source, .catalog)
+        XCTAssertEqual(
+            ladders["says-none"]?.options,
+            [],
+            "an empty list is an answer -- no levels -- so no probe is spent on it"
+        )
+        XCTAssertNil(ladders["says-nothing"], "silence is not an answer")
+        XCTAssertNil(ladders[""])
     }
 
     // MARK: - Request shape

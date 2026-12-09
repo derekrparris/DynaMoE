@@ -277,6 +277,30 @@ nonisolated public enum CloudReasoningFallback {
     }
 }
 
+// MARK: - Catalog ladders
+
+/// What a provider's `/models` payload says about effort values, keyed by
+/// upstream model id.
+///
+/// One converter for both readers -- the Settings sync and the composer's own
+/// discovery -- because a second copy is how two paths start disagreeing about
+/// the same payload. A model the catalog is silent about is simply absent from
+/// the map, which is how a caller tells "no answer" from "an answer that names
+/// no levels".
+nonisolated public enum CloudReasoningCatalog {
+    public static func ladders(
+        from catalog: [CloudModelCatalogEntry]
+    ) -> [String: CloudReasoningLadder] {
+        var result: [String: CloudReasoningLadder] = [:]
+        for entry in catalog {
+            let model = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !model.isEmpty, let values = entry.reasoningEffortValues else { continue }
+            result[model] = CloudReasoningLadder(options: values, source: .catalog)
+        }
+        return result
+    }
+}
+
 // MARK: - Policy store
 
 /// What is known about each cloud model's reasoning ladder, and where the

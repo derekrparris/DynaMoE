@@ -1403,12 +1403,15 @@ struct ContentView: View {
     /// Asks the provider, once per model per process, which reasoning levels it
     /// accepts, so the composer's menu can appear without a Settings trip.
     ///
-    /// Only when nothing is known already: a catalog ladder or an operator
-    /// override is a better answer than a probe. The probe is a
-    /// deliberately-refused request (normally unbilled, and the whole reason
-    /// `CloudReasoningProbe` exists); a failure just leaves the menu on
-    /// Default. It runs detached from the activation because a send awaits
-    /// that task and must not wait for discovery.
+    /// Two sources, cheapest and most authoritative first. The provider's own
+    /// `/models` catalog is a GET -- unbilled -- and it answers for every model
+    /// at once, which is the only way a gateway that PUBLISHES its ladder
+    /// (Synthetic, OpenCode Zen) can be read: a probe learns solely from a
+    /// refusal, so a provider that accepts the sentinel value teaches it
+    /// nothing. The probe is the fallback for a catalog that is silent about
+    /// this model. A failure of either just leaves the menu on Default. It runs
+    /// detached from the activation because a send awaits that task and must
+    /// not wait for discovery.
     private func startReasoningDiscovery(provider: CloudProvider, providerModelId: String) {
         guard CloudReasoningPolicy.resolve(modelId: providerModelId, provider: provider) == nil else { return }
         let key = "\(provider.id)|\(providerModelId)"
@@ -1418,6 +1421,26 @@ struct ContentView: View {
         guard CloudSecretStore.shared.hasCurrentCredential(providerId: provider.id),
               let client = CloudChatClient.makeStored(provider: provider) else { return }
         Task { @MainActor in
+            // Merged into the existing store rather than replacing it: this
+            // pass knows what the catalog published, not what a probe or an
+            // earlier sync already learned about other models.
+            if case .success(let catalog) = await client.fetchModelCatalog() {
+                var observed = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
+                var changed = false
+                for (model, ladder) in CloudReasoningCatalog.ladders(from: catalog)
+                where observed[model] != ladder {
+                    observed[model] = ladder
+                    changed = true
+                }
+                if changed {
+                    CloudReasoningPolicy.setObserved(observed, forProviderId: provider.id)
+                    reasoningDiscoveryRevision &+= 1
+                }
+            }
+            // Re-resolved, not read from the loop above: a refusal for this
+            // model outranks a catalog ladder, and only a ladder the endpoint
+            // itself named should clear that refusal.
+            guard CloudReasoningPolicy.resolve(modelId: providerModelId, provider: provider) == nil else { return }
             let outcome = await client.probeReasoningLadder(model: providerModelId)
             guard case .ladder(let options) = outcome else { return }
             var observed = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)

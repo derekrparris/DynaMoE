@@ -1055,10 +1055,9 @@ struct CloudProvidersSettingsView: View {
                 var reasoning: [String: CloudReasoningLadder] = CloudReasoningPolicy
                     .observedLadders(forProviderId: provider.id)
                     .filter { chatIdSet.contains($0.key) }
-                for entry in catalog where chatIdSet.contains(entry.id) {
-                    if let values = entry.reasoningEffortValues {
-                        reasoning[entry.id] = CloudReasoningLadder(options: values, source: .catalog)
-                    }
+                for (modelId, ladder) in CloudReasoningCatalog.ladders(from: catalog)
+                where chatIdSet.contains(modelId) {
+                    reasoning[modelId] = ladder
                 }
                 // The operator pressed Test & Sync: that is the request to ask
                 // the provider again, so the in-process latch from an earlier
