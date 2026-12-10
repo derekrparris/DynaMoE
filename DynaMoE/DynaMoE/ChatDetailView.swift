@@ -54,11 +54,13 @@ struct ChatDetailView: View {
     /// Whether the model's chat template exposes graded thinking levels
     /// (Spark X2.6's `reasoning_effort`). When false, the plain On/Off menu shows.
     var supportsThinkingLevels: Bool = false
-    /// The reasoning-effort values a CLOUD model accepts, in canonical order.
-    /// Empty does not hide the control: a cloud conversation always gets the
-    /// Reasoning menu, and with no known ladder it offers Default plus a
-    /// pointer to Settings, where the ladder is discovered or typed.
-    var cloudReasoningOptions: [String] = []
+    /// What this CLOUD model knows about reasoning: an accepted ladder, a
+    /// definite "no control", or nothing discovered yet. Never hides the
+    /// control -- a cloud conversation always gets the Reasoning menu, and the
+    /// three states say different things inside it.
+    var cloudReasoningChoices: CloudReasoningChoices = .unknown
+    /// The values this model accepts, empty when it has none.
+    private var cloudReasoningOptions: [String] { cloudReasoningChoices.options }
 
     /// The conversation's chosen effort, in the provider's own spelling. nil
     /// renders "Default" and the request omits the field. Read through the
@@ -79,6 +81,19 @@ struct ChatDetailView: View {
 
     private func setCloudReasoningEffort(_ effort: String?) {
         $session.wrappedValue?.cloudReasoningEffort = effort
+    }
+
+    /// The menu's tooltip, per state: an undiscovered ladder and a model with
+    /// no control at all must not read the same.
+    private var cloudReasoningHelp: String {
+        switch cloudReasoningChoices {
+        case .noControl:
+            return "This provider offers no reasoning-effort control for this model, so no effort is sent"
+        case .unknown:
+            return "No reasoning levels discovered yet for this model; Default omits the field so the provider decides"
+        case .ladder:
+            return "Reasoning effort this cloud model accepts; Default omits the field so the provider decides"
+        }
     }
 
     /// Whether this conversation's backend is a cloud provider, independent of
@@ -1541,20 +1556,31 @@ struct ChatDetailView: View {
                                 }
                                 if cloudReasoningOptions.isEmpty {
                                     Divider()
-                                    Button("No effort levels discovered") {}
-                                        .disabled(true)
-                                    if let onOpenSettings {
-                                        Button(action: {
-                                            // The reasoning controls live on the
-                                            // Cloud Providers pane; land there
-                                            // rather than on the default tab.
-                                            UserDefaults.standard.set(
-                                                SettingsTab.cloud.rawValue,
-                                                forKey: SettingsTab.selectedDefaultsKey
-                                            )
-                                            onOpenSettings()
-                                        }) {
-                                            Label("Configure in Settings…", systemImage: "slider.horizontal.3")
+                                    // "Undiscovered" and "definitely none" are
+                                    // different answers: a model whose catalog
+                                    // says reasoning:false, or whose endpoint
+                                    // refused the field by name, is FIXED, so
+                                    // the Settings shortcut would be advice that
+                                    // cannot change anything.
+                                    if case .noControl = cloudReasoningChoices {
+                                        Button("This model has no reasoning control") {}
+                                            .disabled(true)
+                                    } else {
+                                        Button("No effort levels discovered") {}
+                                            .disabled(true)
+                                        if let onOpenSettings {
+                                            Button(action: {
+                                                // The reasoning controls live on the
+                                                // Cloud Providers pane; land there
+                                                // rather than on the default tab.
+                                                UserDefaults.standard.set(
+                                                    SettingsTab.cloud.rawValue,
+                                                    forKey: SettingsTab.selectedDefaultsKey
+                                                )
+                                                onOpenSettings()
+                                            }) {
+                                                Label("Configure in Settings…", systemImage: "slider.horizontal.3")
+                                            }
                                         }
                                     }
                                 }
@@ -1583,7 +1609,7 @@ struct ChatDetailView: View {
                             }
                             .menuStyle(.borderlessButton)
                             .fixedSize()
-                            .help("Reasoning effort this cloud model accepts; Default omits the field so the provider decides")
+                            .help(cloudReasoningHelp)
                             .transition(.opacity.combined(with: .scale))
                         } else if supportsThinking && !isCloudModelActive && supportsThinkingLevels {
                             let activeEffort: ThinkingEffort? = isThinkingEnabled ? (thinkingEffort ?? .high) : nil

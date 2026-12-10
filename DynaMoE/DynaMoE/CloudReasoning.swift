@@ -70,9 +70,14 @@ nonisolated public enum CloudReasoningVocabulary {
     /// explicit "off", not a missing value, so it reads as Off.
     public static func displayName(for value: String) -> String {
         let word = normalized(value)
-        if word == "none" { return "Off" }
-        if word.isEmpty { return "Default" }
-        return word.prefix(1).uppercased() + String(word.dropFirst())
+        switch word {
+        case "none": return "Off"
+        // The one canonical word no simple capitalisation reads: "Xhigh" is
+        // not what a provider means by it.
+        case "xhigh": return "Extra High"
+        case "": return "Default"
+        default: return word.prefix(1).uppercased() + String(word.dropFirst())
+        }
     }
 }
 
@@ -124,6 +129,12 @@ nonisolated public struct CloudReasoningLadder: Codable, Equatable, Sendable {
 nonisolated public enum CloudReasoningProbeOutcome: Equatable, Sendable {
     /// The refusal named a ladder.
     case ladder([String])
+    /// The endpoint refused the FIELD by name without naming a ladder, which is
+    /// an answer rather than silence: this model does not take
+    /// `reasoning_effort`. Recorded as a refusal, so the composer says "no
+    /// reasoning control" and a later pass does not spend the same request
+    /// again.
+    case refused
     /// The request was accepted, or refused for a reason that says nothing
     /// about `reasoning_effort`. Unknown, never "any value".
     case noLadder
@@ -140,11 +151,48 @@ nonisolated public enum CloudReasoningProbe {
     /// field, never which values it honours.
     public static let sentinel = "__dynamoe_probe__"
 
-    /// Whether a body is talking about the field at all. Both spellings:
-    /// providers write `reasoning_effort` and "reasoning effort".
+    /// Whether a body is talking about the field at all. Every spelling a
+    /// provider has been seen to use: `reasoning_effort`, "reasoning effort",
+    /// and the hyphenated/camel forms a JSON-schema validator prints.
     public static func namesReasoningEffortField(_ body: String) -> Bool {
-        let lower = body.lowercased()
-        return lower.contains("reasoning_effort") || lower.contains("reasoning effort")
+        fieldRange(in: body.lowercased()) != nil
+    }
+
+    /// Every spelling of the field name. None is a substring of another, so the
+    /// order only decides which one a body mentioning two of them is read from.
+    static let fieldSpellings = [
+        "reasoning_effort", "reasoning effort", "reasoning-effort", "reasoningeffort"
+    ]
+
+    static func fieldRange(in lower: String) -> Range<String.Index>? {
+        for spelling in fieldSpellings {
+            if let found = lower.range(of: spelling) { return found }
+        }
+        return nil
+    }
+
+    /// Phrases that introduce the LIST of accepted values, checked on the words
+    /// that follow the subject rather than on the whole body: `"must be one of
+    /// 'minimal' or 'max'"` announces its list BEFORE the first value, so its
+    /// first value is an option and must survive.
+    static let listIntroducingPhrases = [
+        "supported values", "supported options", "valid values", "allowed values",
+        "accepted values", "available values", "possible values", "values are",
+        "options are", "choose from", "must be one of", "should be one of",
+        "is one of", "use one of", "here are"
+    ]
+
+    /// The bare adjectives. On their own they introduce a list only when MORE
+    /// than one value follows, because "supported on this endpoint" written
+    /// after a legitimate first value says nothing about that value.
+    static let listIntroducingWords = [
+        "supported", "supports", "valid", "allowed", "accepted", "acceptable",
+        "available", "possible", "choose", "options", "values"
+    ]
+
+    static func announcesList(_ tail: String, withValuesFollowing count: Int) -> Bool {
+        if listIntroducingPhrases.contains(where: { tail.contains($0) }) { return count >= 1 }
+        return count >= 2 && listIntroducingWords.contains(where: { tail.contains($0) })
     }
 
     /// The ladder a refusal body names, or nil.
@@ -156,9 +204,7 @@ nonisolated public enum CloudReasoningProbe {
     /// unknown ones is `CloudReasoningVocabulary.canonicalOrder`'s job.
     public static func ladder(fromRefusalBody body: String) -> [String]? {
         let lower = body.lowercased()
-        guard namesReasoningEffortField(lower),
-              let field = lower.range(of: "reasoning_effort") ?? lower.range(of: "reasoning effort")
-        else { return nil }
+        guard let field = fieldRange(in: lower) else { return nil }
         let tail = String(lower[field.upperBound...])
         let separators = CharacterSet(charactersIn: ",|/ \n\t\r;:")
             .union(.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-_\"'`")))
@@ -174,8 +220,11 @@ nonisolated public enum CloudReasoningProbe {
         ]
         var tokens: [String] = []
         var quoted: Set<String> = []
-        var sawSubject = false
-        for raw in rawTokens {
+        var subject: String?
+        var subjectWasQuoted = false
+        var subjectRawIndex = 0
+        var afterSubject: [String] = []
+        for (index, raw) in rawTokens.enumerated() {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             let wasQuoted = trimmed.first.map { "\"'`[]()<>".contains($0) } ?? false
             let word = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`[](){}<>"))
@@ -195,10 +244,29 @@ nonisolated public enum CloudReasoningProbe {
             // is that a ladder whose FIRST value this build has never heard of is
             // missed, which is the conservative direction (the probe, the
             // override and Test & Sync's re-probe all still answer).
-            let isSubject = !sawSubject
-            sawSubject = true
-            if wasQuoted && !isSubject { quoted.insert(word) }
+            if subject == nil {
+                subject = word
+                subjectWasQuoted = wasQuoted
+                subjectRawIndex = index
+            } else {
+                afterSubject.append(word)
+                if wasQuoted { quoted.insert(word) }
+            }
             tokens.append(word)
+        }
+        // A QUOTED subject is the rejected value when the words after it
+        // introduce a list: "Invalid value for reasoning_effort: 'high'.
+        // Supported values are: low, medium." used to yield low, medium AND
+        // high -- a KNOWN value the endpoint had just refused, so picking it
+        // re-sent the failed request. The rule is deliberately narrow: the
+        // subject must be quoted and the list must be announced AFTER it.
+        if subjectWasQuoted,
+           announcesList(
+               rawTokens.dropFirst(subjectRawIndex + 1).joined(separator: " "),
+               withValuesFollowing: afterSubject.count
+           ),
+           let subject, tokens.first == subject {
+            tokens.removeFirst()
         }
         // At least two KNOWN values must be present before any ladder is
         // believed. Prose after the field name ("reasoning_effort is not
@@ -307,6 +375,35 @@ nonisolated public enum CloudReasoningCatalog {
     }
 }
 
+// MARK: - Resolution
+
+/// What the composer knows about ONE model's reasoning control.
+///
+/// Three states rather than an optional ladder, because "nothing discovered
+/// yet" and "this model has no reasoning control" are DIFFERENT answers that
+/// both used to arrive as an empty list: a catalog publishing `reasoning: false`
+/// and an endpoint that refused the field by name are definite, so offering
+/// "Configure in Settings…" for them was advice that could never change the
+/// answer.
+nonisolated public enum CloudReasoningChoices: Equatable, Sendable {
+    /// Nothing is known yet. The menu keeps Default and points at Settings,
+    /// where the ladder is discovered or typed.
+    case unknown
+    /// The model has no reasoning control: its catalog said so, or the endpoint
+    /// refused `reasoning_effort` by name.
+    case noControl
+    /// The values this model accepts.
+    case ladder(CloudReasoningLadder)
+
+    /// The ladder a SEND should use, or nil when the field must be omitted.
+    public var ladder: CloudReasoningLadder? {
+        guard case .ladder(let ladder) = self else { return nil }
+        return ladder
+    }
+
+    public var options: [String] { ladder?.options ?? [] }
+}
+
 // MARK: - Policy store
 
 /// What is known about each cloud model's reasoning ladder, and where the
@@ -341,11 +438,21 @@ nonisolated public enum CloudReasoningPolicy {
 
     /// Every observed ladder for one provider, keyed by upstream model id.
     /// Entries this build cannot decode are skipped here and kept on disk.
+    ///
+    /// One decode for the whole blob, with the per-entry pass kept as the
+    /// fallback for the case it exists for: a gateway can publish hundreds of
+    /// models, and re-serializing and re-decoding each entry separately is
+    /// hundreds of JSON round trips per resolve.
     public static func observedLadders(
         forProviderId providerId: String,
         defaults: UserDefaults = .standard
     ) -> [String: CloudReasoningLadder] {
-        let raw = rawObject(forKey: observedKey(for: providerId), defaults: defaults)
+        let key = observedKey(for: providerId)
+        if let data = defaults.data(forKey: key),
+           let decoded = try? JSONDecoder().decode([String: CloudReasoningLadder].self, from: data) {
+            return decoded
+        }
+        let raw = rawObject(forKey: key, defaults: defaults)
         var result: [String: CloudReasoningLadder] = [:]
         for (model, value) in raw {
             guard JSONSerialization.isValidJSONObject(value),
@@ -412,19 +519,7 @@ nonisolated public enum CloudReasoningPolicy {
         provider: CloudProvider,
         defaults: UserDefaults = .standard
     ) -> CloudReasoningLadder? {
-        let model = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !model.isEmpty else { return nil }
-        return resolve(
-            modelId: model,
-            override: overrides(forProviderId: provider.id, defaults: defaults)[model],
-            refused: refusedModels(forProviderId: provider.id, defaults: defaults).contains(model),
-            observed: observedLadder(
-                forModelId: model,
-                providerId: provider.id,
-                defaults: defaults
-            ),
-            fallback: CloudReasoningFallback.ladder(provider: provider, modelId: model)
-        )
+        resolveChoices(modelId: modelId, provider: provider, defaults: defaults).ladder
     }
 
     /// The precedence chain as a pure function of already-read facts, so a view
@@ -437,16 +532,62 @@ nonisolated public enum CloudReasoningPolicy {
         observed: CloudReasoningLadder?,
         fallback: CloudReasoningLadder?
     ) -> CloudReasoningLadder? {
+        resolveChoices(
+            modelId: modelId,
+            override: override,
+            refused: refused,
+            observed: observed,
+            fallback: fallback
+        ).ladder
+    }
+
+    /// The same answer with "definitely nothing to choose" kept apart from
+    /// "nothing discovered", which is what the composer needs to stop offering
+    /// a Settings shortcut for a model that is fixed.
+    public static func resolveChoices(
+        modelId: String,
+        provider: CloudProvider,
+        defaults: UserDefaults = .standard
+    ) -> CloudReasoningChoices {
         let model = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !model.isEmpty else { return nil }
+        guard !model.isEmpty else { return .unknown }
+        return resolveChoices(
+            modelId: model,
+            override: overrides(forProviderId: provider.id, defaults: defaults)[model],
+            refused: refusedModels(forProviderId: provider.id, defaults: defaults).contains(model),
+            observed: observedLadder(
+                forModelId: model,
+                providerId: provider.id,
+                defaults: defaults
+            ),
+            fallback: CloudReasoningFallback.ladder(provider: provider, modelId: model)
+        )
+    }
+
+    public static func resolveChoices(
+        modelId: String,
+        override: [String]?,
+        refused: Bool,
+        observed: CloudReasoningLadder?,
+        fallback: CloudReasoningLadder?
+    ) -> CloudReasoningChoices {
+        let model = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { return .unknown }
         if let override, !override.isEmpty {
-            return CloudReasoningLadder(options: override, source: .override)
+            return .ladder(CloudReasoningLadder(options: override, source: .override))
         }
         // A refusal outranks a published ladder: the provider itself said the
         // field is unwelcome for this model.
-        if refused { return nil }
-        if let observed { return observed }
-        return fallback
+        if refused { return .noControl }
+        // An observed ladder with no options is the catalog's own "no control",
+        // not silence -- which is why it is a state rather than an empty list.
+        if let observed {
+            return observed.options.isEmpty ? .noControl : .ladder(observed)
+        }
+        if let fallback {
+            return fallback.options.isEmpty ? .noControl : .ladder(fallback)
+        }
+        return .unknown
     }
 
     /// The models a Test & Sync pass should probe, in registration order.

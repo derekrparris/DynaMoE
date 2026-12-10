@@ -273,9 +273,10 @@ struct CloudProvidersSettingsView: View {
                         Button("Clear") { clearModels(for: provider) }
                             // Clear is not "remove the provider": it forgets the
                             // catalog, while the facts that describe the MODELS
-                            // (hand-typed prices, recorded windows) survive, so a
-                            // re-sync does not lose them.
-                            .help("Forgets the registered model list. Recorded model prices and context windows are kept.")
+                            // (hand-typed prices, context windows, typed
+                            // reasoning overrides) survive, so a re-sync does
+                            // not lose them.
+                            .help("Forgets the registered model list and any reasoning levels or refusals discovered for this endpoint. Recorded model prices, context windows and typed reasoning overrides are kept.")
                     }
                     if !CloudReasoningPolicy.refusedModels(forProviderId: provider.id).isEmpty {
                         Button("Forget Reasoning Refusals") {
@@ -621,6 +622,12 @@ struct CloudProvidersSettingsView: View {
         var reasoningStatus: String {
             if let reasoning {
                 let list = reasoning.options.isEmpty ? "none" : reasoning.options.joined(separator: ", ")
+                // An override outranks a refusal -- the operator's claim is what
+                // the send path puts on the wire -- so the row has to say the
+                // refusal happened, or the two facts are silently merged.
+                if reasoning.source == .override, reasoningRefused {
+                    return "Effort override: \(list). This endpoint has refused reasoning_effort for this model; the override is still sent, so the next turn tests it."
+                }
                 switch reasoning.source {
                 case .override: return "Effort override: \(list)."
                 case .catalog: return "Effort published by the provider: \(list)."
@@ -945,11 +952,15 @@ struct CloudProvidersSettingsView: View {
             )
         }
         reasoningDrafts[provider.id]?[modelId] = nil
-        if let ladder = CloudReasoningPolicy.resolve(modelId: modelId, provider: provider) {
-            reasoningFeedback[feedbackKey] = ladder.options.isEmpty
-                ? "Saved; the provider publishes no reasoning control for this model."
-                : "Saved; the menu offers \(ladder.options.joined(separator: ", "))."
-        } else {
+        switch CloudReasoningPolicy.resolveChoices(modelId: modelId, provider: provider) {
+        case .ladder(let ladder):
+            reasoningFeedback[feedbackKey] = "Saved; the menu offers \(ladder.options.joined(separator: ", "))."
+        case .noControl:
+            // Reached by CLEARING the override, and by an endpoint that refused
+            // the field. Either way there is no menu to describe, so the
+            // feedback must not claim one was saved.
+            reasoningFeedback[feedbackKey] = "Cleared; this model has no reasoning control to offer."
+        case .unknown:
             reasoningFeedback[feedbackKey] = "Cleared; no reasoning ladder is known for this model."
         }
         // The composer caches the ladder it resolved; this is the signal that
@@ -1096,6 +1107,16 @@ struct CloudProvidersSettingsView: View {
                     case .ladder(let options):
                         reasoning[modelId] = CloudReasoningLadder(options: options, source: .probe)
                         learned.insert(modelId)
+                    case .refused:
+                        // The endpoint named the field and named no values.
+                        // That is a durable answer, so this pass records it
+                        // rather than leaving the model looking undiscovered
+                        // (and re-asked by every later pass).
+                        CloudReasoningPolicy.recordRefusal(model: modelId, providerId: provider.id)
+                        CloudReasoningMemory.shared.declineReasoningEffort(
+                            endpoint: provider.chatCompletionsURL.absoluteString,
+                            model: modelId
+                        )
                     case .noLadder:
                         continue
                     case .stopProbing:
@@ -1200,6 +1221,12 @@ struct CloudProvidersSettingsView: View {
         // Observed reasoning ladders and refusals are endpoint facts, like
         // observed windows; an operator override is a model fact and stays.
         CloudReasoningPolicy.clearEndpointState(forProviderId: provider.id)
+        // The durable refusal is gone, so the process latch learned from it must
+        // go too: leaving it made the field stay suppressed until relaunch or a
+        // sync, which is exactly the state Clear exists to leave behind.
+        CloudReasoningMemory.shared.allowReasoningEffort(
+            endpoint: provider.chatCompletionsURL.absoluteString
+        )
         testStates[provider.id] = .untested
         clearWindowState(forProviderId: provider.id)
         // The rescan is for the registered list; the bump is for the ladders it

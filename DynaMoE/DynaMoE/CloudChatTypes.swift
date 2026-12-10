@@ -231,6 +231,12 @@ public nonisolated struct CloudChatGenerationParams: Equatable, Sendable {
     /// string rather than `ThinkingEffort`: a provider names values the
     /// engine's two-level enum cannot represent.
     public var reasoningEffort: String?
+    /// Where `reasoningEffort` came from, in the one case that matters: an
+    /// operator override is a claim about the MODEL, so the process-lifetime
+    /// latch learned from one earlier refusal must not quietly drop it. The
+    /// menu would keep showing the override while the wire carried nothing,
+    /// which is a disagreement no operator can see.
+    public var reasoningEffortFromOverride: Bool
 
     public init(
         temperature: Double? = nil,
@@ -239,7 +245,8 @@ public nonisolated struct CloudChatGenerationParams: Equatable, Sendable {
         maxTokens: Int? = nil,
         stop: [String]? = nil,
         sessionKey: String? = nil,
-        reasoningEffort: String? = nil
+        reasoningEffort: String? = nil,
+        reasoningEffortFromOverride: Bool = false
     ) {
         self.temperature = temperature
         self.topP = topP
@@ -248,6 +255,7 @@ public nonisolated struct CloudChatGenerationParams: Equatable, Sendable {
         self.stop = stop
         self.sessionKey = sessionKey
         self.reasoningEffort = reasoningEffort
+        self.reasoningEffortFromOverride = reasoningEffortFromOverride
     }
 }
 

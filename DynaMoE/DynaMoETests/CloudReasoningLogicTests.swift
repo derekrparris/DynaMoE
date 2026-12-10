@@ -61,7 +61,30 @@ final class CloudReasoningLogicTests: XCTestCase {
         )
         XCTAssertEqual(CloudReasoningVocabulary.canonicalOrder([" Low ", "low"]), ["low"])
         XCTAssertEqual(CloudReasoningVocabulary.displayName(for: "none"), "Off")
-        XCTAssertEqual(CloudReasoningVocabulary.displayName(for: "xhigh"), "Xhigh")
+        XCTAssertEqual(
+            CloudReasoningVocabulary.displayName(for: "xhigh"),
+            "Extra High",
+            "the one canonical word plain capitalisation misreads"
+        )
+        XCTAssertEqual(CloudReasoningVocabulary.displayName(for: "high"), "High")
+        XCTAssertEqual(CloudReasoningVocabulary.displayName(for: ""), "Default")
+    }
+
+    /// Every spelling a provider or a JSON-schema validator prints for the same
+    /// field, because the retry and the refusal record both key on this.
+    func testEverySpellingOfTheFieldNameIsRecognised() {
+        for body in [
+            "reasoning_effort is not supported",
+            "reasoning effort is not supported",
+            "reasoning-effort is not supported",
+            "reasoningEffort is not supported",
+            "REASONING_EFFORT must be one of low, high"
+        ] {
+            XCTAssertTrue(CloudReasoningProbe.namesReasoningEffortField(body), body)
+        }
+        for body in ["invalid model", "max_tokens must be between 1 and 8192", "concurrency limit exceeded"] {
+            XCTAssertFalse(CloudReasoningProbe.namesReasoningEffortField(body), body)
+        }
     }
 
     // MARK: - Precedence
@@ -282,6 +305,54 @@ final class CloudReasoningLogicTests: XCTestCase {
                 fromRefusalBody: #"reasoning_effort must be one of "ultra" or "high""#
             )
         )
+        // A KNOWN value in the subject position is the rejected one too, when
+        // the words after it introduce the list. Offering it put `high` in the
+        // menu for an endpoint that had just refused `high`, so picking it
+        // re-sent the exact request that failed.
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: "Invalid value for reasoning_effort: 'high'. Supported values are: low, medium."
+            ),
+            ["low", "medium"],
+            "the subject was refused, so it is not an option"
+        )
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: "reasoning_effort: 'max' is not valid. Valid values are high, medium, low."
+            ),
+            ["low", "medium", "high"]
+        )
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: "Reasoning-effort 'off' is unsupported. Allowed: none, low, high."
+            ),
+            ["none", "low", "high"],
+            "a different spelling of the field plus a known subject"
+        )
+        // The rule stays narrow on purpose: a list announced BEFORE its first
+        // value keeps every member, and one further value is not a ladder.
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: #"reasoning_effort must be one of "high", "low" or "max""#
+            ),
+            ["low", "high", "max"],
+            "the subject here IS an option"
+        )
+        XCTAssertNil(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: "Invalid value for reasoning_effort: 'high'. Supported values are: low."
+            ),
+            "dropping the subject leaves one value, which is not a set"
+        )
+        // Recorded as a decision rather than a surprise: a BARE adjective after
+        // the subject with only one value left is too weak to drop it, so the
+        // rejected value can survive in that one shape.
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: "Invalid value for reasoning_effort: 'high'. Supported: medium."
+            ),
+            ["medium", "high"]
+        )
     }
 
     func testReasoningRefusalIsNotRetriedAsACacheKeyProblem() {
@@ -498,6 +569,201 @@ final class CloudReasoningLogicTests: XCTestCase {
         XCTAssertEqual(try body(of: forced)["reasoning_effort"] as? String, "high")
     }
 
+    // MARK: - Resolution states
+
+    /// "Nothing discovered" and "this model has no reasoning control" are
+    /// different answers. Collapsing them made the composer offer a Settings
+    /// shortcut for a model that is definitively fixed.
+    func testResolutionKeepsNoControlApartFromUnknown() {
+        func choices(
+            modelId: String = "m",
+            override: [String]? = nil,
+            refused: Bool = false,
+            observed: CloudReasoningLadder? = nil,
+            fallback: CloudReasoningLadder? = nil
+        ) -> CloudReasoningChoices {
+            CloudReasoningPolicy.resolveChoices(
+                modelId: modelId,
+                override: override,
+                refused: refused,
+                observed: observed,
+                fallback: fallback
+            )
+        }
+        XCTAssertEqual(choices(), .unknown)
+        XCTAssertEqual(choices(refused: true), .noControl)
+        XCTAssertEqual(
+            choices(observed: CloudReasoningLadder(options: [], source: .catalog)),
+            .noControl,
+            "a catalog reasoning:false is a definite no, not silence"
+        )
+        XCTAssertEqual(
+            choices(observed: CloudReasoningLadder(options: ["low", "high"], source: .catalog)),
+            .ladder(CloudReasoningLadder(options: ["low", "high"], source: .catalog))
+        )
+        XCTAssertEqual(
+            choices(
+                override: ["max"],
+                refused: true,
+                observed: CloudReasoningLadder(options: ["low"], source: .catalog)
+            ),
+            .ladder(CloudReasoningLadder(options: ["max"], source: .override)),
+            "an override still outranks a refusal"
+        )
+        XCTAssertEqual(choices(modelId: "   "), .unknown)
+        // The send path's view of the same facts.
+        XCTAssertNil(choices(refused: true).ladder)
+        XCTAssertEqual(choices(observed: CloudReasoningLadder(options: [], source: .catalog)).options, [])
+    }
+
+    /// Automatic discovery is worth a pass when nothing is known and when the
+    /// only answer is the FALLBACK TABLE this build ships. An unbilled `/models`
+    /// GET overrides an assumption, while an operator override and a refusal are
+    /// both answers.
+    func testDiscoveryRefreshesAnAssumedLadderButNotAConfirmedOne() {
+        XCTAssertTrue(ContentView.reasoningDiscoveryMayRefresh(.unknown))
+        XCTAssertTrue(
+            ContentView.reasoningDiscoveryMayRefresh(
+                .ladder(CloudReasoningLadder(options: ["low"], source: .table))
+            ),
+            "a table row is an assumption, and /models is a GET"
+        )
+        for source in [CloudReasoningLadder.Source.catalog, .probe, .override, .unknown] {
+            XCTAssertFalse(
+                ContentView.reasoningDiscoveryMayRefresh(
+                    .ladder(CloudReasoningLadder(options: ["low"], source: source))
+                ),
+                source.rawValue
+            )
+        }
+        XCTAssertFalse(ContentView.reasoningDiscoveryMayRefresh(.noControl))
+    }
+
+    // MARK: - Store lifecycle
+
+    /// A hand-typed override describes the MODEL, so re-pointing the provider
+    /// keeps it; the ladders and refusals it learned from the old endpoint do
+    /// not survive.
+    func testClearEndpointStateKeepsAnOperatorOverride() {
+        let defaults = makeDefaults()
+        let provider = makeProvider()
+        CloudReasoningPolicy.setObserved(
+            ["m": CloudReasoningLadder(options: ["low", "high"], source: .catalog)],
+            forProviderId: provider.id,
+            defaults: defaults
+        )
+        CloudReasoningPolicy.setOverride(
+            model: "m", options: ["max"], providerId: provider.id, defaults: defaults
+        )
+        CloudReasoningPolicy.recordRefusal(model: "other", providerId: provider.id, defaults: defaults)
+
+        CloudReasoningPolicy.clearEndpointState(forProviderId: provider.id, defaults: defaults)
+
+        XCTAssertTrue(
+            CloudReasoningPolicy.observedLadders(forProviderId: provider.id, defaults: defaults).isEmpty
+        )
+        XCTAssertTrue(
+            CloudReasoningPolicy.refusedModels(forProviderId: provider.id, defaults: defaults).isEmpty
+        )
+        XCTAssertEqual(
+            CloudReasoningPolicy.overrides(forProviderId: provider.id, defaults: defaults)["m"],
+            ["max"]
+        )
+    }
+
+    func testClearProviderStateDropsTheOverrideToo() {
+        let defaults = makeDefaults()
+        let provider = makeProvider()
+        CloudReasoningPolicy.setOverride(
+            model: "m", options: ["max"], providerId: provider.id, defaults: defaults
+        )
+        CloudReasoningPolicy.recordRefusal(model: "m", providerId: provider.id, defaults: defaults)
+
+        CloudReasoningPolicy.clearProviderState(forProviderId: provider.id, defaults: defaults)
+
+        XCTAssertTrue(
+            CloudReasoningPolicy.overrides(forProviderId: provider.id, defaults: defaults).isEmpty
+        )
+        XCTAssertTrue(
+            CloudReasoningPolicy.refusedModels(forProviderId: provider.id, defaults: defaults).isEmpty
+        )
+    }
+
+    /// Unregistering one model must leave its neighbours -- typed or recorded --
+    /// exactly as stored, in every store.
+    func testRemovingAModelLeavesItsNeighbours() {
+        let defaults = makeDefaults()
+        let provider = makeProvider()
+        CloudReasoningPolicy.setOverride(
+            model: "gone", options: ["max"], providerId: provider.id, defaults: defaults
+        )
+        CloudReasoningPolicy.setOverride(
+            model: "kept", options: ["low"], providerId: provider.id, defaults: defaults
+        )
+        CloudReasoningPolicy.setObserved(
+            [
+                "gone": CloudReasoningLadder(options: ["low"], source: .probe),
+                "kept": CloudReasoningLadder(options: ["high"], source: .probe)
+            ],
+            forProviderId: provider.id,
+            defaults: defaults
+        )
+        CloudReasoningPolicy.recordRefusal(model: "gone", providerId: provider.id, defaults: defaults)
+        CloudReasoningPolicy.recordRefusal(model: "kept", providerId: provider.id, defaults: defaults)
+
+        CloudReasoningPolicy.removeModel("gone", providerId: provider.id, defaults: defaults)
+
+        XCTAssertEqual(
+            CloudReasoningPolicy.overrides(forProviderId: provider.id, defaults: defaults),
+            ["kept": ["low"]]
+        )
+        XCTAssertEqual(
+            CloudReasoningPolicy.observedLadders(forProviderId: provider.id, defaults: defaults)["kept"]?.options,
+            ["high"]
+        )
+        XCTAssertNil(
+            CloudReasoningPolicy.observedLadders(forProviderId: provider.id, defaults: defaults)["gone"]
+        )
+        XCTAssertEqual(
+            CloudReasoningPolicy.refusedModels(forProviderId: provider.id, defaults: defaults),
+            ["kept"],
+            "the refusal for the model that is still registered must survive"
+        )
+        XCTAssertEqual(
+            CloudReasoningPolicy.resolve(
+                modelId: "kept", provider: provider, defaults: defaults
+            )?.source,
+            .override
+        )
+    }
+
+    /// The whole-blob decode must not cost an entry this build cannot read, and
+    /// must not fail because of one: the per-entry pass is the fallback.
+    func testAnUndecodableObservedNeighbourIsSkippedNotFatal() throws {
+        let defaults = makeDefaults()
+        let provider = makeProvider()
+        let key = CloudReasoningPolicy.observedKey(for: provider.id)
+        let raw: [String: Any] = [
+            "neighbour": "not-a-ladder",
+            "target": ["options": ["high", "low"], "source": "catalog"]
+        ]
+        defaults.set(
+            try JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys]),
+            forKey: key
+        )
+
+        let ladders = CloudReasoningPolicy.observedLadders(forProviderId: provider.id, defaults: defaults)
+        XCTAssertEqual(ladders["target"]?.options, ["low", "high"])
+        XCTAssertNil(ladders["neighbour"])
+
+        // A single-model write must leave the unreadable neighbour on disk.
+        CloudReasoningPolicy.recordRefusal(model: "target", providerId: provider.id, defaults: defaults)
+        let stored = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: try XCTUnwrap(defaults.data(forKey: key))) as? [String: Any]
+        )
+        XCTAssertEqual(stored["neighbour"] as? String, "not-a-ladder")
+    }
+
     // MARK: - Session persistence
 
     func testASessionKeepsAnUnknownCloudEffortAndOldFilesDecodeNil() throws {
@@ -516,3 +782,258 @@ final class CloudReasoningLogicTests: XCTestCase {
         XCTAssertNil(legacy.cloudReasoningEffort)
     }
 }
+
+// MARK: - Probe and retry, over a scripted transport
+
+/// The two seams that only a real request can exercise: what a probe's HTTP
+/// outcome means, and whether the retry's latch and durable record agree with
+/// the body it actually sent.
+final class CloudReasoningTransportTests: XCTestCase {
+
+    private func endpoint(host: String) -> String {
+        "https://\(host)/openai/v1/chat/completions"
+    }
+
+    private func makeService(
+        host: String,
+        reasoningMemory: CloudReasoningMemory,
+        providerId: String? = nil
+    ) -> OpenAICloudChatService {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CloudStubURLProtocol.self]
+        let base = "https://\(host)/openai/v1"
+        return OpenAICloudChatService(
+            chatURL: URL(string: "\(base)/chat/completions")!,
+            modelsURL: URL(string: "\(base)/models")!,
+            apiKey: "sk-test",
+            requestTimeout: 5,
+            session: URLSession(configuration: configuration),
+            // Off, so the affinity/cache-key retries cannot consume a scripted
+            // reply this suite is counting.
+            cacheHints: .none,
+            cacheHintMemory: CloudCacheHintMemory(),
+            reasoningMemory: reasoningMemory,
+            providerId: providerId
+        )
+    }
+
+    private func collect(
+        _ service: OpenAICloudChatService,
+        model: String = "m",
+        reasoningEffort: String? = nil,
+        reasoningEffortFromOverride: Bool = false
+    ) async -> [CloudTurnEvent] {
+        var events: [CloudTurnEvent] = []
+        for await event in service.streamTurn(
+            model: model,
+            messages: [CloudChatMessage(role: "user", content: "hi")],
+            params: CloudChatGenerationParams(
+                reasoningEffort: reasoningEffort,
+                reasoningEffortFromOverride: reasoningEffortFromOverride
+            ),
+            tools: nil,
+            receipt: nil
+        ) {
+            events.append(event)
+        }
+        return events
+    }
+
+    private func sentBody(_ index: Int) throws -> [String: Any] {
+        let data = try XCTUnwrap(
+            index < CloudStubURLProtocol.requestBodies.count
+                ? CloudStubURLProtocol.requestBodies[index]
+                : nil
+        )
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    /// One body field of the `index`-th request the stub saw, nil when absent.
+    private func sentField(_ name: String, _ index: Int) -> Any? {
+        (try? sentBody(index))?[name]
+    }
+
+    private func bodyField(_ name: String, in request: URLRequest) -> Any? {
+        guard let data = request.httpBody,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return object[name]
+    }
+
+    override func setUp() {
+        super.setUp()
+        CloudStubURLProtocol.status = 200
+        CloudStubURLProtocol.body = Data()
+        CloudStubURLProtocol.responses = []
+        CloudStubURLProtocol.requestBodies = []
+        CloudStubURLProtocol.affinityHeaders = []
+        CloudStubURLProtocol.sessionIdHeaders = []
+        CloudStubURLProtocol.onRequest = nil
+    }
+
+    override func tearDown() {
+        CloudStubURLProtocol.responses = []
+        CloudStubURLProtocol.requestBodies = []
+        CloudStubURLProtocol.onRequest = nil
+        super.tearDown()
+    }
+
+    // MARK: Probe outcomes
+
+    func testAProbeLearnsALadderFromALadderRefusal() async {
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"""
+            {"error":"Invalid value for reasoning_effort: '__dynamoe_probe__'. Supported values are low, medium, high."}
+            """#.utf8))
+        ]
+        let outcome = await makeService(
+            host: "probe-ladder.test",
+            reasoningMemory: CloudReasoningMemory()
+        ).probeReasoningLadder(model: "m")
+        XCTAssertEqual(outcome, .ladder(["low", "medium", "high"]))
+        XCTAssertEqual(
+            sentField("reasoning_effort", 0) as? String,
+            CloudReasoningProbe.sentinel,
+            "the probe sends a value no provider accepts"
+        )
+    }
+
+    /// The finding this case exists for: a refusal that names the FIELD but no
+    /// ladder used to report `.noLadder`, so nothing was recorded, every pass
+    /// re-asked, and the composer called a definite "no" undiscovered.
+    func testAProbeIsARefusalWhenTheBodyNamesTheFieldWithoutALadder() async {
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":"reasoning_effort is not supported for this model"}"#.utf8))
+        ]
+        let outcome = await makeService(
+            host: "probe-refused.test",
+            reasoningMemory: CloudReasoningMemory()
+        ).probeReasoningLadder(model: "m")
+        XCTAssertEqual(outcome, .refused)
+    }
+
+    func testAProbeReportsNoLadderWhenTheRequestIsAcceptedOrRefusedForSomethingElse() async {
+        CloudStubURLProtocol.responses = [(200, Data("data: [DONE]\n\n".utf8))]
+        let service = makeService(
+            host: "probe-silent.test",
+            reasoningMemory: CloudReasoningMemory()
+        )
+        let accepted = await service.probeReasoningLadder(model: "m")
+        XCTAssertEqual(accepted, .noLadder, "an accepted sentinel proves only that the field is ignored")
+
+        CloudStubURLProtocol.responses = [(400, Data(#"{"error":"invalid model"}"#.utf8))]
+        let unrelated = await service.probeReasoningLadder(model: "m")
+        XCTAssertEqual(unrelated, .noLadder, "a body that never names the field says nothing about it")
+    }
+
+    func testAProbeStopsAfterACredentialOrServerRefusal() async {
+        for status in [401, 403, 429, 503] {
+            CloudStubURLProtocol.responses = [(status, Data("{}".utf8))]
+            let outcome = await makeService(
+                host: "probe-stop-\(status).test",
+                reasoningMemory: CloudReasoningMemory()
+            ).probeReasoningLadder(model: "m")
+            XCTAssertEqual(outcome, .stopProbing, "\(status)")
+        }
+    }
+
+    // MARK: The retry's latch and its durable record
+
+    func testARejectedReasoningEffortIsRetriedWithoutItAndLatched() async throws {
+        let ok = Data(#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.utf8)
+            + Data("\n\ndata: [DONE]\n\n".utf8)
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":"reasoning_effort is not supported by this model"}"#.utf8)),
+            (200, ok)
+        ]
+        // A fresh endpoint and provider id keep the process-wide latch and the
+        // durable record out of every other case, including a rerun of this one.
+        let host = "reasoning-retry-\(UUID().uuidString).test"
+        let providerId = "reasoning-retry-\(UUID().uuidString)"
+        let memory = CloudReasoningMemory()
+        let service = makeService(host: host, reasoningMemory: memory, providerId: providerId)
+        defer {
+            memory.reset()
+            CloudReasoningPolicy.clearRefusals(forProviderId: providerId)
+        }
+
+        let events = await collect(service, reasoningEffort: "high")
+        guard case .finished? = events.last else {
+            return XCTFail("the retry should succeed without the field, got \(String(describing: events.last))")
+        }
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 2, "one refusal, one retry")
+        XCTAssertEqual(sentField("reasoning_effort", 0) as? String, "high")
+        XCTAssertNil(sentField("reasoning_effort", 1), "the retry omits the refused field")
+        XCTAssertFalse(
+            memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"),
+            "the accepted retry latches the field off for the rest of the process"
+        )
+        XCTAssertTrue(
+            CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"),
+            "and records it for the next launch, which is what the Settings row reports"
+        )
+    }
+
+    /// The discipline the latch depends on: a 400 that names the field but whose
+    /// retry ALSO fails proves nothing about this endpoint's schema, so neither
+    /// the latch nor the durable record may be written.
+    func testAFailedRetryLeavesNoLatchAndNoRecord() async {
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":"reasoning_effort is not supported"}"#.utf8)),
+            (500, Data(#"{"error":"boom"}"#.utf8))
+        ]
+        let host = "reasoning-retry-fail-\(UUID().uuidString).test"
+        let providerId = "reasoning-retry-fail-\(UUID().uuidString)"
+        let memory = CloudReasoningMemory()
+        let service = makeService(host: host, reasoningMemory: memory, providerId: providerId)
+        defer {
+            memory.reset()
+            CloudReasoningPolicy.clearRefusals(forProviderId: providerId)
+        }
+
+        let events = await collect(service, reasoningEffort: "high")
+        guard case .failed? = events.last else {
+            return XCTFail("the second attempt's failure must reach the caller")
+        }
+        XCTAssertTrue(
+            memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"),
+            "a retry that did not succeed is not evidence about the field"
+        )
+        XCTAssertFalse(CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"))
+    }
+
+    /// The UI/wire disagreement this case pins: the menu kept showing the
+    /// operator's override while the latched field quietly stopped being sent.
+    func testAnOperatorOverrideIsTestedEvenAfterTheLatchClosed() throws {
+        let host = "reasoning-override-\(UUID().uuidString).test"
+        let memory = CloudReasoningMemory()
+        let service = makeService(host: host, reasoningMemory: memory)
+        let messages = [CloudChatMessage(role: "user", content: "hi")]
+        memory.declineReasoningEffort(endpoint: endpoint(host: host), model: "m")
+
+        let latched = try service.makeRequest(
+            model: "m",
+            messages: messages,
+            params: CloudChatGenerationParams(reasoningEffort: "high")
+        )
+        XCTAssertNil(
+            bodyField("reasoning_effort", in: latched),
+            "a discovered value still honours the latch"
+        )
+
+        let overridden = try service.makeRequest(
+            model: "m",
+            messages: messages,
+            params: CloudChatGenerationParams(
+                reasoningEffort: "high",
+                reasoningEffortFromOverride: true
+            )
+        )
+        XCTAssertEqual(
+            bodyField("reasoning_effort", in: overridden) as? String,
+            "high",
+            "an operator's claim about the model is actually put on the wire"
+        )
+    }
+}
+

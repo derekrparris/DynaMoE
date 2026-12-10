@@ -253,6 +253,75 @@ final class CloudModelRegistryTests: XCTestCase {
         XCTAssertEqual(CloudModelRegistry.chatModelIds(from: ids), ids)
         XCTAssertEqual(CloudModelRegistry.chatModelIds(from: []), [])
     }
+
+    /// Re-pointing a provider describes a DIFFERENT server, so the reasoning
+    /// facts the old one taught us go with it. The operator's own override
+    /// describes the model and stays, which is the same split hand-recorded
+    /// windows already had.
+    func testClearEndpointStateDropsObservedAndRefusedReasoning() {
+        let provider = CloudProviderRegistry.synthetic
+        CloudReasoningPolicy.setObserved(
+            ["m": CloudReasoningLadder(options: ["low", "high"], source: .catalog)],
+            forProviderId: provider.id,
+            defaults: defaults
+        )
+        CloudReasoningPolicy.setOverride(
+            model: "m", options: ["max"], providerId: provider.id, defaults: defaults
+        )
+        CloudReasoningPolicy.recordRefusal(model: "m", providerId: provider.id, defaults: defaults)
+
+        CloudModelRegistry.clearEndpointState(for: provider, defaults: defaults)
+
+        XCTAssertTrue(
+            CloudReasoningPolicy.observedLadders(forProviderId: provider.id, defaults: defaults).isEmpty,
+            "an observed ladder came from the endpoint that is no longer being talked to"
+        )
+        XCTAssertTrue(
+            CloudReasoningPolicy.refusedModels(forProviderId: provider.id, defaults: defaults).isEmpty
+        )
+        XCTAssertEqual(
+            CloudReasoningPolicy.overrides(forProviderId: provider.id, defaults: defaults)["m"],
+            ["max"],
+            "a typed override describes the model, not the server"
+        )
+    }
+
+    /// Removing the provider itself leaves nothing behind, override included,
+    /// so a re-added identifier starts clean.
+    func testClearProviderStateDropsTheReasoningOverrideToo() {
+        let provider = CloudProviderRegistry.synthetic
+        CloudReasoningPolicy.setOverride(
+            model: "m", options: ["max"], providerId: provider.id, defaults: defaults
+        )
+        CloudModelRegistry.clearProviderState(for: provider, defaults: defaults)
+        XCTAssertTrue(
+            CloudReasoningPolicy.overrides(forProviderId: provider.id, defaults: defaults).isEmpty
+        )
+    }
+
+    /// Pruning one model from a catalog must take its reasoning state with it
+    /// and leave every neighbour alone.
+    func testRemovingARegisteredModelDropsItsReasoningStateOnly() {
+        let provider = CloudProviderRegistry.synthetic
+        CloudModelRegistry.setRegisteredModelIds(["keep", "drop"], for: provider, defaults: defaults)
+        for model in ["keep", "drop"] {
+            CloudReasoningPolicy.setOverride(
+                model: model, options: ["low"], providerId: provider.id, defaults: defaults
+            )
+            CloudReasoningPolicy.recordRefusal(model: model, providerId: provider.id, defaults: defaults)
+        }
+
+        CloudModelRegistry.removeRegisteredModel("drop", for: provider, defaults: defaults)
+
+        XCTAssertEqual(
+            CloudReasoningPolicy.overrides(forProviderId: provider.id, defaults: defaults),
+            ["keep": ["low"]]
+        )
+        XCTAssertEqual(
+            CloudReasoningPolicy.refusedModels(forProviderId: provider.id, defaults: defaults),
+            ["keep"]
+        )
+    }
 }
 
 // MARK: - Stream Parsing
@@ -1255,7 +1324,11 @@ final class CloudStoredKeyLogicTests: XCTestCase {
 /// Scripted response for the injected URLSession below. The app never uses a
 /// stub session; it exists so the transport's status handling, SSE framing, and
 /// empty-stream guard can be exercised without a provider.
-private final class CloudStubURLProtocol: URLProtocol {
+///
+/// Internal rather than private so the cloud reasoning suites share ONE stub:
+/// a second copy is how two suites start disagreeing about the same scripted
+/// reply.
+final class CloudStubURLProtocol: URLProtocol {
     nonisolated(unsafe) static var status = 200
     nonisolated(unsafe) static var body = Data()
     /// Consumed first, one entry per request, so a test can script a rejection

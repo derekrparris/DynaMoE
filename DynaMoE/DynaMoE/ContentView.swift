@@ -707,32 +707,33 @@ struct ContentView: View {
         return supportsThinkingLevels(modelPath: session?.selectedModelPath, modelId: session?.selectedModelId)
     }
 
-    /// The reasoning ladder the active conversation's CLOUD model resolves, or
-    /// nil when nothing is known (the composer then keeps today's behaviour).
+    /// What the active conversation's CLOUD model knows about reasoning, or
+    /// `.unknown` when nothing is known (the composer then keeps today's
+    /// behaviour).
     ///
     /// Resolved from the conversation's model, not the global selection: an
     /// async send may resume after the user switched chats, the same hazard
     /// `supportsVision(for:)` documents.
-    var activeCloudReasoningLadder: CloudReasoningLadder? {
+    var activeCloudReasoningChoices: CloudReasoningChoices {
         let key = cloudReasoningCacheKey
         if let cache = cloudReasoningCache, cache.key == key {
-            return cache.ladder
+            return cache.choices
         }
         // A miss is the frame a selection or a store changed. Answer it from the
         // store, because this is the value the composer must draw NOW, and let
         // `refreshCloudReasoningCache` store it from the change handler below:
         // writing `@State` during a render is not allowed. Every frame after it
         // is then a dictionary-free lookup.
-        guard let session = activeSessionBinding.wrappedValue else { return nil }
+        guard let session = activeSessionBinding.wrappedValue else { return .unknown }
         return cloudReasoningResolution(for: session)
     }
 
-    /// One resolved ladder, kept beside the key it was resolved for.
+    /// One resolved answer, kept beside the key it was resolved for.
     private struct CloudReasoningCache {
         var key: String
-        var ladder: CloudReasoningLadder?
+        var choices: CloudReasoningChoices
     }
-    /// The ladder `activeCloudReasoningLadder` answers from.
+    /// The answer `activeCloudReasoningChoices` is served from.
     ///
     /// It exists because `body` re-evaluates on every streamed frame: the
     /// composer's speed, token count and off-disk indicators all move per
@@ -763,9 +764,9 @@ struct ContentView: View {
         ].joined(separator: "|")
     }
 
-    private func cloudReasoningResolution(for session: ChatSession) -> CloudReasoningLadder? {
-        guard let cloud = cloudModelResolution(for: session) else { return nil }
-        return CloudReasoningPolicy.resolve(modelId: cloud.providerModelId, provider: cloud.provider)
+    private func cloudReasoningResolution(for session: ChatSession) -> CloudReasoningChoices {
+        guard let cloud = cloudModelResolution(for: session) else { return .unknown }
+        return CloudReasoningPolicy.resolveChoices(modelId: cloud.providerModelId, provider: cloud.provider)
     }
 
     /// Stores the ladder for the current key. Called from change handlers and
@@ -780,7 +781,7 @@ struct ContentView: View {
         }
         cloudReasoningCache = CloudReasoningCache(
             key: key,
-            ladder: cloudReasoningResolution(for: session)
+            choices: cloudReasoningResolution(for: session)
         )
     }
 
@@ -1472,13 +1473,20 @@ struct ContentView: View {
     /// detached from the activation because a send awaits that task and must
     /// not wait for discovery.
     ///
+    /// The FALLBACK TABLE does not short-circuit either: a shipped assumption is
+    /// not a discovery, so a table row is refreshed from the catalog and
+    /// confirmed by the probe exactly like an unknown model. An operator
+    /// override and a recorded refusal are answers and are left alone.
+    ///
     /// "Once per process" applies to a pass that got an ANSWER. One that was
     /// turned away (no credential yet, credentials, quota, transport) learns
     /// nothing and gives its claim back, so adding the missing key and
     /// re-selecting the model asks again instead of serving Default until
     /// relaunch.
     private func startReasoningDiscovery(provider: CloudProvider, providerModelId: String) {
-        guard CloudReasoningPolicy.resolve(modelId: providerModelId, provider: provider) == nil else { return }
+        guard Self.reasoningDiscoveryMayRefresh(
+            CloudReasoningPolicy.resolveChoices(modelId: providerModelId, provider: provider)
+        ) else { return }
         // Attributes-only, so it cannot prompt; reading the key itself is left
         // to the send path unless one is already accessible.
         //
@@ -1511,8 +1519,11 @@ struct ContentView: View {
             }
             // Re-resolved, not read from the loop above: a refusal for this
             // model outranks a catalog ladder, and only a ladder the endpoint
-            // itself named should clear that refusal.
-            guard CloudReasoningPolicy.resolve(modelId: providerModelId, provider: provider) == nil else { return }
+            // itself named should clear that refusal. The same rule decides
+            // whether the probe is worth spending.
+            guard Self.reasoningDiscoveryMayRefresh(
+                CloudReasoningPolicy.resolveChoices(modelId: providerModelId, provider: provider)
+            ) else { return }
             switch await client.probeReasoningLadder(model: providerModelId) {
             case .ladder(let options):
                 var observed = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
@@ -1521,6 +1532,21 @@ struct ContentView: View {
                 CloudReasoningPolicy.clearRefusal(model: providerModelId, providerId: provider.id)
                 CloudReasoningMemory.shared.allowReasoningEffort(
                     endpoint: provider.chatCompletionsURL.absoluteString
+                )
+                reasoningSignal.bump()
+            case .refused:
+                // The endpoint said the field is unwelcome for this model
+                // without naming values. That is a durable answer, so it is
+                // recorded: a later pass does not spend the same request again
+                // and the composer says "no reasoning control" rather than
+                // "not discovered".
+                CloudReasoningPolicy.recordRefusal(
+                    model: providerModelId,
+                    providerId: provider.id
+                )
+                CloudReasoningMemory.shared.declineReasoningEffort(
+                    endpoint: provider.chatCompletionsURL.absoluteString,
+                    model: providerModelId
                 )
                 reasoningSignal.bump()
             case .noLadder:
@@ -1533,6 +1559,23 @@ struct ContentView: View {
                 // serving Default for the rest of the session.
                 reasoningProbedModelKeys.remove(key)
             }
+        }
+    }
+
+    /// Whether an automatic discovery pass has anything left to learn.
+    ///
+    /// `.unknown` does, and so does a FALLBACK-TABLE ladder: the table is an
+    /// assumption this build ships, while `/models` is an unbilled GET that
+    /// overrides it, so gating on "resolve is nil" meant a gateway that
+    /// publishes its ladder was never read for those models and the assumption
+    /// was only ever confirmed by a manual Test & Sync. An operator override is
+    /// a model fact and a refusal is the endpoint's own answer, so both are
+    /// taken as final.
+    nonisolated static func reasoningDiscoveryMayRefresh(_ choices: CloudReasoningChoices) -> Bool {
+        switch choices {
+        case .unknown: return true
+        case .ladder(let ladder): return ladder.source == .table
+        case .noControl: return false
         }
     }
 
@@ -2073,7 +2116,7 @@ struct ContentView: View {
                     isThinkingEnabled: isThinkingEnabledForActiveSession,
                     thinkingEffort: levelCapable ? thinkingEffortForActiveSession : nil,
                     supportsThinkingLevels: levelCapable,
-                    cloudReasoningOptions: activeCloudReasoningLadder?.options ?? [],
+                    cloudReasoningChoices: activeCloudReasoningChoices,
                     supportsVision: activeModelSupportsVision,
                     windowNotice: visibleStatusNotice,
                     isHistoryUnavailable: !sessionStore.isPersistenceAvailable,
@@ -5927,6 +5970,10 @@ struct ContentView: View {
             .flatMap { effort in
                 reasoningLadder?.options.contains(effort) == true ? effort : nil
             }
+        // An operator override is a claim about the MODEL, so the send path
+        // must actually test it instead of letting a latch learned from one
+        // earlier refusal drop it while the menu still shows it.
+        let reasoningComesFromOverride = reasoningLadder?.source == .override
         let params = CloudChatGenerationParams(
             temperature: Double(temperature),
             topP: Double(topP),
@@ -5936,7 +5983,8 @@ struct ContentView: View {
             // provider only needs a stable opaque token, and an app identifier
             // in a third party's logs buys nothing.
             sessionKey: CloudSessionKey.hashed(sessionId),
-            reasoningEffort: selectedReasoning
+            reasoningEffort: selectedReasoning,
+            reasoningEffortFromOverride: reasoningComesFromOverride
         )
         generationTask = Task(priority: .userInitiated) {
             var currentMessageId = messageId

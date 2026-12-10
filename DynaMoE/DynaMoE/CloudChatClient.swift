@@ -447,13 +447,16 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         // The effort is gated on the already-resolved decision for the same
         // reason the cache key is: a refusal latched mid-turn must stop the
         // field on the turn's LATER steps, even though the params value was
-        // fixed when the run began.
+        // fixed when the run began. An operator OVERRIDE is exempt: it is a
+        // claim about the model, so a latch learned from one earlier refusal
+        // must not silently outvote the value the menu is showing.
         let sendReasoningEffort = reasoningEffortIsSent
             ?? (params.reasoningEffort != nil
-                && reasoningMemory.acceptsReasoningEffort(
-                    endpoint: chatURL.absoluteString,
-                    model: model
-                ))
+                && (params.reasoningEffortFromOverride
+                    || reasoningMemory.acceptsReasoningEffort(
+                        endpoint: chatURL.absoluteString,
+                        model: model
+                    )))
         let body = Body(
             model: model,
             messages: messages,
@@ -556,10 +559,11 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                         let sentSessionAffinity = includeSessionAffinity && self.willSendAffinityHeader(.sessionAffinity, params: params)
                         let sentReasoningEffort = includeReasoningEffort
                             && params.reasoningEffort != nil
-                            && self.reasoningMemory.acceptsReasoningEffort(
-                                endpoint: self.chatURL.absoluteString,
-                                model: model
-                            )
+                            && (params.reasoningEffortFromOverride
+                                || self.reasoningMemory.acceptsReasoningEffort(
+                                    endpoint: self.chatURL.absoluteString,
+                                    model: model
+                                ))
                         // Encoding happens before URLSession is touched: a
                         // throw here is a local fault with no request to bill.
                         let request: URLRequest
@@ -1334,6 +1338,14 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 let summary = CloudChatClient.redactedErrorSummary(body, apiKey: apiKey)
                 if let ladder = CloudReasoningProbe.ladder(fromRefusalBody: summary) {
                     return .ladder(ladder)
+                }
+                // A refusal that NAMES the field without naming a ladder is an
+                // answer, not silence: this endpoint does not take
+                // reasoning_effort for this model. Reporting .noLadder left no
+                // record at all, so every pass re-asked the same question and
+                // the composer called a definite "no" undiscovered.
+                if CloudReasoningProbe.namesReasoningEffortField(summary) {
+                    return .refused
                 }
                 return .noLadder
             case 401, 403, 404, 408, 409, 425, 429, 500...599:
