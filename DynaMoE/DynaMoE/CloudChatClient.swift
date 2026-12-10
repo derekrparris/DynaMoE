@@ -725,11 +725,20 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                         // the body's model, tools, size, or a transient gateway
                         // condition; a vague 400 is not evidence about this
                         // endpoint's schema, and the latch outlives the turn.
+                        //
+                        // `recordsReasoningRefusal` is that whole rule, and it
+                        // is shared with the probe: naming the field is
+                        // necessary but not sufficient, because a body that also
+                        // reports a rate limit or a temporary outage is a
+                        // statement about the minute, not the schema.
                         if retriedWithoutReasoningEffort {
                             let named = CloudReasoningProbe.namesReasoningEffortField(
                                 reasoningRejectionBody ?? ""
                             )
-                            if named {
+                            let latched = Self.recordsReasoningRefusal(
+                                body: reasoningRejectionBody ?? ""
+                            )
+                            if latched {
                                 self.reasoningMemory.declineReasoningEffort(
                                     endpoint: self.chatURL.absoluteString,
                                     model: model
@@ -750,7 +759,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                             }
                             DiagLog.info(
                                 "CloudReasoning",
-                                "endpoint=\(self.chatURL.host ?? "provider") rejected reasoning_effort status=\(reasoningRejectionStatus ?? 0) retry_without_it_succeeded=true latched=\(named)"
+                                "endpoint=\(self.chatURL.host ?? "provider") rejected reasoning_effort status=\(reasoningRejectionStatus ?? 0) retry_without_it_succeeded=true named=\(named) latched=\(latched)"
                             )
                         }
                         if retriedWithoutCacheKey {
@@ -1060,7 +1069,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             "presence_penalty", "frequency_penalty", "tool_choice"
         ]
         if otherParts.contains(where: { lower.contains($0) }) { return false }
-        return !transientRefusalMarkers.contains { lower.contains($0) }
+        return !reportsTransientCondition(lower)
     }
 
     /// Whether a rejection is worth retrying without `reasoning_effort`.
@@ -1072,6 +1081,13 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// answer they asked for. The two content refusals the chat path recovers
     /// from itself are refused for the same reason they are there: a context
     /// overflow or an image rejection is not about this field.
+    ///
+    /// Deliberately NOT gated on `reportsTransientCondition`: a body that names
+    /// the field is at least partly about the field, the retry is one request,
+    /// and dropping the effort is the only recovery that can turn a failing
+    /// turn into an answer. What a transient marker must not do is LATCH --
+    /// see `recordsReasoningRefusal` -- because that record outlives the
+    /// gateway's bad minute and only Test & Sync or the Forget button clears it.
     nonisolated static func shouldRetryWithoutReasoningEffort(status: Int, body: String) -> Bool {
         guard status == 400 || status == 422 else { return false }
         let lower = body.lowercased()
@@ -1079,6 +1095,33 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         if CloudTurnFailure.indicatesContextOverflow(lower) { return false }
         if CloudTurnFailure.indicatesImageRejection(lower) { return false }
         return true
+    }
+
+    /// Whether a body that was already retried WITHOUT `reasoning_effort` is
+    /// evidence about the endpoint's schema, i.e. whether the rejection may be
+    /// recorded as a refusal for this model.
+    ///
+    /// Two conditions, both from `#2` of the review this shipped from: the body
+    /// must NAME the field (a vague 400 proves nothing), and it must not be
+    /// describing a condition that clears by itself. The second is what a
+    /// gateway "rate limit exceeded … reasoning_effort" 400 would otherwise
+    /// turn into a durable UserDefaults refusal written on the strength of the
+    /// retry having succeeded once the window reopened.
+    ///
+    /// Only the LATCH is guarded, not the retry: see
+    /// `shouldRetryWithoutReasoningEffort` for why the retry stays generous.
+    nonisolated static func recordsReasoningRefusal(body: String) -> Bool {
+        let lower = body.lowercased()
+        guard CloudReasoningProbe.namesReasoningEffortField(lower) else { return false }
+        return !reportsTransientCondition(lower)
+    }
+
+    /// Whether a body reports a condition that clears by itself. Both retry
+    /// paths and the probe read this one list, so "the gateway was busy" cannot
+    /// be a reason in one place and evidence in another.
+    nonisolated static func reportsTransientCondition(_ body: String) -> Bool {
+        let lower = body.lowercased()
+        return transientRefusalMarkers.contains { lower.contains($0) }
     }
 
     /// Phrases a gateway uses for a condition that clears by itself. Re-sending
@@ -1330,7 +1373,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// never reaches inference, so the normal outcome costs nothing; the
     /// exception is a provider that ACCEPTS the sentinel, which bills one
     /// output token and teaches us nothing.
+    ///
+    /// A cancelled pass (Test & Sync stopped mid-catalog) spends nothing: the
+    /// caller's loop would otherwise keep asking one model at a time for a
+    /// result nobody is waiting for.
     func probeReasoningLadder(model: String) async -> CloudReasoningProbeOutcome {
+        guard !Task.isCancelled else { return .stopProbing }
         guard let body = CloudReasoningProbe.probeBody(model: model) else { return .noLadder }
         var request = URLRequest(url: chatURL)
         request.httpMethod = "POST"
@@ -1363,8 +1411,18 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 // reasoning_effort for this model. Reporting .noLadder left no
                 // record at all, so every pass re-asked the same question and
                 // the composer called a definite "no" undiscovered.
-                if CloudReasoningProbe.namesReasoningEffortField(summary) {
+                //
+                // Only while the body is about the schema: one that also
+                // reports a rate limit or a temporary outage is a 400 the
+                // gateway chose, and recording it would hide a working menu
+                // until the operator found the Forget button. `.stopProbing` is
+                // the honest outcome there -- nothing was learned, and the
+                // caller must not spend the rest of the catalog on it.
+                if Self.recordsReasoningRefusal(body: summary) {
                     return .refused
+                }
+                if CloudReasoningProbe.namesReasoningEffortField(summary) {
+                    return .stopProbing
                 }
                 return .noLadder
             case 401, 403, 404, 408, 409, 425, 429, 500...599:

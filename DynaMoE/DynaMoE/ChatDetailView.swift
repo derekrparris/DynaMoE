@@ -1503,16 +1503,16 @@ struct ChatDetailView: View {
                             .menuStyle(.borderlessButton)
                             .fixedSize()
 
-                            // The session's own selection is checked as well as the
-                            // installed backend: `selectedModelName` is a DISPLAY
-                            // name ("qwen3-coder (Zen)"), not a cloud address, so a
-                            // moment where `isCloudModelActive` is still false (an
-                            // activation in flight, a background turn that swapped
-                            // `installedModelPath`) would let `profileDisplayName`
-                            // classify it as the local Qwen family.
-                            let sessionIsCloud = isCloudModelActive
-                                || CloudModelAddress.isCloudModelId(session?.selectedModelId)
-                                || CloudModelAddress.isCloudPath(session?.selectedModelPath)
+                            // Asked of the CONVERSATION, through the same
+                            // helper the Reasoning menu uses, so the two
+                            // controls cannot disagree about which backend this
+                            // chat will run on. The installed-backend OR test
+                            // this replaced answered for the composer's model
+                            // menu, not this one: with a cloud model installed
+                            // and a chat pinned to local weights, the profile
+                            // names fell back to the generic local ones for a
+                            // model `profileDisplayName` could have named.
+                            let sessionIsCloud = isCloudConversation
                             let currentProfileModel = sessionIsCloud
                                 ? nil
                                 : (session?.selectedModelName ?? modelName)

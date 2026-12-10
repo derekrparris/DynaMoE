@@ -287,6 +287,17 @@ nonisolated public enum CloudReasoningProbe {
 
     /// The probe's own request body: one short user turn, one output token,
     /// non-streaming, carrying the sentinel effort.
+    ///
+    /// `max_tokens` is the older spelling and is what every OpenAI-compatible
+    /// gateway this app talks to accepts. A newer reasoning model that rejects
+    /// it in favour of `max_completion_tokens` therefore answers a 400 that does
+    /// not name `reasoning_effort`, which reads as `.noLadder` -- the menu stays
+    /// on Default and nothing is recorded, so the cost of the gap is the
+    /// discovery it prevents and never a wrong answer. Sending BOTH spellings is
+    /// not the workaround (a strict validator refuses the pair), and neither is
+    /// switching to the newer one (the crypto-style gateways this probe exists
+    /// for do not know it), so a fix has to be a second probe attempt keyed on a
+    /// 400 that names `max_completion_tokens`.
     public static func probeBody(model: String) -> Data? {
         let body: [String: Any] = [
             "model": model,

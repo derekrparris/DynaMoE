@@ -1098,5 +1098,128 @@ final class CloudReasoningTransportTests: XCTestCase {
             "an operator's claim about the model is actually put on the wire"
         )
     }
+
+    /// The review's finding 2: a 400 that NAMES the field while describing a
+    /// condition that clears by itself is a statement about the gateway's
+    /// minute, not about this endpoint's schema. Retrying without the field is
+    /// still the one cheap recovery, so the turn is retried -- but the latch
+    /// and the durable record would outlive the bad minute and can only be
+    /// cleared by Test & Sync or the Forget button, so neither may be written.
+    func testATransientRejectionIsRetriedWithoutTheFieldButNeverLatched() async {
+        let ok = Data(#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.utf8)
+            + Data("\n\ndata: [DONE]\n\n".utf8)
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":"rate limit exceeded for this account (reasoning_effort rejected)"}"#.utf8)),
+            (200, ok)
+        ]
+        let host = "reasoning-transient-\(UUID().uuidString).test"
+        let providerId = "reasoning-transient-\(UUID().uuidString)"
+        let memory = CloudReasoningMemory()
+        let service = makeService(host: host, reasoningMemory: memory, providerId: providerId)
+        defer {
+            memory.reset()
+            CloudReasoningPolicy.clearRefusals(forProviderId: providerId)
+        }
+        XCTAssertTrue(
+            OpenAICloudChatService.shouldRetryWithoutReasoningEffort(
+                status: 400,
+                body: "rate limit exceeded for this account (reasoning_effort rejected)"
+            ),
+            "the retry is still the one recovery that can turn this turn into an answer"
+        )
+        XCTAssertFalse(
+            OpenAICloudChatService.recordsReasoningRefusal(
+                body: "rate limit exceeded for this account (reasoning_effort rejected)"
+            ),
+            "a transient condition must never be recorded as a schema fact"
+        )
+
+        let events = await collect(service, reasoningEffort: "high")
+        guard case .finished? = events.last else {
+            return XCTFail("the retry should succeed without the field, got \(String(describing: events.last))")
+        }
+        XCTAssertEqual(CloudStubURLProtocol.requestBodies.count, 2, "one refusal, one retry")
+        XCTAssertNil(sentField("reasoning_effort", 1), "the retry omits the refused field")
+        XCTAssertTrue(
+            memory.acceptsReasoningEffort(endpoint: endpoint(host: host), model: "m"),
+            "a rate limit is not evidence about the field, so the process latch stays open"
+        )
+        XCTAssertFalse(
+            CloudReasoningPolicy.refusedModels(forProviderId: providerId).contains("m"),
+            "and nothing durable is written for the next launch"
+        )
+    }
+
+    /// The same rule at the probe, which writes the same durable record from a
+    /// sentinel request: a transient 400 that mentions the field must neither
+    /// be recorded as a refusal nor read as silence for a later pass.
+    func testAProbeDoesNotRecordARefusalForATransient400() async {
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":"temporarily unavailable; reasoning_effort was rejected"}"#.utf8))
+        ]
+        let outcome = await makeService(
+            host: "probe-transient.test",
+            reasoningMemory: CloudReasoningMemory()
+        ).probeReasoningLadder(model: "m")
+        XCTAssertEqual(
+            outcome,
+            .stopProbing,
+            "nothing was learned, so the pass must stop rather than record a refusal or keep asking"
+        )
+
+        CloudStubURLProtocol.responses = [
+            (400, Data(#"{"error":"reasoning_effort is not supported for this model"}"#.utf8))
+        ]
+        let permanent = await makeService(
+            host: "probe-permanent.test",
+            reasoningMemory: CloudReasoningMemory()
+        ).probeReasoningLadder(model: "m")
+        XCTAssertEqual(permanent, .refused, "a schema refusal is still an answer")
+    }
+
+    /// The review's finding 1: once the catalog has answered, a probe has
+    /// nothing left to learn -- and spending one anyway REPLACED the provider's
+    /// published ladder (or, when the probe was refused, hid a menu that
+    /// worked). The catalog GET is a different question, which is why the two
+    /// gates are separate functions rather than one.
+    func testTheProbeIsOnlySpentWhileNothingButAnAssumptionIsKnown() {
+        XCTAssertTrue(ContentView.reasoningDiscoveryMayProbe(.unknown))
+        XCTAssertTrue(
+            ContentView.reasoningDiscoveryMayProbe(
+                .ladder(CloudReasoningLadder(options: ["low", "high"], source: .table))
+            ),
+            "a shipped fallback row is an assumption, so it is still worth confirming"
+        )
+        XCTAssertFalse(
+            ContentView.reasoningDiscoveryMayProbe(
+                .ladder(CloudReasoningLadder(options: ["low", "high"], source: .catalog))
+            ),
+            "the provider published its ladder; a sentinel request cannot improve on it"
+        )
+        XCTAssertFalse(
+            ContentView.reasoningDiscoveryMayProbe(
+                .ladder(CloudReasoningLadder(options: ["low", "high"], source: .probe))
+            )
+        )
+        XCTAssertFalse(
+            ContentView.reasoningDiscoveryMayProbe(
+                .ladder(CloudReasoningLadder(options: ["max"], source: .override))
+            )
+        )
+        XCTAssertFalse(ContentView.reasoningDiscoveryMayProbe(.noControl))
+
+        // The GET keeps its wider rule: a catalog ladder is exactly what a later
+        // pass must re-read, because the provider can widen or rename its levels.
+        XCTAssertTrue(
+            ContentView.reasoningDiscoveryMayRefresh(
+                .ladder(CloudReasoningLadder(options: ["low", "high"], source: .catalog))
+            )
+        )
+        XCTAssertFalse(
+            ContentView.reasoningDiscoveryMayRefresh(
+                .ladder(CloudReasoningLadder(options: ["low", "high"], source: .probe))
+            )
+        )
+    }
 }
 

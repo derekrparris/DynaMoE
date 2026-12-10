@@ -1573,9 +1573,13 @@ struct ContentView: View {
             }
             // Re-resolved, not read from the loop above: a refusal for this
             // model outranks a catalog ladder, and only a ladder the endpoint
-            // itself named should clear that refusal. The same rule decides
-            // whether the probe is worth spending.
-            guard Self.reasoningDiscoveryMayRefresh(
+            // itself named should clear that refusal. The rule is the PROBE's,
+            // not the catalog read's: a model the catalog just answered for has
+            // nothing left to learn from a refusal, and probing it anyway cost
+            // one deliberately-refused request per model per process and then
+            // REPLACED the provider's published ladder (or a working menu, when
+            // the probe was refused) with a poorer answer.
+            guard Self.reasoningDiscoveryMayProbe(
                 CloudReasoningPolicy.resolveChoices(modelId: providerModelId, provider: provider)
             ) else { return }
             switch await client.probeReasoningLadder(model: providerModelId) {
@@ -1616,7 +1620,10 @@ struct ContentView: View {
         }
     }
 
-    /// Whether an automatic discovery pass has anything left to learn.
+    /// Whether the discovery pass's catalog GET has anything left to re-read.
+    ///
+    /// Only the GET: `reasoningDiscoveryMayProbe` below decides the probe, and
+    /// it is narrower, because the GET is unbilled and the probe is not.
     ///
     /// `.unknown` does, and so does a ladder the provider's catalog supplied or
     /// a FALLBACK-TABLE one: the table is an assumption this build ships and the
@@ -1632,6 +1639,29 @@ struct ContentView: View {
         switch choices {
         case .unknown: return true
         case .ladder(let ladder): return ladder.source == .table || ladder.source == .catalog
+        case .noControl: return false
+        }
+    }
+
+    /// Whether a PROBE is worth spending once the catalog has answered.
+    ///
+    /// Deliberately narrower than `reasoningDiscoveryMayRefresh`: that one
+    /// decides whether the unbilled `/models` GET is worth re-running, and a
+    /// catalog ladder is exactly what it must re-read. The probe is a different
+    /// question and a paid-for answer in the wrong hands, so it is spent only
+    /// while nothing but an ASSUMPTION is known -- `.unknown`, or a ladder this
+    /// build ships in its fallback table. A catalog or probed ladder is the
+    /// provider's own answer, and a recorded refusal is one too; overwriting
+    /// either with a refusal learned from one sentinel request both discarded
+    /// the provider's published levels and, in the refusal case, hid a menu
+    /// that worked.
+    ///
+    /// `CloudReasoningPolicy.probeCandidates` is the same rule for Test & Sync,
+    /// which has never re-probed a model an earlier pass answered for.
+    nonisolated static func reasoningDiscoveryMayProbe(_ choices: CloudReasoningChoices) -> Bool {
+        switch choices {
+        case .unknown: return true
+        case .ladder(let ladder): return ladder.source == .table
         case .noControl: return false
         }
     }
