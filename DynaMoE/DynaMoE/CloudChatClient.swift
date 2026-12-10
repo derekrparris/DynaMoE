@@ -415,6 +415,24 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             && memory.acceptsPromptCacheKey(endpoint: endpoint, model: model)
     }
 
+    /// Whether this request carries `reasoning_effort`.
+    ///
+    /// One function for `makeRequest` and `streamTurn`: the two used to hold
+    /// copies of the same expression, and the copy the real send path ran had
+    /// no test proving an operator override survives the latch. The effort is
+    /// resolved already; a latched refusal suppresses it UNLESS the value came
+    /// from an override, which is a claim about the model rather than a guess.
+    nonisolated static func sendsReasoningEffort(
+        params: CloudChatGenerationParams,
+        model: String,
+        endpoint: String,
+        memory: CloudReasoningMemory = .shared
+    ) -> Bool {
+        guard params.reasoningEffort != nil else { return false }
+        if params.reasoningEffortFromOverride { return true }
+        return memory.acceptsReasoningEffort(endpoint: endpoint, model: model)
+    }
+
     /// Internal so a test can pin the request shape without a live endpoint.
     ///
     /// `cacheKeyIsSent` is the already-resolved decision. `streamTurn` passes
@@ -451,12 +469,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         // claim about the model, so a latch learned from one earlier refusal
         // must not silently outvote the value the menu is showing.
         let sendReasoningEffort = reasoningEffortIsSent
-            ?? (params.reasoningEffort != nil
-                && (params.reasoningEffortFromOverride
-                    || reasoningMemory.acceptsReasoningEffort(
-                        endpoint: chatURL.absoluteString,
-                        model: model
-                    )))
+            ?? Self.sendsReasoningEffort(
+                params: params,
+                model: model,
+                endpoint: chatURL.absoluteString,
+                memory: reasoningMemory
+            )
         let body = Body(
             model: model,
             messages: messages,
@@ -558,12 +576,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                         let sentSessionId = includeSessionId && self.willSendAffinityHeader(.sessionId, params: params)
                         let sentSessionAffinity = includeSessionAffinity && self.willSendAffinityHeader(.sessionAffinity, params: params)
                         let sentReasoningEffort = includeReasoningEffort
-                            && params.reasoningEffort != nil
-                            && (params.reasoningEffortFromOverride
-                                || self.reasoningMemory.acceptsReasoningEffort(
-                                    endpoint: self.chatURL.absoluteString,
-                                    model: model
-                                ))
+                            && Self.sendsReasoningEffort(
+                                params: params,
+                                model: model,
+                                endpoint: self.chatURL.absoluteString,
+                                memory: self.reasoningMemory
+                            )
                         // Encoding happens before URLSession is touched: a
                         // throw here is a local fault with no request to bill.
                         let request: URLRequest
@@ -1412,10 +1430,11 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             guard !Task.isCancelled else { return .stopProbing }
             switch http.statusCode {
             case 400, 422:
-                // The FULL body, redacted but not summarized: the display
-                // summary is capped at 240 characters, and a verbose gateway
-                // error whose ladder sits past that cap used to be recorded as
-                // a refusal for a model that had just named its menu.
+                // The body, redacted but not summarized: the display summary is
+                // capped at 240 characters, and a verbose gateway error whose
+                // ladder sits past that cap used to be recorded as a refusal
+                // for a model that had just named its menu. `drain` keeps up to
+                // 4 KB and consumes the rest to return the connection.
                 let parserBody = CloudChatClient.redactedErrorBody(body, apiKey: apiKey)
                 if let ladder = CloudReasoningProbe.ladder(fromRefusalBody: parserBody) {
                     return .ladder(ladder)

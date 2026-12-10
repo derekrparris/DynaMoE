@@ -1095,6 +1095,40 @@ struct ContentView: View {
         }
     }
 
+    /// Records the model a conversation is about to run on.
+    ///
+    /// A DIFFERENT model drops the conversation's cloud effort. A provider
+    /// word is a choice against ONE model's ladder, so a word the new ladder
+    /// happens to contain (both offer `high`) was still not chosen for it;
+    /// `offeredEffort` only drops words the new ladder does NOT offer, which
+    /// is the other half of the same rule. The composer menu and the send path
+    /// both read the field, so clearing it here is what keeps "stored per
+    /// conversation" from meaning "stored per conversation, whatever model it
+    /// is now pointed at".
+    private func assignSelectedModel(_ model: DiscoveredModel, toSession sessionId: UUID?) {
+        guard let sessionId,
+              let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        sessions[idx].cloudReasoningEffort = Self.cloudReasoningEffortAfterModelChange(
+            sessions[idx].cloudReasoningEffort,
+            from: sessions[idx].selectedModelId,
+            to: model.id
+        )
+        sessions[idx].selectedModelId = model.id
+        sessions[idx].selectedModelName = model.displayName
+        sessions[idx].selectedModelPath = model.snapshotPath
+    }
+
+    /// The stored cloud effort after the conversation's model changes: kept
+    /// only when the model did not, and nil otherwise. Pure so the rule is
+    /// pinned without a view or a load.
+    nonisolated static func cloudReasoningEffortAfterModelChange(
+        _ current: String?,
+        from previousModelId: String?,
+        to newModelId: String
+    ) -> String? {
+        previousModelId == newModelId ? current : nil
+    }
+
     /// The non-suspending half of a model switch. Runs only once no cancelled
     /// generation is still using the shared engine and buffers, and returns the
     /// load task so a caller can wait for that specific model to be ready.
@@ -1120,22 +1154,22 @@ struct ContentView: View {
         let previousProfileKey = previousPath.flatMap {
             localModelManager.getModel(byId: $0)?.id ?? $0
         }
-        let previousSessionModel: (id: String?, name: String?, path: String?)? = {
+        let previousSessionModel: (id: String?, name: String?, path: String?, cloudReasoningEffort: String?)? = {
             guard let sid = targetSessionId,
                   let idx = sessions.firstIndex(where: { $0.id == sid }) else { return nil }
             let session = sessions[idx]
-            return (session.selectedModelId, session.selectedModelName, session.selectedModelPath)
+            return (
+                session.selectedModelId,
+                session.selectedModelName,
+                session.selectedModelPath,
+                session.cloudReasoningEffort
+            )
         }()
 
         PrefixCacheManager.shared.invalidate()
         activeLoadedModelPath = model.snapshotPath
         localModelManager.setLastUsedModel(id: model.id)
-        if let sid = targetSessionId,
-           let idx = sessions.firstIndex(where: { $0.id == sid }) {
-            sessions[idx].selectedModelId = model.id
-            sessions[idx].selectedModelName = model.displayName
-            sessions[idx].selectedModelPath = model.snapshotPath
-        }
+        assignSelectedModel(model, toSession: targetSessionId)
         let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: model.id)
         applyProfile(preferredProfile, for: model.id)
         let loadTask = loadAndBridgeToMetal(filePath: model.snapshotPath) { [previousPath, previousLastUsedId, previousProfile, previousProfileKey, previousSessionModel, targetSessionId] in
@@ -1154,6 +1188,7 @@ struct ContentView: View {
                 self.sessions[idx].selectedModelId = previousSessionModel.id
                 self.sessions[idx].selectedModelName = previousSessionModel.name
                 self.sessions[idx].selectedModelPath = previousSessionModel.path
+                self.sessions[idx].cloudReasoningEffort = previousSessionModel.cloudReasoningEffort
             }
         }
         return loadTask
@@ -1329,12 +1364,7 @@ struct ContentView: View {
         installedModelPath = AppleFoundationModelService.modelPath
         activeLoadedModelPath = AppleFoundationModelService.modelPath
         localModelManager.setLastUsedModel(id: model.id)
-        if let sid = targetSessionId,
-           let idx = sessions.firstIndex(where: { $0.id == sid }) {
-            sessions[idx].selectedModelId = model.id
-            sessions[idx].selectedModelName = model.displayName
-            sessions[idx].selectedModelPath = model.snapshotPath
-        }
+        assignSelectedModel(model, toSession: targetSessionId)
         let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: model.id)
         applyProfile(preferredProfile, for: model.id)
         let availability = AppleFoundationModelService.checkAvailability()
@@ -1508,12 +1538,7 @@ struct ContentView: View {
         installedModelPath = model.snapshotPath
         activeLoadedModelPath = model.snapshotPath
         localModelManager.setLastUsedModel(id: model.id)
-        if let sid = targetSessionId,
-           let idx = sessions.firstIndex(where: { $0.id == sid }) {
-            sessions[idx].selectedModelId = model.id
-            sessions[idx].selectedModelName = model.displayName
-            sessions[idx].selectedModelPath = model.snapshotPath
-        }
+        assignSelectedModel(model, toSession: targetSessionId)
         let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: model.id)
         applyProfile(preferredProfile, for: model.id)
         if CloudSecretStore.shared.hasCurrentCredential(providerId: resolved.provider.id) {

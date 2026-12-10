@@ -83,6 +83,15 @@ struct ChatDetailView: View {
         $session.wrappedValue?.cloudReasoningEffort = effort
     }
 
+    /// Opens Settings on the pane that owns the control, because the selected
+    /// tab is persisted app-wide now: without pinning it, "Manage Models…"
+    /// could land on whatever tab was last open, possibly from a previous
+    /// launch.
+    private func openSettings(_ tab: SettingsTab) {
+        UserDefaults.standard.set(tab.rawValue, forKey: SettingsTab.selectedDefaultsKey)
+        onOpenSettings?()
+    }
+
     /// The menu's tooltip, per state: an undiscovered ladder and a model with
     /// no control at all must not read the same, and a ladder names where it
     /// came from. That last part is what makes an option the operator did not
@@ -1478,7 +1487,7 @@ struct ChatDetailView: View {
                                 Divider()
 
                                 if let onOpenSettings = onOpenSettings {
-                                    Button(action: onOpenSettings) {
+                                    Button(action: { openSettings(.models) }) {
                                         Label("Manage Models in Settings...", systemImage: "gearshape")
                                     }
                                 }
@@ -1536,7 +1545,7 @@ struct ChatDetailView: View {
                                 Divider()
 
                                 if let onOpenSettings = onOpenSettings {
-                                    Button(action: onOpenSettings) {
+                                    Button(action: { openSettings(.models) }) {
                                         Label("Configure Profiles in Settings...", systemImage: "slider.horizontal.3")
                                     }
                                 }
@@ -1608,11 +1617,7 @@ struct ChatDetailView: View {
                                                 // The reasoning controls live on the
                                                 // Cloud Providers pane; land there
                                                 // rather than on the default tab.
-                                                UserDefaults.standard.set(
-                                                    SettingsTab.cloud.rawValue,
-                                                    forKey: SettingsTab.selectedDefaultsKey
-                                                )
-                                                onOpenSettings()
+                                                openSettings(.cloud)
                                             }) {
                                                 Label("Configure in Settings…", systemImage: "slider.horizontal.3")
                                             }
@@ -1638,12 +1643,14 @@ struct ChatDetailView: View {
                                         selectedCloudReasoningEffort.map {
                                             "Reasoning \(CloudReasoningVocabulary.displayName(for: $0))"
                                         } ?? (cloudReasoningOptions.isEmpty ? "Reasoning" : "Reasoning Default"),
-                                        // `none` IS a selection, but the pill's lit
-                                        // state means "reasoning is on": a provider's
-                                        // explicit off must not read as an enabled
-                                        // control with the word Off in it.
+                                        // An explicit off is a selection, but
+                                        // the pill's lit state means "reasoning
+                                        // is on": a provider's `none` (or its
+                                        // `off`/`disabled` spelling) must not
+                                        // read as an enabled control with the
+                                        // word Off in it.
                                         isOn: selectedCloudReasoningEffort.map {
-                                            CloudReasoningVocabulary.normalized($0) != "none"
+                                            !CloudReasoningVocabulary.meansOff($0)
                                         } ?? false
                                     )
                                 }

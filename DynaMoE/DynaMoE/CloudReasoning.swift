@@ -66,6 +66,16 @@ nonisolated public enum CloudReasoningVocabulary {
         canonical.firstIndex(of: normalized(value)) ?? canonical.count
     }
 
+    /// Whether a provider word means "reasoning is off".
+    ///
+    /// Only `none` is canonical, but providers spell the same answer several
+    /// ways (`off`, `disabled`), and the composer's pill lights up to mean
+    /// "reasoning is on". Recognising one spelling rendered an explicit off as
+    /// an enabled control with the word Off in it.
+    public static func meansOff(_ value: String) -> Bool {
+        ["none", "off", "disabled", "disable", "false"].contains(normalized(value))
+    }
+
     /// What the menu and the row call one value. `none` is the provider's
     /// explicit "off", not a missing value, so it reads as Off.
     public static func displayName(for value: String) -> String {
@@ -547,6 +557,49 @@ nonisolated public enum CloudReasoningPolicy {
         observedLadders(forProviderId: providerId, defaults: defaults)[modelId]
     }
 
+    /// What the override EDITOR needs from the raw store, in one read: the
+    /// text each model's entry should show, and which entries this build
+    /// cannot decode.
+    ///
+    /// `overrides(forProviderId:)` is the SEND path's view and drops what it
+    /// cannot read. An editor that showed only that view rendered an entry
+    /// written by a newer build as an EMPTY field, and the next Save --
+    /// resolving "nothing stored" from that empty field -- deleted it. The
+    /// context-window editor already splits these views (`rawOverrides`); this
+    /// is the reasoning half of the same invariant.
+    public struct OverrideEditor: Sendable {
+        public var texts: [String: String] = [:]
+        public var unreadable: Set<String> = []
+    }
+
+    /// The editor's whole-provider read. One JSON parse per provider per body
+    /// pass, because the Settings pane re-evaluates on every keystroke.
+    public static func overrideEditor(
+        forProviderId providerId: String,
+        defaults: UserDefaults = .standard
+    ) -> OverrideEditor {
+        let raw = rawObject(forKey: overrideKey(for: providerId), defaults: defaults)
+        var editor = OverrideEditor()
+        for (model, value) in raw {
+            if let list = value as? [String] {
+                editor.texts[model] = list.joined(separator: ", ")
+            } else if let text = value as? String {
+                editor.texts[model] = text
+            } else {
+                // Visible rather than absent, so an untouched Save cannot read
+                // the field as "clear it"; Save refuses an entry it cannot
+                // rewrite unless the operator types a replacement.
+                editor.unreadable.insert(model)
+                if JSONSerialization.isValidJSONObject(value),
+                   let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+                   let text = String(data: data, encoding: .utf8) {
+                    editor.texts[model] = text
+                }
+            }
+        }
+        return editor
+    }
+
     /// Every operator override for one provider, keyed by upstream model id.
     public static func overrides(
         forProviderId providerId: String,
@@ -792,6 +845,41 @@ nonisolated public enum CloudReasoningPolicy {
         return true
     }
 
+    /// The models a Test & Sync pass must REMOVE from the observed store, split
+    /// by how sure the pass can be: a retired model is gone whatever its
+    /// source, while a ladder the provider stopped publishing is withdrawn only
+    /// while the store still says the CATALOG supplied it.
+    ///
+    /// The split is a concurrency rule, not tidiness. The pass derives the
+    /// silent set from a pre-probe SNAPSHOT and writes after up to forty
+    /// probes; the composer's own discovery can answer for one of those models
+    /// meanwhile (a catalog refresh withdraws the silent entry, then a probe
+    /// records a `.probe` ladder). Re-checking the source under the store lock
+    /// is what keeps that newer answer from being withdrawn by a snapshot that
+    /// predates it.
+    ///
+    /// Pure, so the three-way rule (retired, silent, untouched) is pinned
+    /// without a provider.
+    public struct SyncWithdrawals: Sendable {
+        public var retired: Set<String> = []
+        public var silentCatalog: Set<String> = []
+    }
+
+    public static func syncWithdrawals(
+        previous: [String: CloudReasoningLadder],
+        published: [String: CloudReasoningLadder],
+        registered: Set<String>
+    ) -> SyncWithdrawals {
+        var result = SyncWithdrawals()
+        result.retired = Set(previous.keys).subtracting(registered)
+        for model in registered where published[model] == nil {
+            if previous[model]?.source == .catalog {
+                result.silentCatalog.insert(model)
+            }
+        }
+        return result
+    }
+
     /// Applies one catalog read to the observed store: the ladders the
     /// provider publishes are written, and a CATALOG-sourced ladder the
     /// provider has stopped publishing for a model it still lists is
@@ -821,22 +909,23 @@ nonisolated public enum CloudReasoningPolicy {
     }
 
     /// A SYNC's whole-map write: the models this pass answered for are
-    /// replaced, the named RETIRED models are removed, and every other entry is
-    /// left exactly as stored.
+    /// written, every model named in `withdrawals` is removed, and every other
+    /// entry is left exactly as stored.
     ///
-    /// This is a replacement with a withdrawal list rather than a bare replace
-    /// for one reason: Test & Sync reads the store, awaits up to forty probes,
+    /// This is a merge with a withdrawal list rather than a bare replace for
+    /// one reason: Test & Sync reads the store, awaits up to forty probes,
     /// and then writes. A ladder the composer's own discovery stored during
     /// those awaits belongs to a model this pass was not told about, so a bare
-    /// replace silently erased it. The retired set is what a replace bought
-    /// (a model that left the registered list loses its ladder), and it is
-    /// named here so it cannot also take a neighbour.
+    /// replace silently erased it (and writing the pass's pre-probe SNAPSHOT
+    /// back overwrote it just the same). The withdrawals are named -- retired
+    /// models and the catalog entries `syncWithdrawals` derives -- so they
+    /// cannot also take a neighbour.
     ///
     /// Returns whether the store changed.
     @discardableResult
     public static func replaceObserved(
         _ ladders: [String: CloudReasoningLadder],
-        withdrawing retired: Set<String>,
+        withdrawing withdrawals: SyncWithdrawals,
         forProviderId providerId: String,
         defaults: UserDefaults = .standard
     ) -> Bool {
@@ -844,7 +933,13 @@ nonisolated public enum CloudReasoningPolicy {
         defer { storeLock.unlock() }
         var observed = observedLadders(forProviderId: providerId, defaults: defaults)
         var changed = false
-        for model in retired where observed.removeValue(forKey: model) != nil {
+        for model in withdrawals.retired where observed.removeValue(forKey: model) != nil {
+            changed = true
+        }
+        // Only while the CURRENT store still says the catalog supplied it: a
+        // probe recorded during this pass is the newer answer.
+        for model in withdrawals.silentCatalog where observed[model]?.source == .catalog {
+            observed.removeValue(forKey: model)
             changed = true
         }
         mergeObservedLocked(ladders, into: &observed, changed: &changed)

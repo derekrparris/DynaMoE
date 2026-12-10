@@ -349,7 +349,9 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
     /// ladder, and a fresh conversation can start on a different model, so
     /// carrying the last chat's `max` over would preselect a value that model
     /// may not offer. The new chat starts on Default, and the operator chooses
-    /// from whatever ladder its model publishes.
+    /// from whatever ladder its model publishes. Switching THIS conversation's
+    /// model clears it for the same reason: a word the next ladder happens to
+    /// contain was still chosen against the previous one.
     public var cloudReasoningEffort: String?
     public var isAgentToolsEnabled: Bool?
     /// The conversation's agent surface: the coder (nil or `.code`) or plan

@@ -15,7 +15,23 @@
 //  chat picker updates immediately.
 //
 
+import Combine
 import SwiftUI
+
+/// In-progress edits and per-row confirmations for the Cloud Providers pane.
+///
+/// Kept OUTSIDE the view because a tab switch tears the pane down and `@State`
+/// goes with it: text typed into a model row but not yet saved was lost by
+/// leaving the tab. Process lifetime only, so an unsaved edit never outlives
+/// the app.
+@MainActor
+private final class CloudSettingsDraftState: ObservableObject {
+    static let shared = CloudSettingsDraftState()
+    @Published var windowDrafts: [String: [String: String]] = [:]
+    @Published var reasoningDrafts: [String: [String: String]] = [:]
+    @Published var windowFeedback: [String: String] = [:]
+    @Published var reasoningFeedback: [String: String] = [:]
+}
 
 struct CloudProvidersSettingsView: View {
     private enum TestState: Equatable {
@@ -96,6 +112,8 @@ struct CloudProvidersSettingsView: View {
     /// refusal, a sync) redraws its own rows: the stores themselves are plain
     /// UserDefaults, and the signal is the one thing that reports them changing.
     @ObservedObject private var reasoningSignal = CloudReasoningSignal.shared
+    /// Outlives this pane, so an unsaved edit survives a tab switch.
+    @ObservedObject private var draftState = CloudSettingsDraftState.shared
     @State private var keyDrafts: [String: String] = [:]
     @State private var storedProviders: Set<String> = []
     @State private var testStates: [String: TestState] = [:]
@@ -105,23 +123,38 @@ struct CloudProvidersSettingsView: View {
 
     /// Per-provider in-progress context-window edits, keyed by provider id then
     /// by upstream model id. An entry is populated only while the user is
-    /// editing a row, cleared in `refreshState()` and per-model on Save; when
-    /// absent, the field and Save both fall back to `CloudContextPolicy`'s
-    /// stored value so a row never shows or overwrites a stale number.
-    @State private var windowDrafts: [String: [String: String]] = [:]
+    /// editing a row and cleared per-model on Save; when absent, the field and
+    /// Save both fall back to `CloudContextPolicy`'s stored value so a row
+    /// never shows or overwrites a stale number.
+    ///
+    /// Shared rather than `@State` so a tab switch does not discard an edit the
+    /// operator has typed but not saved (see `CloudSettingsDraftState`).
+    private var windowDrafts: [String: [String: String]] {
+        get { draftState.windowDrafts }
+        nonmutating set { draftState.windowDrafts = newValue }
+    }
 
     /// Confirmation line per MODEL (`provider/model`), so a Save that stored
     /// nothing (an unparseable value) says so on the row it belongs to instead
     /// of appearing to work — and without repeating on every row of a provider.
-    @State private var windowFeedback: [String: String] = [:]
+    private var windowFeedback: [String: String] {
+        get { draftState.windowFeedback }
+        nonmutating set { draftState.windowFeedback = newValue }
+    }
 
     /// Per-provider in-progress reasoning-effort edits, keyed like
     /// `windowDrafts`; absent means the field reads storage.
-    @State private var reasoningDrafts: [String: [String: String]] = [:]
+    private var reasoningDrafts: [String: [String: String]] {
+        get { draftState.reasoningDrafts }
+        nonmutating set { draftState.reasoningDrafts = newValue }
+    }
 
     /// Confirmation line per MODEL for the reasoning field, so a token the
     /// store dropped cannot look saved.
-    @State private var reasoningFeedback: [String: String] = [:]
+    private var reasoningFeedback: [String: String] {
+        get { draftState.reasoningFeedback }
+        nonmutating set { draftState.reasoningFeedback = newValue }
+    }
 
     var body: some View {
         // Every model fact this pane draws is resolved ONCE per body pass, in
@@ -277,6 +310,11 @@ struct CloudProvidersSettingsView: View {
                         .disabled(!storedProviders.contains(provider.id) || testStates[provider.id] == .testing)
                     if !facts.specs.isEmpty {
                         Button("Clear") { clearModels(for: provider) }
+                            // Disabled mid-sync because the pass still writes
+                            // this provider's observed ladders and model list
+                            // when it finishes: a Clear pressed while it runs
+                            // is partially undone a few seconds later.
+                            .disabled(isTesting(provider))
                             // Clear is not "remove the provider": it forgets the
                             // catalog, while the facts that describe the MODELS
                             // (hand-typed prices, context windows, typed
@@ -292,7 +330,8 @@ struct CloudProvidersSettingsView: View {
                             )
                             reasoningSignal.bump()
                         }
-                        .help("Forgets models this endpoint refused reasoning_effort for. Test & Sync re-probes them too.")
+                        .disabled(isTesting(provider))
+                        .help("Forgets models this endpoint refused reasoning_effort for. Test & Sync re-probes them too. Disabled mid-sync: probes still to run can record a refusal again, so the clear would look undone.")
                     }
                 }
             }
@@ -533,12 +572,25 @@ struct CloudProvidersSettingsView: View {
         /// "no window of its own" and "no window at all" are two different
         /// budgets and one must not be printed as the other.
         var windowSource: CloudContextPolicy.WindowSource
-        /// The reasoning ladder the send path resolves, when one is known.
-        var reasoning: CloudReasoningLadder?
-        /// The operator's override exactly as stored, for the field.
+        /// The reasoning state the send path resolves: a ladder, a definite
+        /// "no control", or nothing discovered. Kept as the enum rather than
+        /// the ladder alone because `.noControl` is an ANSWER: a row that only
+        /// knew "no ladder" called a catalog-declared `reasoning: false`
+        /// undiscovered and promised a probe the sync will never run for it.
+        var reasoningChoices: CloudReasoningChoices
+        /// The operator's override as the SEND path reads it.
         var rawReasoningOverride: [String]?
+        /// The operator's override as the FIELD shows it, unparsed: an entry a
+        /// newer build wrote is visible and re-submittable instead of absent.
+        var rawReasoningText: String?
+        /// The stored override is a shape this build cannot decode. Save
+        /// refuses to read the untouched field as "clear it".
+        var hasUnreadableReasoningOverride: Bool
         /// The endpoint refused `reasoning_effort` for this model by name.
         var reasoningRefused: Bool
+
+        /// The ladder the send path resolves, when one is known.
+        var reasoning: CloudReasoningLadder? { reasoningChoices.ladder }
 
         var id: String { "\(provider.id)/\(spec.providerModelId)" }
         /// What the field shows when the user has not typed into it: the stored
@@ -612,7 +664,7 @@ struct CloudProvidersSettingsView: View {
         }
 
         /// The override field's text.
-        var reasoningText: String { (rawReasoningOverride ?? []).joined(separator: ", ") }
+        var reasoningText: String { rawReasoningText ?? "" }
 
         /// Whether anything has been DISCOVERED about this model's ladder, as
         /// opposed to the assumption this build ships in its fallback table.
@@ -640,6 +692,9 @@ struct CloudProvidersSettingsView: View {
         /// One line naming where the ladder came from, so a discovered value
         /// is never mistaken for an assumed one.
         var reasoningStatus: String {
+            if hasUnreadableReasoningOverride {
+                return "Stored override “\(reasoningText)” cannot be read by this build, so it is shown but not sent — type the list again to replace it."
+            }
             if let reasoning {
                 let list = reasoning.options.isEmpty ? "none" : reasoning.options.joined(separator: ", ")
                 // An override outranks a refusal -- the operator's claim is what
@@ -659,7 +714,18 @@ struct CloudProvidersSettingsView: View {
             if reasoningRefused {
                 return "The provider refused reasoning_effort for this model; Test & Sync re-probes it, and Forget Reasoning Refusals clears it."
             }
+            if case .noControl = reasoningChoices {
+                return "No reasoning control: the provider publishes none for this model, so nothing is sent and Test & Sync will not probe it. Type a list to override it."
+            }
             return "Effort unknown; Test & Sync probes for it."
+        }
+
+        /// A definite "no control" that came from the catalog rather than a
+        /// refusal, for the provider subtitle's counts.
+        var hasPublishedNoReasoningControl: Bool {
+            guard !reasoningRefused, !hasUnreadableReasoningOverride else { return false }
+            if case .noControl = reasoningChoices { return true }
+            return false
         }
     }
 
@@ -684,6 +750,10 @@ struct CloudProvidersSettingsView: View {
             // model through the same pure precedence chain the send path uses.
             let observedReasoning = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
             let reasoningOverrides = CloudReasoningPolicy.overrides(forProviderId: provider.id)
+            // The editor's view of the same store, read once for the whole
+            // provider: an entry a newer build wrote is visible in the field
+            // instead of looking absent, and Save can refuse to erase it.
+            let reasoningEditor = CloudReasoningPolicy.overrideEditor(forProviderId: provider.id)
             let refusedReasoning = CloudReasoningPolicy.refusedModels(forProviderId: provider.id)
             return registeredSpecs(for: provider).map { spec in
                 // `overrides(for:)` already drops anything below
@@ -701,7 +771,7 @@ struct CloudProvidersSettingsView: View {
                         observed: observed?.contextWindow,
                         fallback: globalWindow
                     ),
-                    reasoning: CloudReasoningPolicy.resolve(
+                    reasoningChoices: CloudReasoningPolicy.resolveChoices(
                         modelId: spec.providerModelId,
                         override: reasoningOverrides[spec.providerModelId],
                         refused: refusedReasoning.contains(spec.providerModelId),
@@ -712,6 +782,8 @@ struct CloudProvidersSettingsView: View {
                         )
                     ),
                     rawReasoningOverride: reasoningOverrides[spec.providerModelId],
+                    rawReasoningText: reasoningEditor.texts[spec.providerModelId],
+                    hasUnreadableReasoningOverride: reasoningEditor.unreadable.contains(spec.providerModelId),
                     reasoningRefused: refusedReasoning.contains(spec.providerModelId)
                 )
             }
@@ -734,6 +806,9 @@ struct CloudProvidersSettingsView: View {
         /// probe learned, or one the operator typed. A fallback-table row is an
         /// assumption this build ships, so it is not counted as discovered.
         var reasoningKnown = 0
+        /// Models a provider PUBLISHED as having no reasoning control. An
+        /// answer, so the subtitle must not promise a probe for them.
+        var reasoningNoControl = 0
         /// Models this endpoint refused `reasoning_effort` for. Read from the
         /// refusal store rather than counted from `specs`, because a refusal
         /// outlives a registration and the Forget button is the only control
@@ -752,6 +827,7 @@ struct CloudProvidersSettingsView: View {
             facts[provider.id] = ProviderModelFacts(
                 specs: rows.map(\.spec),
                 reasoningKnown: rows.filter(\.hasDiscoveredReasoning).count,
+                reasoningNoControl: rows.filter(\.hasPublishedNoReasoningControl).count,
                 reasoningRefused: CloudReasoningPolicy.refusedModels(forProviderId: provider.id).count
             )
         }
@@ -872,17 +948,13 @@ struct CloudProvidersSettingsView: View {
         storedProviders = Set(providerStore.providers.filter {
             CloudSecretStore.shared.exists(providerId: $0.id)
         }.map(\.id))
-        // Drop every window draft rather than copying the stored values into
-        // one: a draft is an EDIT, and a field that reads through to storage
-        // when it has none cannot go stale against the subtitle beside it.
-        // Seeding meant a row could report the recorded window while the field
-        // held whatever this pane snapshotted on appear — which is exactly what
-        // a Sync that registers a model whose window was recorded out of band
-        // produced: the recorded number in the subtitle, an empty field.
-        windowDrafts = [:]
-        windowFeedback = [:]
-        reasoningDrafts = [:]
-        reasoningFeedback = [:]
+        // In-progress edits are deliberately NOT dropped. They live in
+        // `CloudSettingsDraftState` precisely so a tab switch, which tears this
+        // view down and takes `@State` with it, does not discard text the
+        // operator has typed but not saved. A field with no draft still reads
+        // through to storage, and a successful Save or a model removal clears
+        // the draft it belongs to (`clearWindowDraft`/`clearReasoningDraft`),
+        // so nothing here can go stale against the row beside it.
     }
 
     /// Resolves the string a Save click should persist: an explicit edit draft
@@ -994,13 +1066,20 @@ struct CloudProvidersSettingsView: View {
     /// store's single-key write preserves neighbour entries this build cannot
     /// decode, the same invariant `saveWindow` relies on.
     private func saveReasoning(for provider: CloudProvider, modelId: String) {
-        let stored = (CloudReasoningPolicy.overrides(forProviderId: provider.id)[modelId] ?? [])
-            .joined(separator: ", ")
-        let raw = reasoningDrafts[provider.id]?[modelId] ?? stored
+        let feedbackKey = "\(provider.id)/\(modelId)"
+        let editor = CloudReasoningPolicy.overrideEditor(forProviderId: provider.id)
+        let draft = reasoningDrafts[provider.id]?[modelId]
+        // An entry a newer build wrote is shown in the field but this build
+        // cannot rewrite it. Treating the untouched field as empty used to
+        // DELETE it; the operator has to type the replacement instead.
+        if draft == nil, editor.unreadable.contains(modelId) {
+            reasoningFeedback[feedbackKey] = "Not saved: the stored override was written by a newer version and cannot be read here. Type the list to replace it."
+            return
+        }
+        let raw = draft ?? editor.texts[modelId] ?? ""
         let words = raw
             .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "|" })
             .map(String.init)
-        let feedbackKey = "\(provider.id)/\(modelId)"
         guard CloudReasoningPolicy.setOverride(
             model: modelId,
             options: words,
@@ -1131,29 +1210,29 @@ struct CloudProvidersSettingsView: View {
                 // budget, the deadline and the stop rule bound a provider
                 // having a bad day.
                 //
-                // It starts from what an earlier pass already learned for the
-                // models being registered, because this pass may not answer
-                // for all of them (a 429, a transport error, the budget).
-                // Replacing the store with a partial map erased ladders that
-                // were still true. Entries for retired models are dropped
-                // here, which is the one thing a replacement bought.
-                // What the store held when this pass started. The models in it
-                // that this pass is NOT registering are the retired ones, and
-                // they are the only entries the final write may withdraw.
+                // What the store held when this pass started. Two uses, and
+                // NEITHER is the write: the pre-probe snapshot seeds "which
+                // models already have an answer" (so the budget is spent on the
+                // unknowns), and its retired models plus the catalog entries the
+                // provider stopped publishing are the only things this pass may
+                // withdraw.
                 let storedBefore = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
-                var reasoning: [String: CloudReasoningLadder] = storedBefore
+                var known: [String: CloudReasoningLadder] = storedBefore
                     .filter { chatIdSet.contains($0.key) }
                 let published = CloudReasoningCatalog.ladders(from: catalog)
                 for (modelId, ladder) in published where chatIdSet.contains(modelId) {
-                    reasoning[modelId] = ladder
+                    known[modelId] = ladder
                 }
                 // A ladder the provider has STOPPED publishing is withdrawn for
                 // the models this pass re-registered. Only a CATALOG-sourced
                 // entry: a probe's answer and the operator's override are not
-                // the catalog's to retract.
+                // the catalog's to retract. Removing it from `known` is what
+                // lets the probe ask again; the store needs it NAMED as a
+                // withdrawal, because the final write merges and a local
+                // removal alone never reached disk.
                 for modelId in chatIdSet where published[modelId] == nil {
-                    if reasoning[modelId]?.source == .catalog {
-                        reasoning.removeValue(forKey: modelId)
+                    if known[modelId]?.source == .catalog {
+                        known.removeValue(forKey: modelId)
                     }
                 }
                 // The operator pressed Test & Sync: that is the request to ask
@@ -1177,17 +1256,23 @@ struct CloudProvidersSettingsView: View {
                 // the row promised that Test & Sync clears it.
                 let candidates = CloudReasoningPolicy.probeCandidates(
                     registered: chatIds,
-                    observed: reasoning,
+                    observed: known,
                     overrides: overrides,
                     refused: CloudReasoningPolicy.refusedModels(forProviderId: provider.id)
                 )
+                // Only what THIS pass observed is written. The write merges, so
+                // an entry for a model this pass never answered survives -- and
+                // a ladder the composer's discovery stored while these probes
+                // were in flight is not overwritten with the pre-probe snapshot.
+                var observedThisPass: [String: CloudReasoningLadder] = published
+                    .filter { chatIdSet.contains($0.key) }
                 for modelId in candidates where !stopProbing {
                     guard probeBudget > 0, Date() < probeDeadline else { break }
                     probeBudget -= 1
                     let outcome = await client.probeReasoningLadder(model: modelId)
                     switch outcome {
                     case .ladder(let options):
-                        reasoning[modelId] = CloudReasoningLadder(options: options, source: .probe)
+                        observedThisPass[modelId] = CloudReasoningLadder(options: options, source: .probe)
                         learned.insert(modelId)
                     case .refused, .accepted:
                         // The SAME application the composer's own discovery
@@ -1231,8 +1316,12 @@ struct CloudProvidersSettingsView: View {
                     CloudReasoningPolicy.clearRefusal(model: modelId, providerId: provider.id)
                 }
                 CloudReasoningPolicy.replaceObserved(
-                    reasoning,
-                    withdrawing: Set(storedBefore.keys).subtracting(chatIdSet),
+                    observedThisPass,
+                    withdrawing: CloudReasoningPolicy.syncWithdrawals(
+                        previous: storedBefore,
+                        published: published,
+                        registered: chatIdSet
+                    ),
                     forProviderId: provider.id
                 )
                 // The composer caches the ladder it resolved; this pass just
@@ -1352,11 +1441,13 @@ struct CloudProvidersSettingsView: View {
         // provider card, which is re-evaluated by every keystroke in the
         // per-model fields below.
         let known = facts.reasoningKnown
+        let noControl = facts.reasoningNoControl
         let refused = facts.reasoningRefused
         var text = "\(specs.count) model(s) registered and shown under \"Cloud Models\" in the composer."
         if known > 0 { text += " Reasoning levels known for \(known)." }
+        if noControl > 0 { text += " \(noControl) with no reasoning control." }
         if refused > 0 { text += " \(refused) refused reasoning_effort." }
-        if known == 0 && refused == 0 {
+        if known == 0 && noControl == 0 && refused == 0 {
             text += " Press \"Test & Sync Models\" to probe for reasoning levels."
         }
         return text
