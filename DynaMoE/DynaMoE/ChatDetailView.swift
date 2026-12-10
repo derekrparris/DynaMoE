@@ -1399,552 +1399,574 @@ struct ChatDetailView: View {
                     .padding(.horizontal, 4)
                     .padding(.top, 1)
                     
-                    // Bottom Controls Bar inside the floating card
-                    HStack(spacing: 8) {
-                        // Attachment menu
-                        Menu {
-                            // Disabled for a model without a tower: the refusal
-                            // is the fallback for a drop, not something to walk
-                            // the user into from a menu. A disabled row cannot be
-                            // activated, so the reason rides on it as a tooltip.
-                            Button(action: presentAttachmentPicker) {
-                                Label("Attach Image…", systemImage: "photo.badge.plus")
-                            }
-                            .disabled(!supportsVision)
-                            .help(attachImageHelp)
-                            Button(action: { _ = handlePasteboardImage() }) {
-                                Label("Attach from Clipboard", systemImage: "doc.on.clipboard")
-                            }
-                            .disabled(!supportsVision)
-                            .help(attachImageHelp)
-                            if !pendingImages.isEmpty {
-                                Divider()
-                                Button(role: .destructive, action: clearAttachments) {
-                                    Label("Remove All Attachments", systemImage: "trash")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: pendingImages.isEmpty ? "plus" : "plus.circle.fill")
-                                .font(.system(size: max(10, 12 * zoomManager.zoomScale), weight: .medium))
-                                .foregroundColor(supportsVision ? .secondary : .secondary.opacity(0.5))
-                                .frame(width: max(20, 24 * zoomManager.zoomScale), height: max(20, 24 * zoomManager.zoomScale))
-                                .background(Color.secondary.opacity(0.08))
-                                .clipShape(Circle())
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .help(attachImageHelp)
-
-                        // Antigravity-Style Model Selector Menu
-                        Menu {
-                            let systemModels = localModelManager.discoveredModels.filter { $0.isAppleFoundationModel }
-                            let cloudModels = localModelManager.discoveredModels.filter { $0.isCloudModel }
-                            let weightsModels = localModelManager.discoveredModels.filter {
-                                !$0.isAppleFoundationModel && !$0.isCloudModel
-                            }
-                            if !systemModels.isEmpty {
-                                Section("System Models") {
-                                    ForEach(systemModels) { dm in
-                                        discoveredModelMenuButton(dm)
-                                    }
-                                }
-                            }
-                            if !cloudModels.isEmpty {
-                                Section("Cloud Models") {
-                                    ForEach(cloudModels) { dm in
-                                        discoveredModelMenuButton(dm)
-                                    }
-                                }
-                            }
-                            if weightsModels.isEmpty && systemModels.isEmpty && cloudModels.isEmpty {
-                                Text("No models found in ~/.cache/huggingface/hub")
-                            }
-                            if !weightsModels.isEmpty {
-                                Section("Discovered Hugging Face Models") {
-                                    ForEach(weightsModels) { dm in
-                                        discoveredModelMenuButton(dm)
-                                    }
-                                }
-                            }
-
-                            Divider()
-
-                            if let onOpenSettings = onOpenSettings {
-                                Button(action: onOpenSettings) {
-                                    Label("Manage Models in Settings...", systemImage: "gearshape")
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: modelIconName(for: session?.selectedModelName ?? modelName, isCloud: isCloudModelActive))
-                                    .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
-                                    .foregroundColor(.purple)
-                                Text(session?.selectedModelName ?? modelName ?? "Select Model")
-                                    .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
-                                    .foregroundColor(.primary)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: max(6.5, 7.5 * zoomManager.zoomScale), weight: .semibold))
-                                    .foregroundColor(.secondary.opacity(0.7))
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(Color.secondary.opacity(0.08))
-                            .cornerRadius(10)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-
-                        // The session's own selection is checked as well as the
-                        // installed backend: `selectedModelName` is a DISPLAY
-                        // name ("qwen3-coder (Zen)"), not a cloud address, so a
-                        // moment where `isCloudModelActive` is still false (an
-                        // activation in flight, a background turn that swapped
-                        // `installedModelPath`) would let `profileDisplayName`
-                        // classify it as the local Qwen family.
-                        let sessionIsCloud = isCloudModelActive
-                            || CloudModelAddress.isCloudModelId(session?.selectedModelId)
-                            || CloudModelAddress.isCloudPath(session?.selectedModelPath)
-                        let currentProfileModel = sessionIsCloud
-                            ? nil
-                            : (session?.selectedModelName ?? modelName)
-                        // Profile Selector Menu (Coder / Assistant)
-                        Menu {
-                            Section("Generation Profile") {
-                                ForEach(ModelProfileType.allCases) { profile in
-                                    Button(action: {
-                                        onSelectProfile?(profile)
-                                    }) {
-                                        HStack {
-                                            if activeProfile == profile {
-                                                Image(systemName: "checkmark")
-                                            }
-                                            Label("\(profile.rawValue) (\(profile.profileDisplayName(for: currentProfileModel)))", systemImage: profile.icon)
-                                        }
-                                    }
-                                }
-                            }
-
-                            Divider()
-
-                            if let onOpenSettings = onOpenSettings {
-                                Button(action: onOpenSettings) {
-                                    Label("Configure Profiles in Settings...", systemImage: "slider.horizontal.3")
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: activeProfile.icon)
-                                    .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
-                                    .foregroundColor(.purple)
-                                Text(activeProfile.rawValue)
-                                    .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
-                                    .foregroundColor(.primary)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: max(6.5, 7.5 * zoomManager.zoomScale), weight: .semibold))
-                                    .foregroundColor(.secondary.opacity(0.7))
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(Color.purple.opacity(0.12))
-                            .cornerRadius(10)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10)
-                                    .stroke(Color.purple.opacity(0.25), lineWidth: 1)
-                            )
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .help("Active generation profile: \(activeProfile.profileDisplayName(for: currentProfileModel)) (\(activeProfile.description(for: currentProfileModel)))")
-
-                        // Thinking dropdown beside Model Selector (shown only if the loaded
-                        // model supports thinking). Level-capable models (Spark X2.6's
-                        // `reasoning_effort`) get High/Low/Off instead of plain on/off.
-                        // A CLOUD model has no portable thinking switch, but a
-                        // provider that publishes -- or names in a refusal -- an
-                        // effort ladder gets its own menu. The values are the
-                        // provider's own words (`max`, `none`), which the
-                        // engine's two-level ThinkingEffort cannot represent,
-                        // so this branch is deliberately separate.
-                        if isCloudConversation {
+                    // Bottom Controls Bar inside the floating card, in two rows.
+                    // The row above says which model is answering and how much it
+                    // may reason; the row below carries the switches that change
+                    // what a turn is allowed to DO, plus the send controls. One
+                    // row carried all of it, and once profile, reasoning, tools,
+                    // Turbo and Plan Mode were all present the trailing controls
+                    // were squeezed below the width they need to stay usable.
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            // Attachment menu
                             Menu {
-                                Button(action: {
-                                    setCloudReasoningEffort(nil)
-                                }) {
-                                    HStack {
-                                        if selectedCloudReasoningEffort == nil {
-                                            Image(systemName: "checkmark")
-                                        }
-                                        Label("Default (Provider Decides)", systemImage: "cloud")
-                                    }
+                                // Disabled for a model without a tower: the refusal
+                                // is the fallback for a drop, not something to walk
+                                // the user into from a menu. A disabled row cannot be
+                                // activated, so the reason rides on it as a tooltip.
+                                Button(action: presentAttachmentPicker) {
+                                    Label("Attach Image…", systemImage: "photo.badge.plus")
                                 }
-                                if cloudReasoningOptions.isEmpty {
+                                .disabled(!supportsVision)
+                                .help(attachImageHelp)
+                                Button(action: { _ = handlePasteboardImage() }) {
+                                    Label("Attach from Clipboard", systemImage: "doc.on.clipboard")
+                                }
+                                .disabled(!supportsVision)
+                                .help(attachImageHelp)
+                                if !pendingImages.isEmpty {
                                     Divider()
-                                    // "Undiscovered" and "definitely none" are
-                                    // different answers: a model whose catalog
-                                    // says reasoning:false, or whose endpoint
-                                    // refused the field by name, is FIXED, so
-                                    // the Settings shortcut would be advice that
-                                    // cannot change anything.
-                                    if case .noControl = cloudReasoningChoices {
-                                        Button("This model has no reasoning control") {}
-                                            .disabled(true)
-                                    } else {
-                                        Button("No effort levels discovered") {}
-                                            .disabled(true)
-                                        if let onOpenSettings {
-                                            Button(action: {
-                                                // The reasoning controls live on the
-                                                // Cloud Providers pane; land there
-                                                // rather than on the default tab.
-                                                UserDefaults.standard.set(
-                                                    SettingsTab.cloud.rawValue,
-                                                    forKey: SettingsTab.selectedDefaultsKey
-                                                )
-                                                onOpenSettings()
-                                            }) {
-                                                Label("Configure in Settings…", systemImage: "slider.horizontal.3")
+                                    Button(role: .destructive, action: clearAttachments) {
+                                        Label("Remove All Attachments", systemImage: "trash")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: pendingImages.isEmpty ? "plus" : "plus.circle.fill")
+                                    .font(.system(size: max(10, 12 * zoomManager.zoomScale), weight: .medium))
+                                    .foregroundColor(supportsVision ? .secondary : .secondary.opacity(0.5))
+                                    .frame(width: max(20, 24 * zoomManager.zoomScale), height: max(20, 24 * zoomManager.zoomScale))
+                                    .background(Color.secondary.opacity(0.08))
+                                    .clipShape(Circle())
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help(attachImageHelp)
+
+                            // Antigravity-Style Model Selector Menu
+                            Menu {
+                                let systemModels = localModelManager.discoveredModels.filter { $0.isAppleFoundationModel }
+                                let cloudModels = localModelManager.discoveredModels.filter { $0.isCloudModel }
+                                let weightsModels = localModelManager.discoveredModels.filter {
+                                    !$0.isAppleFoundationModel && !$0.isCloudModel
+                                }
+                                if !systemModels.isEmpty {
+                                    Section("System Models") {
+                                        ForEach(systemModels) { dm in
+                                            discoveredModelMenuButton(dm)
+                                        }
+                                    }
+                                }
+                                if !cloudModels.isEmpty {
+                                    Section("Cloud Models") {
+                                        ForEach(cloudModels) { dm in
+                                            discoveredModelMenuButton(dm)
+                                        }
+                                    }
+                                }
+                                if weightsModels.isEmpty && systemModels.isEmpty && cloudModels.isEmpty {
+                                    Text("No models found in ~/.cache/huggingface/hub")
+                                }
+                                if !weightsModels.isEmpty {
+                                    Section("Discovered Hugging Face Models") {
+                                        ForEach(weightsModels) { dm in
+                                            discoveredModelMenuButton(dm)
+                                        }
+                                    }
+                                }
+
+                                Divider()
+
+                                if let onOpenSettings = onOpenSettings {
+                                    Button(action: onOpenSettings) {
+                                        Label("Manage Models in Settings...", systemImage: "gearshape")
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: modelIconName(for: session?.selectedModelName ?? modelName, isCloud: isCloudModelActive))
+                                        .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
+                                        .foregroundColor(.purple)
+                                    Text(session?.selectedModelName ?? modelName ?? "Select Model")
+                                        .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: max(6.5, 7.5 * zoomManager.zoomScale), weight: .semibold))
+                                        .foregroundColor(.secondary.opacity(0.7))
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(Color.secondary.opacity(0.08))
+                                .cornerRadius(10)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+
+                            // The session's own selection is checked as well as the
+                            // installed backend: `selectedModelName` is a DISPLAY
+                            // name ("qwen3-coder (Zen)"), not a cloud address, so a
+                            // moment where `isCloudModelActive` is still false (an
+                            // activation in flight, a background turn that swapped
+                            // `installedModelPath`) would let `profileDisplayName`
+                            // classify it as the local Qwen family.
+                            let sessionIsCloud = isCloudModelActive
+                                || CloudModelAddress.isCloudModelId(session?.selectedModelId)
+                                || CloudModelAddress.isCloudPath(session?.selectedModelPath)
+                            let currentProfileModel = sessionIsCloud
+                                ? nil
+                                : (session?.selectedModelName ?? modelName)
+                            // Profile Selector Menu (Coder / Assistant)
+                            Menu {
+                                Section("Generation Profile") {
+                                    ForEach(ModelProfileType.allCases) { profile in
+                                        Button(action: {
+                                            onSelectProfile?(profile)
+                                        }) {
+                                            HStack {
+                                                if activeProfile == profile {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                                Label("\(profile.rawValue) (\(profile.profileDisplayName(for: currentProfileModel)))", systemImage: profile.icon)
                                             }
                                         }
                                     }
                                 }
-                                ForEach(cloudReasoningOptions, id: \.self) { option in
+
+                                Divider()
+
+                                if let onOpenSettings = onOpenSettings {
+                                    Button(action: onOpenSettings) {
+                                        Label("Configure Profiles in Settings...", systemImage: "slider.horizontal.3")
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: activeProfile.icon)
+                                        .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
+                                        .foregroundColor(.purple)
+                                    Text(activeProfile.rawValue)
+                                        .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
+                                        .foregroundColor(.primary)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: max(6.5, 7.5 * zoomManager.zoomScale), weight: .semibold))
+                                        .foregroundColor(.secondary.opacity(0.7))
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(Color.purple.opacity(0.12))
+                                .cornerRadius(10)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .stroke(Color.purple.opacity(0.25), lineWidth: 1)
+                                )
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("Active generation profile: \(activeProfile.profileDisplayName(for: currentProfileModel)) (\(activeProfile.description(for: currentProfileModel)))")
+
+                            // Thinking dropdown beside Model Selector (shown only if the loaded
+                            // model supports thinking). Level-capable models (Spark X2.6's
+                            // `reasoning_effort`) get High/Low/Off instead of plain on/off.
+                            // A CLOUD model has no portable thinking switch, but a
+                            // provider that publishes -- or names in a refusal -- an
+                            // effort ladder gets its own menu. The values are the
+                            // provider's own words (`max`, `none`), which the
+                            // engine's two-level ThinkingEffort cannot represent,
+                            // so this branch is deliberately separate.
+                            if isCloudConversation {
+                                Menu {
                                     Button(action: {
-                                        setCloudReasoningEffort(option)
+                                        setCloudReasoningEffort(nil)
                                     }) {
                                         HStack {
-                                            if selectedCloudReasoningEffort == option {
+                                            if selectedCloudReasoningEffort == nil {
                                                 Image(systemName: "checkmark")
                                             }
-                                            Label(
-                                                CloudReasoningVocabulary.displayName(for: option),
-                                                systemImage: "brain"
-                                            )
+                                            Label("Default (Provider Decides)", systemImage: "cloud")
                                         }
                                     }
-                                }
-                            } label: {
-                                thinkingMenuLabel(
-                                    selectedCloudReasoningEffort.map {
-                                        "Reasoning \(CloudReasoningVocabulary.displayName(for: $0))"
-                                    } ?? (cloudReasoningOptions.isEmpty ? "Reasoning" : "Reasoning Default"),
-                                    isOn: selectedCloudReasoningEffort != nil
-                                )
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                            .help(cloudReasoningHelp)
-                            .transition(.opacity.combined(with: .scale))
-                        } else if supportsThinking && !isCloudConversation && supportsThinkingLevels {
-                            let activeEffort: ThinkingEffort? = isThinkingEnabled ? (thinkingEffort ?? .high) : nil
-                            Menu {
-                                Button(action: {
-                                    onSetThinking?(true, .high)
-                                }) {
-                                    HStack {
-                                        if activeEffort == .high {
-                                            Image(systemName: "checkmark")
-                                        }
-                                        Label("Thinking High (Full Reasoning)", systemImage: "brain.head.profile")
-                                    }
-                                }
-
-                                Button(action: {
-                                    onSetThinking?(true, .low)
-                                }) {
-                                    HStack {
-                                        if activeEffort == .low {
-                                            Image(systemName: "checkmark")
-                                        }
-                                        Label("Thinking Low (Brief Reasoning)", systemImage: "brain")
-                                    }
-                                }
-
-                                Button(action: {
-                                    onSetThinking?(false, nil)
-                                }) {
-                                    HStack {
-                                        if activeEffort == nil {
-                                            Image(systemName: "checkmark")
-                                        }
-                                        Label("Thinking Off (Direct Response)", systemImage: "bolt.slash")
-                                    }
-                                }
-                            } label: {
-                                thinkingMenuLabel(
-                                    isThinkingEnabled
-                                        ? "Thinking \(activeEffort?.rawValue.capitalized ?? "High")"
-                                        : "Thinking Off",
-                                    isOn: isThinkingEnabled
-                                )
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                            .help(isThinkingEnabled ? "Graded thinking level: \(activeEffort?.rawValue ?? "high")" : "Direct response without thinking is enabled")
-                            .transition(.opacity.combined(with: .scale))
-                        } else if supportsThinking && !isCloudConversation {
-                            Menu {
-                                Button(action: {
-                                    onSetThinking?(true, nil)
-                                }) {
-                                    HStack {
-                                        if isThinkingEnabled {
-                                            Image(systemName: "checkmark")
-                                        }
-                                        Label("Thinking On (Reasoning Process)", systemImage: "brain.head.profile")
-                                    }
-                                }
-
-                                Button(action: {
-                                    onSetThinking?(false, nil)
-                                }) {
-                                    HStack {
-                                        if !isThinkingEnabled {
-                                            Image(systemName: "checkmark")
-                                        }
-                                        Label("Thinking Off (Direct Response)", systemImage: "bolt.slash")
-                                    }
-                                }
-                            } label: {
-                                thinkingMenuLabel(
-                                    isThinkingEnabled ? "Thinking On" : "Thinking Off",
-                                    isOn: isThinkingEnabled
-                                )
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                            .help(isThinkingEnabled ? "Thinking / Reasoning is enabled for this model" : "Direct response without thinking is enabled")
-                            .transition(.opacity.combined(with: .scale))
-                        }
-
-                        // Agent Tools On/Off Dropdown
-                        Menu {
-                            Button(action: {
-                                onToggleAgentTools?(true)
-                            }) {
-                                HStack {
-                                    if isAgentToolsEnabled {
-                                        Image(systemName: "checkmark")
-                                    }
-                                    Label("Agent Tools On (Shell & File Execution)", systemImage: "wrench.and.screwdriver.fill")
-                                }
-                            }
-
-                            Button(action: {
-                                onToggleAgentTools?(false)
-                            }) {
-                                HStack {
-                                    if !isAgentToolsEnabled {
-                                        Image(systemName: "checkmark")
-                                    }
-                                    Label("Agent Tools Off", systemImage: "wrench.and.screwdriver")
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: isAgentToolsEnabled ? "wrench.and.screwdriver.fill" : "wrench.and.screwdriver")
-                                    .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
-                                    .foregroundColor(isAgentToolsEnabled ? .indigo : .secondary)
-                                Text(isAgentToolsEnabled ? "Tools On" : "Tools Off")
-                                    .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
-                                    .foregroundColor(isAgentToolsEnabled ? .primary : .secondary)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: max(6.5, 7.5 * zoomManager.zoomScale), weight: .semibold))
-                                    .foregroundColor(.secondary.opacity(0.7))
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(isAgentToolsEnabled ? Color.indigo.opacity(0.12) : Color.secondary.opacity(0.08))
-                            .cornerRadius(10)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10)
-                                    .stroke(isAgentToolsEnabled ? Color.indigo.opacity(0.3) : Color.clear, lineWidth: 1)
-                            )
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .disabled(isPlainChatOnlyBackend)
-                        .help(isAppleFoundationModelActive
-                              ? "Agent tools require a model with function calling — Apple Foundation Model runs in plain chat mode"
-                              : (isCloudModelActive
-                                 ? (isAgentToolsEnabled
-                                    ? "Agent mode is enabled: the provider's native function calling runs shell, file, and search tools"
-                                    : "Agent mode is disabled")
-                                 : (isAgentToolsEnabled ? "Agent mode is enabled: Model can run shell commands, inspect, and edit files" : "Agent mode is disabled")))
-                        .transition(.opacity.combined(with: .scale))
-
-                        // Turbo Mode (Auto-Approve) Toggle when tools are active
-                        if isAgentToolsEnabled && !isPlainChatOnlyBackend {
-                            Button(action: {
-                                isTurboModeEnabled.toggle()
-                            }) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: isTurboModeEnabled ? "bolt.fill" : "shield.lefthalf.filled")
-                                        .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
-                                        .foregroundColor(isTurboModeEnabled ? .orange : .blue)
-                                    Text(isTurboModeEnabled ? "Turbo On" : "Safe Mode")
-                                        .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
-                                        .foregroundColor(isTurboModeEnabled ? .orange : .primary)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4.5)
-                                .background(isTurboModeEnabled ? Color.orange.opacity(0.12) : Color.blue.opacity(0.08))
-                                .cornerRadius(10)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .stroke(isTurboModeEnabled ? Color.orange.opacity(0.35) : Color.blue.opacity(0.25), lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .help(isTurboModeEnabled ? "Turbo Mode is ON: Model executes file writes and shell commands automatically without individual approval." : "Safe Mode: Requires confirmation before executing state-changing actions.")
-                            .transition(.opacity.combined(with: .scale))
-                        }
-
-                        // Plan Mode pill. Next to Turbo because both change what a
-                        // turn is allowed to DO, but unlike Turbo (app-wide) this is
-                        // per conversation, like the Tools toggle beside it. Shown
-                        // even while tools are OFF: entering plan mode arms them,
-                        // and hiding the only way in would hide that.
-                        //
-                        // Labelled by what a click DOES when plan mode is off and
-                        // by what is ACTIVE when it is on, because "Code Mode" on a
-                        // button read as an offer to switch back to a mode the
-                        // conversation was already in.
-                        if !isPlainChatOnlyBackend {
-                            Button(action: {
-                                onSetPlanMode?(!isPlanMode)
-                            }) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: isPlanMode ? "checklist" : "chevron.left.forwardslash.chevron.right")
-                                        .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
-                                        .foregroundColor(isPlanMode ? .purple : .secondary)
-                                    Text(isPlanMode ? "Plan Mode" : "Plan")
-                                        .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
-                                        .foregroundColor(isPlanMode ? .purple : .secondary)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4.5)
-                                .background(isPlanMode ? Color.purple.opacity(0.12) : Color.secondary.opacity(0.08))
-                                .cornerRadius(10)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .stroke(isPlanMode ? Color.purple.opacity(0.4) : Color.clear, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .keyboardShortcut("p", modifiers: [.command, .shift])
-                            .disabled(isModeChangeLocked)
-                            .opacity(isModeChangeLocked ? 0.45 : 1)
-                            .accessibilityLabel(isPlanMode ? "Plan Mode is on" : "Enter Plan Mode")
-                            .help(planPillHelp)
-                            .transition(.opacity.combined(with: .scale))
-                        }
-
-                        // Real-time Prompt Token Counter (to the right of Thinking toggle or Model selector)
-                        if promptTokenCount > 0 {
-                            HStack(spacing: 3.5) {
-                                Image(systemName: "number.circle.fill")
-                                    .font(.system(size: max(8, 9.5 * zoomManager.zoomScale), weight: .semibold))
-                                    .foregroundColor(.secondary)
-                                Text("\(promptTokenCount.formatted()) \(promptTokenCount == 1 ? "token" : "tokens")")
-                                    .font(.system(size: max(9, 11 * zoomManager.zoomScale), weight: .medium, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4.5)
-                            .background(Color.secondary.opacity(0.06))
-                            .cornerRadius(8)
-                            .help("Real-time token count of current prompt input")
-                            .transition(.opacity.combined(with: .scale(scale: 0.95)))
-                        }
-
-                        Spacer()
-
-                        // Mic Button
-                        Button(action: {}) {
-                            Image(systemName: "mic")
-                                .font(.system(size: max(10, 13 * zoomManager.zoomScale)))
-                                .foregroundColor(.secondary)
-                                .frame(width: max(20, 24 * zoomManager.zoomScale), height: max(20, 24 * zoomManager.zoomScale))
-                        }
-                        .buttonStyle(.plain)
-
-                        // Send / Stop / Queue Buttons
-                        // A manual /compact also gets the Stop control: it runs
-                        // for minutes and has no generation attached, so this is
-                        // the only way to interrupt it.
-                        if isGenerating || isCompactingConversation {
-                            HStack(spacing: 8) {
-                                if isGenerating,
-                                   !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty {
-                                    Button(action: {
-                                        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        guard !trimmed.isEmpty || !pendingImages.isEmpty else { return }
-                                        let accepted: Bool
-                                        if let queueAction = onQueuePrompt {
-                                            accepted = queueAction(trimmed, pendingImages)
+                                    if cloudReasoningOptions.isEmpty {
+                                        Divider()
+                                        // "Undiscovered" and "definitely none" are
+                                        // different answers: a model whose catalog
+                                        // says reasoning:false, or whose endpoint
+                                        // refused the field by name, is FIXED, so
+                                        // the Settings shortcut would be advice that
+                                        // cannot change anything.
+                                        if case .noControl = cloudReasoningChoices {
+                                            Button("This model has no reasoning control") {}
+                                                .disabled(true)
                                         } else {
-                                            accepted = onSendMessage(trimmed, pendingImages)
+                                            Button("No effort levels discovered") {}
+                                                .disabled(true)
+                                            if let onOpenSettings {
+                                                Button(action: {
+                                                    // The reasoning controls live on the
+                                                    // Cloud Providers pane; land there
+                                                    // rather than on the default tab.
+                                                    UserDefaults.standard.set(
+                                                        SettingsTab.cloud.rawValue,
+                                                        forKey: SettingsTab.selectedDefaultsKey
+                                                    )
+                                                    onOpenSettings()
+                                                }) {
+                                                    Label("Configure in Settings…", systemImage: "slider.horizontal.3")
+                                                }
+                                            }
                                         }
-                                        if accepted {
+                                    }
+                                    ForEach(cloudReasoningOptions, id: \.self) { option in
+                                        Button(action: {
+                                            setCloudReasoningEffort(option)
+                                        }) {
+                                            HStack {
+                                                if selectedCloudReasoningEffort == option {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                                Label(
+                                                    CloudReasoningVocabulary.displayName(for: option),
+                                                    systemImage: "brain"
+                                                )
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    thinkingMenuLabel(
+                                        selectedCloudReasoningEffort.map {
+                                            "Reasoning \(CloudReasoningVocabulary.displayName(for: $0))"
+                                        } ?? (cloudReasoningOptions.isEmpty ? "Reasoning" : "Reasoning Default"),
+                                        isOn: selectedCloudReasoningEffort != nil
+                                    )
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .help(cloudReasoningHelp)
+                                .transition(.opacity.combined(with: .scale))
+                            } else if supportsThinking && !isCloudConversation && supportsThinkingLevels {
+                                let activeEffort: ThinkingEffort? = isThinkingEnabled ? (thinkingEffort ?? .high) : nil
+                                Menu {
+                                    Button(action: {
+                                        onSetThinking?(true, .high)
+                                    }) {
+                                        HStack {
+                                            if activeEffort == .high {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label("Thinking High (Full Reasoning)", systemImage: "brain.head.profile")
+                                        }
+                                    }
+
+                                    Button(action: {
+                                        onSetThinking?(true, .low)
+                                    }) {
+                                        HStack {
+                                            if activeEffort == .low {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label("Thinking Low (Brief Reasoning)", systemImage: "brain")
+                                        }
+                                    }
+
+                                    Button(action: {
+                                        onSetThinking?(false, nil)
+                                    }) {
+                                        HStack {
+                                            if activeEffort == nil {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label("Thinking Off (Direct Response)", systemImage: "bolt.slash")
+                                        }
+                                    }
+                                } label: {
+                                    thinkingMenuLabel(
+                                        isThinkingEnabled
+                                            ? "Thinking \(activeEffort?.rawValue.capitalized ?? "High")"
+                                            : "Thinking Off",
+                                        isOn: isThinkingEnabled
+                                    )
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .help(isThinkingEnabled ? "Graded thinking level: \(activeEffort?.rawValue ?? "high")" : "Direct response without thinking is enabled")
+                                .transition(.opacity.combined(with: .scale))
+                            } else if supportsThinking && !isCloudConversation {
+                                Menu {
+                                    Button(action: {
+                                        onSetThinking?(true, nil)
+                                    }) {
+                                        HStack {
+                                            if isThinkingEnabled {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label("Thinking On (Reasoning Process)", systemImage: "brain.head.profile")
+                                        }
+                                    }
+
+                                    Button(action: {
+                                        onSetThinking?(false, nil)
+                                    }) {
+                                        HStack {
+                                            if !isThinkingEnabled {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label("Thinking Off (Direct Response)", systemImage: "bolt.slash")
+                                        }
+                                    }
+                                } label: {
+                                    thinkingMenuLabel(
+                                        isThinkingEnabled ? "Thinking On" : "Thinking Off",
+                                        isOn: isThinkingEnabled
+                                    )
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .help(isThinkingEnabled ? "Thinking / Reasoning is enabled for this model" : "Direct response without thinking is enabled")
+                                .transition(.opacity.combined(with: .scale))
+                            }
+
+                            Spacer(minLength: 8)
+
+                            // Real-time Prompt Token Counter, right-aligned on the
+                            // row that says who is answering: it prices the prompt
+                            // against the model and reasoning choices beside it.
+                            if promptTokenCount > 0 {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "number.circle.fill")
+                                        .font(.system(size: max(8, 9.5 * zoomManager.zoomScale), weight: .semibold))
+                                        .foregroundColor(.secondary)
+                                    Text("\(promptTokenCount.formatted()) \(promptTokenCount == 1 ? "token" : "tokens")")
+                                        .font(.system(size: max(9, 11 * zoomManager.zoomScale), weight: .medium, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4.5)
+                                .background(Color.secondary.opacity(0.06))
+                                .cornerRadius(8)
+                                .help("Real-time token count of current prompt input")
+                                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 8) {
+                            // Agent Tools On/Off Dropdown
+                            Menu {
+                                Button(action: {
+                                    onToggleAgentTools?(true)
+                                }) {
+                                    HStack {
+                                        if isAgentToolsEnabled {
+                                            Image(systemName: "checkmark")
+                                        }
+                                        Label("Agent Tools On (Shell & File Execution)", systemImage: "wrench.and.screwdriver.fill")
+                                    }
+                                }
+
+                                Button(action: {
+                                    onToggleAgentTools?(false)
+                                }) {
+                                    HStack {
+                                        if !isAgentToolsEnabled {
+                                            Image(systemName: "checkmark")
+                                        }
+                                        Label("Agent Tools Off", systemImage: "wrench.and.screwdriver")
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: isAgentToolsEnabled ? "wrench.and.screwdriver.fill" : "wrench.and.screwdriver")
+                                        .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
+                                        .foregroundColor(isAgentToolsEnabled ? .indigo : .secondary)
+                                    Text(isAgentToolsEnabled ? "Tools On" : "Tools Off")
+                                        .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
+                                        .foregroundColor(isAgentToolsEnabled ? .primary : .secondary)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: max(6.5, 7.5 * zoomManager.zoomScale), weight: .semibold))
+                                        .foregroundColor(.secondary.opacity(0.7))
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(isAgentToolsEnabled ? Color.indigo.opacity(0.12) : Color.secondary.opacity(0.08))
+                                .cornerRadius(10)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .stroke(isAgentToolsEnabled ? Color.indigo.opacity(0.3) : Color.clear, lineWidth: 1)
+                                )
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .disabled(isPlainChatOnlyBackend)
+                            .help(isAppleFoundationModelActive
+                                  ? "Agent tools require a model with function calling — Apple Foundation Model runs in plain chat mode"
+                                  : (isCloudModelActive
+                                     ? (isAgentToolsEnabled
+                                        ? "Agent mode is enabled: the provider's native function calling runs shell, file, and search tools"
+                                        : "Agent mode is disabled")
+                                     : (isAgentToolsEnabled ? "Agent mode is enabled: Model can run shell commands, inspect, and edit files" : "Agent mode is disabled")))
+                            .transition(.opacity.combined(with: .scale))
+
+                            // Turbo Mode (Auto-Approve) Toggle when tools are active
+                            if isAgentToolsEnabled && !isPlainChatOnlyBackend {
+                                Button(action: {
+                                    isTurboModeEnabled.toggle()
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: isTurboModeEnabled ? "bolt.fill" : "shield.lefthalf.filled")
+                                            .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
+                                            .foregroundColor(isTurboModeEnabled ? .orange : .blue)
+                                        Text(isTurboModeEnabled ? "Turbo On" : "Safe Mode")
+                                            .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
+                                            .foregroundColor(isTurboModeEnabled ? .orange : .primary)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4.5)
+                                    .background(isTurboModeEnabled ? Color.orange.opacity(0.12) : Color.blue.opacity(0.08))
+                                    .cornerRadius(10)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .stroke(isTurboModeEnabled ? Color.orange.opacity(0.35) : Color.blue.opacity(0.25), lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .fixedSize()
+                                .help(isTurboModeEnabled ? "Turbo Mode is ON: Model executes file writes and shell commands automatically without individual approval." : "Safe Mode: Requires confirmation before executing state-changing actions.")
+                                .transition(.opacity.combined(with: .scale))
+                            }
+
+                            // Plan Mode pill. Next to Turbo because both change what a
+                            // turn is allowed to DO, but unlike Turbo (app-wide) this is
+                            // per conversation, like the Tools toggle beside it. Shown
+                            // even while tools are OFF: entering plan mode arms them,
+                            // and hiding the only way in would hide that.
+                            //
+                            // Labelled by what a click DOES when plan mode is off and
+                            // by what is ACTIVE when it is on, because "Code Mode" on a
+                            // button read as an offer to switch back to a mode the
+                            // conversation was already in.
+                            if !isPlainChatOnlyBackend {
+                                Button(action: {
+                                    onSetPlanMode?(!isPlanMode)
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: isPlanMode ? "checklist" : "chevron.left.forwardslash.chevron.right")
+                                            .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
+                                            .foregroundColor(isPlanMode ? .purple : .secondary)
+                                        Text(isPlanMode ? "Plan Mode" : "Plan")
+                                            .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
+                                            .foregroundColor(isPlanMode ? .purple : .secondary)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4.5)
+                                    .background(isPlanMode ? Color.purple.opacity(0.12) : Color.secondary.opacity(0.08))
+                                    .cornerRadius(10)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .stroke(isPlanMode ? Color.purple.opacity(0.4) : Color.clear, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .fixedSize()
+                                .keyboardShortcut("p", modifiers: [.command, .shift])
+                                .disabled(isModeChangeLocked)
+                                .opacity(isModeChangeLocked ? 0.45 : 1)
+                                .accessibilityLabel(isPlanMode ? "Plan Mode is on" : "Enter Plan Mode")
+                                .help(planPillHelp)
+                                .transition(.opacity.combined(with: .scale))
+                            }
+
+                            Spacer(minLength: 8)
+
+                            // Mic Button
+                            Button(action: {}) {
+                                Image(systemName: "mic")
+                                    .font(.system(size: max(10, 13 * zoomManager.zoomScale)))
+                                    .foregroundColor(.secondary)
+                                    .frame(width: max(20, 24 * zoomManager.zoomScale), height: max(20, 24 * zoomManager.zoomScale))
+                            }
+                            .buttonStyle(.plain)
+
+                            // Send / Stop / Queue Buttons
+                            // A manual /compact also gets the Stop control: it runs
+                            // for minutes and has no generation attached, so this is
+                            // the only way to interrupt it.
+                            if isGenerating || isCompactingConversation {
+                                HStack(spacing: 8) {
+                                    if isGenerating,
+                                       !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty {
+                                        Button(action: {
+                                            let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            guard !trimmed.isEmpty || !pendingImages.isEmpty else { return }
+                                            let accepted: Bool
+                                            if let queueAction = onQueuePrompt {
+                                                accepted = queueAction(trimmed, pendingImages)
+                                            } else {
+                                                accepted = onSendMessage(trimmed, pendingImages)
+                                            }
+                                            if accepted {
+                                                promptText = ""
+                                                clearAttachments()
+                                            }
+                                        }) {
+                                            Image(systemName: "tray.and.arrow.down.fill")
+                                                .font(.system(size: max(11, 14 * zoomManager.zoomScale), weight: .semibold))
+                                                .foregroundColor(.purple)
+                                                .frame(width: max(20, 26 * zoomManager.zoomScale), height: max(20, 26 * zoomManager.zoomScale))
+                                                .background(Color.purple.opacity(0.12))
+                                                .clipShape(Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Queue message for next turn (↵)")
+
+                                        Button(action: {
+                                            submitImmediateDraft()
+                                        }) {
+                                            Image(systemName: "bolt.circle.fill")
+                                                .font(.system(size: max(20, 26 * zoomManager.zoomScale)))
+                                                .foregroundColor(.orange)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(pendingImmediateSend != nil)
+                                        .help("Interrupt and send immediately (⌘↵)")
+                                    }
+
+                                    Button(action: onStopGeneration) {
+                                        Image(systemName: "stop.circle.fill")
+                                            .font(.system(size: max(20, 26 * zoomManager.zoomScale)))
+                                            .foregroundColor(.red)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(isCompactingConversation ? "Stop compacting" : "Stop generating")
+                                }
+                            } else {
+                                // Slash commands are backend-independent app actions
+                                // (/compact runs on the system model), so the button
+                                // must dispatch them even with no weights model
+                                // loaded instead of dying silently like a chat send.
+                                let draftIsCommand = ChatCommand.parse(promptText) != nil
+                                Button(action: {
+                                    let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if (!trimmed.isEmpty || !pendingImages.isEmpty) && (isModelLoaded || ChatCommand.parse(trimmed) != nil) {
+                                        if onSendMessage(trimmed, pendingImages) {
                                             promptText = ""
                                             clearAttachments()
                                         }
-                                    }) {
-                                        Image(systemName: "tray.and.arrow.down.fill")
-                                            .font(.system(size: max(11, 14 * zoomManager.zoomScale), weight: .semibold))
-                                            .foregroundColor(.purple)
-                                            .frame(width: max(20, 26 * zoomManager.zoomScale), height: max(20, 26 * zoomManager.zoomScale))
-                                            .background(Color.purple.opacity(0.12))
-                                            .clipShape(Circle())
                                     }
-                                    .buttonStyle(.plain)
-                                    .help("Queue message for next turn (↵)")
-
-                                    Button(action: {
-                                        submitImmediateDraft()
-                                    }) {
-                                        Image(systemName: "bolt.circle.fill")
-                                            .font(.system(size: max(20, 26 * zoomManager.zoomScale)))
-                                            .foregroundColor(.orange)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(pendingImmediateSend != nil)
-                                    .help("Interrupt and send immediately (⌘↵)")
-                                }
-
-                                Button(action: onStopGeneration) {
-                                    Image(systemName: "stop.circle.fill")
+                                }) {
+                                    Image(systemName: "arrow.right.circle.fill")
                                         .font(.system(size: max(20, 26 * zoomManager.zoomScale)))
-                                        .foregroundColor(.red)
+                                        .foregroundColor(promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!isModelLoaded && !draftIsCommand) ? .secondary.opacity(0.3) : .purple)
                                 }
                                 .buttonStyle(.plain)
-                                .help(isCompactingConversation ? "Stop compacting" : "Stop generating")
+                                .disabled((promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImages.isEmpty) || (!isModelLoaded && !draftIsCommand))
+                                .help(isModelLoaded || draftIsCommand ? "Send Message" : "Load a model first")
                             }
-                        } else {
-                            // Slash commands are backend-independent app actions
-                            // (/compact runs on the system model), so the button
-                            // must dispatch them even with no weights model
-                            // loaded instead of dying silently like a chat send.
-                            let draftIsCommand = ChatCommand.parse(promptText) != nil
-                            Button(action: {
-                                let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if (!trimmed.isEmpty || !pendingImages.isEmpty) && (isModelLoaded || ChatCommand.parse(trimmed) != nil) {
-                                    if onSendMessage(trimmed, pendingImages) {
-                                        promptText = ""
-                                        clearAttachments()
-                                    }
-                                }
-                            }) {
-                                Image(systemName: "arrow.right.circle.fill")
-                                    .font(.system(size: max(20, 26 * zoomManager.zoomScale)))
-                                    .foregroundColor(promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!isModelLoaded && !draftIsCommand) ? .secondary.opacity(0.3) : .purple)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled((promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImages.isEmpty) || (!isModelLoaded && !draftIsCommand))
-                            .help(isModelLoaded || draftIsCommand ? "Send Message" : "Load a model first")
                         }
+                        // Tools is the row's leading control, so the row starts where
+                        // the model selector above does: one attach button plus the
+                        // row's own spacing in from the card's leading edge.
+                        .padding(.leading, max(20, 24 * zoomManager.zoomScale) + 8)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(12)
