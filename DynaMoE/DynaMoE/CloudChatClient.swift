@@ -1198,52 +1198,40 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
 
     /// Reads whatever a catalog publishes about accepted effort values.
     ///
-    /// Shapes, in order: models.dev's `reasoning_options` entries of type
-    /// effort, a `variants` object (or array of variant records) whose keys
-    /// name effort levels, this app's own `capabilities.reasoning_effort_values`
-    /// convention, a bare `reasoning_effort_values` array, Synthetic's
-    /// `reasoning_parameters.efforts`, and OpenCode Zen's
-    /// `capabilities.reasoning.effort`. `reasoning: false` -- and a
-    /// `capabilities.reasoning` object saying `supported: false` -- is a
-    /// definite "no control" and answers an EMPTY list, while a supported
-    /// model with no values stays nil: unknown, never "any value".
+    /// Each shape below answers the SAME question for ONE model, so the first
+    /// that names a ladder wins and the rest are not read. They used to be
+    /// UNIONED, which offered values the model never published: a gateway that
+    /// names a model's efforts in one field and its serving variants
+    /// (`fp8`, `max`) in another produced a menu whose options the endpoint
+    /// rejects, and "the whole range, including words that belong to some other
+    /// model" is what that union reads as.
+    ///
+    /// Precedence, most model-specific first: models.dev's `reasoning_options`
+    /// entries of type effort, Synthetic's `reasoning_parameters.efforts`,
+    /// OpenCode Zen's `capabilities.reasoning.effort`(`s`), this app's own
+    /// `capabilities.reasoning_effort_values` convention, a bare
+    /// `reasoning_effort_values` array, and LAST a `variants` object (or array
+    /// of variant records), which is the one shape that also carries things
+    /// that are not effort levels at all.
+    ///
+    /// `reasoning: false` -- and a `capabilities.reasoning` object saying
+    /// `supported: false` -- is a definite "no control" and answers an EMPTY
+    /// list, which outranks any ladder beside it. A supported model with no
+    /// values stays nil: unknown, never "any value".
     private nonisolated static func reasoningEffortValues(in entry: [String: Any]) -> [String]? {
         if let reasoning = entry["reasoning"] as? Bool, reasoning == false { return [] }
+        let capabilities = entry["capabilities"] as? [String: Any]
+        if let reasoning = capabilities?["reasoning"] as? [String: Any],
+           let supported = reasoning["supported"] as? Bool,
+           supported == false {
+            return []
+        }
 
-        var values: [String] = []
         if let options = entry["reasoning_options"] as? [[String: Any]] {
-            for option in options
-            where (option["type"] as? String)?.lowercased() == "effort" {
-                if let list = option["values"] as? [String] {
-                    values.append(contentsOf: list)
-                }
-            }
-        }
-        if let variants = entry["variants"] as? [String: Any] {
-            // Only keys that NAME an effort level. The same field carries a
-            // provider's quantization and tuning variants (`fp8`, `bf16`,
-            // `instruct`), and taking every key offered those as
-            // reasoning_effort values -- a menu whose options the endpoint then
-            // rejects. A word this build does not know is dropped here rather
-            // than sent; the probe and the per-model override are how a
-            // genuinely new value arrives. The array form below needs no gate,
-            // because each record says it carries a reasoning effort.
-            values.append(contentsOf: variants.keys.filter {
-                CloudReasoningVocabulary.rank($0) < CloudReasoningVocabulary.canonical.count
-            })
-        }
-        if let variants = entry["variants"] as? [[String: Any]] {
-            for variant in variants
-            where variant["reasoningEffort"] != nil || variant["reasoning_effort"] != nil {
-                if let id = variant["id"] as? String { values.append(id) }
-            }
-        }
-        if let capabilities = entry["capabilities"] as? [String: Any],
-           let list = capabilities["reasoning_effort_values"] as? [String] {
-            values.append(contentsOf: list)
-        }
-        if let list = entry["reasoning_effort_values"] as? [String] {
-            values.append(contentsOf: list)
+            let values = options
+                .filter { ($0["type"] as? String)?.lowercased() == "effort" }
+                .flatMap { $0["values"] as? [String] ?? [] }
+            if let ladder = ladder(from: values) { return ladder }
         }
         // Two gateways publish the ladder on the model entry itself rather
         // than in a field this app invented: Synthetic names it as
@@ -1251,16 +1239,47 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         // `capabilities.reasoning.effort`. Both are authoritative in a way a
         // probe cannot be -- a probe learns only from a refusal, so a provider
         // that ACCEPTS an unknown value teaches it nothing.
-        if let parameters = entry["reasoning_parameters"] as? [String: Any] {
-            values.append(contentsOf: effortWords(parameters["efforts"]))
+        if let parameters = entry["reasoning_parameters"] as? [String: Any],
+           let ladder = ladder(from: effortWords(parameters["efforts"])) {
+            return ladder
         }
-        if let capabilities = entry["capabilities"] as? [String: Any],
-           let reasoning = capabilities["reasoning"] as? [String: Any] {
-            if let supported = reasoning["supported"] as? Bool, supported == false { return [] }
-            values.append(contentsOf: effortWords(reasoning["effort"]))
-            values.append(contentsOf: effortWords(reasoning["efforts"]))
+        if let reasoning = capabilities?["reasoning"] as? [String: Any] {
+            let values = effortWords(reasoning["effort"]) + effortWords(reasoning["efforts"])
+            if let ladder = ladder(from: values) { return ladder }
+        }
+        if let list = capabilities?["reasoning_effort_values"] as? [String],
+           let ladder = ladder(from: list) {
+            return ladder
+        }
+        if let list = entry["reasoning_effort_values"] as? [String],
+           let ladder = ladder(from: list) {
+            return ladder
         }
 
+        // The last resort, because this is the one field whose keys are not
+        // necessarily effort levels: the same object carries a provider's
+        // quantization and tuning variants (`fp8`, `bf16`, `instruct`), so only
+        // keys that NAME a level are read. A word this build does not know is
+        // dropped here rather than sent; the probe and the per-model override
+        // are how a genuinely new value arrives. The array form needs no gate,
+        // because each record says it carries a reasoning effort.
+        if let variants = entry["variants"] as? [String: Any] {
+            let keys = variants.keys.filter {
+                CloudReasoningVocabulary.rank($0) < CloudReasoningVocabulary.canonical.count
+            }
+            if let ladder = ladder(from: Array(keys)) { return ladder }
+        }
+        if let variants = entry["variants"] as? [[String: Any]] {
+            let ids = variants
+                .filter { $0["reasoningEffort"] != nil || $0["reasoning_effort"] != nil }
+                .compactMap { $0["id"] as? String }
+            if let ladder = ladder(from: ids) { return ladder }
+        }
+        return nil
+    }
+
+    /// One published list in canonical order, or nil when it names nothing.
+    private nonisolated static func ladder(from values: [String]) -> [String]? {
         let ordered = CloudReasoningVocabulary.canonicalOrder(values)
         return ordered.isEmpty ? nil : ordered
     }

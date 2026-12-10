@@ -84,25 +84,50 @@ struct ChatDetailView: View {
     }
 
     /// The menu's tooltip, per state: an undiscovered ladder and a model with
-    /// no control at all must not read the same.
+    /// no control at all must not read the same, and a ladder names where it
+    /// came from. That last part is what makes an option the operator did not
+    /// expect explicable: a value the PROVIDER publishes, a value this build
+    /// ASSUMES, and a value the operator typed are three different claims, and
+    /// only the override can narrow or widen what the provider said.
     private var cloudReasoningHelp: String {
         switch cloudReasoningChoices {
         case .noControl:
             return "This provider offers no reasoning-effort control for this model, so no effort is sent"
         case .unknown:
             return "No reasoning levels discovered yet for this model; Default omits the field so the provider decides"
-        case .ladder:
-            return "Reasoning effort this cloud model accepts; Default omits the field so the provider decides"
+        case .ladder(let ladder):
+            let suffix = "; Default omits the field so the provider decides"
+            switch ladder.source {
+            case .override:
+                return "Reasoning effort you set for this model in Settings\(suffix)"
+            case .catalog:
+                return "Reasoning effort the provider publishes for this model\(suffix)"
+            case .probe:
+                return "Reasoning effort this endpoint named when it refused one it does not accept\(suffix)"
+            case .table:
+                return "Reasoning effort this build ASSUMES for this model — Test & Sync confirms it\(suffix)"
+            case .unknown:
+                return "Reasoning effort recorded for this model\(suffix)"
+            }
         }
     }
 
-    /// Whether this conversation's backend is a cloud provider, independent of
+    /// Whether this CONVERSATION's backend is a cloud provider, independent of
     /// whether a ladder is known: the menu is shown for every cloud model so
     /// the control lives where the local Thinking menu does.
+    ///
+    /// Asked of the conversation, not of the installed backend: with local
+    /// weights installed and a cloud model pinned to this chat (or the other way
+    /// round) the installed backend answers for a turn this chat will never run.
+    /// `CloudModelAddress.conversationUsesCloudBackend` is the same precedence
+    /// the send path resolves the provider with, so the control and the wire
+    /// cannot disagree about which backend this conversation is.
     private var isCloudConversation: Bool {
-        isCloudModelActive
-            || CloudModelAddress.isCloudPath(session?.selectedModelPath)
-            || CloudModelAddress.isCloudModelId(session?.selectedModelId)
+        CloudModelAddress.conversationUsesCloudBackend(
+            modelId: session?.selectedModelId,
+            modelPath: session?.selectedModelPath,
+            installedIsCloud: isCloudModelActive
+        )
     }
     /// Whether the active model can be sent images. Cloud models opt in per model
     /// in Settings; local weights report true only for a checkpoint that ships a
@@ -1611,7 +1636,7 @@ struct ChatDetailView: View {
                             .fixedSize()
                             .help(cloudReasoningHelp)
                             .transition(.opacity.combined(with: .scale))
-                        } else if supportsThinking && !isCloudModelActive && supportsThinkingLevels {
+                        } else if supportsThinking && !isCloudConversation && supportsThinkingLevels {
                             let activeEffort: ThinkingEffort? = isThinkingEnabled ? (thinkingEffort ?? .high) : nil
                             Menu {
                                 Button(action: {
@@ -1658,7 +1683,7 @@ struct ChatDetailView: View {
                             .fixedSize()
                             .help(isThinkingEnabled ? "Graded thinking level: \(activeEffort?.rawValue ?? "high")" : "Direct response without thinking is enabled")
                             .transition(.opacity.combined(with: .scale))
-                        } else if supportsThinking && !isCloudModelActive {
+                        } else if supportsThinking && !isCloudConversation {
                             Menu {
                                 Button(action: {
                                     onSetThinking?(true, nil)

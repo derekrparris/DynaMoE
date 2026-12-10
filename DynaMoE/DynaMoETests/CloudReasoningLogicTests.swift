@@ -466,6 +466,65 @@ final class CloudReasoningLogicTests: XCTestCase {
         )
     }
 
+    /// Every published shape answers the SAME question for ONE model, so the
+    /// first that names a ladder wins and the shapes beside it are not read.
+    ///
+    /// They used to be UNIONED, which is what put options from another model (or
+    /// from no model) in the composer: an entry naming the model's own efforts
+    /// in `reasoning_parameters` and its serving variants in `variants` offered
+    /// the variants spelled like levels as effort values, so the menu could show
+    /// `max` beside a ladder that never contained it. The count is the point
+    /// here -- one source, exactly -- so the assertions compare whole lists.
+    func testCatalogShapesArePrecedenceNotAUnion() {
+        let json = """
+        {"data":[
+          {"id":"efforts-and-variants",
+           "reasoning_parameters":{"efforts":["low","medium","high"]},
+           "variants":{"fp8":{},"max":{}}},
+          {"id":"options-and-capabilities",
+           "reasoning_options":[{"type":"effort","values":["low","high"]}],
+           "capabilities":{"reasoning":{"supported":true,"effort":["minimal","low","high","max"]}}},
+          {"id":"capabilities-and-variants",
+           "capabilities":{"reasoning":{"supported":true,"effort":["low","high"]}},
+           "variants":{"xhigh":{}}},
+          {"id":"app-convention-and-bare",
+           "capabilities":{"reasoning_effort_values":["low","medium"]},
+           "reasoning_effort_values":["high"]},
+          {"id":"variants-only","variants":{"low":{},"medium":{}}}
+        ]}
+        """
+        let entries = OpenAICloudChatService.decodeModelCatalog(from: Data(json.utf8))
+        func reasoning(_ id: String) -> [String]? {
+            guard let entry = entries.first(where: { $0.id == id }) else { return nil }
+            return entry.reasoningEffortValues
+        }
+        XCTAssertEqual(
+            reasoning("efforts-and-variants"),
+            ["low", "medium", "high"],
+            "the model's own ladder, never the serving variants beside it"
+        )
+        XCTAssertEqual(
+            reasoning("options-and-capabilities"),
+            ["low", "high"],
+            "models.dev's effort options outrank a second shape on the same entry"
+        )
+        XCTAssertEqual(
+            reasoning("capabilities-and-variants"),
+            ["low", "high"],
+            "a nested ladder outranks the variant keys"
+        )
+        XCTAssertEqual(
+            reasoning("app-convention-and-bare"),
+            ["low", "medium"],
+            "the app's own key outranks the bare array"
+        )
+        XCTAssertEqual(
+            reasoning("variants-only"),
+            ["low", "medium"],
+            "with nothing better, the variant keys are still read"
+        )
+    }
+
     /// The composer needs an answer it can RESOLVE, not merely a decoded entry:
     /// these are the payloads the two real gateways return, and neither host has
     /// a fallback row, so an unresolvable model is exactly the reported symptom
@@ -616,19 +675,22 @@ final class CloudReasoningLogicTests: XCTestCase {
         XCTAssertEqual(choices(observed: CloudReasoningLadder(options: [], source: .catalog)).options, [])
     }
 
-    /// Automatic discovery is worth a pass when nothing is known and when the
-    /// only answer is the FALLBACK TABLE this build ships. An unbilled `/models`
-    /// GET overrides an assumption, while an operator override and a refusal are
-    /// both answers.
-    func testDiscoveryRefreshesAnAssumedLadderButNotAConfirmedOne() {
-        XCTAssertTrue(ContentView.reasoningDiscoveryMayRefresh(.unknown))
-        XCTAssertTrue(
-            ContentView.reasoningDiscoveryMayRefresh(
-                .ladder(CloudReasoningLadder(options: ["low"], source: .table))
-            ),
-            "a table row is an assumption, and /models is a GET"
-        )
-        for source in [CloudReasoningLadder.Source.catalog, .probe, .override, .unknown] {
+    /// Automatic discovery is worth a pass when nothing is known, when the only
+    /// answer is the FALLBACK TABLE this build ships, and when the answer came
+    /// from the provider's own catalog: an unbilled `/models` GET overrides both
+    /// an assumption and a catalog entry recorded earlier (by an older build, or
+    /// before the provider widened its levels), while a probe's ladder, an
+    /// operator override and a refusal are answers about the endpoint itself.
+    func testDiscoveryRefreshesAnAssumedOrCatalogLadderButNotAConfirmedOne() {
+        for refreshable in [CloudReasoningLadder.Source.table, .catalog] {
+            XCTAssertTrue(
+                ContentView.reasoningDiscoveryMayRefresh(
+                    .ladder(CloudReasoningLadder(options: ["low"], source: refreshable))
+                ),
+                refreshable.rawValue
+            )
+        }
+        for source in [CloudReasoningLadder.Source.probe, .override, .unknown] {
             XCTAssertFalse(
                 ContentView.reasoningDiscoveryMayRefresh(
                     .ladder(CloudReasoningLadder(options: ["low"], source: source))
@@ -636,6 +698,7 @@ final class CloudReasoningLogicTests: XCTestCase {
                 source.rawValue
             )
         }
+        XCTAssertTrue(ContentView.reasoningDiscoveryMayRefresh(.unknown))
         XCTAssertFalse(ContentView.reasoningDiscoveryMayRefresh(.noControl))
     }
 

@@ -661,10 +661,23 @@ struct ContentView: View {
     }
 
     var activeModelSupportsThinking: Bool {
-        // A cloud model's reasoning is the provider's own default: local name
-        // heuristics say nothing about it, and the toggle is hidden on that
-        // path. Streamed `reasoning_content` still renders when it arrives.
-        if isCloudModelActive { return false }
+        // A cloud CONVERSATION's reasoning is the provider's own effort ladder,
+        // not a local on/off template, so the local name heuristics answer
+        // nothing for it. Asked of the conversation rather than of the
+        // installed backend: with a cloud model installed and this chat pinned
+        // to local weights, the installed backend's kind says nothing about
+        // what this turn will run, and answering "no thinking" for it hid the
+        // local Thinking menu while the cloud Reasoning menu offered a ladder
+        // that the turn was never going to send. Streamed `reasoning_content`
+        // still renders when it arrives.
+        let activeSession = activeSessionBinding.wrappedValue
+        if CloudModelAddress.conversationUsesCloudBackend(
+            modelId: activeSession?.selectedModelId,
+            modelPath: activeSession?.selectedModelPath,
+            installedIsCloud: isCloudModelActive
+        ) {
+            return false
+        }
         // 1. Check loaded model config / summary / detected architecture
         if ModelConfig.supportsThinking(
             config: modelConfig,
@@ -1393,6 +1406,44 @@ struct ContentView: View {
         )
     }
 
+    /// The backend a NEW conversation starts on: the one the app is actually
+    /// using, whichever kind it is.
+    ///
+    /// A new chat is a fresh conversation on the SAME backend, never a request
+    /// to change models. It used to be seeded from `getDefaultOrFirstModel()`
+    /// -- the operator's configured default model, which OUTRANKS the
+    /// last-used one -- and then switched to whatever that returned, so opening
+    /// a conversation while a cloud model was installed silently moved the app
+    /// back to the default LOCAL checkpoint: the new chat ran on local weights,
+    /// its composer had no cloud model and no Reasoning menu, and the local
+    /// Thinking menu answered for a backend the operator had not chosen. That is
+    /// the "reasoning control disappeared after opening a new conversation"
+    /// report, and the answer is that a preference about a FRESH launch must not
+    /// interrupt a running session.
+    ///
+    /// Pure and taking its inputs as arguments, so the rule is pinned without a
+    /// window: `installedPath` is the backend actually installed (the `cloud://`
+    /// sentinel included), and `fallback` is what a launch with nothing
+    /// installed would load.
+    static func newConversationModel(
+        installedPath: String?,
+        activeName: String?,
+        discoveredModels: [DiscoveredModel],
+        fallback: DiscoveredModel?
+    ) -> (id: String?, name: String?, path: String?) {
+        if let path = installedPath, !path.isEmpty {
+            if let model = discoveredModels.first(where: { $0.snapshotPath == path }) {
+                return (model.id, model.displayName, model.snapshotPath)
+            }
+            // An installed backend with no registry row (a cloud sentinel whose
+            // registration was removed, a hand-edited path): keep its ADDRESS so
+            // the conversation still names the backend it runs on, and the name
+            // the window is already showing for it.
+            return (nil, activeName, path)
+        }
+        return (fallback?.id, fallback?.displayName, fallback?.snapshotPath)
+    }
+
     /// Installs a cloud provider model as the active backend. Nothing loads
     /// from disk, so any resident weights engine is released exactly like the
     /// system-model activation releases it: the working-set budget must not
@@ -1475,8 +1526,11 @@ struct ContentView: View {
     ///
     /// The FALLBACK TABLE does not short-circuit either: a shipped assumption is
     /// not a discovery, so a table row is refreshed from the catalog and
-    /// confirmed by the probe exactly like an unknown model. An operator
-    /// override and a recorded refusal are answers and are left alone.
+    /// confirmed by the probe exactly like an unknown model. A CATALOG ladder is
+    /// re-read for the same reason the table is: it is the provider's claim
+    /// about today, not a fact about this build, and a provider that renames or
+    /// widens its levels must show up without a Settings trip. A recorded
+    /// refusal and an operator override are answers and are left alone.
     ///
     /// "Once per process" applies to a pass that got an ANSWER. One that was
     /// turned away (no credential yet, credentials, quota, transport) learns
@@ -1564,17 +1618,20 @@ struct ContentView: View {
 
     /// Whether an automatic discovery pass has anything left to learn.
     ///
-    /// `.unknown` does, and so does a FALLBACK-TABLE ladder: the table is an
-    /// assumption this build ships, while `/models` is an unbilled GET that
-    /// overrides it, so gating on "resolve is nil" meant a gateway that
-    /// publishes its ladder was never read for those models and the assumption
-    /// was only ever confirmed by a manual Test & Sync. An operator override is
-    /// a model fact and a refusal is the endpoint's own answer, so both are
-    /// taken as final.
+    /// `.unknown` does, and so does a ladder the provider's catalog supplied or
+    /// a FALLBACK-TABLE one: the table is an assumption this build ships and the
+    /// catalog is the provider's claim about TODAY, while `/models` is an
+    /// unbilled GET that answers both, so gating on "resolve is nil" meant a
+    /// gateway that publishes its ladder was never re-read for those models --
+    /// the assumption was only ever confirmed by a manual Test & Sync, and a
+    /// catalog ladder recorded by an older build (or before the provider widened
+    /// its levels) was served for as long as the store lived. An operator
+    /// override is a model fact, a PROBE ladder is the endpoint's own answer,
+    /// and a refusal is an answer too, so those are final.
     nonisolated static func reasoningDiscoveryMayRefresh(_ choices: CloudReasoningChoices) -> Bool {
         switch choices {
         case .unknown: return true
-        case .ladder(let ladder): return ladder.source == .table
+        case .ladder(let ladder): return ladder.source == .table || ladder.source == .catalog
         case .noControl: return false
         }
     }
@@ -2014,22 +2071,25 @@ struct ContentView: View {
                     currentRssGB: currentRssGB,
                     isGenerating: isGeneratingText,
                     onNewChat: {
-                        let defModel = localModelManager.getDefaultOrFirstModel()
-                        let defaultId: String? = defModel?.id
-                        let defaultName: String? = defModel?.displayName
-                        let defaultPath: String? = defModel?.snapshotPath
+                        // The backend this window is on, inherited rather than
+                        // re-chosen: see `newConversationModel`. Nothing is
+                        // switched here, so opening a conversation cannot move
+                        // the app off the model it was already using.
+                        let selection = Self.newConversationModel(
+                            installedPath: installedModelPath,
+                            activeName: activeModelDisplayName,
+                            discoveredModels: localModelManager.discoveredModels,
+                            fallback: localModelManager.getDefaultOrFirstModel()
+                        )
                         let newSession = ChatSession(
                             title: "New Chat",
-                            selectedModelId: defaultId,
-                            selectedModelName: defaultName,
-                            selectedModelPath: defaultPath
+                            selectedModelId: selection.id,
+                            selectedModelName: selection.name,
+                            selectedModelPath: selection.path
                         )
                         sessions.insert(newSession, at: 0)
                         selectedSessionId = newSession.id
                         applyChatRetention()
-                        if let model = defModel, activeLoadedModelPath != model.snapshotPath {
-                            switchModel(to: model)
-                        }
                     },
                     onDeleteSession: { id in
                         PrefixCacheManager.shared.invalidate(sessionId: id)
@@ -2076,12 +2136,19 @@ struct ContentView: View {
                         // too, as the README promises.
                         ImageAttachmentStore.shared.delete(sessionIds: [id])
                         if sessions.isEmpty {
-                            let defModel = localModelManager.getDefaultOrFirstModel()
+                            // Same rule as New Chat: replace the conversation on
+                            // the backend the window is already using.
+                            let selection = Self.newConversationModel(
+                                installedPath: installedModelPath,
+                                activeName: activeModelDisplayName,
+                                discoveredModels: localModelManager.discoveredModels,
+                                fallback: localModelManager.getDefaultOrFirstModel()
+                            )
                             let newSession = ChatSession(
                                 title: "New Chat",
-                                selectedModelId: defModel?.id,
-                                selectedModelName: defModel?.displayName,
-                                selectedModelPath: defModel?.snapshotPath
+                                selectedModelId: selection.id,
+                                selectedModelName: selection.name,
+                                selectedModelPath: selection.path
                             )
                             sessions.append(newSession)
                             selectedSessionId = newSession.id
