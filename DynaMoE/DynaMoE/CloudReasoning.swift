@@ -16,6 +16,7 @@
 //  own numeric `Inkling2Effort` scale rather than widening the shared enum.
 //
 
+import Combine
 import Foundation
 
 // MARK: - Vocabulary
@@ -97,31 +98,21 @@ nonisolated public struct CloudReasoningLadder: Codable, Equatable, Sendable {
     }
 
     public let options: [String]
-    /// The provider's own default, when it names one. Informational: the
-    /// "Default" menu choice OMITS the field rather than sending this, because
-    /// a default is what happens when we say nothing.
-    public let defaultValue: String?
     public let source: Source
 
     public init(
         options: [String],
-        defaultValue: String? = nil,
         source: Source = .unknown
     ) {
         self.options = CloudReasoningVocabulary.canonicalOrder(options)
-        self.defaultValue = defaultValue.map(CloudReasoningVocabulary.normalized)
         self.source = source
     }
-
-    public var isEmpty: Bool { options.isEmpty }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.options = CloudReasoningVocabulary.canonicalOrder(
             try container.decodeIfPresent([String].self, forKey: .options) ?? []
         )
-        self.defaultValue = try container.decodeIfPresent(String.self, forKey: .defaultValue)
-            .map(CloudReasoningVocabulary.normalized)
         let rawSource = try container.decodeIfPresent(String.self, forKey: .source) ?? ""
         self.source = Source(rawValue: rawSource) ?? .unknown
     }
@@ -183,6 +174,7 @@ nonisolated public enum CloudReasoningProbe {
         ]
         var tokens: [String] = []
         var quoted: Set<String> = []
+        var sawSubject = false
         for raw in rawTokens {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             let wasQuoted = trimmed.first.map { "\"'`[]()<>".contains($0) } ?? false
@@ -193,15 +185,29 @@ nonisolated public enum CloudReasoningProbe {
                   !noise.contains(word),
                   word != sentinel
             else { continue }
-            if wasQuoted { quoted.insert(word) }
+            // The FIRST non-noise token after the field name is the value the
+            // provider just REJECTED in the shapes that matter ("Invalid value
+            // for reasoning_effort: 'turbo'. Supported values are: low, ...").
+            // Admitting it because it was quoted offered the offending value as
+            // an option, and picking it re-sent what the endpoint had already
+            // refused. A quoted UNKNOWN is therefore admitted only from the
+            // second value onwards, inside the list the provider names; the cost
+            // is that a ladder whose FIRST value this build has never heard of is
+            // missed, which is the conservative direction (the probe, the
+            // override and Test & Sync's re-probe all still answer).
+            let isSubject = !sawSubject
+            sawSubject = true
+            if wasQuoted && !isSubject { quoted.insert(word) }
             tokens.append(word)
         }
         // At least two KNOWN values must be present before any ladder is
         // believed. Prose after the field name ("reasoning_effort is not
         // supported for deepseek-v4 flash") is otherwise indistinguishable
         // from a list, and an invented ladder sends values a provider rejects.
-        // Unknown words are kept only when the provider itself quoted them,
-        // which is how a value this build has not heard of is meant to arrive.
+        // Unknown words are kept only when the provider itself quoted them from
+        // the second value onwards, which is how a value this build has not
+        // heard of is meant to arrive -- and how the one it just refused is kept
+        // out.
         let known = tokens.filter { CloudReasoningVocabulary.rank($0) < CloudReasoningVocabulary.canonical.count }
         guard known.count >= 2 else { return nil }
         let kept = tokens.filter {
@@ -443,6 +449,29 @@ nonisolated public enum CloudReasoningPolicy {
         return fallback
     }
 
+    /// The models a Test & Sync pass should probe, in registration order.
+    ///
+    /// A model is a candidate when nothing is known about it, or when its
+    /// endpoint REFUSED the field: `resolve` puts a refusal above a published
+    /// ladder, so a model that has both would otherwise never be probed again,
+    /// never be learned, and never have its refusal cleared -- the row would
+    /// promise that Test & Sync clears it while nothing could. An operator
+    /// override outranks both and needs no probe.
+    ///
+    /// Pure, so the "which models does the sync re-ask about" rule is pinned
+    /// without a provider.
+    public static func probeCandidates(
+        registered: [String],
+        observed: [String: CloudReasoningLadder],
+        overrides: [String: [String]],
+        refused: Set<String>
+    ) -> [String] {
+        registered.filter { modelId in
+            guard overrides[modelId] == nil else { return false }
+            return observed[modelId] == nil || refused.contains(modelId)
+        }
+    }
+
     // MARK: Writes
 
     /// Replaces one provider's observed ladders. A sync passes only the models
@@ -593,6 +622,33 @@ nonisolated public enum CloudReasoningPolicy {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
               data != defaults.data(forKey: key) else { return }
         defaults.set(data, forKey: key)
+    }
+}
+
+// MARK: - Change signal
+
+/// One process-wide revision of the reasoning stores, so the composer can
+/// CACHE a resolved ladder instead of re-decoding three per-provider JSON blobs
+/// on every rendered frame.
+///
+/// `ContentView.body` re-evaluates on every streamed frame (the speed, token
+/// count and off-disk indicators all move per push, throttled to 16 ms), and
+/// `resolve` decodes the observed, override and refusal stores to answer for
+/// ONE model. A gateway can publish hundreds of models, so that is milliseconds
+/// of main-actor work per frame for an answer that changes only when something
+/// writes. Reading `revision` is what tells SwiftUI to re-resolve; every write
+/// below is paired with a `bump()` at its call site.
+///
+/// The stores themselves stay nonisolated, because a refusal is recorded from
+/// the send path's detached task: that caller awaits this from the main actor
+/// rather than making the store main-actor state.
+final class CloudReasoningSignal: ObservableObject {
+    static let shared = CloudReasoningSignal()
+
+    @Published private(set) var revision: UInt64 = 0
+
+    func bump() {
+        revision &+= 1
     }
 }
 

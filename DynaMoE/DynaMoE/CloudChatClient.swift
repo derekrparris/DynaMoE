@@ -736,6 +736,13 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                         providerId: providerId
                                     )
                                 }
+                                // The composer CACHES the ladder it resolved, so
+                                // this durable write has to invalidate it: the
+                                // refusal hides the menu mid-turn, which is what
+                                // makes the retry invisible to the operator. The
+                                // store is nonisolated because this task records
+                                // the refusal off the main actor.
+                                await CloudReasoningSignal.shared.bump()
                             }
                             DiagLog.info(
                                 "CloudReasoning",
@@ -1209,7 +1216,17 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             }
         }
         if let variants = entry["variants"] as? [String: Any] {
-            values.append(contentsOf: variants.keys)
+            // Only keys that NAME an effort level. The same field carries a
+            // provider's quantization and tuning variants (`fp8`, `bf16`,
+            // `instruct`), and taking every key offered those as
+            // reasoning_effort values -- a menu whose options the endpoint then
+            // rejects. A word this build does not know is dropped here rather
+            // than sent; the probe and the per-model override are how a
+            // genuinely new value arrives. The array form below needs no gate,
+            // because each record says it carries a reasoning effort.
+            values.append(contentsOf: variants.keys.filter {
+                CloudReasoningVocabulary.rank($0) < CloudReasoningVocabulary.canonical.count
+            })
         }
         if let variants = entry["variants"] as? [[String: Any]] {
             for variant in variants

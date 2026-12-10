@@ -129,6 +129,30 @@ final class CloudReasoningLogicTests: XCTestCase {
 
     // MARK: - Store
 
+    /// A refusal outranks the ladder the catalog published, so a Test & Sync
+    /// that skipped every model with an observed ladder could never reach the
+    /// one model stuck behind a refusal -- while the row promised it would.
+    func testATestAndSyncPassReprobesARefusedModelThatAlsoHasALadder() {
+        let catalog = CloudReasoningLadder(options: ["low", "high"], source: .catalog)
+        let candidates = CloudReasoningPolicy.probeCandidates(
+            registered: ["stuck", "answered", "silent", "typed"],
+            observed: ["stuck": catalog, "answered": catalog],
+            overrides: ["typed": ["max"]],
+            refused: ["stuck"]
+        )
+        XCTAssertEqual(
+            candidates,
+            ["stuck", "silent"],
+            "the refused model is re-asked, a known one is not, and an operator override needs no probe"
+        )
+        XCTAssertTrue(
+            CloudReasoningPolicy.probeCandidates(
+                registered: ["answered"], observed: ["answered": catalog], overrides: [:], refused: []
+            ).isEmpty,
+            "a model the endpoint already answered for is not asked again"
+        )
+    }
+
     func testSubQSavantHasADocumentedFallbackLadder() {
         let provider = CloudProvider(
             id: "subq",
@@ -218,6 +242,48 @@ final class CloudReasoningLogicTests: XCTestCase {
         )
     }
 
+    /// The first quoted word after the field name is the value the provider
+    /// just REJECTED, not an option. Offering it put a value in the menu that
+    /// the endpoint had already refused, so selecting it re-sent the request
+    /// that failed -- the exact shape of the bug this parser exists to avoid.
+    func testRefusalParserDoesNotOfferTheValueItJustRejected() {
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: "Invalid value for reasoning_effort: 'turbo'. Supported values are: low, medium, high."
+            ),
+            ["low", "medium", "high"],
+            "turbo is what was refused, not what is accepted"
+        )
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: "Unsupported reasoning_effort 'ultra'. Allowed: low, high"
+            ),
+            ["low", "high"]
+        )
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: "reasoning_effort: 'bogus' is not valid. Choose from none, low, medium, high."
+            ),
+            ["none", "low", "medium", "high"]
+        )
+        // A value this build knows is still a value when it is mentioned first:
+        // only an UNKNOWN word has to earn its place inside the named list.
+        XCTAssertEqual(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: #"reasoning_effort must be one of "minimal" or "max""#
+            ),
+            ["minimal", "max"]
+        )
+        // The conservative cost of that rule, recorded so it is a decision
+        // rather than a surprise: an unknown FIRST value is read as the rejected
+        // one, and one remaining value is not a ladder.
+        XCTAssertNil(
+            CloudReasoningProbe.ladder(
+                fromRefusalBody: #"reasoning_effort must be one of "ultra" or "high""#
+            )
+        )
+    }
+
     func testReasoningRefusalIsNotRetriedAsACacheKeyProblem() {
         let body = "reasoning_effort is not supported by this model"
         XCTAssertTrue(OpenAICloudChatService.shouldRetryWithoutReasoningEffort(status: 400, body: body))
@@ -292,6 +358,41 @@ final class CloudReasoningLogicTests: XCTestCase {
         )
         XCTAssertNil(reasoning("j"), "a toggle with no values is unknown, never any value")
         XCTAssertEqual(reasoning("k"), ["max"], "a lone word is still a ladder")
+    }
+
+    /// A `variants` OBJECT carries whatever the provider varies its serving by.
+    /// Treating every key as an effort level offered `fp8`/`bf16`/`instruct` in
+    /// the composer, and unknown words are deliberately kept, so picking one
+    /// sent it as `reasoning_effort`. Only keys that name a level are read.
+    func testCatalogVariantsObjectOnlyContributesEffortKeys() {
+        let json = """
+        {"data":[
+          {"id":"quantized","variants":{"fp8":{},"bf16":{},"instruct":{}}},
+          {"id":"mixed","variants":{"fp8":{},"low":{},"high":{}}},
+          {"id":"levels","variants":{"low":{},"medium":{},"high":{}}},
+          {"id":"records","variants":[{"id":"low","reasoningEffort":"low"},{"id":"fp8"}]}
+        ]}
+        """
+        let entries = OpenAICloudChatService.decodeModelCatalog(from: Data(json.utf8))
+        func reasoning(_ id: String) -> [String]? {
+            guard let entry = entries.first(where: { $0.id == id }) else { return nil }
+            return entry.reasoningEffortValues
+        }
+        XCTAssertNil(
+            reasoning("quantized"),
+            "quantization variants are not a reasoning ladder"
+        )
+        XCTAssertEqual(
+            reasoning("mixed"),
+            ["low", "high"],
+            "the effort keys survive and the unrelated ones are dropped"
+        )
+        XCTAssertEqual(reasoning("levels"), ["low", "medium", "high"])
+        XCTAssertEqual(
+            reasoning("records"),
+            ["low"],
+            "the array form says which records carry an effort, so it needs no gate"
+        )
     }
 
     /// The composer needs an answer it can RESOLVE, not merely a decoded entry:

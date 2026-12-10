@@ -535,9 +535,12 @@ struct ContentView: View {
     /// lengths still scanned the growing response, both of which scale with total
     /// history per token.
     @State private var sessionPersistRevision: UInt64 = 0
-    /// Bumped when a background reasoning probe writes its store, so the
-    /// composer re-resolves the ladder without a model scan.
-    @State private var reasoningDiscoveryRevision: UInt64 = 0
+    /// Bumped when a reasoning store changes -- a background discovery pass, a
+    /// Settings override, or a refusal recorded by the send path -- so the
+    /// composer re-resolves the ladder without a model scan. Shared with
+    /// Settings because that pane writes the same stores, and read through the
+    /// ladder cache's key so a streaming frame does not re-decode them.
+    @ObservedObject private var reasoningSignal = CloudReasoningSignal.shared
     /// Models this process has already probed, so selecting one repeatedly
     /// does not re-ask the provider.
     @State private var reasoningProbedModelKeys: Set<String> = []
@@ -711,18 +714,74 @@ struct ContentView: View {
     /// async send may resume after the user switched chats, the same hazard
     /// `supportsVision(for:)` documents.
     var activeCloudReasoningLadder: CloudReasoningLadder? {
-        // Reading the revision is what makes this re-resolve after a
-        // background probe writes the store.
-        _ = reasoningDiscoveryRevision
-        guard let session = activeSessionBinding.wrappedValue,
-              let cloud = cloudModelResolution(for: session) else { return nil }
+        let key = cloudReasoningCacheKey
+        if let cache = cloudReasoningCache, cache.key == key {
+            return cache.ladder
+        }
+        // A miss is the frame a selection or a store changed. Answer it from the
+        // store, because this is the value the composer must draw NOW, and let
+        // `refreshCloudReasoningCache` store it from the change handler below:
+        // writing `@State` during a render is not allowed. Every frame after it
+        // is then a dictionary-free lookup.
+        guard let session = activeSessionBinding.wrappedValue else { return nil }
+        return cloudReasoningResolution(for: session)
+    }
+
+    /// One resolved ladder, kept beside the key it was resolved for.
+    private struct CloudReasoningCache {
+        var key: String
+        var ladder: CloudReasoningLadder?
+    }
+    /// The ladder `activeCloudReasoningLadder` answers from.
+    ///
+    /// It exists because `body` re-evaluates on every streamed frame: the
+    /// composer's speed, token count and off-disk indicators all move per
+    /// token. Resolving reads three per-provider JSON stores whose cost grows
+    /// with the catalog -- a gateway can carry hundreds of models -- and this
+    /// view asks for the answer once per frame. The key carries everything that
+    /// can change it, so a stale entry is impossible rather than unlikely.
+    @State private var cloudReasoningCache: CloudReasoningCache?
+
+    /// Everything that can change the resolved ladder, as one comparable
+    /// string: which conversation and cloud model resolve, that model's
+    /// endpoint (a re-pointed provider answers differently, and the fallback
+    /// table is keyed by host), the installed backend a session with no explicit
+    /// model inherits, the reasoning store's revision, and the model list's own
+    /// stamp -- the registry's removal paths drop a model's ladder and signal
+    /// through a rescan rather than the reasoning signal.
+    private var cloudReasoningCacheKey: String {
+        let session = activeSessionBinding.wrappedValue
+        let cloud = session.flatMap { cloudModelResolution(for: $0) }
+        return [
+            session?.id.uuidString ?? "",
+            cloud?.provider.id ?? "",
+            cloud?.provider.openAIBaseURL.absoluteString ?? "",
+            cloud?.providerModelId ?? "",
+            installedModelPath ?? "",
+            String(reasoningSignal.revision),
+            localModelManager.lastScanDate.map { String($0.timeIntervalSince1970) } ?? ""
+        ].joined(separator: "|")
+    }
+
+    private func cloudReasoningResolution(for session: ChatSession) -> CloudReasoningLadder? {
+        guard let cloud = cloudModelResolution(for: session) else { return nil }
         return CloudReasoningPolicy.resolve(modelId: cloud.providerModelId, provider: cloud.provider)
     }
 
-    /// The active conversation's chosen cloud effort, in the provider's own
-    /// spelling. nil means Default.
-    var cloudReasoningEffortForActiveSession: String? {
-        activeSessionBinding.wrappedValue?.cloudReasoningEffort
+    /// Stores the ladder for the current key. Called from change handlers and
+    /// `onAppear` only, never from `body`: writing `@State` during a render is a
+    /// SwiftUI error, and this value is exactly what the render needs.
+    private func refreshCloudReasoningCache() {
+        let key = cloudReasoningCacheKey
+        guard cloudReasoningCache?.key != key else { return }
+        guard let session = activeSessionBinding.wrappedValue else {
+            cloudReasoningCache = nil
+            return
+        }
+        cloudReasoningCache = CloudReasoningCache(
+            key: key,
+            ladder: cloudReasoningResolution(for: session)
+        )
     }
 
     /// Whether the active model can be sent images. Cloud providers opt in per
@@ -1412,14 +1471,27 @@ struct ContentView: View {
     /// this model. A failure of either just leaves the menu on Default. It runs
     /// detached from the activation because a send awaits that task and must
     /// not wait for discovery.
+    ///
+    /// "Once per process" applies to a pass that got an ANSWER. One that was
+    /// turned away (no credential yet, credentials, quota, transport) learns
+    /// nothing and gives its claim back, so adding the missing key and
+    /// re-selecting the model asks again instead of serving Default until
+    /// relaunch.
     private func startReasoningDiscovery(provider: CloudProvider, providerModelId: String) {
         guard CloudReasoningPolicy.resolve(modelId: providerModelId, provider: provider) == nil else { return }
-        let key = "\(provider.id)|\(providerModelId)"
-        guard reasoningProbedModelKeys.insert(key).inserted else { return }
         // Attributes-only, so it cannot prompt; reading the key itself is left
         // to the send path unless one is already accessible.
+        //
+        // Checked BEFORE the dedup key below, because that key is what stops
+        // this process asking again: latching it for a model that was never
+        // asked (no key stored yet, or a key still in the older keychain) kept
+        // the menu on Default for the rest of the session, even after the key
+        // was added in Settings -- `saveKey` does not start discovery, and
+        // re-selecting the model is the only other path here.
         guard CloudSecretStore.shared.hasCurrentCredential(providerId: provider.id),
               let client = CloudChatClient.makeStored(provider: provider) else { return }
+        let key = "\(provider.id)|\(providerModelId)"
+        guard reasoningProbedModelKeys.insert(key).inserted else { return }
         Task { @MainActor in
             // Merged into the existing store rather than replacing it: this
             // pass knows what the catalog published, not what a probe or an
@@ -1434,23 +1506,33 @@ struct ContentView: View {
                 }
                 if changed {
                     CloudReasoningPolicy.setObserved(observed, forProviderId: provider.id)
-                    reasoningDiscoveryRevision &+= 1
+                    reasoningSignal.bump()
                 }
             }
             // Re-resolved, not read from the loop above: a refusal for this
             // model outranks a catalog ladder, and only a ladder the endpoint
             // itself named should clear that refusal.
             guard CloudReasoningPolicy.resolve(modelId: providerModelId, provider: provider) == nil else { return }
-            let outcome = await client.probeReasoningLadder(model: providerModelId)
-            guard case .ladder(let options) = outcome else { return }
-            var observed = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
-            observed[providerModelId] = CloudReasoningLadder(options: options, source: .probe)
-            CloudReasoningPolicy.setObserved(observed, forProviderId: provider.id)
-            CloudReasoningPolicy.clearRefusal(model: providerModelId, providerId: provider.id)
-            CloudReasoningMemory.shared.allowReasoningEffort(
-                endpoint: provider.chatCompletionsURL.absoluteString
-            )
-            reasoningDiscoveryRevision &+= 1
+            switch await client.probeReasoningLadder(model: providerModelId) {
+            case .ladder(let options):
+                var observed = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
+                observed[providerModelId] = CloudReasoningLadder(options: options, source: .probe)
+                CloudReasoningPolicy.setObserved(observed, forProviderId: provider.id)
+                CloudReasoningPolicy.clearRefusal(model: providerModelId, providerId: provider.id)
+                CloudReasoningMemory.shared.allowReasoningEffort(
+                    endpoint: provider.chatCompletionsURL.absoluteString
+                )
+                reasoningSignal.bump()
+            case .noLadder:
+                // Asked and answered (or answered with nothing): re-asking on
+                // every activation would spend the same request again.
+                break
+            case .stopProbing:
+                // Credentials, quota or transport: the pass learned nothing, so
+                // releasing the latch lets a later activation try instead of
+                // serving Default for the rest of the session.
+                reasoningProbedModelKeys.remove(key)
+            }
         }
     }
 
@@ -2057,6 +2139,13 @@ struct ContentView: View {
                     }
                 )
                 chatDetail
+                    // The composer reads this ladder for every streamed frame,
+                    // so it is resolved once per CHANGE instead: a discovery
+                    // pass, a Settings edit, a recorded refusal, or a model
+                    // switch all move the key.
+                    .onChange(of: cloudReasoningCacheKey) { _, _ in
+                        refreshCloudReasoningCache()
+                    }
             }
             .toolbar(removing: .title)
             .toolbar {
@@ -2136,6 +2225,7 @@ struct ContentView: View {
             syncSettingsWindowIfNeeded()
         }
         .onAppear {
+            refreshCloudReasoningCache()
             if launchPlaceholderId == nil, sessions.count == 1, sessions[0].messages.isEmpty {
                 launchPlaceholderId = sessions[0].id
             }

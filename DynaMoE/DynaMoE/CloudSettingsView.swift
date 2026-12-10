@@ -92,6 +92,10 @@ struct CloudProvidersSettingsView: View {
 
     @ObservedObject private var localModelManager = LocalModelManager.shared
     @ObservedObject private var providerStore = CloudProviderStore.shared
+    /// Observed so a reasoning write done in THIS pane (an override, a cleared
+    /// refusal, a sync) redraws its own rows: the stores themselves are plain
+    /// UserDefaults, and the signal is the one thing that reports them changing.
+    @ObservedObject private var reasoningSignal = CloudReasoningSignal.shared
     @State private var keyDrafts: [String: String] = [:]
     @State private var storedProviders: Set<String> = []
     @State private var testStates: [String: TestState] = [:]
@@ -279,7 +283,7 @@ struct CloudProvidersSettingsView: View {
                             CloudReasoningMemory.shared.allowReasoningEffort(
                                 endpoint: provider.chatCompletionsURL.absoluteString
                             )
-                            LocalModelManager.shared.scanLocalModels()
+                            reasoningSignal.bump()
                         }
                         .help("Forgets models this endpoint refused reasoning_effort for. Test & Sync re-probes them too.")
                     }
@@ -626,7 +630,7 @@ struct CloudProvidersSettingsView: View {
                 }
             }
             if reasoningRefused {
-                return "The provider refused reasoning_effort for this model; Test & Sync clears that."
+                return "The provider refused reasoning_effort for this model; Test & Sync re-probes it, and Forget Reasoning Refusals clears it."
             }
             return "Effort unknown; Test & Sync probes for it."
         }
@@ -948,10 +952,11 @@ struct CloudProvidersSettingsView: View {
         } else {
             reasoningFeedback[feedbackKey] = "Cleared; no reasoning ladder is known for this model."
         }
-        // The composer reads the policy while it renders; a scan is the
-        // existing way this pane tells the rest of the app that a cloud fact
-        // changed (the sync does the same).
-        LocalModelManager.shared.scanLocalModels()
+        // The composer caches the ladder it resolved; this is the signal that
+        // makes it re-resolve. A model rescan would do it too, but that walks
+        // the whole Hugging Face cache and probes the Keychain for every
+        // provider to answer one UserDefaults read.
+        reasoningSignal.bump()
     }
 
     private func saveKey(for provider: CloudProvider) {
@@ -1073,8 +1078,18 @@ struct CloudProvidersSettingsView: View {
                 // keeps a slow provider from making Test & Sync look hung.
                 let probeDeadline = Date().addingTimeInterval(30)
                 var stopProbing = false
-                for modelId in chatIds where !stopProbing && reasoning[modelId] == nil {
-                    if overrides[modelId] != nil { continue }
+                // A model whose endpoint REFUSED the field is re-asked even
+                // when the catalog published a ladder for it: `resolve` puts
+                // the refusal first, so leaving it out of this pass meant it
+                // was never probed, never learned, and never cleared -- while
+                // the row promised that Test & Sync clears it.
+                let candidates = CloudReasoningPolicy.probeCandidates(
+                    registered: chatIds,
+                    observed: reasoning,
+                    overrides: overrides,
+                    refused: CloudReasoningPolicy.refusedModels(forProviderId: provider.id)
+                )
+                for modelId in candidates where !stopProbing {
                     guard probeBudget > 0, Date() < probeDeadline else { break }
                     probeBudget -= 1
                     switch await client.probeReasoningLadder(model: modelId) {
@@ -1113,6 +1128,9 @@ struct CloudProvidersSettingsView: View {
                     CloudReasoningPolicy.clearRefusal(model: modelId, providerId: provider.id)
                 }
                 CloudReasoningPolicy.setObserved(reasoning, forProviderId: provider.id)
+                // The composer caches the ladder it resolved; this pass just
+                // rewrote every ladder the provider answered for.
+                reasoningSignal.bump()
                 CloudModelRegistry.setRegisteredModelIds(chatIds, for: provider)
                 // Re-scan so the composer's "Cloud Models" section reflects
                 // the new list without a relaunch.
@@ -1184,6 +1202,9 @@ struct CloudProvidersSettingsView: View {
         CloudReasoningPolicy.clearEndpointState(forProviderId: provider.id)
         testStates[provider.id] = .untested
         clearWindowState(forProviderId: provider.id)
+        // The rescan is for the registered list; the bump is for the ladders it
+        // just dropped, which the composer reads from its own cache.
+        reasoningSignal.bump()
         LocalModelManager.shared.scanLocalModels()
     }
 
