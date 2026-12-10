@@ -72,11 +72,11 @@ struct ChatDetailView: View {
 
     /// The stored effort only when the current ladder still offers it. A stale
     /// value (the model's ladder changed under an old conversation) renders as
-    /// Default here and is dropped at send time by the same rule.
+    /// Default here, and the SEND path applies the same rule through the same
+    /// `CloudReasoningPolicy.offeredEffort` helper, so the two cannot disagree
+    /// about which word reaches the wire.
     private var selectedCloudReasoningEffort: String? {
-        guard let effort = cloudReasoningEffort,
-              cloudReasoningOptions.contains(effort) else { return nil }
-        return effort
+        CloudReasoningPolicy.offeredEffort(cloudReasoningEffort, ladder: cloudReasoningChoices.ladder)
     }
 
     private func setCloudReasoningEffort(_ effort: String?) {
@@ -92,7 +92,7 @@ struct ChatDetailView: View {
     private var cloudReasoningHelp: String {
         switch cloudReasoningChoices {
         case .noControl:
-            return "This provider offers no reasoning-effort control for this model, so no effort is sent"
+            return "This provider offers no reasoning-effort control for this model, so no effort is sent; you can still type one for the model in Cloud Providers settings, and an override outranks this answer"
         case .unknown:
             return "No reasoning levels discovered yet for this model; Default omits the field so the provider decides"
         case .ladder(let ladder):
@@ -982,7 +982,7 @@ struct ChatDetailView: View {
                     
                     if let model = modelName {
                         HStack(spacing: 6) {
-                            Image(systemName: modelIconName(for: model, isCloud: isCloudModelActive))
+                            Image(systemName: modelIconName(for: model, isCloud: isCloudConversation))
                                 .font(.system(size: max(8, 10 * zoomManager.zoomScale), weight: .semibold))
                                 .foregroundColor(isGenerating ? (isStreamingOffDisk ? Color.orange : Color.green) : Color.purple)
                             Text(model)
@@ -1484,7 +1484,7 @@ struct ChatDetailView: View {
                                 }
                             } label: {
                                 HStack(spacing: 5) {
-                                    Image(systemName: modelIconName(for: session?.selectedModelName ?? modelName, isCloud: isCloudModelActive))
+                                    Image(systemName: modelIconName(for: session?.selectedModelName ?? modelName, isCloud: isCloudConversation))
                                         .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
                                         .foregroundColor(.purple)
                                     Text(session?.selectedModelName ?? modelName ?? "Select Model")
@@ -1589,30 +1589,32 @@ struct ChatDetailView: View {
                                     if cloudReasoningOptions.isEmpty {
                                         Divider()
                                         // "Undiscovered" and "definitely none" are
-                                        // different answers: a model whose catalog
-                                        // says reasoning:false, or whose endpoint
-                                        // refused the field by name, is FIXED, so
-                                        // the Settings shortcut would be advice that
-                                        // cannot change anything.
+                                        // different ANSWERS, so the disabled line
+                                        // says which one this is. Both keep the
+                                        // Settings shortcut: a refusal is recorded
+                                        // from one endpoint answer and an override
+                                        // typed there outranks it, so hiding the
+                                        // route left a wrong "no" with no way out
+                                        // short of Test & Sync.
                                         if case .noControl = cloudReasoningChoices {
                                             Button("This model has no reasoning control") {}
                                                 .disabled(true)
                                         } else {
                                             Button("No effort levels discovered") {}
                                                 .disabled(true)
-                                            if let onOpenSettings {
-                                                Button(action: {
-                                                    // The reasoning controls live on the
-                                                    // Cloud Providers pane; land there
-                                                    // rather than on the default tab.
-                                                    UserDefaults.standard.set(
-                                                        SettingsTab.cloud.rawValue,
-                                                        forKey: SettingsTab.selectedDefaultsKey
-                                                    )
-                                                    onOpenSettings()
-                                                }) {
-                                                    Label("Configure in Settings…", systemImage: "slider.horizontal.3")
-                                                }
+                                        }
+                                        if let onOpenSettings {
+                                            Button(action: {
+                                                // The reasoning controls live on the
+                                                // Cloud Providers pane; land there
+                                                // rather than on the default tab.
+                                                UserDefaults.standard.set(
+                                                    SettingsTab.cloud.rawValue,
+                                                    forKey: SettingsTab.selectedDefaultsKey
+                                                )
+                                                onOpenSettings()
+                                            }) {
+                                                Label("Configure in Settings…", systemImage: "slider.horizontal.3")
                                             }
                                         }
                                     }
@@ -1636,7 +1638,13 @@ struct ChatDetailView: View {
                                         selectedCloudReasoningEffort.map {
                                             "Reasoning \(CloudReasoningVocabulary.displayName(for: $0))"
                                         } ?? (cloudReasoningOptions.isEmpty ? "Reasoning" : "Reasoning Default"),
-                                        isOn: selectedCloudReasoningEffort != nil
+                                        // `none` IS a selection, but the pill's lit
+                                        // state means "reasoning is on": a provider's
+                                        // explicit off must not read as an enabled
+                                        // control with the word Off in it.
+                                        isOn: selectedCloudReasoningEffort.map {
+                                            CloudReasoningVocabulary.normalized($0) != "none"
+                                        } ?? false
                                     )
                                 }
                                 .menuStyle(.borderlessButton)
@@ -1799,7 +1807,7 @@ struct ChatDetailView: View {
                             .disabled(isPlainChatOnlyBackend)
                             .help(isAppleFoundationModelActive
                                   ? "Agent tools require a model with function calling — Apple Foundation Model runs in plain chat mode"
-                                  : (isCloudModelActive
+                                  : (isCloudConversation
                                      ? (isAgentToolsEnabled
                                         ? "Agent mode is enabled: the provider's native function calling runs shell, file, and search tools"
                                         : "Agent mode is disabled")

@@ -1101,18 +1101,22 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// evidence about the endpoint's schema, i.e. whether the rejection may be
     /// recorded as a refusal for this model.
     ///
-    /// Two conditions, both from `#2` of the review this shipped from: the body
-    /// must NAME the field (a vague 400 proves nothing), and it must not be
-    /// describing a condition that clears by itself. The second is what a
-    /// gateway "rate limit exceeded … reasoning_effort" 400 would otherwise
-    /// turn into a durable UserDefaults refusal written on the strength of the
-    /// retry having succeeded once the window reopened.
+    /// Three conditions: the body must NAME the field (a vague 400 proves
+    /// nothing), it must not be describing a condition that clears by itself,
+    /// and it must not be complaining about the VALUE that was sent. The second
+    /// is what a gateway "rate limit exceeded … reasoning_effort" 400 would
+    /// otherwise turn into a durable UserDefaults refusal written on the
+    /// strength of the retry having succeeded once the window reopened; the
+    /// third is the same defect from the other direction, because one rejected
+    /// value (or a reply budget the endpoint insists on) is not a model-wide
+    /// "no reasoning control".
     ///
     /// Only the LATCH is guarded, not the retry: see
     /// `shouldRetryWithoutReasoningEffort` for why the retry stays generous.
     nonisolated static func recordsReasoningRefusal(body: String) -> Bool {
         let lower = body.lowercased()
         guard CloudReasoningProbe.namesReasoningEffortField(lower) else { return false }
+        guard !CloudReasoningProbe.refusalIsAboutTheValue(lower) else { return false }
         return !reportsTransientCondition(lower)
     }
 
@@ -1395,15 +1399,25 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             }
             guard !(200..<300).contains(http.statusCode) else {
                 // Accepted: the field exists but the ladder is unknown. Never
-                // invent options from this.
+                // invent options from this. `.accepted` rather than `.noLadder`
+                // because a stale refusal recorded for this model is now known
+                // to be wrong, and only this outcome can say so.
                 bytes.task.cancel()
-                return .noLadder
+                return .accepted
             }
             let body = await Self.drain(bytes, limit: 4096)
+            // A cancelled pass has a PARTIAL body: a ladder cut in half would
+            // read as absent (or worse, as a shorter set), and the caller's
+            // loop is already stopping.
+            guard !Task.isCancelled else { return .stopProbing }
             switch http.statusCode {
             case 400, 422:
-                let summary = CloudChatClient.redactedErrorSummary(body, apiKey: apiKey)
-                if let ladder = CloudReasoningProbe.ladder(fromRefusalBody: summary) {
+                // The FULL body, redacted but not summarized: the display
+                // summary is capped at 240 characters, and a verbose gateway
+                // error whose ladder sits past that cap used to be recorded as
+                // a refusal for a model that had just named its menu.
+                let parserBody = CloudChatClient.redactedErrorBody(body, apiKey: apiKey)
+                if let ladder = CloudReasoningProbe.ladder(fromRefusalBody: parserBody) {
                     return .ladder(ladder)
                 }
                 // A refusal that NAMES the field without naming a ladder is an
@@ -1418,16 +1432,26 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 // until the operator found the Forget button. `.stopProbing` is
                 // the honest outcome there -- nothing was learned, and the
                 // caller must not spend the rest of the catalog on it.
-                if Self.recordsReasoningRefusal(body: summary) {
+                if CloudReasoningProbe.refusalIsAboutTheValue(parserBody) {
+                    // "Invalid value for reasoning_effort: __dynamoe_probe__"
+                    // proves the FIELD exists; the probe simply cannot learn
+                    // the ladder from it. Recording it as a model-wide refusal
+                    // hid a working menu, and answering `.noLadder` left an
+                    // earlier refusal in place for a model the endpoint had
+                    // just accepted.
+                    return .accepted
+                }
+                if Self.recordsReasoningRefusal(body: parserBody) {
                     return .refused
                 }
-                if CloudReasoningProbe.namesReasoningEffortField(summary) {
+                if CloudReasoningProbe.namesReasoningEffortField(parserBody) {
                     return .stopProbing
                 }
                 return .noLadder
-            case 401, 403, 404, 408, 409, 425, 429, 500...599:
-                // Credentials, quota or the server itself: hammering the rest
-                // of the catalog would only spend the same refusal again.
+            case 401, 402, 403, 404, 408, 409, 425, 429, 500...599:
+                // Credentials, payment, quota or the server itself: hammering
+                // the rest of the catalog would only spend the same refusal
+                // again.
                 return .stopProbing
             default:
                 return .noLadder
@@ -1557,16 +1581,42 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
     /// before the text reaches run records, UI errors, or coordinator prompts.
     /// A proxy that echoes `Authorization: Bearer …` in a 400/5xx body must
     /// never leak the API key into durable state or `[SUBAGENT_RESULT]`.
+    ///
+    /// This is a DISPLAY summary: `SubQDecisionClient.redactedErrorDetail` caps
+    /// it at 240 characters. Parsers must not read it -- a ladder at the end of
+    /// a verbose gateway error would be cut off -- so they use
+    /// `redactedErrorBody` instead.
     public static func redactedErrorSummary(_ rawBody: String, apiKey: String) -> String {
-        // Redact BEFORE truncating so a credential straddling the summary
+        // The same 240-character cap `SubQDecisionClient.redactedErrorDetail`
+        // applies, kept here so a display summary does not grow: the point of
+        // splitting the redaction out is that PARSERS can see the whole body,
+        // not that run records should.
+        var cleaned = redactedErrorBody(rawBody, apiKey: apiKey)
+        let cap = SubQDecisionClient.maximumErrorDetailCharacters
+        if cleaned.count > cap {
+            cleaned = String(cleaned.prefix(cap)) + "… (truncated)"
+        }
+        return MCPHTTPTransport.summarizeErrorBody(cleaned)
+    }
+
+    /// The body itself with the credential removed and nothing truncated away.
+    /// The refusal parsers read this: they must see the same text the provider
+    /// sent, or a long gateway message loses the ladder it names and the two
+    /// paths (probe and turn) can disagree about one response.
+    public static func redactedErrorBody(_ rawBody: String, apiKey: String) -> String {
+        // Redact BEFORE any truncation so a credential straddling a summary
         // boundary cannot leak its prefix.
-        var cleaned = SubQDecisionClient.redactedErrorDetail(rawBody, apiKey: apiKey)
-        cleaned = cleaned.replacingOccurrences(
+        var cleaned = rawBody
+        if !apiKey.isEmpty {
+            for secret in [apiKey, "Bearer \(apiKey)"] where !secret.isEmpty {
+                cleaned = cleaned.replacingOccurrences(of: secret, with: "[redacted]")
+            }
+        }
+        return cleaned.replacingOccurrences(
             of: #"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"#,
             with: "Bearer [redacted]",
             options: .regularExpression
         )
-        return MCPHTTPTransport.summarizeErrorBody(cleaned)
     }
     /// Idle (between-bytes) timeout for a chat turn. Generous on purpose: a
     /// large prompt or a reasoning model can take longer than half a minute to

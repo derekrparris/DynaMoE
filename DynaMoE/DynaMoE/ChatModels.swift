@@ -342,6 +342,14 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
     /// nil = unset, so the "Default" choice omits the field. No clamping on
     /// read: a stored word the current ladder no longer offers is dropped at
     /// send time, never mapped to a different level.
+    ///
+    /// Stored PER CONVERSATION and deliberately NOT inherited by a new chat,
+    /// unlike the local Thinking level (which falls back to the app-wide
+    /// default): a provider word only means something against one model's
+    /// ladder, and a fresh conversation can start on a different model, so
+    /// carrying the last chat's `max` over would preselect a value that model
+    /// may not offer. The new chat starts on Default, and the operator chooses
+    /// from whatever ladder its model publishes.
     public var cloudReasoningEffort: String?
     public var isAgentToolsEnabled: Bool?
     /// The conversation's agent surface: the coder (nil or `.code`) or plan

@@ -859,6 +859,13 @@ public nonisolated enum CloudModelRegistry {
         // an operator override describes the model and survives, exactly like
         // a hand-recorded window.
         CloudReasoningPolicy.clearEndpointState(forProviderId: provider.id, defaults: defaults)
+        // The durable refusals just went, so the process latches learned from
+        // them must go too. Leaving them made the field stay suppressed until
+        // relaunch, which is exactly the state clearing is meant to leave
+        // behind.
+        CloudReasoningMemory.shared.allowReasoningEffort(
+            endpoint: provider.chatCompletionsURL.absoluteString
+        )
     }
 
     /// Drops every per-provider registration fact: the model list, the
@@ -920,6 +927,12 @@ public nonisolated enum CloudModelRegistry {
             providerModelId,
             providerId: provider.id,
             defaults: defaults
+        )
+        // Its durable refusal is gone, so a re-add inside the same process must
+        // not inherit the old latch.
+        CloudReasoningMemory.shared.allowReasoningEffort(
+            endpoint: provider.chatCompletionsURL.absoluteString,
+            model: providerModelId
         )
     }
 

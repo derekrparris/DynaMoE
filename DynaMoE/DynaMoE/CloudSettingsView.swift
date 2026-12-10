@@ -806,6 +806,8 @@ struct CloudProvidersSettingsView: View {
 
                     Button("Save") { saveWindow(for: provider, modelId: spec.providerModelId) }
                         .controlSize(.small)
+                        .accessibilityLabel("Save context window for \(spec.displayName)")
+                        .help("Saves the context window for \(spec.displayName)")
                 }
 
                 if let feedback = windowFeedback[entry.id] {
@@ -838,12 +840,16 @@ struct CloudProvidersSettingsView: View {
 
                     Button("Save") { saveReasoning(for: provider, modelId: spec.providerModelId) }
                         .controlSize(.small)
+                        .accessibilityLabel("Save reasoning effort for \(spec.displayName)")
+                        .help("Saves the reasoning effort list for \(spec.displayName)")
                 }
 
                 Text(entry.reasoningStatus)
                     .font(.system(size: 9))
                     .foregroundColor(.secondary)
-                    .lineLimit(2)
+                    // No line cap: the longest status names the source, the
+                    // values AND why a refusal does not win an override, which
+                    // is ~170 characters and was silently clipped at two lines.
                     .frame(maxWidth: 240, alignment: .trailing)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -1131,12 +1137,24 @@ struct CloudProvidersSettingsView: View {
                 // Replacing the store with a partial map erased ladders that
                 // were still true. Entries for retired models are dropped
                 // here, which is the one thing a replacement bought.
-                var reasoning: [String: CloudReasoningLadder] = CloudReasoningPolicy
-                    .observedLadders(forProviderId: provider.id)
+                // What the store held when this pass started. The models in it
+                // that this pass is NOT registering are the retired ones, and
+                // they are the only entries the final write may withdraw.
+                let storedBefore = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
+                var reasoning: [String: CloudReasoningLadder] = storedBefore
                     .filter { chatIdSet.contains($0.key) }
-                for (modelId, ladder) in CloudReasoningCatalog.ladders(from: catalog)
-                where chatIdSet.contains(modelId) {
+                let published = CloudReasoningCatalog.ladders(from: catalog)
+                for (modelId, ladder) in published where chatIdSet.contains(modelId) {
                     reasoning[modelId] = ladder
+                }
+                // A ladder the provider has STOPPED publishing is withdrawn for
+                // the models this pass re-registered. Only a CATALOG-sourced
+                // entry: a probe's answer and the operator's override are not
+                // the catalog's to retract.
+                for modelId in chatIdSet where published[modelId] == nil {
+                    if reasoning[modelId]?.source == .catalog {
+                        reasoning.removeValue(forKey: modelId)
+                    }
                 }
                 // The operator pressed Test & Sync: that is the request to ask
                 // the provider again, so the in-process latch from an earlier
@@ -1166,19 +1184,20 @@ struct CloudProvidersSettingsView: View {
                 for modelId in candidates where !stopProbing {
                     guard probeBudget > 0, Date() < probeDeadline else { break }
                     probeBudget -= 1
-                    switch await client.probeReasoningLadder(model: modelId) {
+                    let outcome = await client.probeReasoningLadder(model: modelId)
+                    switch outcome {
                     case .ladder(let options):
                         reasoning[modelId] = CloudReasoningLadder(options: options, source: .probe)
                         learned.insert(modelId)
-                    case .refused:
-                        // The endpoint named the field and named no values.
-                        // That is a durable answer, so this pass records it
-                        // rather than leaving the model looking undiscovered
-                        // (and re-asked by every later pass).
-                        CloudReasoningPolicy.recordRefusal(model: modelId, providerId: provider.id)
-                        CloudReasoningMemory.shared.declineReasoningEffort(
-                            endpoint: provider.chatCompletionsURL.absoluteString,
-                            model: modelId
+                    case .refused, .accepted:
+                        // The SAME application the composer's own discovery
+                        // uses: a refusal is recorded, an acceptance clears a
+                        // stale one, and the process latch follows either way.
+                        CloudReasoningPolicy.applyProbeOutcome(
+                            outcome,
+                            model: modelId,
+                            providerId: provider.id,
+                            endpoint: provider.chatCompletionsURL.absoluteString
                         )
                     case .noLadder:
                         continue
@@ -1211,7 +1230,11 @@ struct CloudProvidersSettingsView: View {
                 for modelId in learned {
                     CloudReasoningPolicy.clearRefusal(model: modelId, providerId: provider.id)
                 }
-                CloudReasoningPolicy.setObserved(reasoning, forProviderId: provider.id)
+                CloudReasoningPolicy.replaceObserved(
+                    reasoning,
+                    withdrawing: Set(storedBefore.keys).subtracting(chatIdSet),
+                    forProviderId: provider.id
+                )
                 // The composer caches the ladder it resolved; this pass just
                 // rewrote every ladder the provider answered for.
                 reasoningSignal.bump()

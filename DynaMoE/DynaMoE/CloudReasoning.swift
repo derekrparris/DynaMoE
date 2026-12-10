@@ -135,8 +135,16 @@ nonisolated public enum CloudReasoningProbeOutcome: Equatable, Sendable {
     /// reasoning control" and a later pass does not spend the same request
     /// again.
     case refused
-    /// The request was accepted, or refused for a reason that says nothing
-    /// about `reasoning_effort`. Unknown, never "any value".
+    /// The endpoint ACCEPTED the field: it served the sentinel, or answered a
+    /// refusal that is about the VALUE the probe sent rather than about the
+    /// field (a value-level answer proves the parameter exists). The ladder is
+    /// unknown, but a refusal recorded earlier is stale and must be cleared --
+    /// which `.noLadder` could not say without also claiming an unrelated
+    /// refusal had proven it.
+    case accepted
+    /// The request was refused for a reason that says nothing about
+    /// `reasoning_effort` (a model gate, a malformed body). Unknown, never "any
+    /// value", and never evidence about the field.
     case noLadder
     /// Authentication, rate limiting or a server fault: stop asking this
     /// provider anything else this pass.
@@ -159,16 +167,26 @@ nonisolated public enum CloudReasoningProbe {
     }
 
     /// Every spelling of the field name. None is a substring of another, so the
-    /// order only decides which one a body mentioning two of them is read from.
+    /// earliest occurrence decides which one a body mentioning two of them is
+    /// read from.
     static let fieldSpellings = [
         "reasoning_effort", "reasoning effort", "reasoning-effort", "reasoningeffort"
     ]
 
+    /// The EARLIEST occurrence of any spelling, not the first spelling that
+    /// matches: a JSON refusal answers with its message first and the field
+    /// name again in `param`, so reading from the later `param` occurrence
+    /// found no ladder and recorded a durable refusal for a model whose menu
+    /// the message had just named.
     static func fieldRange(in lower: String) -> Range<String.Index>? {
+        var earliest: Range<String.Index>?
         for spelling in fieldSpellings {
-            if let found = lower.range(of: spelling) { return found }
+            guard let found = lower.range(of: spelling) else { continue }
+            if earliest.map({ found.lowerBound < $0.lowerBound }) ?? true {
+                earliest = found
+            }
         }
-        return nil
+        return earliest
     }
 
     /// Phrases that introduce the LIST of accepted values, checked on the words
@@ -216,8 +234,21 @@ nonisolated public enum CloudReasoningProbe {
             "value", "allowed", "choices", "choice", "options", "option",
             "invalid", "unsupported", "unknown", "only", "accepts", "accepted",
             "expects", "expected", "parameter", "field", "please", "use", "set",
-            "to", "in", "range", "between", "level", "levels", "type"
+            "to", "in", "range", "between", "level", "levels", "type",
+            // JSON envelope keys. A raw error body is what this parser is fed,
+            // and an envelope names its shape beside the message: without these
+            // `{"code":"invalid_request", …}` offered its own housekeeping words
+            // as effort values.
+            "param", "code", "error", "message", "request", "response", "status"
         ]
+        // A provider's own message quotes a value with a single quote or a
+        // backtick; a raw JSON body quotes EVERY string the same way, including
+        // the envelope's `"type"`/`"code"`. Double quotes therefore do not count
+        // as quoting, so `invalid_request_error` is not offered as an effort
+        // level. The cost is that an UNKNOWN value the provider wrapped in
+        // double quotes is missed, which is the conservative direction: known
+        // values never needed the marker, and the probe, the override and Test
+        // & Sync's re-probe still answer for the rest.
         var tokens: [String] = []
         var quoted: Set<String> = []
         var subject: String?
@@ -226,7 +257,7 @@ nonisolated public enum CloudReasoningProbe {
         var afterSubject: [String] = []
         for (index, raw) in rawTokens.enumerated() {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let wasQuoted = trimmed.first.map { "\"'`[]()<>".contains($0) } ?? false
+            let wasQuoted = trimmed.first.map { $0 == "'" || $0 == "`" } ?? false
             let word = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`[](){}<>"))
             guard word.count >= 2, word.count <= 24,
                   word.first?.isLetter == true,
@@ -283,6 +314,38 @@ nonisolated public enum CloudReasoningProbe {
         }
         let ordered = CloudReasoningVocabulary.canonicalOrder(kept)
         return ordered.count >= 2 ? ordered : nil
+    }
+
+    /// Whether a body that names the field is talking about the VALUE it was
+    /// sent, rather than about the field itself.
+    ///
+    /// The probe sends `sentinel`, which no provider accepts, so its own
+    /// value-level answer ("Invalid value for reasoning_effort: …") proves the
+    /// field EXISTS and says nothing about the values it honours. Recording
+    /// that as "this model has no reasoning control" hid a working menu for
+    /// good, and the ack path can make the same mistake: the operator's chosen
+    /// value can itself be the thing an endpoint objects to, and a durable
+    /// model-wide refusal is not what one rejected value means.
+    ///
+    /// The token-budget spellings are here for the same reason from the other
+    /// direction: the probe's deliberately tiny reply budget can be what a
+    /// strict endpoint objects to ("max_tokens must be at least 16 when
+    /// reasoning_effort is set"), so a body naming another field the request
+    /// sent is not a statement that the effort field is unwelcome.
+    public static func refusalIsAboutTheValue(_ body: String) -> Bool {
+        let lower = body.lowercased()
+        if lower.contains(sentinel) { return true }
+        if lower.contains("invalid value") { return true }
+        // "Invalid reasoning_effort" is the same answer with the word ORDER
+        // flipped: the parameter is recognised and the value is what it
+        // objects to. Checked per spelling so a JSON-schema validator's
+        // hyphenated form counts too.
+        for spelling in fieldSpellings where lower.contains("invalid " + spelling) {
+            return true
+        }
+        return lower.contains("max_tokens")
+            || lower.contains("max completion tokens")
+            || lower.contains("max_completion_tokens")
     }
 
     /// The probe's own request body: one short user turn, one output token,
@@ -601,6 +664,21 @@ nonisolated public enum CloudReasoningPolicy {
         return .unknown
     }
 
+    /// The stored effort a send or a menu should use: the value only when the
+    /// ladder still offers it, nil otherwise.
+    ///
+    /// One rule for both readers, because a conversation written before its
+    /// provider changed vocabulary must send nothing rather than a word the
+    /// endpoint rejects -- and the menu must show Default rather than a
+    /// selection the wire would drop.
+    public static func offeredEffort(
+        _ stored: String?,
+        ladder: CloudReasoningLadder?
+    ) -> String? {
+        guard let stored, ladder?.options.contains(stored) == true else { return nil }
+        return stored
+    }
+
     /// The models a Test & Sync pass should probe, in registration order.
     ///
     /// A model is a candidate when nothing is known about it, or when its
@@ -624,7 +702,60 @@ nonisolated public enum CloudReasoningPolicy {
         }
     }
 
+    /// Applies one probe's answer to the durable stores AND the process latch,
+    /// so both callers (the composer's discovery and Test & Sync) cannot drift
+    /// about what an outcome means. Returns whether anything durable changed,
+    /// which is what decides a signal bump.
+    ///
+    /// `.accepted` is the half `.noLadder` could not express: a field the
+    /// endpoint took makes a recorded refusal STALE, so it is cleared here.
+    /// `.refused` is the only outcome that writes one.
+    @discardableResult
+    static func applyProbeOutcome(
+        _ outcome: CloudReasoningProbeOutcome,
+        model: String,
+        providerId: String,
+        endpoint: String,
+        memory: CloudReasoningMemory = .shared,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { return false }
+        switch outcome {
+        case .ladder(let options):
+            let merged = mergeObserved(
+                [model: CloudReasoningLadder(options: options, source: .probe)],
+                forProviderId: providerId,
+                defaults: defaults
+            )
+            let cleared = clearRefusal(model: model, providerId: providerId, defaults: defaults)
+            memory.allowReasoningEffort(endpoint: endpoint)
+            return merged || cleared
+        case .refused:
+            let recorded = recordRefusal(model: model, providerId: providerId, defaults: defaults)
+            memory.declineReasoningEffort(endpoint: endpoint, model: model)
+            return recorded
+        case .accepted:
+            let cleared = clearRefusal(model: model, providerId: providerId, defaults: defaults)
+            memory.allowReasoningEffort(endpoint: endpoint, model: model)
+            return cleared
+        case .noLadder, .stopProbing:
+            return false
+        }
+    }
+
     // MARK: Writes
+
+    /// Serializes every read-modify-write of the three stores.
+    ///
+    /// The send path records a refusal from its own detached task while
+    /// Settings clears or rewrites the same key on the main actor, and both are
+    /// read-modify-write sequences over ONE JSON object. `UserDefaults` is
+    /// thread-safe per call, which is exactly what made a lost update possible:
+    /// two callers could read the same map and the later write silently
+    /// dropped the other's model. Every mutation below takes this lock, and
+    /// the merge functions do their read INSIDE it.
+    private static let storeLock = NSLock()
 
     /// Replaces one provider's observed ladders. A sync passes only the models
     /// it just registered, so a retired model loses its ladder with the
@@ -633,6 +764,112 @@ nonisolated public enum CloudReasoningPolicy {
         _ ladders: [String: CloudReasoningLadder],
         forProviderId providerId: String,
         defaults: UserDefaults = .standard
+    ) {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        writeObserved(ladders, forProviderId: providerId, defaults: defaults)
+    }
+
+    /// Merges the models ONE pass learned about into the observed store,
+    /// leaving every other entry exactly as stored. The read and the write are
+    /// one locked operation, so a ladder another pass wrote while this one was
+    /// awaiting its probe cannot be lost.
+    ///
+    /// Returns whether the store changed.
+    @discardableResult
+    public static func mergeObserved(
+        _ ladders: [String: CloudReasoningLadder],
+        forProviderId providerId: String,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var observed = observedLadders(forProviderId: providerId, defaults: defaults)
+        var changed = false
+        mergeObservedLocked(ladders, into: &observed, changed: &changed)
+        guard changed else { return false }
+        writeObserved(observed, forProviderId: providerId, defaults: defaults)
+        return true
+    }
+
+    /// Applies one catalog read to the observed store: the ladders the
+    /// provider publishes are written, and a CATALOG-sourced ladder the
+    /// provider has stopped publishing for a model it still lists is
+    /// WITHDRAWN. A probe's answer and the operator's override are left alone.
+    ///
+    /// A refresh could previously only add or overwrite, so a ladder a provider
+    /// stopped publishing was served forever. Returns whether the store changed.
+    @discardableResult
+    public static func mergeCatalogObservations(
+        _ ladders: [String: CloudReasoningLadder],
+        withdrawingFor silentModels: Set<String>,
+        forProviderId providerId: String,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var observed = observedLadders(forProviderId: providerId, defaults: defaults)
+        var changed = false
+        for model in silentModels where observed[model]?.source == .catalog {
+            observed.removeValue(forKey: model)
+            changed = true
+        }
+        mergeObservedLocked(ladders, into: &observed, changed: &changed)
+        guard changed else { return false }
+        writeObserved(observed, forProviderId: providerId, defaults: defaults)
+        return true
+    }
+
+    /// A SYNC's whole-map write: the models this pass answered for are
+    /// replaced, the named RETIRED models are removed, and every other entry is
+    /// left exactly as stored.
+    ///
+    /// This is a replacement with a withdrawal list rather than a bare replace
+    /// for one reason: Test & Sync reads the store, awaits up to forty probes,
+    /// and then writes. A ladder the composer's own discovery stored during
+    /// those awaits belongs to a model this pass was not told about, so a bare
+    /// replace silently erased it. The retired set is what a replace bought
+    /// (a model that left the registered list loses its ladder), and it is
+    /// named here so it cannot also take a neighbour.
+    ///
+    /// Returns whether the store changed.
+    @discardableResult
+    public static func replaceObserved(
+        _ ladders: [String: CloudReasoningLadder],
+        withdrawing retired: Set<String>,
+        forProviderId providerId: String,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var observed = observedLadders(forProviderId: providerId, defaults: defaults)
+        var changed = false
+        for model in retired where observed.removeValue(forKey: model) != nil {
+            changed = true
+        }
+        mergeObservedLocked(ladders, into: &observed, changed: &changed)
+        guard changed else { return false }
+        writeObserved(observed, forProviderId: providerId, defaults: defaults)
+        return true
+    }
+
+    /// The shared merge body. Assumes `storeLock` is held.
+    private static func mergeObservedLocked(
+        _ ladders: [String: CloudReasoningLadder],
+        into observed: inout [String: CloudReasoningLadder],
+        changed: inout Bool
+    ) {
+        for (model, ladder) in ladders where !model.isEmpty && observed[model] != ladder {
+            observed[model] = ladder
+            changed = true
+        }
+    }
+
+    /// Encodes and stores the observed map. Assumes `storeLock` is held.
+    private static func writeObserved(
+        _ ladders: [String: CloudReasoningLadder],
+        forProviderId providerId: String,
+        defaults: UserDefaults
     ) {
         let cleaned = ladders.filter { !$0.key.isEmpty }
         let key = observedKey(for: providerId)
@@ -663,15 +900,15 @@ nonisolated public enum CloudReasoningPolicy {
         guard !model.isEmpty else { return false }
         let ordered = CloudReasoningVocabulary.canonicalOrder(options)
         let key = overrideKey(for: providerId)
-        var raw = rawObject(forKey: key, defaults: defaults)
-        if ordered.isEmpty {
-            raw.removeValue(forKey: model)
-        } else {
-            raw[model] = ordered
+        return mutateObject(forKey: key, defaults: defaults) { raw in
+            if ordered.isEmpty {
+                raw.removeValue(forKey: model)
+            } else {
+                raw[model] = ordered
+            }
+            if ordered.isEmpty { return raw[model] == nil }
+            return (raw[model] as? [String]) == ordered
         }
-        writeRawObject(raw, forKey: key, defaults: defaults)
-        if ordered.isEmpty { return raw[model] == nil }
-        return (raw[model] as? [String]) == ordered
     }
 
     /// Remembers that this endpoint refused the field for this model by name.
@@ -685,11 +922,11 @@ nonisolated public enum CloudReasoningPolicy {
         let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { return false }
         let key = refusalKey(for: providerId)
-        var raw = rawObject(forKey: key, defaults: defaults)
-        guard (raw[model] as? Bool) != true else { return false }
-        raw[model] = true
-        writeRawObject(raw, forKey: key, defaults: defaults)
-        return true
+        return mutateObject(forKey: key, defaults: defaults) { raw in
+            guard (raw[model] as? Bool) != true else { return false }
+            raw[model] = true
+            return true
+        }
     }
 
     /// Forgets one model's refusal, so a re-probe can answer again.
@@ -700,10 +937,9 @@ nonisolated public enum CloudReasoningPolicy {
         defaults: UserDefaults = .standard
     ) -> Bool {
         let key = refusalKey(for: providerId)
-        var raw = rawObject(forKey: key, defaults: defaults)
-        guard raw.removeValue(forKey: model) != nil else { return false }
-        writeRawObject(raw, forKey: key, defaults: defaults)
-        return true
+        return mutateObject(forKey: key, defaults: defaults) { raw in
+            raw.removeValue(forKey: model) != nil
+        }
     }
 
     /// Forgets every refusal for one provider.
@@ -711,6 +947,8 @@ nonisolated public enum CloudReasoningPolicy {
         forProviderId providerId: String,
         defaults: UserDefaults = .standard
     ) {
+        storeLock.lock()
+        defer { storeLock.unlock() }
         defaults.removeObject(forKey: refusalKey(for: providerId))
     }
 
@@ -721,6 +959,8 @@ nonisolated public enum CloudReasoningPolicy {
         forProviderId providerId: String,
         defaults: UserDefaults = .standard
     ) {
+        storeLock.lock()
+        defer { storeLock.unlock() }
         defaults.removeObject(forKey: observedKey(for: providerId))
         defaults.removeObject(forKey: refusalKey(for: providerId))
     }
@@ -730,7 +970,12 @@ nonisolated public enum CloudReasoningPolicy {
         forProviderId providerId: String,
         defaults: UserDefaults = .standard
     ) {
-        clearEndpointState(forProviderId: providerId, defaults: defaults)
+        // One lock for the pair, and no nested `clearEndpointState`: NSLock is
+        // not recursive, so delegating while holding it would deadlock.
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        defaults.removeObject(forKey: observedKey(for: providerId))
+        defaults.removeObject(forKey: refusalKey(for: providerId))
         defaults.removeObject(forKey: overrideKey(for: providerId))
     }
 
@@ -744,11 +989,28 @@ nonisolated public enum CloudReasoningPolicy {
     ) {
         let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { return }
+        storeLock.lock()
+        defer { storeLock.unlock() }
         for key in [observedKey(for: providerId), overrideKey(for: providerId), refusalKey(for: providerId)] {
             var raw = rawObject(forKey: key, defaults: defaults)
             guard raw.removeValue(forKey: model) != nil else { continue }
             writeRawObject(raw, forKey: key, defaults: defaults)
         }
+    }
+
+    /// Runs one read-modify-write against a raw JSON object while the store
+    /// lock is held.
+    private static func mutateObject<T>(
+        forKey key: String,
+        defaults: UserDefaults,
+        _ body: (inout [String: Any]) -> T
+    ) -> T {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var raw = rawObject(forKey: key, defaults: defaults)
+        let result = body(&raw)
+        writeRawObject(raw, forKey: key, defaults: defaults)
+        return result
     }
 
     // MARK: Raw JSON
@@ -841,6 +1103,15 @@ nonisolated final class CloudReasoningMemory: @unchecked Sendable {
     func allowReasoningEffort(endpoint: String) {
         lock.lock()
         declined = declined.filter { !$0.hasPrefix(endpoint + "|") }
+        lock.unlock()
+    }
+
+    /// Forgets ONE endpoint's refusal for ONE model. A model that was
+    /// unregistered, or whose durable record was cleared, must not be served
+    /// the old latch when it comes back inside the same process.
+    func allowReasoningEffort(endpoint: String, model: String) {
+        lock.lock()
+        declined.remove(key(endpoint: endpoint, model: model))
         lock.unlock()
     }
 

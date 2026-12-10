@@ -766,14 +766,41 @@ struct ContentView: View {
     private var cloudReasoningCacheKey: String {
         let session = activeSessionBinding.wrappedValue
         let cloud = session.flatMap { cloudModelResolution(for: $0) }
-        return [
-            session?.id.uuidString ?? "",
-            cloud?.provider.id ?? "",
-            cloud?.provider.openAIBaseURL.absoluteString ?? "",
-            cloud?.providerModelId ?? "",
+        return Self.reasoningCacheKey(
+            sessionId: session?.id,
+            providerId: cloud?.provider.id,
+            providerEndpoint: cloud?.provider.openAIBaseURL.absoluteString,
+            providerModelId: cloud?.providerModelId,
+            installedModelPath: installedModelPath,
+            reasoningRevision: reasoningSignal.revision,
+            modelListStamp: localModelManager.lastScanDate
+        )
+    }
+
+    /// The composer's cache key as a pure function of everything that can
+    /// change the resolved ladder.
+    ///
+    /// Pure so the invalidation is testable: extracting this is what lets a
+    /// case prove that bumping `CloudReasoningSignal.revision` (the write path
+    /// every store mutation is paired with) changes the key, which deleting the
+    /// revision term would otherwise silently stop doing.
+    nonisolated static func reasoningCacheKey(
+        sessionId: UUID?,
+        providerId: String?,
+        providerEndpoint: String?,
+        providerModelId: String?,
+        installedModelPath: String?,
+        reasoningRevision: UInt64,
+        modelListStamp: Date?
+    ) -> String {
+        [
+            sessionId?.uuidString ?? "",
+            providerId ?? "",
+            providerEndpoint ?? "",
+            providerModelId ?? "",
             installedModelPath ?? "",
-            String(reasoningSignal.revision),
-            localModelManager.lastScanDate.map { String($0.timeIntervalSince1970) } ?? ""
+            String(reasoningRevision),
+            modelListStamp.map { String($0.timeIntervalSince1970) } ?? ""
         ].joined(separator: "|")
     }
 
@@ -1552,22 +1579,34 @@ struct ContentView: View {
         // re-selecting the model is the only other path here.
         guard CloudSecretStore.shared.hasCurrentCredential(providerId: provider.id),
               let client = CloudChatClient.makeStored(provider: provider) else { return }
-        let key = "\(provider.id)|\(providerModelId)"
+        // Keyed by ENDPOINT as well as provider and model: re-pointing a
+        // provider clears its durable stores (and the window can clear them by
+        // hand), so a key that survived that change would suppress the
+        // rediscovery the cleared store was asking for.
+        let key = "\(provider.chatCompletionsURL.absoluteString)|\(provider.id)|\(providerModelId)"
         guard reasoningProbedModelKeys.insert(key).inserted else { return }
         Task { @MainActor in
             // Merged into the existing store rather than replacing it: this
             // pass knows what the catalog published, not what a probe or an
-            // earlier sync already learned about other models.
+            // earlier sync already learned about other models. The merge itself
+            // reads the store under the policy's lock, so a refusal the send
+            // path records while this task awaits cannot be dropped by the
+            // write.
             if case .success(let catalog) = await client.fetchModelCatalog() {
-                var observed = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
-                var changed = false
-                for (model, ladder) in CloudReasoningCatalog.ladders(from: catalog)
-                where observed[model] != ladder {
-                    observed[model] = ladder
-                    changed = true
-                }
-                if changed {
-                    CloudReasoningPolicy.setObserved(observed, forProviderId: provider.id)
+                let published = CloudReasoningCatalog.ladders(from: catalog)
+                // A model the provider STILL LISTS but no longer publishes a
+                // ladder for has had its published answer withdrawn: a refresh
+                // that could only add or overwrite served that stale menu
+                // forever. Only a CATALOG-sourced entry is withdrawn; a probe's
+                // answer and the operator's override are not the catalog's to
+                // retract.
+                let listed = Set(catalog.map(\.id))
+                let silent = listed.subtracting(published.keys)
+                if CloudReasoningPolicy.mergeCatalogObservations(
+                    published,
+                    withdrawingFor: silent,
+                    forProviderId: provider.id
+                ) {
                     reasoningSignal.bump()
                 }
             }
@@ -1582,33 +1621,23 @@ struct ContentView: View {
             guard Self.reasoningDiscoveryMayProbe(
                 CloudReasoningPolicy.resolveChoices(modelId: providerModelId, provider: provider)
             ) else { return }
-            switch await client.probeReasoningLadder(model: providerModelId) {
-            case .ladder(let options):
-                var observed = CloudReasoningPolicy.observedLadders(forProviderId: provider.id)
-                observed[providerModelId] = CloudReasoningLadder(options: options, source: .probe)
-                CloudReasoningPolicy.setObserved(observed, forProviderId: provider.id)
-                CloudReasoningPolicy.clearRefusal(model: providerModelId, providerId: provider.id)
-                CloudReasoningMemory.shared.allowReasoningEffort(
-                    endpoint: provider.chatCompletionsURL.absoluteString
-                )
-                reasoningSignal.bump()
-            case .refused:
-                // The endpoint said the field is unwelcome for this model
-                // without naming values. That is a durable answer, so it is
-                // recorded: a later pass does not spend the same request again
-                // and the composer says "no reasoning control" rather than
-                // "not discovered".
-                CloudReasoningPolicy.recordRefusal(
+            let outcome = await client.probeReasoningLadder(model: providerModelId)
+            switch outcome {
+            case .ladder, .refused, .accepted:
+                // One shared application of the outcome: Test & Sync runs the
+                // same code, so the two paths cannot disagree about what an
+                // answer means (a ladder is merged and clears a refusal, a
+                // refusal is recorded, an acceptance clears one).
+                if CloudReasoningPolicy.applyProbeOutcome(
+                    outcome,
                     model: providerModelId,
-                    providerId: provider.id
-                )
-                CloudReasoningMemory.shared.declineReasoningEffort(
-                    endpoint: provider.chatCompletionsURL.absoluteString,
-                    model: providerModelId
-                )
-                reasoningSignal.bump()
+                    providerId: provider.id,
+                    endpoint: provider.chatCompletionsURL.absoluteString
+                ) {
+                    reasoningSignal.bump()
+                }
             case .noLadder:
-                // Asked and answered (or answered with nothing): re-asking on
+                // Asked and answered, with nothing to learn: re-asking on
                 // every activation would spend the same request again.
                 break
             case .stopProbing:
@@ -6061,12 +6090,10 @@ struct ContentView: View {
             modelId: providerModelId,
             provider: provider
         )
-        let selectedReasoning = sessions
-            .first(where: { $0.id == sessionId })?
-            .cloudReasoningEffort
-            .flatMap { effort in
-                reasoningLadder?.options.contains(effort) == true ? effort : nil
-            }
+        let selectedReasoning = CloudReasoningPolicy.offeredEffort(
+            sessions.first(where: { $0.id == sessionId })?.cloudReasoningEffort,
+            ladder: reasoningLadder
+        )
         // An operator override is a claim about the MODEL, so the send path
         // must actually test it instead of letting a latch learned from one
         // earlier refusal drop it while the menu still shows it.
