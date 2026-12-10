@@ -535,6 +535,15 @@ struct ContentView: View {
     /// lengths still scanned the growing response, both of which scale with total
     /// history per token.
     @State private var sessionPersistRevision: UInt64 = 0
+    /// Bumped when a reasoning store changes -- a background discovery pass, a
+    /// Settings override, or a refusal recorded by the send path -- so the
+    /// composer re-resolves the ladder without a model scan. Shared with
+    /// Settings because that pane writes the same stores, and read through the
+    /// ladder cache's key so a streaming frame does not re-decode them.
+    @ObservedObject private var reasoningSignal = CloudReasoningSignal.shared
+    /// Models this process has already probed, so selecting one repeatedly
+    /// does not re-ask the provider.
+    @State private var reasoningProbedModelKeys: Set<String> = []
     private var sessions: [ChatSession] {
         get { sessionStorage.sessions }
         nonmutating set {
@@ -652,10 +661,23 @@ struct ContentView: View {
     }
 
     var activeModelSupportsThinking: Bool {
-        // A cloud model's reasoning is the provider's own default: local name
-        // heuristics say nothing about it, and the toggle is hidden on that
-        // path. Streamed `reasoning_content` still renders when it arrives.
-        if isCloudModelActive { return false }
+        // A cloud CONVERSATION's reasoning is the provider's own effort ladder,
+        // not a local on/off template, so the local name heuristics answer
+        // nothing for it. Asked of the conversation rather than of the
+        // installed backend: with a cloud model installed and this chat pinned
+        // to local weights, the installed backend's kind says nothing about
+        // what this turn will run, and answering "no thinking" for it hid the
+        // local Thinking menu while the cloud Reasoning menu offered a ladder
+        // that the turn was never going to send. Streamed `reasoning_content`
+        // still renders when it arrives.
+        let activeSession = activeSessionBinding.wrappedValue
+        if CloudModelAddress.conversationUsesCloudBackend(
+            modelId: activeSession?.selectedModelId,
+            modelPath: activeSession?.selectedModelPath,
+            installedIsCloud: isCloudModelActive
+        ) {
+            return false
+        }
         // 1. Check loaded model config / summary / detected architecture
         if ModelConfig.supportsThinking(
             config: modelConfig,
@@ -696,6 +718,111 @@ struct ContentView: View {
         }
         let session = activeSessionBinding.wrappedValue
         return supportsThinkingLevels(modelPath: session?.selectedModelPath, modelId: session?.selectedModelId)
+    }
+
+    /// What the active conversation's CLOUD model knows about reasoning, or
+    /// `.unknown` when nothing is known (the composer then keeps today's
+    /// behaviour).
+    ///
+    /// Resolved from the conversation's model, not the global selection: an
+    /// async send may resume after the user switched chats, the same hazard
+    /// `supportsVision(for:)` documents.
+    var activeCloudReasoningChoices: CloudReasoningChoices {
+        let key = cloudReasoningCacheKey
+        if let cache = cloudReasoningCache, cache.key == key {
+            return cache.choices
+        }
+        // A miss is the frame a selection or a store changed. Answer it from the
+        // store, because this is the value the composer must draw NOW, and let
+        // `refreshCloudReasoningCache` store it from the change handler below:
+        // writing `@State` during a render is not allowed. Every frame after it
+        // is then a dictionary-free lookup.
+        guard let session = activeSessionBinding.wrappedValue else { return .unknown }
+        return cloudReasoningResolution(for: session)
+    }
+
+    /// One resolved answer, kept beside the key it was resolved for.
+    private struct CloudReasoningCache {
+        var key: String
+        var choices: CloudReasoningChoices
+    }
+    /// The answer `activeCloudReasoningChoices` is served from.
+    ///
+    /// It exists because `body` re-evaluates on every streamed frame: the
+    /// composer's speed, token count and off-disk indicators all move per
+    /// token. Resolving reads three per-provider JSON stores whose cost grows
+    /// with the catalog -- a gateway can carry hundreds of models -- and this
+    /// view asks for the answer once per frame. The key carries everything that
+    /// can change it, so a stale entry is impossible rather than unlikely.
+    @State private var cloudReasoningCache: CloudReasoningCache?
+
+    /// Everything that can change the resolved ladder, as one comparable
+    /// string: which conversation and cloud model resolve, that model's
+    /// endpoint (a re-pointed provider answers differently, and the fallback
+    /// table is keyed by host), the installed backend a session with no explicit
+    /// model inherits, the reasoning store's revision, and the model list's own
+    /// stamp -- the registry's removal paths drop a model's ladder and signal
+    /// through a rescan rather than the reasoning signal.
+    private var cloudReasoningCacheKey: String {
+        let session = activeSessionBinding.wrappedValue
+        let cloud = session.flatMap { cloudModelResolution(for: $0) }
+        return Self.reasoningCacheKey(
+            sessionId: session?.id,
+            providerId: cloud?.provider.id,
+            providerEndpoint: cloud?.provider.openAIBaseURL.absoluteString,
+            providerModelId: cloud?.providerModelId,
+            installedModelPath: installedModelPath,
+            reasoningRevision: reasoningSignal.revision,
+            modelListStamp: localModelManager.lastScanDate
+        )
+    }
+
+    /// The composer's cache key as a pure function of everything that can
+    /// change the resolved ladder.
+    ///
+    /// Pure so the invalidation is testable: extracting this is what lets a
+    /// case prove that bumping `CloudReasoningSignal.revision` (the write path
+    /// every store mutation is paired with) changes the key, which deleting the
+    /// revision term would otherwise silently stop doing.
+    nonisolated static func reasoningCacheKey(
+        sessionId: UUID?,
+        providerId: String?,
+        providerEndpoint: String?,
+        providerModelId: String?,
+        installedModelPath: String?,
+        reasoningRevision: UInt64,
+        modelListStamp: Date?
+    ) -> String {
+        [
+            sessionId?.uuidString ?? "",
+            providerId ?? "",
+            providerEndpoint ?? "",
+            providerModelId ?? "",
+            installedModelPath ?? "",
+            String(reasoningRevision),
+            modelListStamp.map { String($0.timeIntervalSince1970) } ?? ""
+        ].joined(separator: "|")
+    }
+
+    private func cloudReasoningResolution(for session: ChatSession) -> CloudReasoningChoices {
+        guard let cloud = cloudModelResolution(for: session) else { return .unknown }
+        return CloudReasoningPolicy.resolveChoices(modelId: cloud.providerModelId, provider: cloud.provider)
+    }
+
+    /// Stores the ladder for the current key. Called from change handlers and
+    /// `onAppear` only, never from `body`: writing `@State` during a render is a
+    /// SwiftUI error, and this value is exactly what the render needs.
+    private func refreshCloudReasoningCache() {
+        let key = cloudReasoningCacheKey
+        guard cloudReasoningCache?.key != key else { return }
+        guard let session = activeSessionBinding.wrappedValue else {
+            cloudReasoningCache = nil
+            return
+        }
+        cloudReasoningCache = CloudReasoningCache(
+            key: key,
+            choices: cloudReasoningResolution(for: session)
+        )
     }
 
     /// Whether the active model can be sent images. Cloud providers opt in per
@@ -968,6 +1095,40 @@ struct ContentView: View {
         }
     }
 
+    /// Records the model a conversation is about to run on.
+    ///
+    /// A DIFFERENT model drops the conversation's cloud effort. A provider
+    /// word is a choice against ONE model's ladder, so a word the new ladder
+    /// happens to contain (both offer `high`) was still not chosen for it;
+    /// `offeredEffort` only drops words the new ladder does NOT offer, which
+    /// is the other half of the same rule. The composer menu and the send path
+    /// both read the field, so clearing it here is what keeps "stored per
+    /// conversation" from meaning "stored per conversation, whatever model it
+    /// is now pointed at".
+    private func assignSelectedModel(_ model: DiscoveredModel, toSession sessionId: UUID?) {
+        guard let sessionId,
+              let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        sessions[idx].cloudReasoningEffort = Self.cloudReasoningEffortAfterModelChange(
+            sessions[idx].cloudReasoningEffort,
+            from: sessions[idx].selectedModelId,
+            to: model.id
+        )
+        sessions[idx].selectedModelId = model.id
+        sessions[idx].selectedModelName = model.displayName
+        sessions[idx].selectedModelPath = model.snapshotPath
+    }
+
+    /// The stored cloud effort after the conversation's model changes: kept
+    /// only when the model did not, and nil otherwise. Pure so the rule is
+    /// pinned without a view or a load.
+    nonisolated static func cloudReasoningEffortAfterModelChange(
+        _ current: String?,
+        from previousModelId: String?,
+        to newModelId: String
+    ) -> String? {
+        previousModelId == newModelId ? current : nil
+    }
+
     /// The non-suspending half of a model switch. Runs only once no cancelled
     /// generation is still using the shared engine and buffers, and returns the
     /// load task so a caller can wait for that specific model to be ready.
@@ -993,22 +1154,22 @@ struct ContentView: View {
         let previousProfileKey = previousPath.flatMap {
             localModelManager.getModel(byId: $0)?.id ?? $0
         }
-        let previousSessionModel: (id: String?, name: String?, path: String?)? = {
+        let previousSessionModel: (id: String?, name: String?, path: String?, cloudReasoningEffort: String?)? = {
             guard let sid = targetSessionId,
                   let idx = sessions.firstIndex(where: { $0.id == sid }) else { return nil }
             let session = sessions[idx]
-            return (session.selectedModelId, session.selectedModelName, session.selectedModelPath)
+            return (
+                session.selectedModelId,
+                session.selectedModelName,
+                session.selectedModelPath,
+                session.cloudReasoningEffort
+            )
         }()
 
         PrefixCacheManager.shared.invalidate()
         activeLoadedModelPath = model.snapshotPath
         localModelManager.setLastUsedModel(id: model.id)
-        if let sid = targetSessionId,
-           let idx = sessions.firstIndex(where: { $0.id == sid }) {
-            sessions[idx].selectedModelId = model.id
-            sessions[idx].selectedModelName = model.displayName
-            sessions[idx].selectedModelPath = model.snapshotPath
-        }
+        assignSelectedModel(model, toSession: targetSessionId)
         let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: model.id)
         applyProfile(preferredProfile, for: model.id)
         let loadTask = loadAndBridgeToMetal(filePath: model.snapshotPath) { [previousPath, previousLastUsedId, previousProfile, previousProfileKey, previousSessionModel, targetSessionId] in
@@ -1027,6 +1188,7 @@ struct ContentView: View {
                 self.sessions[idx].selectedModelId = previousSessionModel.id
                 self.sessions[idx].selectedModelName = previousSessionModel.name
                 self.sessions[idx].selectedModelPath = previousSessionModel.path
+                self.sessions[idx].cloudReasoningEffort = previousSessionModel.cloudReasoningEffort
             }
         }
         return loadTask
@@ -1202,12 +1364,7 @@ struct ContentView: View {
         installedModelPath = AppleFoundationModelService.modelPath
         activeLoadedModelPath = AppleFoundationModelService.modelPath
         localModelManager.setLastUsedModel(id: model.id)
-        if let sid = targetSessionId,
-           let idx = sessions.firstIndex(where: { $0.id == sid }) {
-            sessions[idx].selectedModelId = model.id
-            sessions[idx].selectedModelName = model.displayName
-            sessions[idx].selectedModelPath = model.snapshotPath
-        }
+        assignSelectedModel(model, toSession: targetSessionId)
         let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: model.id)
         applyProfile(preferredProfile, for: model.id)
         let availability = AppleFoundationModelService.checkAvailability()
@@ -1306,6 +1463,44 @@ struct ContentView: View {
         )
     }
 
+    /// The backend a NEW conversation starts on: the one the app is actually
+    /// using, whichever kind it is.
+    ///
+    /// A new chat is a fresh conversation on the SAME backend, never a request
+    /// to change models. It used to be seeded from `getDefaultOrFirstModel()`
+    /// -- the operator's configured default model, which OUTRANKS the
+    /// last-used one -- and then switched to whatever that returned, so opening
+    /// a conversation while a cloud model was installed silently moved the app
+    /// back to the default LOCAL checkpoint: the new chat ran on local weights,
+    /// its composer had no cloud model and no Reasoning menu, and the local
+    /// Thinking menu answered for a backend the operator had not chosen. That is
+    /// the "reasoning control disappeared after opening a new conversation"
+    /// report, and the answer is that a preference about a FRESH launch must not
+    /// interrupt a running session.
+    ///
+    /// Pure and taking its inputs as arguments, so the rule is pinned without a
+    /// window: `installedPath` is the backend actually installed (the `cloud://`
+    /// sentinel included), and `fallback` is what a launch with nothing
+    /// installed would load.
+    static func newConversationModel(
+        installedPath: String?,
+        activeName: String?,
+        discoveredModels: [DiscoveredModel],
+        fallback: DiscoveredModel?
+    ) -> (id: String?, name: String?, path: String?) {
+        if let path = installedPath, !path.isEmpty {
+            if let model = discoveredModels.first(where: { $0.snapshotPath == path }) {
+                return (model.id, model.displayName, model.snapshotPath)
+            }
+            // An installed backend with no registry row (a cloud sentinel whose
+            // registration was removed, a hand-edited path): keep its ADDRESS so
+            // the conversation still names the backend it runs on, and the name
+            // the window is already showing for it.
+            return (nil, activeName, path)
+        }
+        return (fallback?.id, fallback?.displayName, fallback?.snapshotPath)
+    }
+
     /// Installs a cloud provider model as the active backend. Nothing loads
     /// from disk, so any resident weights engine is released exactly like the
     /// system-model activation releases it: the working-set budget must not
@@ -1343,12 +1538,7 @@ struct ContentView: View {
         installedModelPath = model.snapshotPath
         activeLoadedModelPath = model.snapshotPath
         localModelManager.setLastUsedModel(id: model.id)
-        if let sid = targetSessionId,
-           let idx = sessions.firstIndex(where: { $0.id == sid }) {
-            sessions[idx].selectedModelId = model.id
-            sessions[idx].selectedModelName = model.displayName
-            sessions[idx].selectedModelPath = model.snapshotPath
-        }
+        assignSelectedModel(model, toSession: targetSessionId)
         let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: model.id)
         applyProfile(preferredProfile, for: model.id)
         if CloudSecretStore.shared.hasCurrentCredential(providerId: resolved.provider.id) {
@@ -1367,6 +1557,167 @@ struct ContentView: View {
         // not have one. The cloud sentinel is installed by now, so conversations
         // without an explicit model resolve to it.
         retirePlanModeUnsupportedByActiveBackend()
+        startReasoningDiscovery(
+            provider: resolved.provider,
+            providerModelId: resolved.providerModelId
+        )
+    }
+
+    /// Asks the provider, once per model per process, which reasoning levels it
+    /// accepts, so the composer's menu can appear without a Settings trip.
+    ///
+    /// Two sources, cheapest and most authoritative first. The provider's own
+    /// `/models` catalog is a GET -- unbilled -- and it answers for every model
+    /// at once, which is the only way a gateway that PUBLISHES its ladder
+    /// (Synthetic, OpenCode Zen) can be read: a probe learns solely from a
+    /// refusal, so a provider that accepts the sentinel value teaches it
+    /// nothing. The probe is the fallback for a catalog that is silent about
+    /// this model. A failure of either just leaves the menu on Default. It runs
+    /// detached from the activation because a send awaits that task and must
+    /// not wait for discovery.
+    ///
+    /// The FALLBACK TABLE does not short-circuit either: a shipped assumption is
+    /// not a discovery, so a table row is refreshed from the catalog and
+    /// confirmed by the probe exactly like an unknown model. A CATALOG ladder is
+    /// re-read for the same reason the table is: it is the provider's claim
+    /// about today, not a fact about this build, and a provider that renames or
+    /// widens its levels must show up without a Settings trip. A recorded
+    /// refusal and an operator override are answers and are left alone.
+    ///
+    /// "Once per process" applies to a pass that got an ANSWER. One that was
+    /// turned away (no credential yet, credentials, quota, transport) learns
+    /// nothing and gives its claim back, so adding the missing key and
+    /// re-selecting the model asks again instead of serving Default until
+    /// relaunch.
+    private func startReasoningDiscovery(provider: CloudProvider, providerModelId: String) {
+        guard Self.reasoningDiscoveryMayRefresh(
+            CloudReasoningPolicy.resolveChoices(modelId: providerModelId, provider: provider)
+        ) else { return }
+        // Attributes-only, so it cannot prompt; reading the key itself is left
+        // to the send path unless one is already accessible.
+        //
+        // Checked BEFORE the dedup key below, because that key is what stops
+        // this process asking again: latching it for a model that was never
+        // asked (no key stored yet, or a key still in the older keychain) kept
+        // the menu on Default for the rest of the session, even after the key
+        // was added in Settings -- `saveKey` does not start discovery, and
+        // re-selecting the model is the only other path here.
+        guard CloudSecretStore.shared.hasCurrentCredential(providerId: provider.id),
+              let client = CloudChatClient.makeStored(provider: provider) else { return }
+        // Keyed by ENDPOINT as well as provider and model: re-pointing a
+        // provider clears its durable stores (and the window can clear them by
+        // hand), so a key that survived that change would suppress the
+        // rediscovery the cleared store was asking for.
+        let key = "\(provider.chatCompletionsURL.absoluteString)|\(provider.id)|\(providerModelId)"
+        guard reasoningProbedModelKeys.insert(key).inserted else { return }
+        Task { @MainActor in
+            // Merged into the existing store rather than replacing it: this
+            // pass knows what the catalog published, not what a probe or an
+            // earlier sync already learned about other models. The merge itself
+            // reads the store under the policy's lock, so a refusal the send
+            // path records while this task awaits cannot be dropped by the
+            // write.
+            if case .success(let catalog) = await client.fetchModelCatalog() {
+                let published = CloudReasoningCatalog.ladders(from: catalog)
+                // A model the provider STILL LISTS but no longer publishes a
+                // ladder for has had its published answer withdrawn: a refresh
+                // that could only add or overwrite served that stale menu
+                // forever. Only a CATALOG-sourced entry is withdrawn; a probe's
+                // answer and the operator's override are not the catalog's to
+                // retract.
+                let listed = Set(catalog.map(\.id))
+                let silent = listed.subtracting(published.keys)
+                if CloudReasoningPolicy.mergeCatalogObservations(
+                    published,
+                    withdrawingFor: silent,
+                    forProviderId: provider.id
+                ) {
+                    reasoningSignal.bump()
+                }
+            }
+            // Re-resolved, not read from the loop above: a refusal for this
+            // model outranks a catalog ladder, and only a ladder the endpoint
+            // itself named should clear that refusal. The rule is the PROBE's,
+            // not the catalog read's: a model the catalog just answered for has
+            // nothing left to learn from a refusal, and probing it anyway cost
+            // one deliberately-refused request per model per process and then
+            // REPLACED the provider's published ladder (or a working menu, when
+            // the probe was refused) with a poorer answer.
+            guard Self.reasoningDiscoveryMayProbe(
+                CloudReasoningPolicy.resolveChoices(modelId: providerModelId, provider: provider)
+            ) else { return }
+            let outcome = await client.probeReasoningLadder(model: providerModelId)
+            switch outcome {
+            case .ladder, .refused, .accepted:
+                // One shared application of the outcome: Test & Sync runs the
+                // same code, so the two paths cannot disagree about what an
+                // answer means (a ladder is merged and clears a refusal, a
+                // refusal is recorded, an acceptance clears one).
+                if CloudReasoningPolicy.applyProbeOutcome(
+                    outcome,
+                    model: providerModelId,
+                    providerId: provider.id,
+                    endpoint: provider.chatCompletionsURL.absoluteString
+                ) {
+                    reasoningSignal.bump()
+                }
+            case .noLadder:
+                // Asked and answered, with nothing to learn: re-asking on
+                // every activation would spend the same request again.
+                break
+            case .stopProbing:
+                // Credentials, quota or transport: the pass learned nothing, so
+                // releasing the latch lets a later activation try instead of
+                // serving Default for the rest of the session.
+                reasoningProbedModelKeys.remove(key)
+            }
+        }
+    }
+
+    /// Whether the discovery pass's catalog GET has anything left to re-read.
+    ///
+    /// Only the GET: `reasoningDiscoveryMayProbe` below decides the probe, and
+    /// it is narrower, because the GET is unbilled and the probe is not.
+    ///
+    /// `.unknown` does, and so does a ladder the provider's catalog supplied or
+    /// a FALLBACK-TABLE one: the table is an assumption this build ships and the
+    /// catalog is the provider's claim about TODAY, while `/models` is an
+    /// unbilled GET that answers both, so gating on "resolve is nil" meant a
+    /// gateway that publishes its ladder was never re-read for those models --
+    /// the assumption was only ever confirmed by a manual Test & Sync, and a
+    /// catalog ladder recorded by an older build (or before the provider widened
+    /// its levels) was served for as long as the store lived. An operator
+    /// override is a model fact, a PROBE ladder is the endpoint's own answer,
+    /// and a refusal is an answer too, so those are final.
+    nonisolated static func reasoningDiscoveryMayRefresh(_ choices: CloudReasoningChoices) -> Bool {
+        switch choices {
+        case .unknown: return true
+        case .ladder(let ladder): return ladder.source == .table || ladder.source == .catalog
+        case .noControl: return false
+        }
+    }
+
+    /// Whether a PROBE is worth spending once the catalog has answered.
+    ///
+    /// Deliberately narrower than `reasoningDiscoveryMayRefresh`: that one
+    /// decides whether the unbilled `/models` GET is worth re-running, and a
+    /// catalog ladder is exactly what it must re-read. The probe is a different
+    /// question and a paid-for answer in the wrong hands, so it is spent only
+    /// while nothing but an ASSUMPTION is known -- `.unknown`, or a ladder this
+    /// build ships in its fallback table. A catalog or probed ladder is the
+    /// provider's own answer, and a recorded refusal is one too; overwriting
+    /// either with a refusal learned from one sentinel request both discarded
+    /// the provider's published levels and, in the refusal case, hid a menu
+    /// that worked.
+    ///
+    /// `CloudReasoningPolicy.probeCandidates` is the same rule for Test & Sync,
+    /// which has never re-probed a model an earlier pass answered for.
+    nonisolated static func reasoningDiscoveryMayProbe(_ choices: CloudReasoningChoices) -> Bool {
+        switch choices {
+        case .unknown: return true
+        case .ladder(let ladder): return ladder.source == .table
+        case .noControl: return false
+        }
     }
 
     /// Serializes cloud activation against in-flight weights loads and
@@ -1729,6 +2080,63 @@ struct ContentView: View {
         sessions[idx].messages.append(ChatMessage(role: .system, content: text))
     }
 
+    /// Applies the composer's Thinking choice to the conversation and to the
+    /// app-wide defaults.
+    private func setThinking(enabled: Bool, effort: ThinkingEffort?) {
+        let resolvedEffort: ThinkingEffort? = enabled ? effort : nil
+        defaultThinkingEnabled = enabled
+        if let effort {
+            defaultThinkingEffort = effort.rawValue
+        }
+        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
+        let targetIndex: Int? = targetSessionId.flatMap { id -> Int? in
+            sessions.firstIndex(where: { $0.id == id })
+        }
+        if let sid = targetSessionId, let idx = targetIndex {
+            let changed = sessions[idx].isThinkingEnabled != enabled
+                || sessions[idx].thinkingEffort != resolvedEffort
+            sessions[idx].isThinkingEnabled = enabled
+            sessions[idx].thinkingEffort = resolvedEffort
+            if changed {
+                // The system line and the assistant prefix both change from
+                // the next turn; drop the pin so the engine never splices into
+                // a stale prefix.
+                PrefixCacheManager.shared.invalidate(sessionId: sid)
+            }
+        }
+    }
+
+    /// Applies the composer's Agent Tools choice, resolving Plan Mode first.
+    ///
+    /// Plan mode is an agent mode, not a prompt preference: with tools off it
+    /// has no directive, no read tools and no handoff, so the pill would claim
+    /// a mode the turn never runs. Turning the tools off therefore leaves the
+    /// mode with them, and a live turn refuses the change for the same reason
+    /// it refuses a mode flip.
+    private func setAgentTools(_ enabled: Bool) {
+        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
+        var isPlanMode = false
+        if let targetSessionId {
+            let targetIndex: Int? = sessions.firstIndex { $0.id == targetSessionId }
+            if let targetIndex {
+                let mode: AgentMode = sessions[targetIndex].agentMode ?? .code
+                isPlanMode = mode == .plan
+            }
+        }
+        if !enabled, let sid = targetSessionId, isPlanMode {
+            guard !isModeChangeLocked, applyPlanMode(false, sessionId: sid) else {
+                showStatus("⏳ Plan Mode is running — finish the turn before turning agent tools off.", kind: .warning)
+                return
+            }
+            showStatus("⌨️ Tools off — Plan Mode needs the agent's tools, so this conversation is back in Code Mode.", kind: .warning)
+        }
+        defaultAgentToolsEnabled = enabled
+        if let sid = selectedSessionId ?? sessions.first?.id,
+           let idx = sessions.firstIndex(where: { $0.id == sid }) {
+            sessions[idx].isAgentToolsEnabled = enabled
+        }
+    }
+
     var body: some View {
         let levelCapable = activeModelSupportsThinkingLevels
         return ZStack {
@@ -1747,22 +2155,25 @@ struct ContentView: View {
                     currentRssGB: currentRssGB,
                     isGenerating: isGeneratingText,
                     onNewChat: {
-                        let defModel = localModelManager.getDefaultOrFirstModel()
-                        let defaultId: String? = defModel?.id
-                        let defaultName: String? = defModel?.displayName
-                        let defaultPath: String? = defModel?.snapshotPath
+                        // The backend this window is on, inherited rather than
+                        // re-chosen: see `newConversationModel`. Nothing is
+                        // switched here, so opening a conversation cannot move
+                        // the app off the model it was already using.
+                        let selection = Self.newConversationModel(
+                            installedPath: installedModelPath,
+                            activeName: activeModelDisplayName,
+                            discoveredModels: localModelManager.discoveredModels,
+                            fallback: localModelManager.getDefaultOrFirstModel()
+                        )
                         let newSession = ChatSession(
                             title: "New Chat",
-                            selectedModelId: defaultId,
-                            selectedModelName: defaultName,
-                            selectedModelPath: defaultPath
+                            selectedModelId: selection.id,
+                            selectedModelName: selection.name,
+                            selectedModelPath: selection.path
                         )
                         sessions.insert(newSession, at: 0)
                         selectedSessionId = newSession.id
                         applyChatRetention()
-                        if let model = defModel, activeLoadedModelPath != model.snapshotPath {
-                            switchModel(to: model)
-                        }
                     },
                     onDeleteSession: { id in
                         PrefixCacheManager.shared.invalidate(sessionId: id)
@@ -1809,12 +2220,19 @@ struct ContentView: View {
                         // too, as the README promises.
                         ImageAttachmentStore.shared.delete(sessionIds: [id])
                         if sessions.isEmpty {
-                            let defModel = localModelManager.getDefaultOrFirstModel()
+                            // Same rule as New Chat: replace the conversation on
+                            // the backend the window is already using.
+                            let selection = Self.newConversationModel(
+                                installedPath: installedModelPath,
+                                activeName: activeModelDisplayName,
+                                discoveredModels: localModelManager.discoveredModels,
+                                fallback: localModelManager.getDefaultOrFirstModel()
+                            )
                             let newSession = ChatSession(
                                 title: "New Chat",
-                                selectedModelId: defModel?.id,
-                                selectedModelName: defModel?.displayName,
-                                selectedModelPath: defModel?.snapshotPath
+                                selectedModelId: selection.id,
+                                selectedModelName: selection.name,
+                                selectedModelPath: selection.path
                             )
                             sessions.append(newSession)
                             selectedSessionId = newSession.id
@@ -1825,7 +2243,7 @@ struct ContentView: View {
                 )
                 .navigationSplitViewColumnWidth(min: max(180, 220 * zoomManager.zoomScale), ideal: max(210, 260 * zoomManager.zoomScale), max: max(260, 320 * zoomManager.zoomScale))
             } detail: {
-                ChatDetailView(
+                let chatDetail: ChatDetailView = ChatDetailView(
                     session: activeSessionBinding,
                     promptText: $chatPromptText,
                     isGenerating: isGeneratingText && (generatingSessionId == (selectedSessionId ?? sessions.first?.id)),
@@ -1849,6 +2267,7 @@ struct ContentView: View {
                     isThinkingEnabled: isThinkingEnabledForActiveSession,
                     thinkingEffort: levelCapable ? thinkingEffortForActiveSession : nil,
                     supportsThinkingLevels: levelCapable,
+                    cloudReasoningChoices: activeCloudReasoningChoices,
                     supportsVision: activeModelSupportsVision,
                     windowNotice: visibleStatusNotice,
                     isHistoryUnavailable: !sessionStore.isPersistenceAvailable,
@@ -1892,58 +2311,8 @@ struct ContentView: View {
                     onOpenSettings: {
                         openSettingsWindow()
                     },
-                    onSetThinking: { enabled, effort in
-                        let resolvedEffort: ThinkingEffort? = enabled ? effort : nil
-                        defaultThinkingEnabled = enabled
-                        if let effort {
-                            defaultThinkingEffort = effort.rawValue
-                        }
-                        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
-                        let targetIndex: Int? = targetSessionId.flatMap { id -> Int? in
-                            sessions.firstIndex(where: { $0.id == id })
-                        }
-                        if let sid = targetSessionId, let idx = targetIndex {
-                            let changed = sessions[idx].isThinkingEnabled != enabled
-                                || sessions[idx].thinkingEffort != resolvedEffort
-                            sessions[idx].isThinkingEnabled = enabled
-                            sessions[idx].thinkingEffort = resolvedEffort
-                            if changed {
-                                // The system line and the assistant prefix both
-                                // change from the next turn; drop the pin so the
-                                // engine never splices into a stale prefix.
-                                PrefixCacheManager.shared.invalidate(sessionId: sid)
-                            }
-                        }
-                    },
-                    onToggleAgentTools: { enabled in
-                        // Plan mode is an agent mode, not a prompt preference:
-                        // with tools off it has no directive, no read tools and
-                        // no handoff, so the pill would claim a mode the turn
-                        // never runs. Turning the tools off therefore leaves the
-                        // mode with them, and a live turn refuses the change for
-                        // the same reason it refuses a mode flip.
-                        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
-                        var isPlanMode = false
-                        if let targetSessionId {
-                            let targetIndex: Int? = sessions.firstIndex { $0.id == targetSessionId }
-                            if let targetIndex {
-                                let mode: AgentMode = sessions[targetIndex].agentMode ?? .code
-                                isPlanMode = mode == .plan
-                            }
-                        }
-                        if !enabled, let sid = targetSessionId, isPlanMode {
-                            guard !isModeChangeLocked, applyPlanMode(false, sessionId: sid) else {
-                                showStatus("⏳ Plan Mode is running — finish the turn before turning agent tools off.", kind: .warning)
-                                return
-                            }
-                            showStatus("⌨️ Tools off — Plan Mode needs the agent's tools, so this conversation is back in Code Mode.", kind: .warning)
-                        }
-                        defaultAgentToolsEnabled = enabled
-                        if let sid = selectedSessionId ?? sessions.first?.id,
-                           let idx = sessions.firstIndex(where: { $0.id == sid }) {
-                            sessions[idx].isAgentToolsEnabled = enabled
-                        }
-                    },
+                    onSetThinking: setThinking,
+                    onToggleAgentTools: setAgentTools,
                     onSetPlanMode: { enabled in
                         if let sid = selectedSessionId ?? sessions.first?.id {
                             _ = setPlanMode(enabled, sessionId: sid)
@@ -1963,6 +2332,14 @@ struct ContentView: View {
                         sessions[idx].titleOrigin = .user
                     }
                 )
+                chatDetail
+                    // The composer reads this ladder for every streamed frame,
+                    // so it is resolved once per CHANGE instead: a discovery
+                    // pass, a Settings edit, a recorded refusal, or a model
+                    // switch all move the key.
+                    .onChange(of: cloudReasoningCacheKey) { _, _ in
+                        refreshCloudReasoningCache()
+                    }
             }
             .toolbar(removing: .title)
             .toolbar {
@@ -2042,6 +2419,7 @@ struct ContentView: View {
             syncSettingsWindowIfNeeded()
         }
         .onAppear {
+            refreshCloudReasoningCache()
             if launchPlaceholderId == nil, sessions.count == 1, sessions[0].messages.isEmpty {
                 launchPlaceholderId = sessions[0].id
             }
@@ -5730,6 +6108,21 @@ struct ContentView: View {
             outputLimit: observedLimits?.maxOutput
         )
         let replyBudget = budgetResolution.effective
+        // Resolve the ladder for THIS turn's model and drop a stored value the
+        // ladder no longer offers: a session written before a provider changed
+        // its vocabulary must send nothing rather than a rejected word.
+        let reasoningLadder = CloudReasoningPolicy.resolve(
+            modelId: providerModelId,
+            provider: provider
+        )
+        let selectedReasoning = CloudReasoningPolicy.offeredEffort(
+            sessions.first(where: { $0.id == sessionId })?.cloudReasoningEffort,
+            ladder: reasoningLadder
+        )
+        // An operator override is a claim about the MODEL, so the send path
+        // must actually test it instead of letting a latch learned from one
+        // earlier refusal drop it while the menu still shows it.
+        let reasoningComesFromOverride = reasoningLadder?.source == .override
         let params = CloudChatGenerationParams(
             temperature: Double(temperature),
             topP: Double(topP),
@@ -5738,7 +6131,9 @@ struct ContentView: View {
             // The affinity/cache-key value is a hash, never the UUID: a
             // provider only needs a stable opaque token, and an app identifier
             // in a third party's logs buys nothing.
-            sessionKey: CloudSessionKey.hashed(sessionId)
+            sessionKey: CloudSessionKey.hashed(sessionId),
+            reasoningEffort: selectedReasoning,
+            reasoningEffortFromOverride: reasoningComesFromOverride
         )
         generationTask = Task(priority: .userInitiated) {
             var currentMessageId = messageId

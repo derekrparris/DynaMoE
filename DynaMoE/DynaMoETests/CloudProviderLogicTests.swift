@@ -89,6 +89,159 @@ final class CloudModelAddressTests: XCTestCase {
         XCTAssertEqual(entry.sizeBytes, 0)
         XCTAssertFalse(entry.hasTokenizer)
     }
+
+    /// The composer's Reasoning/Thinking control and the send path have to agree
+    /// about which backend a CONVERSATION runs on, so this predicate is the
+    /// resolver's precedence and nothing else: the conversation's own fields
+    /// decide, and the installed backend answers only when the conversation names
+    /// no model.
+    ///
+    /// The bug it fixes: the installed backend answered first, so a conversation
+    /// pinned to local weights lost its local Thinking menu (the cloud branch
+    /// took the slot) and a conversation pinned to a cloud model could lose its
+    /// Reasoning menu -- each showed the OTHER backend's control.
+    func testConversationBackendFollowsTheConversationNotTheInstalledModel() {
+        let cloudPath = "cloud://synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash"
+        let cloudId = CloudModelAddress.modelId(
+            providerId: "synthetic",
+            providerModelId: "hf:deepseek-ai/DeepSeek-V4.1-Flash"
+        )
+        let localPath = "/Users/me/.cache/huggingface/hub/models--x--y/snapshots/abc"
+        let localId = "thinkingmachines/Inkling-2-Mini"
+
+        // Pinned cloud, installed local: this conversation still sends to the
+        // provider, so it keeps the cloud Reasoning menu.
+        XCTAssertTrue(CloudModelAddress.conversationUsesCloudBackend(
+            modelId: nil, modelPath: cloudPath, installedIsCloud: false
+        ))
+        XCTAssertTrue(CloudModelAddress.conversationUsesCloudBackend(
+            modelId: cloudId, modelPath: nil, installedIsCloud: false
+        ))
+
+        // Pinned local, installed cloud: this conversation sends to local
+        // weights, so it keeps the local Thinking menu -- which the installed
+        // cloud backend used to hide.
+        XCTAssertFalse(CloudModelAddress.conversationUsesCloudBackend(
+            modelId: localId, modelPath: localPath, installedIsCloud: true
+        ))
+        XCTAssertFalse(CloudModelAddress.conversationUsesCloudBackend(
+            modelId: localId, modelPath: nil, installedIsCloud: true
+        ))
+        XCTAssertFalse(CloudModelAddress.conversationUsesCloudBackend(
+            modelId: nil, modelPath: localPath, installedIsCloud: true
+        ))
+
+        // Nothing pinned (a conversation that predates model fields): the
+        // installed backend decides, exactly like the resolver's last step.
+        XCTAssertTrue(CloudModelAddress.conversationUsesCloudBackend(
+            modelId: nil, modelPath: nil, installedIsCloud: true
+        ))
+        XCTAssertFalse(CloudModelAddress.conversationUsesCloudBackend(
+            modelId: nil, modelPath: nil, installedIsCloud: false
+        ))
+        XCTAssertTrue(CloudModelAddress.conversationUsesCloudBackend(
+            modelId: "", modelPath: "", installedIsCloud: true
+        ))
+
+        // A cloud id beside a non-cloud path resolves by the ID, because that is
+        // the field the resolver reads next (the path is not a cloud path).
+        XCTAssertTrue(CloudModelAddress.conversationUsesCloudBackend(
+            modelId: cloudId, modelPath: localPath, installedIsCloud: false
+        ))
+    }
+}
+
+// MARK: - New conversations
+
+/// A new chat inherits the backend the window is already on. It used to be
+/// seeded from `getDefaultOrFirstModel()` -- the operator's configured DEFAULT
+/// model, a preference that OUTRANKS the last-used one -- and then switched to
+/// whatever that returned, so opening a conversation while a cloud model was
+/// installed moved the app back to the default LOCAL checkpoint: the new chat
+/// ran on local weights, its composer had no cloud model and no Reasoning menu,
+/// and a local Thinking menu answered instead. That is the reported "reasoning
+/// selection disappeared after opening a new conversation".
+final class NewConversationModelTests: XCTestCase {
+    func testANewConversationInheritsTheInstalledBackend() {
+        let cloud = CloudModelRegistry.makeDiscoveredModel(
+            provider: CloudProviderRegistry.synthetic,
+            providerModelId: "hf:deepseek-ai/DeepSeek-V4.1-Flash"
+        )
+        let configuredDefault = localModel(id: "thinkingmachines/Inkling-2-Mini", path: "/models/inkling")
+        let installedLocal = localModel(id: "qwen/qwen3.8", path: "/models/qwen3.8")
+        let catalog = [cloud, configuredDefault, installedLocal]
+
+        let fromCloud = ContentView.newConversationModel(
+            installedPath: cloud.snapshotPath,
+            activeName: cloud.displayName,
+            discoveredModels: catalog,
+            fallback: configuredDefault
+        )
+        XCTAssertEqual(fromCloud.id, cloud.id)
+        XCTAssertEqual(fromCloud.name, cloud.displayName)
+        XCTAssertEqual(fromCloud.path, cloud.snapshotPath)
+
+        let fromLocal = ContentView.newConversationModel(
+            installedPath: installedLocal.snapshotPath,
+            activeName: installedLocal.displayName,
+            discoveredModels: catalog,
+            fallback: configuredDefault
+        )
+        XCTAssertEqual(fromLocal.id, installedLocal.id, "the installed model, not the configured default")
+        XCTAssertEqual(fromLocal.path, installedLocal.snapshotPath)
+    }
+
+    /// A sentinel with no registry row (removed registration, a hand-edited
+    /// path) keeps its ADDRESS, so the conversation names the backend it runs on
+    /// instead of falling back to local weights mid-session.
+    func testAnInstalledBackendWithNoRegistryRowKeepsItsAddress() {
+        let selection = ContentView.newConversationModel(
+            installedPath: "cloud://synthetic/hf:org/gone",
+            activeName: "gone (Synthetic)",
+            discoveredModels: [localModel(id: "a/b", path: "/models/b")],
+            fallback: nil
+        )
+        XCTAssertNil(selection.id)
+        XCTAssertEqual(selection.name, "gone (Synthetic)")
+        XCTAssertEqual(selection.path, "cloud://synthetic/hf:org/gone")
+    }
+
+    func testNothingInstalledFallsBackToTheDefaultModel() {
+        let configuredDefault = localModel(id: "thinkingmachines/Inkling-2-Mini", path: "/models/inkling")
+        let selection = ContentView.newConversationModel(
+            installedPath: nil,
+            activeName: nil,
+            discoveredModels: [configuredDefault],
+            fallback: configuredDefault
+        )
+        XCTAssertEqual(selection.id, configuredDefault.id)
+        XCTAssertEqual(selection.path, configuredDefault.snapshotPath)
+
+        let empty = ContentView.newConversationModel(
+            installedPath: nil,
+            activeName: nil,
+            discoveredModels: [],
+            fallback: nil
+        )
+        XCTAssertNil(empty.id)
+        XCTAssertNil(empty.name)
+        XCTAssertNil(empty.path)
+    }
+
+    private func localModel(id: String, path: String) -> DiscoveredModel {
+        DiscoveredModel(
+            id: id,
+            displayName: id,
+            author: "test",
+            repoId: id,
+            snapshotPath: path,
+            weightsEntryPath: path,
+            sizeBytes: 0,
+            formattedSize: "0 B",
+            architectureName: "dense",
+            isMoE: false
+        )
+    }
 }
 
 // MARK: - Registration
@@ -252,6 +405,75 @@ final class CloudModelRegistryTests: XCTestCase {
         let ids = ["hf:org/one", "hf:org/two"]
         XCTAssertEqual(CloudModelRegistry.chatModelIds(from: ids), ids)
         XCTAssertEqual(CloudModelRegistry.chatModelIds(from: []), [])
+    }
+
+    /// Re-pointing a provider describes a DIFFERENT server, so the reasoning
+    /// facts the old one taught us go with it. The operator's own override
+    /// describes the model and stays, which is the same split hand-recorded
+    /// windows already had.
+    func testClearEndpointStateDropsObservedAndRefusedReasoning() {
+        let provider = CloudProviderRegistry.synthetic
+        CloudReasoningPolicy.setObserved(
+            ["m": CloudReasoningLadder(options: ["low", "high"], source: .catalog)],
+            forProviderId: provider.id,
+            defaults: defaults
+        )
+        CloudReasoningPolicy.setOverride(
+            model: "m", options: ["max"], providerId: provider.id, defaults: defaults
+        )
+        CloudReasoningPolicy.recordRefusal(model: "m", providerId: provider.id, defaults: defaults)
+
+        CloudModelRegistry.clearEndpointState(for: provider, defaults: defaults)
+
+        XCTAssertTrue(
+            CloudReasoningPolicy.observedLadders(forProviderId: provider.id, defaults: defaults).isEmpty,
+            "an observed ladder came from the endpoint that is no longer being talked to"
+        )
+        XCTAssertTrue(
+            CloudReasoningPolicy.refusedModels(forProviderId: provider.id, defaults: defaults).isEmpty
+        )
+        XCTAssertEqual(
+            CloudReasoningPolicy.overrides(forProviderId: provider.id, defaults: defaults)["m"],
+            ["max"],
+            "a typed override describes the model, not the server"
+        )
+    }
+
+    /// Removing the provider itself leaves nothing behind, override included,
+    /// so a re-added identifier starts clean.
+    func testClearProviderStateDropsTheReasoningOverrideToo() {
+        let provider = CloudProviderRegistry.synthetic
+        CloudReasoningPolicy.setOverride(
+            model: "m", options: ["max"], providerId: provider.id, defaults: defaults
+        )
+        CloudModelRegistry.clearProviderState(for: provider, defaults: defaults)
+        XCTAssertTrue(
+            CloudReasoningPolicy.overrides(forProviderId: provider.id, defaults: defaults).isEmpty
+        )
+    }
+
+    /// Pruning one model from a catalog must take its reasoning state with it
+    /// and leave every neighbour alone.
+    func testRemovingARegisteredModelDropsItsReasoningStateOnly() {
+        let provider = CloudProviderRegistry.synthetic
+        CloudModelRegistry.setRegisteredModelIds(["keep", "drop"], for: provider, defaults: defaults)
+        for model in ["keep", "drop"] {
+            CloudReasoningPolicy.setOverride(
+                model: model, options: ["low"], providerId: provider.id, defaults: defaults
+            )
+            CloudReasoningPolicy.recordRefusal(model: model, providerId: provider.id, defaults: defaults)
+        }
+
+        CloudModelRegistry.removeRegisteredModel("drop", for: provider, defaults: defaults)
+
+        XCTAssertEqual(
+            CloudReasoningPolicy.overrides(forProviderId: provider.id, defaults: defaults),
+            ["keep": ["low"]]
+        )
+        XCTAssertEqual(
+            CloudReasoningPolicy.refusedModels(forProviderId: provider.id, defaults: defaults),
+            ["keep"]
+        )
     }
 }
 
@@ -1255,7 +1477,11 @@ final class CloudStoredKeyLogicTests: XCTestCase {
 /// Scripted response for the injected URLSession below. The app never uses a
 /// stub session; it exists so the transport's status handling, SSE framing, and
 /// empty-stream guard can be exercised without a provider.
-private final class CloudStubURLProtocol: URLProtocol {
+///
+/// Internal rather than private so the cloud reasoning suites share ONE stub:
+/// a second copy is how two suites start disagreeing about the same scripted
+/// reply.
+final class CloudStubURLProtocol: URLProtocol {
     nonisolated(unsafe) static var status = 200
     nonisolated(unsafe) static var body = Data()
     /// Consumed first, one entry per request, so a test can script a rejection

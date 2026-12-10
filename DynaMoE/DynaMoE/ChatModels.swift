@@ -336,6 +336,23 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
     /// default applies. Back-compatible: older session files decode without
     /// it, and an unsupported stored value clamps to `.high` on read.
     public var thinkingEffort: ThinkingEffort?
+    /// The provider's own effort spelling for a CLOUD model. Kept apart from
+    /// `thinkingEffort` on purpose: that is the engine's two-level enum, and a
+    /// provider names values it cannot represent (`max`, `none`, `xhigh`).
+    /// nil = unset, so the "Default" choice omits the field. No clamping on
+    /// read: a stored word the current ladder no longer offers is dropped at
+    /// send time, never mapped to a different level.
+    ///
+    /// Stored PER CONVERSATION and deliberately NOT inherited by a new chat,
+    /// unlike the local Thinking level (which falls back to the app-wide
+    /// default): a provider word only means something against one model's
+    /// ladder, and a fresh conversation can start on a different model, so
+    /// carrying the last chat's `max` over would preselect a value that model
+    /// may not offer. The new chat starts on Default, and the operator chooses
+    /// from whatever ladder its model publishes. Switching THIS conversation's
+    /// model clears it for the same reason: a word the next ladder happens to
+    /// contain was still chosen against the previous one.
+    public var cloudReasoningEffort: String?
     public var isAgentToolsEnabled: Bool?
     /// The conversation's agent surface: the coder (nil or `.code`) or plan
     /// mode, which reads and searches but cannot write. Per conversation, like
@@ -390,6 +407,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         selectedModelPath: String? = nil,
         isThinkingEnabled: Bool? = nil,
         thinkingEffort: ThinkingEffort? = nil,
+        cloudReasoningEffort: String? = nil,
         isAgentToolsEnabled: Bool? = nil,
         agentMode: AgentMode? = nil,
         queuedPrompts: [QueuedPrompt] = [],
@@ -409,6 +427,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         self.selectedModelPath = selectedModelPath
         self.isThinkingEnabled = isThinkingEnabled
         self.thinkingEffort = thinkingEffort
+        self.cloudReasoningEffort = cloudReasoningEffort
         // Plan mode is an agent MODE, not a prompt preference: with the tool
         // surface off it has no directive, no read tools and no handoff, so a
         // turn runs as plain chat under a pill that claims otherwise. Callers
@@ -427,7 +446,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
     enum CodingKeys: String, CodingKey {
         case id, title, messages, createdAt, updatedAt
         case selectedModelId, selectedModelName, selectedModelPath
-        case isThinkingEnabled, thinkingEffort, isAgentToolsEnabled
+        case isThinkingEnabled, thinkingEffort, cloudReasoningEffort, isAgentToolsEnabled
         case agentMode
         case queuedPrompts
         case rollingSummary, recentWorkDigest
@@ -452,6 +471,9 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         } else {
             self.thinkingEffort = nil
         }
+        // No clamping: an unknown provider word becomes nil (omit the field),
+        // never a different level the operator did not choose.
+        self.cloudReasoningEffort = try container.decodeIfPresent(String.self, forKey: .cloudReasoningEffort)
         self.isAgentToolsEnabled = try container.decodeIfPresent(Bool.self, forKey: .isAgentToolsEnabled)
         // An unknown stored value (a hand-edited file, a newer build's mode)
         // falls back to the coder rather than trapping the conversation in a
@@ -487,6 +509,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         try container.encodeIfPresent(selectedModelPath, forKey: .selectedModelPath)
         try container.encodeIfPresent(isThinkingEnabled, forKey: .isThinkingEnabled)
         try container.encodeIfPresent(thinkingEffort?.rawValue, forKey: .thinkingEffort)
+        try container.encodeIfPresent(cloudReasoningEffort, forKey: .cloudReasoningEffort)
         try container.encodeIfPresent(isAgentToolsEnabled, forKey: .isAgentToolsEnabled)
         try container.encodeIfPresent(agentMode?.rawValue, forKey: .agentMode)
         try container.encode(queuedPrompts, forKey: .queuedPrompts)

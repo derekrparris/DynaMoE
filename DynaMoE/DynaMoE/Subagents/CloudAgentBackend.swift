@@ -134,6 +134,12 @@ nonisolated final class CloudAgentBackend: AgentModelBackend, @unchecked Sendabl
         // the same reason.
         if Task.isCancelled { throw AgentBackendError.cancelled }
         let messages = Self.wireMessages(systemPrompt: request.systemPrompt, messages: request.messages)
+        // `reasoning_effort` is deliberately not carried here. It is a
+        // per-CONVERSATION choice, and a subagent run resolves its own cloud
+        // model from Settings -- it may be a different provider and model
+        // entirely -- so the parent conversation's ladder says nothing about
+        // what this one accepts. The run uses the provider's default, and the
+        // ladder for its own model is still discoverable in Settings.
         let params = CloudChatGenerationParams(
             temperature: request.sampling.temperature,
             topP: request.sampling.topP,

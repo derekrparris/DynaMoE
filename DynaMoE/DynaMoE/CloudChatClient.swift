@@ -42,15 +42,21 @@ public nonisolated struct CloudModelCatalogEntry: Equatable, Sendable {
     public let id: String
     public let contextWindowTokens: Int?
     public let maxOutputTokens: Int?
+    /// The reasoning-effort values the provider publishes for this model, in
+    /// canonical order; nil when the catalog is silent (unknown) and an EMPTY
+    /// array when it states there is no reasoning control at all.
+    public let reasoningEffortValues: [String]?
 
     public init(
         id: String,
         contextWindowTokens: Int? = nil,
-        maxOutputTokens: Int? = nil
+        maxOutputTokens: Int? = nil,
+        reasoningEffortValues: [String]? = nil
     ) {
         self.id = id
         self.contextWindowTokens = contextWindowTokens
         self.maxOutputTokens = maxOutputTokens
+        self.reasoningEffortValues = reasoningEffortValues
     }
 }
 
@@ -78,11 +84,24 @@ nonisolated protocol CloudChatServicing: Sendable {
     /// only knows how to read ids inherits the default below and reports no
     /// limits, which keeps the registration behaviour it already had.
     func fetchModelCatalog() async throws -> [CloudModelCatalogEntry]
+
+    /// Asks one model which reasoning-effort values it accepts.
+    ///
+    /// A provider is not obliged to publish a ladder anywhere, so the only
+    /// universal source is its own refusal: the request carries a value no
+    /// provider accepts and the error body usually names the real set. A
+    /// service without this ability answers `.noLadder`, so the caller keeps
+    /// whatever it already knew instead of inventing options.
+    func probeReasoningLadder(model: String) async -> CloudReasoningProbeOutcome
 }
 
 extension CloudChatServicing {
     func fetchModelCatalog() async throws -> [CloudModelCatalogEntry] {
         try await fetchModelIds().map { CloudModelCatalogEntry(id: $0) }
+    }
+
+    func probeReasoningLadder(model: String) async -> CloudReasoningProbeOutcome {
+        .noLadder
     }
 }
 
@@ -231,6 +250,12 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// latch keyed by endpoint leaks state between tests and between cases of
     /// one test, which is why the singleton needed a `reset()` seam at all.
     private let cacheHintMemory: CloudCacheHintMemory
+    /// The reasoning-refusal latch, injected for the same isolation reason.
+    private let reasoningMemory: CloudReasoningMemory
+    /// The provider this endpoint belongs to, so a refusal the provider states
+    /// can be recorded where Settings and the send path will read it. nil in
+    /// tests that build a bare service, which keeps them off UserDefaults.
+    private let providerId: String?
 
     init(
         chatURL: URL,
@@ -239,13 +264,17 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         requestTimeout: TimeInterval,
         session: URLSession? = nil,
         cacheHints: CloudCacheHints = .affinity,
-        cacheHintMemory: CloudCacheHintMemory = .shared
+        cacheHintMemory: CloudCacheHintMemory = .shared,
+        reasoningMemory: CloudReasoningMemory = .shared,
+        providerId: String? = nil
     ) {
         self.chatURL = chatURL
         self.modelsURL = modelsURL
         self.apiKey = apiKey
         self.cacheHints = cacheHints
         self.cacheHintMemory = cacheHintMemory
+        self.reasoningMemory = reasoningMemory
+        self.providerId = providerId
 
         if let session {
             self.session = session
@@ -292,6 +321,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         let tools: [ToolDefinition]?
         let toolChoice: String?
         let promptCacheKey: String?
+        let reasoningEffort: String?
 
         enum CodingKeys: String, CodingKey {
             case model, messages, stream, temperature, stop, tools
@@ -301,6 +331,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             case maxTokens = "max_tokens"
             case toolChoice = "tool_choice"
             case promptCacheKey = "prompt_cache_key"
+            case reasoningEffort = "reasoning_effort"
         }
     }
 
@@ -384,6 +415,24 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             && memory.acceptsPromptCacheKey(endpoint: endpoint, model: model)
     }
 
+    /// Whether this request carries `reasoning_effort`.
+    ///
+    /// One function for `makeRequest` and `streamTurn`: the two used to hold
+    /// copies of the same expression, and the copy the real send path ran had
+    /// no test proving an operator override survives the latch. The effort is
+    /// resolved already; a latched refusal suppresses it UNLESS the value came
+    /// from an override, which is a claim about the model rather than a guess.
+    nonisolated static func sendsReasoningEffort(
+        params: CloudChatGenerationParams,
+        model: String,
+        endpoint: String,
+        memory: CloudReasoningMemory = .shared
+    ) -> Bool {
+        guard params.reasoningEffort != nil else { return false }
+        if params.reasoningEffortFromOverride { return true }
+        return memory.acceptsReasoningEffort(endpoint: endpoint, model: model)
+    }
+
     /// Internal so a test can pin the request shape without a live endpoint.
     ///
     /// `cacheKeyIsSent` is the already-resolved decision. `streamTurn` passes
@@ -402,7 +451,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         cacheKeyIsSent: Bool? = nil,
         affinityIsSent: Bool? = nil,
         sessionIdIsSent: Bool? = nil,
-        sessionAffinityIsSent: Bool? = nil
+        sessionAffinityIsSent: Bool? = nil,
+        reasoningEffortIsSent: Bool? = nil
     ) throws -> URLRequest {
         let wantsCacheKey = cacheKeyIsSent
             ?? (includeCacheKey && willSendCacheKey(params: params, model: model))
@@ -412,6 +462,19 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         let sendSessionAffinity = sessionAffinityIsSent
             ?? affinityIsSent
             ?? (includeAffinity && willSendAffinityHeader(.sessionAffinity, params: params))
+        // The effort is gated on the already-resolved decision for the same
+        // reason the cache key is: a refusal latched mid-turn must stop the
+        // field on the turn's LATER steps, even though the params value was
+        // fixed when the run began. An operator OVERRIDE is exempt: it is a
+        // claim about the model, so a latch learned from one earlier refusal
+        // must not silently outvote the value the menu is showing.
+        let sendReasoningEffort = reasoningEffortIsSent
+            ?? Self.sendsReasoningEffort(
+                params: params,
+                model: model,
+                endpoint: chatURL.absoluteString,
+                memory: reasoningMemory
+            )
         let body = Body(
             model: model,
             messages: messages,
@@ -424,7 +487,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             stop: (params.stop?.isEmpty == false) ? params.stop : nil,
             tools: (tools?.isEmpty == false) ? tools : nil,
             toolChoice: (tools?.isEmpty == false) ? "auto" : nil,
-            promptCacheKey: wantsCacheKey ? params.sessionKey : nil
+            promptCacheKey: wantsCacheKey ? params.sessionKey : nil,
+            reasoningEffort: sendReasoningEffort ? params.reasoningEffort : nil
         )
         var request = URLRequest(url: chatURL)
         request.httpMethod = "POST"
@@ -477,6 +541,7 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     var includeCacheKey = true
                     var includeSessionId = true
                     var includeSessionAffinity = true
+                    var includeReasoningEffort = true
                     // Remembered only when the retry WITHOUT the field
                     // succeeds AND the refusal named the field. A 400 is not
                     // proof the field was the reason: an unknown model name, a
@@ -491,10 +556,16 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                     var cacheKeyRejectionBody: String?
                     var retriedWithoutAffinity: Set<CloudAffinityHeader> = []
                     var affinityRejectionStatus: Int?
-                    // Five attempts: the initial one plus one per optional
+                    // The same discipline for `reasoning_effort`: a refusal is
+                    // only remembered once a request WITHOUT it is accepted and
+                    // the refusal named the field.
+                    var retriedWithoutReasoningEffort = false
+                    var reasoningRejectionStatus: Int?
+                    var reasoningRejectionBody: String?
+                    // Six attempts: the initial one plus one per optional
                     // hint (`stream_options`, `x-session-affinity`,
-                    // `x-session-id`, `prompt_cache_key`).
-                    for _ in 0..<5 {
+                    // `x-session-id`, `prompt_cache_key`, `reasoning_effort`).
+                    for _ in 0..<6 {
                         // Resolved BEFORE the send and reused by the retry
                         // predicate below: the latch is process-wide, so a
                         // concurrent request declaring this endpoint
@@ -504,6 +575,13 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                         let sentCacheKey = includeCacheKey && self.willSendCacheKey(params: params, model: model)
                         let sentSessionId = includeSessionId && self.willSendAffinityHeader(.sessionId, params: params)
                         let sentSessionAffinity = includeSessionAffinity && self.willSendAffinityHeader(.sessionAffinity, params: params)
+                        let sentReasoningEffort = includeReasoningEffort
+                            && Self.sendsReasoningEffort(
+                                params: params,
+                                model: model,
+                                endpoint: self.chatURL.absoluteString,
+                                memory: self.reasoningMemory
+                            )
                         // Encoding happens before URLSession is touched: a
                         // throw here is a local fault with no request to bill.
                         let request: URLRequest
@@ -517,7 +595,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                 includeCacheKey: includeCacheKey,
                                 cacheKeyIsSent: sentCacheKey,
                                 sessionIdIsSent: sentSessionId,
-                                sessionAffinityIsSent: sentSessionAffinity
+                                sessionAffinityIsSent: sentSessionAffinity,
+                                reasoningEffortIsSent: sentReasoningEffort
                             )
                         } catch {
                             let failure = CloudTurnFailure.transport(
@@ -616,8 +695,20 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                                 affinityRejectionStatus = http.statusCode
                                 continue
                             }
+                            if sentReasoningEffort,
+                               Self.shouldRetryWithoutReasoningEffort(status: http.statusCode, body: body) {
+                                includeReasoningEffort = false
+                                retriedWithoutReasoningEffort = true
+                                reasoningRejectionStatus = http.statusCode
+                                reasoningRejectionBody = body
+                                continue
+                            }
                             if sentCacheKey,
-                               Self.shouldRetryWithoutCacheKey(status: http.statusCode, body: body) {
+                               Self.shouldRetryWithoutCacheKey(
+                                   status: http.statusCode,
+                                   body: body,
+                                   reasoningEffortIsSent: sentReasoningEffort
+                               ) {
                                 includeCacheKey = false
                                 retriedWithoutCacheKey = true
                                 cacheKeyRejectionStatus = http.statusCode
@@ -652,6 +743,43 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                         // the body's model, tools, size, or a transient gateway
                         // condition; a vague 400 is not evidence about this
                         // endpoint's schema, and the latch outlives the turn.
+                        //
+                        // `recordsReasoningRefusal` is that whole rule, and it
+                        // is shared with the probe: naming the field is
+                        // necessary but not sufficient, because a body that also
+                        // reports a rate limit or a temporary outage is a
+                        // statement about the minute, not the schema.
+                        if retriedWithoutReasoningEffort {
+                            let named = CloudReasoningProbe.namesReasoningEffortField(
+                                reasoningRejectionBody ?? ""
+                            )
+                            let latched = Self.recordsReasoningRefusal(
+                                body: reasoningRejectionBody ?? ""
+                            )
+                            if latched {
+                                self.reasoningMemory.declineReasoningEffort(
+                                    endpoint: self.chatURL.absoluteString,
+                                    model: model
+                                )
+                                if let providerId = self.providerId {
+                                    CloudReasoningPolicy.recordRefusal(
+                                        model: model,
+                                        providerId: providerId
+                                    )
+                                }
+                                // The composer CACHES the ladder it resolved, so
+                                // this durable write has to invalidate it: the
+                                // refusal hides the menu mid-turn, which is what
+                                // makes the retry invisible to the operator. The
+                                // store is nonisolated because this task records
+                                // the refusal off the main actor.
+                                await CloudReasoningSignal.shared.bump()
+                            }
+                            DiagLog.info(
+                                "CloudReasoning",
+                                "endpoint=\(self.chatURL.host ?? "provider") rejected reasoning_effort status=\(reasoningRejectionStatus ?? 0) retry_without_it_succeeded=true named=\(named) latched=\(latched)"
+                            )
+                        }
                         if retriedWithoutCacheKey {
                             let named = Self.namesCacheKeyField(cacheKeyRejectionBody ?? "")
                             if named {
@@ -924,10 +1052,23 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
     /// `prompt_cache_key` re-uploads the entire prompt (base64 images included)
     /// once per agent step and fails again. Those names are refused here for
     /// the same reason the model and tool names are.
-    nonisolated static func shouldRetryWithoutCacheKey(status: Int, body: String) -> Bool {
+    ///
+    /// `reasoningEffortIsSent` is the resolved answer for the request that was
+    /// just refused. A body about the reasoning effort is not about the cache
+    /// key only while that field is actually in the request: once it is absent
+    /// (no ladder, or already latched off) the reasoning retry cannot clear
+    /// anything, and dropping the key is the only recovery left.
+    nonisolated static func shouldRetryWithoutCacheKey(
+        status: Int,
+        body: String,
+        reasoningEffortIsSent: Bool = false
+    ) -> Bool {
         guard status == 400 || status == 422 else { return false }
         let lower = body.lowercased()
         if namesCacheKeyField(lower) { return true }
+        // Retrying without the key re-uploads the whole prompt for nothing.
+        // The reasoning retry (below) is the one that can clear this.
+        if reasoningEffortIsSent, CloudReasoningProbe.namesReasoningEffortField(lower) { return false }
         if CloudTurnFailure.indicatesContextOverflow(lower) { return false }
         if CloudTurnFailure.indicatesImageRejection(lower) { return false }
         // Words that name a different part of the request. "function" is here
@@ -946,7 +1087,63 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             "presence_penalty", "frequency_penalty", "tool_choice"
         ]
         if otherParts.contains(where: { lower.contains($0) }) { return false }
-        return !transientRefusalMarkers.contains { lower.contains($0) }
+        return !reportsTransientCondition(lower)
+    }
+
+    /// Whether a rejection is worth retrying without `reasoning_effort`.
+    ///
+    /// The opposite posture to `shouldRetryWithoutCacheKey`'s blind retry: the
+    /// field is only dropped when the body NAMES it. A vague 400 could be the
+    /// model, the tools, the message shape or a gateway condition, and dropping
+    /// the operator's chosen effort on one of those would silently change the
+    /// answer they asked for. The two content refusals the chat path recovers
+    /// from itself are refused for the same reason they are there: a context
+    /// overflow or an image rejection is not about this field.
+    ///
+    /// Deliberately NOT gated on `reportsTransientCondition`: a body that names
+    /// the field is at least partly about the field, the retry is one request,
+    /// and dropping the effort is the only recovery that can turn a failing
+    /// turn into an answer. What a transient marker must not do is LATCH --
+    /// see `recordsReasoningRefusal` -- because that record outlives the
+    /// gateway's bad minute and only Test & Sync or the Forget button clears it.
+    nonisolated static func shouldRetryWithoutReasoningEffort(status: Int, body: String) -> Bool {
+        guard status == 400 || status == 422 else { return false }
+        let lower = body.lowercased()
+        guard CloudReasoningProbe.namesReasoningEffortField(lower) else { return false }
+        if CloudTurnFailure.indicatesContextOverflow(lower) { return false }
+        if CloudTurnFailure.indicatesImageRejection(lower) { return false }
+        return true
+    }
+
+    /// Whether a body that was already retried WITHOUT `reasoning_effort` is
+    /// evidence about the endpoint's schema, i.e. whether the rejection may be
+    /// recorded as a refusal for this model.
+    ///
+    /// Three conditions: the body must NAME the field (a vague 400 proves
+    /// nothing), it must not be describing a condition that clears by itself,
+    /// and it must not be complaining about the VALUE that was sent. The second
+    /// is what a gateway "rate limit exceeded … reasoning_effort" 400 would
+    /// otherwise turn into a durable UserDefaults refusal written on the
+    /// strength of the retry having succeeded once the window reopened; the
+    /// third is the same defect from the other direction, because one rejected
+    /// value (or a reply budget the endpoint insists on) is not a model-wide
+    /// "no reasoning control".
+    ///
+    /// Only the LATCH is guarded, not the retry: see
+    /// `shouldRetryWithoutReasoningEffort` for why the retry stays generous.
+    nonisolated static func recordsReasoningRefusal(body: String) -> Bool {
+        let lower = body.lowercased()
+        guard CloudReasoningProbe.namesReasoningEffortField(lower) else { return false }
+        guard !CloudReasoningProbe.refusalIsAboutTheValue(lower) else { return false }
+        return !reportsTransientCondition(lower)
+    }
+
+    /// Whether a body reports a condition that clears by itself. Both retry
+    /// paths and the probe read this one list, so "the gateway was busy" cannot
+    /// be a reason in one place and evidence in another.
+    nonisolated static func reportsTransientCondition(_ body: String) -> Bool {
+        let lower = body.lowercased()
+        return transientRefusalMarkers.contains { lower.contains($0) }
     }
 
     /// Phrases a gateway uses for a condition that clears by itself. Re-sending
@@ -992,7 +1189,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
                 entries.append(CloudModelCatalogEntry(
                     id: id,
                     contextWindowTokens: contextWindowTokens(in: entry),
-                    maxOutputTokens: maxOutputTokens(in: entry)
+                    maxOutputTokens: maxOutputTokens(in: entry),
+                    reasoningEffortValues: reasoningEffortValues(in: entry)
                 ))
             }
         }
@@ -1014,7 +1212,8 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
             return CloudModelCatalogEntry(
                 id: id,
                 contextWindowTokens: entry.contextWindowTokens,
-                maxOutputTokens: entry.maxOutputTokens
+                maxOutputTokens: entry.maxOutputTokens,
+                reasoningEffortValues: entry.reasoningEffortValues
             )
         }
     }
@@ -1062,6 +1261,102 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
         return nil
     }
 
+    /// Reads whatever a catalog publishes about accepted effort values.
+    ///
+    /// Each shape below answers the SAME question for ONE model, so the first
+    /// that names a ladder wins and the rest are not read. They used to be
+    /// UNIONED, which offered values the model never published: a gateway that
+    /// names a model's efforts in one field and its serving variants
+    /// (`fp8`, `max`) in another produced a menu whose options the endpoint
+    /// rejects, and "the whole range, including words that belong to some other
+    /// model" is what that union reads as.
+    ///
+    /// Precedence, most model-specific first: models.dev's `reasoning_options`
+    /// entries of type effort, Synthetic's `reasoning_parameters.efforts`,
+    /// OpenCode Zen's `capabilities.reasoning.effort`(`s`), this app's own
+    /// `capabilities.reasoning_effort_values` convention, a bare
+    /// `reasoning_effort_values` array, and LAST a `variants` object (or array
+    /// of variant records), which is the one shape that also carries things
+    /// that are not effort levels at all.
+    ///
+    /// `reasoning: false` -- and a `capabilities.reasoning` object saying
+    /// `supported: false` -- is a definite "no control" and answers an EMPTY
+    /// list, which outranks any ladder beside it. A supported model with no
+    /// values stays nil: unknown, never "any value".
+    private nonisolated static func reasoningEffortValues(in entry: [String: Any]) -> [String]? {
+        if let reasoning = entry["reasoning"] as? Bool, reasoning == false { return [] }
+        let capabilities = entry["capabilities"] as? [String: Any]
+        if let reasoning = capabilities?["reasoning"] as? [String: Any],
+           let supported = reasoning["supported"] as? Bool,
+           supported == false {
+            return []
+        }
+
+        if let options = entry["reasoning_options"] as? [[String: Any]] {
+            let values = options
+                .filter { ($0["type"] as? String)?.lowercased() == "effort" }
+                .flatMap { $0["values"] as? [String] ?? [] }
+            if let ladder = ladder(from: values) { return ladder }
+        }
+        // Two gateways publish the ladder on the model entry itself rather
+        // than in a field this app invented: Synthetic names it as
+        // `reasoning_parameters.efforts`, OpenCode Zen nests it under
+        // `capabilities.reasoning.effort`. Both are authoritative in a way a
+        // probe cannot be -- a probe learns only from a refusal, so a provider
+        // that ACCEPTS an unknown value teaches it nothing.
+        if let parameters = entry["reasoning_parameters"] as? [String: Any],
+           let ladder = ladder(from: effortWords(parameters["efforts"])) {
+            return ladder
+        }
+        if let reasoning = capabilities?["reasoning"] as? [String: Any] {
+            let values = effortWords(reasoning["effort"]) + effortWords(reasoning["efforts"])
+            if let ladder = ladder(from: values) { return ladder }
+        }
+        if let list = capabilities?["reasoning_effort_values"] as? [String],
+           let ladder = ladder(from: list) {
+            return ladder
+        }
+        if let list = entry["reasoning_effort_values"] as? [String],
+           let ladder = ladder(from: list) {
+            return ladder
+        }
+
+        // The last resort, because this is the one field whose keys are not
+        // necessarily effort levels: the same object carries a provider's
+        // quantization and tuning variants (`fp8`, `bf16`, `instruct`), so only
+        // keys that NAME a level are read. A word this build does not know is
+        // dropped here rather than sent; the probe and the per-model override
+        // are how a genuinely new value arrives. The array form needs no gate,
+        // because each record says it carries a reasoning effort.
+        if let variants = entry["variants"] as? [String: Any] {
+            let keys = variants.keys.filter {
+                CloudReasoningVocabulary.rank($0) < CloudReasoningVocabulary.canonical.count
+            }
+            if let ladder = ladder(from: Array(keys)) { return ladder }
+        }
+        if let variants = entry["variants"] as? [[String: Any]] {
+            let ids = variants
+                .filter { $0["reasoningEffort"] != nil || $0["reasoning_effort"] != nil }
+                .compactMap { $0["id"] as? String }
+            if let ladder = ladder(from: ids) { return ladder }
+        }
+        return nil
+    }
+
+    /// One published list in canonical order, or nil when it names nothing.
+    private nonisolated static func ladder(from values: [String]) -> [String]? {
+        let ordered = CloudReasoningVocabulary.canonicalOrder(values)
+        return ordered.isEmpty ? nil : ordered
+    }
+
+    /// A published list of effort words, tolerating a lone string. Anything
+    /// else (an object, a number) is not a ladder and contributes nothing.
+    private nonisolated static func effortWords(_ value: Any?) -> [String] {
+        if let list = value as? [String] { return list }
+        if let single = value as? String { return [single] }
+        return []
+    }
+
     /// Reads a catalog number without inventing one. JSON bridges booleans as
     /// `NSNumber`, so the boolean check has to come first; a non-finite or
     /// oversized value is a units mistake, not capacity.
@@ -1091,6 +1386,98 @@ nonisolated final class OpenAICloudChatService: CloudChatServicing, @unchecked S
 
     func fetchModelIds() async throws -> [String] {
         try await fetchModelCatalog().map(\.id)
+    }
+
+    /// One deliberately-refused request, to learn a model's effort ladder.
+    ///
+    /// Its own tiny request rather than `makeRequest`: the turn body's shape is
+    /// byte-pinned by tests and a probe must not be able to disturb it. A 4xx
+    /// never reaches inference, so the normal outcome costs nothing; the
+    /// exception is a provider that ACCEPTS the sentinel, which bills one
+    /// output token and teaches us nothing.
+    ///
+    /// A cancelled pass (Test & Sync stopped mid-catalog) spends nothing: the
+    /// caller's loop would otherwise keep asking one model at a time for a
+    /// result nobody is waiting for.
+    func probeReasoningLadder(model: String) async -> CloudReasoningProbeOutcome {
+        guard !Task.isCancelled else { return .stopProbing }
+        guard let body = CloudReasoningProbe.probeBody(model: model) else { return .noLadder }
+        var request = URLRequest(url: chatURL)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                bytes.task.cancel()
+                return .noLadder
+            }
+            guard !(200..<300).contains(http.statusCode) else {
+                // Accepted: the field exists but the ladder is unknown. Never
+                // invent options from this. `.accepted` rather than `.noLadder`
+                // because a stale refusal recorded for this model is now known
+                // to be wrong, and only this outcome can say so.
+                bytes.task.cancel()
+                return .accepted
+            }
+            let body = await Self.drain(bytes, limit: 4096)
+            // A cancelled pass has a PARTIAL body: a ladder cut in half would
+            // read as absent (or worse, as a shorter set), and the caller's
+            // loop is already stopping.
+            guard !Task.isCancelled else { return .stopProbing }
+            switch http.statusCode {
+            case 400, 422:
+                // The body, redacted but not summarized: the display summary is
+                // capped at 240 characters, and a verbose gateway error whose
+                // ladder sits past that cap used to be recorded as a refusal
+                // for a model that had just named its menu. `drain` keeps up to
+                // 4 KB and consumes the rest to return the connection.
+                let parserBody = CloudChatClient.redactedErrorBody(body, apiKey: apiKey)
+                if let ladder = CloudReasoningProbe.ladder(fromRefusalBody: parserBody) {
+                    return .ladder(ladder)
+                }
+                // A refusal that NAMES the field without naming a ladder is an
+                // answer, not silence: this endpoint does not take
+                // reasoning_effort for this model. Reporting .noLadder left no
+                // record at all, so every pass re-asked the same question and
+                // the composer called a definite "no" undiscovered.
+                //
+                // Only while the body is about the schema: one that also
+                // reports a rate limit or a temporary outage is a 400 the
+                // gateway chose, and recording it would hide a working menu
+                // until the operator found the Forget button. `.stopProbing` is
+                // the honest outcome there -- nothing was learned, and the
+                // caller must not spend the rest of the catalog on it.
+                if CloudReasoningProbe.refusalIsAboutTheValue(parserBody) {
+                    // "Invalid value for reasoning_effort: __dynamoe_probe__"
+                    // proves the FIELD exists; the probe simply cannot learn
+                    // the ladder from it. Recording it as a model-wide refusal
+                    // hid a working menu, and answering `.noLadder` left an
+                    // earlier refusal in place for a model the endpoint had
+                    // just accepted.
+                    return .accepted
+                }
+                if Self.recordsReasoningRefusal(body: parserBody) {
+                    return .refused
+                }
+                if CloudReasoningProbe.namesReasoningEffortField(parserBody) {
+                    return .stopProbing
+                }
+                return .noLadder
+            case 401, 402, 403, 404, 408, 409, 425, 429, 500...599:
+                // Credentials, payment, quota or the server itself: hammering
+                // the rest of the catalog would only spend the same refusal
+                // again.
+                return .stopProbing
+            default:
+                return .noLadder
+            }
+        } catch {
+            return .stopProbing
+        }
     }
 
     private func fetchModelData() async throws -> Data {
@@ -1213,16 +1600,42 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
     /// before the text reaches run records, UI errors, or coordinator prompts.
     /// A proxy that echoes `Authorization: Bearer …` in a 400/5xx body must
     /// never leak the API key into durable state or `[SUBAGENT_RESULT]`.
+    ///
+    /// This is a DISPLAY summary: `SubQDecisionClient.redactedErrorDetail` caps
+    /// it at 240 characters. Parsers must not read it -- a ladder at the end of
+    /// a verbose gateway error would be cut off -- so they use
+    /// `redactedErrorBody` instead.
     public static func redactedErrorSummary(_ rawBody: String, apiKey: String) -> String {
-        // Redact BEFORE truncating so a credential straddling the summary
+        // The same 240-character cap `SubQDecisionClient.redactedErrorDetail`
+        // applies, kept here so a display summary does not grow: the point of
+        // splitting the redaction out is that PARSERS can see the whole body,
+        // not that run records should.
+        var cleaned = redactedErrorBody(rawBody, apiKey: apiKey)
+        let cap = SubQDecisionClient.maximumErrorDetailCharacters
+        if cleaned.count > cap {
+            cleaned = String(cleaned.prefix(cap)) + "… (truncated)"
+        }
+        return MCPHTTPTransport.summarizeErrorBody(cleaned)
+    }
+
+    /// The body itself with the credential removed and nothing truncated away.
+    /// The refusal parsers read this: they must see the same text the provider
+    /// sent, or a long gateway message loses the ladder it names and the two
+    /// paths (probe and turn) can disagree about one response.
+    public static func redactedErrorBody(_ rawBody: String, apiKey: String) -> String {
+        // Redact BEFORE any truncation so a credential straddling a summary
         // boundary cannot leak its prefix.
-        var cleaned = SubQDecisionClient.redactedErrorDetail(rawBody, apiKey: apiKey)
-        cleaned = cleaned.replacingOccurrences(
+        var cleaned = rawBody
+        if !apiKey.isEmpty {
+            for secret in [apiKey, "Bearer \(apiKey)"] where !secret.isEmpty {
+                cleaned = cleaned.replacingOccurrences(of: secret, with: "[redacted]")
+            }
+        }
+        return cleaned.replacingOccurrences(
             of: #"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"#,
             with: "Bearer [redacted]",
             options: .regularExpression
         )
-        return MCPHTTPTransport.summarizeErrorBody(cleaned)
     }
     /// Idle (between-bytes) timeout for a chat turn. Generous on purpose: a
     /// large prompt or a reasoning model can take longer than half a minute to
@@ -1248,7 +1661,8 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
                 modelsURL: provider.modelsURL,
                 apiKey: apiKey,
                 requestTimeout: requestTimeout,
-                cacheHints: provider.resolvedCacheHints
+                cacheHints: provider.resolvedCacheHints,
+                providerId: provider.id
             )
         case .anthropic:
             self.service = AnthropicCloudChatService()
@@ -1333,6 +1747,13 @@ public nonisolated final class CloudChatClient: @unchecked Sendable {
             tools: tools,
             receipt: receipt
         )
+    }
+
+    /// One deliberately-refused request, to learn a model's effort ladder.
+    /// Transport details (and why a 4xx is normally unbilled) live on the
+    /// service's implementation; the flavor stub answers `.noLadder`.
+    public func probeReasoningLadder(model: String) async -> CloudReasoningProbeOutcome {
+        await service.probeReasoningLadder(model: model)
     }
 
     /// One plain completion, collected with the usage it was billed at.

@@ -539,6 +539,35 @@ public nonisolated enum CloudModelAddress {
         return false
     }
 
+    /// Whether a CONVERSATION's backend is a cloud provider.
+    ///
+    /// The conversation's own model fields decide, and the installed backend is
+    /// consulted only when the conversation names no model at all. That
+    /// precedence is the same one `cloudModelResolution` applies to choose the
+    /// provider to send to, and it has to be, because the two answers are read
+    /// by different screens: a conversation pinned to local weights keeps its
+    /// local Thinking menu while a cloud model happens to be INSTALLED, and a
+    /// conversation pinning a cloud model keeps its Reasoning menu while local
+    /// weights are. Asking the installed backend first made the composer show
+    /// one backend's control for the other backend's conversation (the local
+    /// thinking toggle disappeared, and a cloud effort ladder appeared, for a
+    /// conversation that was going to send to local weights).
+    ///
+    /// A path wins over an id, like the resolver: the session writes both, and
+    /// the path is the field the engine keyed on. A local id pins local even
+    /// when a cloud path is absent, which is what `cloudModelResolution` does
+    /// too -- the two must not disagree about which backend a turn uses.
+    public static func conversationUsesCloudBackend(
+        modelId: String?,
+        modelPath: String?,
+        installedIsCloud: Bool
+    ) -> Bool {
+        if let modelPath, isCloudPath(modelPath) { return true }
+        if let modelId, !modelId.isEmpty { return isCloudModelId(modelId) }
+        if let modelPath, !modelPath.isEmpty { return false }
+        return installedIsCloud
+    }
+
     /// Splits a registry id back into its provider and upstream model id.
     /// The provider id is matched against the configured providers (so
     /// `cloud-model-synthetic-hf:org/name` resolves provider `synthetic`,
@@ -826,6 +855,17 @@ public nonisolated enum CloudModelRegistry {
         defaults.removeObject(forKey: noToolsDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: visionDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: CloudContextPolicy.observedLimitsKey(for: provider.id))
+        // Observed ladders and refusals describe the endpoint that answered;
+        // an operator override describes the model and survives, exactly like
+        // a hand-recorded window.
+        CloudReasoningPolicy.clearEndpointState(forProviderId: provider.id, defaults: defaults)
+        // The durable refusals just went, so the process latches learned from
+        // them must go too. Leaving them made the field stay suppressed until
+        // relaunch, which is exactly the state clearing is meant to leave
+        // behind.
+        CloudReasoningMemory.shared.allowReasoningEffort(
+            endpoint: provider.chatCompletionsURL.absoluteString
+        )
     }
 
     /// Drops every per-provider registration fact: the model list, the
@@ -839,6 +879,7 @@ public nonisolated enum CloudModelRegistry {
         clearEndpointState(for: provider, defaults: defaults)
         defaults.removeObject(forKey: CloudContextPolicy.defaultsKey(for: provider.id))
         defaults.removeObject(forKey: CloudPricingStore.defaultsKey(for: provider.id))
+        CloudReasoningPolicy.clearProviderState(forProviderId: provider.id, defaults: defaults)
     }
 
     /// Unregisters one model without disturbing the rest of the list. A
@@ -881,6 +922,17 @@ public nonisolated enum CloudModelRegistry {
             forModel: providerModelId,
             providerId: provider.id,
             defaults: defaults
+        )
+        CloudReasoningPolicy.removeModel(
+            providerModelId,
+            providerId: provider.id,
+            defaults: defaults
+        )
+        // Its durable refusal is gone, so a re-add inside the same process must
+        // not inherit the old latch.
+        CloudReasoningMemory.shared.allowReasoningEffort(
+            endpoint: provider.chatCompletionsURL.absoluteString,
+            model: providerModelId
         )
     }
 
