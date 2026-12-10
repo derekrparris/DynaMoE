@@ -1284,6 +1284,10 @@ final class CloudReasoningLogicTests: XCTestCase {
             "the rest of the turn stops sending the field"
         )
 
+        // A neighbour's latch is backed by its OWN durable refusal, so the
+        // ladder below must release only the model it answers for.
+        memory.declineReasoningEffort(endpoint: endpoint, model: "n")
+
         XCTAssertTrue(
             CloudReasoningPolicy.applyProbeOutcome(
                 .ladder(["low", "high"]),
@@ -1299,6 +1303,10 @@ final class CloudReasoningLogicTests: XCTestCase {
             "a named ladder replaces the refusal it answers"
         )
         XCTAssertTrue(memory.acceptsReasoningEffort(endpoint: endpoint, model: "m"))
+        XCTAssertFalse(
+            memory.acceptsReasoningEffort(endpoint: endpoint, model: "n"),
+            "one model's ladder is not evidence about its neighbour"
+        )
         XCTAssertEqual(
             CloudReasoningPolicy.resolveChoices(modelId: "m", provider: provider, defaults: defaults),
             .ladder(CloudReasoningLadder(options: ["low", "high"], source: .probe))

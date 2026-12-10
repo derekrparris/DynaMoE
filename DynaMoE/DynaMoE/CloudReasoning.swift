@@ -763,6 +763,11 @@ nonisolated public enum CloudReasoningPolicy {
     /// `.accepted` is the half `.noLadder` could not express: a field the
     /// endpoint took makes a recorded refusal STALE, so it is cleared here.
     /// `.refused` is the only outcome that writes one.
+    ///
+    /// The process latch is released for the model the probe answered for, not
+    /// for the endpoint. A ladder proves what THAT model accepts; a neighbour
+    /// whose withdrawal is still backed by its own durable refusal has not been
+    /// re-armed, and releasing it would teach the send path the same 400 twice.
     @discardableResult
     static func applyProbeOutcome(
         _ outcome: CloudReasoningProbeOutcome,
@@ -782,7 +787,7 @@ nonisolated public enum CloudReasoningPolicy {
                 defaults: defaults
             )
             let cleared = clearRefusal(model: model, providerId: providerId, defaults: defaults)
-            memory.allowReasoningEffort(endpoint: endpoint)
+            memory.allowReasoningEffort(endpoint: endpoint, model: model)
             return merged || cleared
         case .refused:
             let recorded = recordRefusal(model: model, providerId: providerId, defaults: defaults)

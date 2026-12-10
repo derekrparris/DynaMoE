@@ -1090,10 +1090,14 @@ struct CloudProvidersSettingsView: View {
         }
         if !words.isEmpty {
             CloudReasoningPolicy.clearRefusal(model: modelId, providerId: provider.id)
-            // The operator is stating what the model accepts; the process
-            // latch learned from one earlier 400 must not outvote them.
+            // The operator is stating what THIS model accepts; the process
+            // latch learned from one earlier 400 must not outvote them. Scoped
+            // to the model, because a neighbour's latch is still backed by its
+            // own durable refusal and re-arming the field for it would spend
+            // another failed request to learn the same fact.
             CloudReasoningMemory.shared.allowReasoningEffort(
-                endpoint: provider.chatCompletionsURL.absoluteString
+                endpoint: provider.chatCompletionsURL.absoluteString,
+                model: modelId
             )
         }
         // Only this model's draft, and it is REMOVED rather than written back,
@@ -1242,6 +1246,11 @@ struct CloudProvidersSettingsView: View {
                     endpoint: provider.chatCompletionsURL.absoluteString
                 )
                 let overrides = CloudReasoningPolicy.overrides(forProviderId: provider.id)
+                // Models whose probe returned a ladder. The refusal they answer
+                // is cleared BELOW, not inside `applyProbeOutcome`: a ladder is
+                // batched into the whole-map write after the loop, so the shared
+                // application never sees one here, and this set is the only
+                // record of the refusals that write makes stale.
                 var learned: Set<String> = []
                 var probeBudget = 40
                 // A count is not a time bound: forty probes at the request
@@ -1260,10 +1269,16 @@ struct CloudProvidersSettingsView: View {
                     overrides: overrides,
                     refused: CloudReasoningPolicy.refusedModels(forProviderId: provider.id)
                 )
-                // Only what THIS pass observed is written. The write merges, so
-                // an entry for a model this pass never answered survives -- and
-                // a ladder the composer's discovery stored while these probes
-                // were in flight is not overwritten with the pre-probe snapshot.
+                // Ladders are written ONCE, after the loop, while a refusal or
+                // an acceptance is durable the moment its probe answers. Both
+                // rhythms are deliberate: this map is a pre-probe SNAPSHOT held
+                // across up to forty awaits, so its write must be a MERGE that
+                // names its withdrawals rather than a replace, and the store's
+                // one JSON object is rewritten once instead of once per model.
+                // It holds every model this pass answered for, so a ladder the
+                // composer's own discovery stored meanwhile survives, and a
+                // ladder from a probe overrides the catalog entry this map was
+                // seeded with -- the probe was asked because the two disagreed.
                 var observedThisPass: [String: CloudReasoningLadder] = published
                     .filter { chatIdSet.contains($0.key) }
                 for modelId in candidates where !stopProbing {
@@ -1311,7 +1326,10 @@ struct CloudProvidersSettingsView: View {
                 CloudContextPolicy.setObservedLimits(observed, forProviderId: provider.id)
                 // A model the probe just answered is no longer refused; a
                 // refusal kept because probing stopped early is still the last
-                // thing the endpoint said.
+                // thing the endpoint said. This is the ladder branch's half of
+                // `applyProbeOutcome`, and it is not a duplicate: only the
+                // refusal and acceptance branches call the helper, because a
+                // ladder is written by the batch below.
                 for modelId in learned {
                     CloudReasoningPolicy.clearRefusal(model: modelId, providerId: provider.id)
                 }
