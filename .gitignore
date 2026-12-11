@@ -114,6 +114,17 @@ SESSION_CONCURRENCY_PLAN.md
 !.impeccable/live/config.json
 .impeccable/config.local.json
 
+# ==========================================
+# Local implementation plans
+# ==========================================
+# Working plans for in-progress work, kept beside the code they describe rather
+# than in a chat log. They are gitignored for the same reason AGENTS.md is: they
+# describe one developer's path through a change, go stale the moment the work
+# lands, and would otherwise turn into documentation nobody maintains. The
+# durable record of a shipped change belongs in AGENTS.md (invariants) and in the
+# code's own comments.
+SESSION_CONCURRENCY_PLAN.md
+
 # Compiled streaming benchmark binary (built from Benchmarks/dynamoe_stream_bench.swift)
 Benchmarks/dynamoe_stream_bench
 
