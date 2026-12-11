@@ -541,6 +541,13 @@ struct ContentView: View {
     /// Settings because that pane writes the same stores, and read through the
     /// ladder cache's key so a streaming frame does not re-decode them.
     @ObservedObject private var reasoningSignal = CloudReasoningSignal.shared
+    /// Live turns, mirrored for the sidebar. `ContentView` is the WRITER only:
+    /// it never reads the registry from `body`, so this is a plain reference
+    /// rather than an `@ObservedObject`. Observing it would invalidate this
+    /// 10,000-line body on every phase transition — and `withToolActivity` adds
+    /// two per tool call — to redraw a transcript that does not show the mark.
+    /// The rows observe the registry themselves.
+    private let activityRegistry = SessionActivityRegistry.shared
     /// Models this process has already probed, so selecting one repeatedly
     /// does not re-ask the provider.
     @State private var reasoningProbedModelKeys: Set<String> = []
@@ -2153,7 +2160,6 @@ struct ContentView: View {
                     modelName: activeModelDisplayName,
                     metalStatus: metalStatus,
                     currentRssGB: currentRssGB,
-                    isGenerating: isGeneratingText,
                     onNewChat: {
                         // The backend this window is on, inherited rather than
                         // re-chosen: see `newConversationModel`. Nothing is
@@ -2480,6 +2486,23 @@ struct ContentView: View {
             // A session kept alive only because it was generating becomes
             // prunable the moment generation stops, so recheck retention then.
             if !generating {
+                // The read model follows the flag out. Exactly one turn can be
+                // in flight TODAY, so "the flag fell" IS "nothing is running",
+                // and clearing the whole registry is both correct and the
+                // property that makes a stranded indicator impossible rather
+                // than merely unlikely: every exit path — a failure before the
+                // launch, a deleted conversation, a cancelled teardown — lands
+                // on this one line without having to know it exists.
+                //
+                // Slice 4 MUST delete this line rather than narrow it. Once a
+                // second turn can be live, the flag is no longer a global "is
+                // anything running": `publishQueuedGenerationFlags` already
+                // models several queued sessions behind one flag, and the
+                // direct `isGeneratingText = false` assignments elsewhere do
+                // not repoint the registry, so a flag drop raised by one turn
+                // would blank a queued turn's clock until its relaunch started
+                // and republished it.
+                activityRegistry.endAll()
                 applyChatRetention()
                 // A background/interrupted send may have switched the engine to
                 // another conversation's model; restore the selected one so the
@@ -5524,6 +5547,15 @@ struct ContentView: View {
             || (isGeneratingText && activeAgentTurnId != nil
                 && activeAgentTurnSessionId == stoppedSessionId)
         isGeneratingText = false
+        // Stop ends the visible row's mark synchronously. The flag's observer
+        // clears the whole registry a moment later, but that is after a SwiftUI
+        // update pass: a row that kept breathing through a Stop the operator
+        // just pressed would read as a control that did not work.
+        if let stoppedSessionId {
+            activityRegistry.end(sessionId: stoppedSessionId)
+        } else {
+            activityRegistry.endAll()
+        }
         // Cancel the ENGINE turn this window launched, by the id the launch
         // returned. The old priority-blind `cancelActiveTurn()` stopped
         // whatever the engine was running: a cloud chat turn has a
@@ -5584,6 +5616,106 @@ struct ContentView: View {
         if let statusText {
             showStatus(statusText)
         }
+    }
+
+    // MARK: - Session activity (sidebar read model)
+
+    /// Publishes a conversation's live turn, or moves its phase.
+    ///
+    /// Every write goes through here rather than through the registry
+    /// directly, for one reason: this is the single place that knows the
+    /// KIND of the turn, and re-deriving it at five call sites is how a row
+    /// ends up wearing the local mark for a cloud turn. `SessionActivity.Kind
+    /// .resolve` answers from the facts this supplies — the conversation's own
+    /// model fields, with the same precedence `cloudModelResolution(for:)` and
+    /// the send path use — so the icon and the wire cannot disagree about which
+    /// backend a chat is on.
+    ///
+    /// A nil `sessionId` writes nothing: a turn with no conversation has no
+    /// row to draw.
+    private func publishSessionActivity(
+        _ phase: SessionActivity.Phase,
+        sessionId: UUID?,
+        provider: CloudProvider? = nil
+    ) {
+        guard let sessionId else { return }
+        let existing = activityRegistry.activity(for: sessionId)
+        // The precedence lives in `SessionActivity.Kind.resolve`, which is pure
+        // and tested; this supplies the window's facts. The send path's own
+        // provider is the truth, and a standing entry is only consulted when
+        // nothing more specific is known, which is the queued case (the send
+        // has not resolved a provider yet). `providerDisplayName` is the one
+        // field that deliberately survives a re-begin: a queued send re-asserts
+        // its row without having resolved a provider, and dropping the name
+        // captured by the earlier begin would blank the tooltip of a turn that
+        // is still the same turn.
+        let session = sessions.first(where: { $0.id == sessionId })
+        let kind = SessionActivity.Kind.resolve(
+            explicitProviderId: provider?.id,
+            standingKind: existing?.kind,
+            cloudProviderId: session.flatMap { cloudModelResolution(for: $0)?.provider.id },
+            usesAppleFoundationModel: session.map(sessionUsesAppleFoundationModel) ?? false
+        )
+        activityRegistry.begin(
+            SessionActivity(
+                sessionId: sessionId,
+                kind: kind,
+                phase: phase,
+                providerDisplayName: provider?.displayName
+                    ?? existing?.providerDisplayName
+            )
+        )
+    }
+
+    /// Ends one session's row mark at a terminal path.
+    ///
+    /// The `isGeneratingText` observer already reconciles the registry when the
+    /// flag falls, but it fires on a CHANGE: a queued send in another
+    /// conversation can repoint the flag back to `true` before the next SwiftUI
+    /// update pass, so the observer never sees `false` and the finished row
+    /// would strand until the next turn ends (and `hasLocalTurn` would keep the
+    /// engine's pill green for a turn that is over). Ending here, where the
+    /// turn's own task knows it is over, closes that hole. Idempotent, and
+    /// scoped to one session so a queued turn elsewhere keeps its mark.
+    private func endSessionActivity(_ sessionId: UUID?) {
+        guard let sessionId else { return }
+        activityRegistry.end(sessionId: sessionId)
+    }
+
+    /// Clears a session's mark only while it is still `queued`.
+    ///
+    /// The abandoned-relaunch path runs in a `defer` that also covers the case
+    /// where the send was relaunched by a retry: that retry has already
+    /// republished the session as `.preparing` (or `.streaming`), and clearing
+    /// it here would blank the row of a turn that is genuinely running.
+    private func endSessionActivityIfQueued(_ sessionId: UUID?) {
+        guard let sessionId,
+              activityRegistry.activity(for: sessionId)?.phase == .queued else { return }
+        activityRegistry.end(sessionId: sessionId)
+    }
+
+    /// Marks a live turn as spending time in a tool rather than in the model.
+    ///
+    /// Called immediately around each tool dispatch — and deliberately NOT
+    /// around the HITL approval that precedes it, which is time a human is
+    /// deciding, not time a tool is running. The wrap is `defer`-based so a
+    /// throwing or cancelled call still puts the row back.
+    ///
+    /// The phase restored is the one found on the way in, not a hardcoded
+    /// `.streaming`: a turn whose first agent step is a tool call has not
+    /// produced a token yet, and marking it "generating" on the way out would
+    /// claim a first token that never arrived.
+    private func withToolActivity<T>(
+        sessionId: UUID?,
+        _ body: () async -> T
+    ) async -> T {
+        guard let sessionId,
+              let priorPhase = activityRegistry.activity(for: sessionId)?.phase else {
+            return await body()
+        }
+        activityRegistry.setPhase(.runningTool, for: sessionId)
+        defer { activityRegistry.setPhase(priorPhase, for: sessionId) }
+        return await body()
     }
 
     /// True when the given generation still owns the shared generation state.
@@ -5666,6 +5798,7 @@ struct ContentView: View {
         let myGenerationId = generationId
         isGeneratingText = true
         generatingSessionId = sessionId
+        publishSessionActivity(.preparing, sessionId: sessionId)
         // The same turn identity the weights and cloud paths mint. The
         // on-device model has no tool loop, but `Stop` scopes delegated work by
         // this id: leaving the PREVIOUS turn's identity in place let a Stop on
@@ -5796,6 +5929,7 @@ struct ContentView: View {
                     let elapsed = max(now - generationStartTime, 0.001)
                     let approxTokens = AppleFoundationModelService.approximateTokenCount(for: partialText)
                     let tokPerSec = Double(approxTokens) / elapsed
+                    self.activityRegistry.setPhase(.streaming, for: sessionId)
                     self.generatedStreamText = partialText
                     self.responseText = partialText
                     self.generationTotalTokens = approxTokens
@@ -5847,6 +5981,7 @@ struct ContentView: View {
                 let errText = "⚠️ Apple Foundation Model error: \(error.localizedDescription)"
                 self.isGeneratingText = false
                 self.generationTask = nil
+                self.endSessionActivity(sessionId)
                 self.showStatus(errText, kind: .warning)
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == messageId }) {
@@ -5901,6 +6036,7 @@ struct ContentView: View {
 
             self.isGeneratingText = false
             self.generationTask = nil
+            self.endSessionActivity(sessionId)
             self.generatedStreamText = finalText
             self.responseText = finalText
             self.generationTotalTokens = approxTokens
@@ -5995,6 +6131,10 @@ struct ContentView: View {
         let myGenerationId = generationId
         isGeneratingText = true
         generatingSessionId = sessionId
+        // The provider is passed explicitly: this turn is about to send to it,
+        // whatever the conversation's stored fields say, and the row must name
+        // the backend that is actually answering.
+        publishSessionActivity(.preparing, sessionId: sessionId, provider: provider)
         // Ownership stamps the harness like the weights path does: a
         // `spawn_subagent` issued by this turn is parented to THIS session.
         // Without it the subagent inherits whatever local conversation ran
@@ -6178,6 +6318,7 @@ struct ContentView: View {
                 guard self.ownsGeneration(generation) else { return }
                 self.isGeneratingText = false
                 self.generationTask = nil
+                self.endSessionActivity(sessionId)
                 self.showStatus("⚠️ This conversation was closed — the turn ended.", kind: .warning)
             }
             // One pre-flight pass and one overflow-recovery pass per run.
@@ -6588,6 +6729,11 @@ struct ContentView: View {
                         firstDeltaAt = now
                     }
                     guard self.ownsGeneration(myGenerationId) else { return }
+                    // First tokens are flowing, so the row stops saying
+                    // "preparing". Mirrors the weights and on-device paths; the
+                    // registry no-ops after the first move, so this is a
+                    // dictionary read per throttled frame, not a publish.
+                    self.activityRegistry.setPhase(.streaming, for: sessionId)
                     let elapsed = max(now - generationStartTime, 0.001)
                     // Count reasoning + content, matching the finalizer, so the
                     // header speed converges to the footer's final number and
@@ -6930,6 +7076,7 @@ struct ContentView: View {
                     }
                     self.isGeneratingText = false
                     self.generationTask = nil
+                    self.endSessionActivity(sessionId)
                     // Earlier steps (and any summarizer pass) were billed even
                     // though this one failed. The status line is the only place
                     // that total is reported on this path; the transcript row
@@ -7085,6 +7232,7 @@ struct ContentView: View {
                         if self.ownsGeneration(myGenerationId) {
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Tool execution stopped by user.")
                         }
                         return
@@ -7241,6 +7389,7 @@ struct ContentView: View {
 
                 self.isGeneratingText = false
                 self.generationTask = nil
+                self.endSessionActivity(sessionId)
                 self.generatedStreamText = latestText
                 self.thinkingText = latestThinking
                 self.responseText = latestText
@@ -7451,19 +7600,21 @@ struct ContentView: View {
                 return (true, ranComplete, false)
             }
 
-            let execResult = await agent.executeTool(
-                call: parsedCall,
-                workingDirectory: baseWorkingDirectory,
-                maxOutputLength: maxToolOutputLength,
-                mode: mode,
-                turnId: turnId,
-                sessionId: sessionId,
-                approvedSubQEndpoint: subQEndpoint,
-                approvedApplyDestination: applyDestination,
-                // A bypassed card is not a reviewed command: this call's
-                // children get the allowlist, not the operator's credentials.
-                unreviewed: turboBypasses
-            )
+            let execResult = await self.withToolActivity(sessionId: sessionId) {
+                await agent.executeTool(
+                    call: parsedCall,
+                    workingDirectory: baseWorkingDirectory,
+                    maxOutputLength: maxToolOutputLength,
+                    mode: mode,
+                    turnId: turnId,
+                    sessionId: sessionId,
+                    approvedSubQEndpoint: subQEndpoint,
+                    approvedApplyDestination: applyDestination,
+                    // A bypassed card is not a reviewed command: this call's
+                    // children get the allowlist, not the operator's credentials.
+                    unreviewed: turboBypasses
+                )
+            }
             agent.recordToolCallOutcome(
                 toolName: call.name,
                 outcome: execResult.record.status.toolCallOutcome
@@ -7607,6 +7758,7 @@ struct ContentView: View {
             let err = "❌ Metal or Tokenizer not ready for text generation. Please load model and tokenizer in Settings."
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             if let sId = sessionId, let mId = messageId,
                let sIdx = sessions.firstIndex(where: { $0.id == sId }),
                let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -7631,6 +7783,7 @@ struct ContentView: View {
             let err = "⚠️ Please enter a prompt to generate text."
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             showStatus(err, kind: .warning)
             // See the model-not-ready branch: a carried claim has no owner
             // beyond this call.
@@ -7646,6 +7799,7 @@ struct ContentView: View {
         if let sessionId, !sessions.contains(where: { $0.id == sessionId }) {
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             slotCarry?.release()
             return false
         }
@@ -7717,7 +7871,14 @@ struct ContentView: View {
             // the send sat queued behind the preemption, and without this the
             // task relaunched the stopped turn as soon as the engine drained.
             let relaunchKey = UUID()
-            if let sessionId { deferredRelaunchSessions[relaunchKey] = sessionId }
+            if let sessionId {
+                deferredRelaunchSessions[relaunchKey] = sessionId
+                // A send waiting for the engine is visible in the pane as
+                // WAITING, not as working: `defer` clears it either way when
+                // this task exits, and the launch itself republishes
+                // `.preparing` the moment it really starts.
+                publishSessionActivity(.queued, sessionId: sessionId)
+            }
             deferredRelaunchTasks[relaunchKey] = Task { @MainActor in
                 // Whether the launch below actually started. Only an abandoned
                 // relaunch has a stranded placeholder to clear: a launch that
@@ -7733,6 +7894,14 @@ struct ContentView: View {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     self.releaseQueuedGenerationFlags(ifOwnedBy: sessionId)
+                    // An abandoned relaunch (a Stop, a lost claim, a deleted
+                    // conversation) leaves nothing running, so its queued mark
+                    // must not outlive it. A launch that DID start republished
+                    // this session as `.preparing`, so only the still-queued
+                    // entry is cleared here.
+                    if !launched {
+                        self.endSessionActivityIfQueued(sessionId)
+                    }
                     // Every early exit below (a Stop, a lost claim, a deleted
                     // conversation) leaves the placeholder this send appended
                     // exactly as it was: an empty bubble spinning forever,
@@ -7904,7 +8073,14 @@ struct ContentView: View {
             generationTask = nil
             // Tracked so Stop can cancel it — see the preemption branch above.
             let relaunchKey = UUID()
-            if let sessionId { deferredRelaunchSessions[relaunchKey] = sessionId }
+            if let sessionId {
+                deferredRelaunchSessions[relaunchKey] = sessionId
+                // A send waiting for the engine is visible in the pane as
+                // WAITING, not as working: `defer` clears it either way when
+                // this task exits, and the launch itself republishes
+                // `.preparing` the moment it really starts.
+                publishSessionActivity(.queued, sessionId: sessionId)
+            }
             deferredRelaunchTasks[relaunchKey] = Task { @MainActor in
                 // Whether the launch below actually started. Only an abandoned
                 // relaunch has a stranded placeholder to clear: a launch that
@@ -7916,6 +8092,14 @@ struct ContentView: View {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     self.releaseQueuedGenerationFlags(ifOwnedBy: sessionId)
+                    // An abandoned relaunch (a Stop, a lost claim, a deleted
+                    // conversation) leaves nothing running, so its queued mark
+                    // must not outlive it. A launch that DID start republished
+                    // this session as `.preparing`, so only the still-queued
+                    // entry is cleared here.
+                    if !launched {
+                        self.endSessionActivityIfQueued(sessionId)
+                    }
                     // See the preemption branch: an early exit here strands an
                     // empty spinning bubble, because no turn ever runs to clear
                     // its `isThinking`.
@@ -8087,6 +8271,7 @@ struct ContentView: View {
             let err = "❌ Tokenizer failed to encode prompt: \(error.localizedDescription)"
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             showStatus(err, kind: .warning)
             return false
         }
@@ -8095,6 +8280,7 @@ struct ContentView: View {
             let err = "⚠️ Prompt tokenization produced 0 tokens."
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             showStatus(err, kind: .warning)
             return false
         }
@@ -8145,6 +8331,7 @@ struct ContentView: View {
             let err = (error as? CompletionLaunchError)?.errorDescription ?? "❌ Failed to launch generation: \(error.localizedDescription)"
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             if let sId = sessionId, let mId = messageId,
                let sIdx = sessions.firstIndex(where: { $0.id == sId }),
                let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -8196,6 +8383,11 @@ struct ContentView: View {
 
         isGeneratingText = true
         generatingSessionId = sessionId ?? selectedSessionId ?? sessions.first?.id
+        // The row goes live here, not at the first token: rendering and
+        // tokenizing a long history is seconds a user waits through, and a
+        // pane that stayed dark for it would read as a send that did not
+        // register.
+        publishSessionActivity(.preparing, sessionId: generatingSessionId)
         AgentHarness.shared.currentSessionId = generatingSessionId
         generatedStreamText = ""
         thinkingText = ""
@@ -8256,6 +8448,12 @@ struct ContentView: View {
                     streamedResponse = frame.responseText
                     streamedTokens = frame.tokensGenerated
                     await MainActor.run {
+                        // A no-op after the first frame (the registry compares
+                        // before publishing), so this does not write the
+                        // sidebar's dictionary per token.
+                        if let liveSession = sessionId ?? self.generatingSessionId {
+                            self.activityRegistry.setPhase(.streaming, for: liveSession)
+                        }
                         self.generatedStreamText = frame.rawText
                         self.thinkingText = frame.thinkingText
                         self.responseText = frame.responseText
@@ -8355,6 +8553,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus(failure.message)
                             if let sId = sessionId, let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
@@ -8367,6 +8566,7 @@ struct ContentView: View {
                         await MainActor.run {
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus(failure.message)
                             if let sId = sessionId, let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
@@ -8383,6 +8583,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus(failure.message)
                             if let sId = sessionId, let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
@@ -8508,6 +8709,7 @@ struct ContentView: View {
                 if !willContinueAgent {
                     self.isGeneratingText = false
                     self.generationTask = nil
+                    self.endSessionActivity(sessionId)
                 }
                 self.generatedStreamText = finalDecoded
                 self.thinkingText = finalThink
@@ -8727,6 +8929,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Tool execution stopped by user.")
                             if let sId = sessionId, let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
@@ -8893,18 +9096,20 @@ struct ContentView: View {
                             return
                         }
 
-                        let execResult = await AgentHarness.shared.executeTool(
-                            call: call,
-                            workingDirectory: baseWdURL,
-                            maxOutputLength: self.maxToolOutputLength,
-                            mode: turnMode,
-                            turnId: agentTurnId,
-                            sessionId: sessionId,
-                            approvedSubQEndpoint: subQEndpoint,
-                            approvedApplyDestination: applyDestination,
-                            // See the local path: a Turbo bypass is not a review.
-                            unreviewed: turboBypasses
-                        )
+                        let execResult = await self.withToolActivity(sessionId: sessionId) {
+                            await AgentHarness.shared.executeTool(
+                                call: call,
+                                workingDirectory: baseWdURL,
+                                maxOutputLength: self.maxToolOutputLength,
+                                mode: turnMode,
+                                turnId: agentTurnId,
+                                sessionId: sessionId,
+                                approvedSubQEndpoint: subQEndpoint,
+                                approvedApplyDestination: applyDestination,
+                                // See the local path: a Turbo bypass is not a review.
+                                unreviewed: turboBypasses
+                            )
+                        }
                         responseSlots[actionableCallIndices[idx]] = execResult.resultJSON
                         AgentHarness.shared.recordToolCallOutcome(
                             toolName: call.name,
@@ -8953,6 +9158,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
                         return
@@ -9285,6 +9491,7 @@ struct ContentView: View {
                         await MainActor.run {
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             if let notice = AgentStepBudget.runEndNotice(
                                 anyCompleted: anyCompleted,
                                 loopGuardTripped: toolFailureLoop,
@@ -9313,6 +9520,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
                         return
@@ -9382,6 +9590,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
                         return

@@ -7,6 +7,14 @@ import SwiftUI
 
 struct SidebarView: View {
     @ObservedObject private var zoomManager = AppZoomManager.shared
+    /// Which conversations are live, and on what. Observed here rather than
+    /// handed down as a single flag: the pane asks per ROW, and one shared
+    /// boolean could only ever say "something, somewhere, is running".
+    ///
+    /// This is the only reader of the registry. It publishes only on a real
+    /// transition (the registry compares before writing), so a streaming frame
+    /// that changes no phase does not re-evaluate this body.
+    @ObservedObject private var activityRegistry = SessionActivityRegistry.shared
     @Binding var sessions: [ChatSession]
     @Binding var selectedSessionId: UUID?
     @Binding var isSettingsPresented: Bool
@@ -14,7 +22,6 @@ struct SidebarView: View {
     var modelName: String?
     var metalStatus: String
     var currentRssGB: Double
-    var isGenerating: Bool
     var onNewChat: () -> Void
     var onDeleteSession: (UUID) -> Void
 
@@ -64,6 +71,7 @@ struct SidebarView: View {
                             SidebarSessionRow(
                                 session: session,
                                 isSelected: session.id == selectedSessionId,
+                                activity: activityRegistry.activity(for: session.id),
                                 zoomScale: zoomManager.zoomScale,
                                 onSelect: {
                                     selectedSessionId = session.id
@@ -96,8 +104,14 @@ struct SidebarView: View {
                 if let model = modelName {
                     let attributedGB = WorkingSetManager.shared.attributedMemoryGB
                     HStack(spacing: 6) {
+                        // The pill speaks for the ENGINE, so it greens on a
+                        // LOCAL turn only. A cloud turn in another chat is
+                        // real work, but the model named beside this dot is
+                        // not the one doing it — and before the sidebar had a
+                        // per-row source, that was exactly what the green
+                        // claimed.
                         Circle()
-                            .fill(isGenerating ? Color.green : Color.purple)
+                            .fill(activityRegistry.hasLocalTurn ? Color.green : Color.purple)
                             .frame(width: max(5, 7 * zoomManager.zoomScale), height: max(5, 7 * zoomManager.zoomScale))
                         Text(model)
                             .font(.system(size: max(9, 11 * zoomManager.zoomScale), weight: .medium))
@@ -162,6 +176,17 @@ struct SidebarSettingsButton: View {
 struct SidebarSessionRow: View {
     let session: ChatSession
     let isSelected: Bool
+    /// This conversation's live turn, or nil when nothing is running in it.
+    ///
+    /// Passed per row rather than read from the shared dictionary so the row has
+    /// no opinion about WHERE the value came from — but be honest about what
+    /// this does and does not buy: `SidebarView` observes the registry, so any
+    /// publish re-evaluates the whole list, and the closures below are not
+    /// `Equatable`, so nothing short-circuits the redraw. What actually keeps a
+    /// streaming frame from churning the pane is the compare-before-publish
+    /// guard in `SessionActivityRegistry.begin`/`setPhase`: a per-token phase
+    /// write that changes nothing never publishes at all.
+    var activity: SessionActivity? = nil
     var zoomScale: CGFloat = 1.0
     let onSelect: () -> Void
     let onRename: (String) -> Void
@@ -173,9 +198,14 @@ struct SidebarSessionRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: "bubble.left")
-                .font(.system(size: max(9.5, 12 * zoomScale)))
-                .foregroundColor(isSelected ? .purple : .secondary)
+            // The idle bubble, or the live mark for a turn in flight. Kept in
+            // the rename state too: it is the row's status column, and a chat
+            // that is generating while being renamed is still generating.
+            SessionActivityIcon(
+                activity: activity,
+                isSelected: isSelected,
+                zoomScale: zoomScale
+            )
 
             if isRenaming {
                 TextField("Session name", text: $draftTitle)
