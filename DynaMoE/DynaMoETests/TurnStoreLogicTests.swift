@@ -1,0 +1,299 @@
+//
+//  TurnStoreLogicTests.swift
+//  DynaMoETests
+//
+//  Pure-logic coverage for the per-conversation turn store.
+//
+//  The store exists so the window's turn facts stop being single-slot globals.
+//  Its invariants are exactly the ones that make the refactor a refactor, so
+//  they are worth pinning without a window, an engine or a model: every case
+//  here is a state machine over `TurnStore` and costs nothing to run.
+//
+
+import XCTest
+@testable import DynaMoE
+
+@MainActor
+final class TurnStoreLogicTests: XCTestCase {
+
+    private let chatA = UUID()
+    private let chatB = UUID()
+
+    // MARK: - Ownership
+
+    /// The predicate a superseded task relies on: once the record is gone the
+    /// old generation owns nothing, and it says so for the SESSION it named
+    /// rather than for the window.
+    func testATurnStopsOwningItsSessionOnceItEnds() {
+        var store = TurnStore()
+        let id = store.begin(sessionId: chatA, isContinuation: false)
+        XCTAssertTrue(store.ownsTurn(sessionId: chatA, generationId: id))
+
+        store.end(chatA)
+        XCTAssertFalse(store.ownsTurn(sessionId: chatA, generationId: id))
+        XCTAssertFalse(store.isGenerating)
+    }
+
+    /// An id that has moved to another conversation's record is not the other
+    /// turn's to touch. Keying by id alone was exact only while the window could
+    /// hold one generation.
+    func testAnIdDoesNotCarryAcrossSessions() {
+        var store = TurnStore()
+        let idA = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatB, isContinuation: false)
+
+        XCTAssertTrue(store.ownsTurn(sessionId: chatA, generationId: idA))
+        XCTAssertFalse(store.ownsTurn(sessionId: chatB, generationId: idA))
+    }
+
+    func testANilSessionOwnsNothing() {
+        var store = TurnStore()
+        let id = store.begin(sessionId: chatA, isContinuation: false)
+        XCTAssertFalse(store.ownsTurn(sessionId: nil, generationId: id))
+    }
+
+    /// Ids never repeat, whoever asks: that is the one fact the counter keeps
+    /// global on purpose.
+    func testEveryBeginMintsAFreshId() {
+        var store = TurnStore()
+        var seen: Set<UInt64> = []
+        for _ in 0..<8 {
+            seen.insert(store.begin(sessionId: UUID(), isContinuation: false))
+        }
+        XCTAssertEqual(seen.count, 8)
+    }
+
+    // MARK: - Continuations
+
+    /// A continuation re-asserts the record its own step already has, and keeps
+    /// the task handle so a Stop BETWEEN two steps still reaches the turn.
+    func testAContinuationKeepsTheTaskHandleForAStopBetweenSteps() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+        let handle = Task<Void, Never> {}
+        store.setTask(handle, for: chatA)
+        store.setEngineTurnId(42, for: chatA)
+
+        _ = store.begin(sessionId: chatA, isContinuation: true)
+        XCTAssertNotNil(store.record(chatA)?.task)
+        XCTAssertEqual(store.record(chatA)?.engineTurnId, 42)
+    }
+
+    /// A FRESH turn must not inherit anything. A record stranded by an abandoned
+    /// relaunch would otherwise hand its finished handle to the next send, which
+    /// is the shape that made the old flag unreleasable.
+    func testAFreshTurnInheritsNothing() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+        store.setTask(Task<Void, Never> {}, for: chatA)
+        store.setEngineTurnId(7, for: chatA)
+
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+        XCTAssertNil(store.record(chatA)?.task)
+        XCTAssertNil(store.record(chatA)?.engineTurnId)
+    }
+
+    // MARK: - Parking
+
+    /// The park is what keeps the send gate shut and the Stop control drawn for
+    /// a send that is only WAITING. It must carry no generation id, or a step
+    /// still unwinding from the turn that deferred would read the wait as
+    /// ownership of its own state.
+    func testAParkVouchesForNoGeneration() {
+        var store = TurnStore()
+        let previous = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.park(sessionId: chatA)
+
+        XCTAssertTrue(store.isGenerating)
+        XCTAssertNil(store.record(chatA)?.generationId)
+        XCTAssertNil(store.record(chatA)?.task)
+        XCTAssertEqual(store.record(chatA)?.isQueued, true)
+        XCTAssertFalse(store.ownsTurn(sessionId: chatA, generationId: previous))
+    }
+
+    /// A park replaces the deferring step's own record, task handle included.
+    /// Guarding on `task == nil` made the park a no-op for exactly the case that
+    /// needed it: the record kept the old generation id and `isQueued == false`,
+    /// so an abandoned relaunch could never end it and every composer refused
+    /// sends over a finished task.
+    func testAParkReplacesTheDeferringStepsOwnRecord() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: true)
+        store.setTask(Task<Void, Never> {}, for: chatA)
+
+        _ = store.park(sessionId: chatA)
+        XCTAssertNil(store.record(chatA)?.task)
+        XCTAssertEqual(store.record(chatA)?.isQueued, true)
+    }
+
+    /// The regression this token exists for. A preemption retry that loses its
+    /// claim re-enters the slot wait from INSIDE the outer task, which parks
+    /// again and registers its own wait; the outer task then unwinds. Clearing
+    /// by state alone let the outer exit blank the inner wait's record, which
+    /// reopened the send gate and dropped the Stop control for the rest of that
+    /// wait — and the second send it accepted raced the queued one.
+    func testAnOuterParkCannotEndTheInnerWaitItPreceded() {
+        var store = TurnStore()
+        let outerToken = store.park(sessionId: chatA)
+        let innerToken = store.park(sessionId: chatA)
+        XCTAssertNotEqual(outerToken, innerToken)
+
+        XCTAssertFalse(store.endPark(sessionId: chatA, token: outerToken))
+        XCTAssertEqual(store.record(chatA)?.parkToken, innerToken, "the inner wait is still queued")
+        XCTAssertTrue(store.isGenerating, "so the send gate is still shut")
+
+        XCTAssertTrue(store.endPark(sessionId: chatA, token: innerToken))
+        XCTAssertNil(store.record(chatA))
+        XCTAssertFalse(store.isGenerating)
+    }
+
+    /// Ending a park must not blank a record that has since LAUNCHED: the
+    /// retry republished the session and installed a real turn.
+    func testAParkCannotEndALaunchedTurn() {
+        var store = TurnStore()
+        let token = store.park(sessionId: chatA)
+        let launched = store.begin(sessionId: chatA, isContinuation: false)
+
+        XCTAssertFalse(store.endPark(sessionId: chatA, token: token))
+        XCTAssertEqual(store.record(chatA)?.generationId, launched)
+    }
+
+    /// A park that never launched is ended by its own token, and takes its
+    /// sidebar row with it (the row's owner is `ContentView.endTurn`; here the
+    /// store's half is that nothing is left claiming the session).
+    func testASingleParkEndsOnItsOwnToken() {
+        var store = TurnStore()
+        let token = store.park(sessionId: chatA)
+        XCTAssertTrue(store.endPark(sessionId: chatA, token: token))
+        XCTAssertNil(store.record(chatA))
+        XCTAssertFalse(store.isGenerating)
+    }
+
+    // MARK: - Identity lifetime
+
+    /// The identity OUTLIVES the turn it was minted for: a continuation arriving
+    /// after the record is gone still carries its turn id, which is what scopes a
+    /// Stop to the runs THIS turn spawned instead of an earlier turn's.
+    func testAnIdentitySurvivesTheTurnThatMintedIt() {
+        var store = TurnStore()
+        let turnId = UUID()
+        store.beginIdentity(sessionId: chatA, agentTurnId: turnId)
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+
+        store.end(chatA)
+        XCTAssertEqual(store.identity(chatA)?.agentTurnId, turnId)
+    }
+
+    /// ...but its MODE does not. The turn is over, so a continuation that somehow
+    /// arrives afterwards must not inherit a mode from it; the next send resolves
+    /// a fresh one at step 0.
+    func testEndingATurnDropsItsModeAndKeepsItsIdentity() {
+        var store = TurnStore()
+        let turnId = UUID()
+        store.beginIdentity(sessionId: chatA, agentTurnId: turnId)
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+        store.setMode(.plan, for: chatA)
+
+        store.end(chatA)
+        XCTAssertNil(store.mode(chatA))
+        XCTAssertEqual(store.identity(chatA)?.agentTurnId, turnId)
+    }
+
+    /// A DELETED conversation has no continuations left to serve, so nothing of
+    /// it survives. An identity per conversation ever generated in is a leak the
+    /// single-slot version could not have had.
+    func testForgetPurgesEverythingHeldForADeletedConversation() {
+        var store = TurnStore()
+        store.beginIdentity(sessionId: chatA, agentTurnId: UUID())
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+        store.setMode(.plan, for: chatA)
+
+        store.forget(chatA)
+        XCTAssertNil(store.identity(chatA))
+        XCTAssertNil(store.record(chatA))
+        XCTAssertFalse(store.knownSessionIds.contains(chatA))
+    }
+
+    /// Deleting chat A must not disturb chat B's turn.
+    func testForgettingOneConversationLeavesTheOthersTurn() {
+        var store = TurnStore()
+        let b = store.begin(sessionId: chatB, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+
+        store.forget(chatA)
+        XCTAssertTrue(store.ownsTurn(sessionId: chatB, generationId: b))
+        XCTAssertEqual(store.liveSessionIds, [chatB])
+    }
+
+    /// A continuation carries the identity it was minted with; a fresh send
+    /// replaces it.
+    func testContinuationsCarryTheIdentityAndFreshSendsReplaceIt() {
+        var store = TurnStore()
+        let first = store.continueIdentity(sessionId: chatA, isContinuation: false)
+        XCTAssertEqual(store.continueIdentity(sessionId: chatA, isContinuation: true), first)
+
+        let fresh = store.continueIdentity(sessionId: chatA, isContinuation: false)
+        XCTAssertNotEqual(fresh, first)
+        XCTAssertEqual(store.identity(chatA)?.agentTurnId, fresh)
+    }
+
+    // MARK: - Questions the window asks
+
+    func testIsGeneratingTracksRecordsNotAssignments() {
+        var store = TurnStore()
+        XCTAssertFalse(store.isGenerating)
+        XCTAssertNil(store.liveSessionId)
+
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+        XCTAssertTrue(store.isGenerating)
+        XCTAssertEqual(store.liveSessionId, chatA)
+
+        store.end(chatA)
+        XCTAssertFalse(store.isGenerating)
+        XCTAssertNil(store.liveSessionId)
+    }
+
+    /// Retention and the sidebar reconcile ask which conversations a turn names.
+    /// A park names one, so its conversation cannot be evicted out from under the
+    /// wait.
+    func testLiveSessionIdsIncludesParkedWaits() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.park(sessionId: chatB)
+
+        XCTAssertEqual(store.liveSessionIds, [chatA, chatB])
+        XCTAssertEqual(Set(store.parkedSessionIds), [chatB])
+    }
+
+    /// `hasLiveTask` is the mode-change lock: a park has no task yet, so it must
+    /// not present itself as one.
+    func testHasLiveTaskIgnoresParksAndFinishedSteps() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+        XCTAssertFalse(store.hasLiveTask)
+
+        store.setTask(Task<Void, Never> {}, for: chatA)
+        XCTAssertTrue(store.hasLiveTask)
+
+        _ = store.park(sessionId: chatB)
+        XCTAssertTrue(store.hasLiveTask, "chat A's task still counts")
+
+        store.end(chatA)
+        XCTAssertFalse(store.hasLiveTask)
+    }
+
+    /// Every terminator is safe to call twice, and on a conversation that never
+    /// had a turn: the exit paths do not coordinate with each other.
+    func testEndingIsIdempotentAndInertWhenNothingIsLive() {
+        var store = TurnStore()
+        store.end(chatA)
+        store.end(nil)
+        store.forget(nil)
+        XCTAssertFalse(store.isGenerating)
+
+        _ = store.begin(sessionId: chatA, isContinuation: false)
+        store.end(chatA)
+        store.end(chatA)
+        XCTAssertFalse(store.isGenerating)
+    }
+}
