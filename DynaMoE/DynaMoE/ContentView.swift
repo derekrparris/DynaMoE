@@ -541,6 +541,9 @@ struct ContentView: View {
     /// Settings because that pane writes the same stores, and read through the
     /// ladder cache's key so a streaming frame does not re-decode them.
     @ObservedObject private var reasoningSignal = CloudReasoningSignal.shared
+    /// Live turns, mirrored for the sidebar. `ContentView` is the writer; the
+    /// registry is the read model the rows observe.
+    @ObservedObject private var activityRegistry = SessionActivityRegistry.shared
     /// Models this process has already probed, so selecting one repeatedly
     /// does not re-ask the provider.
     @State private var reasoningProbedModelKeys: Set<String> = []
@@ -2153,7 +2156,6 @@ struct ContentView: View {
                     modelName: activeModelDisplayName,
                     metalStatus: metalStatus,
                     currentRssGB: currentRssGB,
-                    isGenerating: isGeneratingText,
                     onNewChat: {
                         // The backend this window is on, inherited rather than
                         // re-chosen: see `newConversationModel`. Nothing is
@@ -2480,6 +2482,14 @@ struct ContentView: View {
             // A session kept alive only because it was generating becomes
             // prunable the moment generation stops, so recheck retention then.
             if !generating {
+                // The read model follows the flag out. Exactly one turn can be
+                // in flight, so "the flag fell" IS "nothing is running", and
+                // clearing the whole registry is both correct and the property
+                // that makes a stranded indicator impossible rather than
+                // merely unlikely: every exit path — a failure before the
+                // launch, a deleted conversation, a cancelled teardown — lands
+                // on this one line without having to know it exists.
+                activityRegistry.endAll()
                 applyChatRetention()
                 // A background/interrupted send may have switched the engine to
                 // another conversation's model; restore the selected one so the
@@ -5524,6 +5534,15 @@ struct ContentView: View {
             || (isGeneratingText && activeAgentTurnId != nil
                 && activeAgentTurnSessionId == stoppedSessionId)
         isGeneratingText = false
+        // Stop ends the visible row's mark synchronously. The flag's observer
+        // clears the whole registry a moment later, but that is after a SwiftUI
+        // update pass: a row that kept breathing through a Stop the operator
+        // just pressed would read as a control that did not work.
+        if let stoppedSessionId {
+            activityRegistry.end(sessionId: stoppedSessionId)
+        } else {
+            activityRegistry.endAll()
+        }
         // Cancel the ENGINE turn this window launched, by the id the launch
         // returned. The old priority-blind `cancelActiveTurn()` stopped
         // whatever the engine was running: a cloud chat turn has a
@@ -5584,6 +5603,101 @@ struct ContentView: View {
         if let statusText {
             showStatus(statusText)
         }
+    }
+
+    // MARK: - Session activity (sidebar read model)
+
+    /// Publishes a conversation's live turn, or moves its phase.
+    ///
+    /// Every write goes through here rather than through the registry
+    /// directly, for one reason: this is the single place that knows the
+    /// KIND of the turn, and re-deriving it at six call sites is how a row
+    /// ends up wearing the local mark for a cloud turn. `resolveActivityKind`
+    /// answers from the conversation's own model fields — the same precedence
+    /// `supportsThinking(for:)` and the send path use — so the icon and the
+    /// wire cannot disagree about which backend a chat is on.
+    ///
+    /// A nil `sessionId` writes nothing: a turn with no conversation has no
+    /// row to draw.
+    private func publishSessionActivity(
+        _ phase: SessionActivity.Phase,
+        sessionId: UUID?,
+        provider: CloudProvider? = nil
+    ) {
+        guard let sessionId else { return }
+        let existing = activityRegistry.activity(for: sessionId)
+        // The send path's own provider is the truth; a standing entry is only
+        // consulted when nothing more specific is known, which is the queued
+        // case (the send has not resolved a provider yet).
+        let kind = provider.map { SessionActivity.Kind.cloud(providerId: $0.id) }
+            ?? existing?.kind
+            ?? resolveActivityKind(for: sessionId)
+        activityRegistry.begin(
+            SessionActivity(
+                sessionId: sessionId,
+                kind: kind,
+                phase: phase,
+                providerDisplayName: provider?.displayName
+                    ?? existing?.providerDisplayName,
+                startedAt: existing?.startedAt ?? Date()
+            )
+        )
+    }
+
+    /// Which backend a conversation's turn is running on.
+    ///
+    /// A cloud PROVIDER handed in by the send path is authoritative — the send
+    /// resolved it and is about to use it. Otherwise the conversation's own
+    /// fields decide, with the installed backend as the fallback for a chat
+    /// that names no model; that is the same precedence
+    /// `CloudModelAddress.conversationUsesCloudBackend` applies, so a
+    /// conversation pinned to local weights keeps the local mark even while a
+    /// cloud model is installed.
+    private func resolveActivityKind(
+        for sessionId: UUID,
+        provider: CloudProvider? = nil
+    ) -> SessionActivity.Kind {
+        if let provider { return .cloud(providerId: provider.id) }
+        guard let session = sessions.first(where: { $0.id == sessionId }) else {
+            return .localWeights
+        }
+        if let cloud = cloudModelResolution(for: session) {
+            return .cloud(providerId: cloud.provider.id)
+        }
+        if sessionUsesAppleFoundationModel(session) {
+            return .appleFoundationModel
+        }
+        return .localWeights
+    }
+
+    /// Clears a session's mark only while it is still `queued`.
+    ///
+    /// The abandoned-relaunch path runs in a `defer` that also covers the case
+    /// where the send was relaunched by a retry: that retry has already
+    /// republished the session as `.preparing` (or `.streaming`), and clearing
+    /// it here would blank the row of a turn that is genuinely running.
+    private func endSessionActivityIfQueued(_ sessionId: UUID?) {
+        guard let sessionId,
+              activityRegistry.activity(for: sessionId)?.phase == .queued else { return }
+        activityRegistry.end(sessionId: sessionId)
+    }
+
+    /// Marks a live turn as spending time in a tool rather than in the model.
+    ///
+    /// Called immediately around each tool dispatch. The wrap is `defer`-based
+    /// so a throwing or cancelled call still returns the row to `.streaming`
+    /// instead of leaving it with the tool dot for the rest of the run.
+    private func withToolActivity<T>(
+        sessionId: UUID?,
+        _ body: () async -> T
+    ) async -> T {
+        guard let sessionId,
+              activityRegistry.activity(for: sessionId) != nil else {
+            return await body()
+        }
+        activityRegistry.setPhase(.runningTool, for: sessionId)
+        defer { activityRegistry.setPhase(.streaming, for: sessionId) }
+        return await body()
     }
 
     /// True when the given generation still owns the shared generation state.
@@ -5666,6 +5780,7 @@ struct ContentView: View {
         let myGenerationId = generationId
         isGeneratingText = true
         generatingSessionId = sessionId
+        publishSessionActivity(.preparing, sessionId: sessionId)
         // The same turn identity the weights and cloud paths mint. The
         // on-device model has no tool loop, but `Stop` scopes delegated work by
         // this id: leaving the PREVIOUS turn's identity in place let a Stop on
@@ -5796,6 +5911,7 @@ struct ContentView: View {
                     let elapsed = max(now - generationStartTime, 0.001)
                     let approxTokens = AppleFoundationModelService.approximateTokenCount(for: partialText)
                     let tokPerSec = Double(approxTokens) / elapsed
+                    self.activityRegistry.setPhase(.streaming, for: sessionId)
                     self.generatedStreamText = partialText
                     self.responseText = partialText
                     self.generationTotalTokens = approxTokens
@@ -5995,6 +6111,10 @@ struct ContentView: View {
         let myGenerationId = generationId
         isGeneratingText = true
         generatingSessionId = sessionId
+        // The provider is passed explicitly: this turn is about to send to it,
+        // whatever the conversation's stored fields say, and the row must name
+        // the backend that is actually answering.
+        publishSessionActivity(.preparing, sessionId: sessionId, provider: provider)
         // Ownership stamps the harness like the weights path does: a
         // `spawn_subagent` issued by this turn is parented to THIS session.
         // Without it the subagent inherits whatever local conversation ran
@@ -7451,19 +7571,21 @@ struct ContentView: View {
                 return (true, ranComplete, false)
             }
 
-            let execResult = await agent.executeTool(
-                call: parsedCall,
-                workingDirectory: baseWorkingDirectory,
-                maxOutputLength: maxToolOutputLength,
-                mode: mode,
-                turnId: turnId,
-                sessionId: sessionId,
-                approvedSubQEndpoint: subQEndpoint,
-                approvedApplyDestination: applyDestination,
-                // A bypassed card is not a reviewed command: this call's
-                // children get the allowlist, not the operator's credentials.
-                unreviewed: turboBypasses
-            )
+            let execResult = await self.withToolActivity(sessionId: sessionId) {
+                await agent.executeTool(
+                    call: parsedCall,
+                    workingDirectory: baseWorkingDirectory,
+                    maxOutputLength: maxToolOutputLength,
+                    mode: mode,
+                    turnId: turnId,
+                    sessionId: sessionId,
+                    approvedSubQEndpoint: subQEndpoint,
+                    approvedApplyDestination: applyDestination,
+                    // A bypassed card is not a reviewed command: this call's
+                    // children get the allowlist, not the operator's credentials.
+                    unreviewed: turboBypasses
+                )
+            }
             agent.recordToolCallOutcome(
                 toolName: call.name,
                 outcome: execResult.record.status.toolCallOutcome
@@ -7717,7 +7839,14 @@ struct ContentView: View {
             // the send sat queued behind the preemption, and without this the
             // task relaunched the stopped turn as soon as the engine drained.
             let relaunchKey = UUID()
-            if let sessionId { deferredRelaunchSessions[relaunchKey] = sessionId }
+            if let sessionId {
+                deferredRelaunchSessions[relaunchKey] = sessionId
+                // A send waiting for the engine is visible in the pane as
+                // WAITING, not as working: `defer` clears it either way when
+                // this task exits, and the launch itself republishes
+                // `.preparing` the moment it really starts.
+                publishSessionActivity(.queued, sessionId: sessionId)
+            }
             deferredRelaunchTasks[relaunchKey] = Task { @MainActor in
                 // Whether the launch below actually started. Only an abandoned
                 // relaunch has a stranded placeholder to clear: a launch that
@@ -7733,6 +7862,14 @@ struct ContentView: View {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     self.releaseQueuedGenerationFlags(ifOwnedBy: sessionId)
+                    // An abandoned relaunch (a Stop, a lost claim, a deleted
+                    // conversation) leaves nothing running, so its queued mark
+                    // must not outlive it. A launch that DID start republished
+                    // this session as `.preparing`, so only the still-queued
+                    // entry is cleared here.
+                    if !launched {
+                        self.endSessionActivityIfQueued(sessionId)
+                    }
                     // Every early exit below (a Stop, a lost claim, a deleted
                     // conversation) leaves the placeholder this send appended
                     // exactly as it was: an empty bubble spinning forever,
@@ -7904,7 +8041,14 @@ struct ContentView: View {
             generationTask = nil
             // Tracked so Stop can cancel it — see the preemption branch above.
             let relaunchKey = UUID()
-            if let sessionId { deferredRelaunchSessions[relaunchKey] = sessionId }
+            if let sessionId {
+                deferredRelaunchSessions[relaunchKey] = sessionId
+                // A send waiting for the engine is visible in the pane as
+                // WAITING, not as working: `defer` clears it either way when
+                // this task exits, and the launch itself republishes
+                // `.preparing` the moment it really starts.
+                publishSessionActivity(.queued, sessionId: sessionId)
+            }
             deferredRelaunchTasks[relaunchKey] = Task { @MainActor in
                 // Whether the launch below actually started. Only an abandoned
                 // relaunch has a stranded placeholder to clear: a launch that
@@ -7916,6 +8060,14 @@ struct ContentView: View {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     self.releaseQueuedGenerationFlags(ifOwnedBy: sessionId)
+                    // An abandoned relaunch (a Stop, a lost claim, a deleted
+                    // conversation) leaves nothing running, so its queued mark
+                    // must not outlive it. A launch that DID start republished
+                    // this session as `.preparing`, so only the still-queued
+                    // entry is cleared here.
+                    if !launched {
+                        self.endSessionActivityIfQueued(sessionId)
+                    }
                     // See the preemption branch: an early exit here strands an
                     // empty spinning bubble, because no turn ever runs to clear
                     // its `isThinking`.
@@ -8196,6 +8348,11 @@ struct ContentView: View {
 
         isGeneratingText = true
         generatingSessionId = sessionId ?? selectedSessionId ?? sessions.first?.id
+        // The row goes live here, not at the first token: rendering and
+        // tokenizing a long history is seconds a user waits through, and a
+        // pane that stayed dark for it would read as a send that did not
+        // register.
+        publishSessionActivity(.preparing, sessionId: generatingSessionId)
         AgentHarness.shared.currentSessionId = generatingSessionId
         generatedStreamText = ""
         thinkingText = ""
@@ -8256,6 +8413,12 @@ struct ContentView: View {
                     streamedResponse = frame.responseText
                     streamedTokens = frame.tokensGenerated
                     await MainActor.run {
+                        // A no-op after the first frame (the registry compares
+                        // before publishing), so this does not write the
+                        // sidebar's dictionary per token.
+                        if let liveSession = sessionId ?? self.generatingSessionId {
+                            self.activityRegistry.setPhase(.streaming, for: liveSession)
+                        }
                         self.generatedStreamText = frame.rawText
                         self.thinkingText = frame.thinkingText
                         self.responseText = frame.responseText
@@ -8893,18 +9056,20 @@ struct ContentView: View {
                             return
                         }
 
-                        let execResult = await AgentHarness.shared.executeTool(
-                            call: call,
-                            workingDirectory: baseWdURL,
-                            maxOutputLength: self.maxToolOutputLength,
-                            mode: turnMode,
-                            turnId: agentTurnId,
-                            sessionId: sessionId,
-                            approvedSubQEndpoint: subQEndpoint,
-                            approvedApplyDestination: applyDestination,
-                            // See the local path: a Turbo bypass is not a review.
-                            unreviewed: turboBypasses
-                        )
+                        let execResult = await self.withToolActivity(sessionId: sessionId) {
+                            await AgentHarness.shared.executeTool(
+                                call: call,
+                                workingDirectory: baseWdURL,
+                                maxOutputLength: self.maxToolOutputLength,
+                                mode: turnMode,
+                                turnId: agentTurnId,
+                                sessionId: sessionId,
+                                approvedSubQEndpoint: subQEndpoint,
+                                approvedApplyDestination: applyDestination,
+                                // See the local path: a Turbo bypass is not a review.
+                                unreviewed: turboBypasses
+                            )
+                        }
                         responseSlots[actionableCallIndices[idx]] = execResult.resultJSON
                         AgentHarness.shared.recordToolCallOutcome(
                             toolName: call.name,

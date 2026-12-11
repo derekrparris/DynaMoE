@@ -1,0 +1,232 @@
+//
+//  SessionActivity.swift
+//  DynaMoE
+//
+//  Which conversations are working right now, and on what.
+//
+//  The window has always known this as a single boolean (`isGeneratingText`)
+//  paired with a single owner (`generatingSessionId`), because exactly one turn
+//  can be in flight: the weights engine is single-flight, and every send path
+//  refuses while that flag is set. That pair is enough to gate a send and to
+//  draw one Stop button; it is not enough to answer "which rows in the left
+//  pane are live, and are they local or remote", which is the question the
+//  sidebar asks once per row, per frame.
+//
+//  This is the read model for that question. It is deliberately a SEPARATE
+//  registry rather than a computed property over the window's state:
+//
+//  - The sidebar is a sibling of the transcript, not a child of it. Handing it
+//    a per-session value keeps a streaming frame in chat A from re-rendering
+//    the rows of chat B, which is the whole reason `SessionStorage` exists.
+//  - The values are `Equatable` and carries its own display strings, so a row
+//    redraws only when ITS entry changes, and rendering never reads
+//    `UserDefaults` or the provider registry.
+//
+//  Nothing here decides anything. The turn machinery still owns the truth
+//  (`isGeneratingText` gates sends, `ownsGeneration` guards state); this mirrors
+//  it so the pane can draw it. `ContentView` reconciles the whole registry when
+//  that flag falls, which is what makes a stuck indicator impossible rather
+//  than merely unlikely.
+//
+
+import Foundation
+import Combine
+
+/// One conversation's live turn, as the sidebar needs it.
+///
+/// `nonisolated` and `Sendable` for the same reason `SessionRequestLog` is: this
+/// is a plain value crossed from the turn machinery to the view layer, not
+/// main-actor state of its own.
+nonisolated struct SessionActivity: Equatable, Sendable, Identifiable {
+    /// Which backend the turn is running on.
+    ///
+    /// The distinction the sidebar exists to draw: the LOCAL weights engine is
+    /// the only turn that holds the process's single generation slot, so at
+    /// most one row can ever show it, and it is the app's own identity mark.
+    /// A cloud turn is the remote half of the same conversation surface.
+    enum Kind: Equatable, Sendable {
+        case localWeights
+        case appleFoundationModel
+        case cloud(providerId: String)
+
+        /// True only for the weights engine, i.e. the one backend that is
+        /// single-flight and that a `switchModel` can tear down.
+        var isLocalWeights: Bool {
+            if case .localWeights = self { return true }
+            return false
+        }
+
+        var isCloud: Bool {
+            if case .cloud = self { return true }
+            return false
+        }
+    }
+
+    /// What the turn is doing right now.
+    ///
+    /// Coarse on purpose: the pane wants to say "working" and, at the edges,
+    /// "waiting". A per-token phase would write this dictionary on every
+    /// streamed frame and rebuild the list.
+    enum Phase: Equatable, Sendable {
+        /// Accepted, but not running yet: waiting for the engine slot, or for
+        /// the turn ahead of it to drain. Nothing is being generated.
+        case queued
+        /// Holds the engine/slot and is rendering, tokenizing or loading.
+        case preparing
+        /// Tokens are flowing.
+        case streaming
+        /// Spending time in a tool call rather than in the model.
+        case runningTool
+
+        /// Whether the row should carry the working pulse.
+        ///
+        /// A queued turn is NOT working: it is waiting, and a pulse would claim
+        /// progress that is not happening. That is what `clock` is for.
+        var isWorking: Bool {
+            switch self {
+            case .queued: return false
+            case .preparing, .streaming, .runningTool: return true
+            }
+        }
+    }
+
+    var id: UUID { sessionId }
+
+    let sessionId: UUID
+    var kind: Kind
+    var phase: Phase
+    /// The provider's human name for a cloud turn, captured at `begin` so the
+    /// row can put it in a tooltip without reading the provider registry from
+    /// inside a body evaluation.
+    var providerDisplayName: String?
+    /// When the turn was first seen, for the queued/elapsed wording.
+    var startedAt: Date
+
+    init(
+        sessionId: UUID,
+        kind: Kind,
+        phase: Phase,
+        providerDisplayName: String? = nil,
+        startedAt: Date = Date()
+    ) {
+        self.sessionId = sessionId
+        self.kind = kind
+        self.phase = phase
+        self.providerDisplayName = providerDisplayName
+        self.startedAt = startedAt
+    }
+}
+
+/// The live turns, keyed by conversation.
+///
+/// Main-actor state because every writer (the send paths, the stop paths, the
+/// tool boundaries) already runs there, and every reader is a SwiftUI body.
+@MainActor
+final class SessionActivityRegistry: ObservableObject {
+    static let shared = SessionActivityRegistry()
+
+    /// The one dictionary the sidebar observes.
+    @Published private(set) var activities: [UUID: SessionActivity] = [:]
+
+    /// Visible for tests; the app goes through `shared`.
+    init() {}
+
+    // MARK: - Reads
+
+    var liveSessionIds: Set<UUID> { Set(activities.keys) }
+
+    /// True while any conversation is on the weights engine. Exactly one row
+    /// may ever show the local mark, and this is what the bottom status pill
+    /// reads so it cannot disagree with them.
+    var hasLocalTurn: Bool {
+        activities.values.contains { $0.kind.isLocalWeights }
+    }
+
+    /// True while any conversation is working, local or remote.
+    var hasLiveTurn: Bool { !activities.isEmpty }
+
+    func activity(for sessionId: UUID) -> SessionActivity? {
+        activities[sessionId]
+    }
+
+    // MARK: - Writes
+
+    /// Records (or replaces) a conversation's turn.
+    ///
+    /// Begin is idempotent in the only way that matters: re-beginning the same
+    /// session with the same kind and phase writes nothing, so a caller that
+    /// re-asserts state on every frame cannot churn the list. A genuinely new
+    /// kind or phase DOES replace the entry and restarts its clock, which is
+    /// what a retry should do.
+    func begin(_ activity: SessionActivity) {
+        if let existing = activities[activity.sessionId],
+           existing.kind == activity.kind,
+           existing.phase == activity.phase,
+           existing.providerDisplayName == activity.providerDisplayName {
+            return
+        }
+        activities[activity.sessionId] = activity
+    }
+
+    /// Moves one conversation's phase without touching its kind or clock.
+    ///
+    /// No-ops when the phase is already the requested one, which is what makes
+    /// it safe to call from a per-frame streaming path: the comparison is a
+    /// dictionary read, and only a real transition publishes.
+    func setPhase(_ phase: SessionActivity.Phase, for sessionId: UUID) {
+        guard var entry = activities[sessionId], entry.phase != phase else { return }
+        entry.phase = phase
+        activities[sessionId] = entry
+    }
+
+    /// Forgets one conversation's turn. Idempotent.
+    func end(sessionId: UUID) {
+        activities.removeValue(forKey: sessionId)
+    }
+
+    /// Forgets every turn.
+    ///
+    /// The reconciliation `ContentView` runs when the window's generating flag
+    /// falls: with one turn in flight, "the flag is down" means nothing is
+    /// running, so any entry still standing is stale and clearing it is what
+    /// keeps an indicator from outliving its turn. A later slice that allows
+    /// several concurrent turns narrows this to the session that ended.
+    func endAll() {
+        guard !activities.isEmpty else { return }
+        activities.removeAll()
+    }
+}
+
+// MARK: - Wording
+
+extension SessionActivity {
+    /// The row's tooltip: what is running, and where.
+    var tooltip: String {
+        switch phase {
+        case .queued:
+            return kind.isLocalWeights
+                ? "Waiting for the local model to become free"
+                : "Waiting for capacity"
+        case .preparing:
+            switch kind {
+            case .localWeights: return "Loading the local model and preparing this turn"
+            case .appleFoundationModel: return "Apple Foundation Model — preparing this turn"
+            case .cloud: return "\(cloudName) — preparing this turn"
+            }
+        case .streaming:
+            switch kind {
+            case .localWeights: return "Local model — generating"
+            case .appleFoundationModel: return "Apple Foundation Model — generating"
+            case .cloud: return "\(cloudName) — generating"
+            }
+        case .runningTool:
+            return kind.isLocalWeights
+                ? "Local model — running a tool"
+                : "\(cloudName) — running a tool"
+        }
+    }
+
+    private var cloudName: String {
+        providerDisplayName ?? "Cloud"
+    }
+}
