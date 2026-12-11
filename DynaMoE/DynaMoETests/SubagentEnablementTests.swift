@@ -53,6 +53,86 @@ final class SubagentEnablementTests: XCTestCase {
         XCTAssertFalse(SubagentFeatureSettings.isEnabled(defaults: defaults))
     }
 
+    // MARK: - The upgrade migration
+
+    func testAnInstallWithNoEvidenceKeepsTheFreshInstallDefault() throws {
+        let suiteName = "SubagentEnablementTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertFalse(
+            SubagentFeatureSettings.migrateIfNeeded(defaults: defaults, hasStoredRuns: { false }),
+            "a fresh install has no evidence, so the switch is not written at all"
+        )
+        XCTAssertNil(defaults.object(forKey: SubagentFeatureSettings.enabledKey))
+        XCTAssertFalse(SubagentFeatureSettings.isEnabled(defaults: defaults))
+    }
+
+    func testAnInstallThatConfiguredSubagentsKeepsDelegation() throws {
+        let suiteName = "SubagentEnablementTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Any knob the operator changed implies the feature was in use before
+        // the switch existed: the app seeds no value for these by itself.
+        defaults.set("cloud", forKey: "dynamoe_subagent_backend")
+        XCTAssertTrue(
+            SubagentFeatureSettings.migrateIfNeeded(defaults: defaults, hasStoredRuns: { false }),
+            "a configured subagent backend is proof of prior use"
+        )
+        XCTAssertTrue(SubagentFeatureSettings.isEnabled(defaults: defaults))
+    }
+
+    func testAStoredRunIsEnoughToKeepDelegation() throws {
+        let suiteName = "SubagentEnablementTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // A run's transcript and report cannot be regenerated, so a record is
+        // unambiguous evidence even if every settings key was reset.
+        XCTAssertTrue(
+            SubagentFeatureSettings.migrateIfNeeded(defaults: defaults, hasStoredRuns: { true })
+        )
+        XCTAssertTrue(SubagentFeatureSettings.isEnabled(defaults: defaults))
+    }
+
+    func testAnExplicitChoiceIsNeverOverriddenByTheMigration() throws {
+        let suiteName = "SubagentEnablementTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Only the ABSENT key is migrated. An operator who already saw this
+        // switch and turned it off keeps that answer, whatever else is stored.
+        SubagentFeatureSettings.setEnabled(false, defaults: defaults)
+        defaults.set(3, forKey: "dynamoe_subagent_cloud_per_provider")
+        XCTAssertFalse(
+            SubagentFeatureSettings.migrateIfNeeded(defaults: defaults, hasStoredRuns: { true }),
+            "a stored switch is a decision, not a gap for the migration to fill"
+        )
+        XCTAssertEqual(defaults.object(forKey: SubagentFeatureSettings.enabledKey) as? Bool, false)
+        XCTAssertFalse(SubagentFeatureSettings.isEnabled(defaults: defaults))
+    }
+
+    func testTheRunStoreAnswersPriorUseWithoutDecodingARecord() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dynamoe-subagent-evidence-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AgentRunStore(rootURL: root)
+
+        XCTAssertFalse(store.hasStoredRuns(), "an absent root means nothing was ever stored")
+
+        let session = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        XCTAssertFalse(store.hasStoredRuns(), "an empty session directory is not a record")
+
+        // The probe is a presence check, not a read: a file that would never
+        // decode still proves a run was written, and the migration only needs
+        // the yes/no answer.
+        try Data("not a record".utf8)
+            .write(to: session.appendingPathComponent("\(UUID().uuidString).json"))
+        XCTAssertTrue(store.hasStoredRuns())
+    }
+
     // MARK: - The gate every consumer reads
 
     func testEveryDelegationToolIsWithheldWhileTheSwitchIsOff() {
@@ -293,6 +373,28 @@ final class SubagentEnablementTests: XCTestCase {
             "the off body names the one subagent tool that remains available"
         )
         XCTAssertFalse(off.contains("Use `get_subagent_status` with `wait: true`"))
+        // The relay paths are not gated, so an in-flight run still delivers a
+        // report into this prompt. Without this duty the switch removes the
+        // only instruction that makes the coordinator present it.
+        XCTAssertTrue(off.contains("[SUBAGENT_RESULT]"), off)
+        XCTAssertTrue(off.contains("finishes the turn rather than starting new delegation"), off)
+    }
+
+    func testTheOffPolicyStopsPromisingTheApplyToolInsidePlanMode() {
+        // The switch does not gate `apply_subagent_changes`, but plan mode
+        // withholds it like any other unlisted tool. A plan turn told that a
+        // tool "remains available" contradicts the directive rendered above it.
+        SubagentFeatureSettings.enabledOverrideForTesting = false
+
+        let code = AgentHarness.shared.buildSystemPrompt(baseSystem: "test", mode: .code)
+        XCTAssertTrue(code.contains("`apply_subagent_changes` remains available"), code)
+        XCTAssertFalse(code.contains("Plan mode withholds `apply_subagent_changes`"), code)
+
+        let plan = AgentHarness.shared.buildSystemPrompt(baseSystem: "test", mode: .plan)
+        XCTAssertTrue(plan.contains("Plan mode withholds `apply_subagent_changes`"), plan)
+        XCTAssertFalse(plan.contains("`apply_subagent_changes` remains available"), plan)
+        // The relay duty survives the plan render: a report is prose, not a tool.
+        XCTAssertTrue(plan.contains("[SUBAGENT_RESULT]"), plan)
     }
 
     func testTheToolsBlockStillRefreshesAfterAToolLoadWhileTheSwitchIsOff() throws {
@@ -345,6 +447,22 @@ final class SubagentEnablementTests: XCTestCase {
 
         SubagentFeatureSettings.enabledOverrideForTesting = false
         let off = AgentHarness.shared.buildSystemPrompt(baseSystem: "test", mode: .plan)
+        XCTAssertTrue(off.contains("Subagent delegation is unavailable in this turn"), off)
+        XCTAssertFalse(off.contains("Delegation to subagents is allowed"))
+    }
+
+    func testTheCloudGuidanceReadsTheSwitchForItsPlanDelegationRule() {
+        // A cloud turn assembles its own prompt, so `buildCloudToolGuidance`
+        // wires `canDelegate` separately from `buildSystemPrompt`. Only the
+        // local prompt had a case, which is the "a future edit breaks it and
+        // no test notices" shape the heading anchor also guards against.
+        SubagentFeatureSettings.enabledOverrideForTesting = true
+        let on = AgentHarness.shared.buildCloudToolGuidance(mode: .plan)
+        XCTAssertTrue(on.contains("Delegation to subagents is allowed"), on)
+        XCTAssertFalse(on.contains("Subagent delegation is unavailable in this turn"))
+
+        SubagentFeatureSettings.enabledOverrideForTesting = false
+        let off = AgentHarness.shared.buildCloudToolGuidance(mode: .plan)
         XCTAssertTrue(off.contains("Subagent delegation is unavailable in this turn"), off)
         XCTAssertFalse(off.contains("Delegation to subagents is allowed"))
     }

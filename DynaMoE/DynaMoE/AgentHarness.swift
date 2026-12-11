@@ -6023,15 +6023,29 @@ public final class AgentHarness {
     /// off. It keeps the same heading on purpose (see
     /// `subagentPolicyHeading`) and says why the capability is absent, so a
     /// model that remembers delegating from history does not spend a step on a
-    /// tool it cannot load. The apply tool is named because it is deliberately
-    /// NOT gated (`delegationToolNames`): a run that finished after the switch
-    /// went off still needs a way for its isolated changes to be landed.
-    static let delegationOffPolicy = """
+    /// tool it cannot load.
+    ///
+    /// Two parts are mode-dependent, and both are only wrong in a way no test
+    /// of the switch's mechanics would notice. The apply tool is deliberately
+    /// NOT gated (`delegationToolNames`), but plan mode withholds it like any
+    /// other unlisted tool, so a plan turn must not be promised it. And the
+    /// relay duty is not delegation: the paths that deliver an in-flight run's
+    /// report are not gated either, so a `[SUBAGENT_RESULT]` block can arrive
+    /// after the flip, and this body is the only instruction that says to
+    /// present it.
+    static func delegationOffPolicy(for mode: AgentMode = .code) -> String {
+        let applyClause = mode == .plan
+            ? "Plan mode withholds `apply_subagent_changes` as well, so a finished run's changes can only be landed after the plan is approved."
+            : "`apply_subagent_changes` remains available for landing the isolated changes of a run that finished before the switch was turned off."
+        return """
 
-    \(subagentPolicyHeading)
+        \(subagentPolicyHeading)
 
-    Background subagents are turned off in Settings (Agent & Tools → Subagents). No delegation tools are offered: do the work yourself and answer directly. `apply_subagent_changes` remains available for landing the isolated changes of a run that finished before the switch was turned off.
-    """
+        Background subagents are turned off in Settings (Agent & Tools → Subagents). No delegation tools are offered: do the work yourself and answer directly. \(applyClause)
+
+        If a `[SUBAGENT_RESULT]` block arrives, it is the report of a run that was already in flight when the switch went off. Present its substance to the user in your own words; that work is already done, so reporting it finishes the turn rather than starting new delegation.
+        """
+    }
 
     public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, mode: AgentMode = .code) -> String {
         var cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6063,7 +6077,7 @@ public final class AgentHarness {
         // switch. See `subagentPolicyHeading` for why it cannot be omitted.
         prompt += SubagentFeatureSettings.isEnabled()
             ? Self.coordinatorDelegationPolicy
-            : Self.delegationOffPolicy
+            : Self.delegationOffPolicy(for: mode)
 
         // Skills sit AFTER this block on purpose. `refreshingLoadedToolsSection`
         // rewrites everything between `# Tools` and this heading, so a section

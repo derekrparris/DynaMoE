@@ -22,7 +22,9 @@ approval card and apply service the coordinator's tool uses, makes the apply
 single-flight per run, and proves the path with a real local writer run (3
 steps, applied `hello_from_subagent.txt`). The optional AFM backend and the
 performance pass remain deferred (§16). Delegation is behind a **master switch,
-off by default** (`dynamoe_subagents_enabled`, §11): all five tools stay
+off by default** (`dynamoe_subagents_enabled`, §11; an upgrade from a build that
+already delegated seeds it on once, so a working install does not lose the
+feature): all five tools stay
 registered so `tools_discover` and the catalog stay coherent, and
 `AgentHarness.toolUnavailableReason` withholds the four delegation tools from
 discovery, loading and calls while it is off. `apply_subagent_changes` is not
@@ -743,16 +745,21 @@ it.
   `get_subagent_status`, `send_subagent_message`, `list_subagents`) are absent
   from `tools_discover`, refused by `tools_load`, filtered out of the prompt /
   cloud `tools` array / grammar mask, and refused at call time;
-  `buildSystemPrompt` renders `delegationOffPolicy` instead of the coordinator
-  duties, and Plan mode's directive stops offering delegation because
-  `buildSystemPrompt` passes `canDelegate: SubagentFeatureSettings.isEnabled()`
-  to `PlanModePolicy.directive`, not because the turn's loaded list happens to
+  `buildSystemPrompt` renders `delegationOffPolicy(for:)` instead of the
+  coordinator duties, and Plan mode's directive stops offering delegation
+  because both prompt builders pass
+  `canDelegate: SubagentFeatureSettings.isEnabled()` to
+  `PlanModePolicy.directive`, not because the turn's loaded list happens to
   be empty (the delegation tools are discover-on-demand, so they are absent
   from it even while the switch is on). `apply_subagent_changes` is
   deliberately exempt: it never spawns, it only lands a run that already
   exists, so a run that finishes after the flip can still be applied, and it
   remains the one row the `subagents` discovery group lists while the switch is
-  off. The heading survives in both states because
+  off. The off body is mode-aware for exactly that tool, because Plan mode
+  withholds it like any other unlisted tool, and it keeps the relay duty: the
+  `[SUBAGENT_RESULT]` paths are not gated either, so an in-flight run's report
+  still arrives and has to be presented rather than delegated to. The heading
+  survives in both states because
   `refreshingLoadedToolsSection` uses it as the end of the tools block. Settings
   then offers the default backend, cloud model for subagents, the cloud spend
   cap
@@ -772,9 +779,24 @@ it.
   A run LIVE when the switch goes off is deliberately left to finish: the switch
   stops new delegation, and the relay paths that deliver an in-flight run's
   report are not gated, because a finished run's report is the only thing the
-  operator gets for that work. Its isolated changes can still be landed with
-  `apply_subagent_changes` or from the Inspector, and stored history stays
-  readable there; the empty state names the switch.
+  operator gets for that work. The off policy says to present a
+  `[SUBAGENT_RESULT]` it receives, since this is the only instruction that
+  survives the flip. Its isolated changes can still be landed with
+  `apply_subagent_changes` (outside Plan mode) or from the Inspector, and stored
+  history stays readable there; the empty state names the switch.
+
+  **The upgrade path is a migration, not a second default.** Before this
+  switch existed the feature was always on, so an absent key on a fresh install
+  and on an install that delegated mean two different things.
+  `SubagentFeatureSettings.migrateIfNeeded`, called once from the app's launch
+  path, writes the key `true` only when it is absent **and** evidence of prior
+  use exists: a `dynamoe_subagent_*` setting the operator changed (the app seeds
+  none of those by itself) or a stored record under
+  `~/Library/Application Support/DynaMoE/agent-runs` (`AgentRunStore.hasStoredRuns`,
+  a presence check that never decodes a transcript). An explicit stored value is
+  never overwritten, so an operator who already turned the switch off keeps that
+  answer. Nothing in the gate probes the disk: it is consulted on every agent
+  step.
 
 ---
 
@@ -789,7 +811,7 @@ not a file name.
 | Suite | What it proves |
 |---|---|
 | `SubagentLoopTests` | step loop, tool execution, budget, cancellation, guard trips, report derivation, the per-run harness context, its guards, the READ containment rules and the egress taint |
-| `SubagentEnablementTests` | the master switch: an absent key reads as off, the gate withholds the four delegation tools while leaving `apply_subagent_changes` available, discovery/load/withdrawal follow the flip, `executeTool` refuses a gated call before any side effect, the prompt renders the off body with its heading intact, and Plan mode's `canDelegate` follows the switch |
+| `SubagentEnablementTests` | the master switch: an absent key reads as off, the upgrade migration seeds prior use but never overrides an explicit value, the gate withholds the four delegation tools while leaving `apply_subagent_changes` available, discovery/load/withdrawal follow the flip, `executeTool` refuses a gated call before any side effect, the prompt renders the mode-aware off body with its heading and relay duty intact, and Plan mode's `canDelegate` follows the switch in both the local and cloud prompt builders |
 | `AgentSpawnPolicyTests` | spawn approval and backend policy, Turbo/app-preference/containment rules, cost and isolation refusals |
 | `AgentRunIntegrationTests` | the manager's run lifecycle end to end (spawn → events → terminal record) against fake backends, including a run parked on an approval card across a conversation delete and a quit path |
 | `AgentSchedulerTests` | capacity, priority, cancel tree, queue timeout |

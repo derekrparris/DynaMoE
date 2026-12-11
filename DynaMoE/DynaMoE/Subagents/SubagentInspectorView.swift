@@ -49,6 +49,10 @@ extension AgentUsage {
 struct SubagentInspectorView: View {
     @ObservedObject private var manager = SubagentManager.shared
     @ObservedObject private var approvalCenter = SubagentApprovalCenter.shared
+    /// Observed rather than read through `SubagentFeatureSettings.isEnabled()`
+    /// so the empty state's notice follows the switch while the pane is open.
+    /// A plain read in `body` only re-ran when something unrelated redrew.
+    @AppStorage(SubagentFeatureSettings.enabledKey) private var subagentsEnabled: Bool = false
 
     let sessionId: UUID?
     var onClose: () -> Void
@@ -463,7 +467,7 @@ struct SubagentInspectorView: View {
                 .foregroundColor(.secondary.opacity(0.7))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 20)
-            if !SubagentFeatureSettings.isEnabled() {
+            if !subagentsEnabled {
                 Text("Background subagents are turned off, so nothing new can be delegated. Turn them on in Settings → Agent & Tools → Subagents; history from earlier runs stays listed here either way.")
                     .font(.system(size: 11))
                     .foregroundColor(.orange.opacity(0.85))

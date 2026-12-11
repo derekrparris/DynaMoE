@@ -1008,6 +1008,30 @@ nonisolated final class AgentRunStore: @unchecked Sendable {
         }
     }
 
+    /// Whether this install has ever stored a run.
+    ///
+    /// The subagent switch's upgrade migration asks this once at launch, so it
+    /// stops at the first record instead of decoding anything: the store keeps
+    /// one level of session directories holding plain `*.json` files, and a
+    /// yes/no question must not read a transcript to answer. An absent or
+    /// unreadable root means no run was ever stored, which is the answer that
+    /// leaves a fresh install's switch alone.
+    func hasStoredRuns() -> Bool {
+        onQueue { [self] in
+            guard let directories = try? fileManager.contentsOfDirectory(atPath: rootURL.path) else {
+                return false
+            }
+            for name in directories {
+                let directory = rootURL.appendingPathComponent(name, isDirectory: true)
+                guard let files = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
+                    continue
+                }
+                if files.contains(where: { $0.hasSuffix(".json") }) { return true }
+            }
+            return false
+        }
+    }
+
     /// Marks runs a previous process left mid-flight as failed.
     ///
     /// A record is written `.running` before the work starts and only reaches
