@@ -60,6 +60,19 @@ struct SessionActivityIcon: View {
         max(13, 17 * zoomScale)
     }
 
+    /// The mark's LAYOUT box, which is the ring's size rather than the glyph's.
+    ///
+    /// The ring is drawn outside the glyph and then scaled to 1.09 at the peak
+    /// of the pulse, so a box sized to `glyphSize` let it overflow: at 2.5x zoom
+    /// the ring is 42.5 pt in a 30 pt box, and the 4 pt it spilled per side ate
+    /// half of the row's 8 pt gap and touched the title. Sizing the box for the
+    /// widest thing it draws keeps the mark inside its own column — and keeps
+    /// the column the same width for every row, so a conversation does not shift
+    /// its title sideways the moment it starts generating.
+    private var markSize: CGFloat {
+        max(glyphSize, ringSize)
+    }
+
     /// What the row says on hover. `nil` for an idle row, which keeps the
     /// bubble's own (absent) tooltip exactly as it was.
     private var helpText: String? {
@@ -74,17 +87,32 @@ struct SessionActivityIcon: View {
                 idleMark
             }
         }
-        .frame(width: glyphSize, height: glyphSize)
-        .onAppear { updatePulse(hasActivity: activity != nil) }
+        .frame(width: markSize, height: markSize)
+        .onAppear { updatePulse(shouldPulse: isBreathing) }
         .onDisappear { isPulsing = false }
-        .onChange(of: activity) { _, newValue in
-            updatePulse(hasActivity: newValue != nil)
+        .onChange(of: activity) { _, _ in
+            updatePulse(shouldPulse: isBreathing)
         }
         .onChange(of: reduceMotion) { _, _ in
-            updatePulse(hasActivity: activity != nil)
+            updatePulse(shouldPulse: isBreathing)
         }
-        .help(helpText ?? "")
-        .accessibilityLabel(accessibilityText)
+        .helpIfPresent(helpText)
+        // An idle mark is the row's decoration and says nothing the row's own
+        // title does not: labelling it made VoiceOver announce "Conversation,
+        // <title>" for every chat in the pane. A live mark is worth a label, and
+        // its tooltip is already the sentence for it.
+        .accessibilityHidden(helpText == nil)
+        .accessibilityLabel(helpText ?? "")
+    }
+
+    /// Whether this mark should be moving at all: only a WORKING turn breathes,
+    /// and Reduce Motion stops even that.
+    ///
+    /// A queued mark must not start the animation either, even though its
+    /// amplitude is zero: a `repeatForever` that drives nothing is still a
+    /// per-frame animation the window pays for.
+    private var isBreathing: Bool {
+        (activity?.phase.isWorking ?? false) && !reduceMotion
     }
 
     // MARK: - States
@@ -101,6 +129,12 @@ struct SessionActivityIcon: View {
         // moves from `preparing` to `streaming` keeps breathing on the same
         // beat instead of restarting its animation.
         let working = activity.phase.isWorking
+        // Zero when the mark is static — idle, queued, or Reduce Motion — so a
+        // still mark is drawn at full strength instead of at the low point of a
+        // pulse it is not running. Previously Reduce Motion forced `isPulsing`
+        // false and left a working row parked at scale 0.91 / opacity 0.82 with
+        // its ring at 0.55, i.e. dimmer than the queued mark next to it and with
+        // the identity gradient washed out.
         let amplitude = pulseAmplitude(for: activity)
         let scale = working ? (isPulsing ? 1.0 + amplitude * 0.5 : 1.0 - amplitude * 0.5) : 1.0
         let opacity = working ? (isPulsing ? 1.0 : 1.0 - amplitude) : 1.0
@@ -114,7 +148,10 @@ struct SessionActivityIcon: View {
                     .stroke(Color.purple.opacity(0.18), lineWidth: 1)
                     .frame(width: ringSize, height: ringSize)
                     .scaleEffect(scale)
-                    .opacity(working ? (isPulsing ? 1.0 : 0.55) : 0.75)
+                    // The pulse's trough is 0.55 of the ring's own 18 % tint.
+                    // With no amplitude (static) the ring sits at full, like the
+                    // glyph inside it.
+                    .opacity(ringOpacity(working: working, amplitude: amplitude))
             }
 
             glyph(for: activity)
@@ -162,13 +199,25 @@ struct SessionActivityIcon: View {
     /// turn that is unique in the window); a cloud mark breathes in opacity
     /// only, so a pane with three remote turns running does not look like a
     /// light show.
+    ///
+    /// Zero whenever the mark is static. `isPulsing` is forced false under
+    /// Reduce Motion, and the two branches of the pulse are only equal when the
+    /// amplitude is zero — so gating here is what keeps the static rendering at
+    /// full strength rather than at the trough.
     private func pulseAmplitude(for activity: SessionActivity) -> Double {
-        guard activity.phase.isWorking else { return 0 }
+        guard activity.phase.isWorking, !reduceMotion else { return 0 }
         switch activity.kind {
         case .localWeights: return 0.18
         case .appleFoundationModel: return 0.12
         case .cloud: return 0.12
         }
+    }
+
+    /// The local mark's ring opacity for the current frame.
+    private func ringOpacity(working: Bool, amplitude: Double) -> Double {
+        guard working else { return 0.75 }
+        // 0.18 amplitude -> a 0.55 trough, the value the ring has always had.
+        return isPulsing ? 1.0 : 1.0 - amplitude * 2.5
     }
 
     /// Starts or stops the repeating animation to match the current state.
@@ -177,8 +226,7 @@ struct SessionActivityIcon: View {
     /// are not worth reasoning about: re-starting an already-running
     /// `repeatForever` would restart its phase and make a row visibly stutter
     /// whenever an unrelated frame landed.
-    private func updatePulse(hasActivity: Bool) {
-        let shouldPulse = hasActivity && !reduceMotion
+    private func updatePulse(shouldPulse: Bool) {
         guard shouldPulse != isPulsing else { return }
         if shouldPulse {
             withAnimation(
@@ -194,8 +242,19 @@ struct SessionActivityIcon: View {
         }
     }
 
-    private var accessibilityText: String {
-        guard let activity else { return "Conversation" }
-        return activity.tooltip
+}
+
+private extension View {
+    /// `.help` with a tip, or nothing at all.
+    ///
+    /// An empty `help` string still registers a tooltip on some macOS builds, so
+    /// an idle row — which is supposed to be tip-free — showed an empty bubble.
+    @ViewBuilder
+    func helpIfPresent(_ text: String?) -> some View {
+        if let text, !text.isEmpty {
+            self.help(text)
+        } else {
+            self
+        }
     }
 }

@@ -36,7 +36,7 @@ final class SessionActivityLogicTests: XCTestCase {
         registry.begin(activity(a))
         XCTAssertNotNil(registry.activity(for: a))
         XCTAssertNil(registry.activity(for: b), "one session's turn must not mark another")
-        XCTAssertEqual(registry.liveSessionIds, [a])
+        XCTAssertEqual(registry.runningSessionIds, [a])
         XCTAssertTrue(registry.hasLiveTurn)
     }
 
@@ -69,27 +69,21 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertEqual(registry.activities.count, 1)
     }
 
-    /// A turn that moves between backends keeps ONE clock: the elapsed time a
-    /// row reports is the age of the turn, not of its latest phase.
-    func testRebeginWithANewKindKeepsTheStartClock() {
+    /// A retry that resolves a different backend DOES replace the entry: the row
+    /// must stop naming the provider the conversation is no longer talking to.
+    func testRebeginWithANewKindReplacesTheEntry() {
         let registry = SessionActivityRegistry()
         let session = UUID()
-        registry.begin(activity(session, kind: .cloud(providerId: "a"), phase: .preparing))
-        let started = registry.activity(for: session)!.startedAt
+        registry.begin(activity(session, kind: .cloud(providerId: "a"), phase: .preparing, providerName: "A"))
 
-        // What `publishSessionActivity` does on a phase move: it re-begins with
-        // the existing clock and the resolved kind.
-        registry.begin(
-            SessionActivity(
-                sessionId: session,
-                kind: .localWeights,
-                phase: .streaming,
-                startedAt: started
-            )
-        )
+        // What `publishSessionActivity` does when the send path resolves a
+        // different backend mid-turn.
+        registry.begin(activity(session, kind: .localWeights, phase: .streaming))
+
         let after = registry.activity(for: session)!
         XCTAssertEqual(after.kind, .localWeights)
-        XCTAssertEqual(after.startedAt, started)
+        XCTAssertEqual(after.phase, .streaming)
+        XCTAssertNil(after.providerDisplayName, "a local turn must not keep the cloud provider's name")
     }
 
     func testSetPhaseMovesOnlyThePhaseAndIsIdempotent() {
@@ -103,7 +97,6 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertEqual(after.phase, .streaming)
         XCTAssertEqual(after.kind, before.kind, "a phase move must not rewrite the backend")
         XCTAssertEqual(after.providerDisplayName, "P")
-        XCTAssertEqual(after.startedAt, before.startedAt)
 
         // Repeat writes are what a per-frame caller does; they must be inert.
         registry.setPhase(.streaming, for: session)
@@ -139,7 +132,7 @@ final class SessionActivityLogicTests: XCTestCase {
         registry.begin(activity())
         registry.begin(activity(kind: .cloud(providerId: "p")))
         registry.endAll()
-        XCTAssertTrue(registry.liveSessionIds.isEmpty)
+        XCTAssertTrue(registry.runningSessionIds.isEmpty)
         XCTAssertFalse(registry.hasLiveTurn)
     }
 
@@ -176,16 +169,42 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertFalse(SessionActivity.Kind.appleFoundationModel.isCloud)
     }
 
-    // MARK: - The single-flight promise the pane draws
+    // MARK: - Several turns at once
 
-    func testOnlyOneLocalMarkIsRepresentable() {
-        // Not a registry rule but a product one: the engine is single-flight,
-        // so the window never asks the registry for two local turns. If it ever
-        // did, `hasLocalTurn` would still answer "yes" and the pane would light
-        // two identical identity marks — the failure this asserts is at the
-        // CALL SITE, and the honest answer here documents the contract.
+    /// The registry is a read model, not the gate: it draws whatever the send
+    /// path tells it, so several conversations can be live at once and each one
+    /// answers only for itself. Single-flight for the local engine is enforced
+    /// by the send path (`isGeneratingText`, `ownsGeneration`), not here — and
+    /// the one thing the pane relies on is that a phase move for one session
+    /// cannot disturb another's entry.
+    func testSeveralTurnsCoexistAndDoNotTouchEachOther() {
         let registry = SessionActivityRegistry()
-        registry.begin(activity())
-        XCTAssertEqual(registry.activities.values.filter { $0.kind.isLocalWeights }.count, 1)
+        let local = UUID()
+        let first = UUID()
+        let second = UUID()
+        registry.begin(activity(local, kind: .localWeights, phase: .streaming))
+        registry.begin(activity(first, kind: .cloud(providerId: "a"), phase: .preparing, providerName: "A"))
+        registry.begin(activity(second, kind: .cloud(providerId: "b"), phase: .preparing, providerName: "B"))
+
+        registry.setPhase(.runningTool, for: first)
+        registry.end(sessionId: second)
+
+        XCTAssertEqual(registry.runningSessionIds, [local, first])
+        XCTAssertEqual(registry.activity(for: local)?.phase, .streaming)
+        XCTAssertEqual(registry.activity(for: first)?.phase, .runningTool)
+        XCTAssertNil(registry.activity(for: second))
+        XCTAssertTrue(registry.hasLocalTurn)
+    }
+
+    func testAppleFoundationModelTurnIsNotTheEngineAndNotCloud() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, kind: .appleFoundationModel, phase: .streaming))
+
+        // On-device, but not the weights engine: the bottom pill names the
+        // engine's model, so an AFM turn must not green it.
+        XCTAssertFalse(registry.hasLocalTurn)
+        XCTAssertFalse(registry.activity(for: session)!.kind.isCloud)
+        XCTAssertTrue(registry.hasLiveTurn)
     }
 }

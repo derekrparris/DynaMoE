@@ -18,7 +18,7 @@
 //  - The sidebar is a sibling of the transcript, not a child of it. Handing it
 //    a per-session value keeps a streaming frame in chat A from re-rendering
 //    the rows of chat B, which is the whole reason `SessionStorage` exists.
-//  - The values are `Equatable` and carries its own display strings, so a row
+//  - The values are `Equatable` and carry their own display strings, so a row
 //    redraws only when ITS entry changes, and rendering never reads
 //    `UserDefaults` or the provider registry.
 //
@@ -99,21 +99,16 @@ nonisolated struct SessionActivity: Equatable, Sendable, Identifiable {
     /// row can put it in a tooltip without reading the provider registry from
     /// inside a body evaluation.
     var providerDisplayName: String?
-    /// When the turn was first seen, for the queued/elapsed wording.
-    var startedAt: Date
-
     init(
         sessionId: UUID,
         kind: Kind,
         phase: Phase,
-        providerDisplayName: String? = nil,
-        startedAt: Date = Date()
+        providerDisplayName: String? = nil
     ) {
         self.sessionId = sessionId
         self.kind = kind
         self.phase = phase
         self.providerDisplayName = providerDisplayName
-        self.startedAt = startedAt
     }
 }
 
@@ -133,7 +128,10 @@ final class SessionActivityRegistry: ObservableObject {
 
     // MARK: - Reads
 
-    var liveSessionIds: Set<UUID> { Set(activities.keys) }
+    /// The conversations with a turn in flight. Named for the turns, not for the
+    /// sessions: `ImageAttachmentStore.prune(liveSessionIds:)` means "every
+    /// conversation that still exists", and the two must not read alike.
+    var runningSessionIds: Set<UUID> { Set(activities.keys) }
 
     /// True while any conversation is on the weights engine. Exactly one row
     /// may ever show the local mark, and this is what the bottom status pill
@@ -154,10 +152,12 @@ final class SessionActivityRegistry: ObservableObject {
     /// Records (or replaces) a conversation's turn.
     ///
     /// Begin is idempotent in the only way that matters: re-beginning the same
-    /// session with the same kind and phase writes nothing, so a caller that
-    /// re-asserts state on every frame cannot churn the list. A genuinely new
-    /// kind or phase DOES replace the entry and restarts its clock, which is
-    /// what a retry should do.
+    /// session with the same kind, phase and provider writes nothing, so a
+    /// caller that re-asserts state on every frame cannot churn the list. A
+    /// genuinely new kind or phase DOES replace the entry — which is what a
+    /// retry should do. The replacement keeps nothing from the old entry: an
+    /// activity carries no clock, because nothing reads one yet (the elapsed
+    /// "waiting 0:42" wording is slice 3's, and it brings its own start time).
     func begin(_ activity: SessionActivity) {
         if let existing = activities[activity.sessionId],
            existing.kind == activity.kind,
@@ -189,8 +189,13 @@ final class SessionActivityRegistry: ObservableObject {
     /// The reconciliation `ContentView` runs when the window's generating flag
     /// falls: with one turn in flight, "the flag is down" means nothing is
     /// running, so any entry still standing is stale and clearing it is what
-    /// keeps an indicator from outliving its turn. A later slice that allows
-    /// several concurrent turns narrows this to the session that ended.
+    /// keeps an indicator from outliving its turn.
+    ///
+    /// This is the one line slice 4 must DELETE rather than add beside: once
+    /// several turns can be live at once, "the flag fell" no longer means
+    /// "nothing is running", and clearing every row here would blank the clocks
+    /// of turns still queued behind the one that ended. Slice 4 replaces it with
+    /// an `end(sessionId:)` for the session whose turn actually finished.
     func endAll() {
         guard !activities.isEmpty else { return }
         activities.removeAll()

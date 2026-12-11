@@ -10,6 +10,10 @@ struct SidebarView: View {
     /// Which conversations are live, and on what. Observed here rather than
     /// handed down as a single flag: the pane asks per ROW, and one shared
     /// boolean could only ever say "something, somewhere, is running".
+    ///
+    /// This is the only reader of the registry. It publishes only on a real
+    /// transition (the registry compares before writing), so a streaming frame
+    /// that changes no phase does not re-evaluate this body.
     @ObservedObject private var activityRegistry = SessionActivityRegistry.shared
     @Binding var sessions: [ChatSession]
     @Binding var selectedSessionId: UUID?
@@ -173,8 +177,15 @@ struct SidebarSessionRow: View {
     let session: ChatSession
     let isSelected: Bool
     /// This conversation's live turn, or nil when nothing is running in it.
-    /// Reading it from the row's own value (rather than the shared dictionary)
-    /// is what keeps a streaming frame in another chat from redrawing this row.
+    ///
+    /// Passed per row rather than read from the shared dictionary so the row has
+    /// no opinion about WHERE the value came from — but be honest about what
+    /// this does and does not buy: `SidebarView` observes the registry, so any
+    /// publish re-evaluates the whole list, and the closures below are not
+    /// `Equatable`, so nothing short-circuits the redraw. What actually keeps a
+    /// streaming frame from churning the pane is the compare-before-publish
+    /// guard in `SessionActivityRegistry.begin`/`setPhase`: a per-token phase
+    /// write that changes nothing never publishes at all.
     var activity: SessionActivity? = nil
     var zoomScale: CGFloat = 1.0
     let onSelect: () -> Void

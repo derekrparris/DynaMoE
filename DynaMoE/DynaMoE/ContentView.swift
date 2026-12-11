@@ -541,9 +541,13 @@ struct ContentView: View {
     /// Settings because that pane writes the same stores, and read through the
     /// ladder cache's key so a streaming frame does not re-decode them.
     @ObservedObject private var reasoningSignal = CloudReasoningSignal.shared
-    /// Live turns, mirrored for the sidebar. `ContentView` is the writer; the
-    /// registry is the read model the rows observe.
-    @ObservedObject private var activityRegistry = SessionActivityRegistry.shared
+    /// Live turns, mirrored for the sidebar. `ContentView` is the WRITER only:
+    /// it never reads the registry from `body`, so this is a plain reference
+    /// rather than an `@ObservedObject`. Observing it would invalidate this
+    /// 10,000-line body on every phase transition — and `withToolActivity` adds
+    /// two per tool call — to redraw a transcript that does not show the mark.
+    /// The rows observe the registry themselves.
+    private let activityRegistry = SessionActivityRegistry.shared
     /// Models this process has already probed, so selecting one repeatedly
     /// does not re-ask the provider.
     @State private var reasoningProbedModelKeys: Set<String> = []
@@ -2483,12 +2487,21 @@ struct ContentView: View {
             // prunable the moment generation stops, so recheck retention then.
             if !generating {
                 // The read model follows the flag out. Exactly one turn can be
-                // in flight, so "the flag fell" IS "nothing is running", and
-                // clearing the whole registry is both correct and the property
-                // that makes a stranded indicator impossible rather than
-                // merely unlikely: every exit path — a failure before the
+                // in flight TODAY, so "the flag fell" IS "nothing is running",
+                // and clearing the whole registry is both correct and the
+                // property that makes a stranded indicator impossible rather
+                // than merely unlikely: every exit path — a failure before the
                 // launch, a deleted conversation, a cancelled teardown — lands
                 // on this one line without having to know it exists.
+                //
+                // Slice 4 MUST delete this line rather than narrow it. Once a
+                // second turn can be live, the flag is no longer a global "is
+                // anything running": `publishQueuedGenerationFlags` already
+                // models several queued sessions behind one flag, and the
+                // direct `isGeneratingText = false` assignments elsewhere do
+                // not repoint the registry, so a flag drop raised by one turn
+                // would blank a queued turn's clock until its relaunch started
+                // and republished it.
                 activityRegistry.endAll()
                 applyChatRetention()
                 // A background/interrupted send may have switched the engine to
@@ -5611,7 +5624,7 @@ struct ContentView: View {
     ///
     /// Every write goes through here rather than through the registry
     /// directly, for one reason: this is the single place that knows the
-    /// KIND of the turn, and re-deriving it at six call sites is how a row
+    /// KIND of the turn, and re-deriving it at five call sites is how a row
     /// ends up wearing the local mark for a cloud turn. `resolveActivityKind`
     /// answers from the conversation's own model fields — the same precedence
     /// `supportsThinking(for:)` and the send path use — so the icon and the
@@ -5638,8 +5651,7 @@ struct ContentView: View {
                 kind: kind,
                 phase: phase,
                 providerDisplayName: provider?.displayName
-                    ?? existing?.providerDisplayName,
-                startedAt: existing?.startedAt ?? Date()
+                    ?? existing?.providerDisplayName
             )
         )
     }
@@ -5684,19 +5696,25 @@ struct ContentView: View {
 
     /// Marks a live turn as spending time in a tool rather than in the model.
     ///
-    /// Called immediately around each tool dispatch. The wrap is `defer`-based
-    /// so a throwing or cancelled call still returns the row to `.streaming`
-    /// instead of leaving it with the tool dot for the rest of the run.
+    /// Called immediately around each tool dispatch — and deliberately NOT
+    /// around the HITL approval that precedes it, which is time a human is
+    /// deciding, not time a tool is running. The wrap is `defer`-based so a
+    /// throwing or cancelled call still puts the row back.
+    ///
+    /// The phase restored is the one found on the way in, not a hardcoded
+    /// `.streaming`: a turn whose first agent step is a tool call has not
+    /// produced a token yet, and marking it "generating" on the way out would
+    /// claim a first token that never arrived.
     private func withToolActivity<T>(
         sessionId: UUID?,
         _ body: () async -> T
     ) async -> T {
         guard let sessionId,
-              activityRegistry.activity(for: sessionId) != nil else {
+              let priorPhase = activityRegistry.activity(for: sessionId)?.phase else {
             return await body()
         }
         activityRegistry.setPhase(.runningTool, for: sessionId)
-        defer { activityRegistry.setPhase(.streaming, for: sessionId) }
+        defer { activityRegistry.setPhase(priorPhase, for: sessionId) }
         return await body()
     }
 
@@ -6708,6 +6726,11 @@ struct ContentView: View {
                         firstDeltaAt = now
                     }
                     guard self.ownsGeneration(myGenerationId) else { return }
+                    // First tokens are flowing, so the row stops saying
+                    // "preparing". Mirrors the weights and on-device paths; the
+                    // registry no-ops after the first move, so this is a
+                    // dictionary read per throttled frame, not a publish.
+                    self.activityRegistry.setPhase(.streaming, for: sessionId)
                     let elapsed = max(now - generationStartTime, 0.001)
                     // Count reasoning + content, matching the finalizer, so the
                     // header speed converges to the footer's final number and
