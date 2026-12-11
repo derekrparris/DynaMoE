@@ -4501,16 +4501,28 @@ public final class AgentHarness {
         "skill_load"
     ]
 
-    /// The delegation surface. Installed unconditionally — registration is
-    /// what makes `tools_discover`, `ToolLoadError.unavailable` and
-    /// `runScopedToolNames()` coherent — and never core-loaded, so the feature
-    /// costs zero prompt tokens until a task asks for it. The master switch is
-    /// enforced in `toolUnavailableReason`, which is the gate every consumer
-    /// (prompt, cloud `tools` array, grammar mask, discovery, load, execution)
-    /// already reads.
+    /// Every tool the subagent feature installs. Installed unconditionally —
+    /// registration is what makes `tools_discover`, `ToolLoadError.unavailable`
+    /// and `runScopedToolNames()` coherent — and never core-loaded, so the
+    /// feature costs zero prompt tokens until a task asks for it.
     public static let subagentToolNames: Set<String> = [
         "spawn_subagent", "get_subagent_status", "send_subagent_message",
         "list_subagents", "apply_subagent_changes"
+    ]
+
+    /// The tools the master switch governs. `apply_subagent_changes` is
+    /// deliberately NOT here: it never spawns, it only lands the work of a run
+    /// that already exists, and a run live when the switch goes off still
+    /// finishes and still reports. Withholding it would leave that work
+    /// landable only by hand in the Inspector, and "delivering work already
+    /// paid for is not delegation" is the same rule the relay paths follow.
+    /// The other four create, steer or inspect runs, so all four are gated.
+    /// The switch is enforced in `toolUnavailableReason`, which is the gate
+    /// every consumer (prompt, cloud `tools` array, grammar mask, discovery,
+    /// load, execution) already reads.
+    public static let delegationToolNames: Set<String> = [
+        "spawn_subagent", "get_subagent_status", "send_subagent_message",
+        "list_subagents"
     ]
 
     /// True for a harness created for one subagent run. A run-scoped harness
@@ -4780,7 +4792,10 @@ public final class AgentHarness {
     /// Three capability groups are REGISTERED unconditionally so
     /// `tools_discover` can show them, but each has its own switch: Skills has a
     /// Settings toggle, `subq_decide` needs a resolvable key, and background
-    /// subagents have a master switch (off by default). Without this gate
+    /// subagents have a master switch (off by default). That switch governs
+    /// `delegationToolNames` only; `apply_subagent_changes` stays available so
+    /// a run that finished after the switch went off can still be landed.
+    /// Without this gate
     /// `tools_load` was a way around the first two — it only consulted plan
     /// mode, so the model could re-arm `skill_load` with Skills off (and could
     /// never unload it again, because it is in `nonUnloadableToolNames`) and arm
@@ -4798,7 +4813,7 @@ public final class AgentHarness {
             guard !SubQDecisionKeySource.hasAnyKey() else { return nil }
             return "no SubQ decisions key is configured (Settings → Agent & Tools → Skills, under SubQ Decisions)."
         default:
-            guard Self.subagentToolNames.contains(name),
+            guard Self.delegationToolNames.contains(name),
                   !SubagentFeatureSettings.isEnabled() else { return nil }
             return "Background subagents are turned off in Settings (Agent & Tools → Subagents → Enable background subagents)."
         }
@@ -4890,20 +4905,23 @@ public final class AgentHarness {
         syncGrammar()
     }
 
-    /// Withdraws loaded subagent tools when the master switch is turned off.
+    /// Withdraws loaded delegation tools when the master switch is turned off.
     ///
-    /// Re-enabling arms nothing on purpose: the five tools are
-    /// discover-on-demand, so a user who never loads one pays no tokens for the
-    /// switch being on. The withdrawal matters because a tool left in
-    /// `loadedTools` from before the flip is filtered out of the prompt and the
-    /// cloud `tools` array by `toolUnavailableReason` anyway, but leaving it
-    /// there would re-advertise it the moment the switch came back on without
-    /// the task ever asking. `syncGrammar` owns both constraints: it no-ops on a
-    /// run-scoped harness and defers while a generation is live.
+    /// Re-enabling arms nothing on purpose: the tools are discover-on-demand,
+    /// so a user who never loads one pays no tokens for the switch being on.
+    /// The withdrawal matters because a tool left in `loadedTools` from before
+    /// the flip is filtered out of the prompt and the cloud `tools` array by
+    /// `toolUnavailableReason` anyway, but leaving it there would re-advertise
+    /// it the moment the switch came back on without the task ever asking.
+    /// `apply_subagent_changes` is deliberately left alone: it is not gated
+    /// (see `delegationToolNames`), so unloading it would remove the one tool
+    /// that can land work from a run that finished after the flip.
+    /// `syncGrammar` owns both constraints: it no-ops on a run-scoped harness
+    /// and defers while a generation is live.
     public func applySubagentsAvailability(enabled: Bool) {
         guard !enabled else { return }
         var changed = false
-        for name in Self.subagentToolNames where loadedTools.removeValue(forKey: name) != nil {
+        for name in Self.delegationToolNames where loadedTools.removeValue(forKey: name) != nil {
             changed = true
         }
         guard changed else { return }
@@ -6005,12 +6023,14 @@ public final class AgentHarness {
     /// off. It keeps the same heading on purpose (see
     /// `subagentPolicyHeading`) and says why the capability is absent, so a
     /// model that remembers delegating from history does not spend a step on a
-    /// tool it cannot load.
+    /// tool it cannot load. The apply tool is named because it is deliberately
+    /// NOT gated (`delegationToolNames`): a run that finished after the switch
+    /// went off still needs a way for its isolated changes to be landed.
     static let delegationOffPolicy = """
 
     \(subagentPolicyHeading)
 
-    Background subagents are turned off in Settings (Agent & Tools → Subagents). No subagent tools are offered: do the work yourself and answer directly.
+    Background subagents are turned off in Settings (Agent & Tools → Subagents). No delegation tools are offered: do the work yourself and answer directly. `apply_subagent_changes` remains available for landing the isolated changes of a run that finished before the switch was turned off.
     """
 
     public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, mode: AgentMode = .code) -> String {

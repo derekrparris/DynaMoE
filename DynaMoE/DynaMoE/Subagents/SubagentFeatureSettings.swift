@@ -3,11 +3,14 @@
 //
 //  The master switch for background subagents (SUBAGENTS.md §11).
 //
-//  The five delegation tools are REGISTERED unconditionally, because
-//  registration is what keeps `tools_discover`, `ToolLoadError.unavailable`
-//  and `runScopedToolNames()` coherent. This switch therefore governs whether
-//  they may be discovered, loaded or executed, not whether they exist — the
-//  same shape `subq_decide` uses for its key.
+//  The subagent tools are REGISTERED unconditionally, because registration is
+//  what keeps `tools_discover`, `ToolLoadError.unavailable` and
+//  `runScopedToolNames()` coherent. This switch governs the four delegation
+//  tools (`AgentHarness.delegationToolNames`): whether they may be discovered,
+//  loaded or executed, not whether they exist — the same shape `subq_decide`
+//  uses for its key. `apply_subagent_changes` is exempt on purpose: it never
+//  spawns, and a run that finishes after the switch goes off still needs its
+//  isolated work landed.
 //
 //  Read at use time (discover / load / call / prompt build), so a change takes
 //  effect on the next turn with no relaunch and no re-registration.

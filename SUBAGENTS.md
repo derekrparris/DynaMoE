@@ -22,10 +22,12 @@ approval card and apply service the coordinator's tool uses, makes the apply
 single-flight per run, and proves the path with a real local writer run (3
 steps, applied `hello_from_subagent.txt`). The optional AFM backend and the
 performance pass remain deferred (§16). Delegation is behind a **master switch,
-off by default** (`dynamoe_subagents_enabled`, §11): the five tools stay
+off by default** (`dynamoe_subagents_enabled`, §11): all five tools stay
 registered so `tools_discover` and the catalog stay coherent, and
-`AgentHarness.toolUnavailableReason` withholds them from discovery, loading and
-calls while it is off. Still open: the cheapest-capable cloud
+`AgentHarness.toolUnavailableReason` withholds the four delegation tools from
+discovery, loading and calls while it is off. `apply_subagent_changes` is not
+gated: it never spawns, and a run live when the switch goes off still needs its
+isolated work landed. Still open: the cheapest-capable cloud
 model as the default, and when a model-backed spawn becomes the default rather
 than a Settings opt-in (§16).
 
@@ -737,19 +739,29 @@ it.
 - **Settings**: **Enable background subagents** is the master switch and is
   **off by default** (`dynamoe_subagents_enabled`). It is enforced in
   `AgentHarness.toolUnavailableReason`, which every consumer already reads, so
-  while it is off the five tools are absent from `tools_discover`, refused by
-  `tools_load`, filtered out of the prompt / cloud `tools` array / grammar mask,
-  and refused at call time; `buildSystemPrompt` renders
-  `delegationOffPolicy` instead of the coordinator duties, and Plan mode's
-  directive stops offering delegation because `spawn_subagent` is not in the
-  turn's tool list. The heading survives in both states because
+  while it is off the four delegation tools (`spawn_subagent`,
+  `get_subagent_status`, `send_subagent_message`, `list_subagents`) are absent
+  from `tools_discover`, refused by `tools_load`, filtered out of the prompt /
+  cloud `tools` array / grammar mask, and refused at call time;
+  `buildSystemPrompt` renders `delegationOffPolicy` instead of the coordinator
+  duties, and Plan mode's directive stops offering delegation because
+  `buildSystemPrompt` passes `canDelegate: SubagentFeatureSettings.isEnabled()`
+  to `PlanModePolicy.directive`, not because the turn's loaded list happens to
+  be empty (the delegation tools are discover-on-demand, so they are absent
+  from it even while the switch is on). `apply_subagent_changes` is
+  deliberately exempt: it never spawns, it only lands a run that already
+  exists, so a run that finishes after the flip can still be applied, and it
+  remains the one row the `subagents` discovery group lists while the switch is
+  off. The heading survives in both states because
   `refreshingLoadedToolsSection` uses it as the end of the tools block. Settings
   then offers the default backend, cloud model for subagents, the cloud spend
   cap
   (see §8) and the SESSION spend cap (the per-conversation aggregate; 0 derives
   it as 4x the per-run cap, capped at $500), local cost limit,
-  max concurrency (per provider and global), retention (runs and days),
-  notifications. The subagent approval timeout is a default
+  max concurrency (per provider and global). Retention (runs and days) and
+  notifications are NOT delegation knobs, so they stay live while the switch is
+  off: they govern stored runs, and a run live at the flip still finishes and
+  reports. The subagent approval timeout is a default
   (`SubagentApprovalCenter.resolvedApprovalTimeout`) readable from
   `dynamoe_subagent_approval_timeout`; no Settings control writes it yet. The AGENT STEP CAP in the
   same tab is the coordinator's own loop budget (`AgentStepBudget`), not a
@@ -760,8 +772,9 @@ it.
   A run LIVE when the switch goes off is deliberately left to finish: the switch
   stops new delegation, and the relay paths that deliver an in-flight run's
   report are not gated, because a finished run's report is the only thing the
-  operator gets for that work. Stored history stays readable in the Inspector,
-  whose empty state names the switch.
+  operator gets for that work. Its isolated changes can still be landed with
+  `apply_subagent_changes` or from the Inspector, and stored history stays
+  readable there; the empty state names the switch.
 
 ---
 
@@ -776,6 +789,7 @@ not a file name.
 | Suite | What it proves |
 |---|---|
 | `SubagentLoopTests` | step loop, tool execution, budget, cancellation, guard trips, report derivation, the per-run harness context, its guards, the READ containment rules and the egress taint |
+| `SubagentEnablementTests` | the master switch: an absent key reads as off, the gate withholds the four delegation tools while leaving `apply_subagent_changes` available, discovery/load/withdrawal follow the flip, `executeTool` refuses a gated call before any side effect, the prompt renders the off body with its heading intact, and Plan mode's `canDelegate` follows the switch |
 | `AgentSpawnPolicyTests` | spawn approval and backend policy, Turbo/app-preference/containment rules, cost and isolation refusals |
 | `AgentRunIntegrationTests` | the manager's run lifecycle end to end (spawn → events → terminal record) against fake backends, including a run parked on an approval card across a conversation delete and a quit path |
 | `AgentSchedulerTests` | capacity, priority, cancel tree, queue timeout |

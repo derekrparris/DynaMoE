@@ -264,7 +264,7 @@ struct SettingsSheetView: View {
 
     /// Every control here is read at use time (resolver, scheduler, store), so a
     /// change applies to the next spawn rather than needing a relaunch.
-    private var subagentSettings: some View {
+    private var subagentDelegationSettings: some View {
         VStack(alignment: .leading, spacing: 9) {
             subagentSettingRow("Run backend") {
                 Picker("", selection: $subagentBackend) {
@@ -350,6 +350,19 @@ struct SettingsSheetView: View {
                     .onChange(of: subagentCloudGlobal) { _, _ in reloadSubagentSchedulerLimits() }
             }
 
+            Text("A local run holds the engine one step at a time, so the coordinator re-prefills after it. The cost limit is how long that wait may be before the spawn card asks first. The cloud spend cap is the one ceiling every cloud run gets even when the spawn names none. Runs are listed in the Subagent Inspector and survive relaunch; a concurrency change applies to the next spawn.")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Retention and notifications, which are NOT delegation knobs. A run live
+    /// when the master switch goes off still finishes and still reports, and
+    /// its stored record stays readable, so these stay live while the settings
+    /// above are grayed out.
+    private var subagentHistorySettings: some View {
+        VStack(alignment: .leading, spacing: 9) {
             Toggle("Notify when a run finishes while DynaMoE isn't frontmost", isOn: $subagentNotifications)
                 .font(.system(size: 11))
                 .toggleStyle(.switch)
@@ -363,7 +376,7 @@ struct SettingsSheetView: View {
                     .font(.system(size: 11))
             }
 
-            Text("A local run holds the engine one step at a time, so the coordinator re-prefills after it. The cost limit is how long that wait may be before the spawn card asks first. The cloud spend cap is the one ceiling every cloud run gets even when the spawn names none. Runs are listed in the Subagent Inspector and survive relaunch; a concurrency change applies to the next spawn.")
+            Text("Retention and notifications apply to stored runs whether delegation is on or off.")
                 .font(.system(size: 10))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2156,8 +2169,8 @@ struct SettingsSheetView: View {
                     }
 
                 Text(subagentsEnabled
-                     ? "Delegation is on. The coordinator can discover and load all five subagent tools; runs are listed in the Inspector and survive relaunch."
-                     : "Delegation is off. All five subagent tools are withheld from discovery, loading and calls, and the coordinator prompt carries no delegation duties. Runs already in flight still finish and report; their history stays in the Inspector.")
+                     ? "Delegation is on. The coordinator can discover and load the four delegation tools; runs are listed in the Inspector and survive relaunch."
+                     : "Delegation is off. The four delegation tools are withheld from discovery, loading and calls, and the coordinator prompt carries no delegation duties. The apply tool stays available to land a run that finished after the switch went off; reports and history stay in the Inspector.")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2186,9 +2199,15 @@ struct SettingsSheetView: View {
                 // are inert while the feature is off. Values are preserved
                 // rather than reset: flipping the switch back on restores the
                 // operator's configuration.
-                subagentSettings
+                subagentDelegationSettings
                     .disabled(!subagentsEnabled)
                     .opacity(subagentsEnabled ? 1.0 : 0.55)
+
+                // Retention and notifications are not delegation knobs: a run
+                // live when the switch goes off still finishes, still reports,
+                // and its record stays readable. Keep them live while the
+                // controls above are inert.
+                subagentHistorySettings
             }
 
             // Skills: user-authored procedure documents (SKILL.md) advertised
