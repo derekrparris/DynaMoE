@@ -83,6 +83,23 @@ final class SubagentEnablementTests: XCTestCase {
         XCTAssertTrue(SubagentFeatureSettings.isEnabled(defaults: defaults))
     }
 
+    func testACosmeticSubagentPreferenceStillCountsAsPriorUse() throws {
+        let suiteName = "SubagentEnablementTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Not a delegation knob, and deliberately evidence anyway: the probe is
+        // broad because a wrong "on" costs one switch in Settings while a
+        // wrong "off" silently removes a capability this install stored a
+        // preference for. Narrowing the probe is a decision about upgrades,
+        // not a tidy-up.
+        defaults.set(true, forKey: "dynamoe_subagent_notifications")
+        XCTAssertTrue(
+            SubagentFeatureSettings.migrateIfNeeded(defaults: defaults, hasStoredRuns: { false })
+        )
+        XCTAssertTrue(SubagentFeatureSettings.isEnabled(defaults: defaults))
+    }
+
     func testAStoredRunIsEnoughToKeepDelegation() throws {
         let suiteName = "SubagentEnablementTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -173,6 +190,24 @@ final class SubagentEnablementTests: XCTestCase {
                 "\(name) must stay installed while off: loading is what the switch governs"
             )
         }
+    }
+
+    func testEveryRegisteredSubagentToolIsNamedByTheFeatureList() {
+        // Three lists have to agree: what `registerDefaultTools` installs, what
+        // `category(for:)` files under `subagents`, and what the feature says
+        // it owns. The first two are production paths, so a sixth tool landing
+        // in them without landing in `subagentToolNames` would leave every
+        // OTHER case in this suite green while the new tool shipped ungated.
+        let registered = Set(
+            AgentHarness.shared.tools
+                .filter { $0.value.catalogCategory == "subagents" }
+                .keys
+        )
+        XCTAssertEqual(
+            registered,
+            AgentHarness.subagentToolNames,
+            "every installed subagent-category tool must be named by the feature and decide its gate"
+        )
     }
 
     // MARK: - Discovery and loading
@@ -465,5 +500,29 @@ final class SubagentEnablementTests: XCTestCase {
         let off = AgentHarness.shared.buildCloudToolGuidance(mode: .plan)
         XCTAssertTrue(off.contains("Subagent delegation is unavailable in this turn"), off)
         XCTAssertFalse(off.contains("Delegation to subagents is allowed"))
+        XCTAssertTrue(
+            off.contains("Plan mode withholds `apply_subagent_changes`"),
+            "the cloud off body must agree with plan mode about the apply tool: \(off)"
+        )
+    }
+
+    func testTheCloudCoordinatorPromptCarriesTheDelegationPolicyInBothStates() {
+        // `buildCloudToolGuidance` assembles the whole cloud prompt, so the
+        // policy cannot ride in on `buildSystemPrompt`. On: a cloud turn can
+        // spawn a run, so it gets the relay duty. Off: it gets the reason the
+        // tools are absent instead of silently losing a capability.
+        SubagentFeatureSettings.enabledOverrideForTesting = true
+        let on = AgentHarness.shared.buildCloudToolGuidance(mode: .code)
+        XCTAssertTrue(on.contains("# Subagent Result Delivery Policy"), on)
+        XCTAssertTrue(on.contains("You are the COORDINATOR"), on)
+        XCTAssertTrue(on.contains("[SUBAGENT_RESULT]"), on)
+        XCTAssertFalse(on.contains("Background subagents are turned off"), on)
+
+        SubagentFeatureSettings.enabledOverrideForTesting = false
+        let off = AgentHarness.shared.buildCloudToolGuidance(mode: .code)
+        XCTAssertTrue(off.contains("# Subagent Result Delivery Policy"), off)
+        XCTAssertTrue(off.contains("Background subagents are turned off"), off)
+        XCTAssertTrue(off.contains("[SUBAGENT_RESULT]"), off)
+        XCTAssertFalse(off.contains("You are the COORDINATOR"), off)
     }
 }

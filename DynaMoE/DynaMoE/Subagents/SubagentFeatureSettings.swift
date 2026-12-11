@@ -61,6 +61,14 @@ nonisolated enum SubagentFeatureSettings {
     /// Only keys the operator changes are written (`@AppStorage` seeds no
     /// value by itself), so a backend, a cloud model, a cap, a retention
     /// choice or a notification preference all mean the feature was in use.
+    ///
+    /// The retention, notification and AFM capacity keys are not delegation
+    /// configuration, and counting them is deliberate rather than an oversight:
+    /// a stored preference proves the operator touched a subagent surface, and
+    /// seeding ON is the conservative direction. A wrong "on" costs one switch
+    /// in Settings; a wrong "off" silently removes a capability that install
+    /// has stored data for. Narrowing this probe is an upgrade decision, not a
+    /// tidy-up, which is why the breadth has a test of its own.
     static func hasPriorUse(defaults: UserDefaults = .standard) -> Bool {
         defaults.dictionaryRepresentation().keys.contains {
             $0.hasPrefix(evidenceKeyPrefix) && $0 != enabledKey

@@ -4505,6 +4505,14 @@ public final class AgentHarness {
     /// registration is what makes `tools_discover`, `ToolLoadError.unavailable`
     /// and `runScopedToolNames()` coherent — and never core-loaded, so the
     /// feature costs zero prompt tokens until a task asks for it.
+    ///
+    /// This is the feature's own list, not a registration list, and the two
+    /// are checked against each other:
+    /// `SubagentEnablementTests.testEveryRegisteredSubagentToolIsNamedByTheFeatureList`
+    /// requires every tool registered under the `subagents` category to appear
+    /// here. A sixth subagent tool therefore cannot be registered and
+    /// categorised without also deciding whether `delegationToolNames` gates
+    /// it, which is the only way it could otherwise ship silently ungated.
     public static let subagentToolNames: Set<String> = [
         "spawn_subagent", "get_subagent_status", "send_subagent_message",
         "list_subagents", "apply_subagent_changes"
@@ -5625,6 +5633,17 @@ public final class AgentHarness {
             - \(unloadedCount) additional tool(s) are installed but not loaded. Call `tools_discover` to list them by category, then `tools_load` with a `names` array to add the schemas you need (one batched call) before using them.
             """
         }
+        // A cloud turn IS a coordinator turn when the harness is driving it:
+        // the `tools` array can carry `spawn_subagent` (or `[SUBAGENT_RESULT]`
+        // blocks can arrive from a run an earlier turn started), so it needs
+        // the same delivery policy the local prompt renders. The heading and
+        // both bodies are shared constants, so the two prompt builders cannot
+        // disagree about the switch; without this a cloud coordinator had no
+        // duty to relay a report it spawned, and a switched-off feature had no
+        // explanation on the one backend whose prompt is assembled here.
+        prompt += SubagentFeatureSettings.isEnabled()
+            ? Self.coordinatorDelegationPolicy
+            : Self.delegationOffPolicy(for: mode)
         let skillsSection = buildSkillsSection()
         if !skillsSection.isEmpty {
             prompt += "\n\n" + skillsSection
