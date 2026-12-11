@@ -287,7 +287,7 @@
   <div>
     <h1>DynaMoE</h1>
     <div class="meta-line">
-      <span class="ver-chip">v26.13</span>            <!-- EDIT: version -->
+      <span class="ver-chip">v26.14</span>            <!-- EDIT: version -->
     </div>
     <div class="tagline">High-Performance MoE Inference Engine for Apple Silicon</div>
   </div>
@@ -297,18 +297,22 @@
 <section>
   <h2>
     <span class="icon"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.5 14 5v6l-6 3.5L2 11V5l6-3.5Zm0 1.73L3.5 5.87v4.26L8 12.77l4.5-2.64V5.87L8 3.23Zm0 1.6 3.2 1.88v2.58L8 11.17 4.8 9.29V6.71L8 4.83Z"/></svg></span>
-    What's New in 26.13
+    What's New in 26.14
   </h2>
   <div class="card">
-    <h3>Inkling 2 Mini runs in DynaMoE:</h3> <code>thinkingmachines/Inkling-2-Mini</code> is a new model family with its own runtime. It is a 24-layer decoder executed as a fixed 48-visit loop (layers 0-5 once, 6-17 three times, 18-23 once) with no RoPE (a relative-distance bias bank and a learned sink in every attention), block attention residuals, cross-pass message gates and mixed NVFP4/MXFP8 experts (128 routed, top-8, ~20 GB of weights). It is recognised from its own checkpoint, serves text turns in the chat window, the agent harness and both API protocols, and reuses a pinned prefix instead of re-prefilling a conversation.
+    <h3>Cloud models get a real Reasoning menu:</h3> The Thinking control for a cloud model is now a <strong>Reasoning</strong> menu listing the provider's own effort values plus <strong>Default</strong>, which omits the field so the provider decides. The chosen value travels as <code>reasoning_effort</code>. The menu is shown for every cloud model, so a ladder nobody has discovered yet still offers Default and a shortcut to the Cloud Providers settings rather than hiding the control. It is stored per conversation, so a new chat starts on Default rather than inheriting the last chat's word, and pointing the conversation at a different model clears it, because a provider's value only means something against one model's ladder.
   </br></br>
-    <h3>A GPU graph, not just a reference:</h3> The attention half, the MLP half, the router and the expert mixture all run as Metal kernels, checked stage by stage against a host reference. In the app's own turn path a two-token turn measured 427-489 s on the host against 14.0-14.5 s on the device, a decoded position settles at 22.6-25.2 ms once the sliding rings are full, and prefill batches up to eight positions (1.07x a per-position walk on an idle machine, 1.7-1.9x on a contended one, and 8.0-8.1% off time-to-first-token in the app's loop).
+    <h3>The ladder comes from the provider, not a guess:</h3> Selecting a cloud model reads that provider's <code>/models</code> catalog first, a <code>GET</code> and therefore unbilled, because that is where Synthetic (<code>reasoning_parameters.efforts</code>), OpenCode Zen (<code>capabilities.reasoning.effort</code>) and models.dev-style catalogs (<code>reasoning_options</code>, or a bare <code>reasoning_effort_values</code>) publish their values. A catalog that declares reasoning unsupported is an answer, so no probe is spent on it. Only a model the catalog is silent about falls back to the probe <strong>Test &amp; Sync Models</strong> uses, and a probe never replaces a ladder the provider published. A per-model override typed in Settings outranks both.
   </br></br>
-    <h3>Experts stream through a resident arena, and the KV cache has two formats:</h3> Routed experts are read from disk into arena slots and addressed from the mixture. A new <strong>Inkling 2 KV Format</strong> setting (Memory &amp; SSD) chooses FP32 or INT8 per turn: INT8 keeps a quarter of the KV bytes and is the faster form at depth, not the cheaper-but-slower one (on a 32,768-position walk, 53.8 ms per position against 55.9). Switching mid-conversation re-prefills, because the pinned prefix's bytes are only valid in the form that wrote them.
+    <h3>A refusal hides the menu only when it is about the field:</h3> A <code>400</code> naming <code>reasoning_effort</code> is still retried once without it, because that is the one recovery that can turn a failing turn into an answer. A rate limit or a temporary outage describes the gateway's minute, and a rejection of the value that was sent proves the parameter exists, so neither becomes a durable record. Settings gains <strong>Forget Reasoning Refusals</strong>, and <strong>Test &amp; Sync Models</strong> withdraws a ladder a provider stopped publishing and re-probes the models it refused before.
   </br></br>
-    <h3>Images and tool calls:</h3> The vision tower is built from the checkpoint's own tensors, the composer only offers attachments when those weights are actually in the snapshot, an image span is priced before it is encoded and cached per picture, and the local API accepts the same images on both protocols. Prompts and tools render through the checkpoint's own template, and its call dialect is parsed and canonicalized into the shared tool block, so an agent turn freezes on a complete call and answers after the result.
+    <h3>Background subagents are now opt-in, and off by default:</h3> <strong>Settings → Agent &amp; Tools → Subagents → Enable background subagents</strong> is the master switch. While it is off, the four delegation tools (<code>spawn_subagent</code>, <code>get_subagent_status</code>, <code>send_subagent_message</code>, <code>list_subagents</code>) are withheld from discovery, loading and calls, the coordinator prompt carries no delegation duties, and Plan mode stops offering it. The switch is read at use time, so a flip applies on the next turn with no relaunch.
   </br></br>
-    <h3>A checkpoint it can identify, or a refusal:</h3> Before a turn runs, the loaded checkpoint is compared against the publication the port was validated on: the decoded config's structure, the tensor catalog's name/dtype/shape mapping, and the digests of the tokenizer and template. A republished config with the same meaning is reported; a moved graph or tokenizer is refused by name instead of answering out of a graph nobody checked.
+    <h3>Nothing already running is lost:</h3> A run in flight when the switch goes off still finishes and still reports, and the report is relayed and presented. <code>apply_subagent_changes</code> is deliberately exempt because it never spawns, so a run that finished after the flip can still land its isolated changes (or you can apply them from the Inspector), and retention and notifications stay live because they govern stored runs rather than delegation. Stored history stays readable either way.
+  </br></br>
+    <h3>An upgrade does not silently lose delegation:</h3> The switch is seeded on once at launch, and only when there is evidence the feature was in use, either a <code>dynamoe_subagent_*</code> setting that was changed or a stored run record. An explicitly stored value is never overridden, so a fresh install starts off and an install that delegated keeps working.
+  </br></br>
+    <h3>The composer has room to breathe:</h3> With model, profile, reasoning, tools, Turbo and Plan Mode all present, six controls on one line squeezed the trailing pills until they were unreadable. Model, profile and reasoning now sit on the top row with the token count, and the switches that change what a turn may do plus the send controls sit underneath.
   </div>
 </section>
 
@@ -319,15 +323,18 @@
     Fixes
   </h2>
   <ul class="changes">
-    <li><strong>Long conversations are bounded by your memory, not the model's 1M architectural ceiling:</strong> The KV cache is provisioned from the machine's real budget, and a prompt that cannot fit is refused with a named <code>context_length_exceeded</code> error before a position commits anything, instead of failing partway through a prefill.</li>
-    <li><strong>A resumed conversation actually resumes:</strong> An Inkling 2 turn now reuses the prefix it still holds, proven by a resume test rather than assumed.</li>
-    <li><strong>INT8 rows are actually smaller:</strong> The INT8 KV cache had been priced at one width and written at another; the storage, the device staging buffers and the reported context budget now agree.</li>
-    <li><strong>A whole Inkling 2 turn runs on a 16 GB Mac:</strong> The expert mixture and the turn's working set were sized past a 16 GB envelope and are now provisioned to fit it.</li>
+    <li><strong>A gateway's bad minute no longer disables reasoning for good:</strong> The refusal used to outlive its cause and leave the menu hidden until a manual Test &amp; Sync or Forget. It is now recorded only when the body is about the field rather than the value that was sent, and the latch is per model rather than for the whole endpoint.</li>
+    <li><strong>Saving one model's override no longer re-arms every model on the endpoint:</strong> The process-wide refusal latch was released for the whole provider, so the next send re-tried a field a neighbouring model was still recorded as refusing.</li>
+    <li><strong>Test &amp; Sync no longer erases a newer discovery:</strong> It now withdraws only the ladders a provider stopped publishing, writes what its own pass observed, and re-reads the store so a discovery that landed meanwhile survives.</li>
+    <li><strong>The menu no longer offers back the value it just rejected:</strong> A refusal body's quoted value is no longer re-offered as an option, and a catalog's quantization variants (<code>fp8</code>, <code>bf16</code>) are no longer read as effort levels.</li>
+    <li><strong>A conversation pinned to local weights keeps its local Thinking menu:</strong> The composer used to decide cloud-versus-local from the installed backend, so a local conversation took the cloud Reasoning menu while a cloud model was installed, and the values it offered were never sent.</li>
+    <li><strong>Cloud agent turns now carry the same subagent policy as local ones:</strong> A cloud turn relays a <code>[SUBAGENT_RESULT]</code> and, with the switch off, says why delegation is missing instead of silently not offering it.</li>
+    <li><strong>Settings keeps what it cannot read:</strong> An override this build cannot decode is shown and left alone rather than dropped, the Cloud Providers subtitle no longer re-reads every reasoning store on each keystroke, and removing a model no longer leaves its unsaved edit behind for a re-added id.</li>
   </ul>
 </section>
 
 <footer>
-  <a class="btn" href="https://github.com/derekrparris/DynaMoE/releases/tag/v26.13">   <!-- EDIT: release URL -->
+  <a class="btn" href="https://github.com/derekrparris/DynaMoE/releases/tag/v26.14">   <!-- EDIT: release URL -->
     <svg viewBox="0 0 16 16" fill="currentColor"><path d="M6.22 8.72a.75.75 0 0 0 1.06 1.06l1.66-1.66a2 2 0 0 0 0-2.83l-.94-.94a2 2 0 0 0-2.83 0L3.51 6.01a2 2 0 0 0 0 2.83l.94.94a.75.75 0 0 0 1.06-1.06l-.94-.94a.5.5 0 0 1 0-.71l2.35-2.35a.5.5 0 0 1 .71 0l.94.94a.5.5 0 0 1 0 .71L6.22 8.72Zm3.56-1.44a.75.75 0 0 0-1.06-1.06L7.06 7.88a2 2 0 0 0 0 2.83l.94.94a2 2 0 0 0 2.83 0l2.35-2.35a2 2 0 0 0 0-2.83l-.94-.94a.75.75 0 0 0-1.06 1.06l.94.94a.5.5 0 0 1 0 .71L9.77 9.59a.5.5 0 0 1-.71 0l-.94-.94a.5.5 0 0 1 0-.71l1.66-1.66Z"/></svg>
     GitHub Release
   </a>
