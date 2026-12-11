@@ -211,7 +211,66 @@ struct ContentView: View {
     @State private var presencePenalty: Float = 0.0
     @AppStorage("dynamoe_max_tokens") private var maxNewTokens: Int = 8192
     @State private var activeProfile: ModelProfileType = .coder
-    @State private var isGeneratingText: Bool = false
+    /// The live turns, keyed by the conversation each writes into.
+    ///
+    /// This replaces the single `isGeneratingText`/`generatingSessionId` pair
+    /// and the single `generationTask`/`activeEngineTurnId` slots. None of those
+    /// facts was ever about the WINDOW: each is about a conversation, and
+    /// holding them singly is what made the app structurally single-turn.
+    ///
+    /// In THIS slice the store holds at most one record — the global send gate
+    /// still refuses every second send — so every invariant the old comments
+    /// defend (Stop scoping, retention, deferred-relaunch cancellation) is
+    /// preserved exactly. It is a refactor, not a behaviour change; slice 4 is
+    /// what lets a second record exist.
+    private struct TurnRecord {
+        /// The id this turn minted from the window's `generationId` counter.
+        /// Nil while the send is only QUEUED: nothing has launched, so nothing
+        /// has minted for it, and a finished step that is still unwinding must
+        /// not read the wait as ownership of its own state.
+        var generationId: UInt64?
+        /// The task driving the turn, so Stop and the teardown paths can reach
+        /// it. Nil while queued.
+        var task: Task<Void, Never>?
+        /// The ENGINE turn, as the id `launchTurn` minted. Stop cancels by this
+        /// id rather than by `cancelActiveTurn()`, which names no owner and
+        /// therefore aborted whatever turn was current — a background subagent
+        /// step or a server request — when the chat generation had no engine
+        /// turn at all (a cloud turn, or a local turn still being prepared). A
+        /// stale id is inert: the engine only cancels when it still matches its
+        /// current turn.
+        var engineTurnId: UInt64?
+        /// True while this record is a send WAITING for the engine rather than a
+        /// turn that launched. See `parkQueuedTurn`.
+        var isQueued: Bool
+    }
+    @State private var turns: [UUID: TurnRecord] = [:]
+    /// The conversations that were running at the previous `isGeneratingText`
+    /// change, so the observer can name the ones that ENDED rather than
+    /// clearing every row in the registry.
+    @State private var lastKnownRunningSessionIds: Set<UUID> = []
+    /// The operator TURN whose generation is (or was last) active in each
+    /// conversation: minted on a fresh send, carried by every continuation of
+    /// that send.
+    ///
+    /// Deliberately a SEPARATE map from `turns`, because it has a different
+    /// lifetime: an identity OUTLIVES the turn it was minted for, so that a
+    /// continuation arriving after the turn's record is gone still carries it.
+    /// That is why the old code kept `activeAgentTurnId` beside
+    /// `isGeneratingText` instead of deriving it, and keying it by conversation
+    /// is what stops two turns overwriting one slot — a `spawn_subagent` issued
+    /// by the second turn would otherwise be parented to the first's chat.
+    private struct TurnIdentity {
+        let agentTurnId: UUID
+        /// The agent mode this TURN started in. A continuation re-enters
+        /// `startAutoregressiveGeneration` after the conversation may have been
+        /// deleted (retention, a manual delete), and re-deriving the mode from a
+        /// missing session silently resumed the coder in the middle of a plan
+        /// turn. Resolved once at step 0 and carried by value for every later
+        /// step; nil again once the turn is stopped.
+        var mode: AgentMode?
+    }
+    @State private var turnIdentities: [UUID: TurnIdentity] = [:]
     /// One in-flight manual `/compact`, keyed by the conversation it rewrites.
     ///
     /// A pass replaces its session's whole message array, so a send or a second
@@ -233,7 +292,6 @@ struct ContentView: View {
         var task: Task<Void, Never>?
     }
     @State private var manualCompactions: [UUID: ManualCompaction] = [:]
-    @State private var generatingSessionId: UUID? = nil
     /// Sessions pinned against retention while a generation unwinds or a
     /// replacement is being sent. `stopAutoregressiveGeneration` flips
     /// `isGeneratingText` false immediately, but the cancelled task can still
@@ -272,26 +330,13 @@ struct ContentView: View {
     /// dismissal timer.
     @State private var statusSerial: UInt64 = 0
     @State private var statusDismissTask: Task<Void, Never>? = nil
-    @State private var generationTask: Task<Void, Never>? = nil
-    /// The ENGINE turn this window launched for its own generation, as the id
-    /// `launchTurn` minted. Stop cancels by this id rather than by
-    /// `cancelActiveTurn()`, which names no owner and therefore aborted
-    /// whatever turn was current — a background subagent step or a server
-    /// request — when the chat generation had no engine turn at all (a cloud
-    /// turn, or a local turn still being prepared). A stale id is inert: the
-    /// engine only cancels when it still matches its current turn.
-    @State private var activeEngineTurnId: UInt64? = nil
-    /// Monotonic id for the live generation. A cancelled task that has already
-    /// been superseded (interrupt + replacement, or a scheduled continuation)
-    /// must not clear this generation's task handle/UI flags, record a prefix,
-    /// or schedule another turn — see `ownsGeneration`.
+    /// Monotonic id for the live generation, minted once per launch. A
+    /// cancelled task that has already been superseded (interrupt +
+    /// replacement, or a scheduled continuation) must not clear this
+    /// generation's task handle/UI flags, record a prefix, or schedule another
+    /// turn — see `ownsTurn`. The counter stays global on purpose: it is the
+    /// only fact that must never repeat, whoever asks.
     @State private var generationId: UInt64 = 0
-    /// The agent mode this TURN started in. A continuation re-enters
-    /// `startAutoregressiveGeneration` after the conversation may have been
-    /// deleted (retention, a manual delete), and re-deriving the mode from a
-    /// missing session silently resumed the coder in the middle of a plan turn.
-    /// Resolved once at step 0 and carried by value for every later step.
-    @State private var activeTurnMode: AgentMode? = nil
 
     /// Deferred relaunches: a send that preempts a background turn, or waits
     /// out a busy slot, queues itself on a `Task` that re-calls the send once
@@ -335,6 +380,12 @@ struct ContentView: View {
         }
         deferredRelaunchTasks.removeAll()
         deferredRelaunchSessions.removeAll()
+        // The parked records exist only for those tasks: leaving them behind
+        // would keep every composer drawing a Stop over an abandoned wait.
+        for (sessionId, record) in turns where record.isQueued {
+            turns.removeValue(forKey: sessionId)
+        }
+        lastKnownRunningSessionIds = Set(turns.keys)
     }
 
     /// Cancels only the relaunches belonging to one conversation. A deleted
@@ -346,85 +397,104 @@ struct ContentView: View {
             deferredRelaunchTasks[key] = nil
             deferredRelaunchSessions[key] = nil
         }
-        // A cancellation only reaches the task at its next suspension; the
-        // generating flag this send published would otherwise stay set with no
-        // turn behind it, and every composer would show a Stop that stops
-        // nothing while `handleSendMessage` refuses new sends.
-        //
-        // The live-task guard is deliberately skipped here. A coordinator
-        // continuation that deferred still had the PREVIOUS, finished step's
-        // task in `generationTask` (a continuation hands that handle to the
-        // next step), so the guard made this release a no-op and deleting the
-        // conversation left `isGeneratingText` true with `generatingSessionId`
-        // naming a session that no longer exists: every composer refused sends
-        // and none drew a Stop, because they all match on `generatingSessionId`.
-        // The conversation is gone either way, so nothing in it can still be
-        // generating.
-        releaseQueuedGenerationFlags(ifOwnedBy: sessionId, includingLiveTurn: true)
+        // A cancellation only reaches the task at its next suspension, so a
+        // send that never launches would otherwise leave its record — and the
+        // Stop control every composer draws from it — standing over nothing.
+        // A deleted conversation cannot still be generating, so the key alone
+        // is the honest guard here.
+        endTurn(sessionId)
     }
 
-    /// Publishes the generating state for a queued send, and names the
-    /// conversation that owns it.
+    // MARK: - The turn store
+
+    /// The conversation whose turn a composer should draw as live.
     ///
-    /// The owner used to be set only when it was nil, so after any completed
-    /// turn in conversation A a queued send in B set `isGeneratingText` but
-    /// left `generatingSessionId = A`. Its exit checks ownership against B,
-    /// so a relaunch that never launched (session deleted, launch refused,
-    /// retry budget spent) left the composer claiming a generation forever:
-    /// every composer refused sends while B drew a plain Send button.
-    /// A send behind a LIVE generation must not repoint what Stop reads, so
-    /// the pair is only taken over when nothing owns it; a stale flag with no
-    /// task and no queued owner is recovered here too.
-    private func publishQueuedGenerationFlags(sessionId: UUID?) {
-        let hasLiveOwner = generationTask != nil || !deferredRelaunchTasks.isEmpty
-        guard !isGeneratingText || !hasLiveOwner else { return }
-        isGeneratingText = true
-        generatingSessionId = sessionId
-    }
+    /// Today the store holds at most one record, so this is simply its key.
+    /// Slice 4 makes it a question ("which of several") rather than an answer.
+    private var liveTurnSessionId: UUID? { turns.keys.first }
 
-    /// Clears the composer's generating state for a send that never became a
-    /// turn. Guarded on ownership: a live turn (`generationTask`) keeps its
-    /// flag, another conversation's run keeps its own, and a nested queued
-    /// relaunch has its own exit to clean up after.
+    /// True while any conversation is generating. Derived, never assigned:
+    /// nothing can be running that the store does not name.
+    private var isGeneratingText: Bool { !turns.isEmpty }
+
+    /// True while a conversation's turn has a task driving it.
+    private var hasLiveTurnTask: Bool { turns.values.contains { $0.task != nil } }
+
+    /// Records a turn for a conversation and returns the id it minted.
     ///
-    /// `includingLiveTurn` exists for the one case where the live handle is
-    /// stale rather than live: deleting the generating conversation. The turn
-    /// handle is left in place by a continuation (the next step publishes its
-    /// own), and a deleted conversation cannot still be generating, so the
-    /// session check alone is the honest guard there.
-    private func releaseQueuedGenerationFlags(ifOwnedBy sessionId: UUID?, includingLiveTurn: Bool = false) {
-        guard generatingSessionId == sessionId else { return }
-        guard includingLiveTurn || generationTask == nil else { return }
-        // Another queued send still needs the flag: repoint it rather than
-        // clearing it, or the composer loses its Stop control for the rest of
-        // that send's wait. When none remain, the state is genuinely idle.
-        //
-        // WHICH one is not arbitrary. There is one engine slot and one flag, and
-        // every composer matches on `generatingSessionId`, so naming a session
-        // at random showed Stop in one conversation and a plain Send in
-        // another — whose send was then refused, because the refusal is global
-        // (`isGeneratingText`) even though the display is per-session. The
-        // selected conversation wins when it has queued work (that is where the
-        // operator is looking, and where the Stop belongs), and the rest are
-        // ordered by session id so the answer is stable rather than
-        // dictionary-dependent.
-        let queued = Set(deferredRelaunchSessions.values)
-        if let next = (selectedSessionId.flatMap { queued.contains($0) ? $0 : nil })
-            ?? queued.min(by: { $0.uuidString < $1.uuidString }) {
-            isGeneratingText = true
-            generatingSessionId = next
-            return
-        }
-        isGeneratingText = false
-        generatingSessionId = nil
+    /// The single writer of `turns`. A FRESH turn replaces whatever was there
+    /// (there is at most one, and the send gate refuses a second); a
+    /// CONTINUATION re-asserts the record its own step already has, keeping the
+    /// task handle so a Stop between two steps still reaches the turn.
+    ///
+    /// A continuation with no standing record is a step arriving after its
+    /// conversation was deleted: it still gets a record, because the launch
+    /// paths below re-read it to decide whether they still own the turn, and
+    /// their own exits remove it.
+    @discardableResult
+    private func beginTurn(sessionId: UUID, isContinuation: Bool) -> UInt64 {
+        generationId &+= 1
+        let id = generationId
+        let existing = turns[sessionId]
+        turns[sessionId] = TurnRecord(
+            generationId: id,
+            task: existing?.task,
+            engineTurnId: existing?.engineTurnId,
+            isQueued: false
+        )
+        lastKnownRunningSessionIds = Set(turns.keys)
+        return id
     }
 
-    /// The operator TURN whose generation is (or was last) active: minted on a
-    /// fresh send, carried by every continuation of that send. A Stop scopes
-    /// subagent-run cancellation to this turn, so background runs an earlier
-    /// turn spawned survive it with their unapplied work intact.
-    @State private var activeAgentTurnId: UUID? = nil
-    @State private var activeAgentTurnSessionId: UUID? = nil
+    /// The live task for a conversation, if its turn has one.
+    private func liveTurnTask(_ sessionId: UUID?) -> Task<Void, Never>? {
+        guard let sessionId else { return nil }
+        return turns[sessionId]?.task
+    }
+
+    /// Forgets a conversation's turn entirely. Idempotent.
+    ///
+    /// The single terminator every exit path calls, so no path has to know the
+    /// other fields: a record that is gone cannot refuse a send, draw a Stop, or
+    /// keep a conversation pinned against retention.
+    private func endTurn(_ sessionId: UUID?) {
+        guard let sessionId else { return }
+        turns.removeValue(forKey: sessionId)
+        lastKnownRunningSessionIds = Set(turns.keys)
+    }
+
+    /// Parks a send that was ACCEPTED but is waiting for the engine, as a
+    /// record with no task and no generation id.
+    ///
+    /// The composer draws Stop from the store, so without this record the
+    /// operator had no control at all for the whole wait — seconds to tens of
+    /// seconds on a large prefill — and the preemption the wait eventually
+    /// fires looked like an unexplained model stop. `isQueued` is what keeps
+    /// the record from vouching for a generation that has not happened: a step
+    /// still unwinding from the turn that deferred will not find itself
+    /// owning anything.
+    private func parkQueuedTurn(sessionId: UUID?) {
+        guard let sessionId else { return }
+        // A live turn keeps its own record, whatever the queued registration
+        // says about the world it saw before it suspended. The queue is
+        // registered synchronously after this call, so only the pre-existing
+        // holder can be live here. Slice 4 turns this into "the record this
+        // send would replace" and the guard becomes a real decision.
+        guard turns[sessionId]?.task == nil else { return }
+        turns[sessionId] = TurnRecord(generationId: nil, task: nil, engineTurnId: nil, isQueued: true)
+        lastKnownRunningSessionIds = Set(turns.keys)
+    }
+
+    /// Drops a parked record once its queued task is on its way out.
+    ///
+    /// Guarded so a task that exits after its send was relaunched — the retry
+    /// republished the session, or installed a real turn — cannot blank the
+    /// record of the turn that is now running.
+    private func endParkedTurn(_ sessionId: UUID?) {
+        guard let sessionId, turns[sessionId]?.isQueued == true else { return }
+        turns.removeValue(forKey: sessionId)
+        lastKnownRunningSessionIds = Set(turns.keys)
+    }
 
     // Working Set & Dynamic SSD Expert Paging State. Memory settings persist via
     // @AppStorage so the local server reads the same policy the UI configured.
@@ -1075,6 +1145,13 @@ struct ContentView: View {
         // Never swap the engine/buffers out from under an in-flight generation:
         // its mmaps are unmapped when the old engine releases, which would fault
         // any GPU work still in progress.
+        //
+        // Still the whole-window flag, unchanged by this slice: a turn that is
+        // only QUEUED is one whose own relaunch a switch must cancel (it would
+        // otherwise launch against the outgoing engine, or be refused mid-load
+        // and lost), and one live turn is all there can be. Slice 4 narrows
+        // this to `hasLiveLocalTurn`, because by then a live CLOUD turn must
+        // not be torn down for a local model swap.
         if isGeneratingText {
             stopAutoregressiveGeneration()
         }
@@ -1914,9 +1991,10 @@ struct ContentView: View {
         } else if let first = sessions.first?.id {
             ids.insert(first)
         }
-        if isGeneratingText, let generating = generatingSessionId {
-            ids.insert(generating)
-        }
+        // Every conversation with a live turn, not just one: the store is the
+        // authority on what is running, so a turn cannot be evicted out from
+        // under itself. (At most one key exists in this slice.)
+        ids.formUnion(turns.keys)
         ids.formUnion(retentionProtectionCounts.keys)
         ids.formUnion(SubagentManager.shared.liveRunSessionIds)
         return ids
@@ -2252,7 +2330,7 @@ struct ContentView: View {
                 let chatDetail: ChatDetailView = ChatDetailView(
                     session: activeSessionBinding,
                     promptText: $chatPromptText,
-                    isGenerating: isGeneratingText && (generatingSessionId == (selectedSessionId ?? sessions.first?.id)),
+                    isGenerating: (selectedSessionId ?? sessions.first?.id).map { turns[$0] != nil } ?? false,
                     isModeChangeLocked: isModeChangeLockedByVisibleTurn,
                     compactionProgressMessageId: (selectedSessionId ?? sessions.first?.id)
                         .flatMap { manualCompactions[$0]?.progressMessageId },
@@ -2494,15 +2572,18 @@ struct ContentView: View {
                 // launch, a deleted conversation, a cancelled teardown — lands
                 // on this one line without having to know it exists.
                 //
-                // Slice 4 MUST delete this line rather than narrow it. Once a
-                // second turn can be live, the flag is no longer a global "is
-                // anything running": `publishQueuedGenerationFlags` already
-                // models several queued sessions behind one flag, and the
-                // direct `isGeneratingText = false` assignments elsewhere do
-                // not repoint the registry, so a flag drop raised by one turn
-                // would blank a queued turn's clock until its relaunch started
-                // and republished it.
-                activityRegistry.endAll()
+                // The store can name WHO left, which `endAll()` never could:
+                // every exit path already gave each ended turn its own
+                // `end(sessionId:)` at the moment it finished, and this
+                // reconciliation covers the state changes that produce no
+                // terminal path of their own. Clearing every row here would
+                // blank the clock of a turn still queued behind the one that
+                // just ended. Slice 4 MUST finish this narrowing: the flag is a
+                // yes/no answer, so with several turns live it still cannot say
+                // which one ended — this only makes the one-turn case exact.
+                for sessionId in lastKnownRunningSessionIds.subtracting(turns.keys) {
+                    activityRegistry.end(sessionId: sessionId)
+                }
                 applyChatRetention()
                 // A background/interrupted send may have switched the engine to
                 // another conversation's model; restore the selected one so the
@@ -2776,7 +2857,10 @@ struct ContentView: View {
             return await handleSendMessage(trimmed, preparedImages: preparedImages, sessionId: targetSessionId)
         }
         print("⏹ [INT] interrupt requested — cancelling current generation and sending a fresh turn")
-        let previous = generationTask
+        // The task Stop is about to cancel: the LIVE turn's, which may belong to
+        // a different conversation than the send's target (an operator sent from
+        // chat B while chat A was generating).
+        let previous = liveTurnTask(liveTurnSessionId)
         stopAutoregressiveGeneration()
         let teardown = generationTeardownTask
         // Hold our own pin on the target across the wait: `stopAutoregressiveGeneration`
@@ -3205,7 +3289,7 @@ struct ContentView: View {
     /// what the composer's pill reflects, because it is the half SwiftUI
     /// observes.
     private var isModeChangeLockedByVisibleTurn: Bool {
-        isGeneratingText || generationTask != nil || generationTeardownTask != nil
+        isGeneratingText || hasLiveTurnTask || generationTeardownTask != nil
     }
 
     /// True while ANY turn could be reading the process-global agent surface,
@@ -3418,11 +3502,11 @@ struct ContentView: View {
         // silently keep the draft. A weights model being loaded does not
         // block: the summarizer is the system model, and a load touches
         // engine state, not the conversation.
-        // `generatingSessionId` is not checked here: it keeps the last turn's
-        // session after that turn ends, so it would refuse compaction in a
-        // conversation forever. The global flag plus the teardown task are the
-        // live-turn states.
-        if isGeneratingText {
+        // Keyed by conversation, because a compaction rewrites THIS history:
+        // a turn running in another chat is not rewriting the entries this pass
+        // is about to drop. (One turn can be live today, so this is equivalent
+        // to the old global refusal; slice 4 is where the difference shows.)
+        if turns[sessionId] != nil {
             let note = "⚠️ Stop the running turn before compacting — /compact rewrites the conversation while it works."
             sessions[sessionIdx].messages.append(ChatMessage(role: .system, content: note))
             return true
@@ -4412,8 +4496,13 @@ struct ContentView: View {
         // dequeued prompts) stop it and resolve the model load first, then call
         // here. A plain send reaching this point with a turn running elsewhere
         // (the composer's `isGenerating` is session-scoped, so switching chats
-        // exposes the normal send path) would overwrite `generationTask` and race
-        // the shared KV buffers, so reject it.
+        // exposes the normal send path) would take the one engine slot the other
+        // turn holds and race the shared KV buffers, so reject it.
+        //
+        // Still GLOBAL in this slice, deliberately: the engine is one wide, so
+        // any live turn means a second send would race it. Slice 4 replaces
+        // this with a question about the target conversation alone, which is
+        // the change that lets a cloud send through while a local turn runs.
         guard !isGeneratingText else { return false }
         // During a model load the outgoing tokenizer/summary are still non-nil,
         // so a send could run on the old engine; async callers await the specific
@@ -5483,6 +5572,7 @@ struct ContentView: View {
     /// control first offers a visible compaction to `stopVisibleCompaction`.
     private func stopAutoregressiveGeneration() {
         stopGeneration(
+            sessionId: liveTurnSessionId,
             cancellingQueuedRelaunches: { self.cancelDeferredRelaunches() },
             statusText: "⏹ Generation stopped by user."
         )
@@ -5497,23 +5587,31 @@ struct ContentView: View {
     /// nothing on screen could see or stop. The queued sends are cancelled for
     /// that conversation only; another conversation's send is untouched.
     private func stopGenerationIfOwned(byDeletedSession sessionId: UUID) {
-        guard generatingSessionId == sessionId else { return }
+        guard turns[sessionId] != nil else { return }
         stopGeneration(
+            sessionId: sessionId,
             cancellingQueuedRelaunches: { self.cancelDeferredRelaunches(sessionId: sessionId) },
             statusText: nil
         )
     }
 
     private func stopGeneration(
+        sessionId stoppedSessionId: UUID?,
         cancellingQueuedRelaunches: () -> Void,
         statusText: String?
     ) {
-        // Shield the generating session from retention *before* flipping
-        // `isGeneratingText` false, since that flip can trigger a retention pass
-        // while the cancelled task is still unwinding and appending to it. The
-        // session stays protected until the task actually exits, then retention
-        // runs again to prune it if it truly fell out of the window.
-        if let cancelled = generationTask, let sessionId = generatingSessionId {
+        // Read before the record is cleared: the engine turn to cancel, the
+        // task to wait on, and whether this turn had actually launched.
+        let record = stoppedSessionId.flatMap { turns[$0] }
+        let cancelledTask = record?.task
+        let engineTurnId = record?.engineTurnId
+        let hadActiveGenerationTask = cancelledTask != nil
+        // Shield the generating session from retention *before* clearing its
+        // record, since that flip can trigger a retention pass while the
+        // cancelled task is still unwinding and appending to it. The session
+        // stays protected until the task actually exits, then retention runs
+        // again to prune it if it truly fell out of the window.
+        if let cancelled = cancelledTask, let sessionId = stoppedSessionId {
             retainRetentionProtection(sessionId)
             let teardown = Task { @MainActor in
                 await cancelled.value
@@ -5532,21 +5630,25 @@ struct ContentView: View {
             }
             generationTeardownTask = teardown
         }
-        let hadActiveGenerationTask = generationTask != nil
-        // Captured before the flags are cleared: the subagent cancellation below
-        // is scoped to it.
-        let stoppedSessionId = generatingSessionId
-        // A continuation waiting for the engine slot has cleared
-        // `generationTask` (the queued relaunch installs its own) while
-        // `isGeneratingText` and the turn identity stay set. Gating delegated
-        // work on the task alone therefore let Stop skip the subagents a step 0
-        // had already spawned — including a local run holding the slot this
-        // continuation was waiting for. The TURN is the scope, and a fresh
-        // queued send mints a new turn id with no children, so it stays skipped.
+        // A continuation waiting for the engine slot has published a QUEUED
+        // record with no task while the turn identity stays set. Gating
+        // delegated work on the task alone therefore let Stop skip the
+        // subagents a step 0 had already spawned — including a local run
+        // holding the slot this continuation was waiting for. The TURN is the
+        // scope, and a fresh queued send mints a new turn id with no children,
+        // so it stays skipped.
         let stoppedLiveTurn = hadActiveGenerationTask
-            || (isGeneratingText && activeAgentTurnId != nil
-                && activeAgentTurnSessionId == stoppedSessionId)
-        isGeneratingText = false
+            || (record != nil && stoppedSessionId.flatMap { turnIdentities[$0] } != nil)
+        // One write instead of the old `isGeneratingText = false` plus the two
+        // separate identities: nothing in it can survive the turn it names.
+        endTurn(stoppedSessionId)
+        if let stoppedSessionId, turnIdentities[stoppedSessionId]?.mode != nil {
+            // The turn is over, so a continuation that somehow arrives
+            // afterwards must not inherit its mode. The next send resolves a
+            // fresh one at step 0. The identity itself stays, because it
+            // outlives the turn it was minted for on purpose.
+            turnIdentities[stoppedSessionId]?.mode = nil
+        }
         // Stop ends the visible row's mark synchronously. The flag's observer
         // clears the whole registry a moment later, but that is after a SwiftUI
         // update pass: a row that kept breathing through a Stop the operator
@@ -5563,21 +5665,16 @@ struct ContentView: View {
         // unrelated background subagent step or server request. An id the
         // engine no longer recognises is a no-op, so a stale handle is inert.
         if hadActiveGenerationTask {
-            if let engineTurnId = activeEngineTurnId {
+            if let engineTurnId {
                 _ = CompletionEngine.shared.cancelTurn(id: engineTurnId)
             }
-            activeEngineTurnId = nil
         }
-        generationTask?.cancel()
-        generationTask = nil
+        cancelledTask?.cancel()
         // A send queued behind a cancellation or a busy slot is still THIS
         // operator's intent to run, so Stop must reach it too: the preemption
         // retry and the slot-wait tasks re-call the send when the engine comes
         // free, and without this they resurrected a stopped turn.
         cancellingQueuedRelaunches()
-        // The turn is over, so a continuation that somehow arrives afterwards
-        // must not inherit its mode. The next send resolves a fresh one at step 0.
-        activeTurnMode = nil
         // Approvals are cancelled by SCOPE, never process-wide. The old
         // `cancelAll()` declined every parked card in every conversation,
         // including a background run this Stop is written to spare. The
@@ -5599,7 +5696,7 @@ struct ContentView: View {
             // what this send spawned (its continuations carry the same id); the
             // session-wide cancel stays as the fallback for paths that never
             // minted one.
-            if let turnId = activeAgentTurnId, activeAgentTurnSessionId == stoppedSessionId {
+            if let turnId = turnIdentities[stoppedSessionId]?.agentTurnId {
                 let runIds = SubagentManager.shared.liveRunIds(parentTurnId: turnId)
                 for runId in runIds {
                     ActionApprovalManager.shared.cancel(scope: .subagentRun(runId))
@@ -5718,13 +5815,20 @@ struct ContentView: View {
         return await body()
     }
 
-    /// True when the given generation still owns the shared generation state.
+    /// True when the given generation still owns its conversation's turn.
     /// Cancellation alone is not enough to mutate that state: `interruptAndSendMessage`
     /// starts a replacement shortly after cancelling, so a cancelled task that
-    /// clears `generationTask`/`isGeneratingText` would silently disarm the
-    /// replacement (Stop would no longer cancel it). Call from the main actor.
-    private func ownsGeneration(_ id: UInt64) -> Bool {
-        id == generationId
+    /// cleared the replacement's record would silently disarm it (Stop would no
+    /// longer cancel it). Call from the main actor.
+    ///
+    /// Keyed by SESSION as well as id. The id alone was exact while the window
+    /// could hold one generation; the store can hold several, and an id that
+    /// has moved to another conversation's record is not this turn's to touch.
+    /// Every app call site passes both (slice 4 is where the distinction is
+    /// load-bearing, since two live turns then mint from one counter).
+    private func ownsTurn(sessionId: UUID?, generationId id: UInt64) -> Bool {
+        guard let sessionId else { return false }
+        return turns[sessionId]?.generationId == id
     }
 
     /// Selects the conversation a subagent notification tap names, so the
@@ -5794,18 +5898,14 @@ struct ContentView: View {
             return false
         }
 
-        generationId &+= 1
-        let myGenerationId = generationId
-        isGeneratingText = true
-        generatingSessionId = sessionId
+        let myGenerationId = beginTurn(sessionId: sessionId, isContinuation: false)
         publishSessionActivity(.preparing, sessionId: sessionId)
         // The same turn identity the weights and cloud paths mint. The
         // on-device model has no tool loop, but `Stop` scopes delegated work by
         // this id: leaving the PREVIOUS turn's identity in place let a Stop on
         // an AFM turn cancel subagents an earlier turn had spawned.
         let afmTurnId = UUID()
-        activeAgentTurnId = afmTurnId
-        activeAgentTurnSessionId = sessionId
+        turnIdentities[sessionId] = TurnIdentity(agentTurnId: afmTurnId, mode: nil)
         AgentHarness.shared.currentSessionId = sessionId
         AgentHarness.shared.currentTurnId = afmTurnId
         generatedStreamText = ""
@@ -5881,7 +5981,7 @@ struct ContentView: View {
             prompt: instructionsText.isEmpty ? userPrompt : instructionsText + "\n\n" + userPrompt
         )
 
-        generationTask = Task(priority: .userInitiated) {
+        let afmTask = Task(priority: .userInitiated) {
             // The progress pill lives exactly as long as this task. The success
             // path replaces it with the outcome status, which has its own
             // identity, so retracting here cannot take that down — it only stops
@@ -5899,7 +5999,7 @@ struct ContentView: View {
             // which holds because a replacement cannot start until this task
             // returns — keeps stopped and failed turns fully counted.
             func commitOdometerTail() {
-                guard !latestPartial.isEmpty, self.ownsGeneration(myGenerationId),
+                guard !latestPartial.isEmpty, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId),
                       let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) else { return }
                 self.sessions[sIdx].cumulativeTokenCount = afmCumulativeBase
                     + AppleFoundationModelService.approximateTokenCount(for: latestPartial)
@@ -5925,7 +6025,7 @@ struct ContentView: View {
                         sawFirstPartial = true
                         firstPartialAt = now
                     }
-                    guard self.ownsGeneration(myGenerationId) else { return }
+                    guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                     let elapsed = max(now - generationStartTime, 0.001)
                     let approxTokens = AppleFoundationModelService.approximateTokenCount(for: partialText)
                     let tokPerSec = Double(approxTokens) / elapsed
@@ -5962,7 +6062,7 @@ struct ContentView: View {
                 commitOdometerTail()
                 // Stop-button cancellation throws out of the stream iteration;
                 // whatever partial text already streamed stays in the message.
-                if Task.isCancelled || !self.ownsGeneration(myGenerationId) {
+                if Task.isCancelled || !self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) {
                     // Same cancelled-turn contract as the weights path: a user
                     // stop is informational (200 with the stop message), never
                     // an error; a stream closing some other way before a result
@@ -5979,8 +6079,7 @@ struct ContentView: View {
                     return
                 }
                 let errText = "⚠️ Apple Foundation Model error: \(error.localizedDescription)"
-                self.isGeneratingText = false
-                self.generationTask = nil
+                self.endTurn(sessionId)
                 self.endSessionActivity(sessionId)
                 self.showStatus(errText, kind: .warning)
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
@@ -6015,7 +6114,7 @@ struct ContentView: View {
             // generation owns the UI flags and task handle now (see
             // `ownsGeneration`). The streamed partial text already landed in the
             // message and is intentionally preserved.
-            if Task.isCancelled || !self.ownsGeneration(myGenerationId) {
+            if Task.isCancelled || !self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) {
                 commitOdometerTail()
                 turnLog.recordChatTurn(
                     status: Task.isCancelled ? 200 : 500,
@@ -6034,8 +6133,7 @@ struct ContentView: View {
             let approxTokens = AppleFoundationModelService.approximateTokenCount(for: finalText)
             let finalTokPerSec = Double(approxTokens) / finalElapsed
 
-            self.isGeneratingText = false
-            self.generationTask = nil
+            self.endTurn(sessionId)
             self.endSessionActivity(sessionId)
             self.generatedStreamText = finalText
             self.responseText = finalText
@@ -6074,6 +6172,7 @@ struct ContentView: View {
             )
             self.dequeueAndRunNextPromptIfNeeded(sessionId: sessionId)
         }
+        turns[sessionId]?.task = afmTask
         return true
     }
 
@@ -6127,10 +6226,7 @@ struct ContentView: View {
             return false
         }
 
-        generationId &+= 1
-        let myGenerationId = generationId
-        isGeneratingText = true
-        generatingSessionId = sessionId
+        let myGenerationId = beginTurn(sessionId: sessionId, isContinuation: false)
         // The provider is passed explicitly: this turn is about to send to it,
         // whatever the conversation's stored fields say, and the row must name
         // the backend that is actually answering.
@@ -6144,8 +6240,7 @@ struct ContentView: View {
         // A cloud turn spawns runs through the same tool surface, so it mints
         // the same turn identity a local send does.
         let cloudTurnId = UUID()
-        activeAgentTurnId = cloudTurnId
-        activeAgentTurnSessionId = sessionId
+        turnIdentities[sessionId] = TurnIdentity(agentTurnId: cloudTurnId, mode: nil)
         AgentHarness.shared.currentTurnId = cloudTurnId
         generatedStreamText = ""
         thinkingText = ""
@@ -6282,7 +6377,7 @@ struct ContentView: View {
             reasoningEffort: selectedReasoning,
             reasoningEffortFromOverride: reasoningComesFromOverride
         )
-        generationTask = Task(priority: .userInitiated) {
+        let cloudTask = Task(priority: .userInitiated) {
             var currentMessageId = messageId
             var step = 0
             // Run-level totals for the final status line. Every agent step is
@@ -6315,9 +6410,8 @@ struct ContentView: View {
             // every later send until relaunch — and the flags belong to the
             // replacement if one has already been minted.
             @MainActor func endTurnBecauseSessionVanished(_ generation: UInt64) {
-                guard self.ownsGeneration(generation) else { return }
-                self.isGeneratingText = false
-                self.generationTask = nil
+                guard self.ownsTurn(sessionId: sessionId, generationId: generation) else { return }
+                self.endTurn(sessionId)
                 self.endSessionActivity(sessionId)
                 self.showStatus("⚠️ This conversation was closed — the turn ended.", kind: .warning)
             }
@@ -6454,7 +6548,7 @@ struct ContentView: View {
                 // request: the loop issues a fresh call every iteration. Stop
                 // cancels the task without minting a new generation id, so both
                 // checks matter.
-                guard !Task.isCancelled, self.ownsGeneration(myGenerationId) else { return }
+                guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                 guard var sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) else {
                     endTurnBecauseSessionVanished(myGenerationId)
                     return
@@ -6541,7 +6635,7 @@ struct ContentView: View {
                         }
                         // A Stop during the summary cancelled this task; the
                         // loop must not spend a request on a turn that is over.
-                        guard !Task.isCancelled, self.ownsGeneration(myGenerationId) else { return }
+                        guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                         // The pass awaited for minutes. New Chat inserts at
                         // index 0 and deleting a chat removes one, so `sIdx`
                         // may now address a different conversation, or nothing
@@ -6651,7 +6745,7 @@ struct ContentView: View {
                 }
 
                 @MainActor func commitOdometerTail() {
-                    guard self.ownsGeneration(myGenerationId),
+                    guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId),
                           let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) else { return }
                     self.sessions[sIdx].cumulativeTokenCount = odometerTotal(including: generatedTokenCount())
                 }
@@ -6728,7 +6822,7 @@ struct ContentView: View {
                         sawFirstDelta = true
                         firstDeltaAt = now
                     }
-                    guard self.ownsGeneration(myGenerationId) else { return }
+                    guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                     // First tokens are flowing, so the row stops saying
                     // "preparing". Mirrors the weights and on-device paths; the
                     // registry no-ops after the first move, so this is a
@@ -6848,7 +6942,7 @@ struct ContentView: View {
                 // row keeps the stopped/aborted contract the weights path uses.
                 // The request itself may have been sent, so it is priced here
                 // rather than left out of the conversation's spend.
-                if Task.isCancelled || !self.ownsGeneration(myGenerationId) {
+                if Task.isCancelled || !self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) {
                     // A request that never reached the provider was not billed,
                     // so it is not priced from the estimate a sent request
                     // uses. The event and the receipt carry the same
@@ -7035,7 +7129,7 @@ struct ContentView: View {
                         continue
                     }
                     contextCompactionFailure = outcome.failure
-                    guard !Task.isCancelled, self.ownsGeneration(myGenerationId) else { return }
+                    guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                     // Same reason as the pre-flight: the pass suspended long
                     // enough for the sessions array to be reordered or pruned,
                     // and every later read below must use a fresh index.
@@ -7074,8 +7168,7 @@ struct ContentView: View {
                             errText += " Tool schemas may be unsupported for this model — turn Agent Tools off, or register the model under the provider's no-tools key (`dynamoe_cloud_\(provider.id)_no_tools`)."
                         }
                     }
-                    self.isGeneratingText = false
-                    self.generationTask = nil
+                    self.endTurn(sessionId)
                     self.endSessionActivity(sessionId)
                     // Earlier steps (and any summarizer pass) were billed even
                     // though this one failed. The status line is the only place
@@ -7229,9 +7322,8 @@ struct ContentView: View {
                             }
                             self.sessions[sIdx].messages[mIdx].toolCalls = current
                         }
-                        if self.ownsGeneration(myGenerationId) {
-                            self.isGeneratingText = false
-                            self.generationTask = nil
+                        if self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) {
+                            self.endTurn(sessionId)
                             self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Tool execution stopped by user.")
                         }
@@ -7329,7 +7421,7 @@ struct ContentView: View {
                     // send during it owns the turn now. The loop-top check
                     // already ran, so without this the relay relabelled a
                     // stopped generation as running again.
-                    guard !Task.isCancelled, self.ownsGeneration(myGenerationId) else { return }
+                    guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                 }
                 if toolsEnabled, !ranComplete, !ranSynthesisTurn,
                    AgentStepBudget.allowsAnotherStep(step: step, cap: self.agentStepCap),
@@ -7387,8 +7479,7 @@ struct ContentView: View {
                     )
                 }
 
-                self.isGeneratingText = false
-                self.generationTask = nil
+                self.endTurn(sessionId)
                 self.endSessionActivity(sessionId)
                 self.generatedStreamText = latestText
                 self.thinkingText = latestThinking
@@ -7413,6 +7504,10 @@ struct ContentView: View {
                 return
             }
         }
+        // Registered synchronously, one line after creation: a `Task` body is
+        // not entered until it runs, so the handle is in the record before the
+        // loop can observe its own turn.
+        turns[sessionId]?.task = cloudTask
         return true
     }
 
@@ -7500,7 +7595,7 @@ struct ContentView: View {
             AgentActivity.shared.begin(.toolCall)
             defer { AgentActivity.shared.end(.toolCall) }
 
-            if Task.isCancelled || !ownsGeneration(myGenerationId) {
+            if Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId) {
                 return (true, ranComplete, false)
             }
             let record = records[index]
@@ -7588,7 +7683,7 @@ struct ContentView: View {
                 }
             }
 
-            if Task.isCancelled || !ownsGeneration(myGenerationId) {
+            if Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId) {
                 // The approval above has been consumed but this call will never
                 // run. Leaving the record at `.awaitingApproval` keeps an
                 // interactive card on screen with no continuation behind it,
@@ -7650,7 +7745,7 @@ struct ContentView: View {
             || agent.totalFailedToolCalls >= agent.failedToolCallTotalLimit
             || agent.maxRepeatedToolCallCount >= agent.repeatedToolCallLimit
 
-        return (Task.isCancelled || !ownsGeneration(myGenerationId), ranComplete, failureLoop)
+        return (Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId), ranComplete, failureLoop)
     }
 
     /// Builds the raw-token prompt for an agent continuation turn: the previous
@@ -7756,8 +7851,7 @@ struct ContentView: View {
         guard let summary = summary,
               let tokenizer = tokenizer else {
             let err = "❌ Metal or Tokenizer not ready for text generation. Please load model and tokenizer in Settings."
-            isGeneratingText = false
-            generationTask = nil
+            endTurn(sessionId)
             endSessionActivity(sessionId)
             if let sId = sessionId, let mId = messageId,
                let sIdx = sessions.firstIndex(where: { $0.id == sId }),
@@ -7781,8 +7875,7 @@ struct ContentView: View {
         }
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let err = "⚠️ Please enter a prompt to generate text."
-            isGeneratingText = false
-            generationTask = nil
+            endTurn(sessionId)
             endSessionActivity(sessionId)
             showStatus(err, kind: .warning)
             // See the model-not-ready branch: a carried claim has no owner
@@ -7796,10 +7889,23 @@ struct ContentView: View {
         // continuation already committed to the main actor gets here first. A
         // turn for a session that no longer exists has nowhere to write, holds
         // the engine and cannot be stopped from any composer.
+        //
+        // A turn with NO resolvable conversation is refused for the same reason,
+        // and this is the store's doing rather than a new rule: every fact about
+        // a turn (Stop, retention, the sidebar row, the retry a Stop cancels) is
+        // keyed by the conversation it writes into, so a turn without one cannot
+        // be recorded, stopped, or protected from eviction. The old single flag
+        // did launch it — with no owner — which is the one shape that could only
+        // end as an unstoppable turn holding the engine. Every caller resolves a
+        // session first (`handleSendMessage` refuses without one), so no reachable
+        // path loses a turn here.
         if let sessionId, !sessions.contains(where: { $0.id == sessionId }) {
-            isGeneratingText = false
-            generationTask = nil
+            endTurn(sessionId)
             endSessionActivity(sessionId)
+            slotCarry?.release()
+            return false
+        }
+        guard sessionId ?? selectedSessionId ?? sessions.first?.id != nil else {
             slotCarry?.release()
             return false
         }
@@ -7839,15 +7945,20 @@ struct ContentView: View {
         // work for a send that never launched. A fresh send therefore replaces
         // the stale identity before anything can read it, and the identity it
         // mints has spawned nothing, so a Stop during the wait reaches no run.
+        //
+        // Keyed by conversation, so this replaces only THIS chat's identity: an
+        // earlier turn in another chat keeps its own, which is what keeps a
+        // concurrent `spawn_subagent` parented to the right transcript once
+        // slice 4 lets two turns run.
         let agentTurnId: UUID
         if isContinuation,
-           let existing = activeAgentTurnId,
-           activeAgentTurnSessionId == sessionId {
-            agentTurnId = existing
+           let existing = sessionId.flatMap({ turnIdentities[$0] }) {
+            agentTurnId = existing.agentTurnId
         } else {
             agentTurnId = UUID()
-            activeAgentTurnId = agentTurnId
-            activeAgentTurnSessionId = sessionId
+            if let sessionId {
+                turnIdentities[sessionId] = TurnIdentity(agentTurnId: agentTurnId, mode: nil)
+            }
         }
         if !preemptionRetry, isFreshOperatorSend, CompletionEngine.shared.hasActiveBackgroundTurn {
             showStatus("⏸ Stopping a background subagent so this turn can run…")
@@ -7856,17 +7967,10 @@ struct ContentView: View {
             // composer draws a plain Send button for the whole drain — seconds
             // to tens of seconds on a large prefill — and the only control that
             // can cancel the relaunch below is not drawn. This is the same
-            // guarded publication the slot wait further down makes; Stop then
-            // cancels exactly this task (`cancelDeferredRelaunches`), and a
-            // relaunch that is refused clears the flag itself.
-            publishQueuedGenerationFlags(sessionId: sessionId)
-            // The step that just deferred has FINISHED its work; this queued
-            // send now owns the generating state. Leaving the old handle in
-            // place made `releaseQueuedGenerationFlags` bail on its live-task
-            // guard forever, so a failed relaunch (deleted conversation, lost
-            // claim) could never clear the flag and every composer refused
-            // sends. The queued task installs its own handle when it launches.
-            generationTask = nil
+            // parked record the slot wait further down makes; Stop then cancels
+            // exactly this task (`cancelDeferredRelaunches`), and a relaunch
+            // that is refused drops the record itself.
+            parkQueuedTurn(sessionId: sessionId)
             // Tracked so Stop can cancel it: the operator pressed Stop while
             // the send sat queued behind the preemption, and without this the
             // task relaunched the stopped turn as soon as the engine drained.
@@ -7879,7 +7983,12 @@ struct ContentView: View {
                 // `.preparing` the moment it really starts.
                 publishSessionActivity(.queued, sessionId: sessionId)
             }
-            deferredRelaunchTasks[relaunchKey] = Task { @MainActor in
+            let relaunchTask = Task { @MainActor in
+                // The queued record carries this task so Stop can reach the
+                // wait itself: a `Task` body is not entered until it runs, so
+                // registering below (synchronously, one line after creation)
+                // still beats the first suspension inside.
+                //
                 // Whether the launch below actually started. Only an abandoned
                 // relaunch has a stranded placeholder to clear: a launch that
                 // succeeded set `isThinking` itself and its turn owns the
@@ -7893,7 +8002,9 @@ struct ContentView: View {
                 defer {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
-                    self.releaseQueuedGenerationFlags(ifOwnedBy: sessionId)
+                    // Drops the parked record, unless this send was relaunched
+                    // out of it and a real turn now stands there.
+                    self.endParkedTurn(sessionId)
                     // An abandoned relaunch (a Stop, a lost claim, a deleted
                     // conversation) leaves nothing running, so its queued mark
                     // must not outlive it. A launch that DID start republished
@@ -7980,6 +8091,7 @@ struct ContentView: View {
                     relayedReports: relayedReports
                 )
             }
+            deferredRelaunchTasks[relaunchKey] = relaunchTask
             return true
         }
 
@@ -7998,8 +8110,11 @@ struct ContentView: View {
         // (retention, a manual delete) while the turn is still running, and
         // re-deriving from a missing session would silently resume the coder.
         let resolvedMode: AgentMode = generationSession?.agentMode ?? .code
-        let turnMode: AgentMode = isContinuation ? (activeTurnMode ?? resolvedMode) : resolvedMode
-        activeTurnMode = turnMode
+        let carriedMode = sessionId.flatMap { turnIdentities[$0]?.mode }
+        let turnMode: AgentMode = isContinuation ? (carriedMode ?? resolvedMode) : resolvedMode
+        if let sessionId {
+            turnIdentities[sessionId]?.mode = turnMode
+        }
         // The identity minted above (before the queued-send branches, so that a
         // Stop on a queued send cannot read the previous turn's) becomes the
         // harness's current turn now that this send has actually reached the
@@ -8059,18 +8174,13 @@ struct ContentView: View {
             // generating yet, so the Stop button stayed invisible for the whole
             // wait: the operator could not abort their own queued send for up
             // to 120 s, and the preemption it eventually fires looked like an
-            // unexplained model stop. Publishing the generating state for the
-            // wait makes Stop visible — it cancels exactly the deferred
-            // relaunch below (`cancelDeferredRelaunches`), and the fresh turn
-            // identity minted above scopes its subagent cancellation to a turn
-            // that has spawned nothing yet. Guarded so a send queued behind
-            // ANOTHER session's live generation never repoints the state that
-            // Stop and retention read; a refused relaunch below clears the
-            // flag itself, and Stop clears it on the way in.
-            publishQueuedGenerationFlags(sessionId: sessionId)
-            // See the preemption branch: the deferring step is finished, so the
-            // stale handle is what made the flag's release impossible.
-            generationTask = nil
+            // unexplained model stop. Parking the send makes Stop visible — it
+            // cancels exactly the deferred relaunch below
+            // (`cancelDeferredRelaunches`), and the fresh turn identity minted
+            // above scopes its subagent cancellation to a turn that has spawned
+            // nothing yet. A refused relaunch below drops the parked record
+            // itself, and Stop clears it on the way in.
+            parkQueuedTurn(sessionId: sessionId)
             // Tracked so Stop can cancel it — see the preemption branch above.
             let relaunchKey = UUID()
             if let sessionId {
@@ -8081,7 +8191,7 @@ struct ContentView: View {
                 // `.preparing` the moment it really starts.
                 publishSessionActivity(.queued, sessionId: sessionId)
             }
-            deferredRelaunchTasks[relaunchKey] = Task { @MainActor in
+            let relaunchTask = Task { @MainActor in
                 // Whether the launch below actually started. Only an abandoned
                 // relaunch has a stranded placeholder to clear: a launch that
                 // succeeded set `isThinking` itself and its turn owns the
@@ -8091,7 +8201,9 @@ struct ContentView: View {
                 defer {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
-                    self.releaseQueuedGenerationFlags(ifOwnedBy: sessionId)
+                    // Drops the parked record, unless this send was relaunched
+                    // out of it and a real turn now stands there.
+                    self.endParkedTurn(sessionId)
                     // An abandoned relaunch (a Stop, a lost claim, a deleted
                     // conversation) leaves nothing running, so its queued mark
                     // must not outlive it. A launch that DID start republished
@@ -8213,6 +8325,7 @@ struct ContentView: View {
                     )
                 }
             }
+            deferredRelaunchTasks[relaunchKey] = relaunchTask
             return true
         }
 
@@ -8269,8 +8382,7 @@ struct ContentView: View {
             }
         } catch {
             let err = "❌ Tokenizer failed to encode prompt: \(error.localizedDescription)"
-            isGeneratingText = false
-            generationTask = nil
+            endTurn(sessionId)
             endSessionActivity(sessionId)
             showStatus(err, kind: .warning)
             return false
@@ -8278,8 +8390,7 @@ struct ContentView: View {
 
         guard !promptTokenIds.isEmpty else {
             let err = "⚠️ Prompt tokenization produced 0 tokens."
-            isGeneratingText = false
-            generationTask = nil
+            endTurn(sessionId)
             endSessionActivity(sessionId)
             showStatus(err, kind: .warning)
             return false
@@ -8329,8 +8440,7 @@ struct ContentView: View {
             launch = try CompletionEngine.shared.launchTurn(request, claim: turnSlotClaim)
         } catch {
             let err = (error as? CompletionLaunchError)?.errorDescription ?? "❌ Failed to launch generation: \(error.localizedDescription)"
-            isGeneratingText = false
-            generationTask = nil
+            endTurn(sessionId)
             endSessionActivity(sessionId)
             if let sId = sessionId, let mId = messageId,
                let sIdx = sessions.firstIndex(where: { $0.id == sId }),
@@ -8341,13 +8451,6 @@ struct ContentView: View {
             showStatus(err, kind: .warning)
             return false
         }
-
-        // Stop cancels THIS turn by id. Recorded before the stream task exists,
-        // because the operator can press Stop the moment the generating state
-        // is published below; `cancelTurn(id:)` refuses an id that no longer
-        // matches the engine's current turn, so a stale handle cannot stop a
-        // successor.
-        activeEngineTurnId = launch.handle.generationId
 
         // The turn that carries a relayed subagent report has actually started.
         // Marking earlier (before the launch, or before a deferred retry that
@@ -8378,17 +8481,30 @@ struct ContentView: View {
             cumulativeStepTracked = true
         }
 
-        generationId &+= 1
-        let myGenerationId = generationId
-
-        isGeneratingText = true
-        generatingSessionId = sessionId ?? selectedSessionId ?? sessions.first?.id
+        // The turn is live from here, and this is the write that says so.
+        //
+        // Ordered deliberately: the record first, then the engine turn id into
+        // it, then the pane. `launchTurn` has already started the turn, so the
+        // operator can press Stop the moment the row appears — and Stop reads
+        // the id from this record. Publishing the row before the id was in
+        // place left a window in which Stop cancelled nothing while the engine
+        // ran on. `cancelTurn(id:)` refuses an id that no longer matches the
+        // engine's current turn, so a stale handle stays inert.
+        //
+        // A continuation re-asserts the record its own step already has; a
+        // fresh launch replaces whatever was standing, which can only be this
+        // send's own parked record.
+        let turnSessionId = sessionId ?? selectedSessionId ?? sessions.first?.id
+        let myGenerationId = beginTurn(sessionId: turnSessionId ?? UUID(), isContinuation: isContinuation)
+        if let turnSessionId {
+            turns[turnSessionId]?.engineTurnId = launch.handle.generationId
+        }
         // The row goes live here, not at the first token: rendering and
         // tokenizing a long history is seconds a user waits through, and a
         // pane that stayed dark for it would read as a send that did not
         // register.
-        publishSessionActivity(.preparing, sessionId: generatingSessionId)
-        AgentHarness.shared.currentSessionId = generatingSessionId
+        publishSessionActivity(.preparing, sessionId: turnSessionId)
+        AgentHarness.shared.currentSessionId = turnSessionId
         generatedStreamText = ""
         thinkingText = ""
         responseText = ""
@@ -8410,7 +8526,7 @@ struct ContentView: View {
             }
         }
 
-        generationTask = Task.detached(priority: .userInitiated) {
+        let generationTask = Task.detached(priority: .userInitiated) {
             var finishedResult: TurnResult? = nil
             // Last streamed frame's facts: what a failed or cancelled turn
             // still owes its log row. Frames are consumed in this detached
@@ -8450,9 +8566,13 @@ struct ContentView: View {
                     await MainActor.run {
                         // A no-op after the first frame (the registry compares
                         // before publishing), so this does not write the
-                        // sidebar's dictionary per token.
-                        if let liveSession = sessionId ?? self.generatingSessionId {
-                            self.activityRegistry.setPhase(.streaming, for: liveSession)
+                        // sidebar's dictionary per token. The conversation is
+                        // this turn's own — a step re-entered after the chat
+                        // itself was deleted into a RE-CREATED conversation
+                        // still marks the one it resolved at step 0, never
+                        // whatever is selected while it streams.
+                        if let turnSessionId {
+                            self.activityRegistry.setPhase(.streaming, for: turnSessionId)
                         }
                         self.generatedStreamText = frame.rawText
                         self.thinkingText = frame.thinkingText
@@ -8550,9 +8670,8 @@ struct ContentView: View {
                         return
                     case .prefillFailed:
                         await MainActor.run {
-                            guard self.ownsGeneration(myGenerationId) else { return }
-                            self.isGeneratingText = false
-                            self.generationTask = nil
+                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(sessionId)
                             self.endSessionActivity(sessionId)
                             self.showStatus(failure.message)
                             if let sId = sessionId, let mId = messageId,
@@ -8564,8 +8683,7 @@ struct ContentView: View {
                         }
                     case .forwardPassFailed:
                         await MainActor.run {
-                            self.isGeneratingText = false
-                            self.generationTask = nil
+                            self.endTurn(sessionId)
                             self.endSessionActivity(sessionId)
                             self.showStatus(failure.message)
                             if let sId = sessionId, let mId = messageId,
@@ -8580,9 +8698,8 @@ struct ContentView: View {
                         }
                     case .backfillFailed:
                         await MainActor.run {
-                            guard self.ownsGeneration(myGenerationId) else { return }
-                            self.isGeneratingText = false
-                            self.generationTask = nil
+                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(sessionId)
                             self.endSessionActivity(sessionId)
                             self.showStatus(failure.message)
                             if let sId = sessionId, let mId = messageId,
@@ -8705,10 +8822,9 @@ struct ContentView: View {
                 // Superseded by a newer generation: it owns the UI flags, the task
                 // handle and the prefix cache now, so this task must not touch any
                 // of them (nor schedule another turn).
-                guard self.ownsGeneration(myGenerationId) else { return }
+                guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                 if !willContinueAgent {
-                    self.isGeneratingText = false
-                    self.generationTask = nil
+                    self.endTurn(sessionId)
                     self.endSessionActivity(sessionId)
                 }
                 self.generatedStreamText = finalDecoded
@@ -8842,7 +8958,7 @@ struct ContentView: View {
                     // The emptiness checks above are another suspension away
                     // from this launch: a Stop landing in between would
                     // otherwise regenerate a stopped turn.
-                    guard !Task.isCancelled, self.ownsGeneration(myGenerationId) else { return }
+                    guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                     if let sId = sessionId,
                        let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
                        let mId = messageId,
@@ -8926,9 +9042,8 @@ struct ContentView: View {
                     // already resolved.
                     func markCallsCancelled(from index: Int) async {
                         await MainActor.run {
-                            guard self.ownsGeneration(myGenerationId) else { return }
-                            self.isGeneratingText = false
-                            self.generationTask = nil
+                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(sessionId)
                             self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Tool execution stopped by user.")
                             if let sId = sessionId, let mId = messageId,
@@ -9155,9 +9270,8 @@ struct ContentView: View {
 
                     if Task.isCancelled {
                         await MainActor.run {
-                            guard self.ownsGeneration(myGenerationId) else { return }
-                            self.isGeneratingText = false
-                            self.generationTask = nil
+                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(sessionId)
                             self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
@@ -9293,7 +9407,7 @@ struct ContentView: View {
                             encode: { try tokenizer.encode(text: $0) }
                         )
                         await MainActor.run {
-                            guard !Task.isCancelled, self.ownsGeneration(myGenerationId) else { return }
+                            guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                             let nextAssistantMsgId = UUID()
                             if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
                                 if let mId = messageId, let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -9379,7 +9493,7 @@ struct ContentView: View {
                                 encode: { try tokenizer.encode(text: $0) }
                             )
                             await MainActor.run {
-                                guard !Task.isCancelled, self.ownsGeneration(myGenerationId) else { return }
+                                guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                                 let synthesisMsgId = UUID()
                                 if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
                                     if let mId = messageId, let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -9424,7 +9538,7 @@ struct ContentView: View {
                             // conversation the operator had stopped.
                             guard !Task.isCancelled else { return }
                             let stillOwnsGeneration = await MainActor.run {
-                                self.ownsGeneration(myGenerationId)
+                                self.ownsTurn(sessionId: sessionId, generationId: myGenerationId)
                             }
                             guard stillOwnsGeneration else { return }
                             // Same rule as the mid-run relay: delivered only
@@ -9459,7 +9573,7 @@ struct ContentView: View {
                                     // that lands during it cannot append an
                                     // empty relay turn to a stopped generation.
                                     guard !Task.isCancelled,
-                                          self.ownsGeneration(myGenerationId) else { return }
+                                          self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                                     let relayMsgId = UUID()
                                     if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
                                         let relayMsg = ChatMessage(
@@ -9489,8 +9603,7 @@ struct ContentView: View {
                         }
 
                         await MainActor.run {
-                            self.isGeneratingText = false
-                            self.generationTask = nil
+                            self.endTurn(sessionId)
                             self.endSessionActivity(sessionId)
                             if let notice = AgentStepBudget.runEndNotice(
                                 anyCompleted: anyCompleted,
@@ -9517,9 +9630,8 @@ struct ContentView: View {
                     // are parsed, so they never reach this branch.
                     if Task.isCancelled {
                         await MainActor.run {
-                            guard self.ownsGeneration(myGenerationId) else { return }
-                            self.isGeneratingText = false
-                            self.generationTask = nil
+                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(sessionId)
                             self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
@@ -9554,7 +9666,7 @@ struct ContentView: View {
                         encode: { try tokenizer.encode(text: $0) }
                     )
                     await MainActor.run {
-                        guard !Task.isCancelled, self.ownsGeneration(myGenerationId) else { return }
+                        guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                         let nextAssistantMsgId = UUID()
                         if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
                             if let mId = messageId, let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -9587,9 +9699,8 @@ struct ContentView: View {
                     && AgentHarness.shared.detectUncalledActionIntent(content: finalResp, thinking: finalThink) {
                     if Task.isCancelled {
                         await MainActor.run {
-                            guard self.ownsGeneration(myGenerationId) else { return }
-                            self.isGeneratingText = false
-                            self.generationTask = nil
+                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(sessionId)
                             self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
@@ -9624,7 +9735,7 @@ struct ContentView: View {
                         encode: { try tokenizer.encode(text: $0) }
                     )
                     await MainActor.run {
-                        guard !Task.isCancelled, self.ownsGeneration(myGenerationId) else { return }
+                        guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                         let nextAssistantMsgId = UUID()
                         if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
                             if let mId = messageId, let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -9655,6 +9766,12 @@ struct ContentView: View {
             }
 
         }
+        // Registered synchronously, right after creation: a `Task` body is not
+        // entered until it runs, so the handle is on the record before the loop's
+        // first MainActor hop can read it. Without it the turn would be
+        // unownable for one hop — long enough for a Stop to miss it, and for the
+        // teardown paths to await nothing.
+        turns[turnSessionId ?? UUID()]?.task = generationTask
         return true
     }
 
