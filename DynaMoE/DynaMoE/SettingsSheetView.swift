@@ -165,7 +165,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .memory:
             return ["memory", "ram", "budget", "kv cache", "precision", "fp8", "fp16", "prefetch", "ssd", "paging", "diagnostics", "cache", "lookahead depth", "execution mode", "working set budget"]
         case .agent:
-            return ["agent", "tools", "turbo", "grammar", "workspace", "directory", "search", "brave", "chrome", "index", "rag", "subagent", "git", "lint", "dogfood", "benchmark", "max multi-step agent iterations", "no limit", "unlimited", "max tool output", "working directory", "mcp", "model context protocol", "keychain", "mcp.json", "stdio", "streamable http", "external tools", "import", "stored credentials", "authorize", "login keychain", "skills", "skill", "skill.md", "skill_load", "subq", "subquadratic", "snap", "decisions", "subq_decide", "skills.json", "procedures", "playbook"]
+            return ["agent", "tools", "turbo", "grammar", "workspace", "directory", "search", "brave", "chrome", "index", "rag", "subagent", "enable subagents", "disable subagents", "subagents off", "git", "lint", "dogfood", "benchmark", "max multi-step agent iterations", "no limit", "unlimited", "max tool output", "working directory", "mcp", "model context protocol", "keychain", "mcp.json", "stdio", "streamable http", "external tools", "import", "stored credentials", "authorize", "login keychain", "skills", "skill", "skill.md", "skill_load", "subq", "subquadratic", "snap", "decisions", "subq_decide", "skills.json", "procedures", "playbook"]
         case .cloud:
             return ["cloud", "provider", "synthetic", "synthetic.new", "remote", "api key", "connected provider", "deepseek", "cloud models", "keychain", "import", "stored credentials", "authorize", "login keychain", "add provider", "base url", "openai-compatible", "opencode", "opencode zen", "zen", "endpoint"]
         case .server:
@@ -199,10 +199,14 @@ struct SettingsSheetView: View {
     @AppStorage("dynamoe_agent_turbo_mode") private var isTurboModeEnabled: Bool = false
     @AppStorage("dynamoe_agent_grammar_masking") private var isGrammarMaskingEnabled: Bool = true
     @AppStorage("dynamoe_agent_working_directory") private var agentWorkingDirectory: String = ""
-    // Delegated runs (SUBAGENTS.md §11). The backend key is the same one
-    // `spawn_subagent` reads when its argument says "auto"; an empty value
-    // keeps the legacy role pipelines, which is the only choice that sends no
-    // work to a model the operator did not pick.
+    // Delegated runs (SUBAGENTS.md §11). The master switch is read by
+    // `AgentHarness.toolUnavailableReason` at discover/load/call time, so it
+    // takes effect on the next turn; `onChange` only withdraws a tool that was
+    // already loaded. The backend key is the same one `spawn_subagent` reads
+    // when its argument says "auto"; an empty value keeps the legacy role
+    // pipelines, which is the only choice that sends no work to a model the
+    // operator did not pick.
+    @AppStorage(SubagentFeatureSettings.enabledKey) private var subagentsEnabled: Bool = false
     @AppStorage(SubagentBackendSettings.backendKey) private var subagentBackend: String = ""
     @AppStorage(SubagentBackendSettings.cloudModelKey) private var subagentCloudModel: String = ""
     @AppStorage(SubagentBackendSettings.cloudCostCeilingKey) private var subagentCloudCostCeiling: Double = SubagentBackendSettings.defaultCloudCostUSD
@@ -2138,9 +2142,25 @@ struct SettingsSheetView: View {
                     .buttonStyle(.bordered)
                 }
 
-                Text("Enables the coordinator model to spawn dedicated child agents (e.g., Codebase Researcher, Test Runner, Shader Optimizer) with isolated context windows, inter-agent messaging, and unified summary synthesis.")
+                // The master switch. Enforced in
+                // `AgentHarness.toolUnavailableReason`, which every consumer
+                // (prompt, cloud tools array, grammar mask, discovery, load
+                // and execution) already reads, so this only has to reconcile
+                // the loaded set for the flip.
+                Toggle("Enable background subagents", isOn: $subagentsEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.system(size: 12, weight: .medium))
+                    .onChange(of: subagentsEnabled) { _, enabled in
+                        AgentHarness.shared.applySubagentsAvailability(enabled: enabled)
+                    }
+
+                Text(subagentsEnabled
+                     ? "Delegation is on. The coordinator can discover and load all five subagent tools; runs are listed in the Inspector and survive relaunch."
+                     : "Delegation is off. All five subagent tools are withheld from discovery, loading and calls, and the coordinator prompt carries no delegation duties. Runs already in flight still finish and report; their history stays in the Inspector.")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 12) {
                     HStack(spacing: 4) {
@@ -2162,7 +2182,13 @@ struct SettingsSheetView: View {
 
                 Divider()
 
+                // These only describe how a delegated run would work, so they
+                // are inert while the feature is off. Values are preserved
+                // rather than reset: flipping the switch back on restores the
+                // operator's configuration.
                 subagentSettings
+                    .disabled(!subagentsEnabled)
+                    .opacity(subagentsEnabled ? 1.0 : 0.55)
             }
 
             // Skills: user-authored procedure documents (SKILL.md) advertised

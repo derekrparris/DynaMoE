@@ -463,6 +463,13 @@ struct SubagentInspectorView: View {
                 .foregroundColor(.secondary.opacity(0.7))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 20)
+            if !SubagentFeatureSettings.isEnabled() {
+                Text("Background subagents are turned off, so nothing new can be delegated. Turn them on in Settings → Agent & Tools → Subagents; history from earlier runs stays listed here either way.")
+                    .font(.system(size: 11))
+                    .foregroundColor(.orange.opacity(0.85))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 20)
+            }
             Spacer(minLength: 40)
         }
         .frame(maxWidth: .infinity)

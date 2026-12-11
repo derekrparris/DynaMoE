@@ -4501,6 +4501,18 @@ public final class AgentHarness {
         "skill_load"
     ]
 
+    /// The delegation surface. Installed unconditionally — registration is
+    /// what makes `tools_discover`, `ToolLoadError.unavailable` and
+    /// `runScopedToolNames()` coherent — and never core-loaded, so the feature
+    /// costs zero prompt tokens until a task asks for it. The master switch is
+    /// enforced in `toolUnavailableReason`, which is the gate every consumer
+    /// (prompt, cloud `tools` array, grammar mask, discovery, load, execution)
+    /// already reads.
+    public static let subagentToolNames: Set<String> = [
+        "spawn_subagent", "get_subagent_status", "send_subagent_message",
+        "list_subagents", "apply_subagent_changes"
+    ]
+
     /// True for a harness created for one subagent run. A run-scoped harness
     /// owns its loaded tools, guards, mode and approval policy, and must never
     /// rebuild the process-global grammar registry.
@@ -4765,17 +4777,18 @@ public final class AgentHarness {
     /// Why an installed tool cannot be armed or called right now, or `nil` when
     /// it can.
     ///
-    /// Two capabilities are REGISTERED unconditionally so `tools_discover` can
-    /// show them, but each has its own switch: Skills has a Settings toggle and
-    /// `subq_decide` needs a resolvable key. Without this gate `tools_load` was
-    /// a way around both — it only consulted plan mode, so the model could
-    /// re-arm `skill_load` with Skills off (and could never unload it again,
-    /// because it is in `nonUnloadableToolNames`) and arm `subq_decide` with no
-    /// key, defeating the documented "a disabled feature costs zero tokens"
-    /// invariant and answering the call with a transport error instead of a
-    /// reason.
+    /// Three capability groups are REGISTERED unconditionally so
+    /// `tools_discover` can show them, but each has its own switch: Skills has a
+    /// Settings toggle, `subq_decide` needs a resolvable key, and background
+    /// subagents have a master switch (off by default). Without this gate
+    /// `tools_load` was a way around the first two — it only consulted plan
+    /// mode, so the model could re-arm `skill_load` with Skills off (and could
+    /// never unload it again, because it is in `nonUnloadableToolNames`) and arm
+    /// `subq_decide` with no key, defeating the documented "a disabled feature
+    /// costs zero tokens" invariant and answering the call with a transport
+    /// error instead of a reason.
     ///
-    /// Both checks are attribute-only, so neither raises a Keychain dialog.
+    /// Every check is attribute-only, so none raises a Keychain dialog.
     public static func toolUnavailableReason(_ name: String) -> String? {
         switch name {
         case "skill_load":
@@ -4785,7 +4798,9 @@ public final class AgentHarness {
             guard !SubQDecisionKeySource.hasAnyKey() else { return nil }
             return "no SubQ decisions key is configured (Settings → Agent & Tools → Skills, under SubQ Decisions)."
         default:
-            return nil
+            guard Self.subagentToolNames.contains(name),
+                  !SubagentFeatureSettings.isEnabled() else { return nil }
+            return "Background subagents are turned off in Settings (Agent & Tools → Subagents → Enable background subagents)."
         }
     }
 
@@ -4872,6 +4887,26 @@ public final class AgentHarness {
         } else {
             guard loadedTools.removeValue(forKey: "skill_load") != nil else { return }
         }
+        syncGrammar()
+    }
+
+    /// Withdraws loaded subagent tools when the master switch is turned off.
+    ///
+    /// Re-enabling arms nothing on purpose: the five tools are
+    /// discover-on-demand, so a user who never loads one pays no tokens for the
+    /// switch being on. The withdrawal matters because a tool left in
+    /// `loadedTools` from before the flip is filtered out of the prompt and the
+    /// cloud `tools` array by `toolUnavailableReason` anyway, but leaving it
+    /// there would re-advertise it the moment the switch came back on without
+    /// the task ever asking. `syncGrammar` owns both constraints: it no-ops on a
+    /// run-scoped harness and defers while a generation is live.
+    public func applySubagentsAvailability(enabled: Bool) {
+        guard !enabled else { return }
+        var changed = false
+        for name in Self.subagentToolNames where loadedTools.removeValue(forKey: name) != nil {
+            changed = true
+        }
+        guard changed else { return }
         syncGrammar()
     }
 
@@ -5541,7 +5576,10 @@ public final class AgentHarness {
         // the markers) could never form — the pill was the only way out.
         if mode == .plan {
             let toolNames = availableToolDefinitions(mode: mode).map { $0.function.name }
-            prompt += "\n\n" + PlanModePolicy.directive(toolNames: toolNames) + "\n"
+            prompt += "\n\n" + PlanModePolicy.directive(
+                toolNames: toolNames,
+                canDelegate: SubagentFeatureSettings.isEnabled()
+            ) + "\n"
         }
         prompt += """
 
@@ -5606,7 +5644,12 @@ public final class AgentHarness {
     public func refreshingLoadedToolsSection(inPrompt prompt: String, mode: AgentMode = .code) -> String {
         let sectionMarker = "# Tools\n\nOnly the following functions are currently loaded and callable:"
         guard let toolsStart = prompt.range(of: sectionMarker)?.lowerBound else { return prompt }
-        let heading = "# Subagent Result Delivery Policy"
+        // This heading is a STRUCTURAL anchor, not just prose: it is where the
+        // tools block ends. `buildSystemPrompt` therefore always emits it,
+        // whichever state the subagent master switch is in, or a `tools_load`
+        // mid-run would silently stop rewriting the tool block for the rest of
+        // the turn. `subagentPolicyHeading` is the one spelling both sides read.
+        let heading = Self.subagentPolicyHeading
         guard let headingRange = prompt.range(of: heading, range: toolsStart..<prompt.endIndex),
               headingRange.lowerBound > toolsStart else { return prompt }
         // `mode` must travel with the refresh: rebuilding the block from the
@@ -5933,6 +5976,43 @@ public final class AgentHarness {
         return block
     }
 
+    /// The heading every coordinator-policy variant carries.
+    ///
+    /// `refreshingLoadedToolsSection` searches for it as the END of the tools
+    /// block, so the system prompt must contain it in both states of the
+    /// subagent master switch. A future edit that makes the section conditional
+    /// on the heading itself would disable the mid-run tool-block refresh for
+    /// every turn, which no test of the feature would notice.
+    static let subagentPolicyHeading = "# Subagent Result Delivery Policy"
+
+    /// The coordinator duties, rendered while background subagents are enabled.
+    ///
+    /// Split out of `buildSystemPrompt` so the master switch can replace the
+    /// BODY and keep the heading (see `subagentPolicyHeading`).
+    static let coordinatorDelegationPolicy = """
+
+    \(subagentPolicyHeading)
+
+    You are the COORDINATOR of the multi-agent system. Subagents are workers you delegate to — the user only talks to you, and subagents never talk to the user.
+
+    - After spawning a subagent, YOU are responsible for retrieving its final report (via `get_subagent_status`, or the `[SUBAGENT_RESULT]` blocks the harness injects after tool turns) and presenting the results to the user in your own words. Never tell the user to "wait for the subagent", "monitor the drawer", or check anything themselves.
+    - A subagent run is NOT finished work. Your turn is only complete once you have relayed the substance of its report (findings, summary, answer) in a reply addressed to the user.
+    - Use `get_subagent_status` with `wait: true` to block until a background subagent finishes, then present its results. Use `send_subagent_message` to redirect a subagent that has drifted from its goal.
+    - When you relay a subagent's results, always end with a final answer to the user. Do not end your turn after spawning, checking, or acknowledging a subagent — the task is only done when the user has received the outcome.
+    """
+
+    /// Rendered instead of the coordinator duties while the master switch is
+    /// off. It keeps the same heading on purpose (see
+    /// `subagentPolicyHeading`) and says why the capability is absent, so a
+    /// model that remembers delegating from history does not spend a step on a
+    /// tool it cannot load.
+    static let delegationOffPolicy = """
+
+    \(subagentPolicyHeading)
+
+    Background subagents are turned off in Settings (Agent & Tools → Subagents). No subagent tools are offered: do the work yourself and answer directly.
+    """
+
     public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, mode: AgentMode = .code) -> String {
         var cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanBase.isEmpty {
@@ -5951,22 +6031,19 @@ public final class AgentHarness {
         // is and what it therefore may not do before it reads what it can call.
         if mode == .plan {
             let toolNames = availableToolDefinitions(mode: mode).map { $0.function.name }
-            prompt += PlanModePolicy.directive(toolNames: toolNames) + "\n\n"
+            prompt += PlanModePolicy.directive(
+                toolNames: toolNames,
+                canDelegate: SubagentFeatureSettings.isEnabled()
+            ) + "\n\n"
         }
 
         prompt += buildToolsSection(mode: mode)
 
-        prompt += """
-
-        # Subagent Result Delivery Policy
-
-        You are the COORDINATOR of the multi-agent system. Subagents are workers you delegate to — the user only talks to you, and subagents never talk to the user.
-
-        - After spawning a subagent, YOU are responsible for retrieving its final report (via `get_subagent_status`, or the `[SUBAGENT_RESULT]` blocks the harness injects after tool turns) and presenting the results to the user in your own words. Never tell the user to "wait for the subagent", "monitor the drawer", or check anything themselves.
-        - A subagent run is NOT finished work. Your turn is only complete once you have relayed the substance of its report (findings, summary, answer) in a reply addressed to the user.
-        - Use `get_subagent_status` with `wait: true` to block until a background subagent finishes, then present its results. Use `send_subagent_message` to redirect a subagent that has drifted from its goal.
-        - When you relay a subagent's results, always end with a final answer to the user. Do not end your turn after spawning, checking, or acknowledging a subagent — the task is only done when the user has received the outcome.
-        """
+        // The heading is always present; only the body follows the master
+        // switch. See `subagentPolicyHeading` for why it cannot be omitted.
+        prompt += SubagentFeatureSettings.isEnabled()
+            ? Self.coordinatorDelegationPolicy
+            : Self.delegationOffPolicy
 
         // Skills sit AFTER this block on purpose. `refreshingLoadedToolsSection`
         // rewrites everything between `# Tools` and this heading, so a section

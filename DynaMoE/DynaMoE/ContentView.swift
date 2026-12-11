@@ -2930,6 +2930,13 @@ struct ContentView: View {
     /// keeps each owed report's text beside its id), so no disk read and no
     /// JSON decode happens on the main actor. Every other caller uses the
     /// async twin below.
+    ///
+    /// Deliberately NOT gated by the subagent master switch
+    /// (`SubagentFeatureSettings`). A run already in flight when the switch
+    /// went off still finishes, and its report is the only thing the operator
+    /// gets for that work: withholding it here would leave `summaryRelayed`
+    /// false forever and drop the result on the floor. The switch stops NEW
+    /// delegation; delivering work already paid for is not delegation.
     private func gatherCompletedSubagentRelayResponsesSynchronously(forSession sessionId: UUID?) -> [String] {
         guard let sessionId else { return [] }
         var seen = Set<UUID>()
@@ -7381,7 +7388,12 @@ struct ContentView: View {
             // Resolved before the card can be clicked; `nil` for any other tool
             // and for a run whose record cannot be read, where the tool answers
             // for itself.
-            let applyDestination = call.name == "apply_subagent_changes"
+            // A tool switched off in Settings (Skills, an unarmed decisions key,
+            // background subagents) is refused by `executeTool` without running,
+            // so it must not raise a card for an action that cannot happen —
+            // nor pay for the apply destination read below.
+            let isUnavailable = AgentHarness.toolUnavailableReason(call.name) != nil
+            let applyDestination = call.name == "apply_subagent_changes" && !isUnavailable
                 ? await ApplySubagentChangesTool.approvalExpectation(arguments: parsedCall.arguments)
                 : nil
             // A tool plan mode withholds is refused by `executeTool` without
@@ -7397,7 +7409,7 @@ struct ContentView: View {
                 mode: mode,
                 subQEndpoint: subQEndpoint
             )
-            if AgentHarness.requiresApproval(
+            if !isUnavailable, AgentHarness.requiresApproval(
                 toolName: call.name,
                 arguments: parsedCall.arguments,
                 mode: mode,
@@ -8797,13 +8809,17 @@ struct ContentView: View {
                         // See the local path: the apply card's destination is
                         // pinned before the operator can approve it, so a
                         // `git checkout` while the card sits open is refused.
-                        let applyDestination = call.name == "apply_subagent_changes"
+                        // A tool switched off in Settings is refused by
+                        // `executeTool` without running, so it must not raise a
+                        // card either — this also skips the destination read.
+                        let isUnavailable = AgentHarness.toolUnavailableReason(call.name) != nil
+                        let applyDestination = call.name == "apply_subagent_changes" && !isUnavailable
                             ? await ApplySubagentChangesTool.approvalExpectation(arguments: call.arguments)
                             : nil
                         // A call plan mode withholds is refused by `executeTool`
                         // without running, so it must not raise an approval
                         // prompt first.
-                        let isDestructive = AgentHarness.requiresApproval(
+                        let isDestructive = !isUnavailable && AgentHarness.requiresApproval(
                             toolName: call.name,
                             arguments: call.arguments,
                             mode: turnMode,

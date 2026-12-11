@@ -259,10 +259,22 @@ nonisolated public enum PlanModePolicy {
 
     /// The plan-mode system section. Rendered before the tool block so the
     /// model reads its role before its capabilities.
-    public static func directive(toolNames: [String]) -> String {
+    /// `canDelegate` is the coordinator's delegation surface, passed by the
+    /// caller rather than inferred from `toolNames`: the subagent tools are
+    /// discover-on-demand, so a plan turn with the feature ON does not carry
+    /// `spawn_subagent` in its loaded set and must still be told delegation is
+    /// possible. It defaults to `false` so a run-scoped worker prompt (which
+    /// can never delegate) is conservative without every call site opting in.
+    public static func directive(toolNames: [String], canDelegate: Bool = false) -> String {
         let available = toolNames.isEmpty
             ? "none"
             : toolNames.joined(separator: ", ")
+        let delegationRule = canDelegate
+            ? "Delegation to subagents is allowed for deeper codebase exploration only; a subagent you spawn inherits this read-only surface."
+            : "Subagent delegation is unavailable in this turn; do the investigation yourself with the tools above."
+        let explorationStep = canDelegate
+            ? "Explore with `file_read`, `grep_search`, `find_files` and `codebase_search`. Symbol lookup, `git_diff`, lint diagnostics and the web tools load with `tools_load` when a step needs them, and independent searches can be delegated to a subagent."
+            : "Explore with `file_read`, `grep_search`, `find_files` and `codebase_search`. Symbol lookup, `git_diff`, lint diagnostics and the web tools load with `tools_load` when a step needs them."
         return """
         # Plan Mode
 
@@ -285,7 +297,7 @@ nonisolated public enum PlanModePolicy {
 
         1. You cannot modify files, create files, delete files, or run write operations — those tools do not exist in plan mode. If asked to implement, say you are in plan mode and direct the user to approve the plan.
         2. Do not attempt commands that change system state. `git_status` and `git_diff` are reads and are expected.
-        3. Delegation to subagents is allowed for deeper codebase exploration only; a subagent you spawn inherits this read-only surface.
+        3. \(delegationRule)
         4. Provide the most complete analysis you can before proposing implementation steps. Read the real files — never plan against an assumed shape.
         5. Ask a clarifying question only when it is strictly necessary to produce a correct plan, and ask it as an ordinary chat reply. There is no question tool; a reply ends the turn and the user answers normally.
         6. Do not call `complete`; your final plain-text reply IS the deliverable.
@@ -294,7 +306,7 @@ nonisolated public enum PlanModePolicy {
 
         <workflow>
         1. Decompose the request into independent investigation threads (architecture, analogous features, tests, configuration, documentation, user-facing touchpoints).
-        2. Explore with `file_read`, `grep_search`, `find_files` and `codebase_search`. Symbol lookup, `git_diff`, lint diagnostics and the web tools load with `tools_load` when a step needs them, and independent searches can be delegated to a subagent.
+        2. \(explorationStep)
         3. Synthesize what exists: current patterns, analogous functionality, structural constraints, and the dependencies the change touches.
         4. Critically review the synthesis — name gaps, contradictions and unverified assumptions, then close them with targeted reads. Repeat until confident nothing material is missing.
         5. Assess risks, edge cases and failure modes in the touched areas. Do not expand scope beyond what informs the plan.

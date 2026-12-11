@@ -21,7 +21,11 @@ control in the inspector, which lands an isolated run's work through the same
 approval card and apply service the coordinator's tool uses, makes the apply
 single-flight per run, and proves the path with a real local writer run (3
 steps, applied `hello_from_subagent.txt`). The optional AFM backend and the
-performance pass remain deferred (§16). Still open: the cheapest-capable cloud
+performance pass remain deferred (§16). Delegation is behind a **master switch,
+off by default** (`dynamoe_subagents_enabled`, §11): the five tools stay
+registered so `tools_discover` and the catalog stay coherent, and
+`AgentHarness.toolUnavailableReason` withholds them from discovery, loading and
+calls while it is off. Still open: the cheapest-capable cloud
 model as the default, and when a model-backed spawn becomes the default rather
 than a Settings opt-in (§16).
 
@@ -730,7 +734,18 @@ it.
   so a tap cannot select a run no row can show. A stopped synchronous spawn does
   not consume its unread state: the partial report lands during the loop's
   unwind and is relayed on the next turn.
-- **Settings**: default backend, cloud model for subagents, the cloud spend cap
+- **Settings**: **Enable background subagents** is the master switch and is
+  **off by default** (`dynamoe_subagents_enabled`). It is enforced in
+  `AgentHarness.toolUnavailableReason`, which every consumer already reads, so
+  while it is off the five tools are absent from `tools_discover`, refused by
+  `tools_load`, filtered out of the prompt / cloud `tools` array / grammar mask,
+  and refused at call time; `buildSystemPrompt` renders
+  `delegationOffPolicy` instead of the coordinator duties, and Plan mode's
+  directive stops offering delegation because `spawn_subagent` is not in the
+  turn's tool list. The heading survives in both states because
+  `refreshingLoadedToolsSection` uses it as the end of the tools block. Settings
+  then offers the default backend, cloud model for subagents, the cloud spend
+  cap
   (see §8) and the SESSION spend cap (the per-conversation aggregate; 0 derives
   it as 4x the per-run cap, capped at $500), local cost limit,
   max concurrency (per provider and global), retention (runs and days),
@@ -741,6 +756,12 @@ it.
   subagent's: a run's steps come from its preset and the spawn's explicit
   `max_steps`, so changing the coordinator cap cannot silently shorten a
   delegated run.
+
+  A run LIVE when the switch goes off is deliberately left to finish: the switch
+  stops new delegation, and the relay paths that deliver an in-flight run's
+  report are not gated, because a finished run's report is the only thing the
+  operator gets for that work. Stored history stays readable in the Inspector,
+  whose empty state names the switch.
 
 ---
 
