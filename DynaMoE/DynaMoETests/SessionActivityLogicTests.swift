@@ -8,6 +8,7 @@
 //
 
 import XCTest
+import Combine
 @testable import DynaMoE
 
 @MainActor
@@ -55,17 +56,29 @@ final class SessionActivityLogicTests: XCTestCase {
 
     // MARK: - Write discipline (the per-frame redraw guard)
 
+    /// A caller that re-asserts its state on every streamed frame must not
+    /// churn the sidebar's list.
+    ///
+    /// Measured at `objectWillChange` rather than by comparing the dictionary:
+    /// the registry sets the dictionary when it publishes, so a before/after
+    /// comparison passes whether or not the write published — it asserts
+    /// nothing. The publication count IS the property the whole sidebar design
+    /// rests on, so it is what the test pins.
     func testRebeginWithTheSameValueDoesNotPublishAgain() {
         let registry = SessionActivityRegistry()
         let session = UUID()
         let first = activity(session)
         registry.begin(first)
-        let published = registry.activities
-        // A caller that re-asserts its state on every streamed frame must not
-        // churn the sidebar's dictionary: an identical write is a no-op, which
-        // is what keeps a row from re-rendering per token.
+
+        let counting = PublicationCounter(registry)
         registry.begin(first)
-        XCTAssertEqual(registry.activities[session], published[session])
+        registry.begin(first)
+        XCTAssertEqual(counting.count, 0, "an identical write must not publish")
+
+        // Control: the counter can see a real transition, so the zero above is
+        // "nothing published" and not "nothing was ever counted".
+        registry.begin(activity(session, phase: .streaming))
+        XCTAssertEqual(counting.count, 1)
         XCTAssertEqual(registry.activities.count, 1)
     }
 
@@ -76,8 +89,11 @@ final class SessionActivityLogicTests: XCTestCase {
         let session = UUID()
         registry.begin(activity(session, kind: .cloud(providerId: "a"), phase: .preparing, providerName: "A"))
 
-        // What `publishSessionActivity` does when the send path resolves a
-        // different backend mid-turn.
+        // Registry semantics only: a new kind REPLACES the entry. Note that
+        // this is not `publishSessionActivity`'s behaviour — that wrapper
+        // coalesces `providerDisplayName` across a re-begin so a queued send
+        // keeps the name it captured — and a local re-begin through it can
+        // therefore carry a stale cloud name that the local tooltip never reads.
         registry.begin(activity(session, kind: .localWeights, phase: .streaming))
 
         let after = registry.activity(for: session)!
@@ -99,7 +115,10 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertEqual(after.providerDisplayName, "P")
 
         // Repeat writes are what a per-frame caller does; they must be inert.
+        let counting = PublicationCounter(registry)
         registry.setPhase(.streaming, for: session)
+        registry.setPhase(.streaming, for: session)
+        XCTAssertEqual(counting.count, 0, "a phase write that changes nothing must not publish")
         XCTAssertEqual(registry.activity(for: session), after)
     }
 
@@ -125,6 +144,44 @@ final class SessionActivityLogicTests: XCTestCase {
         registry.end(sessionId: a)
         XCTAssertNil(registry.activity(for: a))
         XCTAssertNotNil(registry.activity(for: b))
+    }
+
+    /// Ending a session that never began must not publish.
+    ///
+    /// Every pre-launch failure in `startAutoregressiveGeneration` calls
+    /// `endSessionActivity` for a turn whose `.preparing` write never happened
+    /// — a refused model, a lost slot claim, a deleted conversation — so an
+    /// unguarded removal rebuilt the whole sidebar, closures and all, to draw a
+    /// list identical to the one already on screen. Note the shape: `guard
+    /// activities.removeValue(forKey:) != nil` does NOT fix this, because the
+    /// `@Published` dictionary's mutating accessor fires `objectWillChange`
+    /// before the removal's result is seen. The read has to come first.
+    func testEndOfAnUnknownSessionDoesNotPublish() {
+        let registry = SessionActivityRegistry()
+        let live = UUID()
+        registry.begin(activity(live))
+
+        let counting = PublicationCounter(registry)
+        registry.end(sessionId: UUID())
+        registry.end(sessionId: UUID())
+
+        XCTAssertEqual(counting.count, 0, "ending a session that never began must not publish")
+        XCTAssertNotNil(registry.activity(for: live), "an end for a stranger must not clear a live turn")
+
+        registry.end(sessionId: live)
+        XCTAssertEqual(counting.count, 1, "control: ending a real turn does publish")
+    }
+
+    func testEndAllOnAnEmptyRegistryDoesNotPublish() {
+        let registry = SessionActivityRegistry()
+        let counting = PublicationCounter(registry)
+        registry.endAll()
+        registry.endAll()
+        XCTAssertEqual(
+            counting.count,
+            0,
+            "the flag's fall reconciling an already-empty registry must not publish"
+        )
     }
 
     func testEndAllClearsEveryTurn() {
@@ -265,5 +322,24 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertFalse(registry.hasLocalTurn)
         XCTAssertFalse(registry.activity(for: session)!.kind.isCloud)
         XCTAssertTrue(registry.hasLiveTurn)
+    }
+}
+
+// MARK: - Publication counting
+
+/// Counts `objectWillChange` emissions from a registry.
+///
+/// The registry's write discipline is a performance contract, not a behavioural
+/// one — the dictionary ends up identical either way — so the only way to test
+/// it is to watch the publisher the sidebar actually subscribes to.
+@MainActor
+private final class PublicationCounter {
+    private(set) var count = 0
+    private var token: AnyCancellable?
+
+    init(_ registry: SessionActivityRegistry) {
+        token = registry.objectWillChange.sink { [weak self] _ in
+            self?.count += 1
+        }
     }
 }

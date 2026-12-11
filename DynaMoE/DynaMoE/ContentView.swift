@@ -5625,10 +5625,11 @@ struct ContentView: View {
     /// Every write goes through here rather than through the registry
     /// directly, for one reason: this is the single place that knows the
     /// KIND of the turn, and re-deriving it at five call sites is how a row
-    /// ends up wearing the local mark for a cloud turn. `resolveActivityKind`
-    /// answers from the conversation's own model fields — the same precedence
-    /// `supportsThinking(for:)` and the send path use — so the icon and the
-    /// wire cannot disagree about which backend a chat is on.
+    /// ends up wearing the local mark for a cloud turn. `SessionActivity.Kind
+    /// .resolve` answers from the facts this supplies — the conversation's own
+    /// model fields, with the same precedence `cloudModelResolution(for:)` and
+    /// the send path use — so the icon and the wire cannot disagree about which
+    /// backend a chat is on.
     ///
     /// A nil `sessionId` writes nothing: a turn with no conversation has no
     /// row to draw.

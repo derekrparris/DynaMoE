@@ -17,9 +17,10 @@
 //    Vocabulary Rule"), so a cloud turn wears it flat. It is deliberately the
 //    quieter mark: several cloud turns can run at once, while only one local
 //    turn can, and the pane must not read as a stampede.
-//  - Orange is "attention", so a turn that is only QUEUED wears it — and it
-//    does NOT pulse, because a pulse would claim progress that is not
-//    happening.
+//  - Orange is "attention", so a turn that is only QUEUED wears it — on every
+//    backend, because waiting is a property of the slot rather than of the
+//    thing that will eventually answer. It does NOT pulse: a pulse would claim
+//    progress that is not happening.
 //
 //  Motion is the transcript's existing 0.85 s pace pulse (`DESIGN.md` reserves
 //  0.85 s for exactly this), reused rather than reinvented, and shared as one
@@ -35,6 +36,13 @@ enum SessionActivityIconMetrics {
     /// `AgentWorkingIndicatorView`, which is the only repeating animation the
     /// design system sanctions.
     static let pulseDuration: Double = 0.85
+
+    /// The local mark's breathe amplitude, as a fraction of its size. Only the
+    /// local turn scales; see `SessionActivityIcon.pulseScaleAmplitude(for:)`.
+    static let localPulseAmplitude: Double = 0.18
+
+    /// Every other live mark breathes at this amplitude, in OPACITY only.
+    static let remotePulseAmplitude: Double = 0.12
 }
 
 /// The leading glyph of one sidebar row.
@@ -60,15 +68,22 @@ struct SessionActivityIcon: View {
         max(13, 17 * zoomScale)
     }
 
-    /// The mark's LAYOUT box, which is the ring's size rather than the glyph's.
+    /// The mark's LAYOUT box: the ring, which is the widest thing a row ever
+    /// draws.
     ///
-    /// The ring is drawn outside the glyph and then scaled to 1.09 at the peak
-    /// of the pulse, so a box sized to `glyphSize` let it overflow: at 2.5x zoom
-    /// the ring is 42.5 pt in a 30 pt box, and the 4 pt it spilled per side ate
-    /// half of the row's 8 pt gap and touched the title. Sizing the box for the
-    /// widest thing it draws keeps the mark inside its own column — and keeps
-    /// the column the same width for every row, so a conversation does not shift
-    /// its title sideways the moment it starts generating.
+    /// The ring is drawn OUTSIDE the glyph, so a box sized to `glyphSize` let
+    /// it overflow: at 2.5x zoom the ring is 42.5 pt in a 30 pt box, and the
+    /// 4 pt it spilled per side ate half of the row's 8 pt gap and touched the
+    /// title. It is sized here rather than shrunk, and the ring's size is NOT
+    /// scaled by the pulse (only its opacity is), so nothing this view draws can
+    /// leave the box: `scaleEffect` does not participate in layout, and the
+    /// glyph's peak (`1.09 x glyphSize`) stays inside `ringSize` at every zoom —
+    /// 13.08 vs 17 at 1.0x, 32.7 vs 42.5 at 2.5x — because `1.09 * 12z < 17z`.
+    ///
+    /// The column is therefore the same width for every row, so a conversation
+    /// does not shift its title sideways the moment it starts generating. It is
+    /// wider than the idle bubble it replaced (17 pt against 12 pt at 1.0x);
+    /// that is the deliberate cost of a constant column, not an accident.
     private var markSize: CGFloat {
         max(glyphSize, ringSize)
     }
@@ -125,9 +140,10 @@ struct SessionActivityIcon: View {
 
     @ViewBuilder
     private func liveMark(_ activity: SessionActivity) -> some View {
-        // One scale and one opacity drive every working state, so a row that
-        // moves from `preparing` to `streaming` keeps breathing on the same
-        // beat instead of restarting its animation.
+        // One scale and one opacity drive the mark in every working state, so a
+        // row that moves from `preparing` to `streaming` keeps breathing on the
+        // same beat instead of restarting its animation. Scale is zero for every
+        // kind but the local one; see `pulseScaleAmplitude(for:)`.
         let working = activity.phase.isWorking
         // Zero when the mark is static — idle, queued, or Reduce Motion — so a
         // still mark is drawn at full strength instead of at the low point of a
@@ -136,22 +152,31 @@ struct SessionActivityIcon: View {
         // its ring at 0.55, i.e. dimmer than the queued mark next to it and with
         // the identity gradient washed out.
         let amplitude = pulseAmplitude(for: activity)
-        let scale = working ? (isPulsing ? 1.0 + amplitude * 0.5 : 1.0 - amplitude * 0.5) : 1.0
+        let scaleAmplitude = pulseScaleAmplitude(for: activity)
+        let scale = working
+            ? (isPulsing ? 1.0 + scaleAmplitude * 0.5 : 1.0 - scaleAmplitude * 0.5)
+            : 1.0
         let opacity = working ? (isPulsing ? 1.0 : 1.0 - amplitude) : 1.0
 
         ZStack {
             // The local turn's ring. A hairline at the design system's 18 %
             // violet tier, sized outside the glyph so it reads as a badge
-            // rather than as part of the symbol.
-            if activity.kind.isLocalWeights {
+            // rather than as part of the symbol. It follows `isWorking` rather
+            // than `isLocalWeights` alone: the ring says "this turn holds the
+            // engine's one slot", which a QUEUED local turn does not yet, and a
+            // violet badge around a wait-state clock would claim the opposite
+            // of what the clock is drawn to say.
+            if activity.kind.isLocalWeights, working {
                 Circle()
                     .stroke(Color.purple.opacity(0.18), lineWidth: 1)
                     .frame(width: ringSize, height: ringSize)
-                    .scaleEffect(scale)
-                    // The pulse's trough is 0.55 of the ring's own 18 % tint.
-                    // With no amplitude (static) the ring sits at full, like the
-                    // glyph inside it.
-                    .opacity(ringOpacity(working: working, amplitude: amplitude))
+                    // Opacity only, deliberately: the ring is a badge for a fact
+                    // that does not fluctuate ("this turn holds the slot"), and
+                    // breathing its SIZE drove the widest thing in the view
+                    // through the row's layout box. The glyph breathes inside a
+                    // steady ring instead. Its trough is 0.55 of the ring's own
+                    // 18 % tint, the value it has always had.
+                    .opacity(ringOpacity(amplitude: amplitude))
             }
 
             glyph(for: activity)
@@ -171,34 +196,46 @@ struct SessionActivityIcon: View {
         }
     }
 
+    /// The mark's symbol and colour.
+    ///
+    /// The phase is asked FIRST, before the backend. Drawing the clock inside
+    /// the `.cloud` arm alone made the documented "a queued turn is a static
+    /// orange clock" unreachable: every publish of `.queued` comes from the
+    /// weights path, so the one case that actually happens — a local send
+    /// waiting for the engine slot — wore the violet→indigo identity hexagon,
+    /// static, and the only cue that it was waiting was the absence of a pulse
+    /// it never had. Waiting is a property of the slot, not of the backend, so
+    /// it is answered first and for every kind.
     @ViewBuilder
     private func glyph(for activity: SessionActivity) -> some View {
-        switch activity.kind {
-        case .localWeights:
-            // The app's identity mark at row scale (DESIGN.md, "Assistant
-            // avatar"), which is also what makes the local turn legible as
-            // "this is the engine" rather than "this is a chat".
-            Image(systemName: "circle.hexagongrid.fill")
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [.purple, .indigo],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+        if activity.phase == .queued {
+            Image(systemName: "clock")
+                .foregroundColor(.orange.opacity(0.7))
+        } else {
+            switch activity.kind {
+            case .localWeights:
+                // The app's identity mark at row scale (DESIGN.md, "Assistant
+                // avatar"), which is also what makes the local turn legible as
+                // "this is the engine" rather than "this is a chat".
+                Image(systemName: "circle.hexagongrid.fill")
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [.purple, .indigo],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                     )
-                )
-        case .appleFoundationModel:
-            Image(systemName: "apple.logo")
-                .foregroundColor(.secondary)
-        case .cloud:
-            Image(systemName: activity.phase == .queued ? "clock" : "cloud.fill")
-                .foregroundColor(activity.phase == .queued ? .orange.opacity(0.7) : .indigo)
+            case .appleFoundationModel:
+                Image(systemName: "apple.logo")
+                    .foregroundColor(.secondary)
+            case .cloud:
+                Image(systemName: "cloud.fill")
+                    .foregroundColor(.indigo)
+            }
         }
     }
 
-    /// How far a live mark breathes. The local mark moves most (it is the one
-    /// turn that is unique in the window); a cloud mark breathes in opacity
-    /// only, so a pane with three remote turns running does not look like a
-    /// light show.
+    /// How far a live mark's OPACITY breathes.
     ///
     /// Zero whenever the mark is static. `isPulsing` is forced false under
     /// Reduce Motion, and the two branches of the pulse are only equal when the
@@ -206,18 +243,30 @@ struct SessionActivityIcon: View {
     /// full strength rather than at the trough.
     private func pulseAmplitude(for activity: SessionActivity) -> Double {
         guard activity.phase.isWorking, !reduceMotion else { return 0 }
-        switch activity.kind {
-        case .localWeights: return 0.18
-        case .appleFoundationModel: return 0.12
-        case .cloud: return 0.12
-        }
+        return activity.kind.isLocalWeights
+            ? SessionActivityIconMetrics.localPulseAmplitude
+            : SessionActivityIconMetrics.remotePulseAmplitude
+    }
+
+    /// How far a live mark SCALES, which is zero for everything but the local
+    /// turn.
+    ///
+    /// The cloud mark is specified as "opacity only" (SESSION_CONCURRENCY_PLAN,
+    /// slice 2) and the Apple FM mark follows it: scale is the part of a pulse
+    /// that reads as a stampede when three rows do it at once, and the pane is
+    /// meant to be quieter for remote work. Only the local turn moves its size,
+    /// because it is the one turn that is unique in the window.
+    private func pulseScaleAmplitude(for activity: SessionActivity) -> Double {
+        activity.kind.isLocalWeights ? pulseAmplitude(for: activity) : 0
     }
 
     /// The local mark's ring opacity for the current frame.
-    private func ringOpacity(working: Bool, amplitude: Double) -> Double {
-        guard working else { return 0.75 }
-        // 0.18 amplitude -> a 0.55 trough, the value the ring has always had.
-        return isPulsing ? 1.0 : 1.0 - amplitude * 2.5
+    ///
+    /// Only called for a working local turn — the ring is not drawn otherwise —
+    /// so there is no "static ring" case to explain, and the Reduce Motion case
+    /// arrives here with a zero amplitude already, which draws the ring at full.
+    private func ringOpacity(amplitude: Double) -> Double {
+        isPulsing ? 1.0 : 1.0 - amplitude * 2.5
     }
 
     /// Starts or stops the repeating animation to match the current state.

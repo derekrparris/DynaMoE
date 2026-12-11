@@ -192,9 +192,9 @@ final class SessionActivityRegistry: ObservableObject {
     /// session with the same kind, phase and provider writes nothing, so a
     /// caller that re-asserts state on every frame cannot churn the list. A
     /// genuinely new kind or phase DOES replace the entry — which is what a
-    /// retry should do. The replacement keeps nothing from the old entry: an
-    /// activity carries no clock, because nothing reads one yet (the elapsed
-    /// "waiting 0:42" wording is slice 3's, and it brings its own start time).
+    /// retry should do. An activity carries no clock, because nothing reads one
+    /// yet; the elapsed "waiting 0:42" wording is slice 3's and it brings its
+    /// own start time.
     func begin(_ activity: SessionActivity) {
         if let existing = activities[activity.sessionId],
            existing.kind == activity.kind,
@@ -216,8 +216,19 @@ final class SessionActivityRegistry: ObservableObject {
         activities[sessionId] = entry
     }
 
-    /// Forgets one conversation's turn. Idempotent.
+    /// Forgets one conversation's turn. Idempotent, and inert when there is
+    /// nothing to forget.
+    ///
+    /// The read-then-remove is deliberate rather than a redundant lookup:
+    /// `removeValue` on a `@Published` dictionary goes through the property's
+    /// mutating accessor, which fires `objectWillChange` BEFORE the removal is
+    /// observed — so `guard activities.removeValue(forKey:) != nil` still
+    /// publishes on an absent key. That matters because every pre-launch
+    /// failure in `startAutoregressiveGeneration` ends a session that never
+    /// began, and each of those would otherwise rebuild the whole sidebar to
+    /// draw a list identical to the one already on screen.
     func end(sessionId: UUID) {
+        guard activities[sessionId] != nil else { return }
         activities.removeValue(forKey: sessionId)
     }
 
