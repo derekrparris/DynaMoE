@@ -15,18 +15,23 @@
 //  This is the read model for that question. It is deliberately a SEPARATE
 //  registry rather than a computed property over the window's state:
 //
-//  - The sidebar is a sibling of the transcript, not a child of it. Handing it
-//    a per-session value keeps a streaming frame in chat A from re-rendering
-//    the rows of chat B, which is the whole reason `SessionStorage` exists.
-//  - The values are `Equatable` and carry their own display strings, so a row
-//    redraws only when ITS entry changes, and rendering never reads
-//    `UserDefaults` or the provider registry.
+//  - The sidebar is a sibling of the transcript, not a child of it, and it
+//    reads this registry directly. Be honest about what that buys: the pane
+//    observes the whole dictionary, and its rows carry non-`Equatable`
+//    closures, so ANY publish re-evaluates the whole list. What actually keeps
+//    a streaming frame from churning it is the compare-before-publish guard in
+//    `begin`/`setPhase`: a per-token write that changes nothing never
+//    publishes.
+//  - The values are `Equatable` and carry their own display strings, so
+//    rendering never reads `UserDefaults` or the provider registry, and a
+//    reader can compare two entries without touching either.
 //
 //  Nothing here decides anything. The turn machinery still owns the truth
 //  (`isGeneratingText` gates sends, `ownsGeneration` guards state); this mirrors
-//  it so the pane can draw it. `ContentView` reconciles the whole registry when
-//  that flag falls, which is what makes a stuck indicator impossible rather
-//  than merely unlikely.
+//  it so the pane can draw it. Every terminal path ends its own session's entry
+//  synchronously (see `ContentView.endSessionActivity`), and the falling
+//  `isGeneratingText` flag reconciles the rest, so a stuck indicator has no
+//  path to survive: it is impossible rather than merely unlikely.
 //
 
 import Foundation
@@ -59,6 +64,28 @@ nonisolated struct SessionActivity: Equatable, Sendable, Identifiable {
         var isCloud: Bool {
             if case .cloud = self { return true }
             return false
+        }
+
+        /// The backend a turn is on, from facts the caller has already resolved.
+        ///
+        /// This is the precedence `publishSessionActivity` applies, isolated as
+        /// pure logic so it can be tested without a window: an explicitly
+        /// resolved provider wins (the cloud send is about to talk to it), then
+        /// the kind a standing entry already recorded (a queued send has not
+        /// resolved anything yet), then the conversation's own cloud address,
+        /// then the on-device model, then the weights engine. The caller
+        /// supplies the facts; this decides nothing about where they come from.
+        static func resolve(
+            explicitProviderId: String? = nil,
+            standingKind: SessionActivity.Kind? = nil,
+            cloudProviderId: String? = nil,
+            usesAppleFoundationModel: Bool = false
+        ) -> SessionActivity.Kind {
+            if let explicitProviderId { return .cloud(providerId: explicitProviderId) }
+            if let standingKind { return standingKind }
+            if let cloudProviderId { return .cloud(providerId: cloudProviderId) }
+            if usesAppleFoundationModel { return .appleFoundationModel }
+            return .localWeights
         }
     }
 
@@ -131,6 +158,11 @@ final class SessionActivityRegistry: ObservableObject {
     /// The conversations with a turn in flight. Named for the turns, not for the
     /// sessions: `ImageAttachmentStore.prune(liveSessionIds:)` means "every
     /// conversation that still exists", and the two must not read alike.
+    ///
+    /// No app caller yet (tests only). Slice 4 uses it where retention and
+    /// model switching currently assume one turn: protect
+    /// `runningSessionIds ∪ SubagentManager.liveRunSessionIds` instead of the
+    /// single generating session.
     var runningSessionIds: Set<UUID> { Set(activities.keys) }
 
     /// True while any conversation is on the weights engine. Exactly one row
@@ -141,6 +173,11 @@ final class SessionActivityRegistry: ObservableObject {
     }
 
     /// True while any conversation is working, local or remote.
+    ///
+    /// No app caller yet (tests only): today's single-turn UI has nothing to
+    /// ask it. Slice 4 is what needs it, for the controls that must stay
+    /// enabled while SOME turn runs (the `switchModel` teardown guard reads
+    /// the local half via `hasLocalTurn`).
     var hasLiveTurn: Bool { !activities.isEmpty }
 
     func activity(for sessionId: UUID) -> SessionActivity? {
@@ -225,9 +262,11 @@ extension SessionActivity {
             case .cloud: return "\(cloudName) — generating"
             }
         case .runningTool:
-            return kind.isLocalWeights
-                ? "Local model — running a tool"
-                : "\(cloudName) — running a tool"
+            switch kind {
+            case .localWeights: return "Local model — running a tool"
+            case .appleFoundationModel: return "Apple Foundation Model — running a tool"
+            case .cloud: return "\(cloudName) — running a tool"
+            }
         }
     }
 

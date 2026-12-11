@@ -5639,12 +5639,22 @@ struct ContentView: View {
     ) {
         guard let sessionId else { return }
         let existing = activityRegistry.activity(for: sessionId)
-        // The send path's own provider is the truth; a standing entry is only
-        // consulted when nothing more specific is known, which is the queued
-        // case (the send has not resolved a provider yet).
-        let kind = provider.map { SessionActivity.Kind.cloud(providerId: $0.id) }
-            ?? existing?.kind
-            ?? resolveActivityKind(for: sessionId)
+        // The precedence lives in `SessionActivity.Kind.resolve`, which is pure
+        // and tested; this supplies the window's facts. The send path's own
+        // provider is the truth, and a standing entry is only consulted when
+        // nothing more specific is known, which is the queued case (the send
+        // has not resolved a provider yet). `providerDisplayName` is the one
+        // field that deliberately survives a re-begin: a queued send re-asserts
+        // its row without having resolved a provider, and dropping the name
+        // captured by the earlier begin would blank the tooltip of a turn that
+        // is still the same turn.
+        let session = sessions.first(where: { $0.id == sessionId })
+        let kind = SessionActivity.Kind.resolve(
+            explicitProviderId: provider?.id,
+            standingKind: existing?.kind,
+            cloudProviderId: session.flatMap { cloudModelResolution(for: $0)?.provider.id },
+            usesAppleFoundationModel: session.map(sessionUsesAppleFoundationModel) ?? false
+        )
         activityRegistry.begin(
             SessionActivity(
                 sessionId: sessionId,
@@ -5656,30 +5666,19 @@ struct ContentView: View {
         )
     }
 
-    /// Which backend a conversation's turn is running on.
+    /// Ends one session's row mark at a terminal path.
     ///
-    /// A cloud PROVIDER handed in by the send path is authoritative — the send
-    /// resolved it and is about to use it. Otherwise the conversation's own
-    /// fields decide, with the installed backend as the fallback for a chat
-    /// that names no model; that is the same precedence
-    /// `CloudModelAddress.conversationUsesCloudBackend` applies, so a
-    /// conversation pinned to local weights keeps the local mark even while a
-    /// cloud model is installed.
-    private func resolveActivityKind(
-        for sessionId: UUID,
-        provider: CloudProvider? = nil
-    ) -> SessionActivity.Kind {
-        if let provider { return .cloud(providerId: provider.id) }
-        guard let session = sessions.first(where: { $0.id == sessionId }) else {
-            return .localWeights
-        }
-        if let cloud = cloudModelResolution(for: session) {
-            return .cloud(providerId: cloud.provider.id)
-        }
-        if sessionUsesAppleFoundationModel(session) {
-            return .appleFoundationModel
-        }
-        return .localWeights
+    /// The `isGeneratingText` observer already reconciles the registry when the
+    /// flag falls, but it fires on a CHANGE: a queued send in another
+    /// conversation can repoint the flag back to `true` before the next SwiftUI
+    /// update pass, so the observer never sees `false` and the finished row
+    /// would strand until the next turn ends (and `hasLocalTurn` would keep the
+    /// engine's pill green for a turn that is over). Ending here, where the
+    /// turn's own task knows it is over, closes that hole. Idempotent, and
+    /// scoped to one session so a queued turn elsewhere keeps its mark.
+    private func endSessionActivity(_ sessionId: UUID?) {
+        guard let sessionId else { return }
+        activityRegistry.end(sessionId: sessionId)
     }
 
     /// Clears a session's mark only while it is still `queued`.
@@ -5981,6 +5980,7 @@ struct ContentView: View {
                 let errText = "⚠️ Apple Foundation Model error: \(error.localizedDescription)"
                 self.isGeneratingText = false
                 self.generationTask = nil
+                self.endSessionActivity(sessionId)
                 self.showStatus(errText, kind: .warning)
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == messageId }) {
@@ -6035,6 +6035,7 @@ struct ContentView: View {
 
             self.isGeneratingText = false
             self.generationTask = nil
+            self.endSessionActivity(sessionId)
             self.generatedStreamText = finalText
             self.responseText = finalText
             self.generationTotalTokens = approxTokens
@@ -6316,6 +6317,7 @@ struct ContentView: View {
                 guard self.ownsGeneration(generation) else { return }
                 self.isGeneratingText = false
                 self.generationTask = nil
+                self.endSessionActivity(sessionId)
                 self.showStatus("⚠️ This conversation was closed — the turn ended.", kind: .warning)
             }
             // One pre-flight pass and one overflow-recovery pass per run.
@@ -7073,6 +7075,7 @@ struct ContentView: View {
                     }
                     self.isGeneratingText = false
                     self.generationTask = nil
+                    self.endSessionActivity(sessionId)
                     // Earlier steps (and any summarizer pass) were billed even
                     // though this one failed. The status line is the only place
                     // that total is reported on this path; the transcript row
@@ -7228,6 +7231,7 @@ struct ContentView: View {
                         if self.ownsGeneration(myGenerationId) {
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Tool execution stopped by user.")
                         }
                         return
@@ -7384,6 +7388,7 @@ struct ContentView: View {
 
                 self.isGeneratingText = false
                 self.generationTask = nil
+                self.endSessionActivity(sessionId)
                 self.generatedStreamText = latestText
                 self.thinkingText = latestThinking
                 self.responseText = latestText
@@ -7752,6 +7757,7 @@ struct ContentView: View {
             let err = "❌ Metal or Tokenizer not ready for text generation. Please load model and tokenizer in Settings."
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             if let sId = sessionId, let mId = messageId,
                let sIdx = sessions.firstIndex(where: { $0.id == sId }),
                let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -7776,6 +7782,7 @@ struct ContentView: View {
             let err = "⚠️ Please enter a prompt to generate text."
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             showStatus(err, kind: .warning)
             // See the model-not-ready branch: a carried claim has no owner
             // beyond this call.
@@ -7791,6 +7798,7 @@ struct ContentView: View {
         if let sessionId, !sessions.contains(where: { $0.id == sessionId }) {
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             slotCarry?.release()
             return false
         }
@@ -8262,6 +8270,7 @@ struct ContentView: View {
             let err = "❌ Tokenizer failed to encode prompt: \(error.localizedDescription)"
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             showStatus(err, kind: .warning)
             return false
         }
@@ -8270,6 +8279,7 @@ struct ContentView: View {
             let err = "⚠️ Prompt tokenization produced 0 tokens."
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             showStatus(err, kind: .warning)
             return false
         }
@@ -8320,6 +8330,7 @@ struct ContentView: View {
             let err = (error as? CompletionLaunchError)?.errorDescription ?? "❌ Failed to launch generation: \(error.localizedDescription)"
             isGeneratingText = false
             generationTask = nil
+            endSessionActivity(sessionId)
             if let sId = sessionId, let mId = messageId,
                let sIdx = sessions.firstIndex(where: { $0.id == sId }),
                let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -8541,6 +8552,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus(failure.message)
                             if let sId = sessionId, let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
@@ -8553,6 +8565,7 @@ struct ContentView: View {
                         await MainActor.run {
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus(failure.message)
                             if let sId = sessionId, let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
@@ -8569,6 +8582,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus(failure.message)
                             if let sId = sessionId, let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
@@ -8694,6 +8708,7 @@ struct ContentView: View {
                 if !willContinueAgent {
                     self.isGeneratingText = false
                     self.generationTask = nil
+                    self.endSessionActivity(sessionId)
                 }
                 self.generatedStreamText = finalDecoded
                 self.thinkingText = finalThink
@@ -8913,6 +8928,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Tool execution stopped by user.")
                             if let sId = sessionId, let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
@@ -9141,6 +9157,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
                         return
@@ -9473,6 +9490,7 @@ struct ContentView: View {
                         await MainActor.run {
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             if let notice = AgentStepBudget.runEndNotice(
                                 anyCompleted: anyCompleted,
                                 loopGuardTripped: toolFailureLoop,
@@ -9501,6 +9519,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
                         return
@@ -9570,6 +9589,7 @@ struct ContentView: View {
                             guard self.ownsGeneration(myGenerationId) else { return }
                             self.isGeneratingText = false
                             self.generationTask = nil
+                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
                         return

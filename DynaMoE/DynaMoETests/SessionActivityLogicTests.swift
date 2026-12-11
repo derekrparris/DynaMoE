@@ -156,8 +156,67 @@ final class SessionActivityLogicTests: XCTestCase {
         let local = activity(kind: .localWeights, phase: .runningTool)
         XCTAssertTrue(local.tooltip.contains("tool"))
 
+        // The runningTool case names the backend like every other phase: it
+        // used to fall through to "Cloud" for an on-device turn.
+        let afmTool = activity(kind: .appleFoundationModel, phase: .runningTool)
+        XCTAssertTrue(afmTool.tooltip.contains("Apple Foundation Model"))
+        XCTAssertFalse(afmTool.tooltip.contains("Cloud"))
+        let cloudTool = activity(kind: .cloud(providerId: "p"), phase: .runningTool, providerName: "P")
+        XCTAssertTrue(cloudTool.tooltip.contains("P"))
+
         let queued = activity(kind: .localWeights, phase: .queued)
         XCTAssertTrue(queued.tooltip.lowercased().contains("waiting"))
+    }
+
+    // MARK: - Backend precedence
+
+    /// The precedence the send path applies, tested directly now that it is
+    /// pure: an explicitly resolved provider wins over the conversation's own
+    /// address, which wins over the on-device model, which wins over the
+    /// weights engine.
+    func testResolvePrefersTheExplicitProvider() {
+        XCTAssertEqual(
+            SessionActivity.Kind.resolve(
+                explicitProviderId: "send",
+                cloudProviderId: "conversation",
+                usesAppleFoundationModel: true
+            ),
+            .cloud(providerId: "send"),
+            "the provider the send resolved is the one about to answer"
+        )
+    }
+
+    /// A queued send re-asserts its row before it has resolved a provider: the
+    /// standing entry's kind must survive that write.
+    func testResolveKeepsTheStandingKindWhenNothingNewerIsKnown() {
+        XCTAssertEqual(
+            SessionActivity.Kind.resolve(
+                standingKind: .cloud(providerId: "standing"),
+                cloudProviderId: "conversation",
+                usesAppleFoundationModel: true
+            ),
+            .cloud(providerId: "standing")
+        )
+    }
+
+    func testResolveFallsBackThroughTheConversation() {
+        XCTAssertEqual(
+            SessionActivity.Kind.resolve(cloudProviderId: "conversation", usesAppleFoundationModel: true),
+            .cloud(providerId: "conversation"),
+            "a conversation pinned to a cloud model must not wear the on-device mark"
+        )
+        XCTAssertEqual(
+            SessionActivity.Kind.resolve(usesAppleFoundationModel: true),
+            .appleFoundationModel
+        )
+        XCTAssertEqual(SessionActivity.Kind.resolve(), .localWeights)
+    }
+
+    /// A conversation pinned to local weights keeps the local mark even while a
+    /// cloud model is installed: the caller passes no cloud id for it, and the
+    /// installed backend is not consulted here.
+    func testResolveKeepsLocalWhenTheConversationPinsLocalWeights() {
+        XCTAssertEqual(SessionActivity.Kind.resolve(usesAppleFoundationModel: false), .localWeights)
     }
 
     func testKindPredicates() {
