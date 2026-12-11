@@ -27,11 +27,12 @@
 //    reader can compare two entries without touching either.
 //
 //  Nothing here decides anything. The turn machinery still owns the truth
-//  (`isGeneratingText` gates sends, `ownsGeneration` guards state); this mirrors
-//  it so the pane can draw it. Every terminal path ends its own session's entry
-//  synchronously (see `ContentView.endSessionActivity`), and the falling
-//  `isGeneratingText` flag reconciles the rest, so a stuck indicator has no
-//  path to survive: it is impossible rather than merely unlikely.
+//  (`isGeneratingText` gates sends, `ownsTurn` guards state); this mirrors it so
+//  the pane can draw it. `ContentView.endTurn` — the one terminator of a turn —
+//  ends that session's entry synchronously, so no exit path can forget it, and
+//  the falling `isGeneratingText` flag reconciles any row no record names. A
+//  stuck indicator has no path to survive: it is impossible rather than merely
+//  unlikely.
 //
 
 import Foundation

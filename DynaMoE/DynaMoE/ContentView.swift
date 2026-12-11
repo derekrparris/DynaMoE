@@ -245,10 +245,6 @@ struct ContentView: View {
         var isQueued: Bool
     }
     @State private var turns: [UUID: TurnRecord] = [:]
-    /// The conversations that were running at the previous `isGeneratingText`
-    /// change, so the observer can name the ones that ENDED rather than
-    /// clearing every row in the registry.
-    @State private var lastKnownRunningSessionIds: Set<UUID> = []
     /// The operator TURN whose generation is (or was last) active in each
     /// conversation: minted on a fresh send, carried by every continuation of
     /// that send.
@@ -382,10 +378,11 @@ struct ContentView: View {
         deferredRelaunchSessions.removeAll()
         // The parked records exist only for those tasks: leaving them behind
         // would keep every composer drawing a Stop over an abandoned wait.
+        // Through `endTurn`, so the sidebar row that wait published leaves
+        // with it.
         for (sessionId, record) in turns where record.isQueued {
-            turns.removeValue(forKey: sessionId)
+            endTurn(sessionId)
         }
-        lastKnownRunningSessionIds = Set(turns.keys)
     }
 
     /// Cancels only the relaunches belonging to one conversation. A deleted
@@ -438,11 +435,15 @@ struct ContentView: View {
         let existing = turns[sessionId]
         turns[sessionId] = TurnRecord(
             generationId: id,
-            task: existing?.task,
-            engineTurnId: existing?.engineTurnId,
+            // Only a CONTINUATION inherits the previous step's handle, so a
+            // Stop between two steps still reaches the turn. A fresh turn must
+            // not inherit anything: a record stranded by an abandoned
+            // relaunch would otherwise hand its finished handle to the next
+            // send, which is the shape that made the old flag unreleasable.
+            task: isContinuation ? existing?.task : nil,
+            engineTurnId: isContinuation ? existing?.engineTurnId : nil,
             isQueued: false
         )
-        lastKnownRunningSessionIds = Set(turns.keys)
         return id
     }
 
@@ -460,7 +461,15 @@ struct ContentView: View {
     private func endTurn(_ sessionId: UUID?) {
         guard let sessionId else { return }
         turns.removeValue(forKey: sessionId)
-        lastKnownRunningSessionIds = Set(turns.keys)
+        // The read model follows the record out HERE, in the one terminator,
+        // rather than in an observer that only sees that the FLAG changed. The
+        // flag is a yes/no answer: it cannot name which row ended, and the old
+        // `lastKnownRunningSessionIds` diff could never answer either, because
+        // every mutator refreshed it AFTER mutating. Ending per session is
+        // exact, synchronous, and reaches the exit paths that produce no later
+        // state change of their own; `reconcileSessionActivity` remains the net
+        // for rows no record names.
+        activityRegistry.end(sessionId: sessionId)
     }
 
     /// Parks a send that was ACCEPTED but is waiting for the engine, as a
@@ -475,14 +484,25 @@ struct ContentView: View {
     /// owning anything.
     private func parkQueuedTurn(sessionId: UUID?) {
         guard let sessionId else { return }
-        // A live turn keeps its own record, whatever the queued registration
-        // says about the world it saw before it suspended. The queue is
-        // registered synchronously after this call, so only the pre-existing
-        // holder can be live here. Slice 4 turns this into "the record this
-        // send would replace" and the guard becomes a real decision.
-        guard turns[sessionId]?.task == nil else { return }
+        // Replaces whatever stands, INCLUDING this turn's own previous step.
+        //
+        // A continuation arrives here with the finished step's handle still on
+        // the record (`beginTurn` preserves it, so a Stop between two steps
+        // reaches the turn). Guarding on `task == nil` therefore made the park
+        // a no-op for exactly the case that needed it: the record kept the old
+        // generation id, the old engine turn and `isQueued == false`, and when
+        // the relaunch was abandoned — the 120 s continuation give-up, a
+        // deleted conversation, a lost claim — `endParkedTurn` refused it too.
+        // `isGeneratingText` stayed true over a finished task and every
+        // composer refused sends until the operator pressed Stop. Dropping the
+        // handle here is what the old code did explicitly (`generationTask =
+        // nil` beside the publication), and it is what lets the record say the
+        // one thing a park means: nothing is running, something is waiting.
+        //
+        // No other live record can stand here in this slice: the send gate
+        // refuses every second send while one exists, and the only task a
+        // record can hold at this point is the one whose body is calling.
         turns[sessionId] = TurnRecord(generationId: nil, task: nil, engineTurnId: nil, isQueued: true)
-        lastKnownRunningSessionIds = Set(turns.keys)
     }
 
     /// Drops a parked record once its queued task is on its way out.
@@ -492,8 +512,7 @@ struct ContentView: View {
     /// record of the turn that is now running.
     private func endParkedTurn(_ sessionId: UUID?) {
         guard let sessionId, turns[sessionId]?.isQueued == true else { return }
-        turns.removeValue(forKey: sessionId)
-        lastKnownRunningSessionIds = Set(turns.keys)
+        endTurn(sessionId)
     }
 
     // Working Set & Dynamic SSD Expert Paging State. Memory settings persist via
@@ -2564,26 +2583,19 @@ struct ContentView: View {
             // A session kept alive only because it was generating becomes
             // prunable the moment generation stops, so recheck retention then.
             if !generating {
-                // The read model follows the flag out. Exactly one turn can be
-                // in flight TODAY, so "the flag fell" IS "nothing is running",
-                // and clearing the whole registry is both correct and the
-                // property that makes a stranded indicator impossible rather
-                // than merely unlikely: every exit path — a failure before the
-                // launch, a deleted conversation, a cancelled teardown — lands
-                // on this one line without having to know it exists.
+                // The net, not the mechanism: `endTurn` already ends each row
+                // as its record leaves. This catches the paths that produced
+                // no terminal call of their own, and it stays exact by asking
+                // the store which rows are still owed a mark rather than
+                // clearing the registry wholesale — a row published for a
+                // record that exists must survive, whichever pass looks at it.
                 //
-                // The store can name WHO left, which `endAll()` never could:
-                // every exit path already gave each ended turn its own
-                // `end(sessionId:)` at the moment it finished, and this
-                // reconciliation covers the state changes that produce no
-                // terminal path of their own. Clearing every row here would
-                // blank the clock of a turn still queued behind the one that
-                // just ended. Slice 4 MUST finish this narrowing: the flag is a
-                // yes/no answer, so with several turns live it still cannot say
-                // which one ended — this only makes the one-turn case exact.
-                for sessionId in lastKnownRunningSessionIds.subtracting(turns.keys) {
-                    activityRegistry.end(sessionId: sessionId)
-                }
+                // The diff this replaces could never fire: every mutator
+                // refreshed its "previously running" set AFTER mutating, so by
+                // the time this observer ran the set already agreed with the
+                // store. The safety net had silently gone. Deriving the
+                // difference here, at read time, cannot go stale.
+                reconcileSessionActivity()
                 applyChatRetention()
                 // A background/interrupted send may have switched the engine to
                 // another conversation's model; restore the selected one so the
@@ -5641,22 +5653,23 @@ struct ContentView: View {
             || (record != nil && stoppedSessionId.flatMap { turnIdentities[$0] } != nil)
         // One write instead of the old `isGeneratingText = false` plus the two
         // separate identities: nothing in it can survive the turn it names.
+        // It also ends the visible row's mark synchronously — the flag's
+        // observer clears the rest a SwiftUI update pass later, and a row that
+        // kept breathing through a Stop the operator just pressed would read
+        // as a control that did not work.
         endTurn(stoppedSessionId)
+        if stoppedSessionId == nil {
+            // Stop with no record to name: the rolling retry that stopped a
+            // turn it could not identify. Reconcile rather than clear, so a row
+            // the store still names is left alone.
+            reconcileSessionActivity()
+        }
         if let stoppedSessionId, turnIdentities[stoppedSessionId]?.mode != nil {
             // The turn is over, so a continuation that somehow arrives
             // afterwards must not inherit its mode. The next send resolves a
             // fresh one at step 0. The identity itself stays, because it
             // outlives the turn it was minted for on purpose.
             turnIdentities[stoppedSessionId]?.mode = nil
-        }
-        // Stop ends the visible row's mark synchronously. The flag's observer
-        // clears the whole registry a moment later, but that is after a SwiftUI
-        // update pass: a row that kept breathing through a Stop the operator
-        // just pressed would read as a control that did not work.
-        if let stoppedSessionId {
-            activityRegistry.end(sessionId: stoppedSessionId)
-        } else {
-            activityRegistry.endAll()
         }
         // Cancel the ENGINE turn this window launched, by the id the launch
         // returned. The old priority-blind `cancelActiveTurn()` stopped
@@ -5764,19 +5777,19 @@ struct ContentView: View {
         )
     }
 
-    /// Ends one session's row mark at a terminal path.
+    /// Ends every row that no live record accounts for.
     ///
-    /// The `isGeneratingText` observer already reconciles the registry when the
-    /// flag falls, but it fires on a CHANGE: a queued send in another
-    /// conversation can repoint the flag back to `true` before the next SwiftUI
-    /// update pass, so the observer never sees `false` and the finished row
-    /// would strand until the next turn ends (and `hasLocalTurn` would keep the
-    /// engine's pill green for a turn that is over). Ending here, where the
-    /// turn's own task knows it is over, closes that hole. Idempotent, and
-    /// scoped to one session so a queued turn elsewhere keeps its mark.
-    private func endSessionActivity(_ sessionId: UUID?) {
-        guard let sessionId else { return }
-        activityRegistry.end(sessionId: sessionId)
+    /// The sidebar's read model is a mirror of `turns`, so the honest question
+    /// is never "is anything generating" but "which rows does the store still
+    /// name". Asking it here — against the registry's own keys at the moment
+    /// of the call — is what makes the reconciliation total AND exact: a row
+    /// whose record exists is never cleared, and a row whose record is gone
+    /// never survives. Idempotent, and publishing nothing when the two already
+    /// agree.
+    private func reconcileSessionActivity() {
+        for sessionId in activityRegistry.runningSessionIds.subtracting(turns.keys) {
+            activityRegistry.end(sessionId: sessionId)
+        }
     }
 
     /// Clears a session's mark only while it is still `queued`.
@@ -6080,7 +6093,6 @@ struct ContentView: View {
                 }
                 let errText = "⚠️ Apple Foundation Model error: \(error.localizedDescription)"
                 self.endTurn(sessionId)
-                self.endSessionActivity(sessionId)
                 self.showStatus(errText, kind: .warning)
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == messageId }) {
@@ -6134,7 +6146,6 @@ struct ContentView: View {
             let finalTokPerSec = Double(approxTokens) / finalElapsed
 
             self.endTurn(sessionId)
-            self.endSessionActivity(sessionId)
             self.generatedStreamText = finalText
             self.responseText = finalText
             self.generationTotalTokens = approxTokens
@@ -6412,7 +6423,6 @@ struct ContentView: View {
             @MainActor func endTurnBecauseSessionVanished(_ generation: UInt64) {
                 guard self.ownsTurn(sessionId: sessionId, generationId: generation) else { return }
                 self.endTurn(sessionId)
-                self.endSessionActivity(sessionId)
                 self.showStatus("⚠️ This conversation was closed — the turn ended.", kind: .warning)
             }
             // One pre-flight pass and one overflow-recovery pass per run.
@@ -7169,7 +7179,6 @@ struct ContentView: View {
                         }
                     }
                     self.endTurn(sessionId)
-                    self.endSessionActivity(sessionId)
                     // Earlier steps (and any summarizer pass) were billed even
                     // though this one failed. The status line is the only place
                     // that total is reported on this path; the transcript row
@@ -7324,7 +7333,6 @@ struct ContentView: View {
                         }
                         if self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) {
                             self.endTurn(sessionId)
-                            self.endSessionActivity(sessionId)
                             self.showStatus("⏹ Tool execution stopped by user.")
                         }
                         return
@@ -7480,7 +7488,6 @@ struct ContentView: View {
                 }
 
                 self.endTurn(sessionId)
-                self.endSessionActivity(sessionId)
                 self.generatedStreamText = latestText
                 self.thinkingText = latestThinking
                 self.responseText = latestText
@@ -7848,13 +7855,44 @@ struct ContentView: View {
     /// engine not ready) is otherwise reported to the caller as accepted work.
     @discardableResult
     private func startAutoregressiveGeneration(customPrompt: String? = nil, promptTokens: [UInt32]? = nil, images: [TurnImage] = [], carriedImageSpans: [TurnImageSpan] = [], sessionId: UUID? = nil, messageId: UUID? = nil, agentStep: Int = 0, isInThinkingContinuation: Bool = false, forceSynthesis: Bool = false, preemptionRetry: Bool = false, slotCarry: TurnSlotClaim? = nil, relayedReports: [String] = []) -> Bool {
+        // The conversation this turn IS, resolved ONCE, before anything can
+        // terminate it or write a record for it.
+        //
+        // Every record write, ownership check and terminator below is keyed by
+        // THIS value. The optional parameter is not the same thing, and mixing
+        // the two was a latent trap: a caller that omitted `sessionId` while
+        // the window had a selection launched the turn under the resolved key
+        // but asked `ownsTurn(sessionId: nil, …)` — false forever — so the turn
+        // could never end itself and its record stranded with the send gate
+        // closed over it. A parameter whose absence means "whatever is
+        // selected" cannot be the identity of a turn, so it never names one
+        // after this point.
+        //
+        // Refusing a turn with NO resolvable conversation is the store's doing
+        // rather than a new rule: every fact about a turn (Stop, retention, the
+        // sidebar row, the retry a Stop cancels) is keyed by the conversation
+        // it writes into, so such a turn could neither be recorded, stopped,
+        // nor protected from eviction. The old single flag did launch it — with
+        // no owner — which is the one shape that could only end as an
+        // unstoppable turn holding the engine. Every caller resolves a session
+        // first (`handleSendMessage` refuses without one), so no reachable path
+        // loses a turn here.
+        //
+        // The `?? UUID()` fallback this replaces was worse than a missing key:
+        // the launch and the task registration each minted their OWN random id,
+        // so a turn with no conversation got two unreachable records and locked
+        // the send gate for good.
+        guard let turnSessionId = sessionId ?? selectedSessionId ?? sessions.first?.id else {
+            slotCarry?.release()
+            return false
+        }
+
         guard let summary = summary,
               let tokenizer = tokenizer else {
             let err = "❌ Metal or Tokenizer not ready for text generation. Please load model and tokenizer in Settings."
-            endTurn(sessionId)
-            endSessionActivity(sessionId)
-            if let sId = sessionId, let mId = messageId,
-               let sIdx = sessions.firstIndex(where: { $0.id == sId }),
+            endTurn(turnSessionId)
+            if let mId = messageId,
+               let sIdx = sessions.firstIndex(where: { $0.id == turnSessionId }),
                let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                 sessions[sIdx].messages[mIdx].content = err
                 sessions[sIdx].messages[mIdx].isThinking = false
@@ -7875,8 +7913,7 @@ struct ContentView: View {
         }
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let err = "⚠️ Please enter a prompt to generate text."
-            endTurn(sessionId)
-            endSessionActivity(sessionId)
+            endTurn(turnSessionId)
             showStatus(err, kind: .warning)
             // See the model-not-ready branch: a carried claim has no owner
             // beyond this call.
@@ -7888,24 +7925,10 @@ struct ContentView: View {
         // is asynchronous, and the delete path stops the turn it can see, but a
         // continuation already committed to the main actor gets here first. A
         // turn for a session that no longer exists has nowhere to write, holds
-        // the engine and cannot be stopped from any composer.
-        //
-        // A turn with NO resolvable conversation is refused for the same reason,
-        // and this is the store's doing rather than a new rule: every fact about
-        // a turn (Stop, retention, the sidebar row, the retry a Stop cancels) is
-        // keyed by the conversation it writes into, so a turn without one cannot
-        // be recorded, stopped, or protected from eviction. The old single flag
-        // did launch it — with no owner — which is the one shape that could only
-        // end as an unstoppable turn holding the engine. Every caller resolves a
-        // session first (`handleSendMessage` refuses without one), so no reachable
-        // path loses a turn here.
-        if let sessionId, !sessions.contains(where: { $0.id == sessionId }) {
-            endTurn(sessionId)
-            endSessionActivity(sessionId)
-            slotCarry?.release()
-            return false
-        }
-        guard sessionId ?? selectedSessionId ?? sessions.first?.id != nil else {
+        // the engine and cannot be stopped from any composer. Tested against the
+        // RESOLVED key, because that is the one the record would be filed under.
+        guard sessions.contains(where: { $0.id == turnSessionId }) else {
+            endTurn(turnSessionId)
             slotCarry?.release()
             return false
         }
@@ -7951,14 +7974,11 @@ struct ContentView: View {
         // concurrent `spawn_subagent` parented to the right transcript once
         // slice 4 lets two turns run.
         let agentTurnId: UUID
-        if isContinuation,
-           let existing = sessionId.flatMap({ turnIdentities[$0] }) {
+        if isContinuation, let existing = turnIdentities[turnSessionId] {
             agentTurnId = existing.agentTurnId
         } else {
             agentTurnId = UUID()
-            if let sessionId {
-                turnIdentities[sessionId] = TurnIdentity(agentTurnId: agentTurnId, mode: nil)
-            }
+            turnIdentities[turnSessionId] = TurnIdentity(agentTurnId: agentTurnId, mode: nil)
         }
         if !preemptionRetry, isFreshOperatorSend, CompletionEngine.shared.hasActiveBackgroundTurn {
             showStatus("⏸ Stopping a background subagent so this turn can run…")
@@ -7970,19 +7990,17 @@ struct ContentView: View {
             // parked record the slot wait further down makes; Stop then cancels
             // exactly this task (`cancelDeferredRelaunches`), and a relaunch
             // that is refused drops the record itself.
-            parkQueuedTurn(sessionId: sessionId)
+            parkQueuedTurn(sessionId: turnSessionId)
             // Tracked so Stop can cancel it: the operator pressed Stop while
             // the send sat queued behind the preemption, and without this the
             // task relaunched the stopped turn as soon as the engine drained.
             let relaunchKey = UUID()
-            if let sessionId {
-                deferredRelaunchSessions[relaunchKey] = sessionId
-                // A send waiting for the engine is visible in the pane as
-                // WAITING, not as working: `defer` clears it either way when
-                // this task exits, and the launch itself republishes
-                // `.preparing` the moment it really starts.
-                publishSessionActivity(.queued, sessionId: sessionId)
-            }
+            deferredRelaunchSessions[relaunchKey] = turnSessionId
+            // A send waiting for the engine is visible in the pane as
+            // WAITING, not as working: `defer` clears it either way when this
+            // task exits, and the launch itself republishes `.preparing` the
+            // moment it really starts.
+            publishSessionActivity(.queued, sessionId: turnSessionId)
             let relaunchTask = Task { @MainActor in
                 // The queued record carries this task so Stop can reach the
                 // wait itself: a `Task` body is not entered until it runs, so
@@ -8004,14 +8022,14 @@ struct ContentView: View {
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     // Drops the parked record, unless this send was relaunched
                     // out of it and a real turn now stands there.
-                    self.endParkedTurn(sessionId)
+                    self.endParkedTurn(turnSessionId)
                     // An abandoned relaunch (a Stop, a lost claim, a deleted
                     // conversation) leaves nothing running, so its queued mark
                     // must not outlive it. A launch that DID start republished
                     // this session as `.preparing`, so only the still-queued
                     // entry is cleared here.
                     if !launched {
-                        self.endSessionActivityIfQueued(sessionId)
+                        self.endSessionActivityIfQueued(turnSessionId)
                     }
                     // Every early exit below (a Stop, a lost claim, a deleted
                     // conversation) leaves the placeholder this send appended
@@ -8019,7 +8037,7 @@ struct ContentView: View {
                     // because the turn that would have cleared `isThinking`
                     // never ran. A launch that DID start owns the message.
                     if !launched {
-                        self.clearThinkingPlaceholder(sessionId: sessionId, messageId: messageId)
+                        self.clearThinkingPlaceholder(sessionId: turnSessionId, messageId: messageId)
                     }
                 }
                 // A Stop can land between the task being created and this
@@ -8061,7 +8079,7 @@ struct ContentView: View {
                     return
                 }
                 guard !Task.isCancelled else { return }
-                if let sessionId, !self.sessions.contains(where: { $0.id == sessionId }) {
+                if !self.sessions.contains(where: { $0.id == turnSessionId }) {
                     return
                 }
                 // The runs just cancelled release their claims as they unwind;
@@ -8077,7 +8095,7 @@ struct ContentView: View {
                     promptTokens: promptTokens,
                     images: images,
                     carriedImageSpans: carriedImageSpans,
-                    sessionId: sessionId,
+                    sessionId: turnSessionId,
                     messageId: messageId,
                     agentStep: agentStep,
                     isInThinkingContinuation: isInThinkingContinuation,
@@ -8098,7 +8116,7 @@ struct ContentView: View {
         // Derive model/thinking from the session this generation belongs to, not
         // the current selection, so an async send that resumed after a selection
         // change still formats with the conversation's own model.
-        let generationSession = sessionId.flatMap { id in sessions.first(where: { $0.id == id }) }
+        let generationSession = sessions.first(where: { $0.id == turnSessionId })
         // The turn's agent surface, resolved ONCE and carried by value for the
         // rest of the turn. `AgentHarness.activeMode` is process-global, so
         // reading it at each tool call meant a mode flip while the turn ran
@@ -8110,11 +8128,9 @@ struct ContentView: View {
         // (retention, a manual delete) while the turn is still running, and
         // re-deriving from a missing session would silently resume the coder.
         let resolvedMode: AgentMode = generationSession?.agentMode ?? .code
-        let carriedMode = sessionId.flatMap { turnIdentities[$0]?.mode }
+        let carriedMode = turnIdentities[turnSessionId]?.mode
         let turnMode: AgentMode = isContinuation ? (carriedMode ?? resolvedMode) : resolvedMode
-        if let sessionId {
-            turnIdentities[sessionId]?.mode = turnMode
-        }
+        turnIdentities[turnSessionId]?.mode = turnMode
         // The identity minted above (before the queued-send branches, so that a
         // Stop on a queued send cannot read the previous turn's) becomes the
         // harness's current turn now that this send has actually reached the
@@ -8180,17 +8196,15 @@ struct ContentView: View {
             // above scopes its subagent cancellation to a turn that has spawned
             // nothing yet. A refused relaunch below drops the parked record
             // itself, and Stop clears it on the way in.
-            parkQueuedTurn(sessionId: sessionId)
+            parkQueuedTurn(sessionId: turnSessionId)
             // Tracked so Stop can cancel it — see the preemption branch above.
             let relaunchKey = UUID()
-            if let sessionId {
-                deferredRelaunchSessions[relaunchKey] = sessionId
-                // A send waiting for the engine is visible in the pane as
-                // WAITING, not as working: `defer` clears it either way when
-                // this task exits, and the launch itself republishes
-                // `.preparing` the moment it really starts.
-                publishSessionActivity(.queued, sessionId: sessionId)
-            }
+            deferredRelaunchSessions[relaunchKey] = turnSessionId
+            // A send waiting for the engine is visible in the pane as
+            // WAITING, not as working: `defer` clears it either way when this
+            // task exits, and the launch itself republishes `.preparing` the
+            // moment it really starts.
+            publishSessionActivity(.queued, sessionId: turnSessionId)
             let relaunchTask = Task { @MainActor in
                 // Whether the launch below actually started. Only an abandoned
                 // relaunch has a stranded placeholder to clear: a launch that
@@ -8203,20 +8217,20 @@ struct ContentView: View {
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     // Drops the parked record, unless this send was relaunched
                     // out of it and a real turn now stands there.
-                    self.endParkedTurn(sessionId)
+                    self.endParkedTurn(turnSessionId)
                     // An abandoned relaunch (a Stop, a lost claim, a deleted
                     // conversation) leaves nothing running, so its queued mark
                     // must not outlive it. A launch that DID start republished
                     // this session as `.preparing`, so only the still-queued
                     // entry is cleared here.
                     if !launched {
-                        self.endSessionActivityIfQueued(sessionId)
+                        self.endSessionActivityIfQueued(turnSessionId)
                     }
                     // See the preemption branch: an early exit here strands an
                     // empty spinning bubble, because no turn ever runs to clear
                     // its `isThinking`.
                     if !launched {
-                        self.clearThinkingPlaceholder(sessionId: sessionId, messageId: messageId)
+                        self.clearThinkingPlaceholder(sessionId: turnSessionId, messageId: messageId)
                     }
                 }
                 var held: TurnSlotClaim?
@@ -8242,7 +8256,7 @@ struct ContentView: View {
                     held?.release()
                     return
                 }
-                if let sessionId, !self.sessions.contains(where: { $0.id == sessionId }) {
+                if !self.sessions.contains(where: { $0.id == turnSessionId }) {
                     held?.release()
                     return
                 }
@@ -8252,7 +8266,7 @@ struct ContentView: View {
                         promptTokens: promptTokens,
                         images: images,
                         carriedImageSpans: carriedImageSpans,
-                        sessionId: sessionId,
+                        sessionId: turnSessionId,
                         messageId: messageId,
                         agentStep: agentStep,
                         isInThinkingContinuation: isInThinkingContinuation,
@@ -8299,7 +8313,7 @@ struct ContentView: View {
                         return
                     }
                     guard !Task.isCancelled else { return }
-                    if let sessionId, !self.sessions.contains(where: { $0.id == sessionId }) {
+                    if !self.sessions.contains(where: { $0.id == turnSessionId }) {
                         return
                     }
                     // Reclaimed here, not inside the retry, so the retry
@@ -8314,7 +8328,7 @@ struct ContentView: View {
                         promptTokens: promptTokens,
                         images: images,
                         carriedImageSpans: carriedImageSpans,
-                        sessionId: sessionId,
+                        sessionId: turnSessionId,
                         messageId: messageId,
                         agentStep: agentStep,
                         isInThinkingContinuation: isInThinkingContinuation,
@@ -8330,7 +8344,7 @@ struct ContentView: View {
         }
 
         let generationDate: Date
-        if let sId = sessionId, let sess = sessions.first(where: { $0.id == sId }) {
+        if let sess = sessions.first(where: { $0.id == turnSessionId }) {
             generationDate = sess.createdAt
         } else {
             generationDate = Date()
@@ -8382,16 +8396,14 @@ struct ContentView: View {
             }
         } catch {
             let err = "❌ Tokenizer failed to encode prompt: \(error.localizedDescription)"
-            endTurn(sessionId)
-            endSessionActivity(sessionId)
+            endTurn(turnSessionId)
             showStatus(err, kind: .warning)
             return false
         }
 
         guard !promptTokenIds.isEmpty else {
             let err = "⚠️ Prompt tokenization produced 0 tokens."
-            endTurn(sessionId)
-            endSessionActivity(sessionId)
+            endTurn(turnSessionId)
             showStatus(err, kind: .warning)
             return false
         }
@@ -8399,13 +8411,13 @@ struct ContentView: View {
         // One flag drives both the engine's mid-stream tool-freeze/parse ranges
         // and the UI's agent-orchestration phase (historical semantics: the
         // session's toggle, defaulting to the global setting).
-        let agentToolsEnabled = ((sessionId != nil) ? (sessions.first(where: { $0.id == sessionId })?.isAgentToolsEnabled ?? defaultAgentToolsEnabled) : defaultAgentToolsEnabled)
+        let agentToolsEnabled = sessions.first(where: { $0.id == turnSessionId })?.isAgentToolsEnabled ?? defaultAgentToolsEnabled
         let runAgentTools = agentToolsEnabled && !forceSynthesis
 
         let request = CompletionTurnRequest(
             promptTokenIds: promptTokenIds,
             formattedPrompt: formattedPrompt,
-            sessionId: sessionId,
+            sessionId: turnSessionId,
             sampling: TurnSampling(
                 temperature: temperature,
                 topP: topP,
@@ -8440,10 +8452,9 @@ struct ContentView: View {
             launch = try CompletionEngine.shared.launchTurn(request, claim: turnSlotClaim)
         } catch {
             let err = (error as? CompletionLaunchError)?.errorDescription ?? "❌ Failed to launch generation: \(error.localizedDescription)"
-            endTurn(sessionId)
-            endSessionActivity(sessionId)
-            if let sId = sessionId, let mId = messageId,
-               let sIdx = sessions.firstIndex(where: { $0.id == sId }),
+            endTurn(turnSessionId)
+            if let mId = messageId,
+               let sIdx = sessions.firstIndex(where: { $0.id == turnSessionId }),
                let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                 sessions[sIdx].messages[mIdx].content = err
                 sessions[sIdx].messages[mIdx].isThinking = false
@@ -8455,7 +8466,7 @@ struct ContentView: View {
         // The turn that carries a relayed subagent report has actually started.
         // Marking earlier (before the launch, or before a deferred retry that
         // could still be refused) is what used to lose reports permanently.
-        markSubagentSummariesRelayed(relayedReports, sessionId: sessionId)
+        markSubagentSummariesRelayed(relayedReports, sessionId: turnSessionId)
 
         // In-app turn log: one request-log row per chat/agent turn (source
         // chatUI; bodies follow the Store Request Content toggle, the rendered
@@ -8474,7 +8485,7 @@ struct ContentView: View {
         // writes a phantom base.
         var cumulativeStepBase: Int = 0
         var cumulativeStepTracked = false
-        if let sId = sessionId, sessions.firstIndex(where: { $0.id == sId }) != nil {
+        if sessions.firstIndex(where: { $0.id == turnSessionId }) != nil {
             cumulativeStepBase = ChatSession.contextTokenBase(
                 promptTokenCount: promptTokenIds.count
             )
@@ -8493,12 +8504,10 @@ struct ContentView: View {
         //
         // A continuation re-asserts the record its own step already has; a
         // fresh launch replaces whatever was standing, which can only be this
-        // send's own parked record.
-        let turnSessionId = sessionId ?? selectedSessionId ?? sessions.first?.id
-        let myGenerationId = beginTurn(sessionId: turnSessionId ?? UUID(), isContinuation: isContinuation)
-        if let turnSessionId {
-            turns[turnSessionId]?.engineTurnId = launch.handle.generationId
-        }
+        // send's own parked record. Keyed by the `sessionId` resolved at the
+        // top of this call — the same value every ownership check below uses.
+        let myGenerationId = beginTurn(sessionId: turnSessionId, isContinuation: isContinuation)
+        turns[turnSessionId]?.engineTurnId = launch.handle.generationId
         // The row goes live here, not at the first token: rendering and
         // tokenizing a long history is seconds a user waits through, and a
         // pane that stayed dark for it would read as a send that did not
@@ -8517,8 +8526,8 @@ struct ContentView: View {
 
         var priorThinking: String? = nil
         var priorContent: String? = nil
-        if let sId = sessionId, let mId = messageId {
-            if let sIdx = sessions.firstIndex(where: { $0.id == sId }),
+        if let mId = messageId {
+            if let sIdx = sessions.firstIndex(where: { $0.id == turnSessionId }),
                let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                 priorThinking = sessions[sIdx].messages[mIdx].thinkingContent
                 priorContent = sessions[sIdx].messages[mIdx].content
@@ -8552,8 +8561,8 @@ struct ContentView: View {
                         // identity every tick, so the pill re-faded and VoiceOver
                         // read the same sentence out ten times a second.
                         if let rssValue = rssGB { self.currentRssGB = rssValue }
-                        if let sId = sessionId, let mId = messageId,
-                           let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                        if let mId = messageId,
+                           let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                            let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                             self.sessions[sIdx].messages[mIdx].prefillStatus = status
                         }
@@ -8571,9 +8580,7 @@ struct ContentView: View {
                         // itself was deleted into a RE-CREATED conversation
                         // still marks the one it resolved at step 0, never
                         // whatever is selected while it streams.
-                        if let turnSessionId {
-                            self.activityRegistry.setPhase(.streaming, for: turnSessionId)
-                        }
+                        self.activityRegistry.setPhase(.streaming, for: turnSessionId)
                         self.generatedStreamText = frame.rawText
                         self.thinkingText = frame.thinkingText
                         self.responseText = frame.responseText
@@ -8592,8 +8599,8 @@ struct ContentView: View {
                         self.prefetchEfficiency = frame.prefetchEfficiencyPercent
                         self.lastPagingLatencyMs = frame.pagingLatencyMs
 
-                        if let sId = sessionId, let mId = messageId {
-                            if let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                        if let mId = messageId {
+                            if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                                 let combinedThinking: String?
                                 if let prior = priorThinking, !prior.isEmpty {
@@ -8656,9 +8663,9 @@ struct ContentView: View {
                         // Cancellation: exact odometer tail only — the Stop /
                         // interrupt path already owns the flags and status line,
                         // and a replacement generation may be starting.
-                        if cumulativeStepTracked, let sId = sessionId {
+                        if cumulativeStepTracked {
                             await MainActor.run {
-                                if let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
+                                if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
                                     self.sessions[sIdx].cumulativeTokenCount = cumulativeStepBase + failure.tokensGenerated
                                 }
                             }
@@ -8670,12 +8677,11 @@ struct ContentView: View {
                         return
                     case .prefillFailed:
                         await MainActor.run {
-                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
-                            self.endTurn(sessionId)
-                            self.endSessionActivity(sessionId)
+                            guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(turnSessionId)
                             self.showStatus(failure.message)
-                            if let sId = sessionId, let mId = messageId,
-                               let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                            if let mId = messageId,
+                               let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                                 self.sessions[sIdx].messages[mIdx].prefillStatus = nil
                                 self.sessions[sIdx].messages[mIdx].isThinking = false
@@ -8683,33 +8689,31 @@ struct ContentView: View {
                         }
                     case .forwardPassFailed:
                         await MainActor.run {
-                            self.endTurn(sessionId)
-                            self.endSessionActivity(sessionId)
+                            self.endTurn(turnSessionId)
                             self.showStatus(failure.message)
-                            if let sId = sessionId, let mId = messageId,
-                               let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                            if let mId = messageId,
+                               let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                                 self.sessions[sIdx].messages[mIdx].isThinking = false
                             }
-                            if cumulativeStepTracked, let sId = sessionId,
-                               let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
+                            if cumulativeStepTracked,
+                               let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
                                 self.sessions[sIdx].cumulativeTokenCount = cumulativeStepBase + failure.tokensGenerated
                             }
                         }
                     case .backfillFailed:
                         await MainActor.run {
-                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
-                            self.endTurn(sessionId)
-                            self.endSessionActivity(sessionId)
+                            guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(turnSessionId)
                             self.showStatus(failure.message)
-                            if let sId = sessionId, let mId = messageId,
-                               let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                            if let mId = messageId,
+                               let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                                 self.sessions[sIdx].messages[mIdx].prefillStatus = nil
                                 self.sessions[sIdx].messages[mIdx].isThinking = false
                             }
-                            if cumulativeStepTracked, let sId = sessionId,
-                               let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
+                            if cumulativeStepTracked,
+                               let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
                                 self.sessions[sIdx].cumulativeTokenCount = cumulativeStepBase + failure.tokensGenerated
                             }
                         }
@@ -8822,10 +8826,9 @@ struct ContentView: View {
                 // Superseded by a newer generation: it owns the UI flags, the task
                 // handle and the prefix cache now, so this task must not touch any
                 // of them (nor schedule another turn).
-                guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                 if !willContinueAgent {
-                    self.endTurn(sessionId)
-                    self.endSessionActivity(sessionId)
+                    self.endTurn(turnSessionId)
                 }
                 self.generatedStreamText = finalDecoded
                 self.thinkingText = finalThink
@@ -8848,8 +8851,8 @@ struct ContentView: View {
                 self.prefetchEfficiency = finalPrefetchEff
                 self.lastPagingLatencyMs = finalPageLat
 
-                if let sId = sessionId, let mId = messageId {
-                    if let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                if let mId = messageId {
+                    if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                        let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                         let combinedFinalThinking: String?
                         if let prior = priorThinking, !prior.isEmpty {
@@ -8915,7 +8918,7 @@ struct ContentView: View {
                         encode: { try tokenizer.encode(text: $0) }
                     )
                     let synthesisMsgId = UUID()
-                    if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
+                    if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
                         if let mId = messageId, let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                             self.sessions[sIdx].messages[mIdx].isThinking = false
                             self.sessions[sIdx].messages[mIdx].prefillStatus = nil
@@ -8935,13 +8938,13 @@ struct ContentView: View {
                         promptTokens: synthesisToolsChanged ? nil : splicedTokens,
                         images: images,
                         carriedImageSpans: promptImageSpans,
-                        sessionId: sessionId,
+                        sessionId: turnSessionId,
                         messageId: synthesisMsgId,
                         agentStep: agentStep + 1,
                         forceSynthesis: true
                     )
                 } else if !willContinueAgent {
-                    self.dequeueAndRunNextPromptIfNeeded(sessionId: sessionId)
+                    self.dequeueAndRunNextPromptIfNeeded(sessionId: turnSessionId)
                 }
             }
 
@@ -8958,9 +8961,8 @@ struct ContentView: View {
                     // The emptiness checks above are another suspension away
                     // from this launch: a Stop landing in between would
                     // otherwise regenerate a stopped turn.
-                    guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
-                    if let sId = sessionId,
-                       let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                    guard !Task.isCancelled, self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                    if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                        let mId = messageId,
                        let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                         self.sessions[sIdx].messages[mIdx].thinkingContent = nil
@@ -8973,7 +8975,7 @@ struct ContentView: View {
                         promptTokens: promptTokenIds,
                         images: images,
                         carriedImageSpans: promptImageSpans,
-                        sessionId: sessionId,
+                        sessionId: turnSessionId,
                         messageId: messageId,
                         agentStep: agentStep,
                         isInThinkingContinuation: true
@@ -9017,8 +9019,8 @@ struct ContentView: View {
                 let orderedRecords = recordsByCallIndex.compactMap { $0 }
                 if !orderedRecords.isEmpty {
                     await MainActor.run {
-                        if let sId = sessionId, let mId = messageId,
-                           let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                        if let mId = messageId,
+                           let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                            let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                             var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls ?? []
                             currentCalls.append(contentsOf: orderedRecords)
@@ -9042,12 +9044,11 @@ struct ContentView: View {
                     // already resolved.
                     func markCallsCancelled(from index: Int) async {
                         await MainActor.run {
-                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
-                            self.endTurn(sessionId)
-                            self.endSessionActivity(sessionId)
+                            guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(turnSessionId)
                             self.showStatus("⏹ Tool execution stopped by user.")
-                            if let sId = sessionId, let mId = messageId,
-                               let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                            if let mId = messageId,
+                               let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
                                var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls {
                                 for i in index..<currentCalls.count {
@@ -9088,8 +9089,8 @@ struct ContentView: View {
                             AgentHarness.shared.recordToolCallValidity(false)
                             AgentHarness.shared.recordToolCallOutcome(toolName: call.name, outcome: .failed)
                             await MainActor.run {
-                                if let sId = sessionId, let mId = messageId,
-                                   let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                                if let mId = messageId,
+                                   let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
                                    var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls,
                                    let callIdx = currentCalls.firstIndex(where: { $0.id == recordId }) {
@@ -9106,8 +9107,8 @@ struct ContentView: View {
                             if !emptyArgJSON.isEmpty {
                                 // Keep record output identical to what the model sees in the
                                 // live observation turn so history reconstruction agrees.
-                                if let sId = sessionId, let mId = messageId,
-                                   let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                                if let mId = messageId,
+                                   let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
                                    var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls,
                                    let callIdx = currentCalls.firstIndex(where: { $0.id == recordId }) {
@@ -9154,8 +9155,8 @@ struct ContentView: View {
                         )
                         if isDestructive && !turboBypasses {
                             await MainActor.run {
-                                if let sId = sessionId, let mId = messageId,
-                                   let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                                if let mId = messageId,
+                                   let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
                                    var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls,
                                    let callIdx = currentCalls.firstIndex(where: { $0.id == recordId }) {
@@ -9168,18 +9169,16 @@ struct ContentView: View {
 
                             // Same scope the card was rendered under: the Stop
                             // that owns this turn declines it, and no other.
-                            let approvalScope = sessionId.map(ActionApprovalScope.session)
-                            if let approvalScope {
-                                ActionApprovalManager.shared.register(id: recordId, scope: approvalScope)
-                            }
+                            let approvalScope = ActionApprovalScope.session(turnSessionId)
+                            ActionApprovalManager.shared.register(id: recordId, scope: approvalScope)
                             let approved = await ActionApprovalManager.shared.waitForApproval(
                                 id: recordId,
                                 scope: approvalScope
                             )
                             if !approved {
                                 await MainActor.run {
-                                    if let sId = sessionId, let mId = messageId,
-                                       let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                                    if let mId = messageId,
+                                       let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                        let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
                                        var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls,
                                        let callIdx = currentCalls.firstIndex(where: { $0.id == recordId }) {
@@ -9191,8 +9190,8 @@ struct ContentView: View {
                                 let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                                 responseSlots[actionableCallIndices[idx]] = rejectJSON
                                 AgentHarness.shared.recordToolCallOutcome(toolName: call.name, outcome: .failed)
-                                if let sId = sessionId, let mId = messageId,
-                                   let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                                if let mId = messageId,
+                                   let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
                                    var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls,
                                    let callIdx = currentCalls.firstIndex(where: { $0.id == recordId }) {
@@ -9211,14 +9210,14 @@ struct ContentView: View {
                             return
                         }
 
-                        let execResult = await self.withToolActivity(sessionId: sessionId) {
+                        let execResult = await self.withToolActivity(sessionId: turnSessionId) {
                             await AgentHarness.shared.executeTool(
                                 call: call,
                                 workingDirectory: baseWdURL,
                                 maxOutputLength: self.maxToolOutputLength,
                                 mode: turnMode,
                                 turnId: agentTurnId,
-                                sessionId: sessionId,
+                                sessionId: turnSessionId,
                                 approvedSubQEndpoint: subQEndpoint,
                                 approvedApplyDestination: applyDestination,
                                 // See the local path: a Turbo bypass is not a review.
@@ -9254,8 +9253,8 @@ struct ContentView: View {
 
                         // Update ToolCallRecord in ChatMessage
                         await MainActor.run {
-                            if let sId = sessionId, let mId = messageId,
-                               let sIdx = self.sessions.firstIndex(where: { $0.id == sId }),
+                            if let mId = messageId,
+                               let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
                                var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls,
                                let callIdx = currentCalls.firstIndex(where: { $0.id == recordId }) {
@@ -9270,9 +9269,8 @@ struct ContentView: View {
 
                     if Task.isCancelled {
                         await MainActor.run {
-                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
-                            self.endTurn(sessionId)
-                            self.endSessionActivity(sessionId)
+                            guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(turnSessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
                         return
@@ -9374,7 +9372,7 @@ struct ContentView: View {
                         // Marked only when the continuation this response turn
                         // feeds actually launches; a launch refused between
                         // here and there must leave them pending.
-                        let relayResponses = await self.gatherCompletedSubagentRelayResponses(forSession: sessionId)
+                        let relayResponses = await self.gatherCompletedSubagentRelayResponses(forSession: turnSessionId)
                         let allResponses = toolResponses + relayResponses
 
                         let isGemma4Continuation = (modelConfig?.isGemma4Model == true)
@@ -9407,9 +9405,9 @@ struct ContentView: View {
                             encode: { try tokenizer.encode(text: $0) }
                         )
                         await MainActor.run {
-                            guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                            guard !Task.isCancelled, self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             let nextAssistantMsgId = UUID()
-                            if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
+                            if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
                                 if let mId = messageId, let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                                     self.sessions[sIdx].messages[mIdx].isThinking = false
                                     self.sessions[sIdx].messages[mIdx].prefillStatus = nil
@@ -9428,7 +9426,7 @@ struct ContentView: View {
                                 promptTokens: toolsSectionChanged ? nil : splicedTokens,
                                 images: images,
                                 carriedImageSpans: promptImageSpans,
-                                sessionId: sessionId,
+                                sessionId: turnSessionId,
                                 messageId: nextAssistantMsgId,
                                 agentStep: agentStep + 1,
                                 relayedReports: relayResponses
@@ -9493,9 +9491,9 @@ struct ContentView: View {
                                 encode: { try tokenizer.encode(text: $0) }
                             )
                             await MainActor.run {
-                                guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                                guard !Task.isCancelled, self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                                 let synthesisMsgId = UUID()
-                                if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
+                                if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
                                     if let mId = messageId, let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                                         self.sessions[sIdx].messages[mIdx].isThinking = false
                                         self.sessions[sIdx].messages[mIdx].prefillStatus = nil
@@ -9515,7 +9513,7 @@ struct ContentView: View {
                                     promptTokens: synthesisToolsChanged ? nil : splicedTokens,
                                     images: images,
                                     carriedImageSpans: promptImageSpans,
-                                    sessionId: sessionId,
+                                    sessionId: turnSessionId,
                                     messageId: synthesisMsgId,
                                     agentStep: agentStep + 1,
                                     forceSynthesis: true
@@ -9531,19 +9529,19 @@ struct ContentView: View {
                         // reports and run ONE tools-disabled turn so the coordinator presents
                         // them to the user instead of dropping them.
                         if !ranCompleteTool {
-                            await self.awaitSessionSubagents(sessionId: sessionId, timeout: 120)
+                            await self.awaitSessionSubagents(sessionId: turnSessionId, timeout: 120)
                             // The wait above can last two minutes. A Stop (or a
                             // replacement send that took the generation) during
                             // it must win: relaunching here generated into a
                             // conversation the operator had stopped.
                             guard !Task.isCancelled else { return }
                             let stillOwnsGeneration = await MainActor.run {
-                                self.ownsTurn(sessionId: sessionId, generationId: myGenerationId)
+                                self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId)
                             }
                             guard stillOwnsGeneration else { return }
                             // Same rule as the mid-run relay: delivered only
                             // once the relay turn launches.
-                            let pendingRelay = await self.gatherCompletedSubagentRelayResponses(forSession: sessionId)
+                            let pendingRelay = await self.gatherCompletedSubagentRelayResponses(forSession: turnSessionId)
                             if !pendingRelay.isEmpty {
                                 let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                                 let assistantTurnText = self.closedAssistantTurnText(finalDecoded, endTag: endTag)
@@ -9573,9 +9571,9 @@ struct ContentView: View {
                                     // that lands during it cannot append an
                                     // empty relay turn to a stopped generation.
                                     guard !Task.isCancelled,
-                                          self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                                          self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                                     let relayMsgId = UUID()
-                                    if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
+                                    if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
                                         let relayMsg = ChatMessage(
                                             id: relayMsgId,
                                             role: .assistant,
@@ -9591,7 +9589,7 @@ struct ContentView: View {
                                         promptTokens: splicedTokens,
                                         images: images,
                                         carriedImageSpans: promptImageSpans,
-                                        sessionId: sessionId,
+                                        sessionId: turnSessionId,
                                         messageId: relayMsgId,
                                         agentStep: agentStep + 1,
                                         forceSynthesis: true,
@@ -9603,8 +9601,7 @@ struct ContentView: View {
                         }
 
                         await MainActor.run {
-                            self.endTurn(sessionId)
-                            self.endSessionActivity(sessionId)
+                            self.endTurn(turnSessionId)
                             if let notice = AgentStepBudget.runEndNotice(
                                 anyCompleted: anyCompleted,
                                 loopGuardTripped: toolFailureLoop,
@@ -9612,7 +9609,7 @@ struct ContentView: View {
                             ) {
                                 self.showStatus(notice)
                             }
-                            self.dequeueAndRunNextPromptIfNeeded(sessionId: sessionId)
+                            self.dequeueAndRunNextPromptIfNeeded(sessionId: turnSessionId)
                         }
                         return
                     }
@@ -9630,9 +9627,8 @@ struct ContentView: View {
                     // are parsed, so they never reach this branch.
                     if Task.isCancelled {
                         await MainActor.run {
-                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
-                            self.endTurn(sessionId)
-                            self.endSessionActivity(sessionId)
+                            guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(turnSessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
                         return
@@ -9666,9 +9662,9 @@ struct ContentView: View {
                         encode: { try tokenizer.encode(text: $0) }
                     )
                     await MainActor.run {
-                        guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                        guard !Task.isCancelled, self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                         let nextAssistantMsgId = UUID()
-                        if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
+                        if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
                             if let mId = messageId, let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                                 self.sessions[sIdx].messages[mIdx].isThinking = false
                                 self.sessions[sIdx].messages[mIdx].prefillStatus = nil
@@ -9688,7 +9684,7 @@ struct ContentView: View {
                             promptTokens: splicedTokens,
                             images: images,
                             carriedImageSpans: promptImageSpans,
-                            sessionId: sessionId,
+                            sessionId: turnSessionId,
                             messageId: nextAssistantMsgId,
                             agentStep: agentStep + 1
                         )
@@ -9699,9 +9695,8 @@ struct ContentView: View {
                     && AgentHarness.shared.detectUncalledActionIntent(content: finalResp, thinking: finalThink) {
                     if Task.isCancelled {
                         await MainActor.run {
-                            guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
-                            self.endTurn(sessionId)
-                            self.endSessionActivity(sessionId)
+                            guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                            self.endTurn(turnSessionId)
                             self.showStatus("⏹ Generation stopped by user.")
                         }
                         return
@@ -9735,9 +9730,9 @@ struct ContentView: View {
                         encode: { try tokenizer.encode(text: $0) }
                     )
                     await MainActor.run {
-                        guard !Task.isCancelled, self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                        guard !Task.isCancelled, self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                         let nextAssistantMsgId = UUID()
-                        if let sId = sessionId, let sIdx = self.sessions.firstIndex(where: { $0.id == sId }) {
+                        if let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }) {
                             if let mId = messageId, let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
                                 self.sessions[sIdx].messages[mIdx].isThinking = false
                                 self.sessions[sIdx].messages[mIdx].prefillStatus = nil
@@ -9756,7 +9751,7 @@ struct ContentView: View {
                             promptTokens: splicedTokens,
                             images: images,
                             carriedImageSpans: promptImageSpans,
-                            sessionId: sessionId,
+                            sessionId: turnSessionId,
                             messageId: nextAssistantMsgId,
                             agentStep: agentStep + 1
                         )
@@ -9771,7 +9766,7 @@ struct ContentView: View {
         // first MainActor hop can read it. Without it the turn would be
         // unownable for one hop — long enough for a Stop to miss it, and for the
         // teardown paths to await nothing.
-        turns[turnSessionId ?? UUID()]?.task = generationTask
+        turns[turnSessionId]?.task = generationTask
         return true
     }
 
