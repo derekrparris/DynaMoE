@@ -141,6 +141,15 @@ struct DynaMoEApp: App {
             SkillsRegistry.shared.bootstrap()
         }
 
+        // Background subagents are opt-in, so an absent switch reads as off.
+        // Before this build the feature was always on, and an install that used
+        // it must not lose that silently: seed the switch once from evidence of
+        // prior use. An explicitly stored value is never touched, and a fresh
+        // install has neither signal, so it stays off.
+        if !isTesting {
+            SubagentFeatureSettings.migrateIfNeeded()
+        }
+
         // A finish banner is only useful if its click lands somewhere. The
         // delegate opens the inspector on the run the notice names.
         if !isTesting {

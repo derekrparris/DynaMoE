@@ -76,7 +76,7 @@ On macOS 26 or later with Apple Intelligence enabled, Apple's built-in **on-devi
 * **4-Stream Gated Residuals & N-Gram PLE Support**: 4 parallel structural residual streams with a rank-320 bottleneck read/write gate, unit-offset RMSNorms, and zero-copy N-gram Predictive Local Embedding (PLE) row gathering.
 * **JetSpec Speculative Tree Acceleration**: Parallel candidate tree drafting with tree-causal attention masking, expert-aware MoE pruning, and speculative KV cache compaction/rollback.
 * **Dynamic Architecture Auto-Detection**: Inspects `config.json`, SafeTensors headers, and tensor topologies to automatically configure layer count, hidden dimensions, attention heads, KV heads, RoPE theta, RMSNorm eps, unit offsets, and MLP projection types.
-* **Autonomous Developer Agent & Multi-Agent Swarm**: In-app local RAG vector search, subagent task delegation, native Git safety rails, cross-language AST symbol intelligence, and a compiler self-healing feedback loop.
+* **Autonomous Developer Agent & Multi-Agent Swarm**: In-app local RAG vector search, opt-in subagent task delegation, native Git safety rails, cross-language AST symbol intelligence, and a compiler self-healing feedback loop.
 
 ---
 
@@ -188,7 +188,7 @@ flowchart TD
         MetalVec & BM25 --> RRF[Reciprocal Rank Fusion k=60]
     end
 
-    subgraph SubagentHarness["Subagent & Multi-Agent Delegation"]
+    subgraph SubagentHarness["Subagent & Multi-Agent Delegation (opt-in)"]
         Coordinator -->|spawn_subagent| SubagentMgr[SubagentManager: Background Tasks]
         SubagentMgr --> Researcher[Codebase Researcher]
         SubagentMgr --> TestRunner[Test Runner]
@@ -216,7 +216,8 @@ flowchart TD
 * **Hybrid Search with Reciprocal Rank Fusion (RRF)**: Combines dense vector similarity with an Okapi BM25 inverted keyword index ($k=60$) to locate both semantic concepts and exact symbol names.
 * **Non-Blocking Background Indexing & Watcher**: Uses `DispatchSourceFileSystemObject` for debounced on-save incremental re-indexing, with strict system root guards refusing to scan macOS root paths (`/`, `/System`, `/Library`, `/usr`).
 
-### 2. Subagent & Multi-Agent Delegation Harness (`spawn_subagent`)
+### 2. Subagent & Multi-Agent Delegation Harness (`spawn_subagent`, opt-in)
+* **Opt-In Master Switch**: Background delegation is off by default. While off, the four delegation tools are withheld from discovery, loading and calls, the coordinator prompt carries no delegation duties, and Plan mode stops offering it; `apply_subagent_changes` stays available so a run that finished after the flip can still land its work. Enable it in **Settings → Agent & Tools → Subagents** - the Inspector, retained reports and stored history stay available either way.
 * **Isolated Context Windows**: Decomposes large programming tasks into independent child agents with specialized roles (`Codebase Researcher`, `Test Runner`, `Shader Optimizer`, and `Custom Agent`), preventing token budget exhaustion in the coordinator chat.
 * **Real Tool-Grounded Pipelines**: Subagent pipelines execute genuine harness tools (`file_read`, `find_files`, `codebase_search`, `shell_run`, `web_search`) scoped to their `allowed_tools` whitelist - every report finding traces back to real tool output recorded in the step transcript, and mid-run coordinator directives (`send_subagent_message`) are consumed between steps and folded into the final report.
 * **Thread-Safe Orchestration**: `SubagentManager` provides thread-safe agent tracking, inter-agent messaging (`send_subagent_message`), blocking status polling (`get_subagent_status` with `wait`/`timeout_seconds`), and registry listing (`list_subagents`), with a scheduler for capacity, priority and cancellation.
