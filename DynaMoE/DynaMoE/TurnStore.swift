@@ -47,7 +47,15 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// the wait as ownership of its own state.
     var generationId: UInt64?
     /// The task driving the turn, so Stop and the teardown paths can reach it.
-    /// Nil while queued.
+    ///
+    /// Nil while queued. That is deliberate and not an omission: a park stands
+    /// for a send that has not launched, and the handle a deferring step would
+    /// leave behind is the FINISHED one (a continuation inherits it from
+    /// `begin`), so keeping it would make the record vouch for work that is
+    /// over. Nothing is lost by dropping it — the wait's own task is reachable
+    /// through `deferredRelaunchTasks`, which Stop cancels through
+    /// `cancelDeferredRelaunches`, and the send gate does not consult this
+    /// field (it reads `isGenerating`, which a park keeps true).
     var task: Task<Void, Never>?
     /// The ENGINE turn, as the id `launchTurn` minted. Stop cancels by this id
     /// rather than by `cancelActiveTurn()`, which names no owner and therefore
@@ -130,7 +138,11 @@ struct TurnStore {
     var liveSessionIds: Set<UUID> { Set(records.keys) }
 
     /// Every conversation a turn fact is held for. An identity survives its
-    /// turn on purpose, so deletion has to purge it explicitly.
+    /// turn on purpose, so deletion has to purge it through `forget`; nothing
+    /// in the window asks this question yet, and the only caller today is the
+    /// test that pins `forget`'s completeness. Kept rather than derived away
+    /// because it is the honest name for "did an identity leak", which slice
+    /// 4's concurrent turns will want to assert.
     var knownSessionIds: Set<UUID> { Set(identities.keys) }
 
     /// The conversation whose turn a composer should draw as live.

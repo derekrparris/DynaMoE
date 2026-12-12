@@ -279,14 +279,6 @@ struct ContentView: View {
     /// dismissal timer.
     @State private var statusSerial: UInt64 = 0
     @State private var statusDismissTask: Task<Void, Never>? = nil
-    /// Monotonic id for the live generation, minted once per launch. A
-    /// cancelled task that has already been superseded (interrupt +
-    /// replacement, or a scheduled continuation) must not clear this
-    /// generation's task handle/UI flags, record a prefix, or schedule another
-    /// turn — see `ownsTurn`. The counter stays global on purpose: it is the
-    /// only fact that must never repeat, whoever asks.
-    @State private var generationId: UInt64 = 0
-
     /// Deferred relaunches: a send that preempts a background turn, or waits
     /// out a busy slot, queues itself on a `Task` that re-calls the send once
     /// the engine is free. Nothing else cancelled those tasks, so a Stop left
@@ -3189,6 +3181,12 @@ struct ContentView: View {
     /// what the composer's pill reflects, because it is the half SwiftUI
     /// observes.
     private var isModeChangeLockedByVisibleTurn: Bool {
+        // `hasLiveTurnTask` is subsumed by `isGeneratingText` (a record with a
+        // task is a record) and is kept only for readability: it names the fact
+        // this predicate is about. `generationTeardownTask` is the term that
+        // genuinely adds something — a stopped turn still unwinding holds the
+        // agent surface with no record left, so the flag alone would release
+        // the lock too early.
         isGeneratingText || hasLiveTurnTask || generationTeardownTask != nil
     }
 
@@ -5538,13 +5536,13 @@ struct ContentView: View {
             }
             generationTeardownTask = teardown
         }
-        // A continuation waiting for the engine slot has published a QUEUED
-        // record with no task while the turn identity stays set. Gating
-        // delegated work on the task alone therefore let Stop skip the
-        // subagents a step 0 had already spawned — including a local run
-        // holding the slot this continuation was waiting for. The TURN is the
-        // scope, and a fresh queued send mints a new turn id with no children,
-        // so it stays skipped.
+        // A send waiting for the engine slot has published a QUEUED record
+        // with no task (`park` drops the finished step's handle) while the
+        // turn identity stays set. Gating delegated work on the task alone
+        // therefore let Stop skip the subagents step 0 had already spawned —
+        // including a local run holding the slot this continuation was waiting
+        // for. The TURN is the scope, and a fresh queued send mints a new turn
+        // id with no children, so it stays skipped.
         let stoppedLiveTurn = hadActiveGenerationTask
             || (record != nil && turns.identity(stoppedSessionId) != nil)
         // One write instead of the old `isGeneratingText = false` plus the two
@@ -8566,6 +8564,11 @@ struct ContentView: View {
                         }
                     case .forwardPassFailed:
                         await MainActor.run {
+                            // Guarded like its siblings: `endTurn` removes the
+                            // record, so an unguarded end from a superseded task
+                            // would blank the successor's record and reopen the
+                            // send gate under a live turn.
+                            guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
                             self.showStatus(failure.message)
                             if let mId = messageId,

@@ -232,23 +232,6 @@ final class SessionActivityRegistry: ObservableObject {
         guard activities[sessionId] != nil else { return }
         activities.removeValue(forKey: sessionId)
     }
-
-    /// Forgets every turn.
-    ///
-    /// The reconciliation `ContentView` runs when the window's generating flag
-    /// falls: with one turn in flight, "the flag is down" means nothing is
-    /// running, so any entry still standing is stale and clearing it is what
-    /// keeps an indicator from outliving its turn.
-    ///
-    /// This is the one line slice 4 must DELETE rather than add beside: once
-    /// several turns can be live at once, "the flag fell" no longer means
-    /// "nothing is running", and clearing every row here would blank the clocks
-    /// of turns still queued behind the one that ended. Slice 4 replaces it with
-    /// an `end(sessionId:)` for the session whose turn actually finished.
-    func endAll() {
-        guard !activities.isEmpty else { return }
-        activities.removeAll()
-    }
 }
 
 // MARK: - Wording

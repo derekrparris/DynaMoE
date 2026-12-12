@@ -172,25 +172,35 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertEqual(counting.count, 1, "control: ending a real turn does publish")
     }
 
-    func testEndAllOnAnEmptyRegistryDoesNotPublish() {
+    /// The reconcile rule `ContentView.reconcileSessionActivity` applies: end
+    /// exactly the rows the turn store no longer names, and leave the rest.
+    ///
+    /// This replaces the old `endAll` contract. Clearing wholesale was correct
+    /// only while one turn could be live; deriving the difference at read time
+    /// is what keeps the rule exact once several rows can stand at once, and
+    /// an empty difference must publish nothing at all.
+    func testReconcileEndsOnlyTheRowsTheStoreNoLongerNames() {
         let registry = SessionActivityRegistry()
-        let counting = PublicationCounter(registry)
-        registry.endAll()
-        registry.endAll()
-        XCTAssertEqual(
-            counting.count,
-            0,
-            "the flag's fall reconciling an already-empty registry must not publish"
-        )
-    }
+        let stillLive = UUID()
+        let finished = UUID()
+        registry.begin(activity(stillLive))
+        registry.begin(activity(finished, kind: .cloud(providerId: "p")))
 
-    func testEndAllClearsEveryTurn() {
-        let registry = SessionActivityRegistry()
-        registry.begin(activity())
-        registry.begin(activity(kind: .cloud(providerId: "p")))
-        registry.endAll()
-        XCTAssertTrue(registry.runningSessionIds.isEmpty)
-        XCTAssertFalse(registry.hasLiveTurn)
+        // The store names one conversation; the other row is stale.
+        let owed = registry.runningSessionIds.subtracting([stillLive])
+        XCTAssertEqual(owed, [finished])
+        for sessionId in owed {
+            registry.end(sessionId: sessionId)
+        }
+        XCTAssertNotNil(registry.activity(for: stillLive), "a row the store still names must survive")
+        XCTAssertNil(registry.activity(for: finished), "a row no record names must not")
+
+        // Reconciling when the two already agree must not publish.
+        let counting = PublicationCounter(registry)
+        for sessionId in registry.runningSessionIds.subtracting([stillLive]) {
+            registry.end(sessionId: sessionId)
+        }
+        XCTAssertEqual(counting.count, 0, "an empty difference must not publish")
     }
 
     // MARK: - Phases
@@ -290,7 +300,7 @@ final class SessionActivityLogicTests: XCTestCase {
     /// The registry is a read model, not the gate: it draws whatever the send
     /// path tells it, so several conversations can be live at once and each one
     /// answers only for itself. Single-flight for the local engine is enforced
-    /// by the send path (`isGeneratingText`, `ownsGeneration`), not here — and
+    /// by the send path (`isGeneratingText`, `ownsTurn`), not here — and
     /// the one thing the pane relies on is that a phase move for one session
     /// cannot disturb another's entry.
     func testSeveralTurnsCoexistAndDoNotTouchEachOther() {

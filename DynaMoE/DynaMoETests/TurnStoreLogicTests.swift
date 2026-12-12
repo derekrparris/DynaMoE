@@ -265,8 +265,10 @@ final class TurnStoreLogicTests: XCTestCase {
         XCTAssertEqual(Set(store.parkedSessionIds), [chatB])
     }
 
-    /// `hasLiveTask` is the mode-change lock: a park has no task yet, so it must
-    /// not present itself as one.
+    /// `hasLiveTask` answers "does a turn have a task driving it", and a park
+    /// must not pretend to. That is not what holds the mode lock — a park keeps
+    /// `isGenerating` true, and that is the term the lock leans on — so this
+    /// case pins the field's own meaning rather than a gate's behaviour.
     func testHasLiveTaskIgnoresParksAndFinishedSteps() {
         var store = TurnStore()
         _ = store.begin(sessionId: chatA, isContinuation: false)
