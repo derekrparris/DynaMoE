@@ -129,11 +129,13 @@ nonisolated struct TurnRecord: Equatable, Sendable {
 /// it. The order is the DISPATCH's, not the sidebar's: the on-device model runs
 /// exactly the chats `sessionUsesAppleFoundationModel` claims, so it is decided
 /// first, and a conversation that resolves a cloud provider after that is a
-/// cloud send. `SessionActivity.Kind.resolve` keeps its own (cloud-first) order
-/// for the read model, where the question is "what should this row say" and the
-/// explicit provider of a send that has already resolved wins; the two do not
-/// disagree about any conversation that reaches a dispatch, because this type
-/// is what the dispatch consults.
+/// cloud send. The read model draws the same answer: `SessionActivity.Kind
+/// .resolve` takes the live record's kind first (that record was written from
+/// this type's answer at admission), and keeps its own cloud-first order only
+/// as the fallback for a row with no record, where the explicit provider of a
+/// send that has already resolved wins. The two do not disagree about any
+/// conversation that reaches a dispatch, because this type is what the
+/// dispatch consults.
 ///
 /// Pure, and that is the point: the send gate, the three dispatch branches and
 /// the store's record all take their answer from one value, so they cannot
@@ -503,6 +505,12 @@ struct TurnStore {
               record.isQueued,
               record.parkToken == token else { return false }
         records.removeValue(forKey: sessionId)
+        // The same rule `end` follows: the counters describe the turn whose
+        // record just left, and `setTelemetry` refuses to create an entry with
+        // no record beside it. Leaving them here stranded a conversation's
+        // figures after an abandoned relaunch (Stop, a lost claim) with no
+        // writer able to clean them up until its next turn or its deletion.
+        telemetry.removeValue(forKey: sessionId)
         return true
     }
 

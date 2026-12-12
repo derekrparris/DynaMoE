@@ -4109,12 +4109,23 @@ public final class AgentHarness {
     /// via `charBudget(forTokenBudget:)` before tools truncate their output).
     public var maxToolOutputLength: Int = 4000
     /// Session that owns the in-flight agent run; stamped onto spawned subagents.
+    ///
+    /// The LAST-RESORT fallback for a tool dispatch that passes no session
+    /// explicitly (see `executeTool`), written only by the one AGENT turn the
+    /// send gate admits (`TurnStore.hasAgentTurn`). Several turns can run at
+    /// once, and a plain-chat turn binds no tool surface at all, so a second
+    /// writer could only reparent the agent turn's subagents to a conversation
+    /// that is not their parent.
     public var currentSessionId: UUID? = nil
     /// The coordinator TURN that owns the in-flight generation (one operator
     /// send and its continuations; a fresh send replaces it, a continuation
     /// keeps it). Stamped onto spawned runs so a Stop scopes cancellation to
     /// the turn that spawned the run instead of every run the conversation
     /// ever spawned.
+    ///
+    /// Same single-writer rule as `currentSessionId`: only the admitted agent
+    /// turn writes it, because it is a fallback for tool dispatch and two
+    /// concurrent turns would otherwise each read the other's id.
     public var currentTurnId: UUID? = nil
 
     // MARK: - Web Search Loop Guard

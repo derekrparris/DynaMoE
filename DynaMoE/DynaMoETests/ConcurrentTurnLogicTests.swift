@@ -277,6 +277,20 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         XCTAssertTrue(store.telemetry.isEmpty, "nothing is left for a conversation with no record")
     }
 
+    /// A park ended without a launch must take its counters too. An abandoned
+    /// relaunch (Stop, a lost claim) removes the record through `endPark`, and
+    /// `setTelemetry`'s no-record guard then makes a stranded entry uncleanable
+    /// by any writer until the conversation's next turn or its deletion.
+    func testTelemetryLeavesWithItsPark() {
+        var store = TurnStore()
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
+        store.setTelemetry(TurnTelemetry(tokensPerSecond: 33, totalTokens: 7), for: chatA)
+
+        XCTAssertTrue(store.endPark(sessionId: chatA, token: token))
+        XCTAssertEqual(store.telemetry(for: chatA), TurnTelemetry())
+        XCTAssertTrue(store.telemetry.isEmpty, "nothing is left for a conversation with no record")
+    }
+
     /// The write a finished stream makes must not recreate an entry `end`
     /// removed. A stream that outlives its turn — a Stop, a superseded
     /// generation, a provider request already in flight — still tries to report

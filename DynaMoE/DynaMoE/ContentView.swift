@@ -2851,7 +2851,7 @@ struct ContentView: View {
         // no longer do: an operator can be looking at chat B, press ⌘↵ there,
         // and mean B's turn even while chat A streams.
         let interruptible = turns.record(targetSessionId) != nil
-        guard interruptible || turns.hasEngineTurn || generationTeardownTask != nil else {
+        guard interruptible || generationTeardownTask != nil else {
             // Nothing to interrupt, but the target's model must still be the
             // loaded one (the user may have switched chats since the send was
             // requested), and that load must finish before the turn starts. Refuse
@@ -2862,9 +2862,7 @@ struct ContentView: View {
         }
         print("⏹ [INT] interrupt requested — cancelling current generation and sending a fresh turn")
         // The task the interrupt is about to cancel, read BEFORE the stop clears
-        // the record. Nil for a target with nothing running: then only the
-        // engine's turn (if any) is being replaced, and the wait below is the
-        // engine's.
+        // the record.
         let previous = turns.liveTask(targetSessionId)
         if interruptible, let targetSessionId {
             stopGeneration(
@@ -2874,9 +2872,14 @@ struct ContentView: View {
                 cancellingQueuedRelaunches: { self.cancelDeferredRelaunches(sessionId: targetSessionId) },
                 statusText: nil
             )
-        } else {
-            stopEngineTurn()
         }
+        // Nothing else is stopped. An interrupt replaces what is running in
+        // THIS conversation, and with several live turns "the engine's turn"
+        // can be a background chat's: pressing ⌘↵ in an idle cloud chat used
+        // to kill it. The engine's own gates still decide whether the
+        // replacement may start (a local send waits for the slot or is refused
+        // with the draft kept), and the teardown below is waited out because it
+        // is the engine's buffers either way.
         let teardown = generationTeardownTask
         // Hold our own pin on the target across the wait: `stopGeneration`
         // schedules a cleanup that releases its pin once the cancelled task exits,
@@ -4722,7 +4725,17 @@ struct ContentView: View {
         // and every executeTool call read this, so it is set after the send is
         // accepted and before any prompt is assembled.
         let sessionMode = sendSession.agentMode ?? .code
-        AgentHarness.shared.setActiveMode(sessionMode)
+        // Only the turn that claims the process-global agent surface may move
+        // it. `setActiveMode` can add or remove plan mode's tools from the
+        // shared registry and re-syncs the grammar when the engine is idle, and
+        // `TurnStore.hasAgentTurn` admits exactly one agent turn: a plain-chat
+        // send in another conversation is admitted beside it, so asserting
+        // this one's mode would arm or disarm tools under the turn that owns
+        // them. A plain turn binds no tool surface and needs nothing from this
+        // call -- its prompt takes `sessionMode` directly at the call sites.
+        if sendRunsAgentLoop {
+            AgentHarness.shared.setActiveMode(sessionMode)
+        }
         let sessionModelName = modelDisplayName(for: sendSession)
         let modelSupportsThinking = supportsThinking(for: sendSession)
         let thinkingEnabled = isThinkingEnabled(for: sendSession) && modelSupportsThinking
@@ -5912,11 +5925,13 @@ struct ContentView: View {
     /// Every write goes through here rather than through the registry
     /// directly, for one reason: this is the single place that knows the
     /// KIND of the turn, and re-deriving it at five call sites is how a row
-    /// ends up wearing the local mark for a cloud turn. `SessionActivity.Kind
-    /// .resolve` answers from the facts this supplies — the conversation's own
-    /// model fields, with the same precedence `cloudModelResolution(for:)` and
-    /// the send path use — so the icon and the wire cannot disagree about which
-    /// backend a chat is on.
+    /// ends up wearing the local mark for a cloud turn. The kind comes from the
+    /// live `TurnRecord` when one stands (`SessionActivity.Kind.resolve` takes
+    /// it first) because that is the admission's own answer, the one the gate
+    /// and the dispatch used; the conversation's model fields are only the
+    /// fallback for a row with no record, and they can move under a turn in a
+    /// way the record cannot. So the icon and the wire cannot disagree about
+    /// which backend a chat is on.
     ///
     /// A nil `sessionId` writes nothing: a turn with no conversation has no
     /// row to draw.
@@ -5938,6 +5953,10 @@ struct ContentView: View {
         // is still the same turn.
         let session = sessions.first(where: { $0.id == sessionId })
         let kind = SessionActivity.Kind.resolve(
+            // The turn's own backend, recorded at admission: the same answer
+            // the gate and the dispatch took, so the row cannot wear a mark
+            // for a backend the turn is not on.
+            recordKind: turns.record(sessionId)?.kind,
             explicitProviderId: provider?.id,
             standingKind: existing?.kind,
             cloudProviderId: session.flatMap { cloudModelResolution(for: $0)?.provider.id },
@@ -6095,8 +6114,11 @@ struct ContentView: View {
         // an AFM turn cancel subagents an earlier turn had spawned.
         let afmTurnId = UUID()
         turns.beginIdentity(sessionId: sessionId, agentTurnId: afmTurnId)
-        AgentHarness.shared.currentSessionId = sessionId
-        AgentHarness.shared.currentTurnId = afmTurnId
+        // Deliberately no `AgentHarness.currentSessionId`/`currentTurnId`
+        // stamp here: those are the tool dispatcher's last-resort fallback, and
+        // this turn binds no tool surface at all. The on-device model runs no
+        // tools, and it is admitted BESIDE a live agent turn, so a stamp could
+        // only overwrite that turn's identity.
         // A turn's counters start at zero for THIS conversation. Writing them
         // here rather than clearing them at the end keeps a stopped turn's last
         // figure visible in its own header until the next send replaces it.
@@ -6432,17 +6454,24 @@ struct ContentView: View {
         // whatever the conversation's stored fields say, and the row must name
         // the backend that is actually answering.
         publishSessionActivity(.preparing, sessionId: sessionId, provider: provider)
-        // Ownership stamps the harness like the weights path does: a
-        // `spawn_subagent` issued by this turn is parented to THIS session.
-        // Without it the subagent inherits whatever local conversation ran
-        // last, so its report is relayed into the wrong transcript — or never
-        // relayed at all, because the relay filters on `parentSessionId`.
-        AgentHarness.shared.currentSessionId = sessionId
-        // A cloud turn spawns runs through the same tool surface, so it mints
-        // the same turn identity a local send does.
+        // A cloud turn mints the same turn identity a local send does: Stop
+        // scopes delegated work by it, and the identity outlives the record.
         let cloudTurnId = UUID()
         turns.beginIdentity(sessionId: sessionId, agentTurnId: cloudTurnId)
-        AgentHarness.shared.currentTurnId = cloudTurnId
+        if isAgentTurn {
+            // Ownership stamps the harness like the weights path does: a
+            // `spawn_subagent` issued by this turn is parented to THIS session.
+            // Without it the subagent inherits whatever local conversation ran
+            // last, so its report is relayed into the wrong transcript — or
+            // never relayed at all, because the relay filters on
+            // `parentSessionId`.
+            //
+            // Only an AGENT turn writes them: a plain-chat cloud turn runs no
+            // tool loop and can run beside an agent turn in another
+            // conversation, so its stamp could only reparent that turn's runs.
+            AgentHarness.shared.currentSessionId = sessionId
+            AgentHarness.shared.currentTurnId = cloudTurnId
+        }
         // Cloud reasoning is the provider's own default; the turn starts
         // without a thinking spinner and only lights one when real
         // `reasoning_content` deltas arrive. The spinner is the MESSAGE's
@@ -8330,16 +8359,30 @@ struct ContentView: View {
         // The identity minted above (before the queued-send branches, so that a
         // Stop on a queued send cannot read the previous turn's) becomes the
         // harness's current turn now that this send has actually reached the
-        // launch path.
-        AgentHarness.shared.currentTurnId = agentTurnId
-        // Asserted BEFORE the slot claim below, deliberately. `setActiveMode`
-        // skips its grammar re-sync while `CompletionEngine.isActive`, and the
-        // claim is exactly that flag, so re-asserting after the claim meant the
-        // heal this call exists for never ran. With the slot free it now does;
-        // with a server turn holding it, the sync is still refused (that turn's
-        // own mask is live) and the claim below fails, so nothing runs on the
-        // stale registry.
-        AgentHarness.shared.setActiveMode(turnMode)
+        // launch path -- but only for the turn that owns the shared surface.
+        // `currentTurnId` is the tool dispatcher's last-resort fallback, and a
+        // plain local send can be admitted beside a CLOUD agent turn: writing it
+        // here would parent that turn's `spawn_subagent` to this conversation.
+        //
+        // This path also no longer writes `currentSessionId` at all (it used to,
+        // beside this line): the two are one fallback with one writer now, and
+        // every in-app `executeTool` call passes `sessionId`/`turnId`
+        // explicitly, so a plain turn loses nothing by not stamping.
+        if runAgentTools {
+            AgentHarness.shared.currentTurnId = agentTurnId
+            // Asserted BEFORE the slot claim below, deliberately. `setActiveMode`
+            // skips its grammar re-sync while `CompletionEngine.isActive`, and the
+            // claim is exactly that flag, so re-asserting after the claim meant the
+            // heal this call exists for never ran. With the slot free it now does;
+            // with a server turn holding it, the sync is still refused (that turn's
+            // own mask is live) and the claim below fails, so nothing runs on the
+            // stale registry.
+            //
+            // Guarded with the stamp because it is the same shared surface: a
+            // plain turn moving the mode would arm or disarm plan mode's tools
+            // under the agent turn that owns them.
+            AgentHarness.shared.setActiveMode(turnMode)
+        }
 
         // The single-flight slot is taken HERE, before the preparation below, not
         // left to the launch at the end. A server turn can claim the slot while
@@ -8364,8 +8407,11 @@ struct ContentView: View {
         // live stays deferred. Only rebuild while the claim is actually OURS:
         // with no claim another generation (or a server turn's scoped mask) is
         // live, and replacing the shared registry mid-generation is exactly
-        // what `syncGrammar`'s refusal exists to prevent.
-        if turnSlotClaim?.isHeld == true {
+        // what `syncGrammar`'s refusal exists to prevent. And only for the
+        // turn that owns the shared surface, like every other write to it: a
+        // plain local send can run beside a cloud agent turn, and its deferred
+        // rebuild is the AGENT turn's to apply, not this one's.
+        if runAgentTools, turnSlotClaim?.isHeld == true {
             AgentHarness.shared.flushDeferredGrammarSyncForTurn()
         }
 

@@ -79,19 +79,30 @@ nonisolated struct SessionActivity: Equatable, Sendable, Identifiable {
 
         /// The backend a turn is on, from facts the caller has already resolved.
         ///
-        /// This is the precedence `publishSessionActivity` applies, isolated as
-        /// pure logic so it can be tested without a window: an explicitly
-        /// resolved provider wins (the cloud send is about to talk to it), then
-        /// the kind a standing entry already recorded (a queued send has not
-        /// resolved anything yet), then the conversation's own cloud address,
-        /// then the on-device model, then the weights engine. The caller
-        /// supplies the facts; this decides nothing about where they come from.
+        /// `recordKind` is the live turn's own backend, as its `TurnRecord`
+        /// carries it from admission, and it wins over everything: the record is
+        /// the answer the gate and the dispatch both used, so a row derived from
+        /// the conversation's current fields could disagree with the turn that
+        /// is actually running (a `switchModel` mid-turn moves those fields and
+        /// cannot move the record). It is what keeps this read model from
+        /// putting a cloud mark on a conversation answering on the on-device
+        /// model, which its own cloud-first order below would do.
+        ///
+        /// With no record standing, the order is the one a row with nothing
+        /// live needs: an explicitly resolved provider (the cloud send is about
+        /// to talk to it), then the kind a standing entry already recorded (a
+        /// queued send has not resolved anything yet), then the conversation's
+        /// own cloud address, then the on-device model, then the weights
+        /// engine. The caller supplies the facts; this decides nothing about
+        /// where they come from.
         static func resolve(
+            recordKind: SessionActivity.Kind? = nil,
             explicitProviderId: String? = nil,
             standingKind: SessionActivity.Kind? = nil,
             cloudProviderId: String? = nil,
             usesAppleFoundationModel: Bool = false
         ) -> SessionActivity.Kind {
+            if let recordKind { return recordKind }
             if let explicitProviderId { return .cloud(providerId: explicitProviderId) }
             if let standingKind { return standingKind }
             if let cloudProviderId { return .cloud(providerId: cloudProviderId) }
