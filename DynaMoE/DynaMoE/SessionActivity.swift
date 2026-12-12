@@ -67,6 +67,13 @@ nonisolated struct SessionActivity: Equatable, Sendable, Identifiable {
             return false
         }
 
+        /// True for the on-device system model, the one backend currently held
+        /// at capacity one by the send gate.
+        var isAppleFoundationModel: Bool {
+            if case .appleFoundationModel = self { return true }
+            return false
+        }
+
         /// The backend a turn is on, from facts the caller has already resolved.
         ///
         /// This is the precedence `publishSessionActivity` applies, isolated as

@@ -26,7 +26,7 @@ final class TurnStoreLogicTests: XCTestCase {
     /// rather than for the window.
     func testATurnStopsOwningItsSessionOnceItEnds() {
         var store = TurnStore()
-        let id = store.begin(sessionId: chatA, isContinuation: false)
+        let id = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         XCTAssertTrue(store.ownsTurn(sessionId: chatA, generationId: id))
 
         store.end(chatA)
@@ -39,8 +39,8 @@ final class TurnStoreLogicTests: XCTestCase {
     /// hold one generation.
     func testAnIdDoesNotCarryAcrossSessions() {
         var store = TurnStore()
-        let idA = store.begin(sessionId: chatA, isContinuation: false)
-        _ = store.begin(sessionId: chatB, isContinuation: false)
+        let idA = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
 
         XCTAssertTrue(store.ownsTurn(sessionId: chatA, generationId: idA))
         XCTAssertFalse(store.ownsTurn(sessionId: chatB, generationId: idA))
@@ -48,7 +48,7 @@ final class TurnStoreLogicTests: XCTestCase {
 
     func testANilSessionOwnsNothing() {
         var store = TurnStore()
-        let id = store.begin(sessionId: chatA, isContinuation: false)
+        let id = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         XCTAssertFalse(store.ownsTurn(sessionId: nil, generationId: id))
     }
 
@@ -58,7 +58,7 @@ final class TurnStoreLogicTests: XCTestCase {
         var store = TurnStore()
         var seen: Set<UInt64> = []
         for _ in 0..<8 {
-            seen.insert(store.begin(sessionId: UUID(), isContinuation: false))
+            seen.insert(store.begin(sessionId: UUID(), isContinuation: false, kind: .localWeights, runsAgentLoop: true))
         }
         XCTAssertEqual(seen.count, 8)
     }
@@ -69,12 +69,12 @@ final class TurnStoreLogicTests: XCTestCase {
     /// the task handle so a Stop BETWEEN two steps still reaches the turn.
     func testAContinuationKeepsTheTaskHandleForAStopBetweenSteps() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         let handle = Task<Void, Never> {}
         store.setTask(handle, for: chatA)
         store.setEngineTurnId(42, for: chatA)
 
-        _ = store.begin(sessionId: chatA, isContinuation: true)
+        _ = store.begin(sessionId: chatA, isContinuation: true, kind: .localWeights, runsAgentLoop: true)
         XCTAssertNotNil(store.record(chatA)?.task)
         XCTAssertEqual(store.record(chatA)?.engineTurnId, 42)
     }
@@ -84,11 +84,11 @@ final class TurnStoreLogicTests: XCTestCase {
     /// is the shape that made the old flag unreleasable.
     func testAFreshTurnInheritsNothing() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         store.setTask(Task<Void, Never> {}, for: chatA)
         store.setEngineTurnId(7, for: chatA)
 
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         XCTAssertNil(store.record(chatA)?.task)
         XCTAssertNil(store.record(chatA)?.engineTurnId)
     }
@@ -101,8 +101,8 @@ final class TurnStoreLogicTests: XCTestCase {
     /// ownership of its own state.
     func testAParkVouchesForNoGeneration() {
         var store = TurnStore()
-        let previous = store.begin(sessionId: chatA, isContinuation: false)
-        _ = store.park(sessionId: chatA)
+        let previous = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
 
         XCTAssertTrue(store.isGenerating)
         XCTAssertNil(store.record(chatA)?.generationId)
@@ -118,10 +118,10 @@ final class TurnStoreLogicTests: XCTestCase {
     /// sends over a finished task.
     func testAParkReplacesTheDeferringStepsOwnRecord() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: true)
+        _ = store.begin(sessionId: chatA, isContinuation: true, kind: .localWeights, runsAgentLoop: true)
         store.setTask(Task<Void, Never> {}, for: chatA)
 
-        _ = store.park(sessionId: chatA)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertNil(store.record(chatA)?.task)
         XCTAssertEqual(store.record(chatA)?.isQueued, true)
     }
@@ -134,8 +134,8 @@ final class TurnStoreLogicTests: XCTestCase {
     /// wait — and the second send it accepted raced the queued one.
     func testAnOuterParkCannotEndTheInnerWaitItPreceded() {
         var store = TurnStore()
-        let outerToken = store.park(sessionId: chatA)
-        let innerToken = store.park(sessionId: chatA)
+        let outerToken = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
+        let innerToken = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertNotEqual(outerToken, innerToken)
 
         XCTAssertFalse(store.endPark(sessionId: chatA, token: outerToken))
@@ -151,8 +151,8 @@ final class TurnStoreLogicTests: XCTestCase {
     /// retry republished the session and installed a real turn.
     func testAParkCannotEndALaunchedTurn() {
         var store = TurnStore()
-        let token = store.park(sessionId: chatA)
-        let launched = store.begin(sessionId: chatA, isContinuation: false)
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
+        let launched = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
 
         XCTAssertFalse(store.endPark(sessionId: chatA, token: token))
         XCTAssertEqual(store.record(chatA)?.generationId, launched)
@@ -163,7 +163,7 @@ final class TurnStoreLogicTests: XCTestCase {
     /// store's half is that nothing is left claiming the session).
     func testASingleParkEndsOnItsOwnToken() {
         var store = TurnStore()
-        let token = store.park(sessionId: chatA)
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertTrue(store.endPark(sessionId: chatA, token: token))
         XCTAssertNil(store.record(chatA))
         XCTAssertFalse(store.isGenerating)
@@ -178,7 +178,7 @@ final class TurnStoreLogicTests: XCTestCase {
         var store = TurnStore()
         let turnId = UUID()
         store.beginIdentity(sessionId: chatA, agentTurnId: turnId)
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
 
         store.end(chatA)
         XCTAssertEqual(store.identity(chatA)?.agentTurnId, turnId)
@@ -191,7 +191,7 @@ final class TurnStoreLogicTests: XCTestCase {
         var store = TurnStore()
         let turnId = UUID()
         store.beginIdentity(sessionId: chatA, agentTurnId: turnId)
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         store.setMode(.plan, for: chatA)
 
         store.end(chatA)
@@ -205,7 +205,7 @@ final class TurnStoreLogicTests: XCTestCase {
     func testForgetPurgesEverythingHeldForADeletedConversation() {
         var store = TurnStore()
         store.beginIdentity(sessionId: chatA, agentTurnId: UUID())
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         store.setMode(.plan, for: chatA)
 
         store.forget(chatA)
@@ -217,8 +217,8 @@ final class TurnStoreLogicTests: XCTestCase {
     /// Deleting chat A must not disturb chat B's turn.
     func testForgettingOneConversationLeavesTheOthersTurn() {
         var store = TurnStore()
-        let b = store.begin(sessionId: chatB, isContinuation: false)
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        let b = store.begin(sessionId: chatB, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
 
         store.forget(chatA)
         XCTAssertTrue(store.ownsTurn(sessionId: chatB, generationId: b))
@@ -242,15 +242,33 @@ final class TurnStoreLogicTests: XCTestCase {
     func testIsGeneratingTracksRecordsNotAssignments() {
         var store = TurnStore()
         XCTAssertFalse(store.isGenerating)
-        XCTAssertNil(store.liveSessionId)
+        XCTAssertTrue(store.liveSessionIds.isEmpty)
 
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         XCTAssertTrue(store.isGenerating)
-        XCTAssertEqual(store.liveSessionId, chatA)
+        XCTAssertEqual(store.liveSessionIds, [chatA])
 
         store.end(chatA)
         XCTAssertFalse(store.isGenerating)
-        XCTAssertNil(store.liveSessionId)
+        XCTAssertTrue(store.liveSessionIds.isEmpty)
+    }
+
+    /// The single-valued `liveSessionId` this file used to pin is gone on
+    /// purpose: with several turns live, "the live one" is not a question with
+    /// an answer, and the paths that need a specific turn ask for it. The
+    /// engine's holder is the one such question, and it must name the engine's
+    /// turn even when a later record exists — map order would otherwise decide.
+    func testTheEngineHolderIsNamedByTheEngineNotByInsertionOrder() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: .cloud(providerId: "openai"), runsAgentLoop: false)
+
+        XCTAssertEqual(store.engineSessionId, chatA)
+        XCTAssertEqual(store.engineSessionIds, [chatA])
+
+        store.end(chatA)
+        XCTAssertNil(store.engineSessionId, "a cloud turn is not a fallback for it")
+        XCTAssertTrue(store.isGenerating)
     }
 
     /// Retention and the sidebar reconcile ask which conversations a turn names.
@@ -258,8 +276,8 @@ final class TurnStoreLogicTests: XCTestCase {
     /// wait.
     func testLiveSessionIdsIncludesParkedWaits() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: false)
-        _ = store.park(sessionId: chatB)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        _ = store.park(sessionId: chatB, kind: .localWeights, runsAgentLoop: true)
 
         XCTAssertEqual(store.liveSessionIds, [chatA, chatB])
         XCTAssertEqual(Set(store.parkedSessionIds), [chatB])
@@ -271,13 +289,13 @@ final class TurnStoreLogicTests: XCTestCase {
     /// case pins the field's own meaning rather than a gate's behaviour.
     func testHasLiveTaskIgnoresParksAndFinishedSteps() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         XCTAssertFalse(store.hasLiveTask)
 
         store.setTask(Task<Void, Never> {}, for: chatA)
         XCTAssertTrue(store.hasLiveTask)
 
-        _ = store.park(sessionId: chatB)
+        _ = store.park(sessionId: chatB, kind: .localWeights, runsAgentLoop: true)
         XCTAssertTrue(store.hasLiveTask, "chat A's task still counts")
 
         store.end(chatA)
@@ -293,7 +311,7 @@ final class TurnStoreLogicTests: XCTestCase {
         store.forget(nil)
         XCTAssertFalse(store.isGenerating)
 
-        _ = store.begin(sessionId: chatA, isContinuation: false)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
         store.end(chatA)
         store.end(chatA)
         XCTAssertFalse(store.isGenerating)
