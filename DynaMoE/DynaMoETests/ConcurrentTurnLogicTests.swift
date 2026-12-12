@@ -1,0 +1,288 @@
+//
+//  ConcurrentTurnLogicTests.swift
+//  DynaMoETests
+//
+//  Pure-logic coverage for slice 4 of the session-concurrency plan: several
+//  cloud conversations answering at once.
+//
+//  Slice 3's store proved that turn FACTS are per conversation. This file proves
+//  the consequence that changed the send path: a turn claims a RESOURCE, and the
+//  gate admits or refuses a send by asking whether the resource it needs is
+//  free. Every case here is a state machine over `TurnStore`, so it runs without
+//  a window, an engine, a provider key or a model.
+//
+//  The invariants, one test each:
+//
+//   * `hasEngineTurn` is about the ENGINE, not about "something running" — the
+//     narrowing that stops a local model swap from cancelling a cloud turn.
+//   * `hasAgentTurn` is about the SHARED AGENT SURFACE, so a plain-chat cloud
+//     turn does not claim it and two of them can coexist.
+//   * the on-device model's capacity is one, and it claims neither resource.
+//   * a parked send claims the engine, because it is waiting for the engine.
+//   * telemetry is per conversation and leaves with its record.
+//
+
+import XCTest
+@testable import DynaMoE
+
+@MainActor
+final class ConcurrentTurnLogicTests: XCTestCase {
+
+    private let chatA = UUID()
+    private let chatB = UUID()
+    private let chatC = UUID()
+
+    private let openAI = SessionActivity.Kind.cloud(providerId: "openai")
+    private let anthropic = SessionActivity.Kind.cloud(providerId: "anthropic")
+
+    // MARK: - The engine is not "something running"
+
+    /// The mandatory guard. A local model swap tears down mmaps and resets
+    /// shared buffers; a cloud turn owns neither. Before slice 4 the swap asked
+    /// `isGenerating` and would have killed a provider request it cannot hurt.
+    func testALiveCloudTurnDoesNotHoldTheEngine() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: false)
+
+        XCTAssertTrue(store.isGenerating, "the turn is live")
+        XCTAssertFalse(store.hasEngineTurn, "but it holds no engine")
+        XCTAssertTrue(store.engineSessionIds.isEmpty)
+        XCTAssertNil(store.engineSessionId)
+    }
+
+    /// A local turn is the only thing that holds it.
+    func testALiveLocalTurnHoldsTheEngine() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+
+        XCTAssertTrue(store.hasEngineTurn)
+        XCTAssertEqual(store.engineSessionIds, [chatA])
+        XCTAssertEqual(store.engineSessionId, chatA)
+    }
+
+    /// The on-device model is a third backend: no weights, no Metal, no KV
+    /// cache, so a swap must not wait for it either.
+    func testAnAppleFoundationModelTurnDoesNotHoldTheEngine() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .appleFoundationModel, runsAgentLoop: false)
+
+        XCTAssertFalse(store.hasEngineTurn)
+        XCTAssertTrue(store.hasAppleFoundationModelTurn)
+        XCTAssertEqual(store.afmSessionIds, [chatA])
+    }
+
+    /// Several cloud turns on several providers, all live, none holding the
+    /// engine — the shape this slice exists to make possible.
+    func testSeveralCloudTurnsCoexistAndNoneHoldsTheEngine() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: false)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic, runsAgentLoop: false)
+
+        XCTAssertEqual(store.liveSessionIds, [chatA, chatB])
+        XCTAssertFalse(store.hasEngineTurn)
+        XCTAssertFalse(store.hasAppleFoundationModelTurn)
+        XCTAssertEqual(store.records[chatA]?.kind, openAI)
+        XCTAssertEqual(store.records[chatB]?.kind, anthropic)
+    }
+
+    /// A local turn and a cloud turn at the same time: exactly one engine holder,
+    /// and the cloud turn is not it.
+    func testALocalAndACloudTurnCanBeLiveTogether() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: openAI, runsAgentLoop: false)
+
+        XCTAssertEqual(store.engineSessionIds, [chatA])
+        XCTAssertEqual(store.engineSessionId, chatA)
+        XCTAssertEqual(store.liveSessionIds, [chatA, chatB])
+    }
+
+    /// Ending the cloud turn leaves the engine held; ending the local one
+    /// releases it without touching the cloud turn. This is the ordering a Stop
+    /// in one pane and a swap in another can interleave in.
+    func testEndingOneTurnReleasesOnlyItsOwnClaim() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: openAI, runsAgentLoop: false)
+
+        store.end(chatB)
+        XCTAssertTrue(store.hasEngineTurn, "the local turn still holds it")
+
+        store.end(chatA)
+        XCTAssertFalse(store.hasEngineTurn)
+        XCTAssertFalse(store.isGenerating)
+    }
+
+    // MARK: - The agent surface is still process-global
+
+    /// `AgentHarness.beginAgentSearchGuard()` RESETS the loop-guard counters, so
+    /// a second agent turn starting under a live one wipes the streaks the guard
+    /// exists to break. One at a time, until slice 4b makes them per-turn.
+    func testASecondAgentTurnIsVisibleToTheGate() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true)
+
+        XCTAssertTrue(store.hasAgentTurn, "an agent turn claims the surface")
+        XCTAssertEqual(store.agentSessionIds, [chatA])
+    }
+
+    /// A plain-chat cloud turn binds none of that state — it sends `tools: []`
+    /// and never executes a tool — so it does not claim the surface. This is the
+    /// concurrency the slice adds: plain chat runs alongside a live agent turn.
+    func testAPlainChatCloudTurnDoesNotClaimTheAgentSurface() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic, runsAgentLoop: false)
+
+        XCTAssertTrue(store.hasAgentTurn, "chat A's agent turn still holds it")
+        XCTAssertEqual(store.agentSessionIds, [chatA], "chat B does not appear")
+    }
+
+    /// Two plain-chat cloud turns claim nothing at all, so the gate admits both.
+    func testTwoPlainChatCloudTurnsClaimNoSharedSurface() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: false)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic, runsAgentLoop: false)
+
+        XCTAssertFalse(store.hasAgentTurn)
+        XCTAssertTrue(store.agentSessionIds.isEmpty)
+        XCTAssertEqual(store.liveSessionIds, [chatA, chatB])
+    }
+
+    /// The engine's own agent turn claims both, and is the only combination that
+    /// does.
+    func testALocalAgentTurnClaimsTheEngineAndTheSurface() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+
+        XCTAssertTrue(store.hasEngineTurn)
+        XCTAssertTrue(store.hasAgentTurn)
+        XCTAssertEqual(store.engineSessionIds, store.agentSessionIds)
+    }
+
+    // MARK: - The on-device model's capacity
+
+    /// Held at capacity one until `AppleFoundationModelService` is proven
+    /// re-entrant, so the gate needs to see a live AFM turn even when the send it
+    /// is judging is a cloud one.
+    func testALiveAppleFoundationModelTurnIsVisibleWhileACloudTurnRuns() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .appleFoundationModel, runsAgentLoop: false)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: openAI, runsAgentLoop: false)
+
+        XCTAssertTrue(store.hasAppleFoundationModelTurn)
+        XCTAssertEqual(store.afmSessionIds, [chatA])
+        XCTAssertFalse(store.hasEngineTurn)
+        XCTAssertFalse(store.hasAgentTurn)
+    }
+
+    /// A park for the slot inherits the backend it will run on, so an AFM send
+    /// waiting for capacity is still visible as an AFM turn.
+    func testAParkCarriesTheKindOfTheTurnItStandsFor() {
+        var store = TurnStore()
+        _ = store.park(sessionId: chatA, kind: .appleFoundationModel, runsAgentLoop: false)
+
+        XCTAssertTrue(store.hasAppleFoundationModelTurn)
+        XCTAssertFalse(store.hasEngineTurn)
+        XCTAssertNil(store.record(chatA)?.generationId, "a park vouches for no generation")
+    }
+
+    // MARK: - Parks claim the resource they wait for
+
+    /// A send waiting for the engine is one whose relaunch a swap must cancel:
+    /// it would otherwise launch against the outgoing engine, or be refused
+    /// mid-load and lost. `hasEngineTurn` therefore counts parks, which is the
+    /// behaviour the old whole-window flag gave every queued send.
+    func testAParkedSendStillHoldsTheEngine() {
+        var store = TurnStore()
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
+
+        XCTAssertTrue(store.hasEngineTurn)
+        XCTAssertEqual(store.engineSessionIds, [chatA])
+        XCTAssertTrue(store.hasAgentTurn, "the launch will claim the surface too")
+    }
+
+    /// Ending the park releases it, so a swap that waited is not blocked by a
+    /// wait that has already given up.
+    func testEndingAParkReleasesTheEngine() {
+        var store = TurnStore()
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
+        XCTAssertTrue(store.endPark(sessionId: chatA, token: token))
+
+        XCTAssertFalse(store.hasEngineTurn)
+        XCTAssertFalse(store.isGenerating)
+    }
+
+    // MARK: - Telemetry
+
+    /// The header pill belongs to ONE conversation. Before this, two streams
+    /// wrote one pair of properties and whichever wrote last won.
+    func testTelemetryIsPerConversation() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: false)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic, runsAgentLoop: false)
+
+        store.setTelemetry(TurnTelemetry(tokensPerSecond: 12.5, totalTokens: 400), for: chatA)
+        store.setTelemetry(TurnTelemetry(tokensPerSecond: 80.0, totalTokens: 9), for: chatB)
+
+        XCTAssertEqual(store.telemetry(for: chatA).tokensPerSecond, 12.5)
+        XCTAssertEqual(store.telemetry(for: chatB).tokensPerSecond, 80.0)
+        XCTAssertEqual(store.telemetry(for: chatA).totalTokens, 400)
+    }
+
+    /// A conversation with no turn reports zeroes rather than a stale figure, so
+    /// the pill does not open the next chat wearing the last one's speed.
+    func testTelemetryForAnIdleConversationIsZero() {
+        let store = TurnStore()
+        XCTAssertEqual(store.telemetry(for: chatC), TurnTelemetry())
+        XCTAssertEqual(store.telemetry(for: nil), TurnTelemetry())
+    }
+
+    /// The counters leave with the record they describe.
+    func testTelemetryLeavesWithItsRecord() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: false)
+        store.setTelemetry(TurnTelemetry(tokensPerSecond: 33, totalTokens: 7), for: chatA)
+
+        store.end(chatA)
+        XCTAssertEqual(store.telemetry(for: chatA), TurnTelemetry())
+    }
+
+    /// `forget` is the deletion path and must drop the counters too: a deleted
+    /// conversation would otherwise keep one entry per turn it ever ran.
+    func testForgetDropsTelemetry() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: false)
+        store.setTelemetry(TurnTelemetry(tokensPerSecond: 1, totalTokens: 1), for: chatA)
+
+        store.forget(chatA)
+        XCTAssertEqual(store.telemetry(for: chatA), TurnTelemetry())
+        XCTAssertFalse(store.knownSessionIds.contains(chatA))
+    }
+
+    // MARK: - Ownership stays per conversation
+
+    /// The reason an id has to be paired with a session: two live turns mean an
+    /// id that is no longer the record's cannot touch it, and a turn in another
+    /// chat never can.
+    func testConcurrentTurnsCannotEndEachOther() {
+        var store = TurnStore()
+        let idA = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        let idB = store.begin(sessionId: chatB, isContinuation: false, kind: openAI, runsAgentLoop: false)
+
+        XCTAssertTrue(store.ownsTurn(sessionId: chatA, generationId: idA))
+        XCTAssertFalse(store.ownsTurn(sessionId: chatB, generationId: idA))
+        XCTAssertFalse(store.ownsTurn(sessionId: chatA, generationId: idB))
+    }
+
+    /// Retention must protect every live turn's conversation, not one — the
+    /// store is the authority and `liveSessionIds` is what retention unions in.
+    func testEveryLiveTurnIsVisibleToRetention() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: openAI, runsAgentLoop: false)
+        _ = store.park(sessionId: chatC, kind: openAI, runsAgentLoop: false)
+
+        XCTAssertEqual(store.liveSessionIds, [chatA, chatB, chatC])
+    }
+}
