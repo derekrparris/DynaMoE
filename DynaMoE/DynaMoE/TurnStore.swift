@@ -111,6 +111,85 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     }
 }
 
+/// Which backend a send is about to run on, and what that means for admission.
+///
+/// A send and the turn it becomes have to agree about the backend, because the
+/// answer decides two things the window cannot check afterwards: which gate the
+/// send must pass (`TurnStore`'s resource claims) and which dispatch branch will
+/// actually run it. Before this type existed, `handleSendMessage` derived the
+/// kind from `SessionActivity.Kind.resolve` — whose precedence puts cloud ahead
+/// of the on-device model — and then dispatched by testing the on-device model
+/// FIRST. A conversation carrying both facts (an on-device model id on a chat
+/// that also resolves a cloud address) was therefore gated as a cloud send and
+/// launched as an on-device turn: the gate skipped both the engine guard and
+/// the on-device capacity check, and a second on-device turn was admitted
+/// against a backend held at capacity one.
+///
+/// So the precedence lives HERE, once, and both the gate and the dispatch read
+/// it. The order is the DISPATCH's, not the sidebar's: the on-device model runs
+/// exactly the chats `sessionUsesAppleFoundationModel` claims, so it is decided
+/// first, and a conversation that resolves a cloud provider after that is a
+/// cloud send. `SessionActivity.Kind.resolve` keeps its own (cloud-first) order
+/// for the read model, where the question is "what should this row say" and the
+/// explicit provider of a send that has already resolved wins; the two do not
+/// disagree about any conversation that reaches a dispatch, because this type
+/// is what the dispatch consults.
+///
+/// Pure, and that is the point: the send gate, the three dispatch branches and
+/// the store's record all take their answer from one value, so they cannot
+/// drift apart without a test noticing.
+nonisolated struct TurnAdmission: Equatable, Sendable {
+    /// Which backend's resources this send claims.
+    let kind: SessionActivity.Kind
+    /// Whether this send runs the agent loop, i.e. reads and resets the
+    /// process-global guard counters (`AgentHarness.beginAgentSearchGuard`).
+    /// See `TurnStore.hasAgentTurn` for why at most one of these may be live.
+    let runsAgentLoop: Bool
+
+    /// The admission decision for one conversation.
+    ///
+    /// - Parameters:
+    ///   - requestedAgentTools: the conversation's own agent-tools choice,
+    ///     already defaulted by the caller (`isAgentToolsEnabled ?? default`).
+    ///     Passed as a plain `Bool` rather than a `ChatSession` so this file
+    ///     keeps knowing nothing about chat sessions.
+    ///   - cloudProviderId: the provider the conversation resolves to, if any.
+    ///     Resolved by the caller because only it can reach the registry.
+    ///   - usesAppleFoundationModel: whether the conversation runs on the
+    ///     on-device model. Tested FIRST, matching the dispatch.
+    ///   - cloudModelSupportsTools: whether the resolved cloud model is
+    ///     registered as able to call tools. `nil` when no provider resolved.
+    static func resolve(
+        requestedAgentTools: Bool,
+        cloudProviderId: String?,
+        usesAppleFoundationModel: Bool,
+        cloudModelSupportsTools: Bool? = nil
+    ) -> TurnAdmission {
+        // Dispatch order: on-device first, then cloud, then the weights engine.
+        if usesAppleFoundationModel {
+            // Plain chat only. The system model has no tool loop, so it neither
+            // needs nor claims the shared agent surface — which is exactly why
+            // its record claims neither resource and a cloud turn can stream
+            // beside it.
+            return TurnAdmission(kind: .appleFoundationModel, runsAgentLoop: false)
+        }
+        if let cloudProviderId {
+            // The agent half of a cloud send is the conversation's request AND
+            // the model's capability: a model registered under the provider's
+            // no-tools key is sent as plain chat, and the send path says so in
+            // the transcript. An unregistered spec defaults to supporting tools,
+            // matching every other reader of the registry.
+            let requested = requestedAgentTools
+            let capable = cloudModelSupportsTools ?? true
+            return TurnAdmission(
+                kind: .cloud(providerId: cloudProviderId),
+                runsAgentLoop: requested && capable
+            )
+        }
+        return TurnAdmission(kind: .localWeights, runsAgentLoop: requestedAgentTools)
+    }
+}
+
 /// The live counters the header pill draws for ONE conversation.
 ///
 /// Keyed per conversation for the same reason every other fact in this file is:
@@ -153,8 +232,8 @@ nonisolated struct TurnIdentity: Equatable, Sendable {
 struct TurnStore {
     private(set) var records: [UUID: TurnRecord] = [:]
     private(set) var identities: [UUID: TurnIdentity] = [:]
-    /// The live counters of each turn, keyed with it and removed with it. See
-    /// `TurnTelemetry`.
+    /// The live counters of each turn, keyed with it and removed with it. Every
+    /// entry has a record; see `TurnTelemetry` and `setTelemetry`.
     private(set) var telemetry: [UUID: TurnTelemetry] = [:]
     /// Monotonic id for a live generation, minted once per launch. A cancelled
     /// task that has already been superseded (interrupt + replacement, or a
@@ -250,8 +329,20 @@ struct TurnStore {
     /// paths that need a specific turn ask for it: Stop names the VISIBLE
     /// conversation, a model swap names the engine's holder, and neither may
     /// guess.
+    ///
+    /// A LAUNCHED turn wins over a park, and a park is only named when nothing
+    /// launched. "Which of these holds the engine" is a question with an answer
+    /// only while at most one engine record carries a task — the send gate plus
+    /// the slot claim enforce it today, and no path can produce two — but
+    /// `records` is a dictionary, so the fallback order has to be the MEANINGFUL
+    /// one rather than map order. It matters: `stopEngineTurn` is what decides
+    /// whether a model swap may proceed, and it publishes a teardown only for a
+    /// turn that has a task. Naming a park while a running turn also held the
+    /// engine would stop the park and let the swap unmap the running turn's
+    /// mappings.
     var engineSessionId: UUID? {
-        records.first { $0.value.kind.isLocalWeights }?.key
+        let engine = records.filter { $0.value.kind.isLocalWeights }
+        return engine.first { $0.value.task != nil }?.key ?? engine.first?.key
     }
 
     /// The engine turn's live counters. Nil when the engine is idle, so the
@@ -426,9 +517,11 @@ struct TurnStore {
     mutating func end(_ sessionId: UUID?) {
         guard let sessionId, records[sessionId] != nil else { return }
         records.removeValue(forKey: sessionId)
-        // The counters describe the turn that just ended: leaving them behind
-        // would make the next turn in this conversation open wearing the
-        // previous one's speed.
+        // The counters describe the turn that just ended, so they leave with it:
+        // an entry with no record beside it is a figure for a conversation the
+        // store does not name, and `setTelemetry` refuses to create one. Both
+        // finalizers in `ContentView` therefore write the turn's last figure
+        // BEFORE calling this.
         telemetry.removeValue(forKey: sessionId)
         // A continuation that somehow arrives after the turn is over must not
         // inherit its mode; the next send resolves a fresh one at step 0.
@@ -451,7 +544,15 @@ struct TurnStore {
     /// Records a conversation's live counters. Called from the throttle that
     /// already gates the per-frame streaming writes, so this writes no more
     /// often than the view already redrew.
+    ///
+    /// Refuses when the conversation has no record, which is what makes
+    /// `telemetry` live and die with the turns it describes: a stream that
+    /// outlives its turn (a Stop, a superseded generation) cannot resurrect an
+    /// entry `end` already removed, and no writer can leave a figure behind for
+    /// a conversation the store does not name. The finalizers write their last
+    /// figure BEFORE ending the turn for that reason.
     mutating func setTelemetry(_ counters: TurnTelemetry, for sessionId: UUID) {
+        guard records[sessionId] != nil else { return }
         guard telemetry[sessionId] != counters else { return }
         telemetry[sessionId] = counters
     }

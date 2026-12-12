@@ -213,6 +213,34 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         XCTAssertFalse(store.isGenerating)
     }
 
+    /// `stopEngineTurn` is what decides whether a model swap may proceed, and it
+    /// publishes a teardown only for a turn with a task. A park has none: it
+    /// stands for a send that has not launched. So when a parked send and a
+    /// running turn are both on the engine — the gate plus the slot claim forbid
+    /// it today, and this pins the answer in case that ever changes — the
+    /// LAUNCHED turn must be the one named. Naming the park would stop it,
+    /// publish no teardown, and let the swap unmap the running turn's mappings.
+    func testTheEngineHolderIsALaunchedTurnBeforeAPark() {
+        var store = TurnStore()
+        let running = chatA
+        let parked = chatB
+        _ = store.park(sessionId: parked, kind: .localWeights, runsAgentLoop: true)
+        _ = store.begin(sessionId: running, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        store.setTask(Task<Void, Never> {}, for: running)
+
+        XCTAssertEqual(store.engineSessionIds, [running, parked], "both wait on the engine")
+        XCTAssertEqual(store.engineSessionId, running, "but only one of them is running")
+    }
+
+    /// A park is still named when it is the only engine record: the swap has to
+    /// cancel the wait it would otherwise launch over.
+    func testTheEngineHolderFallsBackToAPark() {
+        var store = TurnStore()
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
+
+        XCTAssertEqual(store.engineSessionId, chatA)
+    }
+
     // MARK: - Telemetry
 
     /// The header pill belongs to ONE conversation. Before this, two streams
@@ -246,6 +274,25 @@ final class ConcurrentTurnLogicTests: XCTestCase {
 
         store.end(chatA)
         XCTAssertEqual(store.telemetry(for: chatA), TurnTelemetry())
+        XCTAssertTrue(store.telemetry.isEmpty, "nothing is left for a conversation with no record")
+    }
+
+    /// The write a finished stream makes must not recreate an entry `end`
+    /// removed. A stream that outlives its turn — a Stop, a superseded
+    /// generation, a provider request already in flight — still tries to report
+    /// its last frame, and before this it re-created an entry for a conversation
+    /// with no record. The finalizers now write before `end`, and this is the
+    /// guard that makes the ordering load-bearing rather than incidental.
+    func testTelemetryCannotResurrectAnEntryForAnEndedTurn() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: false)
+        store.setTelemetry(TurnTelemetry(tokensPerSecond: 10, totalTokens: 1), for: chatA)
+
+        store.end(chatA)
+        store.setTelemetry(TurnTelemetry(tokensPerSecond: 99, totalTokens: 900), for: chatA)
+
+        XCTAssertEqual(store.telemetry(for: chatA), TurnTelemetry())
+        XCTAssertTrue(store.telemetry.isEmpty)
     }
 
     /// `forget` is the deletion path and must drop the counters too: a deleted
@@ -284,5 +331,132 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         _ = store.park(sessionId: chatC, kind: openAI, runsAgentLoop: false)
 
         XCTAssertEqual(store.liveSessionIds, [chatA, chatB, chatC])
+    }
+
+    // MARK: - Admission: one answer for the gate and the dispatch
+
+    /// The precedence the DISPATCH applies, isolated as pure logic.
+    ///
+    /// The window used to answer "which backend" twice, in two places, with one
+    /// precedence in each: `SessionActivity.Kind.resolve` put cloud ahead of the
+    /// on-device model, and the dispatch tested the on-device model first. A
+    /// conversation carrying both facts was therefore gated as a cloud send —
+    /// skipping the engine guard and the on-device capacity check — and launched
+    /// as an on-device turn, so a second on-device turn could start.
+    func testAdmissionTakesTheOnDeviceModelBeforeACloudAddress() {
+        let admission = TurnAdmission.resolve(
+            requestedAgentTools: true,
+            cloudProviderId: "openai",
+            usesAppleFoundationModel: true,
+            cloudModelSupportsTools: true
+        )
+
+        XCTAssertEqual(admission.kind, .appleFoundationModel, "the dispatch's own order decides")
+        XCTAssertFalse(admission.runsAgentLoop, "and the on-device model has no tool loop")
+    }
+
+    /// The on-device model is plain chat whatever the conversation asked for: it
+    /// has no tool loop, so its record claims neither the engine nor the shared
+    /// agent surface.
+    func testAdmissionNeverClaimsTheAgentSurfaceForTheOnDeviceModel() {
+        let admission = TurnAdmission.resolve(
+            requestedAgentTools: true,
+            cloudProviderId: nil,
+            usesAppleFoundationModel: true
+        )
+
+        XCTAssertEqual(admission.kind, .appleFoundationModel)
+        XCTAssertFalse(admission.runsAgentLoop)
+    }
+
+    /// A conversation that resolves a provider is a cloud send, and the agent
+    /// answer is its request AND the model's registered capability.
+    func testAdmissionResolvesACloudSendAndItsToolCapability() {
+        let capable = TurnAdmission.resolve(
+            requestedAgentTools: true,
+            cloudProviderId: "anthropic",
+            usesAppleFoundationModel: false,
+            cloudModelSupportsTools: true
+        )
+        XCTAssertEqual(capable.kind, anthropic)
+        XCTAssertTrue(capable.runsAgentLoop)
+
+        let noTools = TurnAdmission.resolve(
+            requestedAgentTools: true,
+            cloudProviderId: "anthropic",
+            usesAppleFoundationModel: false,
+            cloudModelSupportsTools: false
+        )
+        XCTAssertEqual(noTools.kind, anthropic)
+        XCTAssertFalse(noTools.runsAgentLoop, "the send path says so in the transcript and sends tools: []")
+
+        let notAsked = TurnAdmission.resolve(
+            requestedAgentTools: false,
+            cloudProviderId: "anthropic",
+            usesAppleFoundationModel: false,
+            cloudModelSupportsTools: true
+        )
+        XCTAssertFalse(notAsked.runsAgentLoop, "plain chat is what makes concurrent cloud turns safe")
+    }
+
+    /// An UNREGISTERED model defaults to supporting tools, matching every other
+    /// reader of the registry — the composer's tool toggle, the send path's own
+    /// branch, and `supportsVision`'s neighbours. A default of `false` here would
+    /// record a plain-chat turn and then launch an agent one.
+    func testAdmissionDefaultForAnUnregisteredCloudModelMatchesTheSendPath() {
+        let admission = TurnAdmission.resolve(
+            requestedAgentTools: true,
+            cloudProviderId: "openai",
+            usesAppleFoundationModel: false,
+            cloudModelSupportsTools: nil
+        )
+
+        XCTAssertTrue(admission.runsAgentLoop)
+    }
+
+    /// A conversation that names no provider runs on the weights engine, and
+    /// claims the shared agent surface whenever it asked for tools.
+    func testAdmissionFallsThroughToTheWeightsEngine() {
+        let agent = TurnAdmission.resolve(
+            requestedAgentTools: true,
+            cloudProviderId: nil,
+            usesAppleFoundationModel: false
+        )
+        XCTAssertEqual(agent.kind, .localWeights)
+        XCTAssertTrue(agent.runsAgentLoop)
+
+        let plain = TurnAdmission.resolve(
+            requestedAgentTools: false,
+            cloudProviderId: nil,
+            usesAppleFoundationModel: false
+        )
+        XCTAssertEqual(plain.kind, .localWeights)
+        XCTAssertFalse(plain.runsAgentLoop, "a plain local send claims no surface and resets no guards")
+    }
+
+    /// The admission is what the store RECORDS, so each case above lands as the
+    /// claims the gate just checked. This is the join the review asked for: the
+    /// mirroring is now one value travelling from the gate to the record.
+    func testEveryAdmissionLandsAsTheClaimsItsGateChecked() {
+        var store = TurnStore()
+        let cases: [(TurnAdmission, UUID)] = [
+            (TurnAdmission.resolve(requestedAgentTools: true, cloudProviderId: nil, usesAppleFoundationModel: false), chatA),
+            (TurnAdmission.resolve(requestedAgentTools: false, cloudProviderId: nil, usesAppleFoundationModel: false), chatB),
+            (TurnAdmission.resolve(requestedAgentTools: false, cloudProviderId: "openai", usesAppleFoundationModel: false, cloudModelSupportsTools: nil), chatC)
+        ]
+        for (admission, sessionId) in cases {
+            _ = store.begin(
+                sessionId: sessionId,
+                isContinuation: false,
+                kind: admission.kind,
+                runsAgentLoop: admission.runsAgentLoop
+            )
+        }
+
+        let plainLocal = cases[1].0
+        XCTAssertFalse(plainLocal.runsAgentLoop)
+        XCTAssertEqual(store.engineSessionIds, [chatA, chatB], "both local records hold the engine")
+        XCTAssertEqual(store.agentSessionIds, [chatA], "only the agent one holds the surface")
+        XCTAssertEqual(store.records[chatC]?.kind, openAI)
     }
 }

@@ -4156,6 +4156,13 @@ public final class AgentHarness {
 
     /// Resets guard state at the start of a new task and re-exposes `web_search` in case a
     /// previous run unloaded it.
+    ///
+    /// This is the AGENT turn's entry point and only an agent turn may call it:
+    /// every counter it clears belongs to the single live agent turn the send
+    /// gate admits (`TurnStore.hasAgentTurn`). A turn that does not run the tool
+    /// loop has no streaks of its own to start, and clearing somebody else's is
+    /// the failure that gate exists to prevent — so such a turn calls
+    /// `reloadWebSearchIfNeeded` instead.
     public func beginAgentSearchGuard() {
         webSearchQueryCount.removeAll()
         totalSearchesInRun = 0
@@ -4169,6 +4176,22 @@ public final class AgentHarness {
         maxRepeatedToolCallCount = 0
         recentSearchResultURLs.removeAll()
         consecutiveWebFetchFailures = 0
+        reloadWebSearchIfNeeded()
+    }
+
+    /// Re-exposes `web_search` in the registry without touching any guard
+    /// counter, for a turn that builds a tools section but runs no tool loop.
+    ///
+    /// The split exists because `beginAgentSearchGuard` does two independent
+    /// jobs: it re-exposes the search tool (needed by ANY turn whose prompt
+    /// renders `<tools>`, because `buildSystemPrompt` reads the live registry)
+    /// and it resets the loop guards (needed only by the turn that is about to
+    /// use them). Calling the combined method from a plain-chat local send wiped
+    /// a concurrent cloud agent turn's repeat/failure streaks mid-run.
+    ///
+    /// Idempotent, and it does not force a grammar sync when nothing changed:
+    /// `loadTool` already owns that.
+    public func reloadWebSearchIfNeeded() {
         if tools["web_search"] != nil && loadedTools["web_search"] == nil {
             _ = try? loadTool(named: "web_search")
         }

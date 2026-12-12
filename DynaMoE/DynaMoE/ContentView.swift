@@ -434,61 +434,54 @@ struct ContentView: View {
         turns.ownsTurn(sessionId: sessionId, generationId: id)
     }
 
-    /// The backend a turn is about to run on, resolved from the conversation it
-    /// belongs to. See `SessionActivity.Kind.resolve` for the precedence, which
-    /// is the same one the send path and `publishSessionActivity` use.
+    /// A send's admission decision, plus the cloud resolution it was made from.
+    ///
+    /// Both halves travel together because the gate and the dispatch must not
+    /// consult two different answers: the kind decides which resource the send
+    /// competes for, and the same kind decides which branch launches it. Handing
+    /// the cloud resolution along means the dispatch cannot re-resolve to a
+    /// different provider than the one the admission was judged against (which
+    /// is why the dispatch reads the kind and this resolution together, never a
+    /// fresh call).
+    private struct SendAdmission {
+        let turn: TurnAdmission
+        let cloud: (provider: CloudProvider, providerModelId: String)?
+    }
+
+    /// The admission decision for a conversation, from the window's facts.
     ///
     /// Resolved at ADMISSION and carried by value on the record, so a model
     /// switch that lands mid-turn cannot move a running turn onto a different
     /// backend's row — or, worse, out of the set that holds the engine.
-    private func resolvedTurnKind(
-        sessionId: UUID?,
-        explicitProvider: CloudProvider? = nil
-    ) -> SessionActivity.Kind {
+    ///
+    /// The DECISION itself is `TurnAdmission.resolve`, pure and tested; this is
+    /// only the window's half — reading the conversation, the registry and the
+    /// installed backend. Everything downstream (the gate, the record, the three
+    /// dispatch branches) reads this one value.
+    private func sendAdmission(for sessionId: UUID?) -> SendAdmission {
         let session = sessionId.flatMap { id in sessions.first(where: { $0.id == id }) }
-        return SessionActivity.Kind.resolve(
-            explicitProviderId: explicitProvider?.id,
-            standingKind: nil,
-            cloudProviderId: session.flatMap { cloudModelResolution(for: $0)?.provider.id },
-            usesAppleFoundationModel: session.map(sessionUsesAppleFoundationModel) ?? false
-        )
-    }
-
-    /// Whether a send on this backend runs the agent loop.
-    ///
-    /// Three separate facts decide it, and the send path already resolves all
-    /// three later for the prompt and the tool surface: the conversation asked
-    /// for tools, the backend can call them at all, and — for the on-device
-    /// model — there is no tool loop to run. The store needs the answer at
-    /// ADMISSION, though, because that is when the turn claims the shared agent
-    /// surface; resolving it later would let two agent turns past the gate
-    /// before either recorded anything.
-    ///
-    /// Mirrors the branches in `handleSendMessage` exactly. A divergence shows
-    /// up as a turn that claims the surface and does not use it (too strict, an
-    /// agent turn refused for nothing) or one that uses it and never claimed it
-    /// (too loose, the guards reset under a live turn) — both visible in the
-    /// slice-4 tests, neither silent.
-    private func resolvedTurnRunsAgentLoop(
-        session: ChatSession?,
-        kind: SessionActivity.Kind
-    ) -> Bool {
-        guard let session else { return false }
-        let requested = session.isAgentToolsEnabled ?? defaultAgentToolsEnabled
-        guard requested else { return false }
-        switch kind {
-        case .localWeights:
-            return true
-        case .appleFoundationModel:
-            // Plain chat only: the system model has no tool loop, so it neither
-            // needs nor claims the agent surface.
-            return false
-        case .cloud:
-            guard let cloud = cloudModelResolution(for: session) else { return false }
+        let cloud = session.flatMap { cloudModelResolution(for: $0) }
+        // Only a conversation that resolved a provider can have a tool-capable
+        // cloud model, and only a conversation that asked for tools cares. Read
+        // it behind both so an ordinary send does not walk the registry's model
+        // list — which grows with the catalog — to answer a question it did not
+        // ask.
+        let requestedTools = session.map { $0.isAgentToolsEnabled ?? defaultAgentToolsEnabled } ?? false
+        let cloudSupportsTools: Bool? = {
+            guard requestedTools, let cloud else { return nil }
             let spec = CloudModelRegistry.registeredSpecs(for: cloud.provider)
                 .first { $0.providerModelId == cloud.providerModelId }
             return spec?.supportsTools ?? true
-        }
+        }()
+        return SendAdmission(
+            turn: TurnAdmission.resolve(
+                requestedAgentTools: requestedTools,
+                cloudProviderId: cloud?.provider.id,
+                usesAppleFoundationModel: session.map(sessionUsesAppleFoundationModel) ?? false,
+                cloudModelSupportsTools: cloudSupportsTools
+            ),
+            cloud: cloud
+        )
     }
 
     /// The live counters of the conversation on screen, for the header pill.
@@ -4541,7 +4534,18 @@ struct ContentView: View {
         // What this send will actually be, resolved BEFORE the gates: every
         // gate below is about one backend's resources, and answering them all
         // with the same flag is what serialised the whole app.
-        let sendKind = resolvedTurnKind(sessionId: currentSessionId)
+        //
+        // One value, read by every gate here and by the dispatch below. The
+        // backend and the agent answer are decided together, by a pure function,
+        // because the two hand-mirrored resolvers this replaces had already
+        // drifted: `resolvedTurnKind` preferred cloud over the on-device model
+        // while the dispatch tested the on-device model first, so a conversation
+        // carrying both facts was gated as a cloud send and launched as an
+        // on-device turn — skipping the engine guard AND the on-device capacity
+        // check.
+        let admission = sendAdmission(for: currentSessionId)
+        let sendKind = admission.turn.kind
+        let sendRunsAgentLoop = admission.turn.runsAgentLoop
         let sendUsesEngine = sendKind.isLocalWeights
         if sendUsesEngine {
             guard generationTeardownTask == nil else { return false }
@@ -4571,14 +4575,6 @@ struct ContentView: View {
             // composer already draws this chat's own turn as a Stop control.
             return false
         }
-        // The conversation's agent surface, resolved once for the whole send.
-        // Resolved here rather than below because two of the gates are about it:
-        // a turn runs the tool loop when the conversation asked for it and the
-        // model can call tools at all.
-        let sendRunsAgentLoop = resolvedTurnRunsAgentLoop(
-            session: sessions[sessionIdx],
-            kind: sendKind
-        )
         if sendKind.isAppleFoundationModel, turns.hasAppleFoundationModelTurn {
             let busyIn = turns.afmSessionIds
                 .compactMap { id in sessions.first(where: { $0.id == id }) }
@@ -4649,12 +4645,12 @@ struct ContentView: View {
         // fresh chats) until the app relaunched. The Apple Foundation Model
         // backend has no tokenizer/summary at all, so its sessions must pass
         // this gate on the system-model exemption alone.
-        let sendSessionUsesAFM = sessionUsesAppleFoundationModel(sessions[sessionIdx])
-        // A connected cloud provider is the third non-weights backend, so it
-        // passes the same gate exemption the system model does.
-        let sendSessionUsesCloud = cloudModelResolution(for: sessions[sessionIdx]) != nil
         let weightsEngineReady = tokenizer != nil && summary != nil
-        guard AppleFoundationModelService.sendGateAllowsSend(hasEngine: weightsEngineReady, sessionUsesSystemModel: sendSessionUsesAFM || sendSessionUsesCloud) else {
+        // Every non-weights backend passes the same gate exemption: the on-device
+        // model and a connected cloud provider, which is the split the admission
+        // above already made. Reading it rather than re-resolving is what keeps
+        // this gate describing the turn the dispatch will take.
+        guard AppleFoundationModelService.sendGateAllowsSend(hasEngine: weightsEngineReady, sessionUsesSystemModel: !sendUsesEngine) else {
             let err = "⚠️ No model loaded — select a model in Settings (bottom left) before sending."
             showStatus(err, kind: .warning)
             return false
@@ -4675,7 +4671,7 @@ struct ContentView: View {
         // the whole set, and every other caller is async and takes the read
         // off the main actor entirely.
         let relayCandidates: [String]
-        if !sendSessionUsesCloud {
+        if sendKind.isCloud {
             relayCandidates = gatherCompletedSubagentRelayResponsesSynchronously(forSession: currentSessionId)
         } else {
             relayCandidates = []
@@ -4743,7 +4739,13 @@ struct ContentView: View {
         // tokenizer, Metal buffers, KV/prefix cache, or tool harness. Route the
         // turn to its own generation path before any chat-template formatting,
         // grammar, or agent machinery engages. Plain chat only in this phase.
-        if sendSessionUsesAFM {
+        //
+        // Tested by the ADMISSION's kind rather than by re-resolving the
+        // conversation, because the gate above admitted this send as that kind:
+        // a conversation whose fields could be read two ways must be launched as
+        // the backend it was judged against, or it claims one backend's
+        // resources and uses another's.
+        if sendKind.isAppleFoundationModel {
             let conversationDate = sessions[sessionIdx].createdAt
             let afmSystemPrompt = ModelConfig.buildEffectiveSystemPrompt(
                 userPrompt: systemPrompt,
@@ -4861,7 +4863,13 @@ struct ContentView: View {
         // rides the provider's NATIVE function calling: schemas travel in the
         // request's `tools`, so the local XML tool dialect prompt must not be
         // injected — only the procedural guidance is.
-        if let cloud = cloudModelResolution(for: sendSession) {
+        //
+        // The provider and the agent answer come from the ADMISSION rather than
+        // from a second resolution: the gate above admitted this send as a
+        // cloud turn (so the cloud half is non-nil — an unresolved selection was
+        // refused there), and the agent answer it judged is the one the record
+        // claims, so re-deriving either here is how the two drift.
+        if sendKind.isCloud, let cloud = admission.cloud {
             // The compaction digest is deliberately NOT folded in here. An
             // auto-compaction can run between this turn's steps, and a digest
             // captured at send time would be the pre-compaction one for every
@@ -4876,11 +4884,8 @@ struct ContentView: View {
                 currentDate: sessions[sessionIdx].createdAt
             ).trimmingCharacters(in: .whitespacesAndNewlines)
             let agentToolsRequested = sessions[sessionIdx].isAgentToolsEnabled ?? defaultAgentToolsEnabled
-            let cloudSpec = CloudModelRegistry.registeredSpecs(for: cloud.provider)
-                .first { $0.providerModelId == cloud.providerModelId }
-            let cloudSupportsTools = cloudSpec?.supportsTools ?? true
-            let cloudAgentMode = agentToolsRequested && cloudSupportsTools
-            if agentToolsRequested && !cloudSupportsTools {
+            let cloudAgentMode = sendRunsAgentLoop
+            if agentToolsRequested && !cloudAgentMode {
                 // Park the notice in the transcript rather than the status
                 // line: "this model cannot call tools" is a property of the
                 // model that applies to every turn, so it belongs in the
@@ -4898,6 +4903,8 @@ struct ContentView: View {
                     )
                 }
             } else if cloudAgentMode {
+                // Only an AGENT turn resets the shared guards. See the local
+                // branch below for why a plain turn must not.
                 AgentHarness.shared.beginAgentSearchGuard()
                 cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(mode: sessionMode)
             }
@@ -4914,12 +4921,35 @@ struct ContentView: View {
             ))
         }
 
-        // Runs BEFORE the system prompt is built: beginAgentSearchGuard (re)loads
-        // `web_search` into the registry, and buildSystemPrompt renders <tools> from
-        // the live registry. Calling it after the build left the first prompt of a
-        // fresh process advertising only the fundamental tools while the grammar
-        // accepted web_search — the model could call a tool the prompt denied having.
-        AgentHarness.shared.beginAgentSearchGuard()
+        // Runs BEFORE the system prompt is built.
+        //
+        // It does two jobs. The first is needed by every weights turn: it
+        // (re)loads `web_search` into the registry, and `buildSystemPrompt`
+        // renders `<tools>` from the live registry — building the prompt first
+        // left a fresh process advertising only the fundamental tools while the
+        // grammar accepted `web_search`, so the model could call a tool the
+        // prompt denied having.
+        //
+        // The second job is why this is now gated: it ZEROES every loop-guard
+        // counter on the process-global harness — `repeatedToolCallCounts`,
+        // `consecutiveEmptyToolCalls`, `consecutiveFailedToolCalls`,
+        // `webSearchDisabled`, and the rest. Those counters belong to whichever
+        // AGENT turn is live, and `TurnStore.hasAgentTurn` admits only one at a
+        // time precisely so two of them cannot disagree about them. A plain
+        // local send (agent tools off, so `runsAgentLoop == false` and the gate
+        // above never claimed the surface) is admitted alongside a cloud agent
+        // turn in another conversation; resetting here would wipe that turn's
+        // repeat and failure streaks mid-run, which is the exact failure
+        // `hasAgentTurn` exists to prevent — the guard would let a loop it
+        // exists to break run to the step cap.
+        //
+        // So the two jobs are split: every weights turn re-exposes `web_search`
+        // (idempotent, and a no-op when nothing unloaded it), and only the turn
+        // that claims the shared surface resets the streaks.
+        AgentHarness.shared.reloadWebSearchIfNeeded()
+        if sendRunsAgentLoop {
+            AgentHarness.shared.beginAgentSearchGuard()
+        }
 
         // Build prompt formatted with chat template
         var promptString = ""
@@ -6287,11 +6317,16 @@ struct ContentView: View {
             let approxTokens = AppleFoundationModelService.approximateTokenCount(for: finalText)
             let finalTokPerSec = Double(approxTokens) / finalElapsed
 
-            self.endTurn(sessionId)
+            // BEFORE `endTurn`, not after: the counters describe the turn that
+            // is ending, and a write that lands afterwards would report a figure
+            // for a conversation the store no longer names. The row is drawn
+            // from the message's own stats by then, so this is the last write
+            // that store entry ever gets.
             self.turns.setTelemetry(
                 TurnTelemetry(tokensPerSecond: finalTokPerSec, totalTokens: approxTokens),
                 for: sessionId
             )
+            self.endTurn(sessionId)
             self.showStatus("🍎 Generated ~\(approxTokens) tokens in \(String(format: "%.2f", finalElapsed * 1000.0)) ms (\(String(format: "%.1f", finalTokPerSec)) tok/s)")
 
             if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
@@ -7634,11 +7669,14 @@ struct ContentView: View {
                     )
                 }
 
-                self.endTurn(sessionId)
+                // Before `endTurn`, like the on-device finalizer: a figure
+                // written for a conversation the store no longer names is a
+                // report about nothing.
                 self.turns.setTelemetry(
                     TurnTelemetry(tokensPerSecond: finalTokPerSec, totalTokens: generatedTokens),
                     for: sessionId
                 )
+                self.endTurn(sessionId)
                 let turnCost = runTotals.report
                 // `4.20 s` rather than "in 4200.00 ms": the old phrasing put the
                 // duration straight after the token counts, so "… in 4200.00 ms"
@@ -9028,16 +9066,21 @@ struct ContentView: View {
                 // handle and the prefix cache now, so this task must not touch any
                 // of them (nor schedule another turn).
                 guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                // The final counters go in BEFORE the record leaves, so every
+                // writer in this file reaches a live record. A turn that is
+                // CONTINUING keeps its record — the next step re-asserts it and
+                // hands its own task handle forward — so its counters are just
+                // the step's last frame.
+                self.turns.setTelemetry(
+                    TurnTelemetry(tokensPerSecond: finalTokPerSec, totalTokens: tokensGenerated),
+                    for: turnSessionId
+                )
                 // A turn that is CONTINUING keeps its record: the next step
                 // re-asserts it and hands its own task handle forward. Endings
                 // are for turns that are over.
                 if !willContinueAgent, !willRecoverEmptyReply {
                     self.endTurn(turnSessionId)
                 }
-                self.turns.setTelemetry(
-                    TurnTelemetry(tokensPerSecond: finalTokPerSec, totalTokens: tokensGenerated),
-                    for: turnSessionId
-                )
                 let finalJetSpecBadge = effectiveJetSpec && result.jetSpecDraftProposed > 0 ? " (JetSpec τ=\(String(format: "%.1f", result.jetSpecMeanTau)), \(result.jetSpecDraftAccepted) draft tokens accepted)" : ""
                 if !willContinueAgent {
                     self.showStatus("✨ Generated \(tokensGenerated) tokens in \(String(format: "%.2f", finalElapsedMs)) ms (\(String(format: "%.1f", finalTokPerSec)) tok/s)\(finalJetSpecBadge)")

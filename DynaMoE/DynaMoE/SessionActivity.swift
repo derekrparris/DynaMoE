@@ -5,12 +5,14 @@
 //  Which conversations are working right now, and on what.
 //
 //  The window knows this as `TurnStore` (`TurnStore.swift`): the live turns,
-//  keyed by the conversation each writes into. Exactly one turn can be in flight
-//  today — the weights engine is single-flight and every send path refuses while
-//  any record stands — so the store is enough to gate a send and to draw one
-//  Stop button. It is not enough to answer "which rows in the left pane are
-//  live, and are they local or remote", which is the question the sidebar asks
-//  once per row, per frame.
+//  keyed by the conversation each writes into. Several of them can be in flight
+//  at once — the engine and the on-device model are each held at capacity one,
+//  the shared agent surface admits one agent turn, and a plain-chat cloud turn
+//  contends for none of them — so the store answers "may this send start", and
+//  each conversation's composer draws its own Stop from its own record. It is
+//  not enough to answer "which rows in the left pane are live, and are they
+//  local or remote", which is the question the sidebar asks once per row, per
+//  frame.
 //
 //  This is the read model for that question. It is deliberately a SEPARATE
 //  registry rather than a computed property over the window's state:
@@ -27,12 +29,13 @@
 //    reader can compare two entries without touching either.
 //
 //  Nothing here decides anything. The turn machinery still owns the truth
-//  (`TurnStore.isGenerating` gates sends, `TurnStore.ownsTurn` guards state);
-//  this mirrors it so the pane can draw it. `ContentView.endTurn` — the one
-//  terminator of a turn — ends that session's entry synchronously, so no exit
-//  path can forget it, and the falling generating flag reconciles any row no
-//  record names. A stuck indicator has no path to survive: it is impossible
-//  rather than merely unlikely.
+//  (`TurnStore.hasEngineTurn` / `hasAgentTurn` / `hasAppleFoundationModelTurn`
+//  gate a send, `TurnStore.ownsTurn` guards state); this mirrors it so the pane
+//  can draw it. `ContentView.endTurn` — the terminator every exit path calls —
+//  ends that session's entry synchronously, so no exit path can forget it, and
+//  `reconcileSessionActivity` clears any row `turns.liveSessionIds` does not
+//  name. A stuck indicator has no path to survive: it is impossible rather than
+//  merely unlikely.
 //
 
 import Foundation
@@ -167,25 +170,25 @@ final class SessionActivityRegistry: ObservableObject {
     /// sessions: `ImageAttachmentStore.prune(liveSessionIds:)` means "every
     /// conversation that still exists", and the two must not read alike.
     ///
-    /// No app caller yet (tests only). Slice 4 uses it where retention and
-    /// model switching currently assume one turn: protect
-    /// `runningSessionIds ∪ SubagentManager.liveRunSessionIds` instead of the
-    /// single generating session.
+    /// Read by `ContentView.reconcileSessionActivity` as the set of rows that
+    /// must be accounted for, and by retention alongside
+    /// `SubagentManager.liveRunSessionIds`.
     var runningSessionIds: Set<UUID> { Set(activities.keys) }
 
-    /// True while any conversation is on the weights engine. Exactly one row
-    /// may ever show the local mark, and this is what the bottom status pill
-    /// reads so it cannot disagree with them.
+    /// True while any conversation is on the weights engine. At most one row
+    /// may ever show the local mark — the engine is single-flight — and this is
+    /// what the bottom status pill reads so it cannot disagree with them.
     var hasLocalTurn: Bool {
         activities.values.contains { $0.kind.isLocalWeights }
     }
 
     /// True while any conversation is working, local or remote.
     ///
-    /// No app caller yet (tests only): today's single-turn UI has nothing to
-    /// ask it. Slice 4 is what needs it, for the controls that must stay
-    /// enabled while SOME turn runs (the `switchModel` teardown guard reads
-    /// the local half via `hasLocalTurn`).
+    /// No app caller yet (tests only): the controls that must stay enabled
+    /// while SOME turn runs ask the store instead, and the `switchModel`
+    /// teardown guard reads the LOCAL half via `hasLocalTurn` and
+    /// `turns.hasEngineTurn`. Kept because it is the honest question a
+    /// multi-turn UI eventually asks, and because the tests pin it.
     var hasLiveTurn: Bool { !activities.isEmpty }
 
     func activity(for sessionId: UUID) -> SessionActivity? {
