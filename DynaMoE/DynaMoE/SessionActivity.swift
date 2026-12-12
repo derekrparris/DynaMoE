@@ -4,13 +4,13 @@
 //
 //  Which conversations are working right now, and on what.
 //
-//  The window has always known this as a single boolean (`isGeneratingText`)
-//  paired with a single owner (`generatingSessionId`), because exactly one turn
-//  can be in flight: the weights engine is single-flight, and every send path
-//  refuses while that flag is set. That pair is enough to gate a send and to
-//  draw one Stop button; it is not enough to answer "which rows in the left
-//  pane are live, and are they local or remote", which is the question the
-//  sidebar asks once per row, per frame.
+//  The window knows this as `TurnStore` (`TurnStore.swift`): the live turns,
+//  keyed by the conversation each writes into. Exactly one turn can be in flight
+//  today — the weights engine is single-flight and every send path refuses while
+//  any record stands — so the store is enough to gate a send and to draw one
+//  Stop button. It is not enough to answer "which rows in the left pane are
+//  live, and are they local or remote", which is the question the sidebar asks
+//  once per row, per frame.
 //
 //  This is the read model for that question. It is deliberately a SEPARATE
 //  registry rather than a computed property over the window's state:
@@ -27,11 +27,12 @@
 //    reader can compare two entries without touching either.
 //
 //  Nothing here decides anything. The turn machinery still owns the truth
-//  (`isGeneratingText` gates sends, `ownsGeneration` guards state); this mirrors
-//  it so the pane can draw it. Every terminal path ends its own session's entry
-//  synchronously (see `ContentView.endSessionActivity`), and the falling
-//  `isGeneratingText` flag reconciles the rest, so a stuck indicator has no
-//  path to survive: it is impossible rather than merely unlikely.
+//  (`TurnStore.isGenerating` gates sends, `TurnStore.ownsTurn` guards state);
+//  this mirrors it so the pane can draw it. `ContentView.endTurn` — the one
+//  terminator of a turn — ends that session's entry synchronously, so no exit
+//  path can forget it, and the falling generating flag reconciles any row no
+//  record names. A stuck indicator has no path to survive: it is impossible
+//  rather than merely unlikely.
 //
 
 import Foundation
@@ -230,23 +231,6 @@ final class SessionActivityRegistry: ObservableObject {
     func end(sessionId: UUID) {
         guard activities[sessionId] != nil else { return }
         activities.removeValue(forKey: sessionId)
-    }
-
-    /// Forgets every turn.
-    ///
-    /// The reconciliation `ContentView` runs when the window's generating flag
-    /// falls: with one turn in flight, "the flag is down" means nothing is
-    /// running, so any entry still standing is stale and clearing it is what
-    /// keeps an indicator from outliving its turn.
-    ///
-    /// This is the one line slice 4 must DELETE rather than add beside: once
-    /// several turns can be live at once, "the flag fell" no longer means
-    /// "nothing is running", and clearing every row here would blank the clocks
-    /// of turns still queued behind the one that ended. Slice 4 replaces it with
-    /// an `end(sessionId:)` for the session whose turn actually finished.
-    func endAll() {
-        guard !activities.isEmpty else { return }
-        activities.removeAll()
     }
 }
 
