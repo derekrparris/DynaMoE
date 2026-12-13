@@ -700,3 +700,174 @@ final class EngineInstallRequirementTests: XCTestCase {
         XCTAssertFalse(store.hasEngineTurn)
     }
 }
+
+// MARK: - Slice 5b: the grammar registry has one writer per instant
+
+/// The plan's fourth 5b invariant, and the only one that is observable without
+/// a model: a same-mode agent send must not rebuild the shared grammar registry
+/// under a turn that is already streaming.
+///
+/// `setActiveMode` is the caller that made this reachable. It early-returns only
+/// from the mode FLIP and then re-asserts the registry on every invocation, and
+/// `syncGrammar` deferred only while `CompletionEngine.isActive` — which a cloud
+/// turn never makes true. So a second agent send in the same mode rebuilt the
+/// vocabulary the first turn's next token was being drawn against.
+///
+/// These cases assert REACHABILITY, not appearance: the harness reports whether a
+/// rebuild was refused by leaving `grammarSyncDeferred` set, and the registry's
+/// name set is read directly. That is the closest a window-free test gets to
+/// "the registry did not move", and it is exactly the decision that was wrong.
+///
+/// The registry and the active mode are process-global (the target is
+/// app-hosted), so every case restores both.
+final class TurnGrammarWriterTests: XCTestCase {
+
+    private var savedRegistry: GrammarToolRegistry!
+    private var savedMode: AgentMode!
+
+    override func setUp() {
+        super.setUp()
+        savedRegistry = GrammarConstrainedSampler.shared.snapshotRegistry()
+        savedMode = AgentHarness.shared.activeMode
+    }
+
+    override func tearDown() {
+        // Mode first, for the reason `TurnToolMaskTests` gives: `setActiveMode`
+        // rebuilds from the harness catalog, so the snapshot restore is last.
+        AgentHarness.shared.setActiveMode(savedMode)
+        GrammarConstrainedSampler.shared.restoreRegistry(savedRegistry)
+        super.tearDown()
+    }
+
+    /// Invariant 4. A same-mode re-assertion while a neighbour generates defers
+    /// the rebuild instead of performing it.
+    ///
+    /// The mode is asserted twice so the SECOND call is the re-assertion case
+    /// (the first is the flip, which must still rebuild — a plan turn's grammar
+    /// has to arrive before its first token).
+    func testASameModeReassertionDefersWhileANeighbourGenerates() {
+        AgentHarness.shared.setActiveMode(.code)
+        let settled = GrammarConstrainedSampler.shared.snapshotRegistry()
+        XCTAssertFalse(settled.names.isEmpty, "the harness has a catalog to install")
+
+        // A neighbour generating: the re-assertion must not rebuild.
+        AgentHarness.$anotherTurnIsGenerating.withValue(true) {
+            AgentHarness.shared.setActiveMode(.code)
+        }
+        // The registry cannot be observed as "unchanged" here — it was already
+        // correct — so the assertion is on the DEFERRAL, which is what the next
+        // idle assertion flushes. Without the guard the call rebuilt and left
+        // nothing pending.
+        XCTAssertTrue(
+            AgentHarness.shared.grammarSyncIsDeferredForTesting,
+            "a re-assertion under a live neighbour must be deferred, not performed"
+        )
+    }
+
+    /// The control: the same re-assertion with nobody else generating rebuilds,
+    /// which is what proves the case above is measuring the guard and not a
+    /// harness that never syncs.
+    func testASameModeReassertionRebuildsWhenNoNeighbourGenerates() {
+        AgentHarness.shared.setActiveMode(.code)
+        // Flush anything the flip left pending, so the assertion below is about
+        // THIS call rather than the previous one.
+        AgentHarness.$anotherTurnIsGenerating.withValue(false) {
+            AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+        }
+        XCTAssertFalse(
+            AgentHarness.shared.grammarSyncIsDeferredForTesting,
+            "precondition: nothing pending before the call under test"
+        )
+
+        AgentHarness.$anotherTurnIsGenerating.withValue(false) {
+            AgentHarness.shared.setActiveMode(.code)
+        }
+        XCTAssertFalse(
+            AgentHarness.shared.grammarSyncIsDeferredForTesting,
+            "with the surface settled and no neighbour, the re-assertion rebuilds"
+        )
+    }
+
+    /// The mode FLIP must be UNCHANGED by the neighbour signal — the property
+    /// that matters, asserted as an A/B rather than against "not deferred".
+    ///
+    /// Writing this as "the flip rebuilds" was wrong twice over. It is not the
+    /// invariant (the invariant is that the signal does not govern the flip), and
+    /// it is not true in an app-hosted test, where `CompletionEngine.isActive`
+    /// can be true for reasons of its own — a scoped mask left installed by
+    /// another suite makes it true, and the flip defers on THAT.
+    ///
+    /// So both arms run the identical flip from the identical starting mode and
+    /// must land in the identical state. If the guard ever leaked onto the flip
+    /// path, the neighbour arm would defer where the quiet arm rebuilt, and the
+    /// two would differ.
+    func testTheNeighbourSignalDoesNotGovernAModeFlip() {
+        let quiet = flipAndObserve(from: .code, to: .plan, neighbour: false)
+        let busy = flipAndObserve(from: .code, to: .plan, neighbour: true)
+        XCTAssertEqual(
+            quiet, busy,
+            "a mode change must behave the same whether or not a neighbour generates"
+        )
+        XCTAssertEqual(AgentHarness.shared.activeMode, .plan)
+    }
+
+    /// Runs one flip from `start` to `end` under `neighbour` and reports
+    /// (deferral after the call). Leaves the harness at `start` for the next arm.
+    private func flipAndObserve(from start: AgentMode, to end: AgentMode, neighbour: Bool) -> Bool {
+        AgentHarness.shared.setActiveMode(start)
+        AgentHarness.$anotherTurnIsGenerating.withValue(false) {
+            AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+        }
+        let before = AgentHarness.shared.grammarSyncIsDeferredForTesting
+        AgentHarness.$anotherTurnIsGenerating.withValue(neighbour) {
+            AgentHarness.shared.setActiveMode(end)
+        }
+        let after = AgentHarness.shared.grammarSyncIsDeferredForTesting
+        // Compared as a DELTA so the engine's own state cancels out of both arms.
+        return after != before
+    }
+
+    /// A `tools_load` is NOT deferred by the neighbour signal, and that is the
+    /// correction a test forced.
+    ///
+    /// The first version of this work put the neighbour test inside
+    /// `syncGrammar`, which is the `tools_load` path — and the mode-flip case
+    /// above then failed, because a plan turn's flip reaches the rebuild through
+    /// the same method and was left mis-grammared. The guard belongs on the
+    /// RE-ASSERTION in `setActiveMode`, which is the only call that rebuilds
+    /// without changing anything.
+    ///
+    /// A load has to keep rebuilding for a different reason: the registry is read
+    /// by the weights engine (`isActive`, checked above it) and by a scoped-mask
+    /// turn (`registerAppTools` refuses while one owns the registry). A cloud
+    /// neighbour reads `loadedTools` — the shared SET, which is the other half of
+    /// this slice and not a deferral question at all.
+    func testAToolLoadStillRebuildsUnderALiveNeighbour() throws {
+        AgentHarness.shared.setActiveMode(.code)
+        AgentHarness.$anotherTurnIsGenerating.withValue(false) {
+            AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+        }
+        XCTAssertFalse(AgentHarness.shared.grammarSyncIsDeferredForTesting)
+
+        _ = try? AgentHarness.shared.loadTool(named: "web_fetch")
+        defer {
+            _ = try? AgentHarness.shared.unloadTool(named: "web_fetch")
+            AgentHarness.$anotherTurnIsGenerating.withValue(false) {
+                AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+            }
+        }
+        AgentHarness.$anotherTurnIsGenerating.withValue(false) {
+            AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+        }
+
+        // Unloaded under the signal: the grammar must follow the set the engine
+        // will read, so this rebuild proceeds.
+        AgentHarness.$anotherTurnIsGenerating.withValue(true) {
+            _ = try? AgentHarness.shared.unloadTool(named: "web_fetch")
+        }
+        XCTAssertFalse(
+            AgentHarness.shared.grammarSyncIsDeferredForTesting,
+            "a tools_load/unload rebuilds even beside a neighbour: it is not the re-assertion case"
+        )
+    }
+}

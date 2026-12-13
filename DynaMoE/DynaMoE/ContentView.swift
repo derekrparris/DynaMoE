@@ -5027,8 +5027,20 @@ struct ContentView: View {
         // already holding this mode or finds no agent turn to disturb. This is
         // the whole of what "same mode is safe" rests on, so it holds only for
         // as long as that gate does.
+        //
+        // The grammar rule is published around this call (slice 5b): the gate
+        // refuses a DIFFERENT mode, but a same-mode send still re-asserts the
+        // shared registry, and `setActiveMode` rebuilds it unconditionally. With
+        // a neighbour generating, that rebuild replaces the vocabulary the
+        // neighbour's next token is drawn against. `anotherTurnIsGenerating`
+        // makes the re-assertion defer instead, which costs this send nothing:
+        // the mode it asserts is the one already installed.
         if sendRunsAgentLoop {
-            AgentHarness.shared.setActiveMode(sessionMode)
+            AgentHarness.$anotherTurnIsGenerating.withValue(
+                !turns.liveSessionIds.isEmpty
+            ) {
+                AgentHarness.shared.setActiveMode(sessionMode)
+            }
         }
         let sessionModelName = modelDisplayName(for: sendSession)
         let modelSupportsThinking = supportsThinking(for: sendSession)
@@ -6313,6 +6325,40 @@ struct ContentView: View {
     /// `.streaming`: a turn whose first agent step is a tool call has not
     /// produced a token yet, and marking it "generating" on the way out would
     /// claim a first token that never arrived.
+    /// True when some conversation OTHER than `sessionId` is still generating.
+    ///
+    /// The question `AgentHarness.anotherTurnIsGenerating` needs answered, and
+    /// only the window can answer it: the turn store is the sole authority on
+    /// which turns are live, and the harness deliberately knows nothing about
+    /// it (see the task-local's own comment). Excludes the asking turn because a
+    /// turn's own tool call must never defer its own upkeep: a `tools_load` that
+    /// refused to install itself would leave the model calling a tool its
+    /// grammar does not describe — the exact failure `syncGrammar`'s deferral
+    /// exists to avoid, one turn over.
+    private func anotherTurnIsGenerating(besides sessionId: UUID?) -> Bool {
+        turns.liveSessionIds.contains { $0 != sessionId }
+    }
+
+    /// Runs a tool call with the grammar registry's one-writer rule in force.
+    ///
+    /// A tool call is the moment a registry rebuild is allowed to land (the
+    /// engine is idle between steps), so it is also the moment the rule has to be
+    /// published: the harness may rebuild only when no NEIGHBOUR is generating.
+    /// Wrapping it here rather than at each of the four dispatch sites keeps the
+    /// answer and the harness's rule in one place.
+    ///
+    /// `sessionId` is the turn's, so the asking turn does not count itself.
+    private func withTurnGrammarGuard<T>(
+        sessionId: UUID?,
+        _ body: () async -> T
+    ) async -> T {
+        await AgentHarness.$anotherTurnIsGenerating.withValue(
+            anotherTurnIsGenerating(besides: sessionId)
+        ) {
+            await body()
+        }
+    }
+
     private func withToolActivity<T>(
         sessionId: UUID?,
         _ body: () async -> T
@@ -8246,23 +8292,25 @@ struct ContentView: View {
                 return (true, ranComplete, false, guardState)
             }
 
-            let execResult = await self.withToolActivity(sessionId: sessionId) {
-                await agent.executeTool(
-                    call: parsedCall,
-                    workingDirectory: baseWorkingDirectory,
-                    maxOutputLength: maxToolOutputLength,
-                    mode: mode,
-                    turnId: turnId,
-                    sessionId: sessionId,
-                    approvedSubQEndpoint: subQEndpoint,
-                    approvedApplyDestination: applyDestination,
-                    // A bypassed card is not a reviewed command: this call's
-                    // children get the allowlist, not the operator's credentials.
-                    unreviewed: turboBypasses,
-                    // The turn's counters go in and come back: the tool itself
-                    // moves them for a repeated search or a failed fetch.
-                    guardState: guardState
-                )
+            let execResult = await self.withTurnGrammarGuard(sessionId: sessionId) {
+                await self.withToolActivity(sessionId: sessionId) {
+                    await agent.executeTool(
+                        call: parsedCall,
+                        workingDirectory: baseWorkingDirectory,
+                        maxOutputLength: maxToolOutputLength,
+                        mode: mode,
+                        turnId: turnId,
+                        sessionId: sessionId,
+                        approvedSubQEndpoint: subQEndpoint,
+                        approvedApplyDestination: applyDestination,
+                        // A bypassed card is not a reviewed command: this call's
+                        // children get the allowlist, not the operator's credentials.
+                        unreviewed: turboBypasses,
+                        // The turn's counters go in and come back: the tool itself
+                        // moves them for a repeated search or a failed fetch.
+                        guardState: guardState
+                    )
+                }
             }
             guardState = execResult.guardState
             guardState.recordToolCallOutcome(
@@ -8741,7 +8789,17 @@ struct ContentView: View {
             // Guarded with the stamp because it is the same shared surface: a
             // plain turn moving the mode would arm or disarm plan mode's tools
             // under the agent turn that owns them.
-            AgentHarness.shared.setActiveMode(turnMode)
+            //
+            // Published with the neighbour signal for the same reason as the
+            // send gate's assertion: a continuation re-asserts the mode on every
+            // step, and a cloud turn running in another chat never makes the
+            // engine active, so without this the re-assertion rebuilt the
+            // registry under it once per step.
+            AgentHarness.$anotherTurnIsGenerating.withValue(
+                anotherTurnIsGenerating(besides: sessionId)
+            ) {
+                AgentHarness.shared.setActiveMode(turnMode)
+            }
         }
 
         // The single-flight slot is taken HERE, before the preparation below, not
@@ -9885,23 +9943,25 @@ struct ContentView: View {
                             return
                         }
 
-                        let execResult = await self.withToolActivity(sessionId: turnSessionId) {
-                            await AgentHarness.shared.executeTool(
-                                call: call,
-                                workingDirectory: baseWdURL,
-                                maxOutputLength: self.maxToolOutputLength,
-                                mode: turnMode,
-                                turnId: agentTurnId,
-                                sessionId: turnSessionId,
-                                approvedSubQEndpoint: subQEndpoint,
-                                approvedApplyDestination: applyDestination,
-                                // See the local path: a Turbo bypass is not a review.
-                                unreviewed: turboBypasses,
-                                // The turn's counters go in and come back: the
-                                // tool itself moves them for a repeated search or
-                                // a failed fetch.
-                                guardState: guardState
-                            )
+                        let execResult = await self.withTurnGrammarGuard(sessionId: turnSessionId) {
+                            await self.withToolActivity(sessionId: turnSessionId) {
+                                await AgentHarness.shared.executeTool(
+                                    call: call,
+                                    workingDirectory: baseWdURL,
+                                    maxOutputLength: self.maxToolOutputLength,
+                                    mode: turnMode,
+                                    turnId: agentTurnId,
+                                    sessionId: turnSessionId,
+                                    approvedSubQEndpoint: subQEndpoint,
+                                    approvedApplyDestination: applyDestination,
+                                    // See the local path: a Turbo bypass is not a review.
+                                    unreviewed: turboBypasses,
+                                    // The turn's counters go in and come back: the
+                                    // tool itself moves them for a repeated search or
+                                    // a failed fetch.
+                                    guardState: guardState
+                                )
+                            }
                         }
                         guardState = execResult.guardState
                         responseSlots[actionableCallIndices[idx]] = execResult.resultJSON

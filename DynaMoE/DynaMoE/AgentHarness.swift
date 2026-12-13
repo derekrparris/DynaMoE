@@ -4071,6 +4071,12 @@ public final class AgentHarness {
     /// the coder prompt does not grow permanent schemas because a conversation
     /// planned once.
     public func setActiveMode(_ mode: AgentMode) {
+        // Captured BEFORE the block below mutates `activeMode`. Reading
+        // `activeMode == mode` further down cannot answer this: by then the flip
+        // has already assigned it, so a FLIP looks exactly like a re-assertion
+        // and would take the re-assertion's deferral — leaving a plan turn on the
+        // coder's grammar. A test caught that.
+        let isReassertion = activeMode == mode
         if activeMode != mode {
             let previous = activeMode
             activeMode = mode
@@ -4101,11 +4107,38 @@ public final class AgentHarness {
         // single-flight slot anyway. Nothing can then run on stale grammar, and
         // the next assertion made while the engine is idle heals the registry.
         //
+        // The second writer is not the only reason to refuse, though. The
+        // sampler is read by every generating turn that samples LOCALLY, so
+        // rebuilding it while a neighbour generates replaces the vocabulary the
+        // neighbour's next token is drawn against. `isActive` cannot answer that:
+        // it reports the weights engine, and a cloud turn never makes it true.
+        //
+        // The case this actually covers is a cloud agent turn's `tools_load`
+        // arriving while a LOCAL turn streams — the cloud turn is the one that can
+        // register a tool from a context the engine knows nothing about. It does
+        // NOT cover a cloud NEIGHBOUR, which never reads the sampler at all; what
+        // a cloud turn re-reads per step is `availableToolDefinitions`, a view of
+        // the shared `loadedTools` set, and keeping that set per turn is slice
+        // 5b-ii's problem rather than a deferral.
+        //
+        // When the mode did NOT move and a neighbour is generating, this call is
+        // a pure RE-ASSERTION of a value the surface already holds, so there is
+        // nothing to heal and the rebuild can wait: `grammarSyncDeferred` is armed
+        // and the next idle assertion flushes it. When the mode DID move, the
+        // rebuild is the mode change's whole point — a plan turn's grammar has to
+        // arrive before its first token — so it proceeds, and the send that moved
+        // it is responsible for not doing so under a live turn (which the send
+        // gate's `agentModeConflicts` already refuses).
+        //
         // A refusal still has to be RECORDED. Returning here without arming the
         // deferral left the mode flip with no pending rebuild at all, so the next
         // idle assertion had nothing to flush and the stale registry survived
         // until some unrelated registration happened to sync it.
         guard !CompletionEngine.shared.isActive else {
+            grammarSyncDeferred = true
+            return
+        }
+        if isReassertion, AgentHarness.anotherTurnIsGenerating {
             grammarSyncDeferred = true
             return
         }
@@ -4896,6 +4929,15 @@ public final class AgentHarness {
     /// A registry rebuild that a live turn or a scoped mask refused.
     private var grammarSyncDeferred = false
 
+    /// Whether a rebuild is waiting for an idle moment.
+    ///
+    /// Exposed because DEFERRAL is the observable half of the one-writer rule:
+    /// the registry's contents after a refused rebuild are indistinguishable from
+    /// its contents after a performed one that happened to agree, so a test that
+    /// read only the names could not tell the two apart. Named `…ForTesting` so a
+    /// production caller cannot reach for it by accident.
+    var grammarSyncIsDeferredForTesting: Bool { grammarSyncDeferred }
+
     /// Rebuilds the shared grammar registry from this harness's loaded set.
     ///
     /// The registry has two other writers and both can be mid-turn:
@@ -4921,6 +4963,23 @@ public final class AgentHarness {
             grammarSyncDeferred = true
             return
         }
+        // Deliberately NOT gated on `anotherTurnIsGenerating`, and the reason is
+        // worth stating because the obvious version of this guard is wrong.
+        //
+        // This method is the FLIP's path: `setActiveMode(.plan)` changes the
+        // mode and then re-registers, and a plan turn must have its grammar
+        // before its first token or it runs on the coder's surface — the exact
+        // failure `setActiveMode`'s unconditional tail exists to prevent. Gating
+        // here deferred that rebuild and left the plan turn mis-grammared, which
+        // a test caught.
+        //
+        // It is also not needed for correctness. The registry's READERS are the
+        // weights engine (covered by `isActive` above) and a scoped-mask turn
+        // (covered by `registerAppTools` refusing while a mask is installed). A
+        // cloud turn never consults the sampler at all: what it re-reads per step
+        // is `availableToolDefinitions`, which is a view of `loadedTools` — so
+        // the hazard a cloud neighbour has is the shared loaded SET, not this
+        // registry. That is slice 5b's per-turn-set work, not a deferral.
         rebuildGrammarRegistry()
     }
 
@@ -4941,6 +5000,10 @@ public final class AgentHarness {
     /// ran on the step-0 tool set.
     public func flushDeferredGrammarSyncForTurn() {
         guard grammarSyncDeferred, !isRunScoped else { return }
+        // No neighbour test here, for the reason `syncGrammar` gives: the caller
+        // HOLDS the engine slot and has not yet built its prompt, so its own
+        // rebuild is the one moment this turn can heal a load the engine refused
+        // to apply. A cloud neighbour reads `loadedTools`, not this registry.
         rebuildGrammarRegistry()
     }
 
@@ -5397,6 +5460,38 @@ public final class AgentHarness {
     /// cannot read the operator's `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN` or
     /// `SSH_AUTH_SOCK` just because Turbo Mode is on.
     @TaskLocal static var executingUnreviewedToolCall = false
+
+    /// True while some OTHER live turn is mid-generation and the grammar
+    /// registry must not be rebuilt under it.
+    ///
+    /// The registry is one process-wide object, and `CompletionEngine.isActive`
+    /// only reports the WEIGHTS engine: a local turn or a server request makes
+    /// it true, and a cloud turn never does. That was tolerable while at most
+    /// one turn could be generating, because the one turn that could be live was
+    /// the one whose own `tools_load` was asking for the rebuild.
+    ///
+    /// With cloud turns concurrent (slice 4b) and a local turn able to stream
+    /// beside them (slice 5a), that is no longer true: a cloud agent turn
+    /// rebuilding the registry because IT loaded a tool replaces the vocabulary
+    /// the local turn's next token is drawn against.
+    ///
+    /// Deliberately one-directional. A cloud turn never READS this registry — its
+    /// next step re-reads `availableToolDefinitions`, which is a view of the
+    /// shared `loadedTools` set — so the reverse hazard is the loaded set's, not
+    /// this signal's.
+    ///
+    /// So the window in which the registry may be rebuilt is "no turn is
+    /// generating", which is a question only the window (the owner of the turn
+    /// store) can answer. It publishes the answer here rather than having this
+    /// type reach into `TurnStore`, for the same reason `executingTurnMode` is a
+    /// task-local: the harness must stay usable without a window, a store, or an
+    /// engine (a run-scoped harness, a test).
+    ///
+    /// Default false, so every existing caller — the API server, a subagent run,
+    /// Settings, a test — keeps the previous behaviour of "rebuild now unless
+    /// the ENGINE is busy". Only a caller that holds live-turn knowledge and
+    /// knows another turn is mid-generation sets it true.
+    @TaskLocal nonisolated static var anotherTurnIsGenerating = false
 
     /// Definitions currently exposed to the model for the turn in flight.
     /// The explicit `availableToolDefinitions(mode:)` is what a caller uses
