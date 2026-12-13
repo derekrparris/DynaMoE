@@ -102,8 +102,8 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// them, or a model could loop one step under the limit forever.
     ///
     /// Defaulted rather than required: a record that claims no agent loop never
-    /// reads it, and `beginGuard()` is what mints a live one, at the point the
-    /// loop actually starts.
+    /// reads it. `begin` is what mints a live one — fresh for a new turn, carried
+    /// forward for a continuation — so the state's lifetime is the turn's.
     var guardState = AgentRunGuardState()
     /// The agent mode this turn runs in, recorded at admission.
     ///
@@ -355,8 +355,9 @@ struct TurnStore {
     ///
     /// What is still true is that an agent turn reads the process-global tool
     /// surface. That is why the mode-change lock and the grammar-sync rules
-    /// consult this, and why `agentModeConflict(with:)` exists: the surface can
+    /// consult this, and why `agentModeConflicts(with:)` exists: the surface can
     /// hold ONE MODE at a time, though any number of turns may share that mode.
+    /// The loaded SET is still shared within that mode — see that method.
     ///
     /// A plain-chat turn binds none of it (it sends `tools: []` and executes
     /// nothing), so it does not count here.

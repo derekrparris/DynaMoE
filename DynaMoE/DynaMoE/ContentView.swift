@@ -5036,9 +5036,10 @@ struct ContentView: View {
                 //
                 // The turn's COUNTERS need no seeding here: `turns.begin` mints a
                 // fresh `AgentRunGuardState` for a non-continuation, which is
-                // every send that reaches this branch. An earlier version wrote
-                // `beginGuard()`'s value into the record at this point, before the
-                // record existed — a no-op that read as load-bearing.
+                // every send that reaches this branch. Do not seed it here: an
+                // earlier version wrote a freshly minted state into the record at
+                // this point, before the record existed, so the store refused it
+                // and the line read as load-bearing while doing nothing.
                 AgentHarness.shared.reloadWebSearchIfNeeded()
                 cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(mode: sessionMode)
             }
