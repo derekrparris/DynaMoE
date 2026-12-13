@@ -164,6 +164,30 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     }
 }
 
+/// What a send owes the process-wide engine before it may run.
+///
+/// Two answers, and the distinction that matters is whether the send is allowed
+/// to unmap mappings and reset buffers — which is what settling the engine does.
+nonisolated enum EngineInstallRequirement: Equatable, Sendable {
+    /// The engine must hold this conversation's model before the turn starts.
+    /// Settling it may stop a background turn and reset the shared buffers,
+    /// which is exactly what the single-flight rules are there to make safe.
+    ///
+    /// The default for every backend, including the on-device model: its
+    /// activation releases the resident weights too. A new backend has to opt
+    /// OUT of touching the engine, so forgetting this cannot silently leave a
+    /// turn running on a model nobody installed.
+    case mustSettleEngine
+    /// This send reads none of the engine's buffers, so it must not install,
+    /// unload, or await the engine. Doing so is what killed a local turn
+    /// streaming in another chat.
+    ///
+    /// A CLOUD send, and only a cloud send: it is the one backend whose turn
+    /// takes no engine slot, reads no mapping and samples nothing locally, so
+    /// there is nothing for it to settle.
+    case mustNotTouchEngine
+}
+
 /// Which backend a send is about to run on, and what that means for admission.
 ///
 /// A send and the turn it becomes have to agree about the backend, because the
@@ -220,6 +244,37 @@ nonisolated struct TurnAdmission: Equatable, Sendable {
     /// gate, the record and the dispatch all already read this value, and the
     /// relay is one more answer that must not be re-derived beside them.
     var carriesLocalSubagentRelay: Bool { !kind.isCloud }
+
+    /// Whether this send must TOUCH the installed engine before it can run.
+    ///
+    /// The engine is one process-wide resource: `installedModelPath`,
+    /// `activeLoadedModelPath`, the KV cache, the shard mappings and the
+    /// working-set budget all describe the model the whole app is running.
+    /// `ensureModelLoaded` used to make EVERY send install its own model there,
+    /// which is why a cloud send in one chat tore down the local weights a turn
+    /// in another chat was still streaming from — `completeModelSwitch` calls
+    /// `coordinateCloudModelActivation`, and that releases the engine.
+    ///
+    /// So the rule is: only a send that will SAMPLE on the engine may settle it.
+    /// A cloud turn sends bytes to a provider and reads none of that state; the
+    /// conversation's model fields ADDRESS it, and nothing else.
+    ///
+    /// Returned as a value rather than tested inline at the call site because
+    /// `ensureModelLoaded` has three callers (a fresh send, an interrupt
+    /// replacement and the dequeued-prompt path) plus the selection observer,
+    /// and a rule that lives in four `if`s is one that will drift. Pure, so it
+    /// is pinned by a test that needs no window and no engine.
+    ///
+    /// Deliberately NOT `.mustNotTouchEngine` for the on-device model. Its
+    /// activation also releases the resident weights, which is the same hazard
+    /// for a background local turn — but the on-device model is held at
+    /// capacity one behind a gate that already refuses a second AFM turn, and
+    /// narrowing its activation is a separate change from the one this slice
+    /// makes. The weights engine's buffer lifetime is what a concurrent cloud
+    /// turn actually threatened, and that is what this answers.
+    var engineInstallRequirement: EngineInstallRequirement {
+        kind.isCloud ? .mustNotTouchEngine : .mustSettleEngine
+    }
 
     /// The admission decision for one conversation.
     ///

@@ -505,6 +505,20 @@ struct ContentView: View {
         )
     }
 
+    /// Whether a send in this conversation must settle the process-wide engine
+    /// before it can run, i.e. whether it samples on the weights engine.
+    ///
+    /// One named question rather than the same admission test spelled out at
+    /// each of the four sites that must agree about it (`ensureModelLoaded`, the
+    /// selection observer, `reconcileEngineWithSelection`, and any future
+    /// caller), so the answer cannot drift between them. It resolves through
+    /// `sendAdmission`, which is the same value the send gate and the dispatch
+    /// read, so a conversation cannot be gated as a cloud send and installed as
+    /// a weights one.
+    private func sessionSettlesEngine(_ sessionId: UUID?) -> Bool {
+        sendAdmission(for: sessionId).turn.engineInstallRequirement == .mustSettleEngine
+    }
+
     /// The live counters of the conversation on screen, for the header pill.
     ///
     /// Read through the store rather than from the flat `@State` pair the
@@ -1339,6 +1353,45 @@ struct ContentView: View {
             showStatus("⚠️ This conversation's cloud model could not be resolved. Reselect the model in the model picker.")
             return false
         }
+        // A send that will not sample on the engine must not settle it. This is
+        // the line that lets a cloud turn answer while a local turn streams in
+        // another chat: without it, this method reaches `switchModel` ->
+        // `completeModelSwitch` -> `coordinateCloudModelActivation`, which
+        // releases the engine (`configure(... activeLoadedModelPath: nil)`,
+        // `releaseShardMappings`, `BackbonePinPool.release`) and unmaps the
+        // mappings the live local turn is computing on.
+        //
+        // The admission is re-resolved HERE rather than taken from the caller,
+        // because this method is reached from three of them (a fresh send, an
+        // interrupt replacement, and the dequeued-prompt path) and a backend
+        // answer that has to be threaded through three call sites is one that
+        // will eventually disagree with the send gate's. The gate and this read
+        // the same pure resolver.
+        if !sessionSettlesEngine(sessionId) {
+            // This send does not sample on the engine, so the engine is not its
+            // to settle. The unresolved-selection refusal above still applies,
+            // so a cloud conversation whose provider vanished is refused rather
+            // than launched.
+            //
+            // What is still owed is the ENGINE-FREE half of activation, which
+            // `activateCloudModel` performs as a side effect of the swap it is
+            // no longer allowed to do:
+            //
+            //  * the model's sampling profile, because the request carries these
+            //    @State values (temperature, topP, presencePenalty) and a
+            //    conversation restored on a cloud model has never had its
+            //    profile applied in this process;
+            //  * reasoning discovery, which is an unbilled GET plus a memoized
+            //    probe and decides whether the composer's Reasoning menu has a
+            //    ladder to offer.
+            //
+            // Neither touches the engine: no `configure`, no `releaseShardMappings`,
+            // no sentinel install. `installedModelPath` keeps describing what the
+            // ENGINE holds, so a local turn streaming in another chat is
+            // untouched and the next local send still finds its weights in place.
+            prepareCloudTurnWithoutEngine(for: session)
+            return true
+        }
         if installedModelPath == targetPath {
             // The engine for this path may still be installing; wait for that
             // specific load rather than sending against the previous model.
@@ -1359,6 +1412,43 @@ struct ContentView: View {
             await loadTask.value
         }
         return isEngineUsable(forPath: targetPath)
+    }
+
+    /// The engine-free half of putting a conversation on its cloud model.
+    ///
+    /// Split out of `activateCloudModel` for the one caller that must NOT
+    /// activate: a cloud send admitted while a local turn streams in another
+    /// chat (see `TurnAdmission.engineInstallRequirement`). Everything here is
+    /// conversation- or settings-scoped — a profile applied to `@State`, a
+    /// memoized discovery request — and nothing is engine-scoped, which is the
+    /// property that makes it safe to run beside a live local turn.
+    ///
+    /// Deliberately NOT included, each for the same reason:
+    ///
+    ///  * `installedModelPath` / `activeLoadedModelPath` — they describe the
+    ///    ENGINE. Writing a cloud sentinel there while the engine still holds
+    ///    mapped weights is what would make the next local send reload a model
+    ///    it never let go of.
+    ///  * `localModelManager.setLastUsedModel` — a new conversation inherits the
+    ///    backend the ENGINE is on (see `newConversationModel`), and this turn
+    ///    is not changing that.
+    ///  * `retirePlanModeUnsupportedByActiveBackend` — it repairs conversations
+    ///    against the backend that was just installed, and nothing was.
+    private func prepareCloudTurnWithoutEngine(for session: ChatSession) {
+        guard let cloud = cloudModelResolution(for: session) else { return }
+        // The same key `activateCloudModel` applies the profile for: a profile
+        // belongs to the MODEL, not to the conversation, so a second chat on the
+        // same provider model must not get a different one. `resolvedDiscoveredModel`
+        // is the resolver that also rebuilds a virtual cloud entry for a sentinel
+        // the registry no longer holds, so this cannot silently fall back to a
+        // local id for a cloud conversation.
+        let modelKey = resolvedDiscoveredModel(forPath: session.selectedModelPath ?? "", session: session)?.id
+            ?? cloud.providerModelId
+        applyProfile(ModelProfileManager.shared.getActiveProfile(for: modelKey), for: modelKey)
+        startReasoningDiscovery(
+            provider: cloud.provider,
+            providerModelId: cloud.providerModelId
+        )
     }
 
     /// Whether the engine, summary, and tokenizer for `path` are installed and
@@ -1410,6 +1500,21 @@ struct ContentView: View {
               let session = sessions.first(where: { $0.id == selectionId }),
               let targetPath = session.selectedModelPath, !targetPath.isEmpty,
               activeLoadedModelPath != targetPath else { return }
+        // A cloud selection has no model of its own for the engine to hold, so
+        // there is nothing to reconcile: the engine belongs to whichever LOCAL
+        // conversation last used it. Reconciling anyway called `switchModel`,
+        // which for a cloud entry means releasing the resident weights — so a
+        // background local turn ending while the operator was reading a cloud
+        // chat dropped the weights and made the next local send reload them, for
+        // a model no visible turn was going to use.
+        //
+        // The on-device model is not the case this guard is for: `activateCloudModel`
+        // and the cloud sentinels are what it keeps away from, and an on-device
+        // selection does not reach `switchModel` from here anyway. It reads the
+        // same `.mustSettleEngine` answer only because the rule has two cases,
+        // not three — so do not read this line as a claim that the on-device
+        // model is excluded from reconciliation.
+        guard sessionSettlesEngine(selectionId) else { return }
         if CloudModelAddress.selectionIsUnresolved(
             modelId: session.selectedModelId,
             modelPath: targetPath
@@ -2175,6 +2280,26 @@ struct ContentView: View {
     /// three-way disjunction inline: the expression inside a large view
     /// builder is what pushed the type checker over its budget.
     private var isModelLoadedForComposer: Bool {
+        // Asked of the CONVERSATION first, and slice 5 is what makes that
+        // necessary rather than merely nicer. `installedModelPath` describes what
+        // the ENGINE holds; it used to double as "which backend is selected",
+        // because every send installed its own model. A cloud send no longer
+        // does (see `engineInstallRequirement`), so the installed backend and the
+        // selected conversation's backend now diverge by design — a cloud chat
+        // stays sendable while the engine holds local weights for a turn
+        // streaming in another chat, and a local chat stays sendable while the
+        // engine holds a sentinel. Reading the installed backend first disabled
+        // the send button for a chat whose provider was right there.
+        let conversation = sessions.first(where: { $0.id == (selectedSessionId ?? sessions.first?.id) })
+        if let conversation {
+            if cloudModelResolution(for: conversation) != nil
+                || sessionUsesAppleFoundationModel(conversation) {
+                // Its own address is the whole requirement: nothing is loaded
+                // for a remote turn, and an unresolved sentinel is refused by
+                // `handleSendMessage` with a notice naming the repair.
+                return true
+            }
+        }
         let weightsLoaded = tokenizer != nil && summary != nil
         return weightsLoaded || isAppleFoundationModelActive || isCloudModelActive
     }
@@ -2570,6 +2695,34 @@ struct ContentView: View {
             // so re-run retention before switching models.
             applyChatRetention()
             guard let newId = newId, let session = sessions.first(where: { $0.id == newId }) else { return }
+            // Selecting a conversation whose turns go to a provider must not
+            // move the engine, for the same reason and with the same
+            // consequence as the send path: `switchModel` -> `completeModelSwitch`
+            // -> `coordinateCloudModelActivation` releases the resident weights
+            // and unmaps their mappings, which would kill a LOCAL turn still
+            // streaming in the chat the operator just clicked away from.
+            //
+            // This is the pre-existing behaviour slice 4 left open (see the plan's
+            // "Still open, knowingly"), and it is the one that made "run a local
+            // model and a cloud model at once" unreachable: the operator selects
+            // the cloud chat to start its turn, and that selection alone stops the
+            // local one.
+            //
+            // Leaving the engine alone is also the honest answer for what the
+            // engine should be holding: a cloud conversation's model fields
+            // ADDRESS the provider, so there is no local model of its own to
+            // install, and the engine keeps serving whichever local conversation
+            // last used it until that conversation's own send says otherwise.
+            //
+            // What selection still owes is the engine-free half, the same one
+            // the send path settles: this chat's saved sampling profile and its
+            // reasoning ladder. Dropping them here would leave the composer's
+            // sliders and Reasoning menu showing the PREVIOUS model's values
+            // until the first send corrected them.
+            guard sessionSettlesEngine(newId) else {
+                prepareCloudTurnWithoutEngine(for: session)
+                return
+            }
             if let targetPath = session.selectedModelPath, !targetPath.isEmpty, activeLoadedModelPath != targetPath {
                 let byPath = localModelManager.getModel(byId: targetPath)
                 let byId = byPath ?? localModelManager.getModel(byId: session.selectedModelId ?? "")

@@ -537,3 +537,166 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         XCTAssertEqual(store.records[chatC]?.kind, openAI)
     }
 }
+
+// MARK: - Slice 5: what a send owes the engine
+
+/// Slice 5's rule, proved without a window or an engine.
+///
+/// The engine is one process-wide resource, and slice 5's first job is to stop
+/// sends that never sample on it from settling it. These cases pin the rule
+/// (`engineInstallRequirement`), because it is the single answer four call sites
+/// in `ContentView` now share, and the failure it prevents — a cloud send
+/// releasing the weights a local turn is streaming from — is invisible to every
+/// other suite here.
+@MainActor
+final class EngineInstallRequirementTests: XCTestCase {
+
+    private func admission(
+        agentTools: Bool = true,
+        cloud: String? = nil,
+        appleFoundationModel: Bool = false,
+        cloudSupportsTools: Bool? = nil
+    ) -> TurnAdmission {
+        TurnAdmission.resolve(
+            requestedAgentTools: agentTools,
+            cloudProviderId: cloud,
+            usesAppleFoundationModel: appleFoundationModel,
+            cloudModelSupportsTools: cloudSupportsTools
+        )
+    }
+
+    /// The rule this slice turns on: a cloud send must not touch the engine.
+    ///
+    /// This is the case that would have failed before the change in the way that
+    /// matters — not with a wrong value, but with a local turn's mappings
+    /// unmapped under it, which no unit test can observe. Pinning the DECISION is
+    /// the closest a window-free test gets.
+    func testACloudSendMustNotTouchTheEngine() {
+        XCTAssertEqual(admission(cloud: "openai").engineInstallRequirement, .mustNotTouchEngine)
+        XCTAssertEqual(admission(cloud: "anthropic").engineInstallRequirement, .mustNotTouchEngine)
+    }
+
+    /// A cloud AGENT send is still a cloud send. The tool loop runs entirely
+    /// against the provider's wire API, so claiming tools does not make the turn
+    /// sample locally — and getting this wrong would keep local+cloud concurrency
+    /// broken for exactly the conversations the agent features are used in.
+    func testACloudAgentSendMustAlsoNotTouchTheEngine() {
+        XCTAssertTrue(admission(agentTools: true, cloud: "openai").runsAgentLoop)
+        XCTAssertEqual(
+            admission(agentTools: true, cloud: "openai").engineInstallRequirement,
+            .mustNotTouchEngine
+        )
+    }
+
+    /// A cloud model registered without tool support is admitted as plain chat,
+    /// and that does not change what it owes the engine either.
+    func testACloudSendWithoutToolSupportDoesNotTouchTheEngine() {
+        let plain = admission(agentTools: true, cloud: "openai", cloudSupportsTools: false)
+        XCTAssertFalse(plain.runsAgentLoop, "registered without tools, so plain chat")
+        XCTAssertEqual(plain.engineInstallRequirement, .mustNotTouchEngine)
+    }
+
+    /// A plain-chat cloud send and an agent one agree about the engine, which is
+    /// what lets them run beside a local turn.
+    func testBothShapesOfCloudSendAgreeAboutTheEngine() {
+        let plain = admission(agentTools: false, cloud: "openai")
+        let agent = admission(agentTools: true, cloud: "openai")
+        XCTAssertNotEqual(plain.runsAgentLoop, agent.runsAgentLoop, "the two differ in claims")
+        XCTAssertEqual(plain.engineInstallRequirement, agent.engineInstallRequirement, "but not in this one")
+    }
+
+    /// The weights engine is the one backend that must settle the engine, with
+    /// and without tools.
+    func testAWeightsSendMustSettleTheEngine() {
+        XCTAssertEqual(admission(cloud: nil).engineInstallRequirement, .mustSettleEngine)
+        XCTAssertEqual(admission(agentTools: true, cloud: nil).engineInstallRequirement, .mustSettleEngine)
+        XCTAssertEqual(admission(agentTools: false, cloud: nil).engineInstallRequirement, .mustSettleEngine)
+    }
+
+    /// The on-device model is NOT a cloud turn and deliberately keeps the
+    /// pre-slice-5 answer (see the property's doc comment: its activation also
+    /// releases the resident weights, and narrowing that is a separate change
+    /// from the one this slice makes). Pinned so the omission is a decision
+    /// rather than an oversight, and so whoever narrows it later finds a failing
+    /// test that explains itself.
+    func testTheOnDeviceModelKeepsItsPreSlice5Answer() {
+        let afm = admission(agentTools: false, appleFoundationModel: true)
+        XCTAssertEqual(afm.engineInstallRequirement, .mustSettleEngine)
+        XCTAssertFalse(afm.runsAgentLoop, "plain chat: it claims no tool surface")
+        XCTAssertFalse(afm.kind.isCloud)
+    }
+
+    /// A conversation carrying BOTH an on-device model and a cloud address is
+    /// dispatched on-device (`resolve` tests it first, matching the dispatch), so
+    /// it owes the engine exactly what an on-device send owes. This is the
+    /// precedence case slice 4's `TurnAdmission` was created to make impossible
+    /// to get wrong, re-asserted against the new question.
+    func testTheOnDeviceModelWinsOverACloudAddressForTheEngineToo() {
+        let both = admission(agentTools: false, cloud: "openai", appleFoundationModel: true)
+        XCTAssertEqual(both.kind, .appleFoundationModel)
+        XCTAssertEqual(both.engineInstallRequirement, .mustSettleEngine)
+    }
+
+    /// The rule agrees with the engine claim the gate records, for the two
+    /// backends the rule is about: a weights send settles the engine and its
+    /// record holds it; a cloud send does neither.
+    ///
+    /// Pinned as an equivalence because the two are asked at different moments —
+    /// `engineInstallRequirement` before the turn exists, `engineSessionIds`
+    /// after — and they must not disagree about the same send.
+    func testTheRuleAgreesWithTheEngineClaimForCloudAndWeights() {
+        var store = TurnStore()
+        let cloudChat = UUID()
+        let localChat = UUID()
+        let cloud = admission(cloud: "openai")
+        let local = admission(cloud: nil)
+        for (admission, sessionId) in [(cloud, cloudChat), (local, localChat)] {
+            _ = store.begin(
+                sessionId: sessionId,
+                isContinuation: false,
+                kind: admission.kind,
+                runsAgentLoop: admission.runsAgentLoop,
+                agentMode: .code
+            )
+        }
+        XCTAssertEqual(store.engineSessionIds, [localChat], "the weights send, not the cloud one")
+        for (admission, sessionId) in [(cloud, cloudChat), (local, localChat)] {
+            let settles = admission.engineInstallRequirement == .mustSettleEngine
+            XCTAssertEqual(
+                settles,
+                store.engineSessionIds.contains(sessionId),
+                "\(admission.kind) answered one way for the gate and the other for the engine"
+            )
+        }
+    }
+
+    /// The on-device model is where the two questions genuinely DIVERGE, and the
+    /// divergence is deliberate rather than an oversight.
+    ///
+    /// "Must this send settle the engine?" and "does this turn hold the engine?"
+    /// are not the same question, and this is the backend that proves it: an
+    /// on-device SEND installs its sentinel and releases any resident weights, so
+    /// it must settle the engine — while an on-device TURN samples on Apple's
+    /// framework and takes no engine slot, so its record holds nothing. Pinning
+    /// both halves means a later change that quietly makes them coincide has to
+    /// say so here, where the reason is written down.
+    func testTheOnDeviceModelSettlesTheEngineButDoesNotHoldIt() {
+        let afm = admission(agentTools: false, appleFoundationModel: true)
+        XCTAssertEqual(
+            afm.engineInstallRequirement,
+            .mustSettleEngine,
+            "activation releases the resident weights and installs its sentinel"
+        )
+        var store = TurnStore()
+        let chat = UUID()
+        _ = store.begin(
+            sessionId: chat,
+            isContinuation: false,
+            kind: afm.kind,
+            runsAgentLoop: afm.runsAgentLoop,
+            agentMode: .code
+        )
+        XCTAssertTrue(store.engineSessionIds.isEmpty, "but the running turn holds no engine slot")
+        XCTAssertFalse(store.hasEngineTurn)
+    }
+}
