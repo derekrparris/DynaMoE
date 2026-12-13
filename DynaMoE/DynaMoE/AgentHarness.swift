@@ -2078,7 +2078,9 @@ public final class ToolDiscoverTool: AgentTool {
         // over the process-global one, which another turn can move.
         let mode = AgentHarness.executingTurnMode ?? harness.activeMode
         for name in harness.tools.keys.sorted() {
-            guard let tool = harness.tools[name], harness.loadedTools[name] == nil else { continue }
+            // The TURN's set, not the process default: a neighbour's `tools_load`
+            // must not make this turn's discovery list claim a tool is loaded.
+            guard let tool = harness.tools[name], !harness.isToolLoaded(name) else { continue }
             if PlanModePolicy.withholds(name, in: mode) { continue }
             // Offering a switched-off capability is the same mistake as
             // offering a withheld one: the model spends a step on a call the
@@ -2135,7 +2137,7 @@ public final class ToolDiscoverTool: AgentTool {
 
         var payload: [String: Any] = [
             "installed_count": harness.tools.count,
-            "loaded_count": harness.loadedTools.count,
+            "loaded_count": harness.turnLoadedTools.count,
             "available_count": total,
             "groups": groupsJSON
         ]
@@ -2220,7 +2222,7 @@ public final class ToolLoadTool: AgentTool {
                 errors.append("Failed to load tool '\(name)': \(reason)")
                 continue
             }
-            if let existing = harness.loadedTools[name] {
+            if let existing = harness.turnLoadedTools[name] {
                 // Repeat the schema even when the tool is already loaded. The pinned
                 // system prompt's tool block is only ever the CORE set (loads do not
                 // rewrite it), so this response is the only channel that can carry a
@@ -2273,7 +2275,7 @@ public final class ToolLoadTool: AgentTool {
 
         var data: [String: Any] = [
             "tools": loadedResults,
-            "loaded_count": harness.loadedTools.count,
+            "loaded_count": harness.turnLoadedTools.count,
             "message": msg
         ]
         if !schemas.isEmpty {
@@ -2325,7 +2327,7 @@ public final class ToolUnloadTool: AgentTool {
                 "tool_name": name,
                 "de_registration": result.wasLoaded,
                 "was_loaded": result.wasLoaded,
-                "loaded_count": harness.loadedTools.count,
+                "loaded_count": harness.turnLoadedTools.count,
                 "message": msg
             ])
             return (res, msg, nil, false)
@@ -4032,7 +4034,20 @@ public final class AgentHarness {
 
     /// Every installed tool, whether loaded or not. This is the searchable catalog.
     public private(set) var tools: [String: AgentTool] = [:]
-    /// Subset of `tools` currently exposed to the model in the prompt and grammar.
+    /// Subset of `tools` currently exposed to the model in the prompt, the
+    /// grammar mask and a cloud turn's `tools` array.
+    ///
+    /// The PROCESS-WIDE default set: what Settings loads, what MCP registers, and
+    /// what a turn starts from. A live AGENT turn may hold its own set instead —
+    /// see `AgentTurnToolSet` and `\.activeTurnToolSet` — because two agent turns
+    /// in different chats run at once since slice 4b, and one turn's `tools_load`
+    /// or search-guard unload must not move the other's surface.
+    ///
+    /// Reads and writes inside a turn BOTH route through the turn's own set (see
+    /// `turnLoadedTools` and `mutateLoadedTools`), so a turn sees and changes
+    /// exactly its own surface. A caller with no turn — Settings, an MCP reload,
+    /// the API server, a test — lands here, which is what makes this the app's
+    /// default set rather than a special case.
     public private(set) var loadedTools: [String: AgentTool] = [:]
     public var defaultWorkingDirectory: URL? = nil
     /// The exact prompt text the model is currently attending over (system + full
@@ -4080,17 +4095,33 @@ public final class AgentHarness {
         if activeMode != mode {
             let previous = activeMode
             activeMode = mode
+            // The armed core is per SET now, for the same reason the set is: a
+            // plan turn leaving the mode must not disarm a neighbour's tools, and
+            // two turns in the same mode each arm their own copy.
             if mode == .plan {
-                for name in PlanModePolicy.coreToolNames.sorted()
-                where tools[name] != nil && loadedTools[name] == nil {
-                    loadedTools[name] = tools[name]
-                    armedByPlanMode.insert(name)
+                let core = PlanModePolicy.coreToolNames.sorted().compactMap { name -> (String, AgentTool)? in
+                    guard let tool = tools[name] else { return nil }
+                    return (name, tool)
+                }
+                if let turnSet = AgentHarness.activeTurnToolSet {
+                    for (name, tool) in core where !turnSet.isLoaded(name) {
+                        turnSet.armForPlanMode(tool, named: name)
+                    }
+                } else {
+                    for (name, tool) in core where loadedTools[name] == nil {
+                        loadedTools[name] = tool
+                        armedByPlanMode.insert(name)
+                    }
                 }
             } else if previous == .plan {
-                for name in armedByPlanMode {
-                    loadedTools.removeValue(forKey: name)
+                if let turnSet = AgentHarness.activeTurnToolSet {
+                    turnSet.disarmPlanMode()
+                } else {
+                    for name in armedByPlanMode {
+                        loadedTools.removeValue(forKey: name)
+                    }
+                    armedByPlanMode.removeAll()
                 }
-                armedByPlanMode.removeAll()
             }
         }
         // Re-asserted even when the mode did not change, because the registry has
@@ -4682,8 +4713,10 @@ public final class AgentHarness {
     public func registerTool(_ tool: AgentTool) {
         tools[tool.definition.function.name] = tool
         // Re-registering an already-loaded tool keeps it loaded.
-        if loadedTools[tool.definition.function.name] != nil {
-            loadedTools[tool.definition.function.name] = tool
+        mutateLoadedTools { set in
+            if set[tool.definition.function.name] != nil {
+                set[tool.definition.function.name] = tool
+            }
         }
         syncGrammar()
     }
@@ -4693,10 +4726,12 @@ public final class AgentHarness {
     /// that exposes dozens of tools must not pay that per tool.
     public func registerTools(_ batch: [AgentTool]) {
         guard !batch.isEmpty else { return }
-        for tool in batch {
-            tools[tool.definition.function.name] = tool
-            if loadedTools[tool.definition.function.name] != nil {
-                loadedTools[tool.definition.function.name] = tool
+        mutateLoadedTools { set in
+            for tool in batch {
+                tools[tool.definition.function.name] = tool
+                if set[tool.definition.function.name] != nil {
+                    set[tool.definition.function.name] = tool
+                }
             }
         }
         syncGrammar()
@@ -4823,8 +4858,11 @@ public final class AgentHarness {
         if let reason = Self.toolUnavailableReason(name) {
             throw ToolLoadError.unavailable(name, reason)
         }
-        let didChange = loadedTools[name] == nil
-        loadedTools[name] = tool
+        let didChange = mutateLoadedTools { set -> Bool in
+            let changed = set[name] == nil
+            set[name] = tool
+            return changed
+        }
         if didChange {
             syncGrammar()
         }
@@ -4844,7 +4882,7 @@ public final class AgentHarness {
            Self.toolUnavailableReason(name) == nil {
             throw ToolLoadError.nonUnloadable(name)
         }
-        let wasLoaded = loadedTools.removeValue(forKey: name) != nil
+        let wasLoaded = mutateLoadedTools { $0.removeValue(forKey: name) != nil }
         if wasLoaded {
             syncGrammar()
         }
@@ -4853,20 +4891,25 @@ public final class AgentHarness {
 
     /// Resets the loaded set back to the fundamental core tools.
     public func resetLoadedToolsToCore() {
-        loadedTools.removeAll()
+        // The plan-mode arming is per turn now too, so a reset clears it on
+        // whichever set it is resetting rather than on a process-wide record.
+        AgentHarness.activeTurnToolSet?.replaceAll(with: [:])
+        mutateLoadedTools { set in
+            set.removeAll()
+            for name in Self.coreLoadedToolNames where tools[name] != nil {
+                // `skill_load` is core only while the feature is on: its schema is
+                // paid on every turn, and a disabled feature should not be billed.
+                if Self.toolUnavailableReason(name) != nil { continue }
+                set[name] = tools[name]
+            }
+            // Mirrors `registerDefaultTools`: a configured decisions key keeps
+            // `subq_decide` armed, because the skill that teaches it expects to
+            // call it without a discovery step first.
+            if Self.toolUnavailableReason("subq_decide") == nil, let decision = tools["subq_decide"] {
+                set["subq_decide"] = decision
+            }
+        }
         armedByPlanMode.removeAll()
-        for name in Self.coreLoadedToolNames where tools[name] != nil {
-            // `skill_load` is core only while the feature is on: its schema is
-            // paid on every turn, and a disabled feature should not be billed.
-            if Self.toolUnavailableReason(name) != nil { continue }
-            loadedTools[name] = tools[name]
-        }
-        // Mirrors `registerDefaultTools`: a configured decisions key keeps
-        // `subq_decide` armed, because the skill that teaches it expects to
-        // call it without a discovery step first.
-        if Self.toolUnavailableReason("subq_decide") == nil, let decision = tools["subq_decide"] {
-            loadedTools["subq_decide"] = decision
-        }
         syncGrammar()
     }
 
@@ -4875,12 +4918,15 @@ public final class AgentHarness {
     /// for the tool schema on every turn.
     public func applySkillsAvailability(enabled: Bool) {
         guard let tool = tools["skill_load"] else { return }
-        if enabled {
-            guard loadedTools["skill_load"] == nil else { return }
-            loadedTools["skill_load"] = tool
-        } else {
-            guard loadedTools.removeValue(forKey: "skill_load") != nil else { return }
+        let changed = mutateLoadedTools { set -> Bool in
+            if enabled {
+                guard set["skill_load"] == nil else { return false }
+                set["skill_load"] = tool
+                return true
+            }
+            return set.removeValue(forKey: "skill_load") != nil
         }
+        guard changed else { return }
         syncGrammar()
     }
 
@@ -4917,12 +4963,15 @@ public final class AgentHarness {
     /// so it never raises a Keychain dialog.
     public func syncSubQDecideAvailability() {
         guard let tool = tools["subq_decide"] else { return }
-        if SubQDecisionKeySource.hasAnyKey() {
-            guard loadedTools["subq_decide"] == nil else { return }
-            loadedTools["subq_decide"] = tool
-        } else {
-            guard loadedTools.removeValue(forKey: "subq_decide") != nil else { return }
+        let changed = mutateLoadedTools { set -> Bool in
+            if SubQDecisionKeySource.hasAnyKey() {
+                guard set["subq_decide"] == nil else { return false }
+                set["subq_decide"] = tool
+                return true
+            }
+            return set.removeValue(forKey: "subq_decide") != nil
         }
+        guard changed else { return }
         syncGrammar()
     }
 
@@ -5493,6 +5542,21 @@ public final class AgentHarness {
     /// knows another turn is mid-generation sets it true.
     @TaskLocal nonisolated static var anotherTurnIsGenerating = false
 
+    /// The loaded tool set of the AGENT TURN the current work belongs to.
+    ///
+    /// Nil outside a turn — Settings, an MCP reload, a test, the API server's own
+    /// mask — where the process-wide `loadedTools` is the right answer and remains
+    /// the only one. Bound by `executeTool` for the duration of a call, exactly
+    /// like `executingTurnMode`: the turn that dispatches the tool is the thing
+    /// that owns the surface, and a tool must see ITS turn's set even while a
+    /// neighbour is swapping its own.
+    ///
+    /// A task-local rather than a stored property because several turns execute
+    /// through this one harness CONCURRENTLY, each in its own task. That is the
+    /// same reason the mode is bound this way, and the set has the same lifetime
+    /// problem the mode had: a stored property is whoever wrote last.
+    @TaskLocal nonisolated static var activeTurnToolSet: AgentTurnToolSet?
+
     /// Definitions currently exposed to the model for the turn in flight.
     /// The explicit `availableToolDefinitions(mode:)` is what a caller uses
     /// when it knows the conversation's mode; this is the same list for
@@ -5500,6 +5564,50 @@ public final class AgentHarness {
     /// unknown-tool error all read.
     public var availableToolDefinitions: [ToolDefinition] {
         availableToolDefinitions(mode: activeMode)
+    }
+
+    /// The loaded set the CALLER should read: this turn's own, or the process
+    /// default when no turn is bound.
+    ///
+    /// Every read inside a turn goes through here rather than through
+    /// `loadedTools`. The two are the same thing for a caller with no turn, which
+    /// is why the fallback is not a special case — it is what Settings, MCP, the
+    /// API server and every test want.
+    ///
+    /// Writes deliberately do NOT come through a mirror of this: `loadTool` is a
+    /// change to the app's default set (Settings, MCP, a capability flip), while
+    /// `tools_load` inside a turn is a change to that turn's surface and goes
+    /// through `loadToolForCurrentTurn`. Keeping the two apart is what stops a
+    /// Settings reload from rewriting a live turn's advertised tools.
+    public var turnLoadedTools: [String: AgentTool] {
+        AgentHarness.activeTurnToolSet?.snapshot ?? loadedTools
+    }
+
+    /// Whether the given name is loaded for the CALLER's turn, falling back to the
+    /// process default. The one question every advertisement and execution check
+    /// should ask.
+    public func isToolLoaded(_ name: String) -> Bool {
+        AgentHarness.activeTurnToolSet?.isLoaded(name) ?? (loadedTools[name] != nil)
+    }
+
+    /// Applies a mutation to the set the caller should write: this turn's own when
+    /// one is bound, else the process default.
+    ///
+    /// One router rather than `if let activeTurnToolSet` at each of the eight
+    /// mutating sites, because a site that missed the branch would write to the
+    /// process default while the turn read its own — the divergence this slice
+    /// exists to remove, with no symptom until a neighbour turned up.
+    ///
+    /// Returns whatever the mutation returns, so the callers keep their shapes.
+    @discardableResult
+    private func mutateLoadedTools<T>(_ body: (inout [String: AgentTool]) -> T) -> T {
+        if let turnSet = AgentHarness.activeTurnToolSet {
+            var copy = turnSet.snapshot
+            let result = body(&copy)
+            turnSet.replaceAll(with: copy)
+            return result
+        }
+        return body(&loadedTools)
     }
 
     /// Definitions currently exposed to the model (drives the prompt AND the grammar mask).
@@ -5510,14 +5618,18 @@ public final class AgentHarness {
     /// what the prompt advertises, what the cloud path sends as its `tools`
     /// array, and what a per-turn grammar mask registers.
     public func availableToolDefinitions(mode: AgentMode = .code) -> [ToolDefinition] {
-        return loadedTools.keys.sorted().compactMap { name -> ToolDefinition? in
+        // This turn's own set where there is one: it is what the turn's
+        // `tools_load` and search guard have been mutating, and what a cloud turn
+        // re-reads on every step to build its `tools` array.
+        let loaded = turnLoadedTools
+        return loaded.keys.sorted().compactMap { name -> ToolDefinition? in
             if PlanModePolicy.withholds(name, in: mode) { return nil }
             // A tool left in `loadedTools` by a state transition (Skills was on
             // when this turn's set was built) must not be advertised once its
             // capability is off: the prompt, the grammar mask and the cloud
             // `tools` array all read this array.
             if Self.toolUnavailableReason(name) != nil { return nil }
-            return loadedTools[name]?.definition
+            return loaded[name]?.definition
         }
     }
 
@@ -5545,8 +5657,9 @@ public final class AgentHarness {
         // Count only what this mode could actually load. A withheld tool is not
         // "installed but not loaded": telling the model to discover one it can
         // never call sends it looking for a capability the environment denies.
+        let loadedNow = turnLoadedTools
         let unloadedCount = tools.keys.filter { name in
-            loadedTools[name] == nil
+            loadedNow[name] == nil
                 && !PlanModePolicy.withholds(name, in: mode)
                 && Self.toolUnavailableReason(name) == nil
         }.count
@@ -5585,7 +5698,7 @@ public final class AgentHarness {
         // web_search query after query trying to obtain page content until the
         // search budget guardrail force-disabled web_search mid-task. Tell it
         // exactly how to gain fetch capability instead.
-        if loadedTools["web_search"] != nil && loadedTools["web_fetch"] == nil && mode == .code && !isRunScoped {
+        if loadedNow["web_search"] != nil && loadedNow["web_fetch"] == nil && mode == .code && !isRunScoped {
             prompt += """
             Web research readiness: `web_fetch` (full page content) is NOT loaded yet, so you cannot read pages. Before you need page content, call `tools_load` with `{\"names\": [\"web_fetch\"]}` and then fetch the exact URLs `web_search` returned. Do NOT keep issuing `web_search` queries to obtain page content — search snippets are all web_search can give you.
 
@@ -5622,8 +5735,9 @@ public final class AgentHarness {
     /// `<parameter>` dialects, which would fight the wire format a cloud model
     /// is actually constrained to. Only the procedural guidance is shared.
     public func buildCloudToolGuidance(mode: AgentMode = .code) -> String {
+        let loadedNow = turnLoadedTools
         let unloadedCount = tools.keys.filter { name in
-            loadedTools[name] == nil
+            loadedNow[name] == nil
                 && !PlanModePolicy.withholds(name, in: mode)
                 && Self.toolUnavailableReason(name) == nil
         }.count
@@ -7079,7 +7193,16 @@ public final class AgentHarness {
         approvedSubQEndpoint: URL? = nil,
         approvedApplyDestination: SubagentApplyExpectation? = nil,
         unreviewed: Bool = false,
-        guardState: AgentRunGuardState = AgentRunGuardState()
+        guardState: AgentRunGuardState = AgentRunGuardState(),
+        // The TURN's loaded set. Handed in for the same reason `guardState` is:
+        // the tool mutates it (`tools_load`, `tools_unload`, the search guard's
+        // unload) and a tool must act on the surface of the turn that issued it,
+        // not on whatever the process default holds while it awaits.
+        //
+        // Nil keeps the historical behaviour of reading and writing the process
+        // default, which is what the legacy subagent pipeline, the API server and
+        // every test want.
+        toolSet: AgentTurnToolSet? = nil
     ) async -> (resultJSON: String, record: ToolCallRecord, isCompleted: Bool, guardState: AgentRunGuardState) {
         // A tool runs between steps, with the engine idle. That is the one
         // moment a registry rebuild deferred during a generation can land.
@@ -7100,7 +7223,8 @@ public final class AgentHarness {
         // The apply destination is the third: the card names the branch the
         // patch will land on, so a `git checkout` while the card sat open is
         // refused instead of landing the patch somewhere the operator never saw.
-        return await AgentHarness.$executingTurnMode.withValue(effectiveMode) {
+        return await AgentHarness.$activeTurnToolSet.withValue(toolSet ?? AgentHarness.activeTurnToolSet) {
+            await AgentHarness.$executingTurnMode.withValue(effectiveMode) {
             await AgentHarness.$executingTurnId.withValue(turnId ?? AgentHarness.executingTurnId) {
                 // ONE effective session for the whole call, inherited from the
                 // enclosing tool if this one names none.
@@ -7141,6 +7265,7 @@ public final class AgentHarness {
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -7389,7 +7514,7 @@ public final class AgentHarness {
         if Self.runScopedForbiddenToolNames.contains(call.name) {
             return .deny("'\(call.name)' is not available inside a subagent run")
         }
-        if loadedTools[call.name] == nil {
+        if !isToolLoaded(call.name) {
             return .deny("'\(call.name)' is not in this run's allowed tools")
         }
         let stateChanging = Self.isStateChanging(toolName: call.name)

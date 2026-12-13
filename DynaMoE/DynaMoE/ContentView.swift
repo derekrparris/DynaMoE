@@ -5287,16 +5287,25 @@ struct ContentView: View {
 
         let agentToolsEnabled = (sessions[sessionIdx].isAgentToolsEnabled ?? defaultAgentToolsEnabled)
         if agentToolsEnabled {
-            effectiveSystem = AgentHarness.shared.buildSystemPrompt(
-                baseSystem: effectiveSystem,
-                modelName: sessionModelName,
-                currentDate: conversationDate,
-                isLingModel: modelConfig?.isLingModel == true,
-                isGemma4Model: modelConfig?.isGemma4Model == true,
-                isDeepSeekV41Model: modelConfig?.isDeepSeekV41Model == true,
-                isInkling2Model: modelConfig?.isInkling2Model == true,
-                mode: sessionMode
-            )
+            // Build the prompt against THIS turn's surface. On a continuation
+            // the record already carries the set step 0 built, so a `tools_load`
+            // issued earlier in the run is advertised here — without this the
+            // model was told its freshly loaded tool did not exist on every step
+            // after the one that loaded it. On step 0 there is no record yet and
+            // the process default is the correct seed, which is exactly what the
+            // task-local falls back to.
+            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: currentSessionId)) {
+                effectiveSystem = AgentHarness.shared.buildSystemPrompt(
+                    baseSystem: effectiveSystem,
+                    modelName: sessionModelName,
+                    currentDate: conversationDate,
+                    isLingModel: modelConfig?.isLingModel == true,
+                    isGemma4Model: modelConfig?.isGemma4Model == true,
+                    isDeepSeekV41Model: modelConfig?.isDeepSeekV41Model == true,
+                    isInkling2Model: modelConfig?.isInkling2Model == true,
+                    mode: sessionMode
+                )
+            }
         }
 
         let isSpark = (modelConfig?.isSparkModel == true)
@@ -6892,8 +6901,12 @@ struct ContentView: View {
         // that leaves them out measures a tool-heavy agent run one to three
         // thousand tokens light on every request. Inside the loop the list is
         // re-read per step, because `tools_load` can grow it mid-run.
+        // Against the TURN's surface, so a resumed cloud step advertises what its
+        // own earlier step loaded rather than the process default.
         let openingTools = toolsEnabled
-            ? AgentHarness.shared.availableToolDefinitions(mode: mode)
+            ? AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+                AgentHarness.shared.availableToolDefinitions(mode: mode)
+            }
             : []
         let turnInputTokens = CloudMessageAssembler.approximatePromptTokens(
             system: currentPersona(),
@@ -7046,10 +7059,15 @@ struct ContentView: View {
             // header's context figure jump UP right after the compaction that
             // shrank it.
             @MainActor func offeredToolDefinitions(isSynthesisTurn: Bool) -> [ToolDefinition] {
-                CloudAgentStepPlan.offersTools(
+                guard CloudAgentStepPlan.offersTools(
                     agentTurn: toolsEnabled,
                     isSynthesisTurn: isSynthesisTurn
-                ) ? AgentHarness.shared.availableToolDefinitions(mode: mode) : []
+                ) else { return [] }
+                // The same per-step read the request itself makes, so the
+                // estimate describes the surface the step will send.
+                return AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+                    AgentHarness.shared.availableToolDefinitions(mode: mode)
+                }
             }
             // What the rewritten history costs as a prompt. Used only right
             // after a compaction, which is the one moment the pre-turn estimate
@@ -8308,7 +8326,11 @@ struct ContentView: View {
                         unreviewed: turboBypasses,
                         // The turn's counters go in and come back: the tool itself
                         // moves them for a repeated search or a failed fetch.
-                        guardState: guardState
+                        guardState: guardState,
+                        // The TURN's own surface: a `tools_load` here must not
+                        // move a neighbour's advertised tools, and the search
+                        // guard's unload must remove it for this turn only.
+                        toolSet: turns.toolSet(for: sessionId)
                     )
                 }
             }
@@ -9959,7 +9981,12 @@ struct ContentView: View {
                                     // The turn's counters go in and come back: the
                                     // tool itself moves them for a repeated search or
                                     // a failed fetch.
-                                    guardState: guardState
+                                    guardState: guardState,
+                                    // The turn's own surface, for the same reason as
+                                    // the local path: two cloud agent turns are live
+                                    // at once, and one's load must not move the
+                                    // other's advertised tools.
+                                    toolSet: self.turns.toolSet(for: turnSessionId)
                                 )
                             }
                         }

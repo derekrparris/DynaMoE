@@ -871,3 +871,193 @@ final class TurnGrammarWriterTests: XCTestCase {
         )
     }
 }
+
+// MARK: - Slice 5b-ii: one loaded tool set per turn
+
+/// The plan's first three 5b invariants, proved over the value type: a turn's
+/// loaded set is its own, and its lifetime is the turn's.
+///
+/// Each case is stated in terms of the two turns it protects, because the failure
+/// mode is never "a value is wrong" — it is "turn B's surface moved because turn A
+/// acted", which no single-set assertion can see.
+@MainActor
+final class TurnToolSetTests: XCTestCase {
+
+    private let chatA = UUID()
+    private let chatB = UUID()
+
+    private func set(_ names: [String], sessionId: UUID? = nil) -> AgentTurnToolSet {
+        var tools: [String: AgentTool] = [:]
+        for name in names { tools[name] = StubTool(name: name) }
+        return AgentTurnToolSet(sessionId: sessionId, tools: tools)
+    }
+
+    /// Invariant 1: turn A's search guard disabling `web_search` must not remove it
+    /// from turn B's advertised surface.
+    func testOneTurnsUnloadDoesNotReachTheOtherTurn() {
+        let a = set(["web_search", "web_fetch"], sessionId: chatA)
+        let b = set(["web_search", "web_fetch"], sessionId: chatB)
+
+        // A's guard trips and unloads the tool — exactly what
+        // `applyWebSearchLoopGuard` does through `unloadTool`.
+        XCTAssertTrue(a.remove("web_search"))
+
+        XCTAssertFalse(a.isLoaded("web_search"))
+        XCTAssertTrue(b.isLoaded("web_search"), "the neighbour keeps its own surface")
+        XCTAssertEqual(b.loadedNames, ["web_search", "web_fetch"])
+    }
+
+    /// Invariant 2: a `tools_load` in turn A must not rewrite turn B's set.
+    ///
+    /// Asserted on the NAMES B advertises, because that set is what B serialises
+    /// into its next step's `tools` array and its prompt's tool block.
+    func testOneTurnsLoadDoesNotReachTheOtherTurn() {
+        let a = set(["web_search"], sessionId: chatA)
+        let b = set(["web_search"], sessionId: chatB)
+
+        XCTAssertTrue(a.insert(StubTool(name: "web_fetch"), named: "web_fetch"))
+
+        XCTAssertEqual(a.loadedNames, ["web_search", "web_fetch"])
+        XCTAssertEqual(b.loadedNames, ["web_search"], "B's advertised tools are unchanged")
+    }
+
+    /// A repeated load reports NO change, which is what keeps a redundant
+    /// `tools_load` from rebuilding the grammar — the same contract the
+    /// process-wide set had.
+    func testALoadOfAnAlreadyLoadedToolReportsNoChange() {
+        let a = set(["web_search"], sessionId: chatA)
+        XCTAssertFalse(a.insert(StubTool(name: "web_search"), named: "web_search"))
+        XCTAssertEqual(a.count, 1)
+    }
+
+    /// Invariant 3: the set's lifetime is the TURN's, not the process's. A turn
+    /// that ends with search disabled must not leave the next turn starting
+    /// without the tool.
+    ///
+    /// This is the store's job rather than the set's, so the case drives the store:
+    /// a fresh `begin` seeds from the process default, while a CONTINUATION carries
+    /// the run's own set forward.
+    func testAFreshTurnStartsFromTheDefaultWhileAContinuationKeepsItsRun() {
+        var store = TurnStore()
+        let loadedBefore = AgentHarness.shared.loadedTools
+        _ = store.begin(
+            sessionId: chatA,
+            isContinuation: false,
+            kind: .localWeights,
+            runsAgentLoop: true,
+            agentMode: .code
+        )
+        let first = try! XCTUnwrap(store.toolSet(for: chatA))
+        XCTAssertEqual(
+            first.loadedNames,
+            Set(loadedBefore.keys),
+            "a fresh turn starts from the process default"
+        )
+        // The turn disables search mid-run.
+        first.remove("web_search")
+
+        // A continuation of the SAME run keeps it disabled: its steps are one run.
+        _ = store.begin(
+            sessionId: chatA,
+            isContinuation: true,
+            kind: .localWeights,
+            runsAgentLoop: true,
+            agentMode: .code
+        )
+        XCTAssertEqual(
+            store.toolSet(for: chatA)?.isLoaded("web_search"),
+            false,
+            "a continuation inherits the run's surface, including the unload"
+        )
+
+        // A NEW turn in the same conversation gets the tool back, because the
+        // unload belonged to the run that ended rather than to the conversation.
+        _ = store.begin(
+            sessionId: chatA,
+            isContinuation: false,
+            kind: .localWeights,
+            runsAgentLoop: true,
+            agentMode: .code
+        )
+        XCTAssertEqual(
+            store.toolSet(for: chatA)?.isLoaded("web_search"),
+            loadedBefore["web_search"] != nil,
+            "the next turn starts from the default, not from the ended run's surface"
+        )
+    }
+
+    /// A park carries the set, for the same reason it carries the guard counters:
+    /// a park is never a new run, so a wait must not lose the surface the run had
+    /// built.
+    func testAParkCarriesTheTurnsSet() throws {
+        var store = TurnStore()
+        _ = store.begin(
+            sessionId: chatA,
+            isContinuation: false,
+            kind: .localWeights,
+            runsAgentLoop: true,
+            agentMode: .code
+        )
+        let built = try XCTUnwrap(store.toolSet(for: chatA))
+        built.remove("web_search")
+
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        XCTAssertTrue(
+            store.toolSet(for: chatA) === built,
+            "the park holds the same set, not a copy and not nil"
+        )
+    }
+
+    /// A turn that runs no agent loop gets no set, and that is deliberate rather
+    /// than an omission: a plain-chat cloud turn sends `tools: []` and executes
+    /// nothing, so a copy per turn would be state nothing reads.
+    func testATurnWithNoAgentLoopHasNoSet() {
+        var store = TurnStore()
+        _ = store.begin(
+            sessionId: chatB,
+            isContinuation: false,
+            kind: .cloud(providerId: "openai"),
+            runsAgentLoop: false,
+            agentMode: .code
+        )
+        XCTAssertNil(store.toolSet(for: chatB))
+    }
+
+    /// Plan mode's armed core is per set too, so a plan turn leaving the mode does
+    /// not disarm a neighbour's tools.
+    func testPlanModesArmedCoreIsPerSet() {
+        let a = set(["shell_run"], sessionId: chatA)
+        let b = set(["shell_run"], sessionId: chatB)
+        a.armForPlanMode(StubTool(name: "file_read"), named: "file_read")
+        b.armForPlanMode(StubTool(name: "file_read"), named: "file_read")
+        XCTAssertEqual(a.planModeArmedNames, ["file_read"])
+
+        let disarmed = a.disarmPlanMode()
+        XCTAssertEqual(disarmed, ["file_read"])
+        XCTAssertFalse(a.isLoaded("file_read"))
+        XCTAssertTrue(b.isLoaded("file_read"), "the neighbour's plan core survives")
+        XCTAssertTrue(b.isLoaded("shell_run"), "and so does its coder core")
+    }
+
+    /// `inherit` copies, so two continuations cannot share one mutable set by
+    /// accident.
+    func testInheritProducesAnIndependentCopy() {
+        let original = set(["web_search"], sessionId: chatA)
+        let copy = original.inherit(sessionId: chatB)
+        copy.remove("web_search")
+        XCTAssertTrue(original.isLoaded("web_search"))
+        XCTAssertFalse(copy.isLoaded("web_search"))
+    }
+
+    /// A minimal tool, so these cases need no catalog entry and no registered
+    /// behavior. `definition` is the only member the set ever touches.
+    private struct StubTool: AgentTool {
+        let name: String
+        var definition: ToolDefinition {
+            ToolDefinition(name: name, description: "stub", parameters: [:])
+        }
+        func execute(arguments: [String: Any], workingDirectory: URL?, maxOutputLength: Int) async throws -> (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool) {
+            ("{}", nil, nil, false)
+        }
+    }
+}

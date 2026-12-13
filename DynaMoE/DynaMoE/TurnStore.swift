@@ -41,6 +41,28 @@ import Foundation
 
 /// One conversation's live turn.
 nonisolated struct TurnRecord: Equatable, Sendable {
+    /// Equality is FIELD by field except `toolSet`, which is a reference: two
+    /// records holding the same set are the same record, and two holding
+    /// different sets are not — so identity is the correct comparison and a deep
+    /// one would both duplicate the lock and compare a mutable surface whose
+    /// contents change as the turn runs.
+    ///
+    /// Stated explicitly rather than left to synthesis, because synthesis stopped
+    /// and said so the moment a reference field arrived, which is the compiler
+    /// asking the right question.
+    static func == (lhs: TurnRecord, rhs: TurnRecord) -> Bool {
+        lhs.generationId == rhs.generationId
+            && lhs.task == rhs.task
+            && lhs.engineTurnId == rhs.engineTurnId
+            && lhs.isQueued == rhs.isQueued
+            && lhs.parkToken == rhs.parkToken
+            && lhs.kind == rhs.kind
+            && lhs.runsAgentLoop == rhs.runsAgentLoop
+            && lhs.guardState == rhs.guardState
+            && lhs.toolSet === rhs.toolSet
+            && lhs.agentMode == rhs.agentMode
+    }
+
     /// The id this turn minted from the window's `generationId` counter.
     /// Nil while the send is only QUEUED: nothing has launched, so nothing has
     /// minted for it, and a finished step that is still unwinding must not read
@@ -105,6 +127,27 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// reads it. `begin` is what mints a live one — fresh for a new turn, carried
     /// forward for a continuation — so the state's lifetime is the turn's.
     var guardState = AgentRunGuardState()
+    /// This turn's own loaded tool set, for an agent turn.
+    ///
+    /// On the RECORD for the same reason `guardState` is: it describes a TURN.
+    /// Shared, one turn's `tools_load` or search-guard unload moved the surface
+    /// under a neighbour — the neighbour kept sending `tools` that no longer
+    /// included a tool while its own `webSearchDisabled` still said false, so the
+    /// two disagreed about the surface and the guard believed it had escalated
+    /// only one of them.
+    ///
+    /// Nil for a turn that runs no agent loop (a cloud plain-chat turn, the
+    /// on-device model), which is exactly when nothing reads it, and nil for a
+    /// turn that has not yet built one. `begin` mints a fresh set for a new turn
+    /// and CARRIES the existing one across a continuation, because a run's steps
+    /// are one run: a `tools_load` in step 0 must still be loaded in step 1.
+    ///
+    /// A reference on an otherwise-value record, deliberately: the loops hand it
+    /// to `executeTool` so the tool mutates the SAME set the next step reads,
+    /// without the set being rebuilt (and losing a mid-run load) at every step
+    /// boundary.
+    var toolSet: AgentTurnToolSet?
+
     /// The agent mode this turn runs in, recorded at admission.
     ///
     /// On the record because it is a claim about the SHARED surface, and the
@@ -145,6 +188,7 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
         guardState: AgentRunGuardState = AgentRunGuardState(),
+        toolSet: AgentTurnToolSet? = nil,
         // No default, for the reason `kind` and `runsAgentLoop` have none: a
         // record that silently claims CODE mode is a record a plan turn's
         // `agentModeConflicts` will let a second plan turn through beside. The
@@ -160,6 +204,7 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         self.kind = kind
         self.runsAgentLoop = runsAgentLoop
         self.guardState = guardState
+        self.toolSet = toolSet
         self.agentMode = agentMode
     }
 }
@@ -607,6 +652,15 @@ struct TurnStore {
             // charge the new turn for calls it never made, and could end it on
             // its first step.
             guardState: isContinuation ? (existing?.guardState ?? AgentRunGuardState()) : AgentRunGuardState(),
+            // A CONTINUATION keeps the set: a run's steps are one run, so a
+            // `tools_load` in step 0 must still be loaded in step 1 — rebuilding
+            // here would silently drop a mid-run load and re-advertise a tool the
+            // turn had deliberately unloaded. A FRESH turn starts from the process
+            // default, which is what makes the set's lifetime the turn's rather
+            // than the process's (the plan's third invariant).
+            toolSet: isContinuation
+                ? existing?.toolSet
+                : Self.makeToolSet(for: agentMode, runsAgentLoop: runsAgentLoop),
             // Not carried across a continuation the way the counters are: the
             // turn's mode is fixed at step 0 and a continuation re-reads the
             // value it started with (see `TurnIdentity.mode`), so whatever the
@@ -670,6 +724,9 @@ struct TurnStore {
             // the record it is replacing, so whatever stands here is what the
             // relaunch resumes from.
             guardState: existing?.guardState ?? AgentRunGuardState(),
+            // Carried for the same reason the counters are: a park is never a new
+            // run, so a wait must not lose the surface the run had built up.
+            toolSet: existing?.toolSet,
             agentMode: agentMode
         )
         return token
@@ -750,6 +807,26 @@ struct TurnStore {
         guard records[sessionId] != nil else { return }
         guard telemetry[sessionId] != counters else { return }
         telemetry[sessionId] = counters
+    }
+
+    /// The loaded set a NEW agent turn starts from: a copy of the process
+    /// default, so the turn can mutate it without touching a neighbour.
+    ///
+    /// Nil for a turn that runs no agent loop, and that is not an optimization:
+    /// a plain-chat cloud turn sends `tools: []` and executes nothing, so giving
+    /// it a set would be a copy per turn that nothing reads.
+    private static func makeToolSet(for agentMode: AgentMode, runsAgentLoop: Bool) -> AgentTurnToolSet? {
+        guard runsAgentLoop else { return nil }
+        return AgentTurnToolSet(
+            sessionId: nil,
+            tools: AgentHarness.shared.loadedTools
+        )
+    }
+
+    /// This turn's set, for the loop that is about to execute a tool with it.
+    func toolSet(for sessionId: UUID?) -> AgentTurnToolSet? {
+        guard let sessionId else { return nil }
+        return records[sessionId]?.toolSet
     }
 
     mutating func setTask(_ task: Task<Void, Never>?, for sessionId: UUID) {
