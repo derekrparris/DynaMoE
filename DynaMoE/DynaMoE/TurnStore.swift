@@ -220,6 +220,14 @@ nonisolated struct TurnAdmission: Equatable, Sendable {
 nonisolated struct TurnTelemetry: Equatable, Sendable {
     var tokensPerSecond: Double = 0
     var totalTokens: Int = 0
+    /// JetSpec's mean accepted-draft length, and how many drafts it accepted,
+    /// for the turn. Keyed here for the same reason the rates are: the badge
+    /// sits in the same header pill, belongs to ONE conversation, and used to
+    /// be window-flat state a previous local turn left behind for whichever
+    /// chat was visible. The default is the value the pill reads as "nothing
+    /// measured" (`> 1.0` is what draws the badge).
+    var jetSpecMeanTau: Double = 1
+    var jetSpecDraftAccepted: Int = 0
 }
 
 /// The operator TURN whose generation is (or was last) active in a

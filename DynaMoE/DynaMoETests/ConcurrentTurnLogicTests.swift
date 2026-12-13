@@ -265,6 +265,26 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         XCTAssertEqual(store.telemetry(for: chatA).totalTokens, 400)
     }
 
+    /// The JetSpec badge rides the same pill, so it is keyed the same way.
+    ///
+    /// It used to be window-flat state that no turn reset, which meant a cloud
+    /// turn in another conversation could draw a previous local turn's tau.
+    func testJetSpecCountersArePerConversation() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        _ = store.begin(sessionId: chatB, isContinuation: false, kind: openAI, runsAgentLoop: false)
+
+        store.setTelemetry(
+            TurnTelemetry(tokensPerSecond: 10, totalTokens: 5, jetSpecMeanTau: 2.5, jetSpecDraftAccepted: 7),
+            for: chatA
+        )
+
+        XCTAssertEqual(store.telemetry(for: chatA).jetSpecMeanTau, 2.5)
+        XCTAssertEqual(store.telemetry(for: chatA).jetSpecDraftAccepted, 7)
+        XCTAssertEqual(store.telemetry(for: chatB), TurnTelemetry(), "another conversation sees none of it")
+        XCTAssertEqual(store.telemetry(for: chatB).jetSpecMeanTau, 1.0, "the pill's 'nothing measured' value")
+    }
+
     /// A conversation with no turn reports zeroes rather than a stale figure, so
     /// the pill does not open the next chat wearing the last one's speed.
     func testTelemetryForAnIdleConversationIsZero() {

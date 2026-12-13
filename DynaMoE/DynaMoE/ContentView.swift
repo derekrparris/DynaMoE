@@ -304,6 +304,18 @@ struct ContentView: View {
     /// conversation must cancel its own relaunches; cancelling every session's
     /// would abort an unrelated send the operator is waiting on.
     @State private var deferredRelaunchSessions: [UUID: UUID] = [:]
+    /// Conversations whose queued prompt was put back because the single-flight
+    /// ENGINE was busy elsewhere.
+    ///
+    /// A queued prompt is drained when its own conversation's turn ends. With
+    /// several turns live that drain can find the engine held by a DIFFERENT
+    /// conversation and requeue the prompt (`dequeueAndRunNextPromptIfNeeded`),
+    /// and nothing would try it again until the next send in that chat. This set
+    /// is what the engine-free moments retry, and only these: a prompt put back
+    /// for any other reason is not waiting on the engine, and draining the whole
+    /// queue on every engine-free event would also start queued work right after
+    /// an operator's Stop.
+    @State private var queuedPromptsAwaitingEngine: Set<UUID> = []
     /// How long a queued send waits for the engine slot before it gives up: a
     /// continuation ends its step, a fresh send falls back to preemption.
     private static let queuedSlotWaitSeconds: TimeInterval = 120
@@ -380,8 +392,6 @@ struct ContentView: View {
     /// specific resource.
     private var hasLiveEngineTurn: Bool { turns.hasEngineTurn }
 
-    private var hasLiveTurnTask: Bool { turns.hasLiveTask }
-
     /// Ends a conversation's turn, and with it that conversation's row in the
     /// sidebar's read model.
     ///
@@ -415,6 +425,11 @@ struct ContentView: View {
            generationTeardownTask == nil,
            interruptSendTask == nil {
             reconcileEngineWithSelection()
+            // The engine is free: a queued prompt in another conversation that
+            // was put back for exactly that reason can run now. After the
+            // reconcile, because the switch may move the installed model and a
+            // send awaits the load it needs anyway.
+            retryQueuedPromptsAwaitingEngine()
         }
     }
 
@@ -429,6 +444,9 @@ struct ContentView: View {
         guard let sessionId else { return }
         turns.forget(sessionId)
         activityRegistry.end(sessionId: sessionId)
+        // A deleted conversation has no queue left to retry, and a set entry
+        // would otherwise retain its id for the life of the window.
+        queuedPromptsAwaitingEngine.remove(sessionId)
     }
 
     /// True when the given generation still owns its conversation's turn.
@@ -512,9 +530,6 @@ struct ContentView: View {
     @AppStorage("dynamoe_jetspec_depth") private var jetSpecMaxDepth: Int = 3
     @AppStorage("dynamoe_jetspec_branching") private var jetSpecBranchingFactor: Int = 2
     @AppStorage("dynamoe_jetspec_expert_cap") private var jetSpecMaxExpertCap: Int = 8
-    @State private var jetSpecMeanTau: Double = 1.0
-    @State private var jetSpecTotalDraftAccepted: Int = 0
-    @State private var jetSpecTotalDraftProposed: Int = 0
 
     var kvCachePrecisionBinding: Binding<KVCachePrecision> {
         Binding(
@@ -1166,6 +1181,12 @@ struct ContentView: View {
         // click the visible chat can be a cloud one while the engine is held by
         // a background chat.
         stopEngineTurn()
+        // `stopEngineTurn` can end a PARKED send, and ending a record reconciles
+        // the engine to the selection (`endTurn`), which is a switch of its own.
+        // That nested request is NEWER than this one, so this one must not
+        // install over it: the same rule the waiting path below applies after
+        // every suspension, asked here because the stop can complete one.
+        guard requestId == modelSwitchRequestId else { return nil }
         guard let teardown = generationTeardownTask else {
             return completeModelSwitch(to: model, sessionId: targetSessionId)
         }
@@ -1184,6 +1205,9 @@ struct ContentView: View {
                 await next.value
                 guard requestId == self.modelSwitchRequestId else { return }
             }
+            // The stop above can supersede this request the same way the one
+            // before the wait did, and no teardown may be left to await.
+            guard requestId == self.modelSwitchRequestId else { return }
             await self.completeModelSwitch(to: model, sessionId: targetSessionId).value
         }
     }
@@ -2349,8 +2373,8 @@ struct ContentView: View {
                     generationSpeed: visibleTurnTelemetry.tokensPerSecond,
                     generationTokens: visibleTurnTelemetry.totalTokens,
                     jetSpecEnabled: jetSpecEnabled,
-                    jetSpecMeanTau: jetSpecMeanTau,
-                    jetSpecDraftAccepted: jetSpecTotalDraftAccepted,
+                    jetSpecMeanTau: visibleTurnTelemetry.jetSpecMeanTau,
+                    jetSpecDraftAccepted: visibleTurnTelemetry.jetSpecDraftAccepted,
                     modelName: activeModelDisplayName,
                     isGemmaDialect: modelConfig?.isGemma4Model == true,
                     tokenizer: tokenizer,
@@ -2995,11 +3019,24 @@ struct ContentView: View {
                     )].filter { !$0.isEmpty }.joined(separator: "\n\n"))
                 var accepted = false
                 if self.turns.record(currentSessionId) == nil, modelReady {
+                    // Whether the ENGINE was the blocker, read just before the
+                    // send so a refusal can be retried when it frees. Both
+                    // forms count: a turn holding it, and a teardown still
+                    // unwinding (whose completion retries this set). Every
+                    // other refusal has its own later event (this chat's next
+                    // turn end, a model load the user sees), while an engine
+                    // held by ANOTHER conversation has none that would ever
+                    // come back to this queue.
+                    let engineBlocked = self.sendAdmission(for: currentSessionId).turn.kind.isLocalWeights
+                        && (self.hasLiveEngineTurn || self.generationTeardownTask != nil)
                     accepted = await self.handleSendMessage(
                         text,
                         attachmentRefs: attachmentsStillVisible ? queuedAttachments : [],
                         sessionId: currentSessionId
                     )
+                    if !accepted, engineBlocked {
+                        self.queuedPromptsAwaitingEngine.insert(currentSessionId)
+                    }
                 }
                 if !accepted {
                     self.requeuePromptFront(next, sessionId: currentSessionId)
@@ -3017,6 +3054,22 @@ struct ContentView: View {
         guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
         guard !sessions[idx].queuedPrompts.contains(where: { $0.id == prompt.id }) else { return }
         sessions[idx].queuedPrompts.insert(prompt, at: 0)
+    }
+
+    /// Retries the queued prompts that were waiting for the single-flight
+    /// engine, now that it is free.
+    ///
+    /// Each session is retried once per engine-free moment and re-arms itself
+    /// if it is refused again, so this cannot spin: `dequeueAndRunNextPromptIfNeeded`
+    /// puts the prompt back and marks the session again only when the engine is
+    /// what refused it.
+    private func retryQueuedPromptsAwaitingEngine() {
+        guard !queuedPromptsAwaitingEngine.isEmpty else { return }
+        let waiting = queuedPromptsAwaitingEngine
+        queuedPromptsAwaitingEngine.removeAll()
+        for sessionId in waiting {
+            dequeueAndRunNextPromptIfNeeded(sessionId: sessionId)
+        }
     }
 
     // MARK: - Subagent Result Auto-Relay
@@ -3325,17 +3378,19 @@ struct ContentView: View {
     }
 
     /// True while this view can SEE a turn reading the process-global agent
-    /// surface: its own generation, or a stopped turn still unwinding. This is
+    /// surface: an AGENT turn (which owns it), the ENGINE's own turn (whose mask
+    /// and loaded tools live there), or a stopped turn still unwinding. This is
     /// what the composer's pill reflects, because it is the half SwiftUI
     /// observes.
     private var isModeChangeLockedByVisibleTurn: Bool {
-        // `hasLiveTurnTask` is subsumed by `isGeneratingText` (a record with a
-        // task is a record) and is kept only for readability: it names the fact
-        // this predicate is about. `generationTeardownTask` is the term that
-        // genuinely adds something — a stopped turn still unwinding holds the
-        // agent surface with no record left, so the flag alone would release
-        // the lock too early.
-        isGeneratingText || hasLiveTurnTask || generationTeardownTask != nil
+        // Not `isGeneratingText`: that is ANY live turn, and slice 4 admits a
+        // plain-chat turn beside an agent one. A background CLOUD plain turn
+        // reads none of the agent surface, so counting it disabled this chat's
+        // pill for a turn it cannot affect. `generationTeardownTask` is the term
+        // the record set cannot express: a stopped turn still unwinding holds
+        // the surface with no record left, so releasing on the records alone
+        // would be too early.
+        turns.hasAgentTurn || turns.hasEngineTurn || generationTeardownTask != nil
     }
 
     /// True while ANY turn could be reading the process-global agent surface,
@@ -5871,6 +5926,11 @@ struct ContentView: View {
                 if self.interruptSendTask == nil {
                     self.reconcileEngineWithSelection()
                 }
+                // The engine is free here too, and this is the path a LAUNCHED
+                // turn takes (its end leaves a teardown rather than reaching
+                // `endTurn`'s engine-free branch), so a queued prompt that was
+                // waiting on it is retried from here as well.
+                self.retryQueuedPromptsAwaitingEngine()
             }
             if usedEngine {
                 generationTeardownTask = teardown
@@ -6157,9 +6217,10 @@ struct ContentView: View {
         // this turn binds no tool surface at all. The on-device model runs no
         // tools, and it is admitted BESIDE a live agent turn, so a stamp could
         // only overwrite that turn's identity.
-        // A turn's counters start at zero for THIS conversation. Writing them
-        // here rather than clearing them at the end keeps a stopped turn's last
-        // figure visible in its own header until the next send replaces it.
+        // A turn's counters start at zero for THIS conversation. The finalizer
+        // writes the last figure before `endTurn` removes the record, so
+        // nothing outlives the turn: this write exists to clear whatever the
+        // conversation's previous turn left for its header, not to keep it.
         turns.setTelemetry(TurnTelemetry(), for: sessionId)
         // Progress, not an outcome: the on-device model spools up its session and
         // ingests the prompt before any content flows, which is longer than the
@@ -8881,17 +8942,18 @@ struct ContentView: View {
                         self.activityRegistry.setPhase(.streaming, for: turnSessionId)
                         // Per-frame, already inside the 60 fps throttle above,
                         // and `setTelemetry` compares before publishing: a frame
-                        // that moves no figure writes nothing.
+                        // that moves no figure writes nothing. The JetSpec
+                        // figures ride the same value because they feed the same
+                        // header pill and belong to the same conversation.
                         self.turns.setTelemetry(
                             TurnTelemetry(
                                 tokensPerSecond: frame.tokensPerSecond,
-                                totalTokens: frame.tokensGenerated
+                                totalTokens: frame.tokensGenerated,
+                                jetSpecMeanTau: frame.jetSpecMeanTau,
+                                jetSpecDraftAccepted: frame.jetSpecDraftAccepted
                             ),
                             for: turnSessionId
                         )
-                        self.jetSpecMeanTau = frame.jetSpecMeanTau
-                        self.jetSpecTotalDraftAccepted = frame.jetSpecDraftAccepted
-                        self.jetSpecTotalDraftProposed = frame.jetSpecDraftProposed
                         let jetSpecBadge = frame.jetSpecActive ? " | 🚀 JetSpec τ=\(String(format: "%.1f", frame.jetSpecMeanTau))" : ""
                         self.currentRssGB = frame.residentMemoryGB
                         self.residentExpertCount = frame.residentExpertCount
