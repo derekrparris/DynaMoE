@@ -2583,6 +2583,10 @@ public final class SpawnSubagentTool: AgentTool {
         // sibling tools could not see.
         let inRunScope = AgentHarness.executingInRunScope
         let parentSessionId = AgentHarness.executingSessionId
+        // The global fallback survives for the run-scoped and test callers that
+        // pass neither; see `currentTurnId` for why it can be STALE (a
+        // plain-chat turn stamps nothing) and why that is inert only while
+        // every in-app dispatch site keeps passing its own turn.
         let parentTurnId = AgentHarness.executingTurnId
             ?? (inRunScope ? nil : AgentHarness.shared.currentTurnId)
 
@@ -4109,12 +4113,32 @@ public final class AgentHarness {
     /// via `charBudget(forTokenBudget:)` before tools truncate their output).
     public var maxToolOutputLength: Int = 4000
     /// Session that owns the in-flight agent run; stamped onto spawned subagents.
+    ///
+    /// The LAST-RESORT fallback for a tool dispatch that passes no session
+    /// explicitly (see `executeTool`), written only by the one AGENT turn the
+    /// send gate admits (`TurnStore.hasAgentTurn`). Several turns can run at
+    /// once, and a plain-chat turn binds no tool surface at all, so a second
+    /// writer could only reparent the agent turn's subagents to a conversation
+    /// that is not their parent.
     public var currentSessionId: UUID? = nil
     /// The coordinator TURN that owns the in-flight generation (one operator
     /// send and its continuations; a fresh send replaces it, a continuation
     /// keeps it). Stamped onto spawned runs so a Stop scopes cancellation to
     /// the turn that spawned the run instead of every run the conversation
     /// ever spawned.
+    ///
+    /// Same single-writer rule as `currentSessionId`: only the admitted agent
+    /// turn writes it, because it is a fallback for tool dispatch and two
+    /// concurrent turns would otherwise each read the other's id.
+    ///
+    /// Because of that rule it can also be STALE rather than wrong: a plain-chat
+    /// turn stamps nothing, so the value left behind is whichever agent turn ran
+    /// last. That is harmless today — an agent turn is the only kind that
+    /// executes a tool, `TurnStore.hasAgentTurn` admits one at a time, and all
+    /// five in-app dispatch sites pass `turnId`/`sessionId` explicitly
+    /// (`ContentView` local and cloud loops, `AgentRunContext`, and
+    /// `SubagentManager`). A NEW call site that omits `turnId` therefore
+    /// inherits the last agent turn's identity instead of its own; pass it.
     public var currentTurnId: UUID? = nil
 
     // MARK: - Web Search Loop Guard
@@ -4156,6 +4180,13 @@ public final class AgentHarness {
 
     /// Resets guard state at the start of a new task and re-exposes `web_search` in case a
     /// previous run unloaded it.
+    ///
+    /// This is the AGENT turn's entry point and only an agent turn may call it:
+    /// every counter it clears belongs to the single live agent turn the send
+    /// gate admits (`TurnStore.hasAgentTurn`). A turn that does not run the tool
+    /// loop has no streaks of its own to start, and clearing somebody else's is
+    /// the failure that gate exists to prevent — so such a turn calls
+    /// `reloadWebSearchIfNeeded` instead.
     public func beginAgentSearchGuard() {
         webSearchQueryCount.removeAll()
         totalSearchesInRun = 0
@@ -4169,6 +4200,22 @@ public final class AgentHarness {
         maxRepeatedToolCallCount = 0
         recentSearchResultURLs.removeAll()
         consecutiveWebFetchFailures = 0
+        reloadWebSearchIfNeeded()
+    }
+
+    /// Re-exposes `web_search` in the registry without touching any guard
+    /// counter, for a turn that builds a tools section but runs no tool loop.
+    ///
+    /// The split exists because `beginAgentSearchGuard` does two independent
+    /// jobs: it re-exposes the search tool (needed by ANY turn whose prompt
+    /// renders `<tools>`, because `buildSystemPrompt` reads the live registry)
+    /// and it resets the loop guards (needed only by the turn that is about to
+    /// use them). Calling the combined method from a plain-chat local send wiped
+    /// a concurrent cloud agent turn's repeat/failure streaks mid-run.
+    ///
+    /// Idempotent, and it does not force a grammar sync when nothing changed:
+    /// `loadTool` already owns that.
+    public func reloadWebSearchIfNeeded() {
         if tools["web_search"] != nil && loadedTools["web_search"] == nil {
             _ = try? loadTool(named: "web_search")
         }

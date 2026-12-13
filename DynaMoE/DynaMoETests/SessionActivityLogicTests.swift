@@ -237,10 +237,31 @@ final class SessionActivityLogicTests: XCTestCase {
 
     // MARK: - Backend precedence
 
-    /// The precedence the send path applies, tested directly now that it is
-    /// pure: an explicitly resolved provider wins over the conversation's own
-    /// address, which wins over the on-device model, which wins over the
-    /// weights engine.
+    /// The live turn's own backend wins over every conversation field, because
+    /// it is the admission's answer rather than a re-reading of the chat. A
+    /// conversation carrying both an on-device model id and a cloud address
+    /// runs on the on-device model (the dispatch's order), so its row must wear
+    /// that mark even though the fallback order below would pick cloud.
+    func testResolvePrefersTheLiveTurnsRecordedKind() {
+        XCTAssertEqual(
+            SessionActivity.Kind.resolve(
+                recordKind: .appleFoundationModel,
+                explicitProviderId: "cloud",
+                cloudProviderId: "conversation",
+                usesAppleFoundationModel: true
+            ),
+            .appleFoundationModel
+        )
+        XCTAssertEqual(
+            SessionActivity.Kind.resolve(recordKind: .localWeights, cloudProviderId: "conversation"),
+            .localWeights,
+            "a turn admitted on the engine stays local even if its chat is repointed mid-turn"
+        )
+    }
+
+    /// The fallback precedence, for a row with no record: an explicitly
+    /// resolved provider wins over the conversation's own address, which wins
+    /// over the on-device model, which wins over the weights engine.
     func testResolvePrefersTheExplicitProvider() {
         XCTAssertEqual(
             SessionActivity.Kind.resolve(
