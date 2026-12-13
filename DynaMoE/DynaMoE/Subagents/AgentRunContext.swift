@@ -24,6 +24,16 @@ final class AgentRunContext {
     nonisolated let workingDirectory: URL
     nonisolated let approvalPolicy: AgentApprovalPolicy
     let harness: AgentHarness
+    /// This RUN's loop-guard counters.
+    ///
+    /// Guarded by `guardLock` because a run's tool calls can be issued from more
+    /// than one place and the class is not actor-isolated: the same reason the
+    /// harness's own counters needed a lock before they were per-turn. A run is
+    /// its own turn in every other respect (`sessionId` is the run id, and it
+    /// spawns no children), so it owns one state and no coordinator turn can
+    /// touch it.
+    private var guardState = AgentRunGuardState()
+    private let guardLock = NSLock()
 
     init(
         runId: UUID,
@@ -95,6 +105,9 @@ final class AgentRunContext {
         // perform it. The cancellation lands here as a cancelled task, and the
         // honest answer is a refused call the transcript records — not work
         // done for a run the operator has already abandoned.
+        //
+        // Returned before the guard state is read: a call that never ran
+        // observed nothing, and `noteToolOutcome` charges the refusal itself.
         if Task.isCancelled {
             let error = "This run was stopped before '\(call.name)' could run."
             let json = AgentHarness.toolErrorJSON(tool: call.name, error: error)
@@ -113,39 +126,75 @@ final class AgentRunContext {
             )
             return (json, record, false)
         }
-        // The run's OWN identity, not the coordinator's: `sessionId` is the run
-        // id (see the property above), and no turn id is passed because the run
-        // has no coordinator turn of its own to stamp. Nested spawn is
-        // forbidden, so nothing here needs the parent's identity.
-        return await harness.executeTool(
+        // The run's OWN counters travel with the call and come back with it: a
+        // `web_search` or `web_fetch` moves them, and dropping the answer would
+        // lose the streak that exists to stop this run looping.
+        //
+        // Read and written under the lock as one operation, because two calls
+        // from one run can overlap and a lost update is a lost streak.
+        let outcome = await harness.executeTool(
+            // The run's OWN identity, not the coordinator's: `sessionId` is the
+            // run id (see the property above), and no turn id is passed because
+            // the run has no coordinator turn of its own to stamp. Nested spawn
+            // is forbidden, so nothing here needs the parent's identity.
             call: call.parsedCall,
             workingDirectory: workingDirectory,
             maxOutputLength: nil,
             mode: mode,
-            sessionId: sessionId
+            sessionId: sessionId,
+            guardState: currentGuardState()
         )
+        guardLock.lock()
+        guardState = outcome.guardState
+        guardLock.unlock()
+        return (outcome.resultJSON, outcome.record, outcome.isCompleted)
+    }
+
+    /// This run's guard counters, for a caller that has to read them.
+    ///
+    /// The run is its own turn in every respect that matters here — `sessionId`
+    /// is the run id and it spawns no children — so these are the only counters
+    /// that describe it. See `AgentRunGuardState`.
+    private func currentGuardState() -> AgentRunGuardState {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        return guardState
+    }
+
+    private func mutateGuardState(_ body: (inout AgentRunGuardState) -> Void) {
+        guardLock.lock()
+        defer { guardLock.unlock() }
+        body(&guardState)
     }
 
     func noteToolOutcome(_ record: ToolCallRecord, call: AgentToolCall) {
-        harness.recordToolCallOutcome(toolName: record.name, outcome: record.status.toolCallOutcome)
-        if record.status == .withheld || record.status == .rejected {
-            // Neither ran, so neither can have mutated state or invalidated an
-            // earlier read; count as a repeat without clearing any fingerprints.
-            _ = harness.recordWithheldToolCall(toolName: record.name, arguments: call.arguments)
-        } else {
-            _ = harness.recordToolCallFingerprint(toolName: record.name, arguments: call.arguments)
+        mutateGuardState { state in
+            state.recordToolCallOutcome(toolName: record.name, outcome: record.status.toolCallOutcome)
+            if record.status == .withheld || record.status == .rejected {
+                // Neither ran, so neither can have mutated state or invalidated
+                // an earlier read; count as a repeat without clearing any
+                // fingerprints.
+                state.recordWithheldToolCall(toolName: record.name, arguments: call.arguments)
+            } else {
+                state.recordToolCallFingerprint(toolName: record.name, arguments: call.arguments)
+            }
         }
     }
 
+    /// Why the loop guards should end this run, or nil while it may continue.
+    ///
+    /// The LIMITS are the harness's settings and the COUNTS are this run's own;
+    /// both are read here so the answer names the figures that actually applied.
     func trippedGuard() -> String? {
-        if harness.consecutiveFailedToolCalls >= harness.failedToolCallLimit {
-            return "\(harness.consecutiveFailedToolCalls) consecutive tool failures (limit \(harness.failedToolCallLimit))"
+        let state = currentGuardState()
+        if state.consecutiveFailedToolCalls >= harness.failedToolCallLimit {
+            return "\(state.consecutiveFailedToolCalls) consecutive tool failures (limit \(harness.failedToolCallLimit))"
         }
-        if harness.totalFailedToolCalls >= harness.failedToolCallTotalLimit {
-            return "\(harness.totalFailedToolCalls) total tool failures (limit \(harness.failedToolCallTotalLimit))"
+        if state.totalFailedToolCalls >= harness.failedToolCallTotalLimit {
+            return "\(state.totalFailedToolCalls) total tool failures (limit \(harness.failedToolCallTotalLimit))"
         }
-        if harness.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit {
-            return "the same tool call repeated \(harness.maxRepeatedToolCallCount) times (limit \(harness.repeatedToolCallLimit))"
+        if state.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit {
+            return "the same tool call repeated \(state.maxRepeatedToolCallCount) times (limit \(harness.repeatedToolCallLimit))"
         }
         return nil
     }

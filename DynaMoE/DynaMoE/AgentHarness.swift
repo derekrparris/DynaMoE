@@ -1326,9 +1326,12 @@ public final class WebSearchTool: AgentTool {
                 enrichedResults.append(entry)
             }
 
-            // Remember the returned URLs: if later fetches keep failing, the
-            // guardrail hands these back instead of letting the model invent hosts.
-            AgentHarness.shared.noteSearchResultURLs(enrichedResults.compactMap { $0["url"] as? String })
+            // The returned URLs are remembered by `runToolInTurn`, not here.
+            // They are a fact about the TURN's guard state (the fetch guardrail
+            // hands them back when the model starts inventing hosts), and a tool
+            // has no turn to attribute them to — writing them to the shared
+            // harness put one conversation's search results in another's
+            // guardrail. See `AgentRunGuardState.noteSearchResultURLs`.
 
             let res = AgentHarness.toolSuccessJSON(tool: "web_search", data: [
                 "query": cleanQuery,
@@ -4146,72 +4149,79 @@ public final class AgentHarness {
     // never sets `isCompleted`, so the only non-cap exit is the model deciding to stop calling
     // tools. These guards escalate repeated identical queries and runaway search budgets so any
     // model (weak or strong) is reeled in.
+    //
+    // The COUNTERS are not here. They are `AgentRunGuardState`, a value one
+    // agent turn carries, because two agent turns are live at once as of slice
+    // 4b and a shared set of streaks cannot describe two runs — see that file.
+    // What stays here is the LIMITS, which are settings, and the two writer
+    // methods below, which are how a turn hands its own state back for the
+    // arithmetic. `beginAgentSearchGuard()` is the compatibility entry point: it
+    // resets the state of the turn that owns the surface, or — when no turn has
+    // one, as in a test or a headless caller — the harness's standing value.
 
-    public enum WebSearchGuardAction {
+    /// `nonisolated`, and that is load-bearing: this action is a field of
+    /// `AgentRunGuardState`, a value a turn carries across actors, so its
+    /// synthesized `Equatable` has to be usable off the main actor.
+    nonisolated public enum WebSearchGuardAction: Equatable, Sendable {
         case none
         case answerNowDirective
         case forceSynthesis
     }
 
-    /// Normalized query → number of times it has been issued in the current run.
-    public private(set) var webSearchQueryCount: [String: Int] = [:]
-    /// Total web_search calls in the current run.
-    public private(set) var totalSearchesInRun: Int = 0
-    /// Once true, `web_search` is unloaded from the prompt/grammar and every further call is a
-    /// hard stop that forces a final synthesis turn.
-    public private(set) var webSearchDisabled = false
-    /// Action decided for the most recently executed tool call.
-    public private(set) var lastSearchGuardAction: WebSearchGuardAction = .none
     /// Max distinct-ish web_search calls allowed per run before disabling further searches.
     public var searchBudgetPerRun: Int = 6
     /// Issuing the same normalized query this many times triggers the repeat guard.
     public var searchRepeatLimit: Int = 2
-
-    /// URLs web_search actually returned in the current run, newest last. Used to
-    /// hand the model real sources when it starts inventing hosts.
-    public private(set) var recentSearchResultURLs: [String] = []
-    /// Consecutive web-fetch attempts that failed: a `web_fetch` error, or a
-    /// `shell_run` running curl/wget that exited non-zero. Models that cannot fetch
-    /// an invented host invent another one ("wttr.org" → "wttr.info" → "wttri.info"),
-    /// so consecutive failures are the signal to intervene.
-    public private(set) var consecutiveWebFetchFailures: Int = 0
     /// Consecutive failures before the guardrail appends guidance to the result.
     public var webFetchFailureLimit: Int = 2
 
-    /// Resets guard state at the start of a new task and re-exposes `web_search` in case a
-    /// previous run unloaded it.
+    /// The guard state a caller that binds NO turn reads and writes.
     ///
-    /// This is the AGENT turn's entry point and only an agent turn may call it:
-    /// every counter it clears belongs to the single live agent turn the send
-    /// gate admits (`TurnStore.hasAgentTurn`). A turn that does not run the tool
-    /// loop has no streaks of its own to start, and clearing somebody else's is
-    /// the failure that gate exists to prevent — so such a turn calls
-    /// `reloadWebSearchIfNeeded` instead.
-    public func beginAgentSearchGuard() {
-        webSearchQueryCount.removeAll()
-        totalSearchesInRun = 0
-        webSearchDisabled = false
-        lastSearchGuardAction = .none
-        consecutiveEmptyToolCalls = 0
-        consecutiveFailedToolCalls = 0
-        lastFailedToolName = nil
-        totalFailedToolCalls = 0
-        repeatedToolCallCounts.removeAll()
-        maxRepeatedToolCallCount = 0
-        recentSearchResultURLs.removeAll()
-        consecutiveWebFetchFailures = 0
+    /// Every in-app turn carries its own state through `executeTool`, so nothing
+    /// in the send path touches this. It exists for the callers that legitimately
+    /// have no turn: the pure-logic tests that drive a tool or a guard directly,
+    /// and a headless caller. Keeping it is what lets `recordToolCallOutcome`,
+    /// `applyWebFetchFailureGuard` and the rest keep their old signatures, so a
+    /// test written before slice 4b still exercises the same arithmetic — it is
+    /// just no longer shared with a live turn.
+    ///
+    /// `private(set)` with the mutators reached through the methods below, not
+    /// through direct property writes, so the only way to move it is to call the
+    /// same guard entry point a turn calls on its own copy.
+    public private(set) var unattributedGuardState = AgentRunGuardState()
+
+    /// A FRESH guard state for a turn that is about to run a tool loop.
+    ///
+    /// "Fresh" is the whole contract: a turn must never inherit another turn's
+    /// streaks, which is exactly what the old shared counters did to the second
+    /// of two concurrent agent turns. Re-exposes `web_search` as a side effect,
+    /// because a turn that starts with the tool unloaded would spend its first
+    /// step rediscovering it.
+    public func beginGuard() -> AgentRunGuardState {
         reloadWebSearchIfNeeded()
+        return AgentRunGuardState()
+    }
+
+    /// Resets the unattributed guard state and re-exposes `web_search`.
+    ///
+    /// Compatibility entry point for callers with no turn to bind; no in-app
+    /// send path calls it any more. A turn uses `beginGuard()`, which hands back
+    /// a fresh value rather than resetting a shared one — the difference that
+    /// stops a second agent turn from zeroing the streaks the first is
+    /// accumulating.
+    public func beginAgentSearchGuard() {
+        unattributedGuardState = beginGuard()
     }
 
     /// Re-exposes `web_search` in the registry without touching any guard
     /// counter, for a turn that builds a tools section but runs no tool loop.
     ///
-    /// The split exists because `beginAgentSearchGuard` does two independent
-    /// jobs: it re-exposes the search tool (needed by ANY turn whose prompt
-    /// renders `<tools>`, because `buildSystemPrompt` reads the live registry)
-    /// and it resets the loop guards (needed only by the turn that is about to
-    /// use them). Calling the combined method from a plain-chat local send wiped
-    /// a concurrent cloud agent turn's repeat/failure streaks mid-run.
+    /// The split exists because starting a turn does two independent jobs:
+    /// re-exposing the search tool (needed by ANY turn whose prompt renders
+    /// `<tools>`, because `buildSystemPrompt` reads the live registry) and
+    /// resetting the loop guards (needed only by the turn about to use them).
+    /// `beginGuard()` still does both for an agent turn; a plain-chat local send
+    /// calls this one alone, so it cannot touch the guards at all.
     ///
     /// Idempotent, and it does not force a grammar sync when nothing changed:
     /// `loadTool` already owns that.
@@ -4393,14 +4403,15 @@ public final class AgentHarness {
     }
 
     /// Consecutive tool calls (across agent steps) with empty required arguments.
-    public private(set) var consecutiveEmptyToolCalls: Int = 0
+    ///
+    /// Read from the harness by a caller that binds NO turn; an in-app turn reads
+    /// its own `AgentRunGuardState`. See that file for why the counters moved.
+    public var consecutiveEmptyToolCalls: Int {
+        unattributedGuardState.consecutiveEmptyToolCalls
+    }
 
     public func recordToolCallValidity(_ hadUsableArgs: Bool) {
-        if hadUsableArgs {
-            consecutiveEmptyToolCalls = 0
-        } else {
-            consecutiveEmptyToolCalls += 1
-        }
+        unattributedGuardState.recordToolCallValidity(hadUsableArgs)
     }
 
     /// Consecutive tool calls (across agent steps) that all FAILED and all targeted
@@ -4408,32 +4419,17 @@ public final class AgentHarness {
     /// (e.g. the same unreadable path, or a malformed command it repeats) burns
     /// its whole step budget on guaranteed errors; this streak lets the harness
     /// escalate to a forced synthesis turn instead.
-    public private(set) var consecutiveFailedToolCalls: Int = 0
-    private var lastFailedToolName: String?
+    public var consecutiveFailedToolCalls: Int { unattributedGuardState.consecutiveFailedToolCalls }
     /// Consecutive same-tool failures before the run is ended with a synthesis turn.
     public var failedToolCallLimit: Int = 4
     /// ALL failed tool calls in the run, regardless of interspersed successes. A
     /// model can thrash with a success every few steps (write a script, then fail
     /// to run it), so the consecutive streak never trips; this bounds the total.
-    public private(set) var totalFailedToolCalls: Int = 0
+    public var totalFailedToolCalls: Int { unattributedGuardState.totalFailedToolCalls }
     public var failedToolCallTotalLimit: Int = 6
 
     public func recordToolCallOutcome(toolName: String, outcome: ToolCallOutcome) {
-        switch outcome {
-        case .succeeded:
-            consecutiveFailedToolCalls = 0
-            lastFailedToolName = nil
-        case .failed:
-            totalFailedToolCalls += 1
-            if lastFailedToolName == toolName {
-                consecutiveFailedToolCalls += 1
-            } else {
-                consecutiveFailedToolCalls = 1
-                lastFailedToolName = toolName
-            }
-        case .withheld:
-            totalFailedToolCalls += 1
-        }
+        unattributedGuardState.recordToolCallOutcome(toolName: toolName, outcome: outcome)
     }
 
     // MARK: - Redundant Tool Call Guard
@@ -4446,10 +4442,8 @@ public final class AgentHarness {
     // runs, because that invalidates the assumption the answer is unchanged — so a
     // legitimate re-run of a test after an edit is not penalized.
 
-    /// Identical calls re-issued within the run, keyed by fingerprint.
-    private var repeatedToolCallCounts: [String: Int] = [:]
     /// The highest still-valid repeat count (cleared when a mutation resets the run).
-    public private(set) var maxRepeatedToolCallCount: Int = 0
+    public var maxRepeatedToolCallCount: Int { unattributedGuardState.maxRepeatedToolCallCount }
     /// How many times one identical call may recur before the run escalates.
     public var repeatedToolCallLimit: Int = 3
 
@@ -4457,7 +4451,11 @@ public final class AgentHarness {
     /// no longer redundant. `shell_run` is state-changing too but is handled in
     /// `recordToolCallFingerprint` by dropping only the read fingerprints, so a shell
     /// loop still accumulates.
-    private static let mutatingToolNames: Set<String> = ["file_write", "file_edit", "git_commit"]
+    ///
+    /// `nonisolated` because `AgentRunGuardState` owns the rule that consults it,
+    /// and that type is deliberately actor-free: it is a value carried by a turn,
+    /// and the turn's loop runs wherever the turn runs.
+    nonisolated static let mutatingToolNames: Set<String> = ["file_write", "file_edit", "git_commit"]
 
     /// Stable fingerprint for a call: tool name plus its arguments, with only the
     /// surrounding whitespace of each value trimmed. The value is otherwise preserved
@@ -4465,7 +4463,7 @@ public final class AgentHarness {
     /// lowercasing or collapsing interior whitespace would map genuinely distinct calls
     /// (`print 'A B'` vs `print 'a b'`) to one fingerprint and could force synthesis on
     /// the third legitimate variant. Dictionary keys are sorted for determinism.
-    public static func toolCallFingerprint(toolName: String, arguments: [String: Any]) -> String {
+    nonisolated public static func toolCallFingerprint(toolName: String, arguments: [String: Any]) -> String {
         func normalized(_ value: Any) -> String {
             if let s = value as? String {
                 return s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4482,49 +4480,18 @@ public final class AgentHarness {
         return "\(toolName)|\(argsPart)"
     }
 
-    /// Records an executed call and returns how many times this exact call has now
-    /// run since the last state-mutating tool. Callers escalate when the returned
-    /// count (or `maxRepeatedToolCallCount`) reaches `repeatedToolCallLimit`.
+    /// Records an executed call for a caller that binds no turn. Returns how many
+    /// times this exact call has now run since the last state-mutating tool.
     @discardableResult
     public func recordToolCallFingerprint(toolName: String, arguments: [String: Any]) -> Int {
-        if Self.mutatingToolNames.contains(toolName) {
-            repeatedToolCallCounts.removeAll()
-            maxRepeatedToolCallCount = 0
-            return 0
-        }
-        // A shell command may have rewritten anything the model read, so a re-issued
-        // read afterwards is legitimate (`isStateChanging` treats `shell_run` as
-        // state-changing for the same reason). Drop the READ fingerprints so that case
-        // cannot force synthesis. Shell fingerprints are kept: an identical (or
-        // alternating) shell loop is the pattern this guard most needs to catch, and
-        // clearing them here would reset the count on every new command and never fire.
-        if toolName == "shell_run" {
-            repeatedToolCallCounts = repeatedToolCallCounts.filter { $0.key.hasPrefix("shell_run|") }
-            maxRepeatedToolCallCount = repeatedToolCallCounts.values.max() ?? 0
-        }
-        let fingerprint = Self.toolCallFingerprint(toolName: toolName, arguments: arguments)
-        let count = (repeatedToolCallCounts[fingerprint] ?? 0) + 1
-        repeatedToolCallCounts[fingerprint] = count
-        maxRepeatedToolCallCount = max(maxRepeatedToolCallCount, count)
-        return count
+        unattributedGuardState.recordToolCallFingerprint(toolName: toolName, arguments: arguments)
     }
 
     /// Counts an identical call that DID NOT RUN (`.withheld` or `.rejected`),
-    /// without clearing any fingerprints.
-    ///
-    /// `recordToolCallFingerprint` clears counts when a mutating tool or
-    /// `shell_run` executes, because a real write can invalidate an earlier
-    /// read. A withheld or rejected call changed nothing, so routing it through
-    /// `recordToolCallFingerprint` reset the repeat guard on every refusal (or
-    /// dropped read fingerprints for a refused `shell_run`). Counting directly
-    /// for all tool names lets the 3-repeat limit trip on refusal loops.
+    /// without clearing any fingerprints. See `AgentRunGuardState`.
     @discardableResult
     public func recordWithheldToolCall(toolName: String, arguments: [String: Any]) -> Int {
-        let fingerprint = Self.toolCallFingerprint(toolName: toolName, arguments: arguments)
-        let count = (repeatedToolCallCounts[fingerprint] ?? 0) + 1
-        repeatedToolCallCounts[fingerprint] = count
-        maxRepeatedToolCallCount = max(maxRepeatedToolCallCount, count)
-        return count
+        unattributedGuardState.recordWithheldToolCall(toolName: toolName, arguments: arguments)
     }
 
     /// Tools seeded into the prompt on startup — the "fundamental" set.
@@ -7077,7 +7044,24 @@ public final class AgentHarness {
     /// every child this call spawns then gets the allowlist instead of the
     /// operator's environment. It defaults to false because a caller that does
     /// not know is a caller that showed the card.
-    public func executeTool(call: ParsedToolCall, workingDirectory: URL? = nil, maxOutputLength: Int? = nil, mode: AgentMode? = nil, turnId: UUID? = nil, sessionId: UUID? = nil, approvedSubQEndpoint: URL? = nil, approvedApplyDestination: SubagentApplyExpectation? = nil, unreviewed: Bool = false) async -> (resultJSON: String, record: ToolCallRecord, isCompleted: Bool) {
+    /// - Parameter guardState: the TURN's loop-guard counters, handed in and
+    ///   handed BACK. A tool can move them (a repeated `web_search` query, a
+    ///   failed fetch), and the turn that owns them is the only thing that may
+    ///   reset them — see `AgentRunGuardState`. The default is a fresh state,
+    ///   which is what a caller that runs no tool loop wants: a single call
+    ///   cannot repeat itself.
+    public func executeTool(
+        call: ParsedToolCall,
+        workingDirectory: URL? = nil,
+        maxOutputLength: Int? = nil,
+        mode: AgentMode? = nil,
+        turnId: UUID? = nil,
+        sessionId: UUID? = nil,
+        approvedSubQEndpoint: URL? = nil,
+        approvedApplyDestination: SubagentApplyExpectation? = nil,
+        unreviewed: Bool = false,
+        guardState: AgentRunGuardState = AgentRunGuardState()
+    ) async -> (resultJSON: String, record: ToolCallRecord, isCompleted: Bool, guardState: AgentRunGuardState) {
         // A tool runs between steps, with the engine idle. That is the one
         // moment a registry rebuild deferred during a generation can land.
         flushDeferredGrammarSync()
@@ -7116,7 +7100,13 @@ public final class AgentHarness {
                                         call: call,
                                         workingDirectory: workingDirectory,
                                         maxOutputLength: maxOutputLength,
-                                        effectiveMode: effectiveMode
+                                        effectiveMode: effectiveMode,
+                                        // The TURN's counters travel with the
+                                        // call and come back with it. A tool
+                                        // that repeats a query or fails a fetch
+                                        // moves them, and only the turn that
+                                        // owns them may reset them.
+                                        guardState: guardState
                                     )
                                 }
                             }
@@ -7537,7 +7527,7 @@ public final class AgentHarness {
         }
     }
 
-    private func runToolInTurn(call: ParsedToolCall, workingDirectory: URL?, maxOutputLength: Int?, effectiveMode: AgentMode) async -> (resultJSON: String, record: ToolCallRecord, isCompleted: Bool) {
+    private func runToolInTurn(call: ParsedToolCall, workingDirectory: URL?, maxOutputLength: Int?, effectiveMode: AgentMode, guardState: AgentRunGuardState) async -> (resultJSON: String, record: ToolCallRecord, isCompleted: Bool, guardState: AgentRunGuardState) {
         let startTime = CFAbsoluteTimeGetCurrent()
         // The engine is idle while a tool runs, but the agent operation is not
         // over: subsystems that must not interrupt one (MCP config reloads)
@@ -7569,7 +7559,7 @@ public final class AgentHarness {
                 error: err,
                 executionDurationSeconds: CFAbsoluteTimeGetCurrent() - startTime
             )
-            return (json, rec, false)
+            return (json, rec, false, guardState)
         }
         // Plan mode's backstop. The prompt and the grammar already withhold the
         // write surface, but a subagent, a cloud function call, a stale mask or
@@ -7588,7 +7578,7 @@ public final class AgentHarness {
                 executionDurationSeconds: CFAbsoluteTimeGetCurrent() - startTime
             )
             print("🧭 [PLAN] refused '\(call.name)' — withheld in plan mode")
-            return (json, rec, false)
+            return (json, rec, false, guardState)
         }
         // Backstop for a capability switched off AFTER this turn's set was
         // built (or armed through a stale grammar mask). The prompt and the
@@ -7607,7 +7597,7 @@ public final class AgentHarness {
                 error: err,
                 executionDurationSeconds: CFAbsoluteTimeGetCurrent() - startTime
             )
-            return (json, rec, false)
+            return (json, rec, false, guardState)
         }
         switch runScopeDecision(for: call, workingDirectory: wd, mode: effectiveMode) {
         case .allow:
@@ -7624,7 +7614,7 @@ public final class AgentHarness {
                 error: err,
                 executionDurationSeconds: CFAbsoluteTimeGetCurrent() - startTime
             )
-            return (json, rec, false)
+            return (json, rec, false, guardState)
         case .ask(let request):
             let approved = await (runApprovalHandler?(request) ?? false)
             guard approved else {
@@ -7639,7 +7629,7 @@ public final class AgentHarness {
                     error: err,
                     executionDurationSeconds: CFAbsoluteTimeGetCurrent() - startTime
                 )
-                return (json, rec, false)
+                return (json, rec, false, guardState)
             }
             // The approval races a Stop: an Approve click that lands while the
             // run's task is being cancelled must not execute the write it
@@ -7658,7 +7648,7 @@ public final class AgentHarness {
                     error: err,
                     executionDurationSeconds: CFAbsoluteTimeGetCurrent() - startTime
                 )
-                return (json, rec, false)
+                return (json, rec, false, guardState)
             }
         }
         // A cardless `git_commit` inside an isolated worktree is provably
@@ -7689,7 +7679,7 @@ public final class AgentHarness {
                     error: err,
                     executionDurationSeconds: CFAbsoluteTimeGetCurrent() - startTime
                 )
-                return (json, rec, false)
+                return (json, rec, false, guardState)
             }
             let worktree = AgentWorktree(
                 runId: runId ?? UUID(),
@@ -7714,7 +7704,7 @@ public final class AgentHarness {
                     error: err,
                     executionDurationSeconds: CFAbsoluteTimeGetCurrent() - startTime
                 )
-                return (json, rec, false)
+                return (json, rec, false, guardState)
             }
         }
         // maxOutputLength (and maxToolOutputLength) is a TOKEN budget; tools work in
@@ -7723,16 +7713,31 @@ public final class AgentHarness {
         let effectiveMaxLen = AgentHarness.charBudget(forTokenBudget: tokenBudget)
 
         do {
+            // The turn's counters as they stand when this call starts, and as
+            // they stand when it ends. The search guard MOVES them (a repeated
+            // query, an exhausted budget); the fetch guard only reads them. Both
+            // used to reach for `AgentHarness.shared`, which meant the second of
+            // two concurrent agent turns counted its searches against the first
+            // one's budget.
+            var guardStateOut = guardState
             let baseResult: (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool)
             if call.name == "web_search" {
                 let raw = try await tool.execute(arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen)
-                baseResult = await applyWebSearchLoopGuard(
+                let guarded = await applyWebSearchLoopGuard(
                     query: (call.arguments["query"] as? String) ?? "",
                     baseJSON: raw.resultJSON,
                     baseStdout: raw.stdout,
                     baseStderr: raw.stderr,
-                    baseIsCompleted: raw.isCompleted
+                    baseIsCompleted: raw.isCompleted,
+                    guardState: guardStateOut
                 )
+                guardStateOut = guarded.guardState
+                baseResult = (guarded.resultJSON, guarded.stdout, guarded.stderr, guarded.isCompleted)
+                // The URLs this search returned belong to the TURN whose state
+                // is being carried, not to the process. Recorded here because
+                // this is the one place that holds both the result and the turn
+                // it belongs to.
+                guardStateOut.noteSearchResultURLs(Self.searchResultURLs(in: raw.resultJSON))
             } else {
                 baseResult = try await tool.execute(arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen)
             }
@@ -7749,9 +7754,11 @@ public final class AgentHarness {
             let isWebReadAttempt = call.name == "web_fetch"
                 || (call.name == "shell_run" && AgentHarness.looksLikeWebFetchCommand(call.arguments["command"] as? String))
             if isWebReadAttempt {
-                recordWebFetchOutcome(succeeded: status == .success)
+                guardStateOut.recordWebFetchOutcome(succeeded: status == .success)
             }
-            let json = isWebReadAttempt ? applyWebFetchFailureGuard(to: rawJSON) : rawJSON
+            let json = isWebReadAttempt
+                ? applyWebFetchFailureGuard(to: rawJSON, guardState: guardStateOut)
+                : rawJSON
 
             // Store the exact model-facing rendering so history reconstruction embeds
             // byte-identical context (live turn and rebuilt turn always agree).
@@ -7765,7 +7772,7 @@ public final class AgentHarness {
                 error: stderr,
                 executionDurationSeconds: duration
             )
-            return (json, rec, isCompleted)
+            return (json, rec, isCompleted, guardStateOut)
         } catch {
             let duration = CFAbsoluteTimeGetCurrent() - startTime
             let err = error.localizedDescription
@@ -7779,26 +7786,33 @@ public final class AgentHarness {
                 error: err,
                 executionDurationSeconds: duration
             )
-            return (json, rec, false)
+            return (json, rec, false, guardState)
         }
     }
 
     // MARK: - Web Fetch Failure Guard
+    //
+    // The counters live in `AgentRunGuardState`; these are the entry points for
+    // a caller that binds no turn, kept at their old signatures.
 
     /// Records the URLs a search returned, so a later guardrail can hand the model
     /// real sources instead of letting it invent hosts.
     public func noteSearchResultURLs(_ urls: [String]) {
-        for url in urls where !recentSearchResultURLs.contains(url) {
-            recentSearchResultURLs.append(url)
-        }
-        if recentSearchResultURLs.count > 24 {
-            recentSearchResultURLs.removeFirst(recentSearchResultURLs.count - 24)
-        }
+        unattributedGuardState.noteSearchResultURLs(urls)
     }
 
-    /// Feeds the consecutive-failure counter behind `applyWebFetchFailureGuard`.
+    /// Feeds the consecutive-failure counter behind the fetch guardrail.
     public func recordWebFetchOutcome(succeeded: Bool) {
-        consecutiveWebFetchFailures = succeeded ? 0 : consecutiveWebFetchFailures + 1
+        unattributedGuardState.recordWebFetchOutcome(succeeded: succeeded)
+    }
+
+    /// Consecutive failed web reads, for the caller that binds no turn.
+    ///
+    /// A turn reads its own copy from the `AgentRunGuardState` it carries; this
+    /// is the same figure for a headless caller, a test, or a call site with no
+    /// turn yet.
+    public var consecutiveWebFetchFailures: Int {
+        unattributedGuardState.consecutiveWebFetchFailures
     }
 
     /// True when a shell command looks like an attempt to read a web page, so its
@@ -7982,13 +7996,17 @@ public final class AgentHarness {
     /// another nonexistent host each turn (observed: wttr.org → wttr.info →
     /// wttri.info → "wt.tr.info"), burning steps on hosts it cannot resolve when the
     /// search results it already has list real forecast pages.
-    func applyWebFetchFailureGuard(to resultJSON: String) -> String {
-        guard consecutiveWebFetchFailures >= webFetchFailureLimit else { return resultJSON }
-        let urls = Array(recentSearchResultURLs.suffix(6))
+    ///
+    /// `guardState` is the TURN's, inout because this runs inside the turn's own
+    /// tool execution and there is no other writer. Defaulted to the harness's
+    /// unattributed state so a caller that binds no turn keeps the old signature.
+    func applyWebFetchFailureGuard(to resultJSON: String, guardState: AgentRunGuardState) -> String {
+        guard guardState.consecutiveWebFetchFailures >= webFetchFailureLimit else { return resultJSON }
+        let urls = Array(guardState.recentSearchResultURLs.suffix(6))
         let urlList = urls.isEmpty
             ? "(this run has no web_search results yet — call web_search first)"
             : urls.map { "  " + $0 }.joined(separator: "\n")
-        let notice = "[guardrail] \(consecutiveWebFetchFailures) consecutive web fetches have failed (missing host, empty body, or non-zero curl exit). Fetch URLs EXACTLY as web_search returned them; do not construct or guess a host. Urls from this run's searches:\n\(urlList)\nIf those do not answer the question, reply from the snippets already in the conversation instead of fetching again."
+        let notice = "[guardrail] \(guardState.consecutiveWebFetchFailures) consecutive web fetches have failed (missing host, empty body, or non-zero curl exit). Fetch URLs EXACTLY as web_search returned them; do not construct or guess a host. Urls from this run's searches:\n\(urlList)\nIf those do not answer the question, reply from the snippets already in the conversation instead of fetching again."
         guard var obj = try? JSONSerialization.jsonObject(with: Data(resultJSON.utf8)) as? [String: Any] else {
             return resultJSON
         }
@@ -8002,6 +8020,10 @@ public final class AgentHarness {
         return resultJSON
     }
 
+    func applyWebFetchFailureGuard(to resultJSON: String) -> String {
+        applyWebFetchFailureGuard(to: resultJSON, guardState: unattributedGuardState)
+    }
+
     // MARK: - Web Search Loop Guard Logic
 
     /// Runs after the raw `web_search` tool result is produced. Detects repeated identical
@@ -8009,49 +8031,38 @@ public final class AgentHarness {
     /// tool JSON, unloads `web_search` from the prompt/grammar once the model is refusing to
     /// answer, and finally hard-stops (sets `isCompleted`) so the harness runs a forced synthesis
     /// turn instead of spinning forever.
-    private func applyWebSearchLoopGuard(query: String, baseJSON: String, baseStdout: String?, baseStderr: String?, baseIsCompleted: Bool) async -> (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool) {
+    ///
+    /// The ARITHMETIC is `AgentRunGuardState.noteWebSearch`; this is the payload
+    /// half, which is the only part that has to know what a tool result looks
+    /// like. The unload is applied here because the registry belongs to this
+    /// type, and only for the turn that asked for it.
+    private func applyWebSearchLoopGuard(
+        query: String,
+        baseJSON: String,
+        baseStdout: String?,
+        baseStderr: String?,
+        baseIsCompleted: Bool,
+        guardState: AgentRunGuardState
+    ) async -> (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool, guardState: AgentRunGuardState) {
+        var guardState = guardState
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
-            lastSearchGuardAction = .none
-            return (baseJSON, baseStdout, baseStderr, baseIsCompleted)
+            guardState.lastSearchGuardAction = .none
+            return (baseJSON, baseStdout, baseStderr, baseIsCompleted, guardState)
         }
 
-        let normalized = clean.lowercased()
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let prior = webSearchQueryCount[normalized] ?? 0
-        let issuedNow = prior + 1
-        webSearchQueryCount[normalized] = issuedNow
-        totalSearchesInRun += 1
-
-        var action: WebSearchGuardAction = .none
-        var notice: String? = nil
-        var isCompleted = baseIsCompleted
-
-        if webSearchDisabled {
-            // The model kept searching after being told to stop — end the run decisively.
-            action = .forceSynthesis
-            isCompleted = true
-            notice = "[guardrail] Web search is DISABLED for this task. You already have the complete set of search results in the conversation above. Do NOT issue any further tool calls. Compose your full final answer now, using only the results already gathered."
-        } else if issuedNow >= searchRepeatLimit {
-            webSearchDisabled = true
+        let verdict = guardState.noteWebSearch(
+            query: clean,
+            hasGroundTruth: hasOfficialGroundTruth(in: baseJSON),
+            searchBudgetPerRun: searchBudgetPerRun,
+            searchRepeatLimit: searchRepeatLimit
+        )
+        if verdict.shouldUnloadSearchTool {
             _ = try? unloadTool(named: "web_search")
-            action = .answerNowDirective
-            notice = "[guardrail] You have already searched this exact query \(issuedNow) times in this task; re-searching cannot produce new information. Web search is now DISABLED. Produce your final answer immediately from the results already in the conversation."
-        } else if totalSearchesInRun >= searchBudgetPerRun {
-            webSearchDisabled = true
-            _ = try? unloadTool(named: "web_search")
-            action = .answerNowDirective
-            notice = "[guardrail] Search budget exhausted (limit \(searchBudgetPerRun) per task). Web search is now DISABLED. Produce your final answer immediately from the results already in the conversation."
-        } else if hasOfficialGroundTruth(in: baseJSON) {
-            action = .answerNowDirective
-            notice = "[guardrail] These results include verified official vendor ground truth and are authentic and authoritative. Do not search again — compose your final answer now from them."
         }
-
-        lastSearchGuardAction = action
-
-        guard let notice = notice else {
-            return (baseJSON, baseStdout, baseStderr, isCompleted)
+        let isCompleted = verdict.endsRun || baseIsCompleted
+        guard let notice = verdict.notice else {
+            return (baseJSON, baseStdout, baseStderr, isCompleted, guardState)
         }
 
         var augmented = baseJSON
@@ -8059,7 +8070,7 @@ public final class AgentHarness {
             var result = (obj["result"] as? [String: Any]) ?? [:]
             result["guardrail"] = notice
             let actionName: String
-            switch action {
+            switch verdict.action {
             case .none: actionName = "none"
             case .answerNowDirective: actionName = "answer_now"
             case .forceSynthesis: actionName = "force_synthesis"
@@ -8071,7 +8082,22 @@ public final class AgentHarness {
                 augmented = str
             }
         }
-        return (augmented, baseStdout, baseStderr, isCompleted)
+        return (augmented, baseStdout, baseStderr, isCompleted, guardState)
+    }
+
+    /// The result URLs a `web_search` payload carries, in the order it listed them.
+    ///
+    /// A pure read of the tool's own envelope, kept beside the guard it feeds so
+    /// the shape of a search result is known in exactly one place. A payload
+    /// that will not parse yields no URLs rather than throwing: the guardrail is
+    /// best-effort by nature, and a malformed result is the model's problem to
+    /// read, not a reason to fail the call.
+    nonisolated static func searchResultURLs(in resultJSON: String) -> [String] {
+        guard let data = resultJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = obj["result"] as? [String: Any],
+              let entries = result["results"] as? [[String: Any]] else { return [] }
+        return entries.compactMap { $0["url"] as? String }
     }
 
     /// True when the `web_search` result JSON contains at least one official vendor / .gov / .edu

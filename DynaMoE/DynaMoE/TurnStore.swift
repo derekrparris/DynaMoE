@@ -83,10 +83,41 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// and a turn whose backend moved under it would stop holding the resource
     /// it is actually using.
     var kind: SessionActivity.Kind
-    /// Whether this turn runs the agent loop, i.e. reads and resets the
-    /// process-global guard counters (`AgentHarness.beginAgentSearchGuard`).
-    /// See `TurnStore.hasAgentTurn` for why at most one of these may be live.
+    /// Whether this turn runs the agent loop.
+    ///
+    /// No longer a mutual-exclusion claim: as of slice 4b each agent turn owns
+    /// its own `guardState`, so several may run at once. It still says which
+    /// backends carry a tool surface, which the send gate, the mode-change lock
+    /// and the grammar-sync rules all need to know.
     var runsAgentLoop: Bool
+    /// This turn's loop-guard counters — the failure streaks, the repeat
+    /// fingerprints, the search budget.
+    ///
+    /// On the RECORD rather than on the harness because they describe a TURN:
+    /// shared, a second agent turn's start zeroed the streaks the first was
+    /// still accumulating, which is the whole reason `hasAgentTurn` used to
+    /// admit only one. Carried like `task` and `engineTurnId` and preserved
+    /// across a continuation the same way — a turn's steps are one run, so the
+    /// streak a turn has built up must survive the boundary between two of
+    /// them, or a model could loop one step under the limit forever.
+    ///
+    /// Defaulted rather than required: a record that claims no agent loop never
+    /// reads it, and `beginGuard()` is what mints a live one, at the point the
+    /// loop actually starts.
+    var guardState = AgentRunGuardState()
+    /// The agent mode this turn runs in, recorded at admission.
+    ///
+    /// On the record because it is a claim about the SHARED surface, and the
+    /// surface belongs to the turn that is using it: two agent turns may run at
+    /// once only while they agree about this value (see `agentModeConflict`).
+    /// Re-deriving it from the conversation at gate time would answer with what
+    /// the chat is pointed at NOW, which a mode flip mid-turn can change — and a
+    /// turn whose mode moved under it would stop agreeing about a surface it is
+    /// actually driving.
+    ///
+    /// Meaningless for a turn that runs no agent loop; recorded anyway so the
+    /// value never has to be optional at the one site that reads it.
+    var agentMode: AgentMode = .code
 
     init(
         generationId: UInt64? = nil,
@@ -101,7 +132,9 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         // impossible. `TurnStore.begin` and `park` are the only constructors
         // outside this file, and both also require the two facts.
         kind: SessionActivity.Kind,
-        runsAgentLoop: Bool
+        runsAgentLoop: Bool,
+        guardState: AgentRunGuardState = AgentRunGuardState(),
+        agentMode: AgentMode = .code
     ) {
         self.generationId = generationId
         self.task = task
@@ -110,6 +143,8 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         self.parkToken = parkToken
         self.kind = kind
         self.runsAgentLoop = runsAgentLoop
+        self.guardState = guardState
+        self.agentMode = agentMode
     }
 }
 
@@ -145,9 +180,12 @@ nonisolated struct TurnRecord: Equatable, Sendable {
 nonisolated struct TurnAdmission: Equatable, Sendable {
     /// Which backend's resources this send claims.
     let kind: SessionActivity.Kind
-    /// Whether this send runs the agent loop, i.e. reads and resets the
-    /// process-global guard counters (`AgentHarness.beginAgentSearchGuard`).
-    /// See `TurnStore.hasAgentTurn` for why at most one of these may be live.
+    /// Whether this send runs the agent loop, i.e. roots a tool surface and owns
+    /// an `AgentRunGuardState` of its own.
+    ///
+    /// No longer a mutual-exclusion claim (slice 4b). What it still decides is
+    /// that the turn claims the shared surface's MODE — see
+    /// `TurnStore.agentModeConflict` for the one exclusion left.
     let runsAgentLoop: Bool
 
     /// Whether this send renders the start-of-turn subagent relay ITSELF, as a
@@ -308,26 +346,47 @@ struct TurnStore {
     /// True while any conversation holds or waits for the engine.
     var hasEngineTurn: Bool { records.values.contains { $0.kind.isLocalWeights } }
 
-    /// True while any live turn is an AGENT turn, i.e. drives the shared tool
-    /// surface that is still process-global.
+    /// True while any live turn is an AGENT turn.
     ///
-    /// One `AgentHarness` carries `activeMode`, the loaded-tool set and
-    /// every loop-guard counter, and `beginAgentSearchGuard()` RESETS those
-    /// counters. Two agent turns therefore cannot share it: the second one's
-    /// start wipes the first one's repeat/failure streaks, so a loop the guard
-    /// exists to break runs to the step cap instead. Slice 4 admits only ONE
-    /// agent turn at a time for that reason, and refuses the second with a
-    /// status that says so rather than letting the guards disagree. Slice 4b
-    /// lifts this by making the counters per-turn.
+    /// As of slice 4b this is no longer a mutual-exclusion claim. Each agent
+    /// turn owns its own `AgentRunGuardState` (see `TurnRecord.guardState`), so
+    /// the loop guards that used to force one-at-a-time are per turn and two
+    /// runs can no longer zero each other's streaks.
     ///
-    /// A plain-chat cloud turn binds none of that state (it sends `tools: []`
-    /// and never executes a tool), so it does NOT count here — which is exactly
-    /// the concurrency this slice adds.
+    /// What is still true is that an agent turn reads the process-global tool
+    /// surface. That is why the mode-change lock and the grammar-sync rules
+    /// consult this, and why `agentModeConflict(with:)` exists: the surface can
+    /// hold ONE MODE at a time, though any number of turns may share that mode.
+    ///
+    /// A plain-chat turn binds none of it (it sends `tools: []` and executes
+    /// nothing), so it does not count here.
     var hasAgentTurn: Bool { records.values.contains { $0.runsAgentLoop } }
 
     /// The conversations with an AGENT turn live, for a refusal that names them.
     var agentSessionIds: Set<UUID> {
         Set(records.filter { $0.value.runsAgentLoop }.keys)
+    }
+
+    /// The live agent turn whose mode a new agent send would have to CHANGE, if
+    /// any — i.e. a live agent turn running in a different mode.
+    ///
+    /// `AgentHarness.activeMode` is process-global, and `setActiveMode` is what
+    /// arms plan mode's read tools and drives the shared grammar registry. Two
+    /// agent turns in the SAME mode are safe to run at once: the second asserts
+    /// the value the first already holds, so neither can move the surface under
+    /// the other. Two in DIFFERENT modes are not — a plan turn starting while a
+    /// code turn streams would swap the registry's tool vocabulary mid-
+    /// generation, which is the one thing `syncGrammar`'s refusal exists to
+    /// prevent.
+    ///
+    /// So the rule the send gate applies is narrower than the old "one agent
+    /// turn anywhere": a second agent turn is admitted when it agrees about the
+    /// mode, and refused with a notice naming the conversation when it does not.
+    /// Returns nil when no live agent turn disagrees.
+    func agentModeConflict(with mode: AgentMode) -> UUID? {
+        records.first { _, record in
+            record.runsAgentLoop && record.agentMode != mode
+        }.map(\.key)
     }
 
     /// True while any conversation is answering on the on-device model.
@@ -443,7 +502,8 @@ struct TurnStore {
         sessionId: UUID,
         isContinuation: Bool,
         kind: SessionActivity.Kind,
-        runsAgentLoop: Bool
+        runsAgentLoop: Bool,
+        agentMode: AgentMode = .code
     ) -> UInt64 {
         lastGenerationId &+= 1
         let id = lastGenerationId
@@ -459,7 +519,18 @@ struct TurnStore {
             engineTurnId: isContinuation ? existing?.engineTurnId : nil,
             isQueued: false,
             kind: kind,
-            runsAgentLoop: runsAgentLoop
+            runsAgentLoop: runsAgentLoop,
+            // A CONTINUATION keeps the run's counters: its steps are one run, so
+            // a streak built over step 0 must still bound step 1. A FRESH turn
+            // starts from nothing — inheriting a finished turn's streaks would
+            // charge the new turn for calls it never made, and could end it on
+            // its first step.
+            guardState: isContinuation ? (existing?.guardState ?? AgentRunGuardState()) : AgentRunGuardState(),
+            // Not carried across a continuation the way the counters are: the
+            // turn's mode is fixed at step 0 and a continuation re-reads the
+            // value it started with (see `TurnIdentity.mode`), so whatever the
+            // caller passes here IS the turn's mode.
+            agentMode: agentMode
         )
         return id
     }
@@ -495,14 +566,16 @@ struct TurnStore {
     mutating func park(
         sessionId: UUID,
         kind: SessionActivity.Kind,
-        runsAgentLoop: Bool
+        runsAgentLoop: Bool,
+        agentMode: AgentMode = .code
     ) -> UUID {
         let token = UUID()
         records[sessionId] = TurnRecord(
             isQueued: true,
             parkToken: token,
             kind: kind,
-            runsAgentLoop: runsAgentLoop
+            runsAgentLoop: runsAgentLoop,
+            agentMode: agentMode
         )
         return token
     }
@@ -590,6 +663,39 @@ struct TurnStore {
 
     mutating func setEngineTurnId(_ engineTurnId: UInt64?, for sessionId: UUID) {
         records[sessionId]?.engineTurnId = engineTurnId
+    }
+
+    /// This turn's loop-guard counters, as they stand.
+    ///
+    /// Returns a fresh state when the conversation has no record, which is what
+    /// a read from a step that has already ended wants: the guards below it have
+    /// nothing left to bound. Never creates a record.
+    func guardState(for sessionId: UUID) -> AgentRunGuardState {
+        records[sessionId]?.guardState ?? AgentRunGuardState()
+    }
+
+    /// Replaces this turn's guard counters with the ones its last step produced.
+    ///
+    /// `AgentRunGuardState` is a value and the loops mutate their own copy, so
+    /// the answer has to be handed back after each step or the next one starts
+    /// from nothing and the streaks never accumulate past a single step.
+    /// Refuses when the record is gone, like `setTelemetry`: a step finishing
+    /// after a Stop must not resurrect counters for a turn that has ended.
+    mutating func setGuardState(_ guardState: AgentRunGuardState, for sessionId: UUID) {
+        guard records[sessionId] != nil else { return }
+        records[sessionId]?.guardState = guardState
+    }
+
+    /// Starts the turn's guard counters from nothing, for a turn that is about
+    /// to run its first step.
+    ///
+    /// Distinct from `setGuardState` even though a caller could pass a fresh
+    /// value to it: this is the rarer, more deliberate act ("this run begins
+    /// now") and a bare `setGuardState(AgentRunGuardState(), for:)` at a call
+    /// site reads like a mistake.
+    mutating func resetGuardState(for sessionId: UUID) {
+        guard records[sessionId] != nil else { return }
+        records[sessionId]?.guardState = AgentRunGuardState()
     }
 
     /// Records the operator turn whose generation is now active, replacing any
