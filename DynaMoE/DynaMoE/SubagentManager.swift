@@ -2197,6 +2197,19 @@ final class SubagentToolExecutor {
             return (AgentHarness.toolErrorJSON(tool: name, error: err), err)
         }
 
+        // Deliberately NO `guardState`, and the returned one is discarded.
+        //
+        // This is the LEGACY PIPELINE path: a fixed sequence of canned reads and
+        // searches, not a model choosing calls. The loop guards exist to reel in
+        // a model that keeps re-issuing the same call, so charging these
+        // deterministic steps against them would be a category error — and it
+        // would perturb a live coordinator turn's state as a side effect, which
+        // is exactly what the per-turn split exists to prevent.
+        //
+        // So each call gets a fresh state and nothing accumulates. That is
+        // correct here rather than a gap: nothing on this path consults
+        // `trippedGuard()`, which is the model-driven loop's (`HeadlessAgentLoop`
+        // over an `AgentRunContext`), and that one owns a real state.
         let exec = await AgentHarness.shared.executeTool(
             call: call,
             workingDirectory: workingDirectory,

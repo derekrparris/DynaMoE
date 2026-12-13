@@ -3494,9 +3494,12 @@ struct ContentView: View {
         // that never makes `CompletionEngine.isActive` true, which is the only
         // thing `setActiveMode`'s own refusal checks. Clearing here would drop
         // plan mode's read tools out of `loadedTools` and rebuild the grammar
-        // registry under that turn, mid-generation — the exact violation of
-        // "one writer owns the shared surface" that `TurnStore.hasAgentTurn`
-        // exists to enforce. Leaving it costs nothing in the meantime: the
+        // registry under that turn, mid-generation — the same violation of
+        // "one writer owns the shared surface" that `agentModeConflicts` exists
+        // to prevent between two SENDS. It cannot stand in for the check here:
+        // it compares a mode a send is about to assert against the modes live
+        // turns hold, and this is a teardown with no send behind it.
+        // Leaving it costs nothing in the meantime: the
         // surface is not read by a plain turn, and the next agent turn's own
         // `setActiveMode(turnMode)` asserts the mode it resolved (`.code`, since
         // the conversation was just retired), which is what heals it — the same
@@ -4651,8 +4654,10 @@ struct ContentView: View {
         //    `interruptAndSendMessage`, which stops the holder first);
         //  * the on-device model is held at capacity one until it is proven
         //    re-entrant, so a second AFM turn is refused with a named notice;
-        //  * the agent surface is still process-global, so at most one AGENT
-        //    turn runs at a time (see `TurnStore.hasAgentTurn`);
+        //  * the agent surface is still process-global, but only its MODE is
+        //    exclusive now: several agent turns may share one, and a send that
+        //    would move it is refused with a notice naming the holder (see
+        //    `TurnStore.agentModeConflicts`);
         //  * a PLAIN-CHAT CLOUD turn conflicts with nothing but its own
         //    conversation, which is the concurrency this slice adds.
         guard turns.record(currentSessionId) == nil else { return false }
@@ -4672,23 +4677,59 @@ struct ContentView: View {
             )
             return false
         }
-        // Exactly one agent turn at a time, until slice 4b makes the loop's
-        // guard counters per-turn. Refused with a NAMED notice rather than
-        // silently, because the operator's legitimate expectation — "this chat
-        // is a different chat, so it can run" — is right about every other
-        // backend and wrong only about this one.
+        // Agent turns now run CONCURRENTLY (slice 4b): each one owns its own
+        // loop-guard counters, so a second send no longer zeroes the streaks the
+        // first is accumulating.
+        //
+        // What is still shared is the tool surface's MODE — `activeMode`, plan
+        // mode's armed tools and the grammar registry are one set for the
+        // process. Two agent turns in the same mode do not DISAGREE about it: the
+        // newcomer asserts the value the incumbent already holds. Two in
+        // DIFFERENT modes would swap the registry's vocabulary mid-generation, so
+        // that is what is refused, with a notice naming the conversations that
+        // hold it. The claim is on the mode, not on "an agent turn exists".
+        //
+        // "Same mode" is agreement about `activeMode`, NOT a quiet surface, and
+        // the difference is what this gate cannot fix. Two things still reach
+        // every live agent turn because they are process-global:
+        //
+        //  * `loadedTools` — one turn's search guard tripping unloads
+        //    `web_search` for a same-mode turn running beside it; and
+        //  * the grammar registry, which `setActiveMode` rebuilds on EVERY call
+        //    (it early-returns only from the mode flip, then syncs, and the sync
+        //    defers only while `CompletionEngine.isActive` — which a cloud turn
+        //    never makes true). So the same-mode send below that re-asserts the
+        //    mode also re-syncs the shared registry under its neighbour.
+        //
+        // Accepted rather than fixed in 4b: both turns escalate the same way for
+        // the same reason (the model is looping), and making the loaded set and
+        // the registry per-turn is the larger change slice 5 owns. The gate is
+        // correct as written — do not read "same mode" as "safe".
         //
         // No continuation can reach this line: a continuation re-enters
         // `startAutoregressiveGeneration` directly with its own record standing,
-        // never through this gate. Everything that arrives here is a fresh send
-        // into a conversation the guard above proved has no turn, so it is the
-        // second agent turn by construction.
-        if sendRunsAgentLoop, turns.hasAgentTurn {
-            let busyIn = turns.agentSessionIds
-                .compactMap { id in sessions.first(where: { $0.id == id }) }
-                .first?.title ?? "another conversation"
+        // never through this gate.
+        //
+        // Read from the conversation rather than from `sessionMode` below,
+        // which is resolved after the gates: the claim has to be judged against
+        // the mode this send will actually assert.
+        let sendMode = sessions[sessionIdx].agentMode ?? .code
+        let conflicting = turns.agentModeConflicts(with: sendMode)
+        if sendRunsAgentLoop, !conflicting.isEmpty {
+            let names = conflicting
+                .compactMap { id in sessions.first(where: { $0.id == id })?.title }
+            let busyIn = names.isEmpty
+                ? (conflicting.count == 1 ? "another conversation" : "\(conflicting.count) other conversations")
+                : names.joined(separator: ", ")
+            // The holder is running the mode this send is NOT, so name that one
+            // rather than the send's own. Numbered separately from `busyIn`: a
+            // named pair is "A, B" with no count in it, but the unnamed fallback
+            // already carries one, and "2 other conversations are running 2 code
+            // agent turns" says it twice.
+            let held = sendMode == .plan ? "code" : "plan"
+            let whatTheyRun = conflicting.count == 1 ? "a \(held) agent turn" : "\(held) agent turns"
             showStatus(
-                "⏳ \(busyIn) is running an agent turn. Agent turns take turns — plain chat can run alongside it. Send again when it finishes.",
+                "⏳ \(busyIn) \(conflicting.count == 1 ? "is" : "are") running \(whatTheyRun). Two agent turns cannot use different modes at once — finish \(conflicting.count == 1 ? "that one" : "those"), or match the mode. Plain chat can run alongside.",
                 sessionId: currentSessionId
             )
             return false
@@ -4820,12 +4861,19 @@ struct ContentView: View {
         let sessionMode = sendSession.agentMode ?? .code
         // Only the turn that claims the process-global agent surface may move
         // it. `setActiveMode` can add or remove plan mode's tools from the
-        // shared registry and re-syncs the grammar when the engine is idle, and
-        // `TurnStore.hasAgentTurn` admits exactly one agent turn: a plain-chat
-        // send in another conversation is admitted beside it, so asserting
-        // this one's mode would arm or disarm tools under the turn that owns
-        // them. A plain turn binds no tool surface and needs nothing from this
-        // call -- its prompt takes `sessionMode` directly at the call sites.
+        // shared registry and re-syncs the grammar when the engine is idle.
+        //
+        // A plain-chat send is admitted beside an agent turn and binds no tool
+        // surface, so asserting this one's mode would arm or disarm tools under
+        // the turn that owns them -- its prompt takes `sessionMode` directly at
+        // the call sites and needs nothing from this call.
+        //
+        // An agent send asserting the mode is safe even with another agent turn
+        // live, because the gate above refused every send whose mode DIFFERS
+        // (`agentModeConflicts`): what reaches here either finds the surface
+        // already holding this mode or finds no agent turn to disturb. This is
+        // the whole of what "same mode is safe" rests on, so it holds only for
+        // as long as that gate does.
         if sendRunsAgentLoop {
             AgentHarness.shared.setActiveMode(sessionMode)
         }
@@ -5009,9 +5057,17 @@ struct ContentView: View {
                     )
                 }
             } else if cloudAgentMode {
-                // Only an AGENT turn resets the shared guards. See the local
-                // branch below for why a plain turn must not.
-                AgentHarness.shared.beginAgentSearchGuard()
+                // `web_search` comes back if a previous turn unloaded it, before
+                // the prompt is built, because `buildCloudToolGuidance` reads the
+                // live registry.
+                //
+                // The turn's COUNTERS need no seeding here: `turns.begin` mints a
+                // fresh `AgentRunGuardState` for a non-continuation, which is
+                // every send that reaches this branch. Do not seed it here: an
+                // earlier version wrote a freshly minted state into the record at
+                // this point, before the record existed, so the store refused it
+                // and the line read as load-bearing while doing nothing.
+                AgentHarness.shared.reloadWebSearchIfNeeded()
                 cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(mode: sessionMode)
             }
             return unwindRelayIfRefused(startCloudGeneration(
@@ -5029,33 +5085,21 @@ struct ContentView: View {
 
         // Runs BEFORE the system prompt is built.
         //
-        // It does two jobs. The first is needed by every weights turn: it
-        // (re)loads `web_search` into the registry, and `buildSystemPrompt`
-        // renders `<tools>` from the live registry — building the prompt first
-        // left a fresh process advertising only the fundamental tools while the
-        // grammar accepted `web_search`, so the model could call a tool the
-        // prompt denied having.
+        // Two jobs, and slice 4b is what separates them cleanly.
         //
-        // The second job is why this is now gated: it ZEROES every loop-guard
-        // counter on the process-global harness — `repeatedToolCallCounts`,
-        // `consecutiveEmptyToolCalls`, `consecutiveFailedToolCalls`,
-        // `webSearchDisabled`, and the rest. Those counters belong to whichever
-        // AGENT turn is live, and `TurnStore.hasAgentTurn` admits only one at a
-        // time precisely so two of them cannot disagree about them. A plain
-        // local send (agent tools off, so `runsAgentLoop == false` and the gate
-        // above never claimed the surface) is admitted alongside a cloud agent
-        // turn in another conversation; resetting here would wipe that turn's
-        // repeat and failure streaks mid-run, which is the exact failure
-        // `hasAgentTurn` exists to prevent — the guard would let a loop it
-        // exists to break run to the step cap.
+        // The first is needed by every weights turn: re-expose `web_search` in
+        // the registry, because `buildSystemPrompt` renders `<tools>` from the
+        // live registry. Building the prompt first left a fresh process
+        // advertising only the fundamental tools while the grammar accepted
+        // `web_search`, so the model could call a tool the prompt denied having.
         //
-        // So the two jobs are split: every weights turn re-exposes `web_search`
-        // (idempotent, and a no-op when nothing unloaded it), and only the turn
-        // that claims the shared surface resets the streaks.
+        // The second belonged to the AGENT turn only and is now not here at all:
+        // it was a reset of the process-global guard counters, which is why it
+        // had to be gated on `runsAgentLoop` — a plain local send admitted beside
+        // a cloud agent turn would have wiped that turn's streaks mid-run. The
+        // counters are per turn now and `turns.begin` mints them, so this line
+        // has nothing left to do.
         AgentHarness.shared.reloadWebSearchIfNeeded()
-        if sendRunsAgentLoop {
-            AgentHarness.shared.beginAgentSearchGuard()
-        }
 
         // Build prompt formatted with chat template
         var promptString = ""
@@ -6203,7 +6247,13 @@ struct ContentView: View {
             sessionId: sessionId,
             isContinuation: false,
             kind: .appleFoundationModel,
-            runsAgentLoop: false
+            runsAgentLoop: false,
+            // The on-device model runs no tool loop, so it claims no mode;
+            // `agentModeConflicts` filters on `runsAgentLoop` before it reads
+            // this. Passed as `.code` rather than resolved from the conversation,
+            // which is not in scope this early in the send -- and the parameter
+            // has no default precisely so that this is a stated choice.
+            agentMode: .code
         )
         publishSessionActivity(.preparing, sessionId: sessionId)
         // The same turn identity the weights and cloud paths mint. The
@@ -6515,10 +6565,11 @@ struct ContentView: View {
         mode: AgentMode,
         // No default, deliberately — the same rule `TurnRecord.init` follows.
         // This flag is copied straight onto the turn's record as
-        // `runsAgentLoop`, which is what `TurnStore.hasAgentTurn` gates and
-        // what `beginAgentSearchGuard` is conditioned on. A call site that
-        // forgot it would record a PLAIN-CHAT cloud turn and then run the agent
-        // loop on the process-global surface, which is the double claim that
+        // `runsAgentLoop`, which decides two things: whether the turn owns an
+        // `AgentRunGuardState` (minted by `turns.begin`) and whether
+        // it claims the shared surface's mode for `agentModeConflicts`. A call
+        // site that forgot it would record a PLAIN-CHAT cloud turn and then run
+        // the agent loop with no guard state of its own — the mismatch that
         // gate exists to make impossible.
         isAgentTurn: Bool
     ) -> Bool {
@@ -6554,7 +6605,11 @@ struct ContentView: View {
             sessionId: sessionId,
             isContinuation: false,
             kind: .cloud(providerId: provider.id),
-            runsAgentLoop: isAgentTurn
+            runsAgentLoop: isAgentTurn,
+            // Recorded so the send gate can tell whether a SECOND agent turn
+            // would have to move the shared tool surface. See
+            // `TurnStore.agentModeConflicts`.
+            agentMode: mode
         )
         // The provider is passed explicitly: this turn is about to send to it,
         // whatever the conversation's stored fields say, and the row must name
@@ -6564,20 +6619,25 @@ struct ContentView: View {
         // scopes delegated work by it, and the identity outlives the record.
         let cloudTurnId = UUID()
         turns.beginIdentity(sessionId: sessionId, agentTurnId: cloudTurnId)
-        if isAgentTurn {
-            // Ownership stamps the harness like the weights path does: a
-            // `spawn_subagent` issued by this turn is parented to THIS session.
-            // Without it the subagent inherits whatever local conversation ran
-            // last, so its report is relayed into the wrong transcript — or
-            // never relayed at all, because the relay filters on
-            // `parentSessionId`.
-            //
-            // Only an AGENT turn writes them: a plain-chat cloud turn runs no
-            // tool loop and can run beside an agent turn in another
-            // conversation, so its stamp could only reparent that turn's runs.
-            AgentHarness.shared.currentSessionId = sessionId
-            AgentHarness.shared.currentTurnId = cloudTurnId
-        }
+        // NO `AgentHarness.currentSessionId`/`currentTurnId` stamp, deliberately.
+        //
+        // Those two are the tool dispatcher's LAST-RESORT fallback, for a caller
+        // that names no turn. Every in-app dispatch site names one — both turn
+        // loops in this file pass `turnId:`/`sessionId:` to `executeTool`, and so
+        // do `SubagentManager` and `AgentRunContext` — so this turn never reads
+        // the fallback and gains nothing from writing it.
+        //
+        // What it LOSES by writing it is correctness under slice 4b's
+        // concurrency. Two cloud agent turns can run at once, and the stamp is a
+        // single stored value: the second turn to start would overwrite it, so a
+        // `spawn_subagent` issued by the first would be parented to the second
+        // turn's conversation and its report relayed into the wrong transcript.
+        // The turn identity already travels correctly through `executeTool`'s
+        // `@TaskLocal` bindings, which are per task and cannot collide.
+        //
+        // The weights path still stamps `currentTurnId` because the engine is
+        // single-flight: at most one local turn is ever live, so it remains the
+        // one writer and its stamp cannot be overwritten by another turn.
         // Cloud reasoning is the provider's own default; the turn starts
         // without a thinking spinner and only lights one when real
         // `reasoning_content` deltas arrive. The spinner is the MESSAGE's
@@ -7635,8 +7695,16 @@ struct ContentView: View {
                         sessionId: sessionId,
                         messageId: stepMessageId,
                         myGenerationId: myGenerationId,
-                        turnId: cloudTurnId
+                        turnId: cloudTurnId,
+                        guardState: self.turns.guardState(for: sessionId, generationId: myGenerationId)
                     )
+                    // The step's counters go straight back to the record, so the
+                    // next step starts where this one stopped instead of from
+                    // nothing. Keyed by GENERATION: an interrupted send is
+                    // replaced before its cancelled step unwinds, and charging
+                    // the replacement for this turn's failures is exactly what
+                    // the store's ownership check refuses.
+                    self.turns.setGuardState(outcome.guardState, for: sessionId, generationId: myGenerationId)
                     if outcome.cancelled {
                         if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                            let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == stepMessageId }),
@@ -7856,9 +7924,15 @@ struct ContentView: View {
         sessionId: UUID,
         messageId: UUID,
         myGenerationId: UInt64,
-        turnId: UUID
-    ) async -> (cancelled: Bool, ranComplete: Bool, failureLoop: Bool) {
+        turnId: UUID,
+        guardState: AgentRunGuardState
+    ) async -> (cancelled: Bool, ranComplete: Bool, failureLoop: Bool, guardState: AgentRunGuardState) {
         let agent = AgentHarness.shared
+        // This turn's OWN counters, carried by value for the whole step. Every
+        // write below goes to this copy, and the copy goes back to the record
+        // when the step ends — the harness has no per-process counters left to
+        // race another live agent turn against.
+        var guardState = guardState
         var parsed: [ParsedToolCall?] = []
         var records: [ToolCallRecord] = []
 
@@ -7889,8 +7963,8 @@ struct ContentView: View {
                     ),
                     error: error
                 ))
-                agent.recordToolCallValidity(false)
-                agent.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                guardState.recordToolCallValidity(false)
+                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
             }
         }
 
@@ -7920,7 +7994,7 @@ struct ContentView: View {
             defer { AgentActivity.shared.end(.toolCall) }
 
             if Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId) {
-                return (true, ranComplete, false)
+                return (true, ranComplete, false, guardState)
             }
             let record = records[index]
             guard let parsedCall = parsed[index] else { continue }
@@ -7930,8 +8004,8 @@ struct ContentView: View {
             // A call whose required arguments are all empty is a broken
             // scaffold: reject it without executing and without a HITL prompt.
             if AgentHarness.hasEmptyRequiredArguments(toolName: call.name, arguments: parsedCall.arguments) {
-                agent.recordToolCallValidity(false)
-                agent.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                guardState.recordToolCallValidity(false)
+                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
                 let emptyArgJSON = AgentHarness.toolErrorJSON(
                     tool: call.name,
                     error: "Empty arguments — this call carried no usable parameters and was not executed. Either provide real arguments, or stop calling tools and answer the user directly from what you already know."
@@ -7943,7 +8017,7 @@ struct ContentView: View {
                 }
                 continue
             }
-            agent.recordToolCallValidity(true)
+            guardState.recordToolCallValidity(true)
 
             let isTurbo = TurboModeSettings.isEnabled
             // The destination the approval card displays is pinned here and
@@ -7997,7 +8071,7 @@ struct ContentView: View {
                 )
                 if !approved {
                     let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
-                    agent.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                    guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
                     updateRecord(record.id) { rec in
                         rec.status = .rejected
                         rec.error = "Action rejected by user."
@@ -8016,7 +8090,7 @@ struct ContentView: View {
                     rec.status = .error
                     rec.error = "Cancelled by user."
                 }
-                return (true, ranComplete, false)
+                return (true, ranComplete, false, guardState)
             }
 
             let execResult = await self.withToolActivity(sessionId: sessionId) {
@@ -8031,10 +8105,14 @@ struct ContentView: View {
                     approvedApplyDestination: applyDestination,
                     // A bypassed card is not a reviewed command: this call's
                     // children get the allowlist, not the operator's credentials.
-                    unreviewed: turboBypasses
+                    unreviewed: turboBypasses,
+                    // The turn's counters go in and come back: the tool itself
+                    // moves them for a repeated search or a failed fetch.
+                    guardState: guardState
                 )
             }
-            agent.recordToolCallOutcome(
+            guardState = execResult.guardState
+            guardState.recordToolCallOutcome(
                 toolName: call.name,
                 outcome: execResult.record.status.toolCallOutcome
             )
@@ -8043,7 +8121,7 @@ struct ContentView: View {
             // `file_write` would reset the repeat guard on each attempt and leave
             // only the step budget bounding the loop.
             if execResult.record.status != .withheld {
-                agent.recordToolCallFingerprint(toolName: call.name, arguments: parsedCall.arguments)
+                guardState.recordToolCallFingerprint(toolName: call.name, arguments: parsedCall.arguments)
             }
             // `isCompleted` covers every tool that ends the run (the harness's
             // loop guards set it too), matching the weights path. The rule lives
@@ -8065,11 +8143,17 @@ struct ContentView: View {
             }
         }
 
-        let failureLoop = agent.consecutiveFailedToolCalls >= agent.failedToolCallLimit
-            || agent.totalFailedToolCalls >= agent.failedToolCallTotalLimit
-            || agent.maxRepeatedToolCallCount >= agent.repeatedToolCallLimit
+        // The COUNTS are this turn's; the LIMITS are the harness's settings.
+        let failureLoop = guardState.consecutiveFailedToolCalls >= agent.failedToolCallLimit
+            || guardState.totalFailedToolCalls >= agent.failedToolCallTotalLimit
+            || guardState.maxRepeatedToolCallCount >= agent.repeatedToolCallLimit
 
-        return (Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId), ranComplete, failureLoop)
+        return (
+            Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId),
+            ranComplete,
+            failureLoop,
+            guardState
+        )
     }
 
     /// Builds the raw-token prompt for an agent continuation turn: the previous
@@ -8303,6 +8387,21 @@ struct ContentView: View {
         // final-answer pass with tools withheld — so it claims nothing either.
         let agentToolsEnabled = sessions.first(where: { $0.id == turnSessionId })?.isAgentToolsEnabled ?? defaultAgentToolsEnabled
         let runAgentTools = agentToolsEnabled && !forceSynthesis
+        // The turn's agent surface, resolved ONCE here and carried by value for
+        // the rest of the turn.
+        //
+        // Declared this early because the QUEUED-SEND branches below need it:
+        // a park claims the shared surface from the moment it waits, and the
+        // claim is on the MODE (see `TurnStore.agentModeConflicts`), so the mode
+        // has to be known before the wait rather than only at the launch.
+        //
+        // Step 0 resolves it from the conversation; a continuation reuses the
+        // value the turn started with, because the conversation can be deleted
+        // (retention, a manual delete) while the turn is still running, and
+        // re-deriving from a missing session would silently resume the coder.
+        let turnMode: AgentMode = isContinuation
+            ? (turns.mode(turnSessionId) ?? (sessions.first(where: { $0.id == turnSessionId })?.agentMode ?? .code))
+            : (sessions.first(where: { $0.id == turnSessionId })?.agentMode ?? .code)
         let agentTurnId = turns.continueIdentity(
             sessionId: turnSessionId,
             isContinuation: isContinuation
@@ -8320,7 +8419,12 @@ struct ContentView: View {
             let parkToken = turns.park(
                 sessionId: turnSessionId,
                 kind: .localWeights,
-                runsAgentLoop: runAgentTools
+                runsAgentLoop: runAgentTools,
+                // A park stands for a send that will claim the surface the
+                // moment it launches, so it claims the mode from the start: a
+                // second agent send must be gated on it for the whole wait, not
+                // just once it launches.
+                agentMode: turnMode
             )
             // Tracked so Stop can cancel it: the operator pressed Stop while
             // the send sat queued behind the preemption, and without this the
@@ -8458,9 +8562,6 @@ struct ContentView: View {
         // value the turn started with, because the conversation can be deleted
         // (retention, a manual delete) while the turn is still running, and
         // re-deriving from a missing session would silently resume the coder.
-        let resolvedMode: AgentMode = generationSession?.agentMode ?? .code
-        let carriedMode = turns.mode(turnSessionId)
-        let turnMode: AgentMode = isContinuation ? (carriedMode ?? resolvedMode) : resolvedMode
         turns.setMode(turnMode, for: turnSessionId)
         // The identity minted above (before the queued-send branches, so that a
         // Stop on a queued send cannot read the previous turn's) becomes the
@@ -8551,7 +8652,12 @@ struct ContentView: View {
             let parkToken = turns.park(
                 sessionId: turnSessionId,
                 kind: .localWeights,
-                runsAgentLoop: runAgentTools
+                runsAgentLoop: runAgentTools,
+                // A park stands for a send that will claim the surface the
+                // moment it launches, so it claims the mode from the start: a
+                // second agent send must be gated on it for the whole wait, not
+                // just once it launches.
+                agentMode: turnMode
             )
             // Tracked so Stop can cancel it — see the preemption branch above.
             let relaunchKey = UUID()
@@ -8865,7 +8971,10 @@ struct ContentView: View {
             sessionId: turnSessionId,
             isContinuation: isContinuation,
             kind: .localWeights,
-            runsAgentLoop: runAgentTools
+            runsAgentLoop: runAgentTools,
+            // A forced-synthesis step runs no agent loop, so its mode claim is
+            // inert; `runAgentTools` is what the gate reads, not this.
+            agentMode: turnMode
         )
         turns.setEngineTurnId(launch.handle.generationId, for: turnSessionId)
         // The row goes live here, not at the first token: rendering and
@@ -9184,10 +9293,18 @@ struct ContentView: View {
             let gestureOnlyTurn = runAgentTools && actionableCalls.isEmpty && !gestureSplit.skipNotices.isEmpty
             let responseHasAnswer = !AgentHarness.shared.responseTextWithoutToolCalls(finalResp)
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            // The empty-argument streak is the step's, read from the turn's own
+            // counters rather than from a shared set that another live agent
+            // turn could have moved. The post-turn decision below re-reads the
+            // record instead of reusing this value, because the tool phase
+            // between the two writes its own counters back.
+            let stepGuardState = await MainActor.run {
+                self.turns.guardState(for: turnSessionId, generationId: myGenerationId)
+            }
             let shouldForceSynthesis = runAgentTools && !willContinueAgent && !Task.isCancelled
                 && (
                     (gestureOnlyTurn && !responseHasAnswer)
-                    || (AgentHarness.shared.consecutiveEmptyToolCalls >= 2
+                    || (stepGuardState.consecutiveEmptyToolCalls >= 2
                         && finalResp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 )
                 && (priorContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -9430,6 +9547,18 @@ struct ContentView: View {
                     let baseWdURL = self.agentWorkingDirectory.isEmpty ? nil : URL(fileURLWithPath: self.agentWorkingDirectory)
                     var anyCompleted = false
                     var ranCompleteTool = false
+                    // This TURN's loop-guard counters, read once for the step and
+                    // written back before the step returns. The loops used to
+                    // mutate `AgentHarness.shared` directly, which meant two live
+                    // agent turns counted each other's failures and resets — see
+                    // `AgentRunGuardState`.
+                    //
+                    // A detached task, so the store is reached through the main
+                    // actor; a missing record yields a fresh state, which is the
+                    // right answer for a step whose turn has already ended.
+                    var guardState = await MainActor.run {
+                        self.turns.guardState(for: turnSessionId, generationId: myGenerationId)
+                    }
 
                     // A Stop can land before a call starts, or while its
                     // approval is being consumed. Both end the turn the same
@@ -9479,8 +9608,8 @@ struct ContentView: View {
                         // are all empty WITHOUT executing (and without a HITL prompt), so a
                         // broken scaffold never burns an execution step or an approval.
                         if AgentHarness.hasEmptyRequiredArguments(toolName: call.name, arguments: call.arguments) {
-                            AgentHarness.shared.recordToolCallValidity(false)
-                            AgentHarness.shared.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                            guardState.recordToolCallValidity(false)
+                            guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
                             await MainActor.run {
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
@@ -9511,7 +9640,7 @@ struct ContentView: View {
                             }
                             continue
                         }
-                        AgentHarness.shared.recordToolCallValidity(true)
+                        guardState.recordToolCallValidity(true)
 
                         // Human-In-The-Loop (HITL) Safety & Turbo Mode
                         let isTurbo = TurboModeSettings.isEnabled
@@ -9582,7 +9711,7 @@ struct ContentView: View {
                                 }
                                 let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                                 responseSlots[actionableCallIndices[idx]] = rejectJSON
-                                AgentHarness.shared.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
@@ -9614,11 +9743,16 @@ struct ContentView: View {
                                 approvedSubQEndpoint: subQEndpoint,
                                 approvedApplyDestination: applyDestination,
                                 // See the local path: a Turbo bypass is not a review.
-                                unreviewed: turboBypasses
+                                unreviewed: turboBypasses,
+                                // The turn's counters go in and come back: the
+                                // tool itself moves them for a repeated search or
+                                // a failed fetch.
+                                guardState: guardState
                             )
                         }
+                        guardState = execResult.guardState
                         responseSlots[actionableCallIndices[idx]] = execResult.resultJSON
-                        AgentHarness.shared.recordToolCallOutcome(
+                        guardState.recordToolCallOutcome(
                             toolName: call.name,
                             outcome: execResult.record.status.toolCallOutcome
                         )
@@ -9629,7 +9763,7 @@ struct ContentView: View {
                         // completion would end the run with no plan and no
                         // handoff.
                         if execResult.record.status != .withheld {
-                            AgentHarness.shared.recordToolCallFingerprint(
+                            guardState.recordToolCallFingerprint(
                                 toolName: call.name,
                                 arguments: call.arguments
                             )
@@ -9676,15 +9810,33 @@ struct ContentView: View {
                     // A same-tool failure streak, too many failed calls overall, or one
                     // identical call re-issued past its limit means the model is stuck;
                     // stop spending steps and force a synthesis turn instead.
-                    // Read on the main actor: the harness's failure counters and
-                    // limits are main-actor state, and this turn runs on a
-                    // detached task. The `||` operands are autoclosures, which
-                    // is where the isolation diagnostic was raised.
+                    //
+                    // The COUNTS come from the step's own guardState, which is
+                    // local to this task. Only the LIMITS need the harness, and
+                    // they are settings read at the moment of the decision.
+                    //
+                    // Snapshotted into a `let` first: `guardState` is the loop's
+                    // mutable accumulator, and a concurrently-executing closure
+                    // may not read a captured `var`. The value is `Sendable` and
+                    // about to be handed back anyway, so the copy is exact.
+                    let stepEndState = guardState
                     let toolFailureLoop = await MainActor.run {
                         let harness = AgentHarness.shared
-                        return harness.consecutiveFailedToolCalls >= harness.failedToolCallLimit
-                            || harness.totalFailedToolCalls >= harness.failedToolCallTotalLimit
-                            || harness.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                        return stepEndState.consecutiveFailedToolCalls >= harness.failedToolCallLimit
+                            || stepEndState.totalFailedToolCalls >= harness.failedToolCallTotalLimit
+                            || stepEndState.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                    }
+
+                    // The step is over: hand its counters back to the record so
+                    // the next step resumes from them. Written BEFORE any of the
+                    // relaunch paths below, all of which re-enter the loop and
+                    // would otherwise start the next step from zero.
+                    await MainActor.run {
+                        self.turns.setGuardState(
+                            stepEndState,
+                            for: turnSessionId,
+                            generationId: myGenerationId
+                        )
                     }
 
                     // Resolve the cap once for this post-turn decision, so the
@@ -9831,17 +9983,22 @@ struct ContentView: View {
                         // hard-stopped the run — or the model kept emitting tool calls with
                         // empty arguments — give the model one final synthesis turn with
                         // tool calling disabled so it actually answers instead of spinning.
-                        // Resolved on the main actor for the same reason as the
-                        // post-turn loop check above: the harness's counters,
-                        // limits and guard action are main-actor state.
+                        //
+                        // The COUNTS and the guard action are this turn's own; only
+                        // the LIMITS are harness settings, which is why the read is
+                        // still on the main actor.
                         let (shouldForceSynthesis, escalateToSynthesis) = await MainActor.run {
                             let harness = AgentHarness.shared
+                            let state = self.turns.guardState(
+                                for: turnSessionId,
+                                generationId: myGenerationId
+                            )
                             return (
-                                harness.lastSearchGuardAction == .forceSynthesis,
-                                harness.consecutiveEmptyToolCalls >= 2
-                                    || harness.consecutiveFailedToolCalls >= harness.failedToolCallLimit
-                                    || harness.totalFailedToolCalls >= harness.failedToolCallTotalLimit
-                                    || harness.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                                state.lastSearchGuardAction == .forceSynthesis,
+                                state.consecutiveEmptyToolCalls >= 2
+                                    || state.consecutiveFailedToolCalls >= harness.failedToolCallLimit
+                                    || state.totalFailedToolCalls >= harness.failedToolCallTotalLimit
+                                    || state.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
                             )
                         }
                         if (shouldForceSynthesis || escalateToSynthesis) && !ranCompleteTool {
