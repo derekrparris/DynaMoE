@@ -55,7 +55,9 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// over. Nothing is lost by dropping it — the wait's own task is reachable
     /// through `deferredRelaunchTasks`, which Stop cancels through
     /// `cancelDeferredRelaunches`, and the send gate does not consult this
-    /// field (it reads `isGenerating`, which a park keeps true).
+    /// field: it asks the resource questions (`hasEngineTurn`, `hasAgentTurn`,
+    /// `hasAppleFoundationModelTurn`), and a park answers the one it is waiting
+    /// for through `kind`/`runsAgentLoop`, which `park` also requires.
     var task: Task<Void, Never>?
     /// The ENGINE turn, as the id `launchTurn` minted. Stop cancels by this id
     /// rather than by `cancelActiveTurn()`, which names no owner and therefore
@@ -147,6 +149,23 @@ nonisolated struct TurnAdmission: Equatable, Sendable {
     /// process-global guard counters (`AgentHarness.beginAgentSearchGuard`).
     /// See `TurnStore.hasAgentTurn` for why at most one of these may be live.
     let runsAgentLoop: Bool
+
+    /// Whether this send renders the start-of-turn subagent relay ITSELF, as a
+    /// hidden `isPromptOnly` row in the conversation.
+    ///
+    /// Exactly the non-cloud backends: the weights engine and the on-device
+    /// model both build their prompt from the stored transcript, so a hidden
+    /// row is how a completed report reaches them. A CLOUD turn does not — its
+    /// reports ride a trailing directive composed inside `startCloudGeneration`
+    /// and re-read per step, and `CloudMessageAssembler` skips `isPromptOnly`
+    /// rows by design, so a row inserted for a cloud send is one the provider
+    /// never sees and the next send has to strip.
+    ///
+    /// Pure and on the admission, next to the kind it is derived from, because
+    /// this is a rule about the backend and not a fact about the window: the
+    /// gate, the record and the dispatch all already read this value, and the
+    /// relay is one more answer that must not be re-derived beside them.
+    var carriesLocalSubagentRelay: Bool { !kind.isCloud }
 
     /// The admission decision for one conversation.
     ///
@@ -345,14 +364,6 @@ struct TurnStore {
     var engineSessionId: UUID? {
         let engine = records.filter { $0.value.kind.isLocalWeights }
         return engine.first { $0.value.task != nil }?.key ?? engine.first?.key
-    }
-
-    /// The engine turn's live counters. Nil when the engine is idle, so the
-    /// header pill cannot report the speed of a remote turn as if the local
-    /// model were producing it.
-    var engineTelemetry: TurnTelemetry? {
-        guard let engineSessionId else { return nil }
-        return telemetry[engineSessionId]
     }
 
     /// One conversation's live counters, for the header pill it belongs to.

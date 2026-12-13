@@ -176,8 +176,15 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         XCTAssertFalse(store.hasAgentTurn)
     }
 
-    /// A park for the slot inherits the backend it will run on, so an AFM send
-    /// waiting for capacity is still visible as an AFM turn.
+    /// A park carries the backend it will run on, so a parked record answers
+    /// the capacity question about the turn it stands for.
+    ///
+    /// The store's half only: the SEND gate refuses a second AFM turn with a
+    /// notice rather than parking it (`hasAppleFoundationModelTurn` —
+    /// `AppleFoundationModelService` has never run two turns, so there is no
+    /// slot-wait to model yet). This pins that IF a future slice parks one
+    /// instead of refusing it, the record already answers correctly; it does not
+    /// claim the app produces this state today.
     func testAParkCarriesTheKindOfTheTurnItStandsFor() {
         var store = TurnStore()
         _ = store.park(sessionId: chatA, kind: .appleFoundationModel, runsAgentLoop: false)
@@ -446,6 +453,37 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         )
         XCTAssertEqual(plain.kind, .localWeights)
         XCTAssertFalse(plain.runsAgentLoop, "a plain local send claims no surface and resets no guards")
+    }
+
+    /// Which backends render the start-of-turn subagent relay as a hidden row.
+    ///
+    /// Exactly the non-cloud ones. A cloud send composes its reports inside
+    /// `startCloudGeneration` as a trailing directive and re-reads them per
+    /// step; `CloudMessageAssembler` skips `isPromptOnly` rows on the wire, so a
+    /// hidden row inserted for a cloud send is one the provider never sees.
+    /// This replaces a hand-written `!sendSessionUsesCloud` beside the send
+    /// gate, which was flipped to `sendKind.isCloud` by a rename and silently
+    /// stopped delivering reports to local and on-device turns.
+    func testTheRelayRidesOnlyTheBackendsThatRenderTheTranscript() {
+        let local = TurnAdmission.resolve(
+            requestedAgentTools: false, cloudProviderId: nil, usesAppleFoundationModel: false
+        )
+        XCTAssertTrue(local.carriesLocalSubagentRelay, "the weights engine rebuilds its prompt from the transcript")
+
+        let onDevice = TurnAdmission.resolve(
+            requestedAgentTools: false, cloudProviderId: nil, usesAppleFoundationModel: true
+        )
+        XCTAssertTrue(onDevice.carriesLocalSubagentRelay, "the on-device model renders the same hidden row")
+
+        let cloud = TurnAdmission.resolve(
+            requestedAgentTools: true, cloudProviderId: "openai", usesAppleFoundationModel: false
+        )
+        XCTAssertFalse(cloud.carriesLocalSubagentRelay, "a cloud turn carries its own trailing directive")
+
+        let cloudNoTools = TurnAdmission.resolve(
+            requestedAgentTools: false, cloudProviderId: "openai", usesAppleFoundationModel: false
+        )
+        XCTAssertFalse(cloudNoTools.carriesLocalSubagentRelay, "plain chat is still a cloud turn")
     }
 
     /// The admission is what the store RECORDS, so each case above lands as the

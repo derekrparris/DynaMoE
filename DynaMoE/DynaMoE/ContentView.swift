@@ -214,11 +214,14 @@ struct ContentView: View {
     /// Every live turn, keyed by the conversation each writes into. See
     /// `TurnStore` for the invariants; this is the window's only copy of them.
     ///
-    /// In THIS slice the store holds at most one record — the global send gate
-    /// still refuses every second send — so every invariant the old comments
-    /// defend (Stop scoping, retention, deferred-relaunch cancellation) is
-    /// preserved exactly. It is a refactor, not a behaviour change; slice 4 is
-    /// what lets a second record exist.
+    /// Several records can stand at once: the engine and the on-device model
+    /// are each held at capacity one, the shared agent surface admits one AGENT
+    /// turn, and a plain-chat cloud turn contends for none of them. Every fact
+    /// the old single-turn code kept flat (the generating flag, the generation
+    /// and engine task handles, the turn identity, the mode, the counters) is
+    /// keyed here instead, so a turn's Stop, retention pin, deferred-relaunch
+    /// cancellation and telemetry all name the conversation they belong to
+    /// rather than the window.
     @State private var turns = TurnStore()
     /// One in-flight manual `/compact`, keyed by the conversation it rewrites.
     ///
@@ -1999,7 +2002,9 @@ struct ContentView: View {
         }
         // Every conversation with a live turn, not just one: the store is the
         // authority on what is running, so a turn cannot be evicted out from
-        // under itself. (At most one key exists in this slice.)
+        // under itself. Several keys can exist — that is the point of slice 4 —
+        // and a retention pass that protected only the visible or only one live
+        // turn would delete a background conversation mid-stream.
         ids.formUnion(turns.liveSessionIds)
         ids.formUnion(retentionProtectionCounts.keys)
         ids.formUnion(SubagentManager.shared.liveRunSessionIds)
@@ -2873,13 +2878,22 @@ struct ContentView: View {
                 statusText: nil
             )
         }
-        // Nothing else is stopped. An interrupt replaces what is running in
-        // THIS conversation, and with several live turns "the engine's turn"
-        // can be a background chat's: pressing ⌘↵ in an idle cloud chat used
-        // to kill it. The engine's own gates still decide whether the
-        // replacement may start (a local send waits for the slot or is refused
-        // with the draft kept), and the teardown below is waited out because it
-        // is the engine's buffers either way.
+        // Nothing else is stopped HERE. An interrupt replaces what is running
+        // in THIS conversation, and with several live turns "the engine's turn"
+        // can be a background chat's: pressing ⌘↵ in an idle cloud chat used to
+        // kill it. The engine's own gates still decide whether the replacement
+        // may start (a local send waits for the slot or is refused with the
+        // draft kept), and the teardown below is waited out because it is the
+        // engine's buffers either way.
+        //
+        // "Here" is doing work in that sentence: `ensureModelLoaded` below is
+        // not a no-op when the target's model is not the installed one, and its
+        // `switchModel` path calls `stopEngineTurn()` — a LOAD has to have the
+        // engine to itself, whichever conversation holds it. So ⌘↵ in a cloud
+        // chat whose backend differs from the installed model still ends a
+        // background LOCAL turn, because the load would otherwise unmap its
+        // mappings. That is the load's requirement, not this send's scope, and
+        // the alternative is refusing the send.
         let teardown = generationTeardownTask
         // Hold our own pin on the target across the wait: `stopGeneration`
         // schedules a cleanup that releases its pin once the cancelled task exits,
@@ -3415,9 +3429,24 @@ struct ContentView: View {
         // asserted it may be one of the ones just retired below the pill, so a
         // mode left at `.plan` would keep the shared grammar on the read-only
         // surface (and its armed read tools loaded) until the next send healed
-        // it. Every send re-asserts its own mode, so clearing here costs the
-        // turn that follows nothing.
-        if AgentHarness.shared.activeMode == .plan {
+        // it. Every AGENT send re-asserts its own mode, so clearing here costs
+        // the turn that follows nothing.
+        //
+        // NEVER while an agent turn is live, though: this runs from the
+        // activation paths (`activateCloudModel`, `activateAppleFoundationModel`),
+        // which slice 4 deliberately stops from tearing a cloud turn down. So
+        // this is reachable DURING a live cloud agent turn — the one backend
+        // that never makes `CompletionEngine.isActive` true, which is the only
+        // thing `setActiveMode`'s own refusal checks. Clearing here would drop
+        // plan mode's read tools out of `loadedTools` and rebuild the grammar
+        // registry under that turn, mid-generation — the exact violation of
+        // "one writer owns the shared surface" that `TurnStore.hasAgentTurn`
+        // exists to enforce. Leaving it costs nothing in the meantime: the
+        // surface is not read by a plain turn, and the next agent turn's own
+        // `setActiveMode(turnMode)` asserts the mode it resolved (`.code`, since
+        // the conversation was just retired), which is what heals it — the same
+        // deferral contract `grammarSyncDeferred` already follows.
+        if AgentHarness.shared.activeMode == .plan, !turns.hasAgentTurn {
             AgentHarness.shared.setActiveMode(.code)
         }
         showStatus(
@@ -4673,8 +4702,17 @@ struct ContentView: View {
         // queue round trip per owed id: the store read below is one hop for
         // the whole set, and every other caller is async and takes the read
         // off the main actor entirely.
+        //
+        // Gathered for exactly the backends that RENDER the directive, which is
+        // the admission's answer rather than a second reading of the
+        // conversation: a cloud send carries its reports as a trailing
+        // directive inside `startCloudGeneration`, and a hidden prompt-only row
+        // inserted for it would be skipped by `CloudMessageAssembler` on the
+        // wire and stripped by the next send. The weights engine and the
+        // on-device model both rebuild their prompt from the transcript, so the
+        // hidden row is the delivery.
         let relayCandidates: [String]
-        if sendKind.isCloud {
+        if admission.turn.carriesLocalSubagentRelay {
             relayCandidates = gatherCompletedSubagentRelayResponsesSynchronously(forSession: currentSessionId)
         } else {
             relayCandidates = []
@@ -6414,7 +6452,14 @@ struct ContentView: View {
         modelDisplayName: String,
         systemPrompt: String,
         mode: AgentMode,
-        isAgentTurn: Bool = false
+        // No default, deliberately — the same rule `TurnRecord.init` follows.
+        // This flag is copied straight onto the turn's record as
+        // `runsAgentLoop`, which is what `TurnStore.hasAgentTurn` gates and
+        // what `beginAgentSearchGuard` is conditioned on. A call site that
+        // forgot it would record a PLAIN-CHAT cloud turn and then run the agent
+        // loop on the process-global surface, which is the double claim that
+        // gate exists to make impossible.
+        isAgentTurn: Bool
     ) -> Bool {
         let displayName = modelDisplayName.isEmpty ? providerModelId : modelDisplayName
         let client: CloudChatClient

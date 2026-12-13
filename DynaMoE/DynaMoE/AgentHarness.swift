@@ -2583,6 +2583,10 @@ public final class SpawnSubagentTool: AgentTool {
         // sibling tools could not see.
         let inRunScope = AgentHarness.executingInRunScope
         let parentSessionId = AgentHarness.executingSessionId
+        // The global fallback survives for the run-scoped and test callers that
+        // pass neither; see `currentTurnId` for why it can be STALE (a
+        // plain-chat turn stamps nothing) and why that is inert only while
+        // every in-app dispatch site keeps passing its own turn.
         let parentTurnId = AgentHarness.executingTurnId
             ?? (inRunScope ? nil : AgentHarness.shared.currentTurnId)
 
@@ -4126,6 +4130,15 @@ public final class AgentHarness {
     /// Same single-writer rule as `currentSessionId`: only the admitted agent
     /// turn writes it, because it is a fallback for tool dispatch and two
     /// concurrent turns would otherwise each read the other's id.
+    ///
+    /// Because of that rule it can also be STALE rather than wrong: a plain-chat
+    /// turn stamps nothing, so the value left behind is whichever agent turn ran
+    /// last. That is harmless today — an agent turn is the only kind that
+    /// executes a tool, `TurnStore.hasAgentTurn` admits one at a time, and all
+    /// five in-app dispatch sites pass `turnId`/`sessionId` explicitly
+    /// (`ContentView` local and cloud loops, `AgentRunContext`, and
+    /// `SubagentManager`). A NEW call site that omits `turnId` therefore
+    /// inherits the last agent turn's identity instead of its own; pass it.
     public var currentTurnId: UUID? = nil
 
     // MARK: - Web Search Loop Guard
