@@ -41,8 +41,8 @@ import Foundation
 
 /// The loop-guard counters belonging to ONE agent turn.
 ///
-/// A turn starts from a fresh value (`AgentHarness.beginGuard(for:)`), mutates
-/// its own copy as its tools run, and hands it back. Nothing here is keyed by
+/// A turn starts from a fresh value (`TurnStore.begin` mints one), mutates its
+/// own copy as its tools run, and hands it back. Nothing here is keyed by
 /// session: the type IS the key, because the caller holds exactly one per live
 /// turn and there is no second writer to key it against.
 nonisolated public struct AgentRunGuardState: Equatable, Sendable {

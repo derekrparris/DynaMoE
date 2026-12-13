@@ -115,6 +115,17 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// turn whose mode moved under it would stop agreeing about a surface it is
     /// actually driving.
     ///
+    /// Agreeing is necessary, not sufficient, and the difference is worth stating
+    /// where the claim is made. It keeps the MODE from moving under a live turn,
+    /// which is what `agentModeConflicts` refuses over. It does NOT stop the
+    /// grammar registry being rebuilt: `setActiveMode` early-returns only from the
+    /// mode FLIP and then calls `syncGrammar()` on every invocation, which defers
+    /// only while `CompletionEngine.isActive` — and a cloud turn never makes that
+    /// true. So a same-mode cloud agent send still re-syncs the shared registry
+    /// while the incumbent may be mid-generation. Known, accepted in 4b, and the
+    /// per-turn registry is slice 5's; do not read this field as a guarantee that
+    /// the surface is settled.
+    ///
     /// Meaningless for a turn that runs no agent loop; recorded anyway so the
     /// value never has to be optional at the one site that reads it.
     var agentMode: AgentMode = .code
@@ -368,10 +379,12 @@ struct TurnStore {
     /// nothing), so it does not count here.
     var hasAgentTurn: Bool { records.values.contains { $0.runsAgentLoop } }
 
-    /// The conversations with an AGENT turn live, for a refusal that names them.
-    var agentSessionIds: Set<UUID> {
-        Set(records.filter { $0.value.runsAgentLoop }.keys)
-    }
+    // The agent-turn SET used to sit here (`agentSessionIds`), for the refusal
+    // that named the conversations holding the surface. Slice 4b's refusal names
+    // the conversations that *disagree about the mode* instead — see
+    // `agentModeConflicts`, which is a different set — leaving this one with no
+    // production reader. Removed rather than kept as unused API, the same ruling
+    // that took `resetGuardState` out of the same slice.
 
     /// The live agent turn whose mode a new agent send would have to CHANGE, if
     /// any — i.e. a live agent turn running in a different mode.

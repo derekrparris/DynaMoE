@@ -124,7 +124,8 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true, agentMode: .code)
 
         XCTAssertTrue(store.hasAgentTurn, "an agent turn claims the surface")
-        XCTAssertEqual(store.agentSessionIds, [chatA])
+        XCTAssertEqual(store.record(chatA)?.runsAgentLoop, true,
+                       "and the conversation it names is this one")
     }
 
     /// A plain-chat cloud turn binds none of that state — it sends `tools: []`
@@ -136,7 +137,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         _ = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic, runsAgentLoop: false, agentMode: .code)
 
         XCTAssertTrue(store.hasAgentTurn, "chat A's agent turn still holds it")
-        XCTAssertEqual(store.agentSessionIds, [chatA], "chat B does not appear")
+        XCTAssertFalse(store.record(chatB)?.runsAgentLoop ?? true, "chat B claims no surface")
     }
 
     /// Two plain-chat cloud turns claim nothing at all, so the gate admits both.
@@ -146,7 +147,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         _ = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic, runsAgentLoop: false, agentMode: .code)
 
         XCTAssertFalse(store.hasAgentTurn)
-        XCTAssertTrue(store.agentSessionIds.isEmpty)
+        XCTAssertFalse(store.records.values.contains { $0.runsAgentLoop })
         XCTAssertEqual(store.liveSessionIds, [chatA, chatB])
     }
 
@@ -158,7 +159,8 @@ final class ConcurrentTurnLogicTests: XCTestCase {
 
         XCTAssertTrue(store.hasEngineTurn)
         XCTAssertTrue(store.hasAgentTurn)
-        XCTAssertEqual(store.engineSessionIds, store.agentSessionIds)
+        XCTAssertEqual(store.engineSessionIds, Set(store.records.keys),
+                       "the turn claims both, so the two answers name the same conversation")
     }
 
     // MARK: - The on-device model's capacity
@@ -530,7 +532,8 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         let plainLocal = cases[1].0
         XCTAssertFalse(plainLocal.runsAgentLoop)
         XCTAssertEqual(store.engineSessionIds, [chatA, chatB], "both local records hold the engine")
-        XCTAssertEqual(store.agentSessionIds, [chatA], "only the agent one holds the surface")
+        XCTAssertEqual(store.records[chatA]?.runsAgentLoop, true, "only the agent one holds the surface")
+        XCTAssertEqual(store.records[chatB]?.runsAgentLoop, false, "the plain local send claims no surface")
         XCTAssertEqual(store.records[chatC]?.kind, openAI)
     }
 }

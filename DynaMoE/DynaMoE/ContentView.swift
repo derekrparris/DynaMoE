@@ -4683,20 +4683,28 @@ struct ContentView: View {
         //
         // What is still shared is the tool surface's MODE — `activeMode`, plan
         // mode's armed tools and the grammar registry are one set for the
-        // process. Two agent turns in the same mode are safe: the newcomer
-        // asserts the value the incumbent already holds. Two in DIFFERENT modes
-        // are not, because a plan turn starting under a code turn would swap the
-        // registry's vocabulary mid-generation. So the claim is on the mode, not
-        // on "an agent turn exists", and it is refused with a notice naming the
-        // conversations that hold it.
+        // process. Two agent turns in the same mode do not DISAGREE about it: the
+        // newcomer asserts the value the incumbent already holds. Two in
+        // DIFFERENT modes would swap the registry's vocabulary mid-generation, so
+        // that is what is refused, with a notice naming the conversations that
+        // hold it. The claim is on the mode, not on "an agent turn exists".
         //
-        // This is the whole of the mutual exclusion this slice leaves in place,
-        // and it is narrower than the shared surface really is: `loadedTools` is
-        // process-global too, so one turn's search guard tripping unloads
-        // `web_search` for a same-mode turn running beside it. That is accepted
-        // rather than fixed here — both turns are escalating the same way for the
-        // same reason (the model is looping), and making the loaded set per-turn
-        // is the larger change the plan defers.
+        // "Same mode" is agreement about `activeMode`, NOT a quiet surface, and
+        // the difference is what this gate cannot fix. Two things still reach
+        // every live agent turn because they are process-global:
+        //
+        //  * `loadedTools` — one turn's search guard tripping unloads
+        //    `web_search` for a same-mode turn running beside it; and
+        //  * the grammar registry, which `setActiveMode` rebuilds on EVERY call
+        //    (it early-returns only from the mode flip, then syncs, and the sync
+        //    defers only while `CompletionEngine.isActive` — which a cloud turn
+        //    never makes true). So the same-mode send below that re-asserts the
+        //    mode also re-syncs the shared registry under its neighbour.
+        //
+        // Accepted rather than fixed in 4b: both turns escalate the same way for
+        // the same reason (the model is looping), and making the loaded set and
+        // the registry per-turn is the larger change slice 5 owns. The gate is
+        // correct as written — do not read "same mode" as "safe".
         //
         // No continuation can reach this line: a continuation re-enters
         // `startAutoregressiveGeneration` directly with its own record standing,
@@ -4713,8 +4721,15 @@ struct ContentView: View {
             let busyIn = names.isEmpty
                 ? (conflicting.count == 1 ? "another conversation" : "\(conflicting.count) other conversations")
                 : names.joined(separator: ", ")
+            // The holder is running the mode this send is NOT, so name that one
+            // rather than the send's own. Numbered separately from `busyIn`: a
+            // named pair is "A, B" with no count in it, but the unnamed fallback
+            // already carries one, and "2 other conversations are running 2 code
+            // agent turns" says it twice.
+            let held = sendMode == .plan ? "code" : "plan"
+            let whatTheyRun = conflicting.count == 1 ? "a \(held) agent turn" : "\(held) agent turns"
             showStatus(
-                "⏳ \(busyIn) \(conflicting.count == 1 ? "is" : "are") running a \(sendMode == .plan ? "code" : "plan") agent turn. Two agent turns cannot use different modes at once — finish \(conflicting.count == 1 ? "that one" : "those"), or match the mode. Plain chat can run alongside.",
+                "⏳ \(busyIn) \(conflicting.count == 1 ? "is" : "are") running \(whatTheyRun). Two agent turns cannot use different modes at once — finish \(conflicting.count == 1 ? "that one" : "those"), or match the mode. Plain chat can run alongside.",
                 sessionId: currentSessionId
             )
             return false

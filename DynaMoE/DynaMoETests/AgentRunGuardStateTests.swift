@@ -364,7 +364,11 @@ final class TurnStoreGuardStateTests: XCTestCase {
 
         XCTAssertEqual(store.guardState(for: chatA, generationId: genA).consecutiveFailedToolCalls, 3)
         XCTAssertEqual(store.guardState(for: chatB, generationId: genB).consecutiveFailedToolCalls, 1)
-        XCTAssertEqual(store.agentSessionIds, [chatA, chatB])
+        XCTAssertEqual(
+            Set(store.records.filter { $0.value.runsAgentLoop }.keys),
+            [chatA, chatB],
+            "both conversations are driving the shared surface"
+        )
     }
 
     /// Writing counters after the record is gone is refused, like `setTelemetry`:
