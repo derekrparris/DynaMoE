@@ -3494,9 +3494,12 @@ struct ContentView: View {
         // that never makes `CompletionEngine.isActive` true, which is the only
         // thing `setActiveMode`'s own refusal checks. Clearing here would drop
         // plan mode's read tools out of `loadedTools` and rebuild the grammar
-        // registry under that turn, mid-generation — the exact violation of
-        // "one writer owns the shared surface" that `TurnStore.hasAgentTurn`
-        // exists to enforce. Leaving it costs nothing in the meantime: the
+        // registry under that turn, mid-generation — the same violation of
+        // "one writer owns the shared surface" that `agentModeConflicts` exists
+        // to prevent between two SENDS. It cannot stand in for the check here:
+        // it compares a mode a send is about to assert against the modes live
+        // turns hold, and this is a teardown with no send behind it.
+        // Leaving it costs nothing in the meantime: the
         // surface is not read by a plain turn, and the next agent turn's own
         // `setActiveMode(turnMode)` asserts the mode it resolved (`.code`, since
         // the conversation was just retired), which is what heals it — the same
@@ -4651,8 +4654,10 @@ struct ContentView: View {
         //    `interruptAndSendMessage`, which stops the holder first);
         //  * the on-device model is held at capacity one until it is proven
         //    re-entrant, so a second AFM turn is refused with a named notice;
-        //  * the agent surface is still process-global, so at most one AGENT
-        //    turn runs at a time (see `TurnStore.hasAgentTurn`);
+        //  * the agent surface is still process-global, but only its MODE is
+        //    exclusive now: several agent turns may share one, and a send that
+        //    would move it is refused with a notice naming the holder (see
+        //    `TurnStore.agentModeConflicts`);
         //  * a PLAIN-CHAT CLOUD turn conflicts with nothing but its own
         //    conversation, which is the concurrency this slice adds.
         guard turns.record(currentSessionId) == nil else { return false }
@@ -4841,12 +4846,19 @@ struct ContentView: View {
         let sessionMode = sendSession.agentMode ?? .code
         // Only the turn that claims the process-global agent surface may move
         // it. `setActiveMode` can add or remove plan mode's tools from the
-        // shared registry and re-syncs the grammar when the engine is idle, and
-        // `TurnStore.hasAgentTurn` admits exactly one agent turn: a plain-chat
-        // send in another conversation is admitted beside it, so asserting
-        // this one's mode would arm or disarm tools under the turn that owns
-        // them. A plain turn binds no tool surface and needs nothing from this
-        // call -- its prompt takes `sessionMode` directly at the call sites.
+        // shared registry and re-syncs the grammar when the engine is idle.
+        //
+        // A plain-chat send is admitted beside an agent turn and binds no tool
+        // surface, so asserting this one's mode would arm or disarm tools under
+        // the turn that owns them -- its prompt takes `sessionMode` directly at
+        // the call sites and needs nothing from this call.
+        //
+        // An agent send asserting the mode is safe even with another agent turn
+        // live, because the gate above refused every send whose mode DIFFERS
+        // (`agentModeConflicts`): what reaches here either finds the surface
+        // already holding this mode or finds no agent turn to disturb. This is
+        // the whole of what "same mode is safe" rests on, so it holds only for
+        // as long as that gate does.
         if sendRunsAgentLoop {
             AgentHarness.shared.setActiveMode(sessionMode)
         }
@@ -6222,9 +6234,10 @@ struct ContentView: View {
             kind: .appleFoundationModel,
             runsAgentLoop: false,
             // The on-device model runs no tool loop, so it claims no mode;
-            // `agentModeConflict` filters on `runsAgentLoop` before it reads
-            // this. Left at the default rather than resolved from the
-            // conversation, which is not in scope this early in the send.
+            // `agentModeConflicts` filters on `runsAgentLoop` before it reads
+            // this. Passed as `.code` rather than resolved from the conversation,
+            // which is not in scope this early in the send -- and the parameter
+            // has no default precisely so that this is a stated choice.
             agentMode: .code
         )
         publishSessionActivity(.preparing, sessionId: sessionId)
@@ -6539,7 +6552,7 @@ struct ContentView: View {
         // This flag is copied straight onto the turn's record as
         // `runsAgentLoop`, which decides two things: whether the turn owns an
         // `AgentRunGuardState` (minted by `turns.begin`) and whether
-        // it claims the shared surface's mode for `agentModeConflict`. A call
+        // it claims the shared surface's mode for `agentModeConflicts`. A call
         // site that forgot it would record a PLAIN-CHAT cloud turn and then run
         // the agent loop with no guard state of its own — the mismatch that
         // gate exists to make impossible.
@@ -6580,7 +6593,7 @@ struct ContentView: View {
             runsAgentLoop: isAgentTurn,
             // Recorded so the send gate can tell whether a SECOND agent turn
             // would have to move the shared tool surface. See
-            // `TurnStore.agentModeConflict`.
+            // `TurnStore.agentModeConflicts`.
             agentMode: mode
         )
         // The provider is passed explicitly: this turn is about to send to it,
@@ -7668,12 +7681,15 @@ struct ContentView: View {
                         messageId: stepMessageId,
                         myGenerationId: myGenerationId,
                         turnId: cloudTurnId,
-                        guardState: self.turns.guardState(for: sessionId)
+                        guardState: self.turns.guardState(for: sessionId, generationId: myGenerationId)
                     )
                     // The step's counters go straight back to the record, so the
                     // next step starts where this one stopped instead of from
-                    // nothing.
-                    self.turns.setGuardState(outcome.guardState, for: sessionId)
+                    // nothing. Keyed by GENERATION: an interrupted send is
+                    // replaced before its cancelled step unwinds, and charging
+                    // the replacement for this turn's failures is exactly what
+                    // the store's ownership check refuses.
+                    self.turns.setGuardState(outcome.guardState, for: sessionId, generationId: myGenerationId)
                     if outcome.cancelled {
                         if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                            let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == stepMessageId }),
@@ -8361,7 +8377,7 @@ struct ContentView: View {
         //
         // Declared this early because the QUEUED-SEND branches below need it:
         // a park claims the shared surface from the moment it waits, and the
-        // claim is on the MODE (see `TurnStore.agentModeConflict`), so the mode
+        // claim is on the MODE (see `TurnStore.agentModeConflicts`), so the mode
         // has to be known before the wait rather than only at the launch.
         //
         // Step 0 resolves it from the conversation; a continuation reuses the
@@ -9263,10 +9279,13 @@ struct ContentView: View {
             let responseHasAnswer = !AgentHarness.shared.responseTextWithoutToolCalls(finalResp)
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             // The empty-argument streak is the step's, read from the turn's own
-            // counters rather than from a shared set that another live agent turn
-            // could have moved. Read once here and reused by the post-turn
-            // decision below, so the two cannot see different values.
-            let stepGuardState = await MainActor.run { self.turns.guardState(for: turnSessionId) }
+            // counters rather than from a shared set that another live agent
+            // turn could have moved. The post-turn decision below re-reads the
+            // record instead of reusing this value, because the tool phase
+            // between the two writes its own counters back.
+            let stepGuardState = await MainActor.run {
+                self.turns.guardState(for: turnSessionId, generationId: myGenerationId)
+            }
             let shouldForceSynthesis = runAgentTools && !willContinueAgent && !Task.isCancelled
                 && (
                     (gestureOnlyTurn && !responseHasAnswer)
@@ -9522,7 +9541,9 @@ struct ContentView: View {
                     // A detached task, so the store is reached through the main
                     // actor; a missing record yields a fresh state, which is the
                     // right answer for a step whose turn has already ended.
-                    var guardState = await MainActor.run { self.turns.guardState(for: turnSessionId) }
+                    var guardState = await MainActor.run {
+                        self.turns.guardState(for: turnSessionId, generationId: myGenerationId)
+                    }
 
                     // A Stop can land before a call starts, or while its
                     // approval is being consumed. Both end the turn the same
@@ -9796,7 +9817,11 @@ struct ContentView: View {
                     // relaunch paths below, all of which re-enter the loop and
                     // would otherwise start the next step from zero.
                     await MainActor.run {
-                        self.turns.setGuardState(stepEndState, for: turnSessionId)
+                        self.turns.setGuardState(
+                            stepEndState,
+                            for: turnSessionId,
+                            generationId: myGenerationId
+                        )
                     }
 
                     // Resolve the cap once for this post-turn decision, so the
@@ -9949,7 +9974,10 @@ struct ContentView: View {
                         // still on the main actor.
                         let (shouldForceSynthesis, escalateToSynthesis) = await MainActor.run {
                             let harness = AgentHarness.shared
-                            let state = self.turns.guardState(for: turnSessionId)
+                            let state = self.turns.guardState(
+                                for: turnSessionId,
+                                generationId: myGenerationId
+                            )
                             return (
                                 state.lastSearchGuardAction == .forceSynthesis,
                                 state.consecutiveEmptyToolCalls >= 2

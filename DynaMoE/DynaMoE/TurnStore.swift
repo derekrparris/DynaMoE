@@ -109,7 +109,7 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     ///
     /// On the record because it is a claim about the SHARED surface, and the
     /// surface belongs to the turn that is using it: two agent turns may run at
-    /// once only while they agree about this value (see `agentModeConflict`).
+    /// once only while they agree about this value (see `agentModeConflicts`).
     /// Re-deriving it from the conversation at gate time would answer with what
     /// the chat is pointed at NOW, which a mode flip mid-turn can change — and a
     /// turn whose mode moved under it would stop agreeing about a surface it is
@@ -134,7 +134,12 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
         guardState: AgentRunGuardState = AgentRunGuardState(),
-        agentMode: AgentMode = .code
+        // No default, for the reason `kind` and `runsAgentLoop` have none: a
+        // record that silently claims CODE mode is a record a plan turn's
+        // `agentModeConflicts` will let a second plan turn through beside. The
+        // two `begin`/`park` call sites are the only constructors and both know
+        // the turn's mode.
+        agentMode: AgentMode
     ) {
         self.generationId = generationId
         self.task = task
@@ -185,7 +190,7 @@ nonisolated struct TurnAdmission: Equatable, Sendable {
     ///
     /// No longer a mutual-exclusion claim (slice 4b). What it still decides is
     /// that the turn claims the shared surface's MODE — see
-    /// `TurnStore.agentModeConflict` for the one exclusion left.
+    /// `TurnStore.agentModeConflicts` for the one exclusion left.
     let runsAgentLoop: Bool
 
     /// Whether this send renders the start-of-turn subagent relay ITSELF, as a
@@ -511,7 +516,7 @@ struct TurnStore {
         isContinuation: Bool,
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
-        agentMode: AgentMode = .code
+        agentMode: AgentMode
     ) -> UInt64 {
         lastGenerationId &+= 1
         let id = lastGenerationId
@@ -584,7 +589,7 @@ struct TurnStore {
         sessionId: UUID,
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
-        agentMode: AgentMode = .code
+        agentMode: AgentMode
     ) -> UUID {
         let token = UUID()
         let existing = records[sessionId]
@@ -692,8 +697,15 @@ struct TurnStore {
     /// Returns a fresh state when the conversation has no record, which is what
     /// a read from a step that has already ended wants: the guards below it have
     /// nothing left to bound. Never creates a record.
-    func guardState(for sessionId: UUID) -> AgentRunGuardState {
-        records[sessionId]?.guardState ?? AgentRunGuardState()
+    ///
+    /// Keyed by GENERATION as well as session, like `ownsTurn`: a Stop followed
+    /// by a re-send mints a new record for the same conversation, so a step of
+    /// the cancelled turn that resumes afterwards would otherwise read the
+    /// REPLACEMENT's streaks into its own accumulator — and could then show the
+    /// operator a loop-guard escalation earned by a turn they had not started.
+    func guardState(for sessionId: UUID, generationId: UInt64) -> AgentRunGuardState {
+        guard records[sessionId]?.generationId == generationId else { return AgentRunGuardState() }
+        return records[sessionId]?.guardState ?? AgentRunGuardState()
     }
 
     /// Replaces this turn's guard counters with the ones its last step produced.
@@ -701,10 +713,16 @@ struct TurnStore {
     /// `AgentRunGuardState` is a value and the loops mutate their own copy, so
     /// the answer has to be handed back after each step or the next one starts
     /// from nothing and the streaks never accumulate past a single step.
-    /// Refuses when the record is gone, like `setTelemetry`: a step finishing
-    /// after a Stop must not resurrect counters for a turn that has ended.
-    mutating func setGuardState(_ guardState: AgentRunGuardState, for sessionId: UUID) {
-        guard records[sessionId] != nil else { return }
+    ///
+    /// Refuses when the record is gone, like `setTelemetry`, and when it belongs
+    /// to another GENERATION. The second term is not theoretical: an interrupted
+    /// send is replaced immediately, so the record this would write into still
+    /// exists and now stands for a DIFFERENT turn — one that needed to start from
+    /// nothing. Writing here charged the replacement for failures and repeated
+    /// calls it never made, which could end it at its first step. `ownsTurn` is
+    /// the same rule every other per-turn write follows.
+    mutating func setGuardState(_ guardState: AgentRunGuardState, for sessionId: UUID, generationId: UInt64) {
+        guard records[sessionId]?.generationId == generationId else { return }
         records[sessionId]?.guardState = guardState
     }
 

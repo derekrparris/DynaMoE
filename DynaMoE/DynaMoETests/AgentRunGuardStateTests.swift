@@ -28,24 +28,14 @@ import XCTest
 final class AgentRunGuardStateTests: XCTestCase {
 
     // MARK: - Two turns cannot move each other
-
-    /// The slice's reason to exist: a fresh state is fresh, so starting a second
-    /// agent turn cannot zero the streaks the first is accumulating.
-    func testBeginningATurnDoesNotResetAnotherTurnsStreaks() {
-        var turnA = AgentRunGuardState()
-        turnA.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
-        turnA.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
-        XCTAssertEqual(turnA.consecutiveFailedToolCalls, 2)
-
-        // Turn B starts. Under the old shared counters this reset turn A's
-        // streaks to zero and the loop A was one step from breaking survived.
-        let turnB = AgentRunGuardState()
-
-        XCTAssertEqual(turnA.consecutiveFailedToolCalls, 2, "A's streak survives B's start")
-        XCTAssertEqual(turnA.totalFailedToolCalls, 2)
-        XCTAssertEqual(turnB.consecutiveFailedToolCalls, 0, "and B starts from nothing")
-        XCTAssertEqual(turnB.totalFailedToolCalls, 0)
-    }
+    //
+    // "Starting a turn does not reset another turn's streaks" is proved by the
+    // STORE, in `TurnStoreGuardStateTests.testTwoLiveAgentTurnsHoldIndependentGuardState`
+    // — two `begin`s on one store, then independent writes and reads. It cannot be
+    // proved here: two `AgentRunGuardState` values cannot share storage, so a
+    // pure-value version of that test asserts only what the type system already
+    // guarantees and could never fail. What is worth pinning at this level is the
+    // other half of the old bug: that a fresh state is genuinely fresh.
 
     /// The counter case for the search budget: two turns searching at once each
     /// get the whole per-task budget, rather than sharing one.
@@ -286,15 +276,16 @@ final class TurnStoreGuardStateTests: XCTestCase {
     /// limit forever.
     func testAContinuationKeepsItsRunsGuardState() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true)
+        let gen0 = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true, agentMode: .code)
 
         var built = AgentRunGuardState()
         built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
-        store.setGuardState(built, for: chatA)
+        store.setGuardState(built, for: chatA, generationId: gen0)
 
-        _ = store.begin(sessionId: chatA, isContinuation: true, kind: openAI, runsAgentLoop: true)
-        XCTAssertEqual(store.guardState(for: chatA).consecutiveFailedToolCalls, 2, "step 1 inherits step 0's streak")
+        let gen1 = store.begin(sessionId: chatA, isContinuation: true, kind: openAI, runsAgentLoop: true, agentMode: .code)
+        XCTAssertEqual(store.guardState(for: chatA, generationId: gen1).consecutiveFailedToolCalls, 2,
+                       "step 1 inherits step 0's streak")
     }
 
     /// A continuation that WAITS for the engine keeps its streaks.
@@ -306,22 +297,28 @@ final class TurnStoreGuardStateTests: XCTestCase {
     /// forever" hole the counters exist to close.
     func testAContinuationThatParksKeepsItsStreak() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+        let gen0 = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
 
         var built = AgentRunGuardState()
         built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
-        store.setGuardState(built, for: chatA)
+        store.setGuardState(built, for: chatA, generationId: gen0)
 
         // The turn queues behind another conversation's engine turn...
         _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
-        XCTAssertEqual(store.guardState(for: chatA).consecutiveFailedToolCalls, 3,
+        // Read at the RECORD, not through `guardState(for:generationId:)`: a park
+        // deliberately vouches for no generation (see
+        // `testAParkCarriesTheKindOfTheTurnItStandsFor`), and the generation-keyed
+        // read answers a fresh state for a record it cannot attribute. What the
+        // park must not do is DROP the counters, which is what stranded them.
+        XCTAssertEqual(store.record(chatA)?.guardState.consecutiveFailedToolCalls, 3,
                        "a park is never a new run, so the streaks survive the wait")
+        XCTAssertNil(store.record(chatA)?.generationId, "still: a park vouches for no generation")
 
         // ...and relaunches as the next step of the same run.
-        _ = store.begin(sessionId: chatA, isContinuation: true, kind: .localWeights, runsAgentLoop: true)
-        XCTAssertEqual(store.guardState(for: chatA).consecutiveFailedToolCalls, 3,
+        let gen1 = store.begin(sessionId: chatA, isContinuation: true, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        XCTAssertEqual(store.guardState(for: chatA, generationId: gen1).consecutiveFailedToolCalls, 3,
                        "the relaunched continuation still carries them")
     }
 
@@ -330,43 +327,43 @@ final class TurnStoreGuardStateTests: XCTestCase {
     func testAParkWithNoExistingRecordStartsClean() {
         var store = TurnStore()
         _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
-        XCTAssertEqual(store.guardState(for: chatA), AgentRunGuardState())
+        XCTAssertEqual(store.record(chatA)?.guardState, AgentRunGuardState())
     }
 
     /// A FRESH turn starts from nothing: inheriting a finished turn's streaks
     /// would charge it for calls it never made, and could end it on step 0.
     func testAFreshTurnStartsFromNothing() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true)
+        let gen0 = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true, agentMode: .code)
         var built = AgentRunGuardState()
         built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
-        store.setGuardState(built, for: chatA)
+        store.setGuardState(built, for: chatA, generationId: gen0)
         store.end(chatA)
 
-        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true)
-        XCTAssertEqual(store.guardState(for: chatA).consecutiveFailedToolCalls, 0)
+        let gen1 = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true, agentMode: .code)
+        XCTAssertEqual(store.guardState(for: chatA, generationId: gen1).consecutiveFailedToolCalls, 0)
     }
 
     /// Two live agent turns hold their own counters, which is the slice.
     func testTwoLiveAgentTurnsHoldIndependentGuardState() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true)
-        _ = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic, runsAgentLoop: true)
+        let genA = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true, agentMode: .code)
+        let genB = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic, runsAgentLoop: true, agentMode: .code)
         XCTAssertTrue(store.hasAgentTurn, "both are agent turns")
 
         var a = AgentRunGuardState()
         a.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         a.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
         a.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
-        store.setGuardState(a, for: chatA)
+        store.setGuardState(a, for: chatA, generationId: genA)
 
         var b = AgentRunGuardState()
         b.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
-        store.setGuardState(b, for: chatB)
+        store.setGuardState(b, for: chatB, generationId: genB)
 
-        XCTAssertEqual(store.guardState(for: chatA).consecutiveFailedToolCalls, 3)
-        XCTAssertEqual(store.guardState(for: chatB).consecutiveFailedToolCalls, 1)
+        XCTAssertEqual(store.guardState(for: chatA, generationId: genA).consecutiveFailedToolCalls, 3)
+        XCTAssertEqual(store.guardState(for: chatB, generationId: genB).consecutiveFailedToolCalls, 1)
         XCTAssertEqual(store.agentSessionIds, [chatA, chatB])
     }
 
@@ -374,22 +371,67 @@ final class TurnStoreGuardStateTests: XCTestCase {
     /// a step finishing after a Stop must not resurrect a turn that ended.
     func testGuardStateIsNotWrittenForAnEndedTurn() {
         var store = TurnStore()
-        _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true)
+        let gen0 = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true, agentMode: .code)
         store.end(chatA)
 
         var late = AgentRunGuardState()
         late.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
-        store.setGuardState(late, for: chatA)
+        store.setGuardState(late, for: chatA, generationId: gen0)
 
-        XCTAssertEqual(store.guardState(for: chatA).consecutiveFailedToolCalls, 0)
+        XCTAssertEqual(store.guardState(for: chatA, generationId: gen0).consecutiveFailedToolCalls, 0)
         XCTAssertNil(store.record(chatA))
+    }
+
+    /// A SUPERSEDED turn must not write its counters into the turn that replaced
+    /// it, and must not read the replacement's either.
+    ///
+    /// This is the case `end` does not cover. `interruptAndSendMessage` mints a
+    /// replacement record for the SAME conversation before the cancelled turn's
+    /// tool phase unwinds, so `records[sessionId] != nil` is still true and a
+    /// presence check alone passes. The write then lands on a turn that had just
+    /// been minted a fresh state and needed to keep it: it would inherit failures
+    /// and repeat fingerprints it never made and could be escalated, or ended, at
+    /// its first step. Reading is the same hazard mirrored — the cancelled step
+    /// would accumulate the REPLACEMENT's streaks into its own and report a
+    /// loop-guard escalation for a turn the operator had already abandoned.
+    func testASupersededTurnCannotWriteOrReadItsReplacementsGuardState() {
+        var store = TurnStore()
+        let cancelled = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true, agentMode: .code)
+
+        var built = AgentRunGuardState()
+        built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
+        built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
+        built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
+        store.setGuardState(built, for: chatA, generationId: cancelled)
+
+        // The operator stops that turn and sends again: a REPLACEMENT record for
+        // the same conversation, minted fresh.
+        let replacement = store.begin(sessionId: chatA, isContinuation: false, kind: openAI, runsAgentLoop: true, agentMode: .code)
+        XCTAssertEqual(store.guardState(for: chatA, generationId: replacement), AgentRunGuardState(),
+                       "a fresh send starts from nothing")
+
+        // The cancelled step now unwinds and hands its counters back.
+        store.setGuardState(built, for: chatA, generationId: cancelled)
+        XCTAssertEqual(store.guardState(for: chatA, generationId: replacement), AgentRunGuardState(),
+                       "the dead turn's write was refused, leaving the replacement clean")
+
+        // And the cancelled step reading "its" counters must not see the
+        // replacement's, whatever they have become.
+        var replacementProgress = AgentRunGuardState()
+        replacementProgress.recordToolCallOutcome(toolName: "web_fetch", outcome: .failed)
+        store.setGuardState(replacementProgress, for: chatA, generationId: replacement)
+
+        XCTAssertEqual(store.guardState(for: chatA, generationId: cancelled), AgentRunGuardState(),
+                       "the dead turn reads a fresh state, not the live turn's")
+        XCTAssertEqual(store.guardState(for: chatA, generationId: replacement).consecutiveFailedToolCalls, 1,
+                       "the live replacement kept its own")
     }
 
     /// Reading a conversation the store does not name answers with a fresh state
     /// rather than creating one.
     func testReadingGuardStateForAnUnknownConversationIsInert() {
         let store = TurnStore()
-        XCTAssertEqual(store.guardState(for: chatA), AgentRunGuardState())
+        XCTAssertEqual(store.guardState(for: chatA, generationId: 1), AgentRunGuardState())
         XCTAssertNil(store.record(chatA), "the read created nothing")
     }
 

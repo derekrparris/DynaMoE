@@ -326,13 +326,17 @@ final class SubagentPR104ReviewFixesTests: XCTestCase {
     // MARK: - Must Fix #7: Refusals do not reset repeated-call guard
 
     func testRejectedAndWithheldCallsTripRepeatLimitWithoutClearingReads() throws {
+        // The counters are the VALUE a turn carries as of slice 4b, so the repeat
+        // arithmetic is driven on it directly. `harness` is kept for the LIMIT the
+        // last assertion reads, which is still a harness setting.
         let harness = AgentHarness.makeRunScoped()
-        _ = harness.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"])
-        _ = harness.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"])
+        var state = AgentRunGuardState()
+        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"])
+        _ = state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"])
         // A withheld shell_run must NOT drop the read fingerprints.
-        _ = harness.recordWithheldToolCall(toolName: "shell_run", arguments: ["command": "ls"])
+        _ = state.recordWithheldToolCall(toolName: "shell_run", arguments: ["command": "ls"])
         XCTAssertEqual(
-            harness.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"]),
+            state.recordToolCallFingerprint(toolName: "file_read", arguments: ["path": "a.swift"]),
             3
         )
 

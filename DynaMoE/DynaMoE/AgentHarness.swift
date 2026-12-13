@@ -4148,11 +4148,11 @@ public final class AgentHarness {
     // The COUNTERS are not here. They are `AgentRunGuardState`, a value one
     // agent turn carries, because two agent turns are live at once as of slice
     // 4b and a shared set of streaks cannot describe two runs — see that file.
-    // What stays here is the LIMITS, which are settings, and the two writer
-    // methods below, which are how a turn hands its own state back for the
-    // arithmetic. `beginAgentSearchGuard()` is the compatibility entry point: it
-    // resets the state of the turn that owns the surface, or — when no turn has
-    // one, as in a test or a headless caller — the harness's standing value.
+    // What stays here is the LIMITS, which are settings read at the moment of a
+    // decision, plus the fingerprint vocabulary below that the arithmetic needs
+    // to agree on. There is no shared counter and no reset entry point: a turn's
+    // counters are minted WITH the turn by `TurnStore.begin`, so there is nothing
+    // here for a second turn to reset out from under a live one.
 
     /// `nonisolated`, and that is load-bearing: this action is a field of
     /// `AgentRunGuardState`, a value a turn carries across actors, so its
@@ -4169,33 +4169,6 @@ public final class AgentHarness {
     public var searchRepeatLimit: Int = 2
     /// Consecutive failures before the guardrail appends guidance to the result.
     public var webFetchFailureLimit: Int = 2
-
-    /// The guard state a caller that binds NO turn reads and writes.
-    ///
-    /// Every in-app turn carries its own state through `executeTool`, so nothing
-    /// in the send path touches this. It exists for the callers that legitimately
-    /// have no turn: the pure-logic tests that drive a tool or a guard directly,
-    /// and a headless caller. Keeping it is what lets `recordToolCallOutcome`,
-    /// `applyWebFetchFailureGuard` and the rest keep their old signatures, so a
-    /// test written before slice 4b still exercises the same arithmetic — it is
-    /// just no longer shared with a live turn.
-    ///
-    /// `private(set)` with the mutators reached through the methods below, not
-    /// through direct property writes, so the only way to move it is to call the
-    /// same guard entry point a turn calls on its own copy.
-    public private(set) var unattributedGuardState = AgentRunGuardState()
-
-    /// Resets the unattributed guard state and re-exposes `web_search`.
-    ///
-    /// Compatibility entry point for callers with no turn to bind, e.g. a
-    /// pure-logic test driving the guard methods directly. No in-app send path
-    /// calls it: a turn gets a fresh state from `TurnStore.begin`, which is the
-    /// whole point of slice 4b — a turn's counters are minted WITH the turn, not
-    /// reset through a shared accessor that another live turn could also reach.
-    public func beginAgentSearchGuard() {
-        unattributedGuardState = AgentRunGuardState()
-        reloadWebSearchIfNeeded()
-    }
 
     /// Re-exposes `web_search` in the registry without touching any guard
     /// counter, for a turn that builds a tools section but runs no tool loop.
@@ -4386,35 +4359,18 @@ public final class AgentHarness {
         return false
     }
 
-    /// Consecutive tool calls (across agent steps) with empty required arguments.
-    ///
-    /// Read from the harness by a caller that binds NO turn; an in-app turn reads
-    /// its own `AgentRunGuardState`. See that file for why the counters moved.
-    public var consecutiveEmptyToolCalls: Int {
-        unattributedGuardState.consecutiveEmptyToolCalls
-    }
+    // The counters themselves are `AgentRunGuardState` — a value a turn carries,
+    // because two agent turns are live at once as of slice 4b and a shared set of
+    // streaks cannot describe two runs. See that file. What lives here is the
+    // LIMITS, which are settings read at the moment of a decision, so a test can
+    // drive a two-failure streak against the real limit without owning settings.
 
-    public func recordToolCallValidity(_ hadUsableArgs: Bool) {
-        unattributedGuardState.recordToolCallValidity(hadUsableArgs)
-    }
-
-    /// Consecutive tool calls (across agent steps) that all FAILED and all targeted
-    /// the same tool. A model that keeps re-issuing a call that cannot succeed
-    /// (e.g. the same unreadable path, or a malformed command it repeats) burns
-    /// its whole step budget on guaranteed errors; this streak lets the harness
-    /// escalate to a forced synthesis turn instead.
-    public var consecutiveFailedToolCalls: Int { unattributedGuardState.consecutiveFailedToolCalls }
     /// Consecutive same-tool failures before the run is ended with a synthesis turn.
     public var failedToolCallLimit: Int = 4
     /// ALL failed tool calls in the run, regardless of interspersed successes. A
     /// model can thrash with a success every few steps (write a script, then fail
     /// to run it), so the consecutive streak never trips; this bounds the total.
-    public var totalFailedToolCalls: Int { unattributedGuardState.totalFailedToolCalls }
     public var failedToolCallTotalLimit: Int = 6
-
-    public func recordToolCallOutcome(toolName: String, outcome: ToolCallOutcome) {
-        unattributedGuardState.recordToolCallOutcome(toolName: toolName, outcome: outcome)
-    }
 
     // MARK: - Redundant Tool Call Guard
     // A model that has stopped making progress re-issues the SAME call it already
@@ -4426,8 +4382,6 @@ public final class AgentHarness {
     // runs, because that invalidates the assumption the answer is unchanged — so a
     // legitimate re-run of a test after an edit is not penalized.
 
-    /// The highest still-valid repeat count (cleared when a mutation resets the run).
-    public var maxRepeatedToolCallCount: Int { unattributedGuardState.maxRepeatedToolCallCount }
     /// How many times one identical call may recur before the run escalates.
     public var repeatedToolCallLimit: Int = 3
 
@@ -4462,20 +4416,6 @@ public final class AgentHarness {
         }
         let argsPart = arguments.keys.sorted().map { "\($0)=\(normalized(arguments[$0]!))" }.joined(separator: "&")
         return "\(toolName)|\(argsPart)"
-    }
-
-    /// Records an executed call for a caller that binds no turn. Returns how many
-    /// times this exact call has now run since the last state-mutating tool.
-    @discardableResult
-    public func recordToolCallFingerprint(toolName: String, arguments: [String: Any]) -> Int {
-        unattributedGuardState.recordToolCallFingerprint(toolName: toolName, arguments: arguments)
-    }
-
-    /// Counts an identical call that DID NOT RUN (`.withheld` or `.rejected`),
-    /// without clearing any fingerprints. See `AgentRunGuardState`.
-    @discardableResult
-    public func recordWithheldToolCall(toolName: String, arguments: [String: Any]) -> Int {
-        unattributedGuardState.recordWithheldToolCall(toolName: toolName, arguments: arguments)
     }
 
     /// Tools seeded into the prompt on startup — the "fundamental" set.
@@ -7785,28 +7725,9 @@ public final class AgentHarness {
 
     // MARK: - Web Fetch Failure Guard
     //
-    // The counters live in `AgentRunGuardState`; these are the entry points for
-    // a caller that binds no turn, kept at their old signatures.
-
-    /// Records the URLs a search returned, so a later guardrail can hand the model
-    /// real sources instead of letting it invent hosts.
-    public func noteSearchResultURLs(_ urls: [String]) {
-        unattributedGuardState.noteSearchResultURLs(urls)
-    }
-
-    /// Feeds the consecutive-failure counter behind the fetch guardrail.
-    public func recordWebFetchOutcome(succeeded: Bool) {
-        unattributedGuardState.recordWebFetchOutcome(succeeded: succeeded)
-    }
-
-    /// Consecutive failed web reads, for the caller that binds no turn.
-    ///
-    /// A turn reads its own copy from the `AgentRunGuardState` it carries; this
-    /// is the same figure for a headless caller, a test, or a call site with no
-    /// turn yet.
-    public var consecutiveWebFetchFailures: Int {
-        unattributedGuardState.consecutiveWebFetchFailures
-    }
+    // The counters live in `AgentRunGuardState`; what is here is the shape
+    // knowledge — what counts as a web read, and what the guardrail appends to a
+    // result — which no value type should have to know.
 
     /// True when a shell command looks like an attempt to read a web page, so its
     /// failures count toward the same guardrail.
@@ -8011,13 +7932,6 @@ public final class AgentHarness {
             return str
         }
         return resultJSON
-    }
-
-    /// The same guardrail for a caller that binds no turn, over the harness's
-    /// unattributed state. No production path uses this; it exists so a caller
-    /// with no turn keeps the signature it had before the counters were per-turn.
-    func applyWebFetchFailureGuard(to resultJSON: String) -> String {
-        applyWebFetchFailureGuard(to: resultJSON, guardState: unattributedGuardState)
     }
 
     // MARK: - Web Search Loop Guard Logic
