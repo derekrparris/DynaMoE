@@ -297,6 +297,42 @@ final class TurnStoreGuardStateTests: XCTestCase {
         XCTAssertEqual(store.guardState(for: chatA).consecutiveFailedToolCalls, 2, "step 1 inherits step 0's streak")
     }
 
+    /// A continuation that WAITS for the engine keeps its streaks.
+    ///
+    /// The slot wait parks a record and then relaunches, and it is reachable by a
+    /// CONTINUATION as well as by a fresh send. `park` used to write a default
+    /// guard state, so a run that had built a streak and then queued behind
+    /// another turn relaunched at zero — the "loop one step under the limit
+    /// forever" hole the counters exist to close.
+    func testAContinuationThatParksKeepsItsStreak() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true)
+
+        var built = AgentRunGuardState()
+        built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
+        built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
+        built.recordToolCallOutcome(toolName: "shell_run", outcome: .failed)
+        store.setGuardState(built, for: chatA)
+
+        // The turn queues behind another conversation's engine turn...
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        XCTAssertEqual(store.guardState(for: chatA).consecutiveFailedToolCalls, 3,
+                       "a park is never a new run, so the streaks survive the wait")
+
+        // ...and relaunches as the next step of the same run.
+        _ = store.begin(sessionId: chatA, isContinuation: true, kind: .localWeights, runsAgentLoop: true)
+        XCTAssertEqual(store.guardState(for: chatA).consecutiveFailedToolCalls, 3,
+                       "the relaunched continuation still carries them")
+    }
+
+    /// A park for a conversation with no record starts from nothing rather than
+    /// failing, because the fresh send that follows mints its own state anyway.
+    func testAParkWithNoExistingRecordStartsClean() {
+        var store = TurnStore()
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        XCTAssertEqual(store.guardState(for: chatA), AgentRunGuardState())
+    }
+
     /// A FRESH turn starts from nothing: inheriting a finished turn's streaks
     /// would charge it for calls it never made, and could end it on step 0.
     func testAFreshTurnStartsFromNothing() {
@@ -352,7 +388,7 @@ final class TurnStoreGuardStateTests: XCTestCase {
     /// Reading a conversation the store does not name answers with a fresh state
     /// rather than creating one.
     func testReadingGuardStateForAnUnknownConversationIsInert() {
-        var store = TurnStore()
+        let store = TurnStore()
         XCTAssertEqual(store.guardState(for: chatA), AgentRunGuardState())
         XCTAssertNil(store.record(chatA), "the read created nothing")
     }
@@ -365,7 +401,7 @@ final class TurnStoreGuardStateTests: XCTestCase {
         var store = TurnStore()
         _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI,
                         runsAgentLoop: true, agentMode: .plan)
-        XCTAssertNil(store.agentModeConflict(with: .plan), "the surface already holds plan mode")
+        XCTAssertTrue(store.agentModeConflicts(with: .plan).isEmpty, "the surface already holds plan mode")
     }
 
     /// A different mode would have to MOVE that surface — plan mode arms read
@@ -374,7 +410,7 @@ final class TurnStoreGuardStateTests: XCTestCase {
         var store = TurnStore()
         _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI,
                         runsAgentLoop: true, agentMode: .plan)
-        XCTAssertEqual(store.agentModeConflict(with: .code), chatA, "it names the holder")
+        XCTAssertEqual(store.agentModeConflicts(with: .code), [chatA], "it names the holder")
     }
 
     /// A plain-chat turn claims no mode, so it never conflicts however the agent
@@ -385,7 +421,7 @@ final class TurnStoreGuardStateTests: XCTestCase {
                         runsAgentLoop: true, agentMode: .plan)
         _ = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic,
                         runsAgentLoop: false, agentMode: .code)
-        XCTAssertEqual(store.agentModeConflict(with: .code), chatA,
+        XCTAssertEqual(store.agentModeConflicts(with: .code), [chatA],
                        "only the AGENT turn holds the surface")
     }
 
@@ -394,7 +430,7 @@ final class TurnStoreGuardStateTests: XCTestCase {
     func testAParkedAgentSendClaimsItsMode() {
         var store = TurnStore()
         _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .plan)
-        XCTAssertEqual(store.agentModeConflict(with: .code), chatA)
-        XCTAssertNil(store.agentModeConflict(with: .plan))
+        XCTAssertEqual(store.agentModeConflicts(with: .code), [chatA])
+        XCTAssertTrue(store.agentModeConflicts(with: .plan).isEmpty)
     }
 }

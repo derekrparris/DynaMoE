@@ -129,9 +129,6 @@ final class AgentRunContext {
         // The run's OWN counters travel with the call and come back with it: a
         // `web_search` or `web_fetch` moves them, and dropping the answer would
         // lose the streak that exists to stop this run looping.
-        //
-        // Read and written under the lock as one operation, because two calls
-        // from one run can overlap and a lost update is a lost streak.
         let outcome = await harness.executeTool(
             // The run's OWN identity, not the coordinator's: `sessionId` is the
             // run id (see the property above), and no turn id is passed because
@@ -144,9 +141,19 @@ final class AgentRunContext {
             sessionId: sessionId,
             guardState: currentGuardState()
         )
-        guardLock.lock()
-        guardState = outcome.guardState
-        guardLock.unlock()
+        // Straight assignment, not a read-modify-write: the state came back from
+        // the call and REPLACES what is stored, so there is nothing to lose.
+        //
+        // An earlier version claimed the two were one atomic operation. They are
+        // not, and could not be — the lock cannot be held across the `await`
+        // above. What the lock actually buys is that the store and the load are
+        // each atomic, so a concurrent reader never sees a torn value; the
+        // surviving interleaving is last-writer-wins between two calls that were
+        // already in flight. That is benign here in a way it was not for the
+        // counters: the guards only ever tighten a loop, and a run's own tool
+        // calls are issued from its single step loop, so two in flight is not a
+        // shape this class produces.
+        storeGuardState(outcome.guardState)
         return (outcome.resultJSON, outcome.record, outcome.isCompleted)
     }
 
@@ -155,16 +162,20 @@ final class AgentRunContext {
     /// The run is its own turn in every respect that matters here — `sessionId`
     /// is the run id and it spawns no children — so these are the only counters
     /// that describe it. See `AgentRunGuardState`.
+    ///
+    /// Synchronous on purpose: `NSLock` may not be locked from an asynchronous
+    /// context, so every lock/unlock pair lives in a helper like this one and the
+    /// `await`s stay outside it.
     private func currentGuardState() -> AgentRunGuardState {
-        guardLock.lock()
-        defer { guardLock.unlock() }
-        return guardState
+        guardLock.withLock { guardState }
+    }
+
+    private func storeGuardState(_ updated: AgentRunGuardState) {
+        guardLock.withLock { guardState = updated }
     }
 
     private func mutateGuardState(_ body: (inout AgentRunGuardState) -> Void) {
-        guardLock.lock()
-        defer { guardLock.unlock() }
-        body(&guardState)
+        guardLock.withLock { body(&guardState) }
     }
 
     func noteToolOutcome(_ record: ToolCallRecord, call: AgentToolCall) {

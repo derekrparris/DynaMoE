@@ -383,10 +383,17 @@ struct TurnStore {
     /// turn anywhere": a second agent turn is admitted when it agrees about the
     /// mode, and refused with a notice naming the conversation when it does not.
     /// Returns nil when no live agent turn disagrees.
-    func agentModeConflict(with mode: AgentMode) -> UUID? {
-        records.first { _, record in
-            record.runsAgentLoop && record.agentMode != mode
-        }.map(\.key)
+    ///
+    /// EVERY conflicting conversation is returned, not just one. `records.first`
+    /// picked whichever the dictionary happened to yield, and the refusal names
+    /// the conversation it is given — so the notice could name a different chat
+    /// on each attempt. Sorted for a stable answer, which is also the order the
+    /// notice should list them in.
+    func agentModeConflicts(with mode: AgentMode) -> [UUID] {
+        records
+            .filter { $0.value.runsAgentLoop && $0.value.agentMode != mode }
+            .keys
+            .sorted { $0.uuidString < $1.uuidString }
     }
 
     /// True while any conversation is answering on the on-device model.
@@ -562,6 +569,15 @@ struct TurnStore {
     /// `begin`'s are: a park stands for a send that will claim resources the
     /// moment it launches, and a park that claimed nothing would let a swap walk
     /// over the wait it is supposed to cancel.
+    ///
+    /// The GUARD STATE is carried across, and that is not a nicety: a park is
+    /// never a new run. The slot wait in `startAutoregressiveGeneration` is
+    /// reachable by a CONTINUATION as well as by a fresh send, so a run that had
+    /// built a failure or repeat streak and then queued behind another turn
+    /// would relaunch at zero — the "loop one step under the limit forever" hole
+    /// the counters exist to close. Preserving it is right for a fresh send too:
+    /// a fresh send's record holds a fresh state already, so carrying it forward
+    /// is the same as starting over.
     @discardableResult
     mutating func park(
         sessionId: UUID,
@@ -570,11 +586,16 @@ struct TurnStore {
         agentMode: AgentMode = .code
     ) -> UUID {
         let token = UUID()
+        let existing = records[sessionId]
         records[sessionId] = TurnRecord(
             isQueued: true,
             parkToken: token,
             kind: kind,
             runsAgentLoop: runsAgentLoop,
+            // A park that dropped this was the continuation hole: `begin` reads
+            // the record it is replacing, so whatever stands here is what the
+            // relaunch resumes from.
+            guardState: existing?.guardState ?? AgentRunGuardState(),
             agentMode: agentMode
         )
         return token
@@ -686,17 +707,6 @@ struct TurnStore {
         records[sessionId]?.guardState = guardState
     }
 
-    /// Starts the turn's guard counters from nothing, for a turn that is about
-    /// to run its first step.
-    ///
-    /// Distinct from `setGuardState` even though a caller could pass a fresh
-    /// value to it: this is the rarer, more deliberate act ("this run begins
-    /// now") and a bare `setGuardState(AgentRunGuardState(), for:)` at a call
-    /// site reads like a mistake.
-    mutating func resetGuardState(for sessionId: UUID) {
-        guard records[sessionId] != nil else { return }
-        records[sessionId]?.guardState = AgentRunGuardState()
-    }
 
     /// Records the operator turn whose generation is now active, replacing any
     /// the conversation carried before.

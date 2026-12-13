@@ -4683,19 +4683,33 @@ struct ContentView: View {
         // are not, because a plan turn starting under a code turn would swap the
         // registry's vocabulary mid-generation. So the claim is on the mode, not
         // on "an agent turn exists", and it is refused with a notice naming the
-        // conversation that holds it.
+        // conversations that hold it.
+        //
+        // This is the whole of the mutual exclusion this slice leaves in place,
+        // and it is narrower than the shared surface really is: `loadedTools` is
+        // process-global too, so one turn's search guard tripping unloads
+        // `web_search` for a same-mode turn running beside it. That is accepted
+        // rather than fixed here — both turns are escalating the same way for the
+        // same reason (the model is looping), and making the loaded set per-turn
+        // is the larger change the plan defers.
         //
         // No continuation can reach this line: a continuation re-enters
         // `startAutoregressiveGeneration` directly with its own record standing,
         // never through this gate.
+        //
         // Read from the conversation rather than from `sessionMode` below,
         // which is resolved after the gates: the claim has to be judged against
         // the mode this send will actually assert.
         let sendMode = sessions[sessionIdx].agentMode ?? .code
-        if sendRunsAgentLoop, let conflicting = turns.agentModeConflict(with: sendMode) {
-            let busyIn = sessions.first(where: { $0.id == conflicting })?.title ?? "another conversation"
+        let conflicting = turns.agentModeConflicts(with: sendMode)
+        if sendRunsAgentLoop, !conflicting.isEmpty {
+            let names = conflicting
+                .compactMap { id in sessions.first(where: { $0.id == id })?.title }
+            let busyIn = names.isEmpty
+                ? (conflicting.count == 1 ? "another conversation" : "\(conflicting.count) other conversations")
+                : names.joined(separator: ", ")
             showStatus(
-                "⏳ \(busyIn) is running a \(sendMode == .plan ? "code" : "plan") agent turn. Two agent turns cannot use different modes at once — finish that one, or match its mode. Plain chat can run alongside it.",
+                "⏳ \(busyIn) \(conflicting.count == 1 ? "is" : "are") running a \(sendMode == .plan ? "code" : "plan") agent turn. Two agent turns cannot use different modes at once — finish \(conflicting.count == 1 ? "that one" : "those"), or match the mode. Plain chat can run alongside.",
                 sessionId: currentSessionId
             )
             return false
@@ -5016,15 +5030,16 @@ struct ContentView: View {
                     )
                 }
             } else if cloudAgentMode {
-                // The turn's counters start from nothing, and `web_search` comes
-                // back if a previous turn unloaded it. `beginGuard()` hands back
-                // a FRESH state rather than resetting a shared one, so a second
-                // agent turn in another conversation cannot zero this turn's
-                // streaks — or have its own zeroed. Seeded here, before the
-                // prompt is built, because `buildSystemPrompt` renders `<tools>`
-                // from the live registry.
-                let fresh = AgentHarness.shared.beginGuard()
-                turns.setGuardState(fresh, for: currentSessionId)
+                // `web_search` comes back if a previous turn unloaded it, before
+                // the prompt is built, because `buildCloudToolGuidance` reads the
+                // live registry.
+                //
+                // The turn's COUNTERS need no seeding here: `turns.begin` mints a
+                // fresh `AgentRunGuardState` for a non-continuation, which is
+                // every send that reaches this branch. An earlier version wrote
+                // `beginGuard()`'s value into the record at this point, before the
+                // record existed — a no-op that read as load-bearing.
+                AgentHarness.shared.reloadWebSearchIfNeeded()
                 cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(mode: sessionMode)
             }
             return unwindRelayIfRefused(startCloudGeneration(
@@ -5050,19 +5065,13 @@ struct ContentView: View {
         // advertising only the fundamental tools while the grammar accepted
         // `web_search`, so the model could call a tool the prompt denied having.
         //
-        // The second belongs to the AGENT turn only: it starts the turn's
-        // loop-guard counters from nothing. That used to be a reset of the
-        // process-global harness, which is why it had to be gated on
-        // `runsAgentLoop` — a plain local send admitted beside a cloud agent turn
-        // would have wiped that turn's streaks mid-run. The counters are per turn
-        // now, so what remains of the gate is the narrower and more obvious rule:
-        // a turn that runs no tool loop has no streaks to start, and asks for
-        // none.
+        // The second belonged to the AGENT turn only and is now not here at all:
+        // it was a reset of the process-global guard counters, which is why it
+        // had to be gated on `runsAgentLoop` — a plain local send admitted beside
+        // a cloud agent turn would have wiped that turn's streaks mid-run. The
+        // counters are per turn now and `turns.begin` mints them, so this line
+        // has nothing left to do.
         AgentHarness.shared.reloadWebSearchIfNeeded()
-        if sendRunsAgentLoop {
-            let fresh = AgentHarness.shared.beginGuard()
-            turns.setGuardState(fresh, for: currentSessionId)
-        }
 
         // Build prompt formatted with chat template
         var promptString = ""
@@ -6528,7 +6537,7 @@ struct ContentView: View {
         // No default, deliberately — the same rule `TurnRecord.init` follows.
         // This flag is copied straight onto the turn's record as
         // `runsAgentLoop`, which decides two things: whether the turn owns an
-        // `AgentRunGuardState` (and so is seeded by `beginGuard()`) and whether
+        // `AgentRunGuardState` (minted by `turns.begin`) and whether
         // it claims the shared surface's mode for `agentModeConflict`. A call
         // site that forgot it would record a PLAIN-CHAT cloud turn and then run
         // the agent loop with no guard state of its own — the mismatch that

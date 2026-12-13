@@ -2579,7 +2579,7 @@ public final class SpawnSubagentTool: AgentTool {
         // fall back to; its identity was passed in, and nil there means nil.
         //
         // The SESSION has no fallback of its own: `executeTool` binds the one
-        // effective session (including the `currentSessionId` fallback) for the
+        // effective session (including the inherited one above) for the
         // whole call, and `get_subagent_status`, `send_subagent_message`,
         // `list_subagents` and `apply_subagent_changes` compare against that
         // exact binding. Resolving a different value here spawned runs the
@@ -4115,33 +4115,28 @@ public final class AgentHarness {
     /// Token budget for a single tool result (converted to characters conservatively
     /// via `charBudget(forTokenBudget:)` before tools truncate their output).
     public var maxToolOutputLength: Int = 4000
-    /// Session that owns the in-flight agent run; stamped onto spawned subagents.
-    ///
-    /// The LAST-RESORT fallback for a tool dispatch that passes no session
-    /// explicitly (see `executeTool`), written only by the one AGENT turn the
-    /// send gate admits (`TurnStore.hasAgentTurn`). Several turns can run at
-    /// once, and a plain-chat turn binds no tool surface at all, so a second
-    /// writer could only reparent the agent turn's subagents to a conversation
-    /// that is not their parent.
-    public var currentSessionId: UUID? = nil
     /// The coordinator TURN that owns the in-flight generation (one operator
     /// send and its continuations; a fresh send replaces it, a continuation
     /// keeps it). Stamped onto spawned runs so a Stop scopes cancellation to
     /// the turn that spawned the run instead of every run the conversation
     /// ever spawned.
     ///
-    /// Same single-writer rule as `currentSessionId`: only the admitted agent
-    /// turn writes it, because it is a fallback for tool dispatch and two
-    /// concurrent turns would otherwise each read the other's id.
+    /// Its ONE writer is the local weights path, and that is what makes it safe:
+    /// the engine is single-flight, so at most one local turn is ever live and
+    /// nothing can overwrite the stamp while a tool from that turn is running.
     ///
-    /// Because of that rule it can also be STALE rather than wrong: a plain-chat
-    /// turn stamps nothing, so the value left behind is whichever agent turn ran
-    /// last. That is harmless today — an agent turn is the only kind that
-    /// executes a tool, `TurnStore.hasAgentTurn` admits one at a time, and all
-    /// five in-app dispatch sites pass `turnId`/`sessionId` explicitly
-    /// (`ContentView` local and cloud loops, `AgentRunContext`, and
-    /// `SubagentManager`). A NEW call site that omits `turnId` therefore
-    /// inherits the last agent turn's identity instead of its own; pass it.
+    /// The CLOUD agent loop used to write it too. That writer is gone (slice
+    /// 4b): two cloud agent turns can run at once, so the second to start would
+    /// overwrite the first's identity and a `spawn_subagent` from the first would
+    /// be parented to the second turn's conversation.
+    ///
+    /// It is also STALE rather than wrong, and deliberately so: a plain-chat
+    /// turn stamps nothing, so the value left behind is whichever local agent
+    /// turn ran last. Harmless because every in-app dispatch site passes
+    /// `turnId`/`sessionId` explicitly (`ContentView`'s two loops,
+    /// `AgentRunContext`, `SubagentManager`), so this is a fallback nothing in
+    /// the app reaches. A NEW call site that omits `turnId` would inherit the
+    /// last local agent turn's identity instead of its own; pass it.
     public var currentTurnId: UUID? = nil
 
     // MARK: - Web Search Loop Guard
@@ -4190,27 +4185,16 @@ public final class AgentHarness {
     /// same guard entry point a turn calls on its own copy.
     public private(set) var unattributedGuardState = AgentRunGuardState()
 
-    /// A FRESH guard state for a turn that is about to run a tool loop.
-    ///
-    /// "Fresh" is the whole contract: a turn must never inherit another turn's
-    /// streaks, which is exactly what the old shared counters did to the second
-    /// of two concurrent agent turns. Re-exposes `web_search` as a side effect,
-    /// because a turn that starts with the tool unloaded would spend its first
-    /// step rediscovering it.
-    public func beginGuard() -> AgentRunGuardState {
-        reloadWebSearchIfNeeded()
-        return AgentRunGuardState()
-    }
-
     /// Resets the unattributed guard state and re-exposes `web_search`.
     ///
-    /// Compatibility entry point for callers with no turn to bind; no in-app
-    /// send path calls it any more. A turn uses `beginGuard()`, which hands back
-    /// a fresh value rather than resetting a shared one — the difference that
-    /// stops a second agent turn from zeroing the streaks the first is
-    /// accumulating.
+    /// Compatibility entry point for callers with no turn to bind, e.g. a
+    /// pure-logic test driving the guard methods directly. No in-app send path
+    /// calls it: a turn gets a fresh state from `TurnStore.begin`, which is the
+    /// whole point of slice 4b — a turn's counters are minted WITH the turn, not
+    /// reset through a shared accessor that another live turn could also reach.
     public func beginAgentSearchGuard() {
-        unattributedGuardState = beginGuard()
+        unattributedGuardState = AgentRunGuardState()
+        reloadWebSearchIfNeeded()
     }
 
     /// Re-exposes `web_search` in the registry without touching any guard
@@ -4219,9 +4203,9 @@ public final class AgentHarness {
     /// The split exists because starting a turn does two independent jobs:
     /// re-exposing the search tool (needed by ANY turn whose prompt renders
     /// `<tools>`, because `buildSystemPrompt` reads the live registry) and
-    /// resetting the loop guards (needed only by the turn about to use them).
-    /// `beginGuard()` still does both for an agent turn; a plain-chat local send
-    /// calls this one alone, so it cannot touch the guards at all.
+    /// minting the turn's loop-guard counters (needed only by the turn that
+    /// runs a tool loop). Every weights turn calls this one; the counters come
+    /// from `TurnStore.begin`, so a plain-chat send touches no guards at all.
     ///
     /// Idempotent, and it does not force a grammar sync when nothing changed:
     /// `loadTool` already owns that.
@@ -7035,7 +7019,7 @@ public final class AgentHarness {
     ///
     /// `mode`, `turnId` and `sessionId` are the TURN's. Callers that know them
     /// pass them by value, because `activeMode` / `currentTurnId` /
-    /// `currentSessionId` are process-global and another turn can move them
+    /// `currentTurnId` is process-global and another turn can move it
     /// while this call is still awaiting; nil keeps the historical behaviour
     /// of reading the global.
     ///
@@ -7083,14 +7067,23 @@ public final class AgentHarness {
         // refused instead of landing the patch somewhere the operator never saw.
         return await AgentHarness.$executingTurnMode.withValue(effectiveMode) {
             await AgentHarness.$executingTurnId.withValue(turnId ?? AgentHarness.executingTurnId) {
-                // ONE effective session for the whole call, fallbacks included.
-                // `spawn_subagent` used to fall back to `currentSessionId` on
-                // its own while the sibling lookup tools compared strictly
-                // against this binding, so an unscoped caller could spawn runs
-                // its own status/apply tools could not see. Binding the
-                // fallback here makes every tool agree by construction.
+                // ONE effective session for the whole call, inherited from the
+                // enclosing tool if this one names none.
+                //
+                // `spawn_subagent` used to fall back to a process-global on its
+                // own while the sibling lookup tools compared strictly against
+                // this binding, so an unscoped caller could spawn runs its own
+                // status/apply tools could not see. Binding the fallback here
+                // makes every tool agree by construction.
+                //
+                // That global (`currentSessionId`) is GONE as of slice 4b: it had
+                // no writer left once every in-app dispatch site started passing
+                // `sessionId:` explicitly, and two concurrent agent turns could
+                // only have overwritten each other's stamp. A dispatch that names
+                // no session now inherits the enclosing tool's or has none, which
+                // is the honest answer — every production caller passes one.
                 await AgentHarness.$executingSessionId.withValue(
-                    sessionId ?? AgentHarness.executingSessionId ?? AgentHarness.shared.currentSessionId
+                    sessionId ?? AgentHarness.executingSessionId
                 ) {
                     await AgentHarness.$executingInRunScope.withValue(isRunScoped) {
                         await AgentHarness.$executingUnreviewedToolCall.withValue(unreviewed) {
@@ -7997,9 +7990,9 @@ public final class AgentHarness {
     /// wttri.info → "wt.tr.info"), burning steps on hosts it cannot resolve when the
     /// search results it already has list real forecast pages.
     ///
-    /// `guardState` is the TURN's, inout because this runs inside the turn's own
-    /// tool execution and there is no other writer. Defaulted to the harness's
-    /// unattributed state so a caller that binds no turn keeps the old signature.
+    /// `guardState` is the TURN's, taken by VALUE: this function only READS it
+    /// (the failure count it reports and the URL log it offers), so it has no
+    /// reason to own a mutable borrow of state the caller is accumulating.
     func applyWebFetchFailureGuard(to resultJSON: String, guardState: AgentRunGuardState) -> String {
         guard guardState.consecutiveWebFetchFailures >= webFetchFailureLimit else { return resultJSON }
         let urls = Array(guardState.recentSearchResultURLs.suffix(6))
@@ -8020,6 +8013,9 @@ public final class AgentHarness {
         return resultJSON
     }
 
+    /// The same guardrail for a caller that binds no turn, over the harness's
+    /// unattributed state. No production path uses this; it exists so a caller
+    /// with no turn keeps the signature it had before the counters were per-turn.
     func applyWebFetchFailureGuard(to resultJSON: String) -> String {
         applyWebFetchFailureGuard(to: resultJSON, guardState: unattributedGuardState)
     }
