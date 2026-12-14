@@ -55,6 +55,12 @@ final class TranscriptDiagnostics {
     /// The last turn whose numbers were emitted. Cleared when a turn begins so a
     /// later turn whose key collides with it is still reported; the key is built
     /// from the message count, which repeats across conversations of one length.
+    ///
+    /// Also cleared by `beginSession()`, and that is not tidiness. The key for a
+    /// restored conversation is `<session>-restored`, so it is STABLE across every
+    /// visit to that conversation: the second time the reader switched back, the
+    /// report was suppressed as a repeat and the one visit that mattered — the
+    /// one that came back blank — emitted nothing at all.
     private(set) var lastReportedTurnKey: String?
     /// The last turn the row-height warning fired for.
     ///
@@ -106,6 +112,12 @@ final class TranscriptDiagnostics {
     /// per-row measurements need clearing.
     func beginSession() {
         rowHeights.removeAll(keepingCapacity: true)
+        // A restored conversation's key is stable, so without this every visit
+        // after the first reported nothing — including a visit that came back
+        // blank. The warning latch is cleared for the same reason: it is keyed on
+        // the turn, and the turn here is the visit.
+        lastReportedTurnKey = nil
+        warnedTurnKey = nil
     }
 
     /// Emits the turn's numbers once, when the turn settles.
