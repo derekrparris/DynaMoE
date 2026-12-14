@@ -1190,17 +1190,48 @@ struct ContentView: View {
         // `engineSessionIds`: the switch must cancel that relaunch, which would
         // otherwise launch against the outgoing engine or be refused mid-load.
         //
-        // `stopEngineTurn()` rather than `stopAutoregressiveGeneration()`: the
+        // A CLOUD switch must not stop an engine turn at all, and that is the
+        // bug slice 5a left behind: the guard above was narrowed to the ENGINE,
+        // but it still fires for every switch, including one that will install a
+        // `cloud://` sentinel and never sample on the engine.
+        //
+        // Observed live: a local prefill streaming in chat A, the operator opens
+        // chat B, picks a cloud model, and the prefill dies with "Generation
+        // stopped by user." because this line found the engine held by chat A.
+        // The operator asked to point chat B at a provider, not to abandon chat
+        // A's turn — and the swap that follows releases nothing chat A uses.
+        //
+        // A `cloud://` switch also SKIPS the teardown wait below, for the same
+        // reason: `coordinateCloudModelActivation` is the only caller that
+        // awaits `awaitGenerationTeardown`, and that helper stops the engine turn
+        // as its first act. Leaving the wait in place would reintroduce the same
+        // stop one `await` later.
+        //
+        // `stopEngineTurn()` rather than `stopAutoregressiveGeneration()` for the
+        // switches that DO need it (a weights load, the on-device model): the
         // latter stops the VISIBLE conversation's turn, and after a model-picker
         // click the visible chat can be a cloud one while the engine is held by
         // a background chat.
-        stopEngineTurn()
+        if !model.isCloudModel {
+            stopEngineTurn()
+        }
         // `stopEngineTurn` can end a PARKED send, and ending a record reconciles
         // the engine to the selection (`endTurn`), which is a switch of its own.
         // That nested request is NEWER than this one, so this one must not
         // install over it: the same rule the waiting path below applies after
         // every suspension, asked here because the stop can complete one.
         guard requestId == modelSwitchRequestId else { return nil }
+        // A cloud activation installs a sentinel and releases nothing, so it has
+        // no reason to wait for a cancelled engine turn to unwind — and waiting
+        // would be actively wrong here, because the release it performs
+        // (`configure(... activeLoadedModelPath: nil)`) is harmless to a turn
+        // that keeps running while a LOAD would not be. Going straight to
+        // `completeModelSwitch` is also what lets `coordinateCloudModelActivation`
+        // avoid `awaitGenerationTeardown`, the helper that would otherwise stop
+        // the very turn this change exists to protect.
+        if model.isCloudModel {
+            return completeModelSwitch(to: model, sessionId: targetSessionId)
+        }
         guard let teardown = generationTeardownTask else {
             return completeModelSwitch(to: model, sessionId: targetSessionId)
         }
@@ -1736,26 +1767,38 @@ struct ContentView: View {
             showStatus(message, kind: .warning)
             return
         }
-        // Same claim as the system-model activation and the weights load: the
-        // release below is a swap of shared engine state, and "the slot is
-        // free" read a moment earlier is not the same as holding it.
-        guard let swapClaim = CompletionEngine.shared.reserveTurnSlot() else {
-            let message = "⚠️ Engine busy: a turn or subagent run is using it. Select \(model.displayName) again once it finishes."
-            metalStatus = message
-            showStatus(message, kind: .warning)
-            return
+        // Releasing the resident engine is a swap of shared state, and "the slot
+        // is free" read a moment earlier is not the same as holding it — so the
+        // claim is still required. But it is now OPTIONAL in effect: a live turn
+        // holding the slot must not make a cloud selection impossible, because
+        // pointing a conversation at a provider is not a request to abandon
+        // another chat's turn.
+        //
+        // So the release below runs only when the claim succeeds. When it does
+        // not, the resident weights are left alone — which costs nothing this
+        // activation needs: a cloud turn sends bytes to a provider and reads no
+        // mapping, no KV buffer and no shard. The weights stay resident until the
+        // turn that owns them finishes, at which point whichever conversation
+        // asks for them next finds them already there.
+        //
+        // Before this, the claim's failure was reported as "Engine busy: a turn
+        // or subagent run is using it" and the selection silently did not take —
+        // the operator was told to try again after a prefill they could see no
+        // reason to wait for.
+        let swapClaim = CompletionEngine.shared.reserveTurnSlot()
+        defer { swapClaim?.release() }
+        if swapClaim != nil {
+            PrefixCacheManager.shared.invalidate()
+            ExpertIOThreadPool.shared.closeAllLayerFDs()
+            WorkingSetManager.shared.releaseShardMappings()
+            CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
+            BackbonePinPool.shared.release()
+            engine = nil
+            tokenizer = nil
+            summary = nil
+            modelConfig = nil
+            shardBuffers = [:]
         }
-        defer { swapClaim.release() }
-        PrefixCacheManager.shared.invalidate()
-        ExpertIOThreadPool.shared.closeAllLayerFDs()
-        WorkingSetManager.shared.releaseShardMappings()
-        CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
-        BackbonePinPool.shared.release()
-        engine = nil
-        tokenizer = nil
-        summary = nil
-        modelConfig = nil
-        shardBuffers = [:]
         isLoadingModel = false
         installedModelPath = model.snapshotPath
         activeLoadedModelPath = model.snapshotPath
@@ -1956,7 +1999,18 @@ struct ContentView: View {
         let activationTask = Task { @MainActor in
             await previousLoad?.value
             guard self.modelLoadToken == token else { return }
-            await self.awaitGenerationTeardown()
+            // NO `awaitGenerationTeardown()` here, deliberately.
+            //
+            // That helper's first act is `stopEngineTurn()`, and a cloud
+            // activation has no business stopping an engine turn: it installs a
+            // sentinel and samples remotely. Awaiting it was the second half of
+            // the bug where picking a cloud model in one chat killed a local
+            // prefill in another (the first half was `switchModel`'s own stop).
+            //
+            // What the teardown was FOR — not unmapping buffers a live task is
+            // computing on — is handled inside `activateCloudModel` now: it
+            // releases the resident engine only when it can claim the slot, and
+            // a live turn holds the slot precisely so nothing can.
             guard self.modelLoadToken == token else { return }
             self.activateCloudModel(model, sessionId: targetSessionId)
         }

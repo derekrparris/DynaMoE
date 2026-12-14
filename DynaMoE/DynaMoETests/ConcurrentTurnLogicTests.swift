@@ -1061,3 +1061,100 @@ final class TurnToolSetTests: XCTestCase {
         }
     }
 }
+
+// MARK: - A cloud switch must not stop an engine turn
+
+/// The bug this pins was found live, not by a test: with a local prefill
+/// streaming in chat A, picking a cloud model in chat B killed A's turn and the
+/// transcript said "Generation stopped by user."
+///
+/// Two independent causes, and the case asserts the RULE both follow from:
+/// **a switch's need to interrupt the engine is a property of the model being
+/// switched TO, not of the fact that a switch happened.** `switchModel` used to
+/// call `stopEngineTurn()` unconditionally and then wait out the teardown, and
+/// `coordinateCloudModelActivation` called `awaitGenerationTeardown()` — whose
+/// first act is the same stop.
+///
+/// `DiscoveredModel.isCloudModel` is the value that decision now reads, so these
+/// cases pin it across every entry shape a switch can be handed.
+@MainActor
+final class CloudSwitchLeavesTheEngineTests: XCTestCase {
+
+    private func model(id: String, path: String) -> DiscoveredModel {
+        DiscoveredModel(
+            id: id,
+            displayName: id,
+            author: "test",
+            repoId: id,
+            snapshotPath: path,
+            weightsEntryPath: path,
+            sizeBytes: 0,
+            formattedSize: "0 B",
+            architectureName: "dense",
+            isMoE: false
+        )
+    }
+
+    /// The regression. A registry cloud entry must be recognised as remote, so
+    /// `switchModel` skips the stop and the teardown wait.
+    func testARegistryCloudEntryIsRecognisedAsRemote() {
+        let cloud = CloudModelRegistry.makeDiscoveredModel(
+            provider: CloudProviderRegistry.synthetic,
+            providerModelId: "hf:deepseek-ai/DeepSeek-V4.1-Flash"
+        )
+        XCTAssertTrue(
+            cloud.isCloudModel,
+            "a cloud entry must not take the engine-interrupting path"
+        )
+    }
+
+    /// An ad-hoc entry rebuilt from a `cloud://` sentinel — the shape
+    /// `loadAndBridgeToMetal` and the session-restore path construct — is remote
+    /// for the same reason, even when the registry no longer holds the model.
+    func testAnAdHocSentinelEntryIsAlsoRemote() {
+        let adHoc = CloudModelRegistry.adHocDiscoveredModel(
+            provider: CloudProviderRegistry.synthetic,
+            providerModelId: "hf:org/retired-model"
+        )
+        XCTAssertTrue(adHoc.isCloudModel)
+    }
+
+    /// Local weights and the on-device model must KEEP interrupting the engine:
+    /// a weights load really does unmap the mappings a running turn is computing
+    /// on, so skipping the stop there would turn a stop into a memory fault.
+    func testLocalAndOnDeviceModelsStillNeedTheEngine() {
+        let local = model(id: "qwen/qwen3.8", path: "/models/qwen3.8")
+        XCTAssertFalse(local.isCloudModel, "a local snapshot must take the stop path")
+
+        let afm = AppleFoundationModelService.makeDiscoveredModel()
+        XCTAssertFalse(afm.isCloudModel, "the on-device model releases the weights, so it stops too")
+    }
+
+    /// The two answers agree for every entry a switch can actually receive, which
+    /// is the join the live bug crossed: `switchModel` and
+    /// `coordinateCloudModelActivation` must make the same call about the same
+    /// model, or one of them stops a turn the other meant to leave alone.
+    func testTheSwitchAndTheActivationAgreeAboutEveryEntry() {
+        let entries: [DiscoveredModel] = [
+            CloudModelRegistry.makeDiscoveredModel(
+                provider: CloudProviderRegistry.synthetic,
+                providerModelId: "hf:deepseek-ai/DeepSeek-V4.1-Flash"
+            ),
+            CloudModelRegistry.adHocDiscoveredModel(
+                provider: CloudProviderRegistry.synthetic,
+                providerModelId: "hf:org/retired"
+            ),
+            model(id: "qwen/qwen3.8", path: "/models/qwen3.8"),
+            AppleFoundationModelService.makeDiscoveredModel()
+        ]
+        for entry in entries {
+            let skipsEngine = entry.isCloudModel
+            let resolvesToProvider = entry.cloudResolution != nil
+            XCTAssertEqual(
+                skipsEngine,
+                resolvesToProvider,
+                "\(entry.id): `switchModel` skips the engine exactly when the activation is a provider one"
+            )
+        }
+    }
+}
