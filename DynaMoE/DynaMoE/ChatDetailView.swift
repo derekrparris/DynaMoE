@@ -1319,6 +1319,12 @@ struct ChatDetailView: View {
                         contentHeight: new.contentHeight,
                         viewportHeight: new.containerHeight
                     )
+                    // Recorded beside the heights because a blank transcript is
+                    // indistinguishable from a scrolled-away one without it: an
+                    // offset outside [0, contentHeight - viewportHeight] is
+                    // content painted off the viewport, not content that never
+                    // laid out.
+                    transcriptDiagnostics.record(contentOffset: new.offset)
 
                     let outcome = TranscriptFollowPolicy.decide(
                         from: old,

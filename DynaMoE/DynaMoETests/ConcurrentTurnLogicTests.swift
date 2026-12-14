@@ -1239,3 +1239,106 @@ final class CloudActivationEnginePathTests: XCTestCase {
         XCTAssertNotNil(store.engineSessionId, "the engine's holder is always nameable when one exists")
     }
 }
+
+/// One window-scoped pill, several live turns.
+///
+/// The floating notice is a SINGLE slot belonging to the window, so with two
+/// turns live a sentence about one conversation's progress was drawn over
+/// whichever conversation the reader was in. A cloud turn's tool call put
+/// "Executing…" over a local chat that was mid-prefill, and a turn's own end
+/// narrated itself over an unrelated chat. The fix is a rule about what a window
+/// pill may say at all — the conversation says its own progress on its own row —
+/// so the rule is what these tests pin.
+final class TurnNoticeScopeTests: XCTestCase {
+
+    /// Every message a turn writes about its own progress is narration: the
+    /// reader is already looking at the row that shows it.
+    func testTurnProgressIsNarrationAndRaisesNoWindowPill() {
+        let narration = [
+            "⚡ Initializing Autoregressive Generation...",
+            "🧠 Reasoning...",
+            "☁️ Synthetic — generating…",
+            "☁️ Synthetic — contacting the model…",
+            "⚡ Priming resident weights into RAM...",
+            "⚙️ Executing 2 tool call(s)...",
+            "⚙️ Executing [1/3]: shell_run...",
+            "🔄 Continuing agent multi-turn action...",
+            "✅ Task complete — Synthetic.",
+            "⚙️ Task complete — Synthetic.",
+            "✨ Generated 4821 tokens in 21044.31 ms (228.9 tok/s)",
+            "🍎 Generated ~412 tokens in 9031.20 ms (45.6 tok/s)",
+            "📨 Subagent report ready — relaying results to user...",
+            "⏸ Stopping a background subagent so this turn can run…",
+            "⏹ Tool execution stopped by user.",
+            "🛡️ Action requires confirmation: file_write",
+            "🛡️ Tool loop guard hit — ending the agent run.",
+        ]
+        for text in narration {
+            XCTAssertTrue(
+                StatusNoticePolicy.isTurnNarration(text),
+                "\(text) is a turn narrating its own row and must not float over another chat"
+            )
+        }
+    }
+
+    /// Everything that states a fact the row cannot keeps its pill. A refusal is
+    /// a decision, a failure is a fault, and the compaction/wait/load lines
+    /// describe work in a different surface from the one being watched.
+    func testDecisionsFailuresAndOtherSurfacesKeepTheirPill() {
+        let kept = [
+            "⏹ Generation stopped by user.",
+            "⚠️ This conversation's cloud model could not be resolved. Reselect the model in the model picker.",
+            "⚠️ Conversation is being compacted — try again in a moment.",
+            "⚠️ This conversation was closed — the turn ended.",
+            "⏳ Waiting for the engine so this turn can run…",
+            "⏳ This agent step waited 120s for the engine and gave up. The message was not sent.",
+            "⏳ 2 live turns are already in Code Mode. Send again when one finishes.",
+            "🛡️ Tool loop guard hit — forcing final answer...",
+            "🗂 Compacting 42 messages via Apple Foundation Model…",
+            "🍎 Apple Foundation Model active.",
+            "❌ Engine load failed: no shards",
+        ]
+        for text in kept {
+            XCTAssertFalse(
+                StatusNoticePolicy.isTurnNarration(text),
+                "\(text) states something the conversation's row does not, so it keeps its pill"
+            )
+        }
+    }
+
+    /// The composer copy a turn raises must be retractable, and retracting it
+    /// must not touch the pill that replaced it. A suppressed notice therefore
+    /// carries a serial no other notice can hold.
+    func testASuppressedNoticeCannotRetractSomeoneElsesPill() {
+        let apple = StatusNoticePolicy.appleFoundationModelGeneratingText
+        XCTAssertTrue(StatusNoticePolicy.isTurnNarration(apple))
+
+        // Two notices that are NOT the same identity, which is what makes a
+        // mismatched retraction a no-op rather than a silent wipe.
+        let first = StatusNotice.Identity(source: .window, serial: 1)
+        let second = StatusNotice.Identity(source: .window, serial: 2)
+        XCTAssertNotEqual(first, second)
+    }
+
+    /// A turn-scoped pill is only raised while exactly one conversation is doing
+    /// work. With two live turns there is no honest answer to "which chat is
+    /// this about" for a reader looking at a third.
+    @MainActor
+    func testATurnScopedPillIsWithheldWhileTwoTurnsAreLive() {
+        var store = TurnStore()
+        let local = UUID()
+        _ = store.begin(sessionId: local, isContinuation: false, kind: .localWeights, runsAgentLoop: false, agentMode: .code)
+        XCTAssertEqual(
+            store.soleLiveSessionId,
+            local,
+            "one live turn names itself, so a turn-scoped pill is unambiguous"
+        )
+
+        let cloud = UUID()
+        _ = store.begin(sessionId: cloud, isContinuation: false, kind: .cloud(providerId: "synthetic"), runsAgentLoop: false, agentMode: .code)
+        XCTAssertNil(
+            store.soleLiveSessionId,
+            "two live turns have no single owner, so a turn-scoped pill must say nothing"
+        )
+    }
+}

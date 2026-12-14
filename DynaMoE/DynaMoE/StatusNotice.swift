@@ -121,6 +121,63 @@ nonisolated enum StatusNoticePolicy {
         return self.kind(for: text) != kind
     }
 
+    /// Text that narrates a turn's own progress and nothing else, so it is the
+    /// turn's own transcript row that says it and no window-level pill is raised
+    /// for it.
+    ///
+    /// These notices were written when a turn's progress had nowhere to live: a
+    /// tool call wrote nothing visible until it finished, so the floating pill was
+    /// the only evidence the agent was working. That is no longer true. A step's
+    /// row carries the composing pill, the streaming reasoning trace, the working
+    /// indicator while a call streams or executes, the tool-call timeline, and the
+    /// live pace footer; the turn's end is the row's own final figures. Meanwhile
+    /// the pill is a SINGLE window-scoped surface, so with two turns live it said
+    /// one chat's business over whichever chat was on screen — the pill was
+    /// showing what the conversation in front of the reader was not doing.
+    ///
+    /// Kept: everything that states a fact the row cannot. Refusals, failures and
+    /// guards name a decision or a fault and often land where no row exists; the
+    /// waiting, load, compaction, approval and subagent-notice lines describe work
+    /// in a DIFFERENT surface from the one the reader is watching. The test for
+    /// this table is "would the conversation on screen already show it?" — if yes,
+    /// the pill is a duplicate at best and a lie at worst.
+    ///
+    /// Matched by a phrase that is stable across the counts interpolated into
+    /// these messages, because the numbers change in every sentence.
+    private static let turnNarrationPhrases: [String] = [
+        // Launch and stream start. `🧠 Reasoning...` and the cloud/AFM opens all
+        // name a phase the row is already showing, and the long-lived AFM and
+        // cloud opens are explicitly RETRACTED by their turn when the first
+        // content lands (`clearStatus(ifIdentity:)`).
+        "Initializing Autoregressive Generation",
+        "Reasoning...",
+        "— generating…",
+        "— contacting the model…",
+        // Prefill and priming: the row's own `prefillStatus` is the copy the
+        // reader is looking at, and it is the one that ends when the text does.
+        "Priming resident weights into RAM",
+        // Tool execution. Every one of these describes a call whose card is in
+        // the transcript already.
+        "Executing ",
+        "Continuing agent multi-turn action",
+        "Tool execution stopped by user",
+        "Action requires confirmation",
+        "Stopping a background subagent so this turn can run",
+        "Subagent report ready — relaying results to user",
+        "Tool loop guard hit — ending the agent run",
+        "Task complete — ",
+        "Subagent report ready",
+        // Turn outcome: the row's footer is the durable, measured copy, and it
+        // belongs to the conversation rather than to the window.
+        "Generated ",
+    ]
+
+    /// True when `text` only narrates a turn's progress, which its own transcript
+    /// row already shows. See `turnNarrationPhrases`.
+    static func isTurnNarration(_ text: String) -> Bool {
+        turnNarrationPhrases.contains { text.contains($0) }
+    }
+
     /// The notices one floating layer shows, furthest from the composer first.
     /// The window and the composer can hold the same sentence at once (a model
     /// switch retracts a refusal and then reports the staged images it stranded),

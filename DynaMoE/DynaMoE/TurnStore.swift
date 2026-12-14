@@ -809,7 +809,23 @@ struct TurnStore {
         telemetry[sessionId] = counters
     }
 
-    /// The loaded set a NEW agent turn starts from: a copy of the process
+    /// The one conversation a notice raised BY A TURN may belong to.
+    ///
+    /// A window notice is a single slot, so a sentence about one conversation's
+    /// work is only honest while one conversation is doing work. With several
+    /// live turns there is no correct answer to "which chat is this about" for a
+    /// reader who is looking at a third — the honest answer is to say nothing in a
+    /// place that floats over every chat, which is why these writers either pass
+    /// the conversation explicitly or say nothing at all (`nil`).
+    ///
+    /// The composer copy lives on the step's own row instead, so nothing is lost:
+    /// a step shows its composing pill, its streaming trace, its working
+    /// indicator, its tool cards and its final figures whatever this returns.
+    var soleLiveSessionId: UUID? {
+        records.count == 1 ? records.keys.first : nil
+    }
+
+    /// The loaded set a NEW agent turn starts from: a copy of the process    /// The loaded set a NEW agent turn starts from: a copy of the process
     /// default, so the turn can mutate it without touching a neighbour.
     ///
     /// Nil for a turn that runs no agent loop, and that is not an optimization:

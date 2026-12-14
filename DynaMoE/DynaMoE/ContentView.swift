@@ -2304,6 +2304,20 @@ struct ContentView: View {
             !StatusNoticePolicy.statesContradictorySeverity(text: text, kind: resolved),
             "\(text) leads with a glyph of another severity: drop the explicit kind, or the glyph"
         )
+        // Progress narration is the conversation's business, and the conversation
+        // says it on the row it belongs to. See
+        // `StatusNoticePolicy.isTurnNarration`: the floating pill is ONE window-
+        // scoped slot, so with two turns live it narrated one chat's work over
+        // whichever chat the reader was in — and the row it was duplicating was
+        // not even on screen at the time.
+        guard !StatusNoticePolicy.isTurnNarration(text) else {
+            // A fresh serial that belongs to no notice: the callers that hold an
+            // identity in order to retract their own pill (`clearStatus(ifIdentity:)`)
+            // must not be handed one that matches somebody else's. Nothing renders
+            // for this id, so a retraction of it is correctly a no-op.
+            statusSerial &+= 1
+            return StatusNotice.Identity(source: .window, serial: statusSerial)
+        }
         statusDismissTask?.cancel()
         statusDismissTask = nil
         // A repeat of what is already on screen keeps its identity, so it does
@@ -9778,7 +9792,7 @@ struct ContentView: View {
                         )
                         self.sessions[sIdx].messages.append(synthMsg)
                     }
-                    self.showStatus("🛡️ Tool loop guard hit — forcing final answer...")
+                    self.showStatus("🛡️ Tool loop guard hit — forcing final answer...", sessionId: turnSessionId)
                     self.startAutoregressiveGeneration(
                         customPrompt: synthesisPrompt,
                         promptTokens: synthesisToolsChanged ? nil : splicedTokens,
@@ -10137,7 +10151,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus("⏹ Generation stopped by user.")
+                            self.showStatus("⏹ Generation stopped by user.", sessionId: turnSessionId)
                         }
                         return
                     }
@@ -10396,7 +10410,7 @@ struct ContentView: View {
                                     )
                                     self.sessions[sIdx].messages.append(synthMsg)
                                 }
-                                self.showStatus("🛡️ Tool loop guard hit — forcing final answer...")
+                                self.showStatus("🛡️ Tool loop guard hit — forcing final answer...", sessionId: turnSessionId)
                                 self.startAutoregressiveGeneration(
                                     customPrompt: synthesisPrompt,
                                     promptTokens: synthesisToolsChanged ? nil : splicedTokens,
@@ -10518,7 +10532,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus("⏹ Generation stopped by user.")
+                            self.showStatus("⏹ Generation stopped by user.", sessionId: turnSessionId)
                         }
                         return
                     }
@@ -10567,7 +10581,7 @@ struct ContentView: View {
                             )
                             self.sessions[sIdx].messages.append(nextMsg)
                         }
-                        self.showStatus("⚠️ Tool call was cut off — asking the model to re-emit it...")
+                        self.showStatus("⚠️ Tool call was cut off — asking the model to re-emit it...", sessionId: turnSessionId)
                         self.startAutoregressiveGeneration(
                             customPrompt: nextPrompt,
                             promptTokens: splicedTokens,
@@ -10586,7 +10600,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus("⏹ Generation stopped by user.")
+                            self.showStatus("⏹ Generation stopped by user.", sessionId: turnSessionId)
                         }
                         return
                     }

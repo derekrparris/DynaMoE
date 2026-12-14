@@ -46,6 +46,12 @@ final class TranscriptDiagnostics {
     private var rowHeights: [String: RowMeasurement] = [:]
     private var contentHeight: CGFloat = 0
     private var viewportHeight: CGFloat = 0
+    /// The reader's offset into the content. Reported with the heights because
+    /// a blank transcript and a merely-scrolled-away transcript look identical
+    /// in every other field: an offset below zero, or beyond
+    /// `contentHeight - viewportHeight`, is content painted OUTSIDE the viewport,
+    /// which is a different defect from content that never laid out.
+    private var contentOffset: CGFloat = 0
     /// The last turn whose numbers were emitted. Cleared when a turn begins so a
     /// later turn whose key collides with it is still reported; the key is built
     /// from the message count, which repeats across conversations of one length.
@@ -74,6 +80,11 @@ final class TranscriptDiagnostics {
     func record(contentHeight: CGFloat, viewportHeight: CGFloat) {
         self.contentHeight = contentHeight
         self.viewportHeight = viewportHeight
+    }
+
+    /// Records where the reader is in the content.
+    func record(contentOffset: CGFloat) {
+        self.contentOffset = contentOffset
     }
 
     /// Forgets per-turn row measurements. Called when a new turn starts, so the
@@ -130,7 +141,10 @@ final class TranscriptDiagnostics {
         DiagLog.info(
             Self.category,
             "turn=\(turnKey) contentHeight=\(Self.points(contentHeight))pt "
-                + "viewport=\(Self.points(viewportHeight))pt realizedRows=\(realized) "
+                + "viewport=\(Self.points(viewportHeight))pt "
+                + "offset=\(Self.points(contentOffset))pt "
+                + "maxOffset=\(Self.points(max(0, contentHeight - viewportHeight)))pt "
+                + "realizedRows=\(realized) "
                 + "tallestRow=\(Self.points(tallestHeight))pt tallestRowKind=\(tallestLabel) "
                 + "rows=\(segmentCount) "
                 + "blocks=\(blockCount) "
