@@ -153,6 +153,18 @@ final class AgentRunContext {
         // counters: the guards only ever tighten a loop, and a run's own tool
         // calls are issued from its single step loop, so two in flight is not a
         // shape this class produces.
+        //
+        // VERIFIED, because "not a shape this class produces" is a claim about
+        // two other files and a review asked for it to be checked rather than
+        // asserted. `HeadlessAgentLoop` is this class's only caller, and it
+        // dispatches a step's calls from a plain `for (offset, call) in
+        // turn.calls.enumerated()` loop that awaits `runTool` before the next
+        // iteration — there is no task group around it. The cloud loop in
+        // `ContentView` is serial for the same reason, and its `responseSlots`
+        // array is index-keyed to preserve the model's call ORDER, not to
+        // collect parallel results. So at most one `execute` is ever in flight
+        // for a run, and the interleaving above needs two runs sharing a
+        // context — which cannot happen, since a context is built per run.
         storeGuardState(outcome.guardState)
         return (outcome.resultJSON, outcome.record, outcome.isCompleted)
     }

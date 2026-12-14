@@ -3848,7 +3848,29 @@ struct ContentView: View {
             sessions[idx].isAgentToolsEnabled = true
         }
         PrefixCacheManager.shared.invalidate(sessionId: sessionId)
-        AgentHarness.shared.setActiveMode(target)
+        // Published with the neighbour signal, like every other `setActiveMode`
+        // call site in this PR.
+        //
+        // The deferral inside `setActiveMode` only fires on a RE-ASSERTION, and
+        // this call is one more often than it looks: the mode being written is
+        // the CONVERSATION's, while `activeMode` is process-global, so flipping
+        // chat B to a mode chat A already installed is a re-assertion of a value
+        // the surface already holds — and rebuilding the registry for it is pure
+        // cost paid under whatever else is running.
+        //
+        // This path is the one that reaches `setActiveMode` WITHOUT the send
+        // gate's `agentModeConflicts` in front of it, which is why it needs the
+        // signal explicitly. `setPlanMode` and `approvePlanAndImplement` check
+        // `isModeChangeLocked`, and that covers agent turns and engine turns —
+        // but not a PLAIN-CHAT cloud turn, which claims neither. Such a turn
+        // reads no sampler and no grammar registry (see `syncGrammar`), so the
+        // rebuild is harmless to it; the signal is here so the rule is stated
+        // once rather than reasoned about per call site.
+        AgentHarness.$anotherTurnIsGenerating.withValue(
+            anotherTurnIsGenerating(besides: sessionId)
+        ) {
+            AgentHarness.shared.setActiveMode(target)
+        }
         showStatus(enabled
             ? "🧭 Plan Mode: reads and searches only — approve the plan to start coding."
             : "⌨️ Code Mode: the agent can write and run commands again.")
@@ -6659,7 +6681,23 @@ struct ContentView: View {
             // this. Passed as `.code` rather than resolved from the conversation,
             // which is not in scope this early in the send -- and the parameter
             // has no default precisely so that this is a stated choice.
-            agentMode: .code
+            agentMode: .code,
+            // The on-device model takes its instructions as a parameter and
+            // samples with the framework's own defaults, so it reads none of
+            // these. Recorded anyway, for the same reason the cloud path does:
+            // a record that leaves the field nil is indistinguishable from a
+            // PARK, and "this turn has no settings" is a claim only a park may
+            // make.
+            sampling: TurnSamplingSnapshot(
+                temperature: temperature,
+                topP: topP,
+                minP: minP,
+                topK: topK,
+                repetitionPenalty: repetitionPenalty,
+                presencePenalty: presencePenalty,
+                maxNewTokens: maxNewTokens,
+                systemPrompt: systemPrompt
+            )
         )
         publishSessionActivity(.preparing, sessionId: sessionId)
         // The same turn identity the weights and cloud paths mint. The
@@ -7015,7 +7053,23 @@ struct ContentView: View {
             // Recorded so the send gate can tell whether a SECOND agent turn
             // would have to move the shared tool surface. See
             // `TurnStore.agentModeConflicts`.
-            agentMode: mode
+            agentMode: mode,
+            // Recorded even though this loop reads these once at entry and
+            // never re-reads them: a record that does not say what its turn
+            // samples with forces the next reader to re-derive it from the
+            // window, which is the shared state this field exists to get out
+            // of. `systemPrompt` here is the BUILT persona, which is what this
+            // path sends verbatim — see `TurnSamplingSnapshot.systemPrompt`.
+            sampling: TurnSamplingSnapshot(
+                temperature: temperature,
+                topP: topP,
+                minP: minP,
+                topK: topK,
+                repetitionPenalty: repetitionPenalty,
+                presencePenalty: presencePenalty,
+                maxNewTokens: maxNewTokens,
+                systemPrompt: systemPrompt
+            )
         )
         // The provider is passed explicitly: this turn is about to send to it,
         // whatever the conversation's stored fields say, and the row must name
@@ -8513,11 +8567,21 @@ struct ContentView: View {
                 // produced a token, and "generating" would claim one.
                 let phaseBeforeApproval = activityRegistry.activity(for: sessionId)?.phase ?? .preparing
                 publishSessionActivity(.awaitingApproval, sessionId: sessionId)
+                // `defer`, like `withToolActivity`, and for a reason that is not
+                // symmetry: this restores the row AFTER an `await`, so a throw
+                // or a cancellation between the two left the conversation stuck
+                // on `.awaitingApproval` — a row that says a human is deciding
+                // when nobody is, for the rest of the window's life.
+                //
+                // `waitForApproval` does not throw today and answers `false` on
+                // cancellation, so the plain statement happened to run. That is
+                // a property of the callee, not of this call site, and it is
+                // exactly the kind of guarantee a later edit removes silently.
+                defer { publishSessionActivity(phaseBeforeApproval, sessionId: sessionId) }
                 let approved = await ActionApprovalManager.shared.waitForApproval(
                     id: record.id,
                     scope: .session(sessionId)
                 )
-                publishSessionActivity(phaseBeforeApproval, sessionId: sessionId)
                 if !approved {
                     let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                     guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
@@ -8861,6 +8925,41 @@ struct ContentView: View {
             sessionId: turnSessionId,
             isContinuation: isContinuation
         )
+        // What this turn samples with, resolved ONCE and carried by value for
+        // the rest of the run.
+        //
+        // Declared here, beside `turnMode` and for the same reason: the QUEUED
+        // branches below park the send, and the profile it resolved before the
+        // wait is the one it must run with afterwards. Resolving at the launch
+        // instead would read the window's `@State` a second time, after a
+        // selection may have moved it.
+        //
+        // The RECORD wins whenever one stands, and that covers three cases with
+        // one rule rather than three:
+        //
+        //  * a CONTINUATION — every step re-enters this function, so reading
+        //    `temperature`/`systemPrompt` here meant step 1 re-encoded with
+        //    whatever profile a chat selected between the two steps had
+        //    written. This is the defect;
+        //  * a send RELAUNCHING after its own park (a preemption retry or the
+        //    engine slot) — it is not a continuation (`agentStep` is still 0),
+        //    so gating on `isContinuation` would re-read the window after the
+        //    wait, which is the same defect one step earlier;
+        //  * a FRESH send, which has no record — the send gate refuses a send
+        //    whose conversation already holds one, so a record standing here is
+        //    always this send's own. The window's values are the right answer
+        //    for it, because resolving them is what a fresh send does.
+        let turnSampling = turns.sampling(for: turnSessionId)
+            ?? TurnSamplingSnapshot(
+                temperature: temperature,
+                topP: topP,
+                minP: minP,
+                topK: topK,
+                repetitionPenalty: repetitionPenalty,
+                presencePenalty: presencePenalty,
+                maxNewTokens: maxNewTokens,
+                systemPrompt: systemPrompt
+            )
         if !preemptionRetry, isFreshOperatorSend, CompletionEngine.shared.hasActiveBackgroundTurn {
             showStatus("⏸ Stopping a background subagent so this turn can run…")
             // The send is ACCEPTED (this branch returns true) but nothing is
@@ -8879,7 +8978,10 @@ struct ContentView: View {
                 // moment it launches, so it claims the mode from the start: a
                 // second agent send must be gated on it for the whole wait, not
                 // just once it launches.
-                agentMode: turnMode
+                agentMode: turnMode,
+                // The profile resolved above, so the relaunch does not read the
+                // window's `@State` again after a selection may have moved it.
+                sampling: turnSampling
             )
             // Tracked so Stop can cancel it: the operator pressed Stop while
             // the send sat queued behind the preemption, and without this the
@@ -9143,7 +9245,10 @@ struct ContentView: View {
                 // moment it launches, so it claims the mode from the start: a
                 // second agent send must be gated on it for the whole wait, not
                 // just once it launches.
-                agentMode: turnMode
+                agentMode: turnMode,
+                // The profile resolved above, so the relaunch does not read the
+                // window's `@State` again after a selection may have moved it.
+                sampling: turnSampling
             )
             // Tracked so Stop can cancel it — see the preemption branch above.
             let relaunchKey = UUID()
@@ -9307,7 +9412,10 @@ struct ContentView: View {
 
         let generationModelName = modelDisplayName(for: generationSession)
         let cleanSystem = ModelConfig.buildEffectiveSystemPrompt(
-            userPrompt: systemPrompt,
+            // The TURN's prompt, not the window's: a cloud chat selected between
+            // two steps used to rewrite this and re-encode the continuation
+            // against a system block the run never started with.
+            userPrompt: turnSampling.systemPrompt,
             config: modelConfig,
             summary: summary,
             modelName: generationModelName,
@@ -9368,14 +9476,17 @@ struct ContentView: View {
             promptTokenIds: promptTokenIds,
             formattedPrompt: formattedPrompt,
             sessionId: turnSessionId,
+            // The TURN's settings, for the same reason as the prompt above:
+            // these are the values the run was admitted with, and the window's
+            // are shared with every other conversation's profile.
             sampling: TurnSampling(
-                temperature: temperature,
-                topP: topP,
-                minP: minP,
-                topK: topK,
-                repetitionPenalty: repetitionPenalty,
-                presencePenalty: presencePenalty,
-                maxTokens: maxNewTokens
+                temperature: turnSampling.temperature,
+                topP: turnSampling.topP,
+                minP: turnSampling.minP,
+                topK: turnSampling.topK,
+                repetitionPenalty: turnSampling.repetitionPenalty,
+                presencePenalty: turnSampling.presencePenalty,
+                maxTokens: turnSampling.maxNewTokens
             ),
             memory: TurnMemorySettings(
                 executionMode: memoryExecutionMode,
@@ -9467,7 +9578,10 @@ struct ContentView: View {
             runsAgentLoop: runAgentTools,
             // A forced-synthesis step runs no agent loop, so its mode claim is
             // inert; `runAgentTools` is what the gate reads, not this.
-            agentMode: turnMode
+            agentMode: turnMode,
+            // Recorded so this turn's NEXT step re-encodes with the settings it
+            // started with rather than whatever the window holds by then.
+            sampling: turnSampling
         )
         turns.setEngineTurnId(launch.handle.generationId, for: turnSessionId)
         // The row goes live here, not at the first token: rendering and

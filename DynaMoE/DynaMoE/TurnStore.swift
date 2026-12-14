@@ -39,6 +39,60 @@
 
 import Foundation
 
+/// The sampling settings a turn resolved when it was admitted.
+///
+/// On the RECORD for the same reason `guardState` and `toolSet` are: it
+/// describes a TURN, and the window's copy of it is shared.
+///
+/// The window holds these as `@State` (the composer's sliders and system
+/// prompt), and `applyProfile` writes them on SELECTION as well as on send —
+/// `prepareCloudTurnWithoutEngine` and `applyLocalConversationProfile` both
+/// call it, and both fire from the selection observer. So selecting a cloud
+/// chat while a local agent turn streams overwrote the temperature, penalties
+/// and system prompt that turn's NEXT step would re-encode with. Slice 5a fixed
+/// the ENGINE half of that (a cloud selection no longer stops a local turn);
+/// this is the settings half, which was left global.
+///
+/// A LOCAL turn is the one that needs it, and the reason is structural rather
+/// than incidental: its loop is not one call. Every step re-enters
+/// `startAutoregressiveGeneration`, which rebuilds `cleanSystem` from the
+/// system prompt and a fresh `TurnSampling` from the sliders — so a value
+/// written to `@State` between two steps lands on the turn. A CLOUD turn's
+/// whole loop is one call, and it reads these once at entry, so it has no
+/// per-step re-read to protect; it still records them, because a record that
+/// does not say what its turn samples with is a record the next reader has to
+/// re-derive.
+///
+/// Deliberately NOT included: the JetSpec knobs. `applyProfile` writes those to
+/// `@AppStorage`, which is `UserDefaults`, and `CompletionEngine.launchTurn`
+/// reads them from there itself — so they are process-wide by construction and
+/// cannot be scoped to a turn without threading them through
+/// `CompletionTurnRequest`. That gap is real and is not closed here.
+nonisolated struct TurnSamplingSnapshot: Equatable, Sendable {
+    var temperature: Float
+    var topP: Float
+    var minP: Float
+    var topK: Int
+    var repetitionPenalty: Float
+    var presencePenalty: Float
+    var maxNewTokens: Int
+    /// The system prompt this turn's prompt is built FROM.
+    ///
+    /// The two backends mean slightly different things by it, and the
+    /// difference is real rather than sloppy:
+    ///
+    ///  * LOCAL — the RAW user prompt, before `buildEffectiveSystemPrompt`
+    ///    folds in the model config, the summary and the temporal block. The
+    ///    folded result is derived per step from this, so a mid-turn model swap
+    ///    still re-renders against the live config rather than a frozen one.
+    ///  * CLOUD — the already-built persona, because that path sends it
+    ///    verbatim as a leading system message and folds nothing per step.
+    ///
+    /// What the field promises either way is the one thing both need: the value
+    /// this turn started with, rather than whatever the window holds now.
+    var systemPrompt: String
+}
+
 /// One conversation's live turn.
 nonisolated struct TurnRecord: Equatable, Sendable {
     /// Equality is FIELD by field except `toolSet`, which is a reference: two
@@ -61,6 +115,7 @@ nonisolated struct TurnRecord: Equatable, Sendable {
             && lhs.guardState == rhs.guardState
             && lhs.toolSet === rhs.toolSet
             && lhs.agentMode == rhs.agentMode
+            && lhs.sampling == rhs.sampling
     }
 
     /// The id this turn minted from the window's `generationId` counter.
@@ -173,6 +228,19 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// value never has to be optional at the one site that reads it.
     var agentMode: AgentMode = .code
 
+    /// What this turn samples with, resolved at admission.
+    ///
+    /// On the RECORD because the window's copy is shared: `applyProfile` writes
+    /// the sliders and the system prompt on SELECTION, so a cloud chat selected
+    /// mid-turn overwrote the values a local turn's next step re-encoded with.
+    /// See `TurnSamplingSnapshot`.
+    ///
+    /// Optional only because a PARK has not resolved one yet — nothing is
+    /// sampling while a send waits for the engine. `begin` requires it for a
+    /// fresh turn and carries it across a continuation, so a live turn always
+    /// has one; a reader that finds nil is reading a park, which runs no step.
+    var sampling: TurnSamplingSnapshot?
+
     init(
         generationId: UInt64? = nil,
         task: Task<Void, Never>? = nil,
@@ -194,7 +262,12 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         // `agentModeConflicts` will let a second plan turn through beside. The
         // two `begin`/`park` call sites are the only constructors and both know
         // the turn's mode.
-        agentMode: AgentMode
+        agentMode: AgentMode,
+        // Defaulted, unlike the three above, and the difference is honest
+        // rather than convenient: a PARK has resolved no sampling settings
+        // because nothing is sampling yet, and `begin` is the only site that
+        // has a live turn to describe.
+        sampling: TurnSamplingSnapshot? = nil
     ) {
         self.generationId = generationId
         self.task = task
@@ -206,6 +279,7 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         self.guardState = guardState
         self.toolSet = toolSet
         self.agentMode = agentMode
+        self.sampling = sampling
     }
 }
 
@@ -529,10 +603,28 @@ struct TurnStore {
     /// on each attempt. Sorted for a stable answer, which is also the order the
     /// notice should list them in.
     func agentModeConflicts(with mode: AgentMode) -> [UUID] {
-        records
-            .filter { $0.value.runsAgentLoop && $0.value.agentMode != mode }
-            .keys
+        agentModeConflictsByHeldMode(with: mode)
+            .values
+            .flatMap { $0 }
             .sorted { $0.uuidString < $1.uuidString }
+    }
+
+    /// The same answer, grouped by the mode each conflicting turn actually holds.
+    ///
+    /// `sendGateVerdict` needs the HELD mode for its refusal notice, and it used
+    /// to derive it as `sendMode == .plan ? .code : .plan` — a correct inference
+    /// only because `AgentMode` happens to have exactly two cases. That is a
+    /// two-case assumption sitting in a place that reads like a lookup, and it
+    /// would silently start lying the day a third mode arrives. Grouping here
+    /// answers the question from the records instead of from arithmetic on the
+    /// question.
+    func agentModeConflictsByHeldMode(with mode: AgentMode) -> [AgentMode: [UUID]] {
+        var grouped: [AgentMode: [UUID]] = [:]
+        for (sessionId, record) in records
+        where record.runsAgentLoop && record.agentMode != mode {
+            grouped[record.agentMode, default: []].append(sessionId)
+        }
+        return grouped
     }
 
     /// Whether a send may start, answered from what the store already holds.
@@ -563,11 +655,22 @@ struct TurnStore {
         }
         // The agent surface holds one MODE at a time.
         if turn.runsAgentLoop {
-            let conflicting = agentModeConflicts(with: sendMode)
-            if !conflicting.isEmpty {
+            let conflicts = agentModeConflictsByHeldMode(with: sendMode)
+            if !conflicts.isEmpty {
+                // The HELD mode comes from the records, not from negating the
+                // send's. With more than one held mode the refusal names the
+                // one most holders agree on, then the lowest mode name, so the
+                // answer is stable across attempts rather than dictionary order.
+                let held = conflicts
+                    .sorted { lhs, rhs in
+                        lhs.value.count == rhs.value.count
+                            ? lhs.key.rawValue < rhs.key.rawValue
+                            : lhs.value.count > rhs.value.count
+                    }
+                    .first?.key ?? sendMode
                 return .refusedAgentModeConflict(
-                    sessions: conflicting,
-                    held: sendMode == .plan ? .code : .plan
+                    sessions: conflicts.values.flatMap { $0 }.sorted { $0.uuidString < $1.uuidString },
+                    held: held
                 )
             }
         }
@@ -688,7 +791,14 @@ struct TurnStore {
         isContinuation: Bool,
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
-        agentMode: AgentMode
+        agentMode: AgentMode,
+        // Required for a FRESH turn, and the parameter has no default for the
+        // reason `kind` has none: a record that does not say what its turn
+        // samples with is one whose loop has to fall back to the window's
+        // shared `@State` — which is the defect this field exists to remove.
+        // A CONTINUATION may pass nil and inherit, because its steps are one
+        // run and the settings were fixed at step 0.
+        sampling: TurnSamplingSnapshot? = nil
     ) -> UInt64 {
         lastGenerationId &+= 1
         let id = lastGenerationId
@@ -724,7 +834,14 @@ struct TurnStore {
             // turn's mode is fixed at step 0 and a continuation re-reads the
             // value it started with (see `TurnIdentity.mode`), so whatever the
             // caller passes here IS the turn's mode.
-            agentMode: agentMode
+            agentMode: agentMode,
+            // Carried across a continuation for the same reason the counters
+            // are, and it is the whole point of the field: a continuation that
+            // re-read the window's `@State` would pick up whatever profile a
+            // chat selected in between had written there. A caller that passes
+            // one explicitly wins, so a step that deliberately re-resolves (a
+            // model swap mid-run) can still say so.
+            sampling: sampling ?? (isContinuation ? existing?.sampling : nil)
         )
         return id
     }
@@ -770,7 +887,13 @@ struct TurnStore {
         sessionId: UUID,
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
-        agentMode: AgentMode
+        agentMode: AgentMode,
+        // The profile the send resolved BEFORE it waited. A fresh send can park
+        // behind a preemption or the engine slot, and re-resolving at the
+        // relaunch would read the window's `@State` again — after a selection
+        // may have moved it. Nil inherits whatever stands, which is what a
+        // continuation's park wants: its settings were fixed at step 0.
+        sampling: TurnSamplingSnapshot? = nil
     ) -> UUID {
         let token = UUID()
         let existing = records[sessionId]
@@ -786,7 +909,11 @@ struct TurnStore {
             // Carried for the same reason the counters are: a park is never a new
             // run, so a wait must not lose the surface the run had built up.
             toolSet: existing?.toolSet,
-            agentMode: agentMode
+            agentMode: agentMode,
+            // The caller's when it has one, else whatever stands: a FRESH send
+            // passes the profile it resolved before the wait, a continuation
+            // inherits the one its run started with.
+            sampling: sampling ?? existing?.sampling
         )
         return token
     }
@@ -891,6 +1018,24 @@ struct TurnStore {
     func toolSet(for sessionId: UUID?) -> AgentTurnToolSet? {
         guard let sessionId else { return nil }
         return records[sessionId]?.toolSet
+    }
+
+    /// What this turn samples with, for the loop that is about to encode a
+    /// prompt and launch an engine turn.
+    ///
+    /// The window's `@State` values are SHARED and `applyProfile` rewrites them
+    /// on selection, so a local turn's step 1 must not read them: selecting a
+    /// cloud chat between two steps left its temperature, penalties and system
+    /// prompt on the values the continuation re-encoded with. See
+    /// `TurnSamplingSnapshot`.
+    ///
+    /// Nil when the conversation has no record or the record is a park, which
+    /// is exactly when no step is running. The caller falls back to the window's
+    /// values there, because a fresh send is the one case that legitimately
+    /// reads them — it is what resolved them.
+    func sampling(for sessionId: UUID?) -> TurnSamplingSnapshot? {
+        guard let sessionId else { return nil }
+        return records[sessionId]?.sampling
     }
 
     mutating func setTask(_ task: Task<Void, Never>?, for sessionId: UUID) {

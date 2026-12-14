@@ -302,6 +302,184 @@ final class TurnStoreLogicTests: XCTestCase {
         XCTAssertFalse(store.hasLiveTask)
     }
 
+    // MARK: - The mode refusal names the mode the RECORDS hold
+
+    /// The refusal's `held` used to be `sendMode == .plan ? .code : .plan`, which
+    /// is correct only because `AgentMode` has exactly two cases. It now comes
+    /// from the records, so this pins that the answer is read rather than
+    /// negated — and that it stays right when the holders disagree with each
+    /// other, which the two-case arithmetic could not express at all.
+    func testTheModeRefusalReportsTheHeldModeFromTheRecords() {
+        var store = TurnStore()
+        let planTurn = UUID()
+        _ = store.begin(sessionId: planTurn, isContinuation: false, kind: .localWeights,
+                        runsAgentLoop: true, agentMode: .plan)
+        let cloud = TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: true)
+
+        XCTAssertEqual(
+            store.sendGateVerdict(for: cloud, sessionId: UUID(), sendMode: .code),
+            .refusedAgentModeConflict(sessions: [planTurn], held: .plan)
+        )
+        // And the mirror: a plan send beside a code turn names CODE.
+        store.end(planTurn)
+        let codeTurn = UUID()
+        _ = store.begin(sessionId: codeTurn, isContinuation: false, kind: .localWeights,
+                        runsAgentLoop: true, agentMode: .code)
+        XCTAssertEqual(
+            store.sendGateVerdict(for: cloud, sessionId: UUID(), sendMode: .plan),
+            .refusedAgentModeConflict(sessions: [codeTurn], held: .code)
+        )
+    }
+
+    /// The grouped query is the one the verdict reads, and it answers per held
+    /// mode rather than collapsing to a single boolean.
+    func testConflictsAreGroupedByTheModeEachTurnHolds() {
+        var store = TurnStore()
+        let planTurn = UUID()
+        let codeTurn = UUID()
+        _ = store.begin(sessionId: planTurn, isContinuation: false, kind: .localWeights,
+                        runsAgentLoop: true, agentMode: .plan)
+        _ = store.begin(sessionId: codeTurn, isContinuation: false,
+                        kind: .cloud(providerId: "openai"),
+                        runsAgentLoop: true, agentMode: .code)
+
+        // A plan send conflicts only with the code turn.
+        XCTAssertEqual(
+            store.agentModeConflictsByHeldMode(with: .plan),
+            [.code: [codeTurn]]
+        )
+        XCTAssertEqual(
+            store.agentModeConflictsByHeldMode(with: .code),
+            [.plan: [planTurn]]
+        )
+        // The flat query agrees with it.
+        XCTAssertEqual(store.agentModeConflicts(with: .plan), [codeTurn])
+        XCTAssertEqual(store.agentModeConflicts(with: .code), [planTurn])
+    }
+
+    // MARK: - The sampling snapshot
+
+    /// The defect this field exists to close: a turn's settings must survive a
+    /// profile written to the window BETWEEN two of its steps.
+    ///
+    /// `applyProfile` writes the composer's `@State` on SELECTION, so selecting a
+    /// cloud chat while a local agent turn streams overwrote the temperature,
+    /// penalties and system prompt its next step re-encoded with. The window's
+    /// values are shared; the record's are the turn's.
+    func testAContinuationKeepsTheSettingsItsRunStartedWith() {
+        var store = TurnStore()
+        let first = TurnSamplingSnapshot(
+            temperature: 0.2, topP: 0.8, minP: 0.05, topK: 40,
+            repetitionPenalty: 1.1, presencePenalty: 0.0,
+            maxNewTokens: 4096, systemPrompt: "chat A's persona"
+        )
+        _ = store.begin(
+            sessionId: chatA, isContinuation: false, kind: .localWeights,
+            runsAgentLoop: true, agentMode: .code, sampling: first
+        )
+        XCTAssertEqual(store.sampling(for: chatA), first)
+
+        // A cloud chat is selected and its profile lands on the window. Nothing
+        // in the store sees that write — which is the point: the store is not
+        // where the leak was, the read was.
+        let cloudProfile = TurnSamplingSnapshot(
+            temperature: 0.9, topP: 0.95, minP: 0.1, topK: 80,
+            repetitionPenalty: 1.0, presencePenalty: 0.5,
+            maxNewTokens: 8192, systemPrompt: "chat B's persona"
+        )
+
+        // Step 1 of chat A's run. It passes no sampling, so it must INHERIT.
+        _ = store.begin(
+            sessionId: chatA, isContinuation: true, kind: .localWeights,
+            runsAgentLoop: true, agentMode: .code
+        )
+        XCTAssertEqual(
+            store.sampling(for: chatA), first,
+            "a continuation must not pick up the profile a selection wrote"
+        )
+        XCTAssertNotEqual(store.sampling(for: chatA), cloudProfile)
+    }
+
+    /// A FRESH turn replaces the snapshot rather than inheriting it: the next
+    /// send in that conversation is a new run, and its own profile is the one
+    /// that applies.
+    func testAFreshTurnReplacesTheSnapshot() {
+        var store = TurnStore()
+        let first = TurnSamplingSnapshot(
+            temperature: 0.2, topP: 0.8, minP: 0.05, topK: 40,
+            repetitionPenalty: 1.1, presencePenalty: 0.0,
+            maxNewTokens: 4096, systemPrompt: "first"
+        )
+        let second = TurnSamplingSnapshot(
+            temperature: 1.0, topP: 1.0, minP: 0.0, topK: 0,
+            repetitionPenalty: 1.0, presencePenalty: 0.0,
+            maxNewTokens: 512, systemPrompt: "second"
+        )
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights,
+                        runsAgentLoop: true, agentMode: .code, sampling: first)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights,
+                        runsAgentLoop: true, agentMode: .code, sampling: second)
+        XCTAssertEqual(store.sampling(for: chatA), second)
+    }
+
+    /// A PARK carries the snapshot, because a send that waits for the engine is
+    /// not a new run: re-resolving at the relaunch would read the window again,
+    /// after a selection may have moved it.
+    func testAParkCarriesTheSnapshotThroughTheWait() {
+        var store = TurnStore()
+        let resolved = TurnSamplingSnapshot(
+            temperature: 0.3, topP: 0.7, minP: 0.02, topK: 20,
+            repetitionPenalty: 1.2, presencePenalty: 0.1,
+            maxNewTokens: 2048, systemPrompt: "waited-for persona"
+        )
+        _ = store.park(
+            sessionId: chatA, kind: .localWeights, runsAgentLoop: true,
+            agentMode: .code, sampling: resolved
+        )
+        XCTAssertEqual(store.sampling(for: chatA), resolved, "the wait must not lose it")
+
+        // The relaunch is a CONTINUATION of the same send, and passes nothing.
+        _ = store.begin(
+            sessionId: chatA, isContinuation: true, kind: .localWeights,
+            runsAgentLoop: true, agentMode: .code
+        )
+        XCTAssertEqual(store.sampling(for: chatA), resolved)
+    }
+
+    /// A park that resolved nothing says so, rather than inventing a profile:
+    /// nil is what tells the caller to fall back to the window, and that
+    /// fallback is correct for a fresh send and only for one.
+    func testAParkWithNoResolvedProfileReportsNone() {
+        var store = TurnStore()
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        XCTAssertNil(store.sampling(for: chatA))
+        XCTAssertNil(store.sampling(for: chatB), "and an unknown conversation reports none")
+        XCTAssertNil(store.sampling(for: nil))
+    }
+
+    /// The snapshot is part of the record's identity, so two records that differ
+    /// only in what they sample with are not the same record.
+    func testTheSnapshotParticipatesInRecordEquality() {
+        var store = TurnStore()
+        let a = TurnSamplingSnapshot(
+            temperature: 0.1, topP: 0.9, minP: 0.05, topK: 50,
+            repetitionPenalty: 1.1, presencePenalty: 0.0,
+            maxNewTokens: 1024, systemPrompt: "a"
+        )
+        let b = TurnSamplingSnapshot(
+            temperature: 0.7, topP: 0.9, minP: 0.05, topK: 50,
+            repetitionPenalty: 1.1, presencePenalty: 0.0,
+            maxNewTokens: 1024, systemPrompt: "a"
+        )
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights,
+                        runsAgentLoop: true, agentMode: .code, sampling: a)
+        let withA = store.record(chatA)
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights,
+                        runsAgentLoop: true, agentMode: .code, sampling: b)
+        let withB = store.record(chatA)
+        XCTAssertNotEqual(withA, withB)
+    }
+
     /// Every terminator is safe to call twice, and on a conversation that never
     /// had a turn: the exit paths do not coordinate with each other.
     func testEndingIsIdempotentAndInertWhenNothingIsLive() {

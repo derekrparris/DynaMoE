@@ -257,8 +257,16 @@ public final class ShellRunTool: AgentTool {
             // to do instead. Only recommend `file_read` when it is actually loaded:
             // advising an unloaded tool (the default prompt exposes only shell_run)
             // sends the model hunting for a capability it cannot call.
+            //
+            // Asked through `isToolLoaded`, which reads the CALLER's turn set
+            // when one is bound. Reading `loadedTools` directly asked the process
+            // DEFAULT, so the advice was generated from the wrong surface: a turn
+            // that had just loaded `file_read` was still told to load it, and a
+            // turn that had unloaded it was told to use it. Every other in-turn
+            // reader was migrated to `turnLoadedTools`/`isToolLoaded`; this one
+            // was missed.
             if cleanStdout.contains("<<<TRUNCATED") || cleanStdout.contains("<<<LINE TRUNCATED") {
-                let readerAdvice = AgentHarness.shared.loadedTools["file_read"] != nil
+                let readerAdvice = AgentHarness.shared.isToolLoaded("file_read")
                     ? "or have it write a summary to a file and read that with file_read (which pages with start_line)."
                     : "or load file_read via tools_load and page through the file with it (file_read supports start_line)."
                 data["note"] = "Output was truncated for the context budget. Do NOT re-run the same command to print it in full. Narrow the command (head/tail/grep/sed for just the fields you need), \(readerAdvice)"
@@ -4907,27 +4915,48 @@ public final class AgentHarness {
     }
 
     /// Resets the loaded set back to the fundamental core tools.
+    ///
+    /// ONE write, on whichever set the caller should be writing. The previous
+    /// version cleared the turn's set with `replaceAll` and then cleared it
+    /// again inside `mutateLoadedTools`, which read as if the author was unsure
+    /// which branch would run — and the first call was the only thing that
+    /// cleared the turn's `armedByPlanMode`, so the two writes were not even
+    /// equivalent. `replaceAll` is the reset the turn path needs (it clears the
+    /// armed names, which `mutate` deliberately preserves), so it IS the bound
+    /// branch rather than a prelude to it.
     public func resetLoadedToolsToCore() {
         // The plan-mode arming is per turn now too, so a reset clears it on
         // whichever set it is resetting rather than on a process-wide record.
-        AgentHarness.activeTurnToolSet?.replaceAll(with: [:])
-        mutateLoadedTools { set in
-            set.removeAll()
-            for name in Self.coreLoadedToolNames where tools[name] != nil {
-                // `skill_load` is core only while the feature is on: its schema is
-                // paid on every turn, and a disabled feature should not be billed.
-                if Self.toolUnavailableReason(name) != nil { continue }
-                set[name] = tools[name]
-            }
-            // Mirrors `registerDefaultTools`: a configured decisions key keeps
-            // `subq_decide` armed, because the skill that teaches it expects to
-            // call it without a discovery step first.
-            if Self.toolUnavailableReason("subq_decide") == nil, let decision = tools["subq_decide"] {
-                set["subq_decide"] = decision
-            }
+        if let turnSet = AgentHarness.activeTurnToolSet {
+            turnSet.replaceAll(with: coreLoadedTools())
+            syncGrammar()
+            return
         }
+        loadedTools = coreLoadedTools()
         armedByPlanMode.removeAll()
         syncGrammar()
+    }
+
+    /// The fundamental core surface, resolved against the live catalog.
+    ///
+    /// One builder for both branches of `resetLoadedToolsToCore`: the two used
+    /// to spell the same list out separately, which is how a reset could give a
+    /// turn a different core than the process default.
+    private func coreLoadedTools() -> [String: AgentTool] {
+        var set: [String: AgentTool] = [:]
+        for name in Self.coreLoadedToolNames where tools[name] != nil {
+            // `skill_load` is core only while the feature is on: its schema is
+            // paid on every turn, and a disabled feature should not be billed.
+            if Self.toolUnavailableReason(name) != nil { continue }
+            set[name] = tools[name]
+        }
+        // Mirrors `registerDefaultTools`: a configured decisions key keeps
+        // `subq_decide` armed, because the skill that teaches it expects to
+        // call it without a discovery step first.
+        if Self.toolUnavailableReason("subq_decide") == nil, let decision = tools["subq_decide"] {
+            set["subq_decide"] = decision
+        }
+        return set
     }
 
     /// Loads or unloads `skill_load` to match the Skills master switch. Called
