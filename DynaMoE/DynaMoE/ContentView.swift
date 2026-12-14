@@ -1531,6 +1531,12 @@ struct ContentView: View {
               let session = sessions.first(where: { $0.id == selectionId }),
               let targetPath = session.selectedModelPath, !targetPath.isEmpty,
               activeLoadedModelPath != targetPath else { return }
+        // The same net the selection observer carries, for the same reason: the
+        // engine is holding this chat's model BECAUSE this chat's turn is running
+        // on it, and reconciling would reach `switchModel`, whose first act is to
+        // stop that turn. Reachable from `endTurn` and the generating-flag
+        // observer, so a turn ending anywhere could otherwise stop a live one.
+        guard !turns.engineSessionIds.contains(selectionId) else { return }
         // A cloud selection has no model of its own for the engine to hold, so
         // there is nothing to reconcile: the engine belongs to whichever LOCAL
         // conversation last used it. Reconciling anyway called `switchModel`,
@@ -1787,7 +1793,12 @@ struct ContentView: View {
         // reason to wait for.
         let swapClaim = CompletionEngine.shared.reserveTurnSlot()
         defer { swapClaim?.release() }
-        if swapClaim != nil {
+        // One answer, read twice below: whether this activation owns the engine
+        // right now. `isHeld` and not "the claim is non-nil", because a claim can
+        // be handed back between reserving and reading, and the two callers must
+        // not disagree about whether the release happened.
+        let claimedEngine = swapClaim?.isHeld == true
+        if claimedEngine {
             PrefixCacheManager.shared.invalidate()
             ExpertIOThreadPool.shared.closeAllLayerFDs()
             WorkingSetManager.shared.releaseShardMappings()
@@ -1800,8 +1811,25 @@ struct ContentView: View {
             shardBuffers = [:]
         }
         isLoadingModel = false
-        installedModelPath = model.snapshotPath
-        activeLoadedModelPath = model.snapshotPath
+        // `installedModelPath` is a claim about what the ENGINE holds, and this
+        // activation installs a sentinel rather than an engine — so it may only
+        // make that claim when it actually released the resident engine.
+        //
+        // Writing it unconditionally was the second half of the switch bug. A
+        // cloud model selected while a local turn streams cannot claim the slot
+        // (the turn holds it), so the engine keeps serving those weights — but
+        // the path said `cloud://…` anyway. The app was then lying about its own
+        // state, and the lie surfaced on the NEXT selection: going back to the
+        // local chat compared its path against the sentinel, saw a mismatch, and
+        // took the weights-reload path — which stops the very turn that was
+        // still streaming perfectly well.
+        //
+        // With the claim, the engine really is empty and the sentinel is the
+        // truth. Without it, the weights are still installed and stay named.
+        if claimedEngine {
+            installedModelPath = model.snapshotPath
+            activeLoadedModelPath = model.snapshotPath
+        }
         localModelManager.setLastUsedModel(id: model.id)
         assignSelectedModel(model, toSession: targetSessionId)
         let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: model.id)
@@ -2777,7 +2805,24 @@ struct ContentView: View {
                 prepareCloudTurnWithoutEngine(for: session)
                 return
             }
-            if let targetPath = session.selectedModelPath, !targetPath.isEmpty, activeLoadedModelPath != targetPath {
+            // Selecting BACK into the conversation that is currently streaming
+            // must not switch a model it is already using. `switchModel`'s first
+            // act is `stopEngineTurn()`, so "make sure the engine holds this
+            // chat's model" is the wrong request when the engine holds it
+            // PRECISELY BECAUSE this chat's turn is running on it.
+            //
+            // The paths normally agree here, and after the activation fix above
+            // they agree in the case that exposed this. This guard is the
+            // independent safety net for the rest: a chat whose stored path
+            // differs in any way the comparison below can see — a persisted path
+            // that was normalized differently, a registry re-scan that re-created
+            // the entry, a hand-edited snapshot path — would otherwise take the
+            // reload path and kill a turn that is streaming perfectly well.
+            let engineIsRunningThisChat = turns.engineSessionIds.contains(newId)
+            if let targetPath = session.selectedModelPath,
+               !targetPath.isEmpty,
+               activeLoadedModelPath != targetPath,
+               !engineIsRunningThisChat {
                 let byPath = localModelManager.getModel(byId: targetPath)
                 let byId = byPath ?? localModelManager.getModel(byId: session.selectedModelId ?? "")
                 if let model = byId {

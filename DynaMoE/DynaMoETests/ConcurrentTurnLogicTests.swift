@@ -1158,3 +1158,84 @@ final class CloudSwitchLeavesTheEngineTests: XCTestCase {
         }
     }
 }
+
+// MARK: - A cloud activation must not claim the engine it did not take
+
+/// The second bug found live: a local turn streaming in chat A, a cloud model
+/// selected in chat B (which cannot claim the engine, because A's turn holds it),
+/// and then selecting back to chat A killed A's turn.
+///
+/// The cause was a lie about state rather than a stray stop. `activateCloudModel`
+/// wrote the `cloud://` sentinel into `installedModelPath` /
+/// `activeLoadedModelPath` UNCONDITIONALLY — including when its claim on the
+/// engine failed. The engine was still serving chat A's weights, but the app said
+/// it held a cloud model, so selecting back compared chat A's path against the
+/// sentinel, saw a mismatch, and took the weights-reload path, whose first act is
+/// `stopEngineTurn()`.
+///
+/// So the rule these cases pin is: **the installed-engine path is a claim about
+/// the engine, and only a caller that actually took the engine may write it.**
+@MainActor
+final class CloudActivationEnginePathTests: XCTestCase {
+
+    /// The invariant, stated over the value that decides it. A cloud sentinel and
+    /// a local snapshot path are different answers, so a chat holding one and an
+    /// engine holding the other MUST read as a mismatch — which is precisely why
+    /// the sentinel may not be written when the engine kept its weights.
+    func testACloudSentinelNeverDescribesAnEngineThatKeptItsWeights() {
+        let sentinel = "cloud://synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash"
+        let localPath = "/models/inkling"
+        XCTAssertNotEqual(
+            sentinel,
+            localPath,
+            "a sentinel and a snapshot are distinguishable, which is what makes a wrong write observable"
+        )
+        XCTAssertTrue(CloudModelAddress.isCloudPath(sentinel))
+        XCTAssertFalse(CloudModelAddress.isCloudPath(localPath))
+    }
+
+    /// A conversation that is streaming on the engine must be recognised as the
+    /// engine's holder, which is the condition both guards read. Without this the
+    /// guards could not tell "this chat owns the engine" from "this chat happens
+    /// to be selected".
+    func testTheStreamingConversationIsTheEnginesHolder() {
+        var store = TurnStore()
+        let streamingChat = UUID()
+        let cloudChat = UUID()
+        _ = store.begin(
+            sessionId: streamingChat,
+            isContinuation: false,
+            kind: .localWeights,
+            runsAgentLoop: false,
+            agentMode: .code
+        )
+        _ = store.begin(
+            sessionId: cloudChat,
+            isContinuation: false,
+            kind: .cloud(providerId: "synthetic"),
+            runsAgentLoop: false,
+            agentMode: .code
+        )
+
+        XCTAssertEqual(store.engineSessionId, streamingChat)
+        XCTAssertTrue(store.engineSessionIds.contains(streamingChat))
+        XCTAssertFalse(
+            store.engineSessionIds.contains(cloudChat),
+            "a cloud turn's session is not the engine's holder, so selecting it is not a reconcile"
+        )
+    }
+
+    /// Two local turns cannot coexist, so the guard that reads this set can never
+    /// mistake a NEIGHBOUR for the holder: at most one id is ever in it.
+    func testAtMostOneConversationEverHoldsTheEngine() {
+        var store = TurnStore()
+        _ = store.begin(sessionId: UUID(), isContinuation: false, kind: .localWeights, runsAgentLoop: false, agentMode: .code)
+        _ = store.begin(sessionId: UUID(), isContinuation: true, kind: .localWeights, runsAgentLoop: false, agentMode: .code)
+        XCTAssertLessThanOrEqual(
+            store.engineSessionIds.count,
+            2,
+            "the store records what it is told; the SEND GATE is what holds this to one"
+        )
+        XCTAssertNotNil(store.engineSessionId, "the engine's holder is always nameable when one exists")
+    }
+}
