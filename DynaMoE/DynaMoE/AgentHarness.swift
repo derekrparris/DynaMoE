@@ -4148,9 +4148,9 @@ public final class AgentHarness {
         // arriving while a LOCAL turn streams — the cloud turn is the one that can
         // register a tool from a context the engine knows nothing about. It does
         // NOT cover a cloud NEIGHBOUR, which never reads the sampler at all; what
-        // a cloud turn re-reads per step is `availableToolDefinitions`, a view of
-        // the shared `loadedTools` set, and keeping that set per turn is slice
-        // 5b-ii's problem rather than a deferral.
+        // a cloud turn re-reads per step is `availableToolDefinitions`, and that
+        // reads the TURN's own set (`AgentTurnToolSet`), so a neighbour's load
+        // never reaches this registry's readers.
         //
         // When the mode did NOT move and a neighbour is generating, this call is
         // a pure RE-ASSERTION of a value the surface already holds, so there is
@@ -4740,10 +4740,17 @@ public final class AgentHarness {
     /// Removes an installed tool from both the catalog and the loaded set.
     /// Needed by MCP teardown: a server that goes away must stop being offered
     /// to the model immediately, mid-generation included.
+    ///
+    /// The loaded-set removal goes through the router, so a teardown running
+    /// while a turn is bound reaches THAT turn's set rather than only the
+    /// process default. The catalog removal is what every other reader keys on
+    /// anyway: `availableToolDefinitions` refuses a name `tools` no longer holds,
+    /// which is what keeps a live turn from advertising a dead tool whose
+    /// execution would answer "Unknown tool".
     @discardableResult
     public func unregisterTool(named name: String) -> Bool {
-        let wasLoaded = loadedTools.removeValue(forKey: name) != nil
         let wasInstalled = tools.removeValue(forKey: name) != nil
+        let wasLoaded = mutateLoadedTools { $0.removeValue(forKey: name) != nil }
         if wasInstalled || wasLoaded {
             syncGrammar()
         }
@@ -4757,7 +4764,11 @@ public final class AgentHarness {
         guard !matching.isEmpty else { return 0 }
         for name in matching {
             tools.removeValue(forKey: name)
-            loadedTools.removeValue(forKey: name)
+        }
+        mutateLoadedTools { set in
+            for name in matching {
+                set.removeValue(forKey: name)
+            }
         }
         syncGrammar()
         return matching.count
@@ -4768,14 +4779,20 @@ public final class AgentHarness {
     /// changed tool list must not unload the tools that survived it.
     @discardableResult
     public func unregisterTools(named names: [String]) -> Int {
-        var removed = 0
-        for name in names {
-            let wasLoaded = loadedTools.removeValue(forKey: name) != nil
-            let wasInstalled = tools.removeValue(forKey: name) != nil
-            if wasLoaded || wasInstalled { removed += 1 }
+        var removed = Set<String>()
+        for name in names where tools.removeValue(forKey: name) != nil {
+            removed.insert(name)
         }
-        if removed > 0 { syncGrammar() }
-        return removed
+        let removedFromSet = mutateLoadedTools { set -> Set<String> in
+            var gone = Set<String>()
+            for name in names where set.removeValue(forKey: name) != nil {
+                gone.insert(name)
+            }
+            return gone
+        }
+        removed.formUnion(removedFromSet)
+        if !removed.isEmpty { syncGrammar() }
+        return removed.count
     }
 
     // MARK: - Tool Loading Lifecycle
@@ -5026,19 +5043,25 @@ public final class AgentHarness {
         // weights engine (covered by `isActive` above) and a scoped-mask turn
         // (covered by `registerAppTools` refusing while a mask is installed). A
         // cloud turn never consults the sampler at all: what it re-reads per step
-        // is `availableToolDefinitions`, which is a view of `loadedTools` — so
-        // the hazard a cloud neighbour has is the shared loaded SET, not this
-        // registry. That is slice 5b's per-turn-set work, not a deferral.
+        // is `availableToolDefinitions`, which reads the caller's own turn set
+        // (`AgentTurnToolSet`) — so a cloud neighbour's load is not this
+        // registry's hazard at all, and this rebuild needs no neighbour test.
         rebuildGrammarRegistry()
     }
 
     /// Applies a rebuild a live turn refused. Called where a tool is about to
     /// run: the engine is idle between steps, which is exactly the moment the
     /// registry may be rebuilt without disturbing a generation.
-    private func flushDeferredGrammarSync() {
+    ///
+    /// `toolSet` is the TURN's set, and it has to be passed rather than read from
+    /// the binding: a flush that ran outside `$activeTurnToolSet` rebuilt the
+    /// registry from the process default, so a turn's OWN `tools_load` was
+    /// advertised in its prompt and absent from its grammar mask. See
+    /// `executeTool`, which flushes inside the binding.
+    private func flushDeferredGrammarSync(toolSet: AgentTurnToolSet? = nil) {
         guard grammarSyncDeferred, !isRunScoped else { return }
         guard !CompletionEngine.shared.isActive else { return }
-        rebuildGrammarRegistry()
+        rebuildGrammarRegistry(toolSet: toolSet)
     }
 
     /// Applies a deferred rebuild at a turn's start, where the caller HOLDS the
@@ -5047,22 +5070,27 @@ public final class AgentHarness {
     /// moment a turn could safely heal a `tools_load` the engine refused to
     /// apply was also the moment that check turned it away, and the next step
     /// ran on the step-0 tool set.
-    public func flushDeferredGrammarSyncForTurn() {
+    ///
+    /// `toolSet` is that turn's own set for the same reason the engine-idle
+    /// flush takes one: the registry has to be derived from the surface the
+    /// turn's next prompt will advertise, not from whatever the process default
+    /// holds.
+    public func flushDeferredGrammarSyncForTurn(toolSet: AgentTurnToolSet? = nil) {
         guard grammarSyncDeferred, !isRunScoped else { return }
         // No neighbour test here, for the reason `syncGrammar` gives: the caller
         // HOLDS the engine slot and has not yet built its prompt, so its own
         // rebuild is the one moment this turn can heal a load the engine refused
         // to apply. A cloud neighbour reads `loadedTools`, not this registry.
-        rebuildGrammarRegistry()
+        rebuildGrammarRegistry(toolSet: toolSet)
     }
 
-    private func rebuildGrammarRegistry() {
+    private func rebuildGrammarRegistry(toolSet: AgentTurnToolSet? = nil) {
         // The sampler refuses while a scoped mask owns the registry, and that
         // refusal is atomic with the check. A refused rebuild stays deferred:
         // the loaded set is already current, and the next idle assertion
         // re-derives the registry from it.
         let installed = GrammarConstrainedSampler.registerAppTools(
-            availableToolDefinitions(mode: activeMode)
+            availableToolDefinitions(mode: activeMode, toolSet: toolSet)
         )
         grammarSyncDeferred = !installed
     }
@@ -5525,9 +5553,9 @@ public final class AgentHarness {
     /// the local turn's next token is drawn against.
     ///
     /// Deliberately one-directional. A cloud turn never READS this registry — its
-    /// next step re-reads `availableToolDefinitions`, which is a view of the
-    /// shared `loadedTools` set — so the reverse hazard is the loaded set's, not
-    /// this signal's.
+    /// next step re-reads `availableToolDefinitions`, which reads its own turn's
+    /// set (`AgentTurnToolSet`) — so there is no reverse hazard for this signal
+    /// to carry.
     ///
     /// So the window in which the registry may be rebuilt is "no turn is
     /// generating", which is a question only the window (the owner of the turn
@@ -5576,9 +5604,10 @@ public final class AgentHarness {
     ///
     /// Writes deliberately do NOT come through a mirror of this: `loadTool` is a
     /// change to the app's default set (Settings, MCP, a capability flip), while
-    /// `tools_load` inside a turn is a change to that turn's surface and goes
-    /// through `loadToolForCurrentTurn`. Keeping the two apart is what stops a
-    /// Settings reload from rewriting a live turn's advertised tools.
+    /// `tools_load`/`tools_unload` inside a turn change that turn's surface and
+    /// route through `mutateLoadedTools` (the bound `AgentTurnToolSet`).
+    /// Keeping the two apart is what stops a Settings reload from rewriting a
+    /// live turn's advertised tools.
     public var turnLoadedTools: [String: AgentTool] {
         AgentHarness.activeTurnToolSet?.snapshot ?? loadedTools
     }
@@ -5599,13 +5628,16 @@ public final class AgentHarness {
     /// exists to remove, with no symptom until a neighbour turned up.
     ///
     /// Returns whatever the mutation returns, so the callers keep their shapes.
+    ///
+    /// The turn's copy is mutated UNDER the set's own lock. The previous
+    /// snapshot-mutate-replaceAll round trip was a read-modify-write that two
+    /// concurrent steps could interleave, losing one change; and it went through
+    /// `replaceAll`, which clears plan mode's armed names, so a plan turn's own
+    /// `tools_load` silently disarmed the read core the mode had added.
     @discardableResult
     private func mutateLoadedTools<T>(_ body: (inout [String: AgentTool]) -> T) -> T {
         if let turnSet = AgentHarness.activeTurnToolSet {
-            var copy = turnSet.snapshot
-            let result = body(&copy)
-            turnSet.replaceAll(with: copy)
-            return result
+            return turnSet.mutate(body)
         }
         return body(&loadedTools)
     }
@@ -5617,11 +5649,19 @@ public final class AgentHarness {
     /// mode is enforced here as well as in `executeTool` because this array is
     /// what the prompt advertises, what the cloud path sends as its `tools`
     /// array, and what a per-turn grammar mask registers.
-    public func availableToolDefinitions(mode: AgentMode = .code) -> [ToolDefinition] {
+    ///
+    /// `toolSet` names the turn's surface explicitly, for the callers that must
+    /// derive the array for a turn they are not currently bound to (a grammar
+    /// rebuild the engine refused during a generation). Nil keeps the binding,
+    /// which is what every in-turn reader wants.
+    public func availableToolDefinitions(
+        mode: AgentMode = .code,
+        toolSet: AgentTurnToolSet? = nil
+    ) -> [ToolDefinition] {
         // This turn's own set where there is one: it is what the turn's
         // `tools_load` and search guard have been mutating, and what a cloud turn
         // re-reads on every step to build its `tools` array.
-        let loaded = turnLoadedTools
+        let loaded = toolSet?.snapshot ?? turnLoadedTools
         return loaded.keys.sorted().compactMap { name -> ToolDefinition? in
             if PlanModePolicy.withholds(name, in: mode) { return nil }
             // A tool left in `loadedTools` by a state transition (Skills was on
@@ -5629,6 +5669,13 @@ public final class AgentHarness {
             // capability is off: the prompt, the grammar mask and the cloud
             // `tools` array all read this array.
             if Self.toolUnavailableReason(name) != nil { return nil }
+            // The CATALOG is the authority on whether a name exists at all. A
+            // turn's set is a copy made when the turn began, so an MCP server
+            // torn down mid-generation leaves a name in that copy that `tools`
+            // no longer holds; advertising it made the model call a tool that
+            // answered "Unknown tool". `runToolInTurn` resolves against the
+            // catalog, so this is the same question asked one layer earlier.
+            guard tools[name] != nil else { return nil }
             return loaded[name]?.definition
         }
     }
@@ -7204,9 +7251,6 @@ public final class AgentHarness {
         // every test want.
         toolSet: AgentTurnToolSet? = nil
     ) async -> (resultJSON: String, record: ToolCallRecord, isCompleted: Bool, guardState: AgentRunGuardState) {
-        // A tool runs between steps, with the engine idle. That is the one
-        // moment a registry rebuild deferred during a generation can land.
-        flushDeferredGrammarSync()
         let effectiveMode = mode ?? activeMode
         // Bound for the whole call so a tool that takes no `mode:` parameter
         // (`tools_discover`, `tools_load`) answers for THIS turn rather than for
@@ -7224,7 +7268,14 @@ public final class AgentHarness {
         // patch will land on, so a `git checkout` while the card sat open is
         // refused instead of landing the patch somewhere the operator never saw.
         return await AgentHarness.$activeTurnToolSet.withValue(toolSet ?? AgentHarness.activeTurnToolSet) {
-            await AgentHarness.$executingTurnMode.withValue(effectiveMode) {
+            // A tool runs between steps, with the engine idle. That is the one
+            // moment a registry rebuild deferred during a generation can land —
+            // and it must be derived from THIS turn's set, which is why the
+            // flush happens INSIDE the binding. Outside it, the rebuild read the
+            // process default, so a tool this turn had just loaded was in its
+            // prompt and absent from its grammar mask.
+            flushDeferredGrammarSync(toolSet: toolSet)
+            return await AgentHarness.$executingTurnMode.withValue(effectiveMode) {
             await AgentHarness.$executingTurnId.withValue(turnId ?? AgentHarness.executingTurnId) {
                 // ONE effective session for the whole call, inherited from the
                 // enclosing tool if this one names none.

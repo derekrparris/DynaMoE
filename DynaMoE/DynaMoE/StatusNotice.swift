@@ -161,7 +161,6 @@ nonisolated enum StatusNoticePolicy {
         "Executing ",
         "Continuing agent multi-turn action",
         "Tool execution stopped by user",
-        "Action requires confirmation",
         "Stopping a background subagent so this turn can run",
         "Subagent report ready — relaying results to user",
         "Tool loop guard hit — ending the agent run",
@@ -174,8 +173,69 @@ nonisolated enum StatusNoticePolicy {
 
     /// True when `text` only narrates a turn's progress, which its own transcript
     /// row already shows. See `turnNarrationPhrases`.
+    ///
+    /// A phrase table alone is fragile: every new producer has to be taught to
+    /// it, and one that is missed floats over an unrelated chat. Callers that
+    /// already KNOW a line is the turn's own footer should say so explicitly
+    /// with `showStatus(..., narration: true)` rather than relying on the
+    /// matching here — see `outcome(...)`.
     static func isTurnNarration(_ text: String) -> Bool {
         turnNarrationPhrases.contains { text.contains($0) }
+    }
+
+    /// What a window notice becomes when a writer raises it.
+    ///
+    /// The identity decision lives here rather than inside `ContentView` for one
+    /// reason: it is the part with a rule in it, and a rule buried in a private
+    /// SwiftUI method can only be tested by reading it. `showStatus` mints the
+    /// serial and applies the result.
+    ///
+    /// A suppressed notice still reports an identity, and it must be one NO
+    /// rendered notice can hold: the callers that hold an identity so they can
+    /// retract their own pill (`clearStatus(ifIdentity:)`) are handed this one
+    /// and their retraction is correctly a no-op. The caller advances the serial
+    /// for that case, which is why `isSuppressed` hands back the SAME serial it
+    /// was given rather than inventing another.
+    enum Outcome: Equatable {
+        /// No pill is drawn. The identity is fresh and matches nothing on
+        /// screen, so retracting it cannot clear somebody else's notice.
+        case suppressed(StatusNotice.Identity)
+        /// A pill is drawn. `isRepeat` says the same sentence is already up, in
+        /// which case it keeps the standing identity so the fade does not re-run.
+        case rendered(StatusNotice.Identity, isRepeat: Bool)
+
+        var identity: StatusNotice.Identity {
+            switch self {
+            case .suppressed(let id): return id
+            case .rendered(let id, _): return id
+            }
+        }
+
+        var isSuppressed: Bool {
+            if case .suppressed = self { return true }
+            return false
+        }
+    }
+
+    /// Decides what one `showStatus` call does. `nextSerial` is the serial the
+    /// caller would mint for a new notice; for a suppressed one it is consumed
+    /// so no two suppressed notices share an identity either.
+    static func outcome(
+        text: String,
+        kind: StatusNotice.Kind,
+        narration: Bool,
+        source: StatusNotice.Source,
+        current: StatusNotice?,
+        nextSerial: UInt64
+    ) -> Outcome {
+        if narration || isTurnNarration(text) {
+            return .suppressed(StatusNotice.Identity(source: source, serial: nextSerial))
+        }
+        if isRepeat(text: text, kind: kind, source: source, current: current),
+           let current {
+            return .rendered(current.id, isRepeat: true)
+        }
+        return .rendered(StatusNotice.Identity(source: source, serial: nextSerial), isRepeat: false)
     }
 
     /// The notices one floating layer shows, furthest from the composer first.

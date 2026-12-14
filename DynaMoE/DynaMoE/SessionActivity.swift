@@ -7,8 +7,9 @@
 //  The window knows this as `TurnStore` (`TurnStore.swift`): the live turns,
 //  keyed by the conversation each writes into. Several of them can be in flight
 //  at once — the engine and the on-device model are each held at capacity one,
-//  the shared agent surface admits one agent turn, and a plain-chat cloud turn
-//  contends for none of them — so the store answers "may this send start", and
+//  the shared agent surface is held one MODE at a time (several turns may share
+//  it), and a plain-chat cloud turn contends for none of them — so the store
+//  answers "may this send start", and
 //  each conversation's composer draws its own Stop from its own record. It is
 //  not enough to answer "which rows in the left pane are live, and are they
 //  local or remote", which is the question the sidebar asks once per row, per
@@ -126,17 +127,35 @@ nonisolated struct SessionActivity: Equatable, Sendable, Identifiable {
         case streaming
         /// Spending time in a tool call rather than in the model.
         case runningTool
+        /// PARKED on a human: a tool call is waiting for the operator to approve
+        /// or reject it.
+        ///
+        /// Distinct from `runningTool` because the time is a person's, not the
+        /// model's — and distinct from `queued` because the turn DOES hold its
+        /// slot. Without this a background agent waiting on a card in another
+        /// chat wore the same working pulse as one producing tokens, so an
+        /// agent could sit still indefinitely with no cue anywhere on screen.
+        case awaitingApproval
 
         /// Whether the row should carry the working pulse.
         ///
         /// A queued turn is NOT working: it is waiting, and a pulse would claim
-        /// progress that is not happening. That is what `clock` is for.
+        /// progress that is not happening. That is what `clock` is for. An
+        /// awaiting-approval turn is waiting on a human for the same reason.
         var isWorking: Bool {
             switch self {
-            case .queued: return false
+            case .queued, .awaitingApproval: return false
             case .preparing, .streaming, .runningTool: return true
             }
         }
+
+        /// Whether a turn in this phase holds the single generation slot.
+        ///
+        /// A queued send has not claimed it yet; everything else has, including
+        /// a turn parked on approval (the engine turn stays live across its
+        /// steps). The bottom model pill reads this, so a parked SEND cannot
+        /// make it say the engine is busy.
+        var holdsEngineSlot: Bool { self != .queued }
     }
 
     var id: UUID { sessionId }
@@ -186,11 +205,15 @@ final class SessionActivityRegistry: ObservableObject {
     /// `SubagentManager.liveRunSessionIds`.
     var runningSessionIds: Set<UUID> { Set(activities.keys) }
 
-    /// True while any conversation is on the weights engine. At most one row
-    /// may ever show the local mark — the engine is single-flight — and this is
-    /// what the bottom status pill reads so it cannot disagree with them.
+    /// True while any conversation is actually holding the weights engine. At
+    /// most one row may ever show the local mark — the engine is single-flight —
+    /// and this is what the bottom status pill reads so it cannot disagree.
+    ///
+    /// A QUEUED send is excluded: it has not claimed the slot, so its row draws
+    /// the waiting clock, and greening the pill for it claimed the engine was
+    /// busy with work it had not begun.
     var hasLocalTurn: Bool {
-        activities.values.contains { $0.kind.isLocalWeights }
+        activities.values.contains { $0.kind.isLocalWeights && $0.phase.holdsEngineSlot }
     }
 
     /// True while any conversation is working, local or remote.
@@ -282,6 +305,12 @@ extension SessionActivity {
             case .localWeights: return "Local model — running a tool"
             case .appleFoundationModel: return "Apple Foundation Model — running a tool"
             case .cloud: return "\(cloudName) — running a tool"
+            }
+        case .awaitingApproval:
+            switch kind {
+            case .localWeights: return "Local model — waiting for your approval to run a tool"
+            case .appleFoundationModel: return "Apple Foundation Model — waiting for your approval to run a tool"
+            case .cloud: return "\(cloudName) — waiting for your approval to run a tool"
             }
         }
     }

@@ -724,11 +724,16 @@ final class TurnGrammarWriterTests: XCTestCase {
 
     private var savedRegistry: GrammarToolRegistry!
     private var savedMode: AgentMode!
+    private var savedLoadedTools: [String: AgentTool]!
 
     override func setUp() {
         super.setUp()
         savedRegistry = GrammarConstrainedSampler.shared.snapshotRegistry()
         savedMode = AgentHarness.shared.activeMode
+        // The process-wide loaded set is mutated by the `tools_load` case below,
+        // and restoring only the registry left every LATER suite reading a set
+        // this one had unloaded a core tool from.
+        savedLoadedTools = AgentHarness.shared.loadedTools
     }
 
     override func tearDown() {
@@ -736,7 +741,22 @@ final class TurnGrammarWriterTests: XCTestCase {
         // rebuilds from the harness catalog, so the snapshot restore is last.
         AgentHarness.shared.setActiveMode(savedMode)
         GrammarConstrainedSampler.shared.restoreRegistry(savedRegistry)
+        restoreLoadedTools()
         super.tearDown()
+    }
+
+    /// Puts the process-wide loaded set back exactly as `setUp` found it: a name
+    /// this suite loaded is unloaded, and a name it unloaded is loaded again
+    /// from the catalog. Restoring the NAMES rather than calling
+    /// `resetLoadedToolsToCore` keeps a neighbour suite's extra loads intact.
+    private func restoreLoadedTools() {
+        let current = AgentHarness.shared.loadedTools
+        for name in current.keys where savedLoadedTools[name] == nil {
+            _ = try? AgentHarness.shared.unloadTool(named: name)
+        }
+        for name in savedLoadedTools.keys where current[name] == nil {
+            _ = try? AgentHarness.shared.loadTool(named: name)
+        }
     }
 
     /// Invariant 4. A same-mode re-assertion while a neighbour generates defers
@@ -745,7 +765,15 @@ final class TurnGrammarWriterTests: XCTestCase {
     /// The mode is asserted twice so the SECOND call is the re-assertion case
     /// (the first is the flip, which must still rebuild — a plan turn's grammar
     /// has to arrive before its first token).
-    func testASameModeReassertionDefersWhileANeighbourGenerates() {
+    func testASameModeReassertionDefersWhileANeighbourGenerates() throws {
+        // `setActiveMode` defers on `CompletionEngine.isActive` as well, so a
+        // live engine would satisfy the assertion below without ever reaching
+        // the neighbour guard this case exists for. A scoped mask left by
+        // another suite makes it true, so skip rather than pass vacuously.
+        try XCTSkipIf(
+            CompletionEngine.shared.isActive,
+            "a live engine makes the neighbouring guard ambiguous"
+        )
         AgentHarness.shared.setActiveMode(.code)
         let settled = GrammarConstrainedSampler.shared.snapshotRegistry()
         XCTAssertFalse(settled.names.isEmpty, "the harness has a catalog to install")
@@ -1049,6 +1077,92 @@ final class TurnToolSetTests: XCTestCase {
         XCTAssertFalse(copy.isLoaded("web_search"))
     }
 
+    /// Invariant (e) as the HARNESS sees it: the router writes the bound turn's
+    /// set, not the process default, and never a neighbour's.
+    ///
+    /// The case above compares two separately allocated boxes, which cannot
+    /// catch `mutateLoadedTools` writing the wrong one. This drives the real
+    /// path — a turn set bound with `$activeTurnToolSet`, `unloadTool` reaching
+    /// `mutateLoadedTools` — so a router that forgot the branch fails here.
+    func testOneTurnsUnloadThroughTheHarnessLeavesTheNeighbourAlone() throws {
+        let probe = StubTool(name: "zz_router_probe")
+        AgentHarness.shared.registerTool(probe)
+        defer { AgentHarness.shared.unregisterTool(named: "zz_router_probe") }
+
+        let mine = set([], sessionId: chatA)
+        mine.insert(probe, named: "zz_router_probe")
+        let neighbour = set([], sessionId: chatB)
+        neighbour.insert(probe, named: "zz_router_probe")
+
+        AgentHarness.$activeTurnToolSet.withValue(mine) {
+            XCTAssertTrue(AgentHarness.shared.isToolLoaded("zz_router_probe"))
+            _ = try? AgentHarness.shared.unloadTool(named: "zz_router_probe")
+            XCTAssertFalse(
+                AgentHarness.shared.isToolLoaded("zz_router_probe"),
+                "the bound turn's own set is the one the router wrote"
+            )
+        }
+
+        XCTAssertFalse(mine.isLoaded("zz_router_probe"))
+        XCTAssertTrue(
+            neighbour.isLoaded("zz_router_probe"),
+            "the neighbour's set is untouched by the other turn's unload"
+        )
+    }
+
+    /// The grammar registry derives from the set it is HANDED, not from the
+    /// process default. This is defect 1's mechanism: a turn's own `tools_load`
+    /// has to reach the mask, and a flush outside the binding read the default.
+    func testTheDefinitionListComesFromTheNamedSetNotTheProcessDefault() throws {
+        let probe = StubTool(name: "zz_def_probe")
+        AgentHarness.shared.registerTool(probe)
+        defer { AgentHarness.shared.unregisterTool(named: "zz_def_probe") }
+        // Only the TURN's set holds it: the process default does not.
+        _ = try? AgentHarness.shared.unloadTool(named: "zz_def_probe")
+
+        let turnSet = set([], sessionId: chatA)
+        turnSet.insert(probe, named: "zz_def_probe")
+        let names = AgentHarness.shared
+            .availableToolDefinitions(mode: .code, toolSet: turnSet)
+            .map { $0.function.name }
+        XCTAssertTrue(
+            names.contains("zz_def_probe"),
+            "the named set is the surface the registry must reflect"
+        )
+        XCTAssertFalse(
+            AgentHarness.shared.loadedTools["zz_def_probe"] != nil,
+            "precondition: the process default does not hold it"
+        )
+    }
+
+    /// A name the CATALOG no longer holds is not advertised, even if a turn's
+    /// set still names it. MCP teardown removes a dead tool from `tools` on the
+    /// spot; a live turn's copy would otherwise be offered a tool that answers
+    /// "Unknown tool".
+    func testADeadToolInATurnSetIsNotAdvertised() {
+        let turnSet = set([], sessionId: chatA)
+        turnSet.insert(StubTool(name: "zz_dead_probe"), named: "zz_dead_probe")
+        let names = AgentHarness.shared
+            .availableToolDefinitions(mode: .code, toolSet: turnSet)
+            .map { $0.function.name }
+        XCTAssertFalse(names.contains("zz_dead_probe"))
+    }
+
+    /// A `tools_load` through the router leaves plan mode's armed core intact.
+    /// `replaceAll` used to clear it, so a plan turn's own load disarmed the read
+    /// tools the mode had added.
+    func testALoadThroughMutateKeepsPlanModesArmedCore() {
+        let turnSet = set([], sessionId: chatA)
+        turnSet.armForPlanMode(StubTool(name: "file_read"), named: "file_read")
+        turnSet.mutate { $0["web_fetch"] = StubTool(name: "web_fetch") }
+        XCTAssertTrue(turnSet.isLoaded("web_fetch"))
+        XCTAssertEqual(
+            turnSet.planModeArmedNames,
+            ["file_read"],
+            "a mid-run load must not disarm what plan mode added"
+        )
+    }
+
     /// A minimal tool, so these cases need no catalog entry and no registered
     /// behavior. `definition` is the only member the set ever touches.
     private struct StubTool: AgentTool {
@@ -1225,18 +1339,157 @@ final class CloudActivationEnginePathTests: XCTestCase {
         )
     }
 
-    /// Two local turns cannot coexist, so the guard that reads this set can never
-    /// mistake a NEIGHBOUR for the holder: at most one id is ever in it.
-    func testAtMostOneConversationEverHoldsTheEngine() {
+    /// The SEND GATE refuses a second engine turn while one is live, naming the
+    /// holder. This is the gate-level witness the old case lacked: it created
+    /// two local records and asserted `count <= 2`, which proved the store
+    /// records what it is told and nothing about `handleSendMessage`.
+    func testTheSendGateRefusesASecondEngineTurnAndNamesTheHolder() {
         var store = TurnStore()
-        _ = store.begin(sessionId: UUID(), isContinuation: false, kind: .localWeights, runsAgentLoop: false, agentMode: .code)
-        _ = store.begin(sessionId: UUID(), isContinuation: true, kind: .localWeights, runsAgentLoop: false, agentMode: .code)
-        XCTAssertLessThanOrEqual(
-            store.engineSessionIds.count,
-            2,
-            "the store records what it is told; the SEND GATE is what holds this to one"
+        let holder = UUID()
+        _ = store.begin(
+            sessionId: holder,
+            isContinuation: false,
+            kind: .localWeights,
+            runsAgentLoop: false,
+            agentMode: .code
         )
-        XCTAssertNotNil(store.engineSessionId, "the engine's holder is always nameable when one exists")
+        let newcomer = UUID()
+        XCTAssertEqual(
+            store.sendGateVerdict(
+                for: TurnAdmission(kind: .localWeights, runsAgentLoop: false),
+                sessionId: newcomer,
+                sendMode: .code
+            ),
+            .refusedEngineBusy(holder: holder)
+        )
+    }
+
+    /// A CLOUD send is admitted beside a live cloud turn — the concurrency this
+    /// slice exists for — and refused only when its OWN conversation is busy.
+    func testTheSendGateAdmitsACloudSendBesideALiveCloudTurn() {
+        var store = TurnStore()
+        let running = UUID()
+        _ = store.begin(
+            sessionId: running,
+            isContinuation: false,
+            kind: .cloud(providerId: "synthetic"),
+            runsAgentLoop: false,
+            agentMode: .code
+        )
+        let newcomer = UUID()
+        let cloudSend = TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: false)
+        XCTAssertEqual(
+            store.sendGateVerdict(for: cloudSend, sessionId: newcomer, sendMode: .code),
+            .allowed,
+            "a plain-chat cloud send contends for nothing"
+        )
+        XCTAssertEqual(
+            store.sendGateVerdict(for: cloudSend, sessionId: running, sendMode: .code),
+            .refusedConversationBusy,
+            "but it may not double up on its own transcript"
+        )
+    }
+
+    /// A send PARKED for the engine is one conversation's wait, and it must not
+    /// block a DIFFERENT conversation's cloud send: waiting is a property of the
+    /// queue, not of the window.
+    func testAQueuedSendDoesNotBlockAnotherChatsCloudSend() {
+        var store = TurnStore()
+        let waitingChat = UUID()
+        _ = store.park(
+            sessionId: waitingChat,
+            kind: .localWeights,
+            runsAgentLoop: false,
+            agentMode: .code
+        )
+        // Its own conversation is busy while the send waits.
+        XCTAssertEqual(
+            store.sendGateVerdict(
+                for: TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: false),
+                sessionId: waitingChat,
+                sendMode: .code
+            ),
+            .refusedConversationBusy
+        )
+        // A neighbour's cloud send contends for nothing it holds.
+        XCTAssertEqual(
+            store.sendGateVerdict(
+                for: TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: false),
+                sessionId: UUID(),
+                sendMode: .code
+            ),
+            .allowed
+        )
+    }
+
+    /// A local send is refused while the engine is held, whatever the holder's
+    /// backend shape, and an on-device send is refused only by an on-device
+    /// turn — not by a cloud neighbour.
+    func testTheSendGateRefusesOnlyTheResourceEachBackendClaims() {
+        var store = TurnStore()
+        let cloud = UUID()
+        _ = store.begin(
+            sessionId: cloud,
+            isContinuation: false,
+            kind: .cloud(providerId: "synthetic"),
+            runsAgentLoop: false,
+            agentMode: .code
+        )
+        // A cloud turn holds no engine slot: a local send is admitted onto the
+        // single-flight engine beside it.
+        XCTAssertEqual(
+            store.sendGateVerdict(
+                for: TurnAdmission(kind: .localWeights, runsAgentLoop: false),
+                sessionId: UUID(),
+                sendMode: .code
+            ),
+            .allowed
+        )
+        // The on-device model is held at capacity one by an AFM turn, and a
+        // second AFM send names the holder.
+        let afm = UUID()
+        _ = store.begin(
+            sessionId: afm,
+            isContinuation: false,
+            kind: .appleFoundationModel,
+            runsAgentLoop: false,
+            agentMode: .code
+        )
+        XCTAssertEqual(
+            store.sendGateVerdict(
+                for: TurnAdmission(kind: .appleFoundationModel, runsAgentLoop: false),
+                sessionId: UUID(),
+                sendMode: .code
+            ),
+            .refusedAppleFoundationModelBusy(holder: afm)
+        )
+    }
+
+    /// Two agent turns may share a mode; a second one in a DIFFERENT mode is
+    /// refused and told which mode the live one holds.
+    func testTheSendGateRefusesADifferentAgentModeAndNamesTheHeldMode() {
+        var store = TurnStore()
+        let planTurn = UUID()
+        _ = store.begin(
+            sessionId: planTurn,
+            isContinuation: false,
+            kind: .localWeights,
+            runsAgentLoop: true,
+            agentMode: .plan
+        )
+        // Same mode is agreement, so a plan send is admitted (on a cloud backend
+        // so the engine guard does not mask the mode answer).
+        let cloudPlan = TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: true)
+        XCTAssertEqual(
+            store.sendGateVerdict(for: cloudPlan, sessionId: UUID(), sendMode: .plan),
+            .allowed
+        )
+        // A code send is refused, and the verdict says the live turn is a PLAN
+        // one — which is the mode the refusal notice has to name.
+        XCTAssertEqual(
+            store.sendGateVerdict(for: cloudPlan, sessionId: UUID(), sendMode: .code),
+            .refusedAgentModeConflict(sessions: [planTurn], held: .plan)
+        )
     }
 }
 
@@ -1270,7 +1523,6 @@ final class TurnNoticeScopeTests: XCTestCase {
             "📨 Subagent report ready — relaying results to user...",
             "⏸ Stopping a background subagent so this turn can run…",
             "⏹ Tool execution stopped by user.",
-            "🛡️ Action requires confirmation: file_write",
             "🛡️ Tool loop guard hit — ending the agent run.",
         ]
         for text in narration {
@@ -1294,6 +1546,11 @@ final class TurnNoticeScopeTests: XCTestCase {
             "⏳ This agent step waited 120s for the engine and gave up. The message was not sent.",
             "⏳ 2 live turns are already in Code Mode. Send again when one finishes.",
             "🛡️ Tool loop guard hit — forcing final answer...",
+            // An approval is a decision only the reader can make, and its card
+            // lives in ITS conversation's transcript. It is the one turn line
+            // that must never be suppressed: a background agent parked on a
+            // card would otherwise be invisible everywhere.
+            "🛡️ Action requires confirmation: file_write",
             "🗂 Compacting 42 messages via Apple Foundation Model…",
             "🍎 Apple Foundation Model active.",
             "❌ Engine load failed: no shards",
@@ -1307,38 +1564,86 @@ final class TurnNoticeScopeTests: XCTestCase {
     }
 
     /// The composer copy a turn raises must be retractable, and retracting it
-    /// must not touch the pill that replaced it. A suppressed notice therefore
-    /// carries a serial no other notice can hold.
+    /// must not touch the pill that replaced it.
+    ///
+    /// This used to assert that two literals differed, which proved nothing.
+    /// What actually holds the rule is `StatusNoticePolicy.outcome`: a
+    /// suppressed notice consumes the serial it was handed, so its identity is
+    /// the one the caller minted for a notice that never rendered, and a
+    /// `clearStatus(ifIdentity:)` with it is a no-op against any standing pill.
     func testASuppressedNoticeCannotRetractSomeoneElsesPill() {
         let apple = StatusNoticePolicy.appleFoundationModelGeneratingText
-        XCTAssertTrue(StatusNoticePolicy.isTurnNarration(apple))
-
-        // Two notices that are NOT the same identity, which is what makes a
-        // mismatched retraction a no-op rather than a silent wipe.
-        let first = StatusNotice.Identity(source: .window, serial: 1)
-        let second = StatusNotice.Identity(source: .window, serial: 2)
-        XCTAssertNotEqual(first, second)
+        let standing = StatusNotice(
+            id: StatusNotice.Identity(source: .window, serial: 7),
+            kind: .progress,
+            text: "🍎 Apple Foundation Model — generating…"
+        )
+        let outcome = StatusNoticePolicy.outcome(
+            text: apple,
+            kind: .progress,
+            narration: false,
+            source: .window,
+            current: standing,
+            nextSerial: 8
+        )
+        guard case .suppressed(let identity) = outcome else {
+            return XCTFail("an AFM generating open is narration and must not render")
+        }
+        XCTAssertEqual(identity.serial, 8, "the suppressed notice consumes its own serial")
+        XCTAssertNotEqual(identity, standing.id, "retracting it cannot clear the standing pill")
     }
 
-    /// A turn-scoped pill is only raised while exactly one conversation is doing
-    /// work. With two live turns there is no honest answer to "which chat is
-    /// this about" for a reader looking at a third.
-    @MainActor
-    func testATurnScopedPillIsWithheldWhileTwoTurnsAreLive() {
-        var store = TurnStore()
-        let local = UUID()
-        _ = store.begin(sessionId: local, isContinuation: false, kind: .localWeights, runsAgentLoop: false, agentMode: .code)
+    /// The whole point of `narration: true`: a line whose wording is not in the
+    /// phrase table is still suppressed when its writer says it is the turn's
+    /// own footer. This is the defect two producers (the cloud end line and the
+    /// agent run-end lines) shipped with.
+    func testAnExplicitNarrationFlagSuppressesWithoutAPhrase() {
+        let cloudEnd = "☁️ Synthetic — 1,234 in / 456 out · $0.002 · 4.20 s · 45.1 tok/s"
+        XCTAssertFalse(
+            StatusNoticePolicy.isTurnNarration(cloudEnd),
+            "precondition: this exact line is NOT in the phrase table"
+        )
+        let outcome = StatusNoticePolicy.outcome(
+            text: cloudEnd,
+            kind: .info,
+            narration: true,
+            source: .window,
+            current: nil,
+            nextSerial: 3
+        )
+        XCTAssertTrue(outcome.isSuppressed)
+    }
+
+    /// A repeat keeps the standing identity so its fade does not re-run, and a
+    /// new sentence gets the serial it was handed.
+    func testARepeatKeepsItsIdentityAndANewLineTakesTheSerial() {
+        let standing = StatusNotice(
+            id: StatusNotice.Identity(source: .window, serial: 4),
+            kind: .info,
+            text: "⏹ Generation stopped by user."
+        )
+        let repeatOutcome = StatusNoticePolicy.outcome(
+            text: standing.text,
+            kind: .info,
+            narration: false,
+            source: .window,
+            current: standing,
+            nextSerial: 5
+        )
+        XCTAssertEqual(repeatOutcome, .rendered(standing.id, isRepeat: true))
+
+        let freshOutcome = StatusNoticePolicy.outcome(
+            text: "⚠️ Something else entirely.",
+            kind: .warning,
+            narration: false,
+            source: .window,
+            current: standing,
+            nextSerial: 6
+        )
         XCTAssertEqual(
-            store.soleLiveSessionId,
-            local,
-            "one live turn names itself, so a turn-scoped pill is unambiguous"
-        )
-
-        let cloud = UUID()
-        _ = store.begin(sessionId: cloud, isContinuation: false, kind: .cloud(providerId: "synthetic"), runsAgentLoop: false, agentMode: .code)
-        XCTAssertNil(
-            store.soleLiveSessionId,
-            "two live turns have no single owner, so a turn-scoped pill must say nothing"
+            freshOutcome,
+            .rendered(StatusNotice.Identity(source: .window, serial: 6), isRepeat: false)
         )
     }
+
 }

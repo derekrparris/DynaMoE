@@ -54,6 +54,35 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertTrue(registry.hasLocalTurn)
     }
 
+    /// A PARKED send has not claimed the engine, so it must not green the pill
+    /// that says the engine is busy. The row draws the waiting clock; the pill
+    /// follows it.
+    func testHasLocalTurnExcludesAQueuedSend() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, kind: .localWeights, phase: .queued))
+        XCTAssertFalse(
+            registry.hasLocalTurn,
+            "a send waiting for the slot is not holding the engine"
+        )
+        registry.setPhase(.preparing, for: session)
+        XCTAssertTrue(registry.hasLocalTurn, "the claim is the answer, and preparing holds it")
+    }
+
+    /// A turn parked on approval still holds its engine turn, so it keeps the
+    /// pill green — but it is not WORKING, which is what the row cares about.
+    func testAnAwaitingApprovalTurnHoldsTheSlotButIsNotWorking() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, kind: .localWeights, phase: .awaitingApproval))
+        XCTAssertTrue(registry.hasLocalTurn)
+        XCTAssertFalse(SessionActivity.Phase.awaitingApproval.isWorking)
+        XCTAssertTrue(
+            SessionActivity.Phase.awaitingApproval.holdsEngineSlot,
+            "an approval parks a LIVE turn, which still owns its engine turn"
+        )
+    }
+
     // MARK: - Write discipline (the per-frame redraw guard)
 
     /// A caller that re-asserts its state on every streamed frame must not
@@ -207,9 +236,21 @@ final class SessionActivityLogicTests: XCTestCase {
 
     func testOnlyAWorkingPhasePulses() {
         XCTAssertFalse(SessionActivity.Phase.queued.isWorking, "waiting is not progress")
+        XCTAssertFalse(
+            SessionActivity.Phase.awaitingApproval.isWorking,
+            "waiting on a human is not progress either"
+        )
         XCTAssertTrue(SessionActivity.Phase.preparing.isWorking)
         XCTAssertTrue(SessionActivity.Phase.streaming.isWorking)
         XCTAssertTrue(SessionActivity.Phase.runningTool.isWorking)
+    }
+
+    func testOnlyAQueuedPhaseIsOffTheEngine() {
+        XCTAssertFalse(SessionActivity.Phase.queued.holdsEngineSlot)
+        XCTAssertTrue(SessionActivity.Phase.preparing.holdsEngineSlot)
+        XCTAssertTrue(SessionActivity.Phase.streaming.holdsEngineSlot)
+        XCTAssertTrue(SessionActivity.Phase.runningTool.holdsEngineSlot)
+        XCTAssertTrue(SessionActivity.Phase.awaitingApproval.holdsEngineSlot)
     }
 
     func testTooltipNamesTheBackendAndTheActivity() {
@@ -233,6 +274,12 @@ final class SessionActivityLogicTests: XCTestCase {
 
         let queued = activity(kind: .localWeights, phase: .queued)
         XCTAssertTrue(queued.tooltip.lowercased().contains("waiting"))
+
+        let waitingOnHuman = activity(kind: .localWeights, phase: .awaitingApproval)
+        XCTAssertTrue(waitingOnHuman.tooltip.contains("approval"))
+        let cloudApproval = activity(kind: .cloud(providerId: "p"), phase: .awaitingApproval, providerName: "P")
+        XCTAssertTrue(cloudApproval.tooltip.contains("P"))
+        XCTAssertTrue(cloudApproval.tooltip.contains("approval"))
     }
 
     // MARK: - Backend precedence

@@ -293,6 +293,11 @@ struct ContentView: View {
     /// dismissal timer.
     @State private var statusSerial: UInt64 = 0
     @State private var statusDismissTask: Task<Void, Never>? = nil
+    /// The identity of the "Engine load failed" pill, so a later successful load
+    /// retracts THAT notice and not whichever one is on screen by then. A
+    /// bare `clearStatus()` used to wipe another chat's pill when a load it did
+    /// not raise finished afterwards.
+    @State private var loadFailureNoticeId: StatusNotice.Identity? = nil
     /// Deferred relaunches: a send that preempts a background turn, or waits
     /// out a busy slot, queues itself on a `Task` that re-calls the send once
     /// the engine is free. Nothing else cancelled those tasks, so a Stop left
@@ -1427,6 +1432,12 @@ struct ContentView: View {
             // The engine for this path may still be installing; wait for that
             // specific load rather than sending against the previous model.
             if isLoadingModel { await modelLoadTask?.value }
+            // The turn samples from the window's @State profile, and the engine
+            // already holding this model is exactly the case that used to skip
+            // applying it — a cloud chat selected in between left ITS profile on
+            // those values, and the local turn ran with it. The send path is the
+            // last chance to restore, so it does so here as well as on selection.
+            applyLocalConversationProfile(for: session)
             return isEngineUsable(forPath: targetPath)
         }
         if let model = resolvedDiscoveredModel(forPath: targetPath, session: session) {
@@ -1480,6 +1491,26 @@ struct ContentView: View {
             provider: cloud.provider,
             providerModelId: cloud.providerModelId
         )
+    }
+
+    /// Applies the sampling profile of a LOCAL conversation to the window's
+    /// `@State` values.
+    ///
+    /// The counterpart to `prepareCloudTurnWithoutEngine`. A cloud conversation
+    /// applies its profile when it becomes current; selecting back to a local
+    /// chat whose engine is already installed takes no branch that restores,
+    /// so without this the local turn kept the cloud model's temperature,
+    /// penalties, system prompt and JetSpec settings. Called from selection and
+    /// from the send path, because either can be the first to see the return.
+    private func applyLocalConversationProfile(for session: ChatSession) {
+        // The conversation's own model, else the model the engine already
+        // holds, else the app default. Never a cloud model's key: this is the
+        // LOCAL half of the profile decision.
+        let modelKey = session.selectedModelPath
+            ?? activeLoadedModelPath
+            ?? localModelManager.getDefaultOrFirstModel()?.id
+        guard let modelKey, !CloudModelAddress.isCloudPath(modelKey) else { return }
+        applyProfile(ModelProfileManager.shared.getActiveProfile(for: modelKey), for: modelKey)
     }
 
     /// Whether the engine, summary, and tokenizer for `path` are installed and
@@ -2297,7 +2328,8 @@ struct ContentView: View {
     private func showStatus(
         _ text: String,
         kind: StatusNotice.Kind? = nil,
-        sessionId: UUID? = nil
+        sessionId: UUID? = nil,
+        narration: Bool = false
     ) -> StatusNotice.Identity {
         let resolved = kind ?? StatusNoticePolicy.kind(for: text)
         assert(
@@ -2310,28 +2342,27 @@ struct ContentView: View {
         // scoped slot, so with two turns live it narrated one chat's work over
         // whichever chat the reader was in — and the row it was duplicating was
         // not even on screen at the time.
-        guard !StatusNoticePolicy.isTurnNarration(text) else {
-            // A fresh serial that belongs to no notice: the callers that hold an
-            // identity in order to retract their own pill (`clearStatus(ifIdentity:)`)
-            // must not be handed one that matches somebody else's. Nothing renders
-            // for this id, so a retraction of it is correctly a no-op.
-            statusSerial &+= 1
-            return StatusNotice.Identity(source: .window, serial: statusSerial)
+        //
+        // `narration` is the explicit half of that rule. A phrase table has to
+        // be taught every new line, and two producers (a cloud turn's end
+        // figures and the agent run-end lines) had already drifted past it; a
+        // writer that KNOWS its line is the turn's own footer says so here.
+        // The identity decision itself lives in the policy so its rule is
+        // testable without a window — see `StatusNoticePolicy.outcome`.
+        statusSerial &+= 1
+        let outcome = StatusNoticePolicy.outcome(
+            text: text,
+            kind: resolved,
+            narration: narration,
+            source: .window,
+            current: statusNotice,
+            nextSerial: statusSerial
+        )
+        guard case .rendered(let identity, let isRepeat) = outcome else {
+            return outcome.identity
         }
         statusDismissTask?.cancel()
         statusDismissTask = nil
-        // A repeat of what is already on screen keeps its identity, so it does
-        // not re-run the fade, but it does restart the dismissal timer.
-        let isRepeat = StatusNoticePolicy.isRepeat(
-            text: text, kind: resolved, source: .window, current: statusNotice
-        )
-        let identity: StatusNotice.Identity
-        if isRepeat, let current = statusNotice {
-            identity = current.id
-        } else {
-            statusSerial &+= 1
-            identity = StatusNotice.Identity(source: .window, serial: statusSerial)
-        }
         statusNotice = StatusNotice(id: identity, kind: resolved, text: text)
         // Every notice states its scope: a work pill belongs to one conversation
         // and must not float over another, while the rest are about the app.
@@ -2847,6 +2878,18 @@ struct ContentView: View {
                     let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: targetPath)
                     applyProfile(preferredProfile, for: targetPath)
                 }
+            } else {
+                // The engine already holds this chat's model (or the chat has
+                // no stored path yet), so nothing is switched and NOTHING
+                // restored the window's sampling profile. A cloud chat selected
+                // in between applied ITS profile to these @State values, and
+                // because slice 5a stopped the engine moving on a cloud
+                // selection, the comparison above no longer sees a difference on
+                // the way back — so the local turn sampled with the cloud
+                // model's temperature, penalties and system prompt until a real
+                // switch. Applying the conversation's own profile here is the
+                // return half of the cloud activation's.
+                applyLocalConversationProfile(for: session)
             }
         }
         .onChange(of: sessionPersistRevision) { _ in
@@ -4926,19 +4969,51 @@ struct ContentView: View {
         //    `TurnStore.agentModeConflicts`);
         //  * a PLAIN-CHAT CLOUD turn conflicts with nothing but its own
         //    conversation, which is the concurrency this slice adds.
-        guard turns.record(currentSessionId) == nil else { return false }
-        if sendUsesEngine, hasLiveEngineTurn {
+        //
+        // The whole resource half is one pure verdict now — see
+        // `TurnStore.sendGateVerdict` — so the conditions live where a test can
+        // witness them rather than inline in this method.
+        let sendMode = sessions[sessionIdx].agentMode ?? .code
+        switch turns.sendGateVerdict(
+            for: admission.turn,
+            sessionId: currentSessionId,
+            sendMode: sendMode
+        ) {
+        case .allowed:
+            break
+        case .refusedConversationBusy:
+            return false
+        case .refusedEngineBusy:
             // Silent, as before: the drag-to-here send path and the dequeued
             // prompt both rely on `false` meaning "keep what you have", and the
             // composer already draws this chat's own turn as a Stop control.
             return false
-        }
-        if sendKind.isAppleFoundationModel, turns.hasAppleFoundationModelTurn {
-            let busyIn = turns.afmSessionIds
-                .compactMap { id in sessions.first(where: { $0.id == id }) }
-                .first?.title ?? "another conversation"
+        case .refusedAppleFoundationModelBusy(let holder):
+            let busyIn = holder
+                .flatMap { id in sessions.first(where: { $0.id == id }) }?
+                .title ?? "another conversation"
             showStatus(
                 "🍎 The on-device model is answering in \(busyIn). Send again when that turn finishes.",
+                sessionId: currentSessionId
+            )
+            return false
+        case .refusedAgentModeConflict(let conflicting, let held):
+            let names = conflicting
+                .compactMap { id in sessions.first(where: { $0.id == id })?.title }
+            let busyIn = names.isEmpty
+                ? (conflicting.count == 1 ? "another conversation" : "\(conflicting.count) other conversations")
+                : names.joined(separator: ", ")
+            // The holder is running the mode this send is NOT, so name that one
+            // rather than the send's own. Numbered separately from `busyIn`: a
+            // named pair is "A, B" with no count in it, but the unnamed fallback
+            // already carries one, and "2 other conversations are running 2 code
+            // agent turns" says it twice.
+            let heldLabel = held == .plan ? "plan" : "code"
+            let whatTheyRun = conflicting.count == 1
+                ? "a \(heldLabel) agent turn"
+                : "\(heldLabel) agent turns"
+            showStatus(
+                "⏳ \(busyIn) \(conflicting.count == 1 ? "is" : "are") running \(whatTheyRun). Two agent turns cannot use different modes at once — finish \(conflicting.count == 1 ? "that one" : "those"), or match the mode. Plain chat can run alongside.",
                 sessionId: currentSessionId
             )
             return false
@@ -4955,51 +5030,22 @@ struct ContentView: View {
         // that is what is refused, with a notice naming the conversations that
         // hold it. The claim is on the mode, not on "an agent turn exists".
         //
-        // "Same mode" is agreement about `activeMode`, NOT a quiet surface, and
-        // the difference is what this gate cannot fix. Two things still reach
-        // every live agent turn because they are process-global:
-        //
-        //  * `loadedTools` — one turn's search guard tripping unloads
-        //    `web_search` for a same-mode turn running beside it; and
-        //  * the grammar registry, which `setActiveMode` rebuilds on EVERY call
-        //    (it early-returns only from the mode flip, then syncs, and the sync
-        //    defers only while `CompletionEngine.isActive` — which a cloud turn
-        //    never makes true). So the same-mode send below that re-asserts the
-        //    mode also re-syncs the shared registry under its neighbour.
-        //
-        // Accepted rather than fixed in 4b: both turns escalate the same way for
-        // the same reason (the model is looping), and making the loaded set and
-        // the registry per-turn is the larger change slice 5 owns. The gate is
-        // correct as written — do not read "same mode" as "safe".
+        // "Same mode" is agreement about `activeMode`. The loaded SET is per turn
+        // (`AgentTurnToolSet`), so one turn's `tools_load` or search-guard unload
+        // no longer reaches a same-mode neighbour, and the grammar registry is
+        // rebuilt from the asserting turn's own set (see `rebuildGrammarRegistry`
+        // and `flushDeferredGrammarSync`). What remains shared is the registry
+        // object itself, and `setActiveMode` defers its rebuild while a neighbour
+        // generates — see `grammarSyncDeferred` — so a same-mode re-assertion
+        // cannot swap the vocabulary under a live turn.
         //
         // No continuation can reach this line: a continuation re-enters
         // `startAutoregressiveGeneration` directly with its own record standing,
         // never through this gate.
         //
-        // Read from the conversation rather than from `sessionMode` below,
-        // which is resolved after the gates: the claim has to be judged against
-        // the mode this send will actually assert.
-        let sendMode = sessions[sessionIdx].agentMode ?? .code
-        let conflicting = turns.agentModeConflicts(with: sendMode)
-        if sendRunsAgentLoop, !conflicting.isEmpty {
-            let names = conflicting
-                .compactMap { id in sessions.first(where: { $0.id == id })?.title }
-            let busyIn = names.isEmpty
-                ? (conflicting.count == 1 ? "another conversation" : "\(conflicting.count) other conversations")
-                : names.joined(separator: ", ")
-            // The holder is running the mode this send is NOT, so name that one
-            // rather than the send's own. Numbered separately from `busyIn`: a
-            // named pair is "A, B" with no count in it, but the unnamed fallback
-            // already carries one, and "2 other conversations are running 2 code
-            // agent turns" says it twice.
-            let held = sendMode == .plan ? "code" : "plan"
-            let whatTheyRun = conflicting.count == 1 ? "a \(held) agent turn" : "\(held) agent turns"
-            showStatus(
-                "⏳ \(busyIn) \(conflicting.count == 1 ? "is" : "are") running \(whatTheyRun). Two agent turns cannot use different modes at once — finish \(conflicting.count == 1 ? "that one" : "those"), or match the mode. Plain chat can run alongside.",
-                sessionId: currentSessionId
-            )
-            return false
-        }
+        // The mode this send will assert (resolved above with the verdict, which
+        // is why it is not re-derived here).
+        //
         // During a model load the outgoing tokenizer/summary are still non-nil,
         // so a local send could run on the old engine; async callers await the
         // specific load before calling here. A cloud or on-device send never
@@ -5861,9 +5907,18 @@ struct ContentView: View {
             // checkpoint's. Duplicating the schemas costs prefill tokens, and the
             // alternative was a conversation whose prompt depends on which door
             // it came through.
+            // Read against the TURN's set, like the `<tools>` block above. The
+            // unbound form rendered `tool_declare` from the process default, so a
+            // continuation that had loaded a tool advertised it in `<tools>` and
+            // not in the template's own declaration — two surfaces disagreeing
+            // about one prompt.
             let inklingTools: [Inkling2ToolDeclaration] = agentToolsEnabled
-                ? AgentHarness.shared.availableToolDefinitions(mode: sessionMode)
-                    .map { Inkling2ToolDeclaration($0) }
+                ? AgentHarness.shared.availableToolDefinitions(
+                    // `turns` here is the local CONVERSATION array, so the store
+                    // is reached through `self`.
+                    mode: sessionMode,
+                    toolSet: self.turns.toolSet(for: currentSessionId)
+                ).map { Inkling2ToolDeclaration($0) }
                 : []
             promptString = ChatPromptFormatter.formatConversation(
                 turns: turns,
@@ -6343,7 +6398,9 @@ struct ContentView: View {
             }
         }
         if let statusText {
-            showStatus(statusText)
+            // Scoped to the conversation this Stop named: the line describes
+            // that chat's turn and must not float over another.
+            showStatus(statusText, sessionId: stoppedSessionId)
         }
     }
 
@@ -6419,34 +6476,19 @@ struct ContentView: View {
 
     /// Drops a parked record, but only the park its own task created. See
     /// `TurnStore.endPark` for why the token and not `isQueued` is the guard.
-    private func endPark(sessionId: UUID?, token: UUID) {
-        guard let sessionId, turns.endPark(sessionId: sessionId, token: token) else { return }
+    ///
+    /// Returns whether this token owned the standing park. The callers use that
+    /// to decide whether the queued activity mark is theirs to clear: a
+    /// preemption retry re-parks under a NEW token while the abandoned outer
+    /// task is still unwinding, and the outer task must not clear the inner
+    /// wait's clock.
+    @discardableResult
+    private func endPark(sessionId: UUID?, token: UUID) -> Bool {
+        guard let sessionId, turns.endPark(sessionId: sessionId, token: token) else { return false }
         activityRegistry.end(sessionId: sessionId)
+        return true
     }
 
-    /// Clears a session's mark only while it is still `queued`.
-    ///
-    /// The abandoned-relaunch path runs in a `defer` that also covers the case
-    /// where the send was relaunched by a retry: that retry has already
-    /// republished the session as `.preparing` (or `.streaming`), and clearing
-    /// it here would blank the row of a turn that is genuinely running.
-    private func endSessionActivityIfQueued(_ sessionId: UUID?) {
-        guard let sessionId,
-              activityRegistry.activity(for: sessionId)?.phase == .queued else { return }
-        activityRegistry.end(sessionId: sessionId)
-    }
-
-    /// Marks a live turn as spending time in a tool rather than in the model.
-    ///
-    /// Called immediately around each tool dispatch — and deliberately NOT
-    /// around the HITL approval that precedes it, which is time a human is
-    /// deciding, not time a tool is running. The wrap is `defer`-based so a
-    /// throwing or cancelled call still puts the row back.
-    ///
-    /// The phase restored is the one found on the way in, not a hardcoded
-    /// `.streaming`: a turn whose first agent step is a tool call has not
-    /// produced a token yet, and marking it "generating" on the way out would
-    /// claim a first token that never arrived.
     /// True when some conversation OTHER than `sessionId` is still generating.
     ///
     /// The question `AgentHarness.anotherTurnIsGenerating` needs answered, and
@@ -6481,6 +6523,36 @@ struct ContentView: View {
         }
     }
 
+    /// Rewrites the prompt's tools block for the turn that owns `sessionId`.
+    ///
+    /// Every refresh in the agent loop goes through here so the block is
+    /// rendered from THAT turn's set. Called unbound (the historical form) it
+    /// read the process default, so a `tools_load` the turn had just made was
+    /// missing from the refreshed block and the continuation did not re-encode
+    /// for it — the model then acted on a surface its grammar allowed and its
+    /// prompt did not describe.
+    private func refreshingLoadedToolsSection(
+        inPrompt prompt: String,
+        mode: AgentMode,
+        sessionId: UUID?
+    ) -> String {
+        AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+            AgentHarness.shared.refreshingLoadedToolsSection(inPrompt: prompt, mode: mode)
+        }
+    }
+
+    /// Marks a live turn as spending time in a tool rather than in the model.
+    ///
+    /// Called immediately around each tool dispatch — and deliberately NOT
+    /// around the HITL approval that precedes it, which is time a human is
+    /// deciding, not time a tool is running (that gets `.awaitingApproval`
+    /// instead). The wrap is `defer`-based so a throwing or cancelled call still
+    /// puts the row back.
+    ///
+    /// The phase restored is the one found on the way in, not a hardcoded
+    /// `.streaming`: a turn whose first agent step is a tool call has not
+    /// produced a token yet, and marking it "generating" on the way out would
+    /// claim a first token that never arrived.
     private func withToolActivity<T>(
         sessionId: UUID?,
         _ body: () async -> T
@@ -7128,7 +7200,11 @@ struct ContentView: View {
             @MainActor func endTurnBecauseSessionVanished(_ generation: UInt64) {
                 guard self.ownsTurn(sessionId: sessionId, generationId: generation) else { return }
                 self.endTurn(sessionId)
-                self.showStatus("⚠️ This conversation was closed — the turn ended.", kind: .warning)
+                self.showStatus(
+                    "⚠️ This conversation was closed — the turn ended.",
+                    kind: .warning,
+                    sessionId: sessionId
+                )
             }
             // One pre-flight pass and one overflow-recovery pass per run.
             // The pre-flight flag is set when the pass STARTS, not when it
@@ -8220,7 +8296,12 @@ struct ContentView: View {
                 self.showStatus(
                     "☁️ \(provider.displayName) — \(turnCost.statusSuffix) · \(durationText) · \(String(format: "%.1f", finalTokPerSec)) tok/s"
                         + (truncatedAtLimit ? " · truncated at \(activeBudget.effective.formatted()) tokens." : "")
-                        + (truncationNotice != nil && !truncatedAtLimit ? " — stream ended early." : "")
+                        + (truncationNotice != nil && !truncatedAtLimit ? " — stream ended early." : ""),
+                    sessionId: sessionId,
+                    // The plain end line restates the row's own footer, so it
+                    // must not float over another chat. A TRUNCATED end is a
+                    // fault the row does not state, so it keeps its pill.
+                    narration: !truncatedAtLimit && truncationNotice == nil
                 )
                 self.dequeueAndRunNextPromptIfNeeded(sessionId: sessionId)
                 return
@@ -8391,14 +8472,30 @@ struct ContentView: View {
                     rec.status = .awaitingApproval
                     if let subQEndpoint { rec.pinnedEndpoint = subQEndpoint.absoluteString }
                 }
-                showStatus("🛡️ Action requires confirmation: \(call.name)")
+                // Scoped to this conversation: an approval card lives in ITS
+                // transcript, so the pill must not float over a chat that cannot
+                // answer it. The sidebar row carries the durable cue — see the
+                // `.awaitingApproval` phase below.
+                showStatus(
+                    "🛡️ Action requires confirmation: \(call.name)",
+                    sessionId: sessionId
+                )
                 // Registered before the card can be clicked, so a Stop in this
                 // conversation declines it and a Stop in another one does not.
                 ActionApprovalManager.shared.register(id: record.id, scope: .session(sessionId))
+                // The wait is a human's, not the model's: the row stops pulsing
+                // and shows a hand, so a background agent parked on a card in
+                // another chat is visible instead of looking productive. The
+                // phase found on the way in is restored on the way out, like
+                // `withToolActivity` does — a first-step approval has not
+                // produced a token, and "generating" would claim one.
+                let phaseBeforeApproval = activityRegistry.activity(for: sessionId)?.phase ?? .preparing
+                publishSessionActivity(.awaitingApproval, sessionId: sessionId)
                 let approved = await ActionApprovalManager.shared.waitForApproval(
                     id: record.id,
                     scope: .session(sessionId)
                 )
+                publishSessionActivity(phaseBeforeApproval, sessionId: sessionId)
                 if !approved {
                     let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                     guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
@@ -8792,16 +8889,14 @@ struct ContentView: View {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     // Drops the parked record, unless this send was relaunched
-                    // out of it and a real turn now stands there.
+                    // out of it and a real turn now stands there. WHEN it owns
+                    // the park it also clears the queued activity mark, and that
+                    // ownership is the guard the mark needs: a preemption retry
+                    // re-parks under a NEW token while this abandoned outer task
+                    // is still unwinding, and a phase test alone would find the
+                    // INNER wait's `.queued` and blank its clock. So the mark is
+                    // cleared only through `endPark`, never beside it.
                     self.endPark(sessionId: turnSessionId, token: parkToken)
-                    // An abandoned relaunch (a Stop, a lost claim, a deleted
-                    // conversation) leaves nothing running, so its queued mark
-                    // must not outlive it. A launch that DID start republished
-                    // this session as `.preparing`, so only the still-queued
-                    // entry is cleared here.
-                    if !launched {
-                        self.endSessionActivityIfQueued(turnSessionId)
-                    }
                     // Every early exit below (a Stop, a lost claim, a deleted
                     // conversation) leaves the placeholder this send appended
                     // exactly as it was: an empty bubble spinning forever,
@@ -8825,7 +8920,10 @@ struct ContentView: View {
                 // still does not free the engine, so the send gives up with a
                 // message instead.
                 guard let backgroundTurn = CompletionEngine.shared.activeBackgroundTurnToken else {
-                    self.showStatus("⏳ The engine is still busy with a turn this send cannot stop, so it was not sent. Try again once it finishes.")
+                    self.showStatus(
+                        "⏳ The engine is still busy with a turn this send cannot stop, so it was not sent. Try again once it finishes.",
+                        sessionId: turnSessionId
+                    )
                     return
                 }
                 await AgentScheduler.shared.preemptLocalRuns()
@@ -8930,10 +9028,17 @@ struct ContentView: View {
             // step, and a cloud turn running in another chat never makes the
             // engine active, so without this the re-assertion rebuilt the
             // registry under it once per step.
-            AgentHarness.$anotherTurnIsGenerating.withValue(
-                anotherTurnIsGenerating(besides: sessionId)
-            ) {
-                AgentHarness.shared.setActiveMode(turnMode)
+            // Bound to this turn's set too: `setActiveMode` arms plan mode's
+            // read core into the surface it sees AND rebuilds the registry from
+            // it, so unbound a continuation's plan arming landed on the process
+            // default while the turn advertised its own copy. A fresh turn has
+            // no record yet, so this is nil and the process default is right.
+            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+                AgentHarness.$anotherTurnIsGenerating.withValue(
+                    anotherTurnIsGenerating(besides: sessionId)
+                ) {
+                    AgentHarness.shared.setActiveMode(turnMode)
+                }
             }
         }
 
@@ -8965,7 +9070,14 @@ struct ContentView: View {
         // plain local send can run beside a cloud agent turn, and its deferred
         // rebuild is the AGENT turn's to apply, not this one's.
         if runAgentTools, turnSlotClaim?.isHeld == true {
-            AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+            // Bound to THIS turn's set: a continuation's `tools_load` lives in
+            // the run's set, and the registry has to be derived from the surface
+            // the prompt below will advertise. Unbound, this rebuilt from the
+            // process default, so the tool the previous step loaded was in the
+            // prompt and absent from the grammar mask.
+            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+                AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+            }
         }
 
         // A send that lost the claim must not fail the way a launch error does.
@@ -8980,7 +9092,10 @@ struct ContentView: View {
         // bounded; past the patience the operator's conversation outranks a
         // background run, so it is cancelled and the send retries.
         if turnSlotClaim == nil, slotCarry == nil, !preemptionRetry {
-            showStatus("⏳ Waiting for the engine so this turn can \(isFreshOperatorSend ? "run" : "continue")…")
+            showStatus(
+                "⏳ Waiting for the engine so this turn can \(isFreshOperatorSend ? "run" : "continue")…",
+                sessionId: turnSessionId
+            )
             // The send was ACCEPTED (this branch returns true), but nothing is
             // generating yet, so the Stop button stayed invisible for the whole
             // wait: the operator could not abort their own queued send for up
@@ -9024,16 +9139,14 @@ struct ContentView: View {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     // Drops the parked record, unless this send was relaunched
-                    // out of it and a real turn now stands there.
+                    // out of it and a real turn now stands there. WHEN it owns
+                    // the park it also clears the queued activity mark, and that
+                    // ownership is the guard the mark needs: a preemption retry
+                    // re-parks under a NEW token while this abandoned outer task
+                    // is still unwinding, and a phase test alone would find the
+                    // INNER wait's `.queued` and blank its clock. So the mark is
+                    // cleared only through `endPark`, never beside it.
                     self.endPark(sessionId: turnSessionId, token: parkToken)
-                    // An abandoned relaunch (a Stop, a lost claim, a deleted
-                    // conversation) leaves nothing running, so its queued mark
-                    // must not outlive it. A launch that DID start republished
-                    // this session as `.preparing`, so only the still-queued
-                    // entry is cleared here.
-                    if !launched {
-                        self.endSessionActivityIfQueued(turnSessionId)
-                    }
                     // See the preemption branch: an early exit here strands an
                     // empty spinning bubble, because no turn ever runs to clear
                     // its `isThinking`.
@@ -9091,7 +9204,10 @@ struct ContentView: View {
                     // ends with the reason instead, and the reports it was
                     // carrying stay undelivered so a later send relays them.
                     guard isFreshOperatorSend else {
-                        self.showStatus("⏳ This agent step waited \(Int(Self.queuedSlotWaitSeconds))s for the engine and gave up. The run's work so far is kept; send a message to continue.")
+                        self.showStatus(
+                            "⏳ This agent step waited \(Int(Self.queuedSlotWaitSeconds))s for the engine and gave up. The run's work so far is kept; send a message to continue.",
+                            sessionId: turnSessionId
+                        )
                         return
                     }
                     // Same notice the immediate preemption shows: the runs about
@@ -9107,7 +9223,10 @@ struct ContentView: View {
                     // after the await, so a successor cannot be stopped in the
                     // place of the turn this branch looked at.
                     guard let backgroundTurn = CompletionEngine.shared.activeBackgroundTurnToken else {
-                        self.showStatus("⏳ The engine is still busy with a turn this send cannot stop, so it was not sent. Try again once it finishes.")
+                        self.showStatus(
+                            "⏳ The engine is still busy with a turn this send cannot stop, so it was not sent. Try again once it finishes.",
+                            sessionId: turnSessionId
+                        )
                         return
                     }
                     self.showStatus("⏸ Stopping a background subagent so this turn can run…")
@@ -9764,9 +9883,10 @@ struct ContentView: View {
                         in: .afterSealedTurn
                     )
                     let staleSynthesisPrompt = formattedPrompt + assistantTurnText + synthesisDirective
-                    let synthesisPrompt = AgentHarness.shared.refreshingLoadedToolsSection(
+                    let synthesisPrompt = self.refreshingLoadedToolsSection(
                         inPrompt: staleSynthesisPrompt,
-                        mode: turnMode
+                        mode: turnMode,
+                        sessionId: turnSessionId
                     )
                     let synthesisToolsChanged = (synthesisPrompt != staleSynthesisPrompt)
                     let splicedTokens = self.buildSplicedContinuationTokens(
@@ -10022,6 +10142,12 @@ struct ContentView: View {
                             subQEndpoint: subQEndpoint
                         )
                         if isDestructive && !turboBypasses {
+                            // The phase found on the way in, restored after the
+                            // operator answers: a first-step approval has not
+                            // produced a token, and "generating" would claim one.
+                            let phaseBeforeApproval = await MainActor.run {
+                                self.activityRegistry.activity(for: turnSessionId)?.phase ?? .preparing
+                            }
                             await MainActor.run {
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
@@ -10031,8 +10157,15 @@ struct ContentView: View {
                                     currentCalls[callIdx].status = .awaitingApproval
                                     if let subQEndpoint { currentCalls[callIdx].pinnedEndpoint = subQEndpoint.absoluteString }
                                     self.sessions[sIdx].messages[mIdx].toolCalls = currentCalls
-                                    self.showStatus("🛡️ Action requires confirmation: \(call.name)")
+                                    self.showStatus(
+                                        "🛡️ Action requires confirmation: \(call.name)",
+                                        sessionId: turnSessionId
+                                    )
                                 }
+                                // Parked on a human: the row stops pulsing and
+                                // shows a hand, so a cloud agent waiting on a
+                                // card in another chat is visible in the pane.
+                                self.publishSessionActivity(.awaitingApproval, sessionId: turnSessionId)
                             }
 
                             // Same scope the card was rendered under: the Stop
@@ -10043,6 +10176,9 @@ struct ContentView: View {
                                 id: recordId,
                                 scope: approvalScope
                             )
+                            await MainActor.run {
+                                self.publishSessionActivity(phaseBeforeApproval, sessionId: turnSessionId)
+                            }
                             if !approved {
                                 await MainActor.run {
                                     if let mId = messageId,
@@ -10289,9 +10425,10 @@ struct ContentView: View {
                         // the spliced ids carry the prompt's OLD tools block, so when the
                         // section changes the continuation must re-encode (full re-prefill)
                         // rather than splice from the stale tokens.
-                        let nextPrompt = AgentHarness.shared.refreshingLoadedToolsSection(
+                        let nextPrompt = self.refreshingLoadedToolsSection(
                             inPrompt: staleNextPrompt,
-                            mode: turnMode
+                            mode: turnMode,
+                            sessionId: turnSessionId
                         )
                         let toolsSectionChanged = (nextPrompt != staleNextPrompt)
                         let splicedTokens = self.buildSplicedContinuationTokens(
@@ -10380,9 +10517,10 @@ struct ContentView: View {
                                 in: .afterSealedTurn
                             )
                             let staleSynthesisPrompt = formattedPrompt + assistantTurnText + synthesisToolSuffix + synthesisDirective
-                            let synthesisPrompt = AgentHarness.shared.refreshingLoadedToolsSection(
+                            let synthesisPrompt = self.refreshingLoadedToolsSection(
                                 inPrompt: staleSynthesisPrompt,
-                                mode: turnMode
+                                mode: turnMode,
+                                sessionId: turnSessionId
                             )
                             let synthesisToolsChanged = (synthesisPrompt != staleSynthesisPrompt)
                             let splicedTokens = self.buildSplicedContinuationTokens(
@@ -10510,7 +10648,18 @@ struct ContentView: View {
                                 loopGuardTripped: toolFailureLoop,
                                 cap: stepCap
                             ) {
-                                self.showStatus(notice)
+                                self.showStatus(
+                                    notice,
+                                    sessionId: turnSessionId,
+                                    // The two ✨ completion lines restate the
+                                    // row's footer; the guard line names a fault
+                                    // and keeps its pill. See
+                                    // `AgentStepBudget.runEndNoticeNarratesTurnProgress`.
+                                    narration: AgentStepBudget.runEndNoticeNarratesTurnProgress(
+                                        anyCompleted: anyCompleted,
+                                        loopGuardTripped: toolFailureLoop
+                                    )
+                                )
                             }
                             self.dequeueAndRunNextPromptIfNeeded(sessionId: turnSessionId)
                         }
@@ -11083,8 +11232,14 @@ struct ContentView: View {
                         // vocab-size-keyed token caches, which do not encode identity.
                         GrammarConstrainedSampler.shared.invalidateTokenizerCaches()
                     }
-                    // A previous load's failure notice is no longer true.
-                    self.clearStatus()
+                    // A previous load's failure notice is no longer true. Retract
+                    // THE ONE this path raised, not whichever notice happens to
+                    // be up: a load can finish long after another chat raised an
+                    // unrelated pill, and a bare `clearStatus()` wiped it.
+                    if let failedId = self.loadFailureNoticeId {
+                        self.clearStatus(ifIdentity: failedId)
+                    }
+                    self.loadFailureNoticeId = nil
                     self.activeLoadedModelPath = filePath
                     // Publish the installed model to the headless engine (chat UI
                     // and API server share this one runtime snapshot).
@@ -11116,7 +11271,7 @@ struct ContentView: View {
                     // sidebar keeps only "Engine Load Error", which is a
                     // symptom without a cause.
                     let reason = error.localizedDescription
-                    self.showStatus("❌ Engine load failed: \(reason)")
+                    self.loadFailureNoticeId = self.showStatus("❌ Engine load failed: \(reason)")
                     self.recordLoadFailureInTranscript(reason)
                     self.summary = nil
                     self.engine = nil

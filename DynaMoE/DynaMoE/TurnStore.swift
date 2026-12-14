@@ -365,6 +365,26 @@ nonisolated struct TurnAdmission: Equatable, Sendable {
     }
 }
 
+/// What the store says about one send's chance of starting.
+///
+/// The gate's resource half as a value, so `handleSendMessage`'s conditions have
+/// a witness that does not go through the window. See
+/// `TurnStore.sendGateVerdict(for:sessionId:sendMode:)`.
+nonisolated enum SendGateVerdict: Equatable, Sendable {
+    case allowed
+    /// This conversation already has a turn, on any backend.
+    case refusedConversationBusy
+    /// The single-flight engine is held by another conversation.
+    case refusedEngineBusy(holder: UUID?)
+    /// The on-device model is answering in another conversation.
+    case refusedAppleFoundationModelBusy(holder: UUID?)
+    /// The agent surface's mode is held by turns in a different mode. `held` is
+    /// the mode those turns ARE in, which is the one the refusal names.
+    case refusedAgentModeConflict(sessions: [UUID], held: AgentMode)
+
+    var isAllowed: Bool { self == .allowed }
+}
+
 /// The live counters the header pill draws for ONE conversation.
 ///
 /// Keyed per conversation for the same reason every other fact in this file is:
@@ -469,11 +489,11 @@ struct TurnStore {
     /// the loop guards that used to force one-at-a-time are per turn and two
     /// runs can no longer zero each other's streaks.
     ///
-    /// What is still true is that an agent turn reads the process-global tool
-    /// surface. That is why the mode-change lock and the grammar-sync rules
-    /// consult this, and why `agentModeConflicts(with:)` exists: the surface can
-    /// hold ONE MODE at a time, though any number of turns may share that mode.
-    /// The loaded SET is still shared within that mode — see that method.
+    /// What is still true is that an agent turn reads a process-global MODE.
+    /// That is why the mode-change lock and the grammar-sync rules consult this,
+    /// and why `agentModeConflicts(with:)` exists: the surface can hold ONE MODE
+    /// at a time, though any number of turns may share that mode. The loaded SET
+    /// is per turn now (`AgentTurnToolSet`), so it is NOT shared within a mode.
     ///
     /// A plain-chat turn binds none of it (it sends `tools: []` and executes
     /// nothing), so it does not count here.
@@ -513,6 +533,45 @@ struct TurnStore {
             .filter { $0.value.runsAgentLoop && $0.value.agentMode != mode }
             .keys
             .sorted { $0.uuidString < $1.uuidString }
+    }
+
+    /// Whether a send may start, answered from what the store already holds.
+    ///
+    /// The send gate in `handleSendMessage` used to be a run of inline `if`s
+    /// over these same queries, so the only way to witness it was to ask the
+    /// store the same questions — which meant a condition could be deleted from
+    /// the gate and every test stayed green. This is that decision as one pure
+    /// function: the window keeps only the conditions that read WINDOW state
+    /// (a teardown in flight, a model loading, attachments the model cannot
+    /// see) and maps this verdict to its notices.
+    func sendGateVerdict(
+        for turn: TurnAdmission,
+        sessionId: UUID,
+        sendMode: AgentMode
+    ) -> SendGateVerdict {
+        // One live turn per CONVERSATION, whatever the backend: two turns
+        // writing one transcript would interleave their streamed frames.
+        if records[sessionId] != nil { return .refusedConversationBusy }
+        // The engine is single-flight. The asking conversation has no record
+        // (checked above), so a holder here is always somebody else.
+        if turn.kind.isLocalWeights, hasEngineTurn {
+            return .refusedEngineBusy(holder: engineSessionId)
+        }
+        // The on-device model is held at capacity one.
+        if turn.kind.isAppleFoundationModel, hasAppleFoundationModelTurn {
+            return .refusedAppleFoundationModelBusy(holder: afmSessionIds.first)
+        }
+        // The agent surface holds one MODE at a time.
+        if turn.runsAgentLoop {
+            let conflicting = agentModeConflicts(with: sendMode)
+            if !conflicting.isEmpty {
+                return .refusedAgentModeConflict(
+                    sessions: conflicting,
+                    held: sendMode == .plan ? .code : .plan
+                )
+            }
+        }
+        return .allowed
     }
 
     /// True while any conversation is answering on the on-device model.
@@ -660,7 +719,7 @@ struct TurnStore {
             // than the process's (the plan's third invariant).
             toolSet: isContinuation
                 ? existing?.toolSet
-                : Self.makeToolSet(for: agentMode, runsAgentLoop: runsAgentLoop),
+                : Self.makeToolSet(for: sessionId, runsAgentLoop: runsAgentLoop),
             // Not carried across a continuation the way the counters are: the
             // turn's mode is fixed at step 0 and a continuation re-reads the
             // value it started with (see `TurnIdentity.mode`), so whatever the
@@ -809,32 +868,21 @@ struct TurnStore {
         telemetry[sessionId] = counters
     }
 
-    /// The one conversation a notice raised BY A TURN may belong to.
-    ///
-    /// A window notice is a single slot, so a sentence about one conversation's
-    /// work is only honest while one conversation is doing work. With several
-    /// live turns there is no correct answer to "which chat is this about" for a
-    /// reader who is looking at a third — the honest answer is to say nothing in a
-    /// place that floats over every chat, which is why these writers either pass
-    /// the conversation explicitly or say nothing at all (`nil`).
-    ///
-    /// The composer copy lives on the step's own row instead, so nothing is lost:
-    /// a step shows its composing pill, its streaming trace, its working
-    /// indicator, its tool cards and its final figures whatever this returns.
-    var soleLiveSessionId: UUID? {
-        records.count == 1 ? records.keys.first : nil
-    }
-
-    /// The loaded set a NEW agent turn starts from: a copy of the process    /// The loaded set a NEW agent turn starts from: a copy of the process
+    /// The loaded set a NEW agent turn starts from: a copy of the process
     /// default, so the turn can mutate it without touching a neighbour.
     ///
     /// Nil for a turn that runs no agent loop, and that is not an optimization:
     /// a plain-chat cloud turn sends `tools: []` and executes nothing, so giving
     /// it a set would be a copy per turn that nothing reads.
-    private static func makeToolSet(for agentMode: AgentMode, runsAgentLoop: Bool) -> AgentTurnToolSet? {
+    ///
+    /// The set is stamped with its conversation: the field is what a diagnostic
+    /// names when it reports which turn holds a surface, and minting it nil left
+    /// that answer unavailable. It is deliberately NOT keyed into any decision —
+    /// the set's identity is the reference, not the id.
+    private static func makeToolSet(for sessionId: UUID, runsAgentLoop: Bool) -> AgentTurnToolSet? {
         guard runsAgentLoop else { return nil }
         return AgentTurnToolSet(
-            sessionId: nil,
+            sessionId: sessionId,
             tools: AgentHarness.shared.loadedTools
         )
     }

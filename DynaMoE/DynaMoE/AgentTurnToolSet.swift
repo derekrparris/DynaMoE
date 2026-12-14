@@ -114,7 +114,22 @@ nonisolated public final class AgentTurnToolSet: @unchecked Sendable {
         return tools.removeValue(forKey: name) != nil
     }
 
-    /// Replaces the whole set, for a reset to the core surface.
+    /// Applies a mutation under the lock, so a read-modify-write cannot
+    /// interleave with a concurrent step's and lose one of the two changes.
+    ///
+    /// Plan mode's armed names are deliberately NOT cleared: this is the path
+    /// every `tools_load`/`tools_unload`/search-guard unload takes, and clearing
+    /// them there silently disarmed the read core the mode had added. A true
+    /// reset uses `replaceAll`.
+    @discardableResult
+    public func mutate<T>(_ body: (inout [String: AgentTool]) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&tools)
+    }
+
+    /// Replaces the whole set and clears plan mode's record, for a true reset to
+    /// the core surface.
     public func replaceAll(with replacement: [String: AgentTool]) {
         lock.lock()
         defer { lock.unlock() }

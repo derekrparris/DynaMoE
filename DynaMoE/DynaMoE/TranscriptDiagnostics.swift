@@ -154,7 +154,7 @@ final class TranscriptDiagnostics {
             Self.category,
             "turn=\(turnKey) contentHeight=\(Self.points(contentHeight))pt "
                 + "viewport=\(Self.points(viewportHeight))pt "
-                + "offset=\(Self.points(contentOffset))pt "
+                + "offset=\(Self.signedPoints(contentOffset))pt "
                 + "maxOffset=\(Self.points(max(0, contentHeight - viewportHeight)))pt "
                 + "realizedRows=\(realized) "
                 + "tallestRow=\(Self.points(tallestHeight))pt tallestRowKind=\(tallestLabel) "
@@ -190,6 +190,18 @@ final class TranscriptDiagnostics {
         // `Int.max`, so the cast still trapped for large finite values. 2^53 is
         // the largest integer a `Double` holds exactly, and no height is close.
         let clamped = min(max(value, 0), maximumFormattableHeight)
+        return String(Int(clamped.rounded()))
+    }
+
+    /// One SIDED value, for a figure that legitimately goes below zero.
+    ///
+    /// The reader's offset is the case: content painted ABOVE the viewport
+    /// origin reports a negative offset, and flattening it to 0 with `points`
+    /// hid exactly the off-viewport state `offset=` exists to report. The bounds
+    /// and the non-finite handling are `points`'s, only the floor moves.
+    private static func signedPoints(_ value: CGFloat) -> String {
+        guard value.isFinite else { return "unknown" }
+        let clamped = min(max(value, -maximumFormattableHeight), maximumFormattableHeight)
         return String(Int(clamped.rounded()))
     }
 
