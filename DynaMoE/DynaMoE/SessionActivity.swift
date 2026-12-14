@@ -261,6 +261,43 @@ final class SessionActivityRegistry: ObservableObject {
         activities[sessionId] = entry
     }
 
+    /// Puts a row back to the phase a wait found it in, and only while that row
+    /// is still the one the wait parked.
+    ///
+    /// The `begin`-based restore this replaces RE-CREATED a row for a
+    /// conversation whose turn had already ended. A Stop during an approval wait
+    /// calls `endTurn` — record and row both gone — and then resumes the waiter
+    /// with `false`, so the restore ran against nothing and `begin` minted a
+    /// fresh entry: a sidebar row wearing a hand for an idle chat. Nothing
+    /// cleaned it up, because the tool loop's ownership check then returns
+    /// without a second `endTurn`, and `reconcileSessionActivity` only runs on an
+    /// `isGeneratingText` flip or a nil-session Stop — neither of which a Stop in
+    /// a chat with a second live turn produces.
+    ///
+    /// The guard is the PHASE, and it is the whole guard: a row that is gone
+    /// reads nil, and a row a NEW turn has published over no longer shows the
+    /// parked phase. Both are "this wait no longer owns the row", which is the
+    /// only question worth asking — and asking it here rather than at each call
+    /// site is what makes the two approval paths (weights and cloud) share one
+    /// answer instead of each re-deriving it.
+    ///
+    /// Returns whether it restored, so a caller can tell a real transition from
+    /// an inert one.
+    @discardableResult
+    func restoreParkedPhase(
+        _ phase: SessionActivity.Phase,
+        for sessionId: UUID,
+        parkedAt parked: SessionActivity.Phase
+    ) -> Bool {
+        guard var entry = activities[sessionId], entry.phase == parked else { return false }
+        // Restoring the phase it is already parked at is not a transition, and
+        // writing it would rebuild the sidebar to draw an identical row.
+        guard entry.phase != phase else { return true }
+        entry.phase = phase
+        activities[sessionId] = entry
+        return true
+    }
+
     /// Forgets one conversation's turn. Idempotent, and inert when there is
     /// nothing to forget.
     ///

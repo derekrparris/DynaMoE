@@ -914,17 +914,17 @@ final class TurnToolSetTests: XCTestCase {
     private let chatA = UUID()
     private let chatB = UUID()
 
-    private func set(_ names: [String], sessionId: UUID? = nil) -> AgentTurnToolSet {
+    private func set(_ names: [String]) -> AgentTurnToolSet {
         var tools: [String: AgentTool] = [:]
         for name in names { tools[name] = StubTool(name: name) }
-        return AgentTurnToolSet(sessionId: sessionId, tools: tools)
+        return AgentTurnToolSet(tools: tools)
     }
 
     /// Invariant 1: turn A's search guard disabling `web_search` must not remove it
     /// from turn B's advertised surface.
     func testOneTurnsUnloadDoesNotReachTheOtherTurn() {
-        let a = set(["web_search", "web_fetch"], sessionId: chatA)
-        let b = set(["web_search", "web_fetch"], sessionId: chatB)
+        let a = set(["web_search", "web_fetch"])
+        let b = set(["web_search", "web_fetch"])
 
         // A's guard trips and unloads the tool — exactly what
         // `applyWebSearchLoopGuard` does through `unloadTool`.
@@ -940,8 +940,8 @@ final class TurnToolSetTests: XCTestCase {
     /// Asserted on the NAMES B advertises, because that set is what B serialises
     /// into its next step's `tools` array and its prompt's tool block.
     func testOneTurnsLoadDoesNotReachTheOtherTurn() {
-        let a = set(["web_search"], sessionId: chatA)
-        let b = set(["web_search"], sessionId: chatB)
+        let a = set(["web_search"])
+        let b = set(["web_search"])
 
         // Through `mutate`, which is the path `loadTool` actually takes — the
         // set has no `insert` any more, because a direct write that skipped the
@@ -961,7 +961,7 @@ final class TurnToolSetTests: XCTestCase {
     /// `tools_load` from rebuilding the grammar — the same contract the
     /// process-wide set had.
     func testALoadOfAnAlreadyLoadedToolReportsNoChange() {
-        let a = set(["web_search"], sessionId: chatA)
+        let a = set(["web_search"])
         let didChange = a.mutate { tools -> Bool in
             let changed = tools["web_search"] == nil
             tools["web_search"] = StubTool(name: "web_search")
@@ -1067,8 +1067,8 @@ final class TurnToolSetTests: XCTestCase {
     /// Plan mode's armed core is per set too, so a plan turn leaving the mode does
     /// not disarm a neighbour's tools.
     func testPlanModesArmedCoreIsPerSet() {
-        let a = set(["shell_run"], sessionId: chatA)
-        let b = set(["shell_run"], sessionId: chatB)
+        let a = set(["shell_run"])
+        let b = set(["shell_run"])
         a.armForPlanMode(StubTool(name: "file_read"), named: "file_read")
         b.armForPlanMode(StubTool(name: "file_read"), named: "file_read")
         XCTAssertEqual(a.planModeArmedNames, ["file_read"])
@@ -1119,9 +1119,9 @@ final class TurnToolSetTests: XCTestCase {
         AgentHarness.shared.registerTool(probe)
         defer { AgentHarness.shared.unregisterTool(named: "zz_router_probe") }
 
-        let mine = set([], sessionId: chatA)
+        let mine = set([])
         mine.mutate { $0["zz_router_probe"] = probe }
-        let neighbour = set([], sessionId: chatB)
+        let neighbour = set([])
         neighbour.mutate { $0["zz_router_probe"] = probe }
 
         AgentHarness.$activeTurnToolSet.withValue(mine) {
@@ -1168,7 +1168,7 @@ final class TurnToolSetTests: XCTestCase {
         _ = try? harness.loadTool(named: probe)
         XCTAssertTrue(harness.loadedTools[probe] != nil, "precondition: the default holds it")
 
-        let turnSet = set([probe], sessionId: chatA)
+        let turnSet = set([probe])
         AgentHarness.$activeTurnToolSet.withValue(turnSet) {
             harness.applySubagentsAvailability(enabled: false)
         }
@@ -1196,7 +1196,7 @@ final class TurnToolSetTests: XCTestCase {
         // Only the TURN's set holds it: the process default does not.
         _ = try? AgentHarness.shared.unloadTool(named: "zz_def_probe")
 
-        let turnSet = set([], sessionId: chatA)
+        let turnSet = set([])
         turnSet.mutate { $0["zz_def_probe"] = probe }
         let names = AgentHarness.shared
             .availableToolDefinitions(mode: .code, toolSet: turnSet)
@@ -1216,7 +1216,7 @@ final class TurnToolSetTests: XCTestCase {
     /// spot; a live turn's copy would otherwise be offered a tool that answers
     /// "Unknown tool".
     func testADeadToolInATurnSetIsNotAdvertised() {
-        let turnSet = set([], sessionId: chatA)
+        let turnSet = set([])
         turnSet.mutate { $0["zz_dead_probe"] = StubTool(name: "zz_dead_probe") }
         let names = AgentHarness.shared
             .availableToolDefinitions(mode: .code, toolSet: turnSet)
@@ -1228,7 +1228,7 @@ final class TurnToolSetTests: XCTestCase {
     /// `replaceAll` used to clear it, so a plan turn's own load disarmed the read
     /// tools the mode had added.
     func testALoadThroughMutateKeepsPlanModesArmedCore() {
-        let turnSet = set([], sessionId: chatA)
+        let turnSet = set([])
         turnSet.armForPlanMode(StubTool(name: "file_read"), named: "file_read")
         turnSet.mutate { $0["web_fetch"] = StubTool(name: "web_fetch") }
         XCTAssertTrue(turnSet.isLoaded("web_fetch"))

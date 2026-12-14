@@ -232,6 +232,97 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertEqual(counting.count, 0, "an empty difference must not publish")
     }
 
+    // MARK: - Restoring a parked phase
+
+    /// A Stop during an approval wait must leave NO row behind.
+    ///
+    /// The sequence this pins: the tool loop parks the row on
+    /// `.awaitingApproval`, the operator presses Stop, `endTurn` drops the record
+    /// and the row, and the resumed waiter then restores the phase it found on
+    /// the way in. Restoring through `begin` — which is what the two tool loops
+    /// did — re-created the entry, so the sidebar drew a hand over a conversation
+    /// with no turn. Nothing cleared it: the loop's ownership check returns
+    /// without a second `endTurn`, and `reconcileSessionActivity` only runs on an
+    /// `isGeneratingText` flip or a nil-session Stop, neither of which a Stop in
+    /// a chat with a second live turn produces.
+    func testRestoringAParkedPhaseDoesNotResurrectAStoppedTurnsRow() {
+        let registry = SessionActivityRegistry()
+        let stopped = UUID()
+        registry.begin(activity(stopped, phase: .streaming))
+        registry.setPhase(.awaitingApproval, for: stopped)
+
+        // Stop: `endTurn` ends the record and the row together.
+        registry.end(sessionId: stopped)
+
+        let restored = registry.restoreParkedPhase(
+            .streaming,
+            for: stopped,
+            parkedAt: .awaitingApproval
+        )
+
+        XCTAssertFalse(restored, "a row that is gone is not this wait's to restore")
+        XCTAssertNil(
+            registry.activity(for: stopped),
+            "the sidebar must not name activity for a conversation with no turn"
+        )
+        XCTAssertTrue(registry.runningSessionIds.isEmpty)
+    }
+
+    /// The ordinary case still restores: the wait ends, the turn lives on, and
+    /// the row goes back to the phase it was parked from.
+    func testRestoringAParkedPhasePutsTheRowBack() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, kind: .cloud(providerId: "p"), phase: .streaming))
+        registry.setPhase(.awaitingApproval, for: session)
+
+        XCTAssertTrue(
+            registry.restoreParkedPhase(.streaming, for: session, parkedAt: .awaitingApproval)
+        )
+        XCTAssertEqual(registry.activity(for: session)?.phase, .streaming)
+        XCTAssertEqual(
+            registry.activity(for: session)?.kind,
+            .cloud(providerId: "p"),
+            "restoring a phase must not touch the kind the row wears"
+        )
+    }
+
+    /// A row a NEW turn has already published over is not the old wait's to
+    /// move. The guard is the phase, so a `.preparing` row means a fresh turn
+    /// owns it and the stale restore is inert.
+    func testRestoringAParkedPhaseLeavesANewerTurnsRowAlone() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, phase: .streaming))
+        registry.setPhase(.awaitingApproval, for: session)
+        // The parked turn ended and the next send published over the same id.
+        registry.begin(activity(session, phase: .preparing))
+
+        XCTAssertFalse(
+            registry.restoreParkedPhase(.streaming, for: session, parkedAt: .awaitingApproval)
+        )
+        XCTAssertEqual(
+            registry.activity(for: session)?.phase,
+            .preparing,
+            "the new turn's phase must survive the old wait's restore"
+        )
+    }
+
+    /// An inert restore publishes nothing, for the same reason `setPhase` and
+    /// `end` do: the sidebar must not rebuild to draw a list it already has.
+    func testAnInertRestorePublishesNothing() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, phase: .streaming))
+        let counting = PublicationCounter(registry)
+
+        XCTAssertFalse(
+            registry.restoreParkedPhase(.streaming, for: session, parkedAt: .awaitingApproval),
+            "the row is not parked, so there is nothing to put back"
+        )
+        XCTAssertEqual(counting.count, 0)
+    }
+
     // MARK: - Phases
 
     func testOnlyAWorkingPhasePulses() {

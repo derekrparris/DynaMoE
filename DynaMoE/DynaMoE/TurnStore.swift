@@ -455,8 +455,6 @@ nonisolated enum SendGateVerdict: Equatable, Sendable {
     /// The agent surface's mode is held by turns in a different mode. `held` is
     /// the mode those turns ARE in, which is the one the refusal names.
     case refusedAgentModeConflict(sessions: [UUID], held: AgentMode)
-
-    var isAllowed: Bool { self == .allowed }
 }
 
 /// The live counters the header pill draws for ONE conversation.
@@ -792,12 +790,18 @@ struct TurnStore {
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
         agentMode: AgentMode,
-        // Required for a FRESH turn, and the parameter has no default for the
-        // reason `kind` has none: a record that does not say what its turn
-        // samples with is one whose loop has to fall back to the window's
-        // shared `@State` — which is the defect this field exists to remove.
-        // A CONTINUATION may pass nil and inherit, because its steps are one
-        // run and the settings were fixed at step 0.
+        // Every APP call site passes one, and that is the rule this field
+        // exists to enforce: a record that does not say what its turn samples
+        // with forces its loop to fall back to the window's shared `@State`,
+        // which is the defect the field removes. A CONTINUATION may pass nil
+        // and inherit, because its steps are one run and the settings were
+        // fixed at step 0.
+        //
+        // The default is for callers with no window to read — the tests, which
+        // drive the store as a state machine and have no profile to resolve.
+        // It is NOT a licence for an app call site to omit the argument: nil
+        // there is indistinguishable from a park, and the loop then samples
+        // with whatever a chat selected in between left on `@State`.
         sampling: TurnSamplingSnapshot? = nil
     ) -> UInt64 {
         lastGenerationId &+= 1
@@ -829,7 +833,7 @@ struct TurnStore {
             // than the process's (the plan's third invariant).
             toolSet: isContinuation
                 ? existing?.toolSet
-                : Self.makeToolSet(for: sessionId, runsAgentLoop: runsAgentLoop),
+                : Self.makeToolSet(runsAgentLoop: runsAgentLoop),
             // Not carried across a continuation the way the counters are: the
             // turn's mode is fixed at step 0 and a continuation re-reads the
             // value it started with (see `TurnIdentity.mode`), so whatever the
@@ -1002,16 +1006,13 @@ struct TurnStore {
     /// a plain-chat cloud turn sends `tools: []` and executes nothing, so giving
     /// it a set would be a copy per turn that nothing reads.
     ///
-    /// The set is stamped with its conversation: the field is what a diagnostic
-    /// names when it reports which turn holds a surface, and minting it nil left
-    /// that answer unavailable. It is deliberately NOT keyed into any decision —
-    /// the set's identity is the reference, not the id.
-    private static func makeToolSet(for sessionId: UUID, runsAgentLoop: Bool) -> AgentTurnToolSet? {
+    /// The set carries no conversation id: its identity is the REFERENCE, not a
+    /// key, and every decision about which turn owns a surface is made against
+    /// the store's record. A stamped id would be a second answer to the same
+    /// question, and the one nothing reads.
+    private static func makeToolSet(runsAgentLoop: Bool) -> AgentTurnToolSet? {
         guard runsAgentLoop else { return nil }
-        return AgentTurnToolSet(
-            sessionId: sessionId,
-            tools: AgentHarness.shared.loadedTools
-        )
+        return AgentTurnToolSet(tools: AgentHarness.shared.loadedTools)
     }
 
     /// This turn's set, for the loop that is about to execute a tool with it.

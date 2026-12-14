@@ -51,13 +51,8 @@ nonisolated public final class AgentTurnToolSet: @unchecked Sendable {
     /// the way out, and a process-wide record of "what plan mode armed" would let
     /// one turn's exit disarm a neighbour's tools.
     private var armedByPlanMode: Set<String> = []
-    /// Which conversation owns this set, for the diagnostics that name a holder.
-    /// A run-scoped harness has no conversation; nil is fine and simply means no
-    /// name to report.
-    public let sessionId: UUID?
 
-    public init(sessionId: UUID?, tools: [String: AgentTool]) {
-        self.sessionId = sessionId
+    public init(tools: [String: AgentTool]) {
         self.tools = tools
     }
 
@@ -80,12 +75,6 @@ nonisolated public final class AgentTurnToolSet: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return tools.count
-    }
-
-    public func tool(named name: String) -> AgentTool? {
-        lock.lock()
-        defer { lock.unlock() }
-        return tools[name]
     }
 
     public func isLoaded(_ name: String) -> Bool {

@@ -1437,6 +1437,20 @@ struct ContentView: View {
             // applying it — a cloud chat selected in between left ITS profile on
             // those values, and the local turn ran with it. The send path is the
             // last chance to restore, so it does so here as well as on selection.
+            //
+            // ACCEPTED COST, stated because it is a real one: this restores
+            // UNCONDITIONALLY, so an operator who dragged a slider in Settings
+            // without pressing Save has that edit replaced by the stored profile
+            // on the next send that reaches this branch. The alternative is to
+            // track which model's profile the `@State` values currently belong to
+            // and skip the restore when it is already this one — but that state
+            // has to be reverted alongside `applyProfile`'s own optimistic
+            // apply-then-undo in `switchModel`, and getting that wrong suppresses
+            // the restore in exactly the case it exists for. The edit is not
+            // LOST (the sliders still show it until the send), and the stored
+            // profile is the thing the operator asked for by saving one, so the
+            // trade is the restore being occasionally too eager rather than the
+            // clobbered-profile bug coming back.
             applyLocalConversationProfile(for: session)
             return isEngineUsable(forPath: targetPath)
         }
@@ -6601,6 +6615,45 @@ struct ContentView: View {
         return await body()
     }
 
+    /// Runs an approval wait with the row parked on `.awaitingApproval`.
+    ///
+    /// The wait is a human's, not the model's: the row stops pulsing and shows a
+    /// hand, so a background agent parked on a card in another chat is visible
+    /// instead of looking productive. The phase found on the way in is restored
+    /// on the way out, and the restore is `defer`-based for the reason
+    /// `withToolActivity`'s is: the guarantee has to belong to the callee, not to
+    /// `waitForApproval`'s current habit of answering `false` instead of
+    /// throwing.
+    ///
+    /// One wrapper for BOTH tool loops. The weights loop restored with a plain
+    /// statement after its `await` while the cloud loop used a `defer`, and the
+    /// asymmetry was not a difference in the hazard — a `defer` cannot span an
+    /// `await`, so the fix that reached one call site could not be written the
+    /// same way at the other. Wrapping it here is what lets both have it.
+    ///
+    /// The restore goes through `restoreParkedPhase`, not `publishSessionActivity`:
+    /// a Stop during the wait ends the turn AND its row, and re-publishing would
+    /// mint a fresh row for a conversation that no longer has a turn. See that
+    /// method for the sequence.
+    private func withApprovalPhase<T>(
+        sessionId: UUID?,
+        _ body: () async -> T
+    ) async -> T {
+        guard let sessionId,
+              let priorPhase = activityRegistry.activity(for: sessionId)?.phase else {
+            return await body()
+        }
+        publishSessionActivity(.awaitingApproval, sessionId: sessionId)
+        defer {
+            activityRegistry.restoreParkedPhase(
+                priorPhase,
+                for: sessionId,
+                parkedAt: .awaitingApproval
+            )
+        }
+        return await body()
+    }
+
         /// Selects the conversation a subagent notification tap names, so the
     /// session-scoped inspector the tap is about to open lists that run.
     /// A tap with no session, or one whose conversation is gone, only opens
@@ -8562,26 +8615,18 @@ struct ContentView: View {
                 // The wait is a human's, not the model's: the row stops pulsing
                 // and shows a hand, so a background agent parked on a card in
                 // another chat is visible instead of looking productive. The
-                // phase found on the way in is restored on the way out, like
-                // `withToolActivity` does — a first-step approval has not
-                // produced a token, and "generating" would claim one.
-                let phaseBeforeApproval = activityRegistry.activity(for: sessionId)?.phase ?? .preparing
-                publishSessionActivity(.awaitingApproval, sessionId: sessionId)
-                // `defer`, like `withToolActivity`, and for a reason that is not
-                // symmetry: this restores the row AFTER an `await`, so a throw
-                // or a cancellation between the two left the conversation stuck
-                // on `.awaitingApproval` — a row that says a human is deciding
-                // when nobody is, for the rest of the window's life.
-                //
-                // `waitForApproval` does not throw today and answers `false` on
-                // cancellation, so the plain statement happened to run. That is
-                // a property of the callee, not of this call site, and it is
-                // exactly the kind of guarantee a later edit removes silently.
-                defer { publishSessionActivity(phaseBeforeApproval, sessionId: sessionId) }
-                let approved = await ActionApprovalManager.shared.waitForApproval(
-                    id: record.id,
-                    scope: .session(sessionId)
-                )
+                // phase found on the way in is restored on the way out — a
+                // first-step approval has not produced a token, and "generating"
+                // would claim one — and the restore is `defer`-based inside the
+                // wrapper, so a throw or a cancellation between the two cannot
+                // leave the conversation stuck on `.awaitingApproval` for the
+                // rest of the window's life.
+                let approved = await withApprovalPhase(sessionId: sessionId) {
+                    await ActionApprovalManager.shared.waitForApproval(
+                        id: record.id,
+                        scope: .session(sessionId)
+                    )
+                }
                 if !approved {
                     let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                     guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
@@ -9160,9 +9205,17 @@ struct ContentView: View {
             // it, so unbound a continuation's plan arming landed on the process
             // default while the turn advertised its own copy. A fresh turn has
             // no record yet, so this is nil and the process default is right.
-            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+            //
+            // Keyed by `turnSessionId`, not the optional parameter: the two
+            // differ whenever a caller omitted `sessionId:` and let the
+            // selection name the turn, and reading the parameter there bound
+            // nil — so the arming landed on the process default and the
+            // neighbour question counted this turn as its own neighbour. The
+            // header above is the rule; this is the one place it was not
+            // followed.
+            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: turnSessionId)) {
                 AgentHarness.$anotherTurnIsGenerating.withValue(
-                    anotherTurnIsGenerating(besides: sessionId)
+                    anotherTurnIsGenerating(besides: turnSessionId)
                 ) {
                     AgentHarness.shared.setActiveMode(turnMode)
                 }
@@ -9202,7 +9255,10 @@ struct ContentView: View {
             // the prompt below will advertise. Unbound, this rebuilt from the
             // process default, so the tool the previous step loaded was in the
             // prompt and absent from the grammar mask.
-            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+            //
+            // `turnSessionId` for the same reason as the mode assertion above:
+            // the optional parameter is not the turn's identity.
+            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: turnSessionId)) {
                 AgentHarness.shared.flushDeferredGrammarSyncForTurn()
             }
         }
@@ -10284,12 +10340,6 @@ struct ContentView: View {
                             subQEndpoint: subQEndpoint
                         )
                         if isDestructive && !turboBypasses {
-                            // The phase found on the way in, restored after the
-                            // operator answers: a first-step approval has not
-                            // produced a token, and "generating" would claim one.
-                            let phaseBeforeApproval = await MainActor.run {
-                                self.activityRegistry.activity(for: turnSessionId)?.phase ?? .preparing
-                            }
                             await MainActor.run {
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
@@ -10304,22 +10354,29 @@ struct ContentView: View {
                                         sessionId: turnSessionId
                                     )
                                 }
-                                // Parked on a human: the row stops pulsing and
-                                // shows a hand, so a cloud agent waiting on a
-                                // card in another chat is visible in the pane.
-                                self.publishSessionActivity(.awaitingApproval, sessionId: turnSessionId)
                             }
 
                             // Same scope the card was rendered under: the Stop
                             // that owns this turn declines it, and no other.
                             let approvalScope = ActionApprovalScope.session(turnSessionId)
                             ActionApprovalManager.shared.register(id: recordId, scope: approvalScope)
-                            let approved = await ActionApprovalManager.shared.waitForApproval(
-                                id: recordId,
-                                scope: approvalScope
-                            )
-                            await MainActor.run {
-                                self.publishSessionActivity(phaseBeforeApproval, sessionId: turnSessionId)
+                            // Parked on a human: the row stops pulsing and shows
+                            // a hand, so a cloud agent waiting on a card in
+                            // another chat is visible in the pane. The wrapper
+                            // restores the phase found on the way in — a
+                            // first-step approval has not produced a token, and
+                            // "generating" would claim one — and it does so with
+                            // a `defer`, which a plain statement after this
+                            // `await` could not promise. Both tool loops go
+                            // through it; the asymmetry the earlier fix left
+                            // (cloud wrapped, weights not) was an artefact of
+                            // `defer` not spanning an `await`, not a difference
+                            // in the hazard.
+                            let approved = await self.withApprovalPhase(sessionId: turnSessionId) {
+                                await ActionApprovalManager.shared.waitForApproval(
+                                    id: recordId,
+                                    scope: approvalScope
+                                )
                             }
                             if !approved {
                                 await MainActor.run {
