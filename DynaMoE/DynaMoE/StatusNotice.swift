@@ -144,15 +144,22 @@ nonisolated enum StatusNoticePolicy {
     ///
     /// Matched by a phrase that is stable across the counts interpolated into
     /// these messages, because the numbers change in every sentence.
-    private static let turnNarrationPhrases: [String] = [
+    ///
+    /// A phrase is matched at the START of the line (after the leading severity
+    /// glyph), not anywhere inside it. Substring matching was the looser rule and
+    /// it fails silently in the direction that matters: `"Executing "` suppressed
+    /// any sentence that merely mentioned executing, so a future
+    /// `"⚠️ Shell command failed while Executing 2 tool call(s)"` — a FAULT, the
+    /// one class this table exists to keep — would have vanished with no test
+    /// failing. A turn's own progress line always leads with its phase; a line
+    /// that names the phase mid-sentence is talking about something else.
+    private static let leadingNarrationPhrases: [String] = [
         // Launch and stream start. `🧠 Reasoning...` and the cloud/AFM opens all
         // name a phase the row is already showing, and the long-lived AFM and
         // cloud opens are explicitly RETRACTED by their turn when the first
         // content lands (`clearStatus(ifIdentity:)`).
         "Initializing Autoregressive Generation",
         "Reasoning...",
-        "— generating…",
-        "— contacting the model…",
         // Prefill and priming: the row's own `prefillStatus` is the copy the
         // reader is looking at, and it is the one that ends when the text does.
         "Priming resident weights into RAM",
@@ -162,17 +169,64 @@ nonisolated enum StatusNoticePolicy {
         "Continuing agent multi-turn action",
         "Tool execution stopped by user",
         "Stopping a background subagent so this turn can run",
-        "Subagent report ready — relaying results to user",
+        "Subagent report ready",
         "Tool loop guard hit — ending the agent run",
         "Task complete — ",
-        "Subagent report ready",
         // Turn outcome: the row's footer is the durable, measured copy, and it
         // belongs to the conversation rather than to the window.
         "Generated ",
     ]
 
+    /// The two cloud phase lines, which name the PROVIDER before the phase
+    /// (`"☁️ Synthetic — generating…"`), so the phrase is not at the start. They
+    /// are the only entries that may match mid-sentence, and they are kept apart
+    /// from the leading table so that exception stays visible rather than being
+    /// a reason to loosen every other entry.
+    private static let embeddedNarrationPhrases: [String] = [
+        "— generating…",
+        "— contacting the model…",
+    ]
+
+    /// The line's body — everything after a leading severity glyph and its space
+    /// — or nil when the line leads with a word instead of a glyph.
+    ///
+    /// `"⚙️ Executing 2 tool call(s)..."` becomes `"Executing 2 …"`, so a phrase
+    /// can be anchored to the first WORD of the line rather than to the first
+    /// byte. Every producer in `leadingNarrationPhrases` leads with a glyph, and
+    /// requiring one is the point: a line that does not is not a turn's progress
+    /// line, and returning nil keeps it VISIBLE.
+    private static func narrationBody(_ text: String) -> String? {
+        guard let first = text.unicodeScalars.first,
+              !CharacterSet.alphanumerics.contains(first),
+              let space = text.firstIndex(of: " ") else { return nil }
+        return String(text[text.index(after: space)...])
+    }
+
+    /// The fault glyphs. A line that leads with one of these is a FAULT, and a
+    /// fault keeps its pill whatever words follow — see `isTurnNarration`.
+    private static let faultGlyphs = ["⚠️", "❌", "🛡️"]
+
+    /// The one fault-glyph line that IS narration: the run-end guard notice,
+    /// which restates the row's own footer rather than reporting a new fault.
+    /// Listed whole, because it is an exception to a rule about glyphs and an
+    /// exception is only safe when it names exactly what it covers.
+    private static let faultGlyphNarration = "🛡️ Tool loop guard hit — ending the agent run."
+
     /// True when `text` only narrates a turn's progress, which its own transcript
-    /// row already shows. See `turnNarrationPhrases`.
+    /// row already shows. See `leadingNarrationPhrases`.
+    ///
+    /// Two rules, and the glyph one is the load-bearing half:
+    ///
+    /// 1. **A line leading with a fault glyph is never narration**, whatever it
+    ///    says. Anchoring the phrases was not enough on its own: `"Generated "`
+    ///    and `"Executing "` are ordinary verbs, so `"❌ Generated no tokens"`
+    ///    still matched the footer's phrase and would have been swallowed — a
+    ///    fault disappearing silently, which is the one failure this table must
+    ///    not have. Severity is already stated in the first character, so it is
+    ///    what decides.
+    /// 2. **Otherwise the phrase must lead the line** (after the glyph), not sit
+    ///    anywhere inside it. `"Executing "` mid-sentence is a sentence ABOUT
+    ///    executing, not a progress line.
     ///
     /// A phrase table alone is fragile: every new producer has to be taught to
     /// it, and one that is missed floats over an unrelated chat. Callers that
@@ -180,7 +234,12 @@ nonisolated enum StatusNoticePolicy {
     /// with `showStatus(..., narration: true)` rather than relying on the
     /// matching here — see `outcome(...)`.
     static func isTurnNarration(_ text: String) -> Bool {
-        turnNarrationPhrases.contains { text.contains($0) }
+        guard let body = narrationBody(text) else { return false }
+        if faultGlyphs.contains(where: { text.hasPrefix($0) }) {
+            return text == faultGlyphNarration
+        }
+        if leadingNarrationPhrases.contains(where: { body.hasPrefix($0) }) { return true }
+        return embeddedNarrationPhrases.contains { body.contains($0) }
     }
 
     /// What a window notice becomes when a writer raises it.

@@ -2835,6 +2835,16 @@ struct ContentView: View {
             // the cloud chat to start its turn, and that selection alone stops the
             // local one.
             //
+            // What it still costs, stated where the feature's scope is decided:
+            // TWO LOCAL conversations cannot stream at once. Selecting the second
+            // one runs the comparison below, and a different `selectedModelPath`
+            // reaches `switchModel` -> `stopEngineTurn`, which stops the first
+            // chat's turn. So the concurrency this branch ships is local + cloud
+            // (and cloud + cloud), not local + local. Lifting it means the engine
+            // holding two models' mappings at once, which is a memory question
+            // rather than a bookkeeping one — the store already keys turns per
+            // conversation and would allow it.
+            //
             // Leaving the engine alone is also the honest answer for what the
             // engine should be holding: a cloud conversation's model fields
             // ADDRESS the provider, so there is no local model of its own to
@@ -5060,7 +5070,7 @@ struct ContentView: View {
             let err = "⚠️ " + ImageAttachmentMessages.cannotSeeImagesSend(
                 modelName: modelDisplayName(for: sessions[sessionIdx])
             )
-            showStatus(err, kind: .warning)
+            showStatus(err, kind: .warning, sessionId: currentSessionId)
             return false
         }
         // A cloud selection that no longer resolves must refuse here, exactly
@@ -5069,14 +5079,17 @@ struct ContentView: View {
         // model, which is both surprising and a privacy problem.
         if unresolvedCloudSelection(for: sessions[sessionIdx]) {
             let err = "⚠️ This conversation's cloud model could not be resolved. Reselect the model in the model picker."
-            showStatus(err, kind: .warning)
+            showStatus(err, kind: .warning, sessionId: currentSessionId)
             return false
         }
         // A running compaction rewrites its own session's messages when its
         // summaries land; an interleaved send would be part of the rewrite.
         // Other conversations are unaffected and must stay sendable.
         if manualCompactions[currentSessionId] != nil {
-            showStatus("⚠️ Conversation is being compacted — try again in a moment.")
+            showStatus(
+                "⚠️ Conversation is being compacted — try again in a moment.",
+                sessionId: currentSessionId
+            )
             return false
         }
         // Backstop for the send button's isModelLoaded gate: sending before the
@@ -6829,7 +6842,7 @@ struct ContentView: View {
                 }
                 let errText = "⚠️ Apple Foundation Model error: \(error.localizedDescription)"
                 self.endTurn(sessionId)
-                self.showStatus(errText, kind: .warning)
+                self.showStatus(errText, kind: .warning, sessionId: sessionId)
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == messageId }) {
                     let partialPrefix = latestPartial.isEmpty ? "" : latestPartial + "\n\n"
@@ -7970,7 +7983,7 @@ struct ContentView: View {
                     if !runTotals.isEmpty {
                         statusText += " · ☁️ run total so far: \(runTotals.report.statusSuffix)"
                     }
-                    self.showStatus(statusText, kind: .warning)
+                    self.showStatus(statusText, kind: .warning, sessionId: sessionId)
                     if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                        let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == stepMessageId }) {
                         let partialPrefix = latestText.isEmpty ? "" : latestText + "\n\n"
@@ -8196,9 +8209,10 @@ struct ContentView: View {
                     step += 1
                     self.showStatus(
                         failureLoop
-                            ? "🛡️ Tool loop guard hit; forcing final answer..."
-                            : "🛡️ Step budget exhausted; forcing final answer...",
-                        kind: .warning
+                            ? "🛡️ Tool loop guard hit — forcing final answer..."
+                            : "🛡️ Step budget exhausted — forcing final answer...",
+                        kind: .warning,
+                        sessionId: sessionId
                     )
                     continue
                 }
@@ -8278,6 +8292,14 @@ struct ContentView: View {
                     )
                 }
 
+                // The step's tool execution is the last suspension before this
+                // point, and a send admitted during it mints a replacement
+                // record that `endTurn` would then delete — Stop would no longer
+                // reach the live turn and the send gate would open under it.
+                // Nothing between the loop-top check and here replaces the
+                // record today, so the window is closed by gate luck rather than
+                // by a guard; the weights path's finalizer states the same rule.
+                guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
                 // Before `endTurn`, like the on-device finalizer: a figure
                 // written for a conversation the store no longer names is a
                 // report about nothing.
@@ -8944,7 +8966,10 @@ struct ContentView: View {
                 // wait that never returns leaves every composer locked behind a
                 // notice about a subagent that is already gone.
                 guard await CompletionEngine.shared.awaitIdle(boundedBy: 60) else {
-                    self.showStatus("⏳ The engine did not come free in time, so this message was not sent. Try again once the current turn finishes.")
+                    self.showStatus(
+                        "⏳ The engine did not come free in time, so this message was not sent. Try again once the current turn finishes.",
+                        sessionId: turnSessionId
+                    )
                     return
                 }
                 guard !Task.isCancelled else { return }
@@ -9236,7 +9261,10 @@ struct ContentView: View {
                         _ = CompletionEngine.shared.cancelBackgroundTurn(token: current)
                     }
                     guard await CompletionEngine.shared.awaitIdle(boundedBy: 60) else {
-                        self.showStatus("⏳ The engine did not come free in time, so this message was not sent. Try again once the current turn finishes.")
+                        self.showStatus(
+                            "⏳ The engine did not come free in time, so this message was not sent. Try again once the current turn finishes.",
+                            sessionId: turnSessionId
+                        )
                         return
                     }
                     guard !Task.isCancelled else { return }
@@ -9616,7 +9644,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus(failure.message)
+                            self.showStatus(failure.message, sessionId: turnSessionId)
                             if let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -9632,7 +9660,7 @@ struct ContentView: View {
                             // send gate under a live turn.
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus(failure.message)
+                            self.showStatus(failure.message, sessionId: turnSessionId)
                             if let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -9647,7 +9675,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus(failure.message)
+                            self.showStatus(failure.message, sessionId: turnSessionId)
                             if let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -10642,6 +10670,19 @@ struct ContentView: View {
                         }
 
                         await MainActor.run {
+                            // The last step's tool execution is the final place
+                            // this task can lose its turn: a send admitted while
+                            // it ran minted a REPLACEMENT record, and `endTurn`
+                            // removes whatever record stands. Ending it here
+                            // deleted the live turn's record — Stop no longer
+                            // reached it and the send gate opened under it.
+                            //
+                            // Every sibling terminator in this file guards this;
+                            // this one did not, because a `ranCompleteTool` run
+                            // skips the subagent wait whose own `stillOwnsGeneration`
+                            // re-check would otherwise have caught it. The
+                            // forward-pass terminator states the same rule.
+                            guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
                             if let notice = AgentStepBudget.runEndNotice(
                                 anyCompleted: anyCompleted,

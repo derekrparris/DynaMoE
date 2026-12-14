@@ -4962,9 +4962,18 @@ public final class AgentHarness {
     /// and defers while a generation is live.
     public func applySubagentsAvailability(enabled: Bool) {
         guard !enabled else { return }
-        var changed = false
-        for name in Self.delegationToolNames where loadedTools.removeValue(forKey: name) != nil {
-            changed = true
+        // Through the router, like every other capability flip. This was the one
+        // writer still reaching `loadedTools` directly, so with a turn bound it
+        // withdrew the delegation tools from the PROCESS DEFAULT while the turn
+        // kept advertising its own copy — the divergence `mutateLoadedTools`
+        // exists to remove, and the one `turnLoadedTools`'s own doc says must
+        // not exist.
+        let changed = mutateLoadedTools { set -> Bool in
+            var removed = false
+            for name in Self.delegationToolNames where set.removeValue(forKey: name) != nil {
+                removed = true
+            }
+            return removed
         }
         guard changed else { return }
         syncGrammar()

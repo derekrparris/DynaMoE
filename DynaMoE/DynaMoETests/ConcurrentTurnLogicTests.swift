@@ -943,7 +943,15 @@ final class TurnToolSetTests: XCTestCase {
         let a = set(["web_search"], sessionId: chatA)
         let b = set(["web_search"], sessionId: chatB)
 
-        XCTAssertTrue(a.insert(StubTool(name: "web_fetch"), named: "web_fetch"))
+        // Through `mutate`, which is the path `loadTool` actually takes — the
+        // set has no `insert` any more, because a direct write that skipped the
+        // lock's read-modify-write was a second way to do the same thing.
+        let didChange = a.mutate { tools -> Bool in
+            let changed = tools["web_fetch"] == nil
+            tools["web_fetch"] = StubTool(name: "web_fetch")
+            return changed
+        }
+        XCTAssertTrue(didChange)
 
         XCTAssertEqual(a.loadedNames, ["web_search", "web_fetch"])
         XCTAssertEqual(b.loadedNames, ["web_search"], "B's advertised tools are unchanged")
@@ -954,7 +962,12 @@ final class TurnToolSetTests: XCTestCase {
     /// process-wide set had.
     func testALoadOfAnAlreadyLoadedToolReportsNoChange() {
         let a = set(["web_search"], sessionId: chatA)
-        XCTAssertFalse(a.insert(StubTool(name: "web_search"), named: "web_search"))
+        let didChange = a.mutate { tools -> Bool in
+            let changed = tools["web_search"] == nil
+            tools["web_search"] = StubTool(name: "web_search")
+            return changed
+        }
+        XCTAssertFalse(didChange)
         XCTAssertEqual(a.count, 1)
     }
 
@@ -1067,14 +1080,31 @@ final class TurnToolSetTests: XCTestCase {
         XCTAssertTrue(b.isLoaded("shell_run"), "and so does its coder core")
     }
 
-    /// `inherit` copies, so two continuations cannot share one mutable set by
-    /// accident.
-    func testInheritProducesAnIndependentCopy() {
-        let original = set(["web_search"], sessionId: chatA)
-        let copy = original.inherit(sessionId: chatB)
-        copy.remove("web_search")
-        XCTAssertTrue(original.isLoaded("web_search"))
-        XCTAssertFalse(copy.isLoaded("web_search"))
+    /// Two conversations' turns never share one mutable set, so a load or an
+    /// unload in one cannot reach the other.
+    ///
+    /// This used to drive `AgentTurnToolSet.inherit()`, which had no production
+    /// caller: the store carries a set across a CONTINUATION by keeping the same
+    /// reference (`TurnStore.begin`), and mints a fresh one for a new turn. So
+    /// the invariant worth pinning is the store's, not a copy helper's.
+    func testTwoConversationsTurnsNeverShareOneSet() throws {
+        var store = TurnStore()
+        for session in [chatA, chatB] {
+            _ = store.begin(
+                sessionId: session,
+                isContinuation: false,
+                kind: .localWeights,
+                runsAgentLoop: true,
+                agentMode: .code
+            )
+        }
+        let a = try XCTUnwrap(store.toolSet(for: chatA))
+        let b = try XCTUnwrap(store.toolSet(for: chatB))
+        XCTAssertFalse(a === b, "each turn gets its own box")
+
+        a.mutate { $0["zz_only_in_a"] = StubTool(name: "zz_only_in_a") }
+        XCTAssertTrue(a.isLoaded("zz_only_in_a"))
+        XCTAssertFalse(b.isLoaded("zz_only_in_a"), "the neighbour's surface is untouched")
     }
 
     /// Invariant (e) as the HARNESS sees it: the router writes the bound turn's
@@ -1090,9 +1120,9 @@ final class TurnToolSetTests: XCTestCase {
         defer { AgentHarness.shared.unregisterTool(named: "zz_router_probe") }
 
         let mine = set([], sessionId: chatA)
-        mine.insert(probe, named: "zz_router_probe")
+        mine.mutate { $0["zz_router_probe"] = probe }
         let neighbour = set([], sessionId: chatB)
-        neighbour.insert(probe, named: "zz_router_probe")
+        neighbour.mutate { $0["zz_router_probe"] = probe }
 
         AgentHarness.$activeTurnToolSet.withValue(mine) {
             XCTAssertTrue(AgentHarness.shared.isToolLoaded("zz_router_probe"))
@@ -1110,6 +1140,52 @@ final class TurnToolSetTests: XCTestCase {
         )
     }
 
+    /// A capability flip withdraws the delegation tools from the surface the
+    /// caller is bound to, not from the process default.
+    ///
+    /// `applySubagentsAvailability` was the one writer still reaching
+    /// `loadedTools` directly, so with a turn bound it withdrew them from the
+    /// default while the turn kept advertising its own copy — the divergence
+    /// `mutateLoadedTools` exists to remove.
+    func testTurningSubagentsOffWithdrawsFromTheBoundTurnNotTheDefault() throws {
+        let harness = AgentHarness.shared
+        let probe = "spawn_subagent"
+        try XCTSkipIf(harness.tools[probe] == nil, "the catalog has no \(probe) to withdraw")
+        // `loadTool` refuses a name whose capability is off, and delegation is
+        // opt-in — so the switch has to be ON for the default to hold the tool at
+        // all. Both the switch and the loaded set are process-wide, so both are
+        // put back.
+        let wasEnabled = SubagentFeatureSettings.enabledOverrideForTesting
+        let wasLoaded = harness.loadedTools[probe] != nil
+        defer {
+            SubagentFeatureSettings.enabledOverrideForTesting = wasEnabled
+            if wasLoaded { _ = try? harness.loadTool(named: probe) }
+            else { _ = try? harness.unloadTool(named: probe) }
+        }
+        SubagentFeatureSettings.enabledOverrideForTesting = true
+        // Precondition: the default holds it, so the bound assertion below cannot
+        // pass vacuously by having nothing to withdraw.
+        _ = try? harness.loadTool(named: probe)
+        XCTAssertTrue(harness.loadedTools[probe] != nil, "precondition: the default holds it")
+
+        let turnSet = set([probe], sessionId: chatA)
+        AgentHarness.$activeTurnToolSet.withValue(turnSet) {
+            harness.applySubagentsAvailability(enabled: false)
+        }
+
+        XCTAssertFalse(
+            turnSet.isLoaded(probe),
+            "the bound turn's own surface is what the flip withdrew from"
+        )
+        XCTAssertTrue(
+            harness.loadedTools[probe] != nil,
+            "and the process default was left alone, because the turn was bound"
+        )
+        // The unbound form still reaches the default, which is what Settings wants.
+        harness.applySubagentsAvailability(enabled: false)
+        XCTAssertNil(harness.loadedTools[probe], "unbound, the flip withdraws from the default")
+    }
+
     /// The grammar registry derives from the set it is HANDED, not from the
     /// process default. This is defect 1's mechanism: a turn's own `tools_load`
     /// has to reach the mask, and a flush outside the binding read the default.
@@ -1121,7 +1197,7 @@ final class TurnToolSetTests: XCTestCase {
         _ = try? AgentHarness.shared.unloadTool(named: "zz_def_probe")
 
         let turnSet = set([], sessionId: chatA)
-        turnSet.insert(probe, named: "zz_def_probe")
+        turnSet.mutate { $0["zz_def_probe"] = probe }
         let names = AgentHarness.shared
             .availableToolDefinitions(mode: .code, toolSet: turnSet)
             .map { $0.function.name }
@@ -1141,7 +1217,7 @@ final class TurnToolSetTests: XCTestCase {
     /// "Unknown tool".
     func testADeadToolInATurnSetIsNotAdvertised() {
         let turnSet = set([], sessionId: chatA)
-        turnSet.insert(StubTool(name: "zz_dead_probe"), named: "zz_dead_probe")
+        turnSet.mutate { $0["zz_dead_probe"] = StubTool(name: "zz_dead_probe") }
         let names = AgentHarness.shared
             .availableToolDefinitions(mode: .code, toolSet: turnSet)
             .map { $0.function.name }
@@ -1612,6 +1688,77 @@ final class TurnNoticeScopeTests: XCTestCase {
             nextSerial: 3
         )
         XCTAssertTrue(outcome.isSuppressed)
+    }
+
+    /// A line leading with a FAULT glyph is never narration, whatever words
+    /// follow. This is the rule that matters most, because the failure it
+    /// prevents is silent: `"Generated "` and `"Executing "` are ordinary verbs,
+    /// so a fault phrased around them matched the footer's phrase and vanished.
+    ///
+    /// Anchoring the phrases alone did not fix this — the first version of this
+    /// case failed on exactly the `❌ Generated no tokens` line below.
+    func testAFaultGlyphIsNeverNarrationWhateverItSays() {
+        let faults = [
+            "⚠️ Shell command failed while Executing 2 tool call(s)",
+            "❌ Generated no tokens — the model returned nothing",
+            "⚠️ Generated an empty reply",
+            "🛡️ Executing was refused: the tool is not loaded",
+            "❌ Task complete — the write was rolled back",
+        ]
+        for text in faults {
+            XCTAssertFalse(
+                StatusNoticePolicy.isTurnNarration(text),
+                "\(text) leads with a fault glyph and must keep its pill"
+            )
+        }
+    }
+
+    /// A narration phrase is matched at the START of the line, not anywhere
+    /// inside it, so a sentence ABOUT a phase is not the phase.
+    func testANarrationPhraseMidSentenceIsNotNarration() {
+        XCTAssertFalse(
+            StatusNoticePolicy.isTurnNarration("ℹ️ The run ended while Executing 2 tool call(s)"),
+            "a sentence about executing is not a progress line"
+        )
+        XCTAssertFalse(
+            StatusNoticePolicy.isTurnNarration("ℹ️ Nothing was Generated because the model refused"),
+            "and a sentence about generating is not the footer"
+        )
+        // The narration form of the same words still matches, so the anchoring
+        // narrowed the rule without losing it.
+        XCTAssertTrue(StatusNoticePolicy.isTurnNarration("⚙️ Executing 2 tool call(s)..."))
+        XCTAssertTrue(StatusNoticePolicy.isTurnNarration("✨ Generated 4821 tokens in 21044.31 ms (228.9 tok/s)"))
+    }
+
+    /// The run-end guard notice is the ONE fault-glyph line that is narration: it
+    /// restates the row's footer rather than reporting a new fault. Pinned so the
+    /// exception cannot silently widen.
+    func testTheRunEndGuardNoticeIsTheOnlyFaultGlyphNarration() {
+        XCTAssertTrue(
+            StatusNoticePolicy.isTurnNarration("🛡️ Tool loop guard hit — ending the agent run.")
+        )
+        XCTAssertFalse(
+            StatusNoticePolicy.isTurnNarration("🛡️ Tool loop guard hit — forcing final answer..."),
+            "the escalation line names a fault the row does not state"
+        )
+    }
+
+    /// A line with no leading glyph is never narration, whatever it says. Every
+    /// producer in the table leads with one, and the failure directions are
+    /// asymmetric: a missed narration floats a redundant pill somebody notices,
+    /// while a wrongly-matched one silently swallows a fault nobody does.
+    func testAnUnglyphedLineIsNeverNarration() {
+        XCTAssertFalse(StatusNoticePolicy.isTurnNarration("Executing 2 tool call(s)..."))
+        XCTAssertFalse(StatusNoticePolicy.isTurnNarration("Generated 4821 tokens"))
+        XCTAssertFalse(StatusNoticePolicy.isTurnNarration(""))
+    }
+
+    /// The cloud phase lines name the provider BEFORE the phase, so their phrase
+    /// is not at the start. They are the only entries allowed to match
+    /// mid-sentence, and they still do.
+    func testTheCloudPhaseLinesStillMatchBehindTheirProvider() {
+        XCTAssertTrue(StatusNoticePolicy.isTurnNarration("☁️ Synthetic — generating…"))
+        XCTAssertTrue(StatusNoticePolicy.isTurnNarration("☁️ Synthetic — contacting the model…"))
     }
 
     /// A repeat keeps the standing identity so its fade does not re-run, and a
