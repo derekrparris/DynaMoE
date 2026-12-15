@@ -1491,7 +1491,9 @@ nonisolated final class HeadlessAgentLoop: @unchecked Sendable {
             // not in this run's tools) and `rejected` (the operator or an
             // approval card said no) used to be reported as a FAILED test,
             // telling the operator a suite had failed when it had not run.
-            guard record.status != .withheld, record.status != .rejected else { continue }
+            // The rule is the status's, not this file's: see
+            // `ToolExecutionStatus.didNotRun`.
+            guard !record.status.didNotRun else { continue }
             let output = record.output ?? record.error ?? ""
             let exitCode: Int32 = record.status == .success ? 0 : 1
             outcomes.append(AgentTestOutcome(

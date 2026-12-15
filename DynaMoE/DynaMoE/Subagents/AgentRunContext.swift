@@ -193,10 +193,11 @@ final class AgentRunContext {
     func noteToolOutcome(_ record: ToolCallRecord, call: AgentToolCall) {
         mutateGuardState { state in
             state.recordToolCallOutcome(toolName: record.name, outcome: record.status.toolCallOutcome)
-            if record.status == .withheld || record.status == .rejected {
+            if record.status.didNotRun {
                 // Neither ran, so neither can have mutated state or invalidated
                 // an earlier read; count as a repeat without clearing any
-                // fingerprints.
+                // fingerprints. The rule is the status's, not this file's — see
+                // `ToolExecutionStatus.didNotRun`.
                 state.recordWithheldToolCall(toolName: record.name, arguments: call.arguments)
             } else {
                 state.recordToolCallFingerprint(toolName: record.name, arguments: call.arguments)

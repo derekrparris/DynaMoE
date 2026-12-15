@@ -4035,6 +4035,33 @@ extension ToolExecutionStatus {
             return isCompleted || toolName == "complete"
         }
     }
+
+    /// True when the call DID NOT RUN, so its fingerprint must be counted
+    /// without clearing anything.
+    ///
+    /// `recordToolCallFingerprint` clears every count when a mutating tool or a
+    /// `shell_run` executes, because a real write can invalidate an earlier
+    /// read. A call that never ran changed nothing, so routing it through that
+    /// method resets the repeat guard on every refusal — a model that keeps
+    /// proposing the same refused `file_write` is then bounded only by the step
+    /// budget, which is the loop these guards exist to break.
+    ///
+    /// Both refusals qualify and for different reasons. `.withheld` is the MODE
+    /// declining before execution (plan mode taking `file_write` away).
+    /// `.rejected` is the OPERATOR declining at the approval card. Neither
+    /// touched the filesystem, so neither may clear a fingerprint.
+    ///
+    /// This lives on the status, beside `endsAgentRun`, for the same reason that
+    /// one does: three call sites used to re-derive it — `AgentRunContext`
+    /// tested both cases, and the two window loops tested only `.withheld`, so a
+    /// rejected call cleared the repeat guard on one path and not the other.
+    /// Every caller now asks the status.
+    nonisolated var didNotRun: Bool {
+        switch self {
+        case .withheld, .rejected: return true
+        case .success, .error, .running, .awaitingApproval: return false
+        }
+    }
 }
 
 public final class AgentHarness {

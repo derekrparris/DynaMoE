@@ -8680,11 +8680,14 @@ struct ContentView: View {
                 toolName: call.name,
                 outcome: execResult.record.status.toolCallOutcome
             )
-            // A withheld call is not fingerprinted: `recordToolCallFingerprint`
-            // CLEARS every count for the mutating tools, so counting a refusal of
+            // A call that never ran is counted WITHOUT clearing: see
+            // `ToolExecutionStatus.didNotRun`. `recordToolCallFingerprint` CLEARS
+            // every count for the mutating tools, so fingerprinting a refused
             // `file_write` would reset the repeat guard on each attempt and leave
             // only the step budget bounding the loop.
-            if execResult.record.status != .withheld {
+            if execResult.record.status.didNotRun {
+                guardState.recordWithheldToolCall(toolName: call.name, arguments: parsedCall.arguments)
+            } else {
                 guardState.recordToolCallFingerprint(toolName: call.name, arguments: parsedCall.arguments)
             }
             // `isCompleted` covers every tool that ends the run (the harness's
@@ -10444,13 +10447,19 @@ struct ContentView: View {
                             toolName: call.name,
                             outcome: execResult.record.status.toolCallOutcome
                         )
-                        // See the cloud path: a withheld call must not clear the
-                        // repeat guard on the mutating tools, and it ends nothing
-                        // either — plan mode withholds `complete` so the turn can
-                        // finish with a plan, and reading the refusal as
+                        // See the cloud path: a call that never ran is counted
+                        // without clearing the repeat guard on the mutating
+                        // tools (`ToolExecutionStatus.didNotRun`), and it ends
+                        // nothing either — plan mode withholds `complete` so the
+                        // turn can finish with a plan, and reading the refusal as
                         // completion would end the run with no plan and no
                         // handoff.
-                        if execResult.record.status != .withheld {
+                        if execResult.record.status.didNotRun {
+                            guardState.recordWithheldToolCall(
+                                toolName: call.name,
+                                arguments: call.arguments
+                            )
+                        } else {
                             guardState.recordToolCallFingerprint(
                                 toolName: call.name,
                                 arguments: call.arguments
