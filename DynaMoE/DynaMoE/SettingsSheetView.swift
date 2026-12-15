@@ -1325,7 +1325,12 @@ struct SettingsSheetView: View {
                             repetitionPenalty = settings.repetitionPenalty
                             presencePenalty = settings.presencePenalty
                             maxNewTokens = settings.maxNewTokens
-                            systemPrompt = settings.systemPrompt
+                            systemPrompt = ModelConfig.resolvedSystemPrompt(
+                                profilePrompt: settings.systemPrompt,
+                                type: newProfile,
+                                modelName: modelKey,
+                                modelPath: activeModelPath
+                            )
                             jetSpecEnabled = settings.jetSpecEnabled
                             jetSpecMaxDepth = settings.jetSpecMaxDepth
                             jetSpecBranchingFactor = settings.jetSpecBranchingFactor
@@ -3291,7 +3296,12 @@ struct SettingsSheetView: View {
         presencePenalty = editingDraft.presencePenalty
         maxNewTokens = editingDraft.maxNewTokens
         if includingSystemPrompt {
-            systemPrompt = editingDraft.systemPrompt
+            systemPrompt = ModelConfig.resolvedSystemPrompt(
+                profilePrompt: editingDraft.systemPrompt,
+                type: inspectingProfileType,
+                modelName: activeModelPath ?? localModelManager.defaultModelId,
+                modelPath: activeModelPath
+            )
         }
         jetSpecEnabled = editingDraft.jetSpecEnabled
         jetSpecMaxDepth = editingDraft.jetSpecMaxDepth
@@ -3308,7 +3318,15 @@ struct SettingsSheetView: View {
             repetitionPenalty: repetitionPenalty,
             presencePenalty: presencePenalty,
             maxNewTokens: maxNewTokens,
-            systemPrompt: systemPrompt,
+            // Store the SHIPPED prompt when the live prompt is just the saved
+            // user default: freezing the global default into the profile would
+            // make the next "Save as Default" look like it did not persist.
+            systemPrompt: ModelConfig.profilePromptToStore(
+                livePrompt: systemPrompt,
+                type: activeProfile,
+                modelName: modelId,
+                modelPath: activeModelPath
+            ),
             jetSpecEnabled: jetSpecEnabled,
             jetSpecMaxDepth: jetSpecMaxDepth,
             jetSpecBranchingFactor: jetSpecBranchingFactor,

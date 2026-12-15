@@ -1142,7 +1142,18 @@ struct ContentView: View {
         self.repetitionPenalty = settings.repetitionPenalty
         self.presencePenalty = settings.presencePenalty
         self.maxNewTokens = settings.maxNewTokens
-        self.systemPrompt = settings.systemPrompt
+        // The profile's prompt is the shipped default unless the user customized
+        // it in Models ▸ Configure Profiles. When it is still the shipped text,
+        // the saved User Default System Prompt (Settings ▸ Generation) wins —
+        // otherwise "Save as Default" was written to UserDefaults and then
+        // overwritten here on every model switch, profile switch, session
+        // selection and launch.
+        self.systemPrompt = ModelConfig.resolvedSystemPrompt(
+            profilePrompt: settings.systemPrompt,
+            type: profile,
+            modelName: modelKey,
+            modelPath: activeLoadedModelPath
+        )
         self.jetSpecEnabled = settings.jetSpecEnabled
         self.jetSpecMaxDepth = settings.jetSpecMaxDepth
         self.jetSpecBranchingFactor = settings.jetSpecBranchingFactor
@@ -1159,7 +1170,12 @@ struct ContentView: View {
             repetitionPenalty: self.repetitionPenalty,
             presencePenalty: self.presencePenalty,
             maxNewTokens: self.maxNewTokens,
-            systemPrompt: self.systemPrompt,
+            systemPrompt: ModelConfig.profilePromptToStore(
+                livePrompt: self.systemPrompt,
+                type: profile,
+                modelName: modelKey,
+                modelPath: activeLoadedModelPath
+            ),
             jetSpecEnabled: self.jetSpecEnabled,
             jetSpecMaxDepth: self.jetSpecMaxDepth,
             jetSpecBranchingFactor: self.jetSpecBranchingFactor,

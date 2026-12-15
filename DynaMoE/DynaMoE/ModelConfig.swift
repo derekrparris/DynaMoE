@@ -1038,9 +1038,19 @@ public struct ModelConfig: Codable {
 
     public static let userDefaultSystemPromptKey = "dynamoe_user_default_system_prompt"
 
+    /// Whether the user has explicitly saved a default system prompt.
+    ///
+    /// Distinct from `getUserDefaultSystemPrompt()`'s fallback: that answers
+    /// "You are a helpful AI assistant." when nothing was saved, which must NOT
+    /// override the shipped profile prompts. Only an explicit save does.
+    public static func hasUserDefaultSystemPrompt(defaults: UserDefaults = .standard) -> Bool {
+        let saved = defaults.string(forKey: userDefaultSystemPromptKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !(saved ?? "").isEmpty
+    }
+
     /// Reads the saved user default system prompt from UserDefaults
-    public static func getUserDefaultSystemPrompt() -> String {
-        let saved = UserDefaults.standard.string(forKey: userDefaultSystemPromptKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func getUserDefaultSystemPrompt(defaults: UserDefaults = .standard) -> String {
+        let saved = defaults.string(forKey: userDefaultSystemPromptKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let saved = saved, !saved.isEmpty {
             return saved
         }
@@ -1048,8 +1058,78 @@ public struct ModelConfig: Codable {
     }
 
     /// Persists the user's default system prompt to UserDefaults
-    public static func setUserDefaultSystemPrompt(_ prompt: String) {
-        UserDefaults.standard.set(prompt.trimmingCharacters(in: .whitespacesAndNewlines), forKey: userDefaultSystemPromptKey)
+    public static func setUserDefaultSystemPrompt(_ prompt: String, defaults: UserDefaults = .standard) {
+        defaults.set(prompt.trimmingCharacters(in: .whitespacesAndNewlines), forKey: userDefaultSystemPromptKey)
+    }
+
+    /// The system prompt a profile should actually apply to the live session.
+    ///
+    /// The "User Default System Prompt" (Settings ▸ Generation) is the persona
+    /// for every conversation, but a profile carries its own `systemPrompt` and
+    /// `applyProfile` writes that into the live session on every model switch,
+    /// profile switch, session selection and launch. Every seeded profile stores
+    /// the SHIPPED prompt, so without this resolution the saved user default was
+    /// written to UserDefaults and then immediately overwritten by the profile's
+    /// shipped text — "Save as Default" appeared to do nothing.
+    ///
+    /// Resolution: a profile prompt that differs from the shipped default for
+    /// its type/model is a deliberate per-profile customization and wins. A
+    /// profile still holding the shipped default defers to the user default when
+    /// one has been explicitly saved (`hasUserDefaultSystemPrompt`). With no
+    /// saved default the shipped profile prompt is used unchanged, so the
+    /// Coder/Assistant distinction is preserved for anyone who never saved one.
+    public static func resolvedSystemPrompt(
+        profilePrompt: String,
+        type: ModelProfileType,
+        modelName: String? = nil,
+        modelPath: String? = nil,
+        defaults: UserDefaults = .standard
+    ) -> String {
+        guard hasUserDefaultSystemPrompt(defaults: defaults) else { return profilePrompt }
+        // Compare against BOTH resolutions: `getProfile` resolves a profile by
+        // name (no path), while `resetProfile` can store a family default
+        // resolved with the path (a renamed Nanbeige copy). A prompt equal to
+        // either shipped text is still the shipped default, not a customization.
+        let shippedByName = GenerationProfileSettings.defaultFor(
+            type: type,
+            modelName: modelName
+        ).systemPrompt
+        let shippedByPath = GenerationProfileSettings.defaultFor(
+            type: type,
+            modelName: modelName,
+            modelPath: modelPath
+        ).systemPrompt
+        let profileTrimmed = profilePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isShipped = profileTrimmed == shippedByName.trimmingCharacters(in: .whitespacesAndNewlines)
+            || profileTrimmed == shippedByPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isShipped else { return profilePrompt }
+        return getUserDefaultSystemPrompt(defaults: defaults)
+    }
+
+    /// The prompt to STORE in a profile when the live settings are saved to it.
+    ///
+    /// The Generation tab's Save button writes the live `systemPrompt` into the
+    /// active profile. When that live prompt is just the saved user default
+    /// (because the profile was still on its shipped prompt), storing it would
+    /// turn the global default into a per-profile customization — and the next
+    /// time the user default changes, the frozen copy would win and the save
+    /// would look like it did not persist again. Store the shipped prompt
+    /// instead, so the profile keeps deferring to the user default.
+    public static func profilePromptToStore(
+        livePrompt: String,
+        type: ModelProfileType,
+        modelName: String? = nil,
+        modelPath: String? = nil,
+        defaults: UserDefaults = .standard
+    ) -> String {
+        guard hasUserDefaultSystemPrompt(defaults: defaults) else { return livePrompt }
+        let liveTrimmed = livePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard liveTrimmed == getUserDefaultSystemPrompt(defaults: defaults) else { return livePrompt }
+        return GenerationProfileSettings.defaultFor(
+            type: type,
+            modelName: modelName,
+            modelPath: modelPath
+        ).systemPrompt
     }
 
     /// Returns the required system prompt mandatory for specific models to function properly (e.g. Nanbeige instruct tuning)
