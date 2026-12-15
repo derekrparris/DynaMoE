@@ -1209,6 +1209,25 @@ struct ChatDetailView: View {
                     // still be reachable under it.
                     .padding(.top, historyWarningHeight)
                 }
+                // One scroll view per CONVERSATION, not one reused across them.
+                //
+                // A scroll view keeps its content offset when its content is
+                // replaced, and it CLAMPS that offset to the new content's height.
+                // That clamp is the whiteout: a long conversation scrolled to its
+                // tail holds a large offset, the reader switches to a short chat,
+                // and the offset is clamped down to the short chat's maximum. The
+                // clamp is a geometry change nobody asked for, so the follow
+                // policy reads it as the reader moving, unpins, and the next
+                // conversation then opens at whatever offset the clamp left —
+                // which for a short chat is a position past its own content, so
+                // nothing is drawn at all. The transcript is not blank; the
+                // viewport is parked outside it.
+                //
+                // Identified by session so a switch builds a fresh scroll view at
+                // offset zero, which is the state every conversation is meant to
+                // open in. `followBottomOnFirstAppearance` then lands it on the
+                // tail, exactly as it does for a conversation opened at launch.
+                .id(session?.id)
                 // The follow has ONE owner: the explicit `followBottom` below.
                 // `defaultScrollAnchor(.bottom)` used to sit here as well and the
                 // two disagreed. It also re-applies whenever the scroll view is
@@ -1237,6 +1256,15 @@ struct ChatDetailView: View {
                 .onChange(of: session?.id) { _ in
                     isPinnedToBottom = true
                     isReaderScrolling = false
+                    // Replacing the transcript moves the offset with nobody
+                    // touching it: the lazy stack tears one conversation's rows
+                    // down and builds another's, and every intermediate geometry
+                    // is a large offset change. The policy reads a large offset
+                    // change as a drag unless the window says otherwise, and a
+                    // switch misread as a drag unpins the conversation the reader
+                    // just asked for. Same window an animated follow opens, for
+                    // the same reason.
+                    beginScrollSuppression()
                     // Switching conversations is the one moment the cache is
                     // certain to hold a previous conversation's parses: nothing
                     // settles, so the turn hook below never fires, and reading
@@ -1246,7 +1274,25 @@ struct ChatDetailView: View {
                         presentationCache.prune(keeping: Set(session.messages.map(\.id)))
                     }
                     guard !landOnCompactedSummary(proxy) else { return }
-                    followBottom(proxy)
+                    // A switch is the one follow that cannot be a single jump.
+                    //
+                    // `followBottom` defers by one turn of the run loop, which is
+                    // enough for a transcript that grew under a reader who was
+                    // already there. It is NOT enough for a transcript that was
+                    // just REPLACED: the lazy stack has to lay out a different
+                    // conversation, and `scrollTo` resolves its target against
+                    // whatever layout exists at that instant. Landing short is
+                    // invisible while the reader is pinned — the pin re-follows on
+                    // the next geometry change — but a switch that lands short and
+                    // then reports a geometry change the policy reads as "the
+                    // reader moved" unpins, and the conversation stays parked
+                    // wherever the short jump left it. That is the reported blank
+                    // chat: the content is all there, above or below the viewport.
+                    //
+                    // So the switch follows on the same schedule the first
+                    // appearance uses, and re-asserts the pin with it: the reader
+                    // asked for this conversation, not for a position inside it.
+                    followBottomOnFirstAppearance(proxy)
                 }
                 .onChange(of: session?.messages.count) { _ in
                     guard !landOnCompactedSummary(proxy) else { return }
@@ -1291,6 +1337,12 @@ struct ChatDetailView: View {
                     guard let session, !session.messages.isEmpty else { return }
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                     guard !Task.isCancelled, !isGenerating else { return }
+                    // Reported on EVERY visit, not once per conversation. The
+                    // blank transcript is a SWITCH defect — the conversation drew
+                    // correctly, the reader went elsewhere, and coming back drew
+                    // nothing — so a report that fires only the first time a
+                    // conversation is opened describes the visit that worked.
+                    // `beginSession()` clears the repeat latch for this reason.
                     reportTranscriptGeometry(for: session, suffix: "restored")
                 }
                 // The follow is explicit, off a coarse bucket (about a line) so a
@@ -1319,6 +1371,12 @@ struct ChatDetailView: View {
                         contentHeight: new.contentHeight,
                         viewportHeight: new.containerHeight
                     )
+                    // Recorded beside the heights because a blank transcript is
+                    // indistinguishable from a scrolled-away one without it: an
+                    // offset outside [0, contentHeight - viewportHeight] is
+                    // content painted off the viewport, not content that never
+                    // laid out.
+                    transcriptDiagnostics.record(contentOffset: new.offset)
 
                     let outcome = TranscriptFollowPolicy.decide(
                         from: old,

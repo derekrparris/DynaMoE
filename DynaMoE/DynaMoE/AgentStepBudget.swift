@@ -128,4 +128,20 @@ public nonisolated enum AgentStepBudget {
         guard let cap else { return nil }
         return maxStepsReachedNotice(cap: cap)
     }
+
+    /// Whether the run-end line `runEndNotice` picks is the turn's own footer,
+    /// which its transcript row already shows.
+    ///
+    /// The two ✨ lines restate how the run ended, which the row's footer says;
+    /// the 🛡️ guard line names a FAULT and is kept. Stated here rather than at
+    /// the call site so the mapping cannot drift from the notice it describes —
+    /// and it follows `runEndNotice`'s own precedence, where `anyCompleted` wins
+    /// over a tripped guard.
+    public static func runEndNoticeNarratesTurnProgress(
+        anyCompleted: Bool,
+        loopGuardTripped: Bool
+    ) -> Bool {
+        if anyCompleted { return true }
+        return !loopGuardTripped
+    }
 }

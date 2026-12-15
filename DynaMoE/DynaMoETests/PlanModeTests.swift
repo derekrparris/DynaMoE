@@ -23,17 +23,21 @@ final class PlanModeTests: XCTestCase {
     /// assertion below would then be measuring that suite, not this one.
     override func setUp() {
         super.setUp()
-        AgentHarness.shared.beginAgentSearchGuard()
         AgentHarness.shared.setActiveMode(.code)
         AgentHarness.shared.resetLoadedToolsToCore()
+        // `beginAgentSearchGuard()` used to do this as a side effect of the reset
+        // it no longer performs: the guard counters are per turn now and this
+        // suite never drove them. The `web_search` reload was the part that
+        // mattered — a spec assertion below reads the live registry.
+        AgentHarness.shared.reloadWebSearchIfNeeded()
     }
 
     override func tearDown() {
         // The harness is a singleton: leave it on the coder surface even when a
         // test fails part-way through.
-        AgentHarness.shared.beginAgentSearchGuard()
         AgentHarness.shared.setActiveMode(.code)
         AgentHarness.shared.resetLoadedToolsToCore()
+        AgentHarness.shared.reloadWebSearchIfNeeded()
         super.tearDown()
     }
 
@@ -308,7 +312,11 @@ final class PlanModeTests: XCTestCase {
             rawArguments: "",
             rawText: "file_write"
         )
-        let result = await AgentHarness.shared.executeTool(call: call, mode: .plan)
+        // The turn's OWN counters travel in and come back, so what the refusal did
+        // to them is observable on the returned state. (This used to read a
+        // process-global counter, which slice 4b removed.)
+        let before = AgentRunGuardState()
+        let result = await AgentHarness.shared.executeTool(call: call, mode: .plan, guardState: before)
 
         XCTAssertEqual(result.record.status, .withheld)
         XCTAssertTrue(result.record.error?.contains("PLAN MODE") == true)
@@ -318,7 +326,7 @@ final class PlanModeTests: XCTestCase {
             "the refusal must happen before the tool runs, not after"
         )
         XCTAssertEqual(
-            AgentHarness.shared.consecutiveFailedToolCalls, 0,
+            result.guardState.consecutiveFailedToolCalls, 0,
             "a policy refusal is the environment's answer, not a malformed call"
         )
     }
@@ -346,28 +354,27 @@ final class PlanModeTests: XCTestCase {
 
     func testAWithheldCallChargesTheTotalBudgetButNotTheStreak() {
         let harness = AgentHarness.shared
-        harness.beginAgentSearchGuard()
+        var state = AgentRunGuardState()
 
-        harness.recordToolCallOutcome(toolName: "file_write", outcome: .failed)
-        harness.recordToolCallOutcome(toolName: "file_write", outcome: .failed)
-        XCTAssertEqual(harness.consecutiveFailedToolCalls, 2)
+        state.recordToolCallOutcome(toolName: "file_write", outcome: .failed)
+        state.recordToolCallOutcome(toolName: "file_write", outcome: .failed)
+        XCTAssertEqual(state.consecutiveFailedToolCalls, 2)
 
         // A refusal must neither extend the streak (which would end a plan turn
         // for asking once too often) nor reset it (which would let a model
         // alternate real failures with refusals forever).
-        harness.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
-        XCTAssertEqual(harness.consecutiveFailedToolCalls, 2)
-        XCTAssertEqual(harness.totalFailedToolCalls, 3)
+        state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
+        XCTAssertEqual(state.consecutiveFailedToolCalls, 2)
+        XCTAssertEqual(state.totalFailedToolCalls, 3)
 
-        harness.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
-        harness.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
-        harness.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
-        harness.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
+        state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
+        state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
+        state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
+        state.recordToolCallOutcome(toolName: "file_write", outcome: .withheld)
         XCTAssertGreaterThanOrEqual(
-            harness.totalFailedToolCalls, harness.failedToolCallTotalLimit,
+            state.totalFailedToolCalls, harness.failedToolCallTotalLimit,
             "the total budget is what bounds a loop the mode keeps refusing"
         )
-        harness.beginAgentSearchGuard()
     }
 
     func testAWithheldStatusCountsAsItsOwnOutcome() {

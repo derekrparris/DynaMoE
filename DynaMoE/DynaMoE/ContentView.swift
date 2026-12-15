@@ -214,11 +214,14 @@ struct ContentView: View {
     /// Every live turn, keyed by the conversation each writes into. See
     /// `TurnStore` for the invariants; this is the window's only copy of them.
     ///
-    /// In THIS slice the store holds at most one record — the global send gate
-    /// still refuses every second send — so every invariant the old comments
-    /// defend (Stop scoping, retention, deferred-relaunch cancellation) is
-    /// preserved exactly. It is a refactor, not a behaviour change; slice 4 is
-    /// what lets a second record exist.
+    /// Several records can stand at once: the engine and the on-device model
+    /// are each held at capacity one, the shared agent surface admits one AGENT
+    /// turn, and a plain-chat cloud turn contends for none of them. Every fact
+    /// the old single-turn code kept flat (the generating flag, the generation
+    /// and engine task handles, the turn identity, the mode, the counters) is
+    /// keyed here instead, so a turn's Stop, retention pin, deferred-relaunch
+    /// cancellation and telemetry all name the conversation they belong to
+    /// rather than the window.
     @State private var turns = TurnStore()
     /// One in-flight manual `/compact`, keyed by the conversation it rewrites.
     ///
@@ -255,18 +258,29 @@ struct ContentView: View {
     /// teardown instead of launching a replacement while the old task still uses
     /// the shared KV buffers.
     @State private var generationTeardownTask: Task<Void, Never>? = nil
+    /// Names the teardown currently in `generationTeardownTask`, so an earlier
+    /// stop's task cannot clear a later one's handle. See `stopGeneration`.
+    @State private var generationTeardownToken: UUID? = nil
     /// The in-flight interrupt-and-send operation, chained so concurrent
     /// immediate sends run one after another rather than racing on cancellation.
     @State private var interruptSendTask: Task<Bool, Never>? = nil
     @State private var interruptSendToken: UUID? = nil
-    @State private var generatedStreamText: String = ""
-    @State private var thinkingText: String = ""
-    @State private var responseText: String = ""
-    @State private var isThinking: Bool = false
-    @State private var isThinkingExpanded: Bool = true
-    @State private var generationSpeedTokPerSec: Double = 0.0
-    @State private var generationTotalTokens: Int = 0
-    @State private var generationElapsedMs: Double = 0.0
+    /// The live counters a turn publishes, keyed by conversation.
+    ///
+    /// These used to be five flat `@State` properties written by every streaming
+    /// path. With one turn that was exact; with several it is a data race the
+    /// compiler cannot see — two detached loops writing one property from the
+    /// main actor in interleaved hops, each overwriting the other's figure, and
+    /// the header pill reporting whichever turn wrote last to whichever chat was
+    /// on screen. They live on the turn store now, keyed like every other fact
+    /// about a turn, and the view reads the visible conversation's.
+    ///
+    /// The four TRANSCRIPT-mirroring properties that stood beside them
+    /// (`generatedStreamText`, `responseText`, `thinkingText`, `isThinking`) and
+    /// `isThinkingExpanded` are gone: every one was write-only in the app (each
+    /// had exactly its own assignments and no reader) while the per-message
+    /// fields carried the real state, so with two streams they were pure hazard
+    /// and no information. `TurnTelemetry` replaced the two that were read.
     /// One transient status line for the whole window: refusals, failures and
     /// turn outcomes. It is drawn as an overlay like the zoom HUD, never as a
     /// row, so a message can never resize the layout it is reporting on.
@@ -279,6 +293,11 @@ struct ContentView: View {
     /// dismissal timer.
     @State private var statusSerial: UInt64 = 0
     @State private var statusDismissTask: Task<Void, Never>? = nil
+    /// The identity of the "Engine load failed" pill, so a later successful load
+    /// retracts THAT notice and not whichever one is on screen by then. A
+    /// bare `clearStatus()` used to wipe another chat's pill when a load it did
+    /// not raise finished afterwards.
+    @State private var loadFailureNoticeId: StatusNotice.Identity? = nil
     /// Deferred relaunches: a send that preempts a background turn, or waits
     /// out a busy slot, queues itself on a `Task` that re-calls the send once
     /// the engine is free. Nothing else cancelled those tasks, so a Stop left
@@ -290,6 +309,18 @@ struct ContentView: View {
     /// conversation must cancel its own relaunches; cancelling every session's
     /// would abort an unrelated send the operator is waiting on.
     @State private var deferredRelaunchSessions: [UUID: UUID] = [:]
+    /// Conversations whose queued prompt was put back because the single-flight
+    /// ENGINE was busy elsewhere.
+    ///
+    /// A queued prompt is drained when its own conversation's turn ends. With
+    /// several turns live that drain can find the engine held by a DIFFERENT
+    /// conversation and requeue the prompt (`dequeueAndRunNextPromptIfNeeded`),
+    /// and nothing would try it again until the next send in that chat. This set
+    /// is what the engine-free moments retry, and only these: a prompt put back
+    /// for any other reason is not waiting on the engine, and draining the whole
+    /// queue on every engine-free event would also start queued work right after
+    /// an operator's Stop.
+    @State private var queuedPromptsAwaitingEngine: Set<UUID> = []
     /// How long a queued send waits for the engine slot before it gives up: a
     /// continuation ends its step, a fresh send falls back to preemption.
     private static let queuedSlotWaitSeconds: TimeInterval = 120
@@ -355,9 +386,16 @@ struct ContentView: View {
     /// exactly.
     private var isGeneratingText: Bool { turns.isGenerating }
 
-    private var liveTurnSessionId: UUID? { turns.liveSessionId }
-
-    private var hasLiveTurnTask: Bool { turns.hasLiveTask }
+    /// True while the single-flight ENGINE is held or awaited.
+    ///
+    /// The flag that guards the engine is not "is anything generating" any
+    /// more: a cloud turn sends bytes to a provider and reads none of the
+    /// engine's buffers, so a model swap, a load, or a reconciliation against
+    /// the selection must not wait for it, and — the reason this exists — must
+    /// not STOP it. Before slice 4 the two questions had one answer because
+    /// there was only ever one turn; now the answer has to be asked of the
+    /// specific resource.
+    private var hasLiveEngineTurn: Bool { turns.hasEngineTurn }
 
     /// Ends a conversation's turn, and with it that conversation's row in the
     /// sidebar's read model.
@@ -371,9 +409,33 @@ struct ContentView: View {
     /// of their own; `reconcileSessionActivity` remains the net for rows no
     /// record names.
     private func endTurn(_ sessionId: UUID?) {
-        guard let sessionId, turns.record(sessionId) != nil else { return }
+        guard let sessionId, let ended = turns.record(sessionId) else { return }
         turns.end(sessionId)
         activityRegistry.end(sessionId: sessionId)
+        // The engine may now be idle while a CLOUD turn is still running in
+        // another conversation, and the `.onChange(of: isGeneratingText)`
+        // observer only fires when the LAST turn anywhere ends — so a stopped
+        // local turn followed by a long provider request would leave the engine
+        // on the stopped conversation's model until that request finished, and
+        // the next ordinary send would run on the wrong weights.
+        //
+        // Asked HERE because `endTurn` is the one terminator and it knows which
+        // turn this was: reconciling on every end would fight a live local turn
+        // by swapping the engine out from under it, which is why the check is
+        // gated on this record having been the engine's and on the engine now
+        // being free. Both teardown terms matter: a cancelled engine turn that
+        // has not exited still owns its mappings, and a swap would unmap them.
+        if ended.kind.isLocalWeights,
+           !turns.hasEngineTurn,
+           generationTeardownTask == nil,
+           interruptSendTask == nil {
+            reconcileEngineWithSelection()
+            // The engine is free: a queued prompt in another conversation that
+            // was put back for exactly that reason can run now. After the
+            // reconcile, because the switch may move the installed model and a
+            // send awaits the load it needs anyway.
+            retryQueuedPromptsAwaitingEngine()
+        }
     }
 
     /// Ends a conversation's turn because the conversation itself is gone.
@@ -387,12 +449,89 @@ struct ContentView: View {
         guard let sessionId else { return }
         turns.forget(sessionId)
         activityRegistry.end(sessionId: sessionId)
+        // A deleted conversation has no queue left to retry, and a set entry
+        // would otherwise retain its id for the life of the window.
+        queuedPromptsAwaitingEngine.remove(sessionId)
     }
 
     /// True when the given generation still owns its conversation's turn.
     /// See `TurnStore.ownsTurn`.
     private func ownsTurn(sessionId: UUID?, generationId id: UInt64) -> Bool {
         turns.ownsTurn(sessionId: sessionId, generationId: id)
+    }
+
+    /// A send's admission decision, plus the cloud resolution it was made from.
+    ///
+    /// Both halves travel together because the gate and the dispatch must not
+    /// consult two different answers: the kind decides which resource the send
+    /// competes for, and the same kind decides which branch launches it. Handing
+    /// the cloud resolution along means the dispatch cannot re-resolve to a
+    /// different provider than the one the admission was judged against (which
+    /// is why the dispatch reads the kind and this resolution together, never a
+    /// fresh call).
+    private struct SendAdmission {
+        let turn: TurnAdmission
+        let cloud: (provider: CloudProvider, providerModelId: String)?
+    }
+
+    /// The admission decision for a conversation, from the window's facts.
+    ///
+    /// Resolved at ADMISSION and carried by value on the record, so a model
+    /// switch that lands mid-turn cannot move a running turn onto a different
+    /// backend's row — or, worse, out of the set that holds the engine.
+    ///
+    /// The DECISION itself is `TurnAdmission.resolve`, pure and tested; this is
+    /// only the window's half — reading the conversation, the registry and the
+    /// installed backend. Everything downstream (the gate, the record, the three
+    /// dispatch branches) reads this one value.
+    private func sendAdmission(for sessionId: UUID?) -> SendAdmission {
+        let session = sessionId.flatMap { id in sessions.first(where: { $0.id == id }) }
+        let cloud = session.flatMap { cloudModelResolution(for: $0) }
+        // Only a conversation that resolved a provider can have a tool-capable
+        // cloud model, and only a conversation that asked for tools cares. Read
+        // it behind both so an ordinary send does not walk the registry's model
+        // list — which grows with the catalog — to answer a question it did not
+        // ask.
+        let requestedTools = session.map { $0.isAgentToolsEnabled ?? defaultAgentToolsEnabled } ?? false
+        let cloudSupportsTools: Bool? = {
+            guard requestedTools, let cloud else { return nil }
+            let spec = CloudModelRegistry.registeredSpecs(for: cloud.provider)
+                .first { $0.providerModelId == cloud.providerModelId }
+            return spec?.supportsTools ?? true
+        }()
+        return SendAdmission(
+            turn: TurnAdmission.resolve(
+                requestedAgentTools: requestedTools,
+                cloudProviderId: cloud?.provider.id,
+                usesAppleFoundationModel: session.map(sessionUsesAppleFoundationModel) ?? false,
+                cloudModelSupportsTools: cloudSupportsTools
+            ),
+            cloud: cloud
+        )
+    }
+
+    /// Whether a send in this conversation must settle the process-wide engine
+    /// before it can run, i.e. whether it samples on the weights engine.
+    ///
+    /// One named question rather than the same admission test spelled out at
+    /// each of the four sites that must agree about it (`ensureModelLoaded`, the
+    /// selection observer, `reconcileEngineWithSelection`, and any future
+    /// caller), so the answer cannot drift between them. It resolves through
+    /// `sendAdmission`, which is the same value the send gate and the dispatch
+    /// read, so a conversation cannot be gated as a cloud send and installed as
+    /// a weights one.
+    private func sessionSettlesEngine(_ sessionId: UUID?) -> Bool {
+        sendAdmission(for: sessionId).turn.engineInstallRequirement == .mustSettleEngine
+    }
+
+    /// The live counters of the conversation on screen, for the header pill.
+    ///
+    /// Read through the store rather than from the flat `@State` pair the
+    /// streaming paths used to write, because two turns can stream at once and
+    /// the pill belongs to ONE conversation: the old single pair made a
+    /// background turn's speed appear in whichever chat happened to be visible.
+    private var visibleTurnTelemetry: TurnTelemetry {
+        turns.telemetry(for: selectedSessionId ?? sessions.first?.id)
     }
 
     // Working Set & Dynamic SSD Expert Paging State. Memory settings persist via
@@ -410,9 +549,6 @@ struct ContentView: View {
     @AppStorage("dynamoe_jetspec_depth") private var jetSpecMaxDepth: Int = 3
     @AppStorage("dynamoe_jetspec_branching") private var jetSpecBranchingFactor: Int = 2
     @AppStorage("dynamoe_jetspec_expert_cap") private var jetSpecMaxExpertCap: Int = 8
-    @State private var jetSpecMeanTau: Double = 1.0
-    @State private var jetSpecTotalDraftAccepted: Int = 0
-    @State private var jetSpecTotalDraftProposed: Int = 0
 
     var kvCachePrecisionBinding: Binding<KVCachePrecision> {
         Binding(
@@ -599,8 +735,14 @@ struct ContentView: View {
         if eff == .residentRAM {
             return false
         }
-        // In SSD streaming mode, if speed is actively fast (> 15 tok/s), show bunny; otherwise tortoise
-        if generationSpeedTokPerSec >= 15.0 {
+        // In SSD streaming mode, if speed is actively fast (> 15 tok/s), show bunny; otherwise tortoise.
+        //
+        // The rate is the visible conversation's, read through the store: the
+        // flat figure this used to read was whichever turn wrote last, so a
+        // fast background turn could make a slow visible one render the hare.
+        // A visible chat with no live turn reports zero, which draws the
+        // tortoise — the honest answer, since nothing is streaming.
+        if visibleTurnTelemetry.tokensPerSecond >= 15.0 {
             return false
         }
         return true
@@ -1041,18 +1183,59 @@ struct ContentView: View {
         // one; only the latest request is allowed to complete.
         modelSwitchRequestId &+= 1
         let requestId = modelSwitchRequestId
-        // Never swap the engine/buffers out from under an in-flight generation:
-        // its mmaps are unmapped when the old engine releases, which would fault
-        // any GPU work still in progress.
+        // Never swap the engine/buffers out from under a turn that is USING
+        // them: its mmaps are unmapped when the old engine releases, which would
+        // fault any GPU work still in progress.
         //
-        // Still the whole-window flag, unchanged by this slice: a turn that is
-        // only QUEUED is one whose own relaunch a switch must cancel (it would
-        // otherwise launch against the outgoing engine, or be refused mid-load
-        // and lost), and one live turn is all there can be. Slice 4 narrows
-        // this to `hasLiveLocalTurn`, because by then a live CLOUD turn must
-        // not be torn down for a local model swap.
-        if isGeneratingText {
-            stopAutoregressiveGeneration()
+        // Narrowed to the ENGINE in slice 4, and the narrowing is load-bearing
+        // rather than cosmetic: a live CLOUD turn owns no mapping and no
+        // buffer, so stopping it here would kill a provider request — billing
+        // the operator for it and dropping the answer — for a swap it does not
+        // care about. A send still QUEUED for the engine is included via
+        // `engineSessionIds`: the switch must cancel that relaunch, which would
+        // otherwise launch against the outgoing engine or be refused mid-load.
+        //
+        // A CLOUD switch must not stop an engine turn at all, and that is the
+        // bug slice 5a left behind: the guard above was narrowed to the ENGINE,
+        // but it still fires for every switch, including one that will install a
+        // `cloud://` sentinel and never sample on the engine.
+        //
+        // Observed live: a local prefill streaming in chat A, the operator opens
+        // chat B, picks a cloud model, and the prefill dies with "Generation
+        // stopped by user." because this line found the engine held by chat A.
+        // The operator asked to point chat B at a provider, not to abandon chat
+        // A's turn — and the swap that follows releases nothing chat A uses.
+        //
+        // A `cloud://` switch also SKIPS the teardown wait below, for the same
+        // reason: `coordinateCloudModelActivation` is the only caller that
+        // awaits `awaitGenerationTeardown`, and that helper stops the engine turn
+        // as its first act. Leaving the wait in place would reintroduce the same
+        // stop one `await` later.
+        //
+        // `stopEngineTurn()` rather than `stopAutoregressiveGeneration()` for the
+        // switches that DO need it (a weights load, the on-device model): the
+        // latter stops the VISIBLE conversation's turn, and after a model-picker
+        // click the visible chat can be a cloud one while the engine is held by
+        // a background chat.
+        if !model.isCloudModel {
+            stopEngineTurn()
+        }
+        // `stopEngineTurn` can end a PARKED send, and ending a record reconciles
+        // the engine to the selection (`endTurn`), which is a switch of its own.
+        // That nested request is NEWER than this one, so this one must not
+        // install over it: the same rule the waiting path below applies after
+        // every suspension, asked here because the stop can complete one.
+        guard requestId == modelSwitchRequestId else { return nil }
+        // A cloud activation installs a sentinel and releases nothing, so it has
+        // no reason to wait for a cancelled engine turn to unwind — and waiting
+        // would be actively wrong here, because the release it performs
+        // (`configure(... activeLoadedModelPath: nil)`) is harmless to a turn
+        // that keeps running while a LOAD would not be. Going straight to
+        // `completeModelSwitch` is also what lets `coordinateCloudModelActivation`
+        // avoid `awaitGenerationTeardown`, the helper that would otherwise stop
+        // the very turn this change exists to protect.
+        if model.isCloudModel {
+            return completeModelSwitch(to: model, sessionId: targetSessionId)
         }
         guard let teardown = generationTeardownTask else {
             return completeModelSwitch(to: model, sessionId: targetSessionId)
@@ -1067,13 +1250,14 @@ struct ContentView: View {
             guard requestId == self.modelSwitchRequestId else { return }
             // A generation may have started during the wait: stop it and wait for
             // that teardown too, since swapping resets the shared buffers it uses.
-            if self.isGeneratingText {
-                self.stopAutoregressiveGeneration()
-            }
+            self.stopEngineTurn()
             if let next = self.generationTeardownTask {
                 await next.value
                 guard requestId == self.modelSwitchRequestId else { return }
             }
+            // The stop above can supersede this request the same way the one
+            // before the wait did, and no teardown may be left to await.
+            guard requestId == self.modelSwitchRequestId else { return }
             await self.completeModelSwitch(to: model, sessionId: targetSessionId).value
         }
     }
@@ -1205,10 +1389,69 @@ struct ContentView: View {
             showStatus("⚠️ This conversation's cloud model could not be resolved. Reselect the model in the model picker.")
             return false
         }
+        // A send that will not sample on the engine must not settle it. This is
+        // the line that lets a cloud turn answer while a local turn streams in
+        // another chat: without it, this method reaches `switchModel` ->
+        // `completeModelSwitch` -> `coordinateCloudModelActivation`, which
+        // releases the engine (`configure(... activeLoadedModelPath: nil)`,
+        // `releaseShardMappings`, `BackbonePinPool.release`) and unmaps the
+        // mappings the live local turn is computing on.
+        //
+        // The admission is re-resolved HERE rather than taken from the caller,
+        // because this method is reached from three of them (a fresh send, an
+        // interrupt replacement, and the dequeued-prompt path) and a backend
+        // answer that has to be threaded through three call sites is one that
+        // will eventually disagree with the send gate's. The gate and this read
+        // the same pure resolver.
+        if !sessionSettlesEngine(sessionId) {
+            // This send does not sample on the engine, so the engine is not its
+            // to settle. The unresolved-selection refusal above still applies,
+            // so a cloud conversation whose provider vanished is refused rather
+            // than launched.
+            //
+            // What is still owed is the ENGINE-FREE half of activation, which
+            // `activateCloudModel` performs as a side effect of the swap it is
+            // no longer allowed to do:
+            //
+            //  * the model's sampling profile, because the request carries these
+            //    @State values (temperature, topP, presencePenalty) and a
+            //    conversation restored on a cloud model has never had its
+            //    profile applied in this process;
+            //  * reasoning discovery, which is an unbilled GET plus a memoized
+            //    probe and decides whether the composer's Reasoning menu has a
+            //    ladder to offer.
+            //
+            // Neither touches the engine: no `configure`, no `releaseShardMappings`,
+            // no sentinel install. `installedModelPath` keeps describing what the
+            // ENGINE holds, so a local turn streaming in another chat is
+            // untouched and the next local send still finds its weights in place.
+            prepareCloudTurnWithoutEngine(for: session)
+            return true
+        }
         if installedModelPath == targetPath {
             // The engine for this path may still be installing; wait for that
             // specific load rather than sending against the previous model.
             if isLoadingModel { await modelLoadTask?.value }
+            // The turn samples from the window's @State profile, and the engine
+            // already holding this model is exactly the case that used to skip
+            // applying it — a cloud chat selected in between left ITS profile on
+            // those values, and the local turn ran with it. The send path is the
+            // last chance to restore, so it does so here as well as on selection.
+            //
+            // ACCEPTED COST, stated because it is a real one: this restores
+            // UNCONDITIONALLY, so an operator who dragged a slider in Settings
+            // without pressing Save has that edit replaced by the stored profile
+            // on the next send that reaches this branch. The alternative is to
+            // track which model's profile the `@State` values currently belong to
+            // and skip the restore when it is already this one — but that state
+            // has to be reverted alongside `applyProfile`'s own optimistic
+            // apply-then-undo in `switchModel`, and getting that wrong suppresses
+            // the restore in exactly the case it exists for. The edit is not
+            // LOST (the sliders still show it until the send), and the stored
+            // profile is the thing the operator asked for by saving one, so the
+            // trade is the restore being occasionally too eager rather than the
+            // clobbered-profile bug coming back.
+            applyLocalConversationProfile(for: session)
             return isEngineUsable(forPath: targetPath)
         }
         if let model = resolvedDiscoveredModel(forPath: targetPath, session: session) {
@@ -1225,6 +1468,63 @@ struct ContentView: View {
             await loadTask.value
         }
         return isEngineUsable(forPath: targetPath)
+    }
+
+    /// The engine-free half of putting a conversation on its cloud model.
+    ///
+    /// Split out of `activateCloudModel` for the one caller that must NOT
+    /// activate: a cloud send admitted while a local turn streams in another
+    /// chat (see `TurnAdmission.engineInstallRequirement`). Everything here is
+    /// conversation- or settings-scoped — a profile applied to `@State`, a
+    /// memoized discovery request — and nothing is engine-scoped, which is the
+    /// property that makes it safe to run beside a live local turn.
+    ///
+    /// Deliberately NOT included, each for the same reason:
+    ///
+    ///  * `installedModelPath` / `activeLoadedModelPath` — they describe the
+    ///    ENGINE. Writing a cloud sentinel there while the engine still holds
+    ///    mapped weights is what would make the next local send reload a model
+    ///    it never let go of.
+    ///  * `localModelManager.setLastUsedModel` — a new conversation inherits the
+    ///    backend the ENGINE is on (see `newConversationModel`), and this turn
+    ///    is not changing that.
+    ///  * `retirePlanModeUnsupportedByActiveBackend` — it repairs conversations
+    ///    against the backend that was just installed, and nothing was.
+    private func prepareCloudTurnWithoutEngine(for session: ChatSession) {
+        guard let cloud = cloudModelResolution(for: session) else { return }
+        // The same key `activateCloudModel` applies the profile for: a profile
+        // belongs to the MODEL, not to the conversation, so a second chat on the
+        // same provider model must not get a different one. `resolvedDiscoveredModel`
+        // is the resolver that also rebuilds a virtual cloud entry for a sentinel
+        // the registry no longer holds, so this cannot silently fall back to a
+        // local id for a cloud conversation.
+        let modelKey = resolvedDiscoveredModel(forPath: session.selectedModelPath ?? "", session: session)?.id
+            ?? cloud.providerModelId
+        applyProfile(ModelProfileManager.shared.getActiveProfile(for: modelKey), for: modelKey)
+        startReasoningDiscovery(
+            provider: cloud.provider,
+            providerModelId: cloud.providerModelId
+        )
+    }
+
+    /// Applies the sampling profile of a LOCAL conversation to the window's
+    /// `@State` values.
+    ///
+    /// The counterpart to `prepareCloudTurnWithoutEngine`. A cloud conversation
+    /// applies its profile when it becomes current; selecting back to a local
+    /// chat whose engine is already installed takes no branch that restores,
+    /// so without this the local turn kept the cloud model's temperature,
+    /// penalties, system prompt and JetSpec settings. Called from selection and
+    /// from the send path, because either can be the first to see the return.
+    private func applyLocalConversationProfile(for session: ChatSession) {
+        // The conversation's own model, else the model the engine already
+        // holds, else the app default. Never a cloud model's key: this is the
+        // LOCAL half of the profile decision.
+        let modelKey = session.selectedModelPath
+            ?? activeLoadedModelPath
+            ?? localModelManager.getDefaultOrFirstModel()?.id
+        guard let modelKey, !CloudModelAddress.isCloudPath(modelKey) else { return }
+        applyProfile(ModelProfileManager.shared.getActiveProfile(for: modelKey), for: modelKey)
     }
 
     /// Whether the engine, summary, and tokenizer for `path` are installed and
@@ -1276,6 +1576,27 @@ struct ContentView: View {
               let session = sessions.first(where: { $0.id == selectionId }),
               let targetPath = session.selectedModelPath, !targetPath.isEmpty,
               activeLoadedModelPath != targetPath else { return }
+        // The same net the selection observer carries, for the same reason: the
+        // engine is holding this chat's model BECAUSE this chat's turn is running
+        // on it, and reconciling would reach `switchModel`, whose first act is to
+        // stop that turn. Reachable from `endTurn` and the generating-flag
+        // observer, so a turn ending anywhere could otherwise stop a live one.
+        guard !turns.engineSessionIds.contains(selectionId) else { return }
+        // A cloud selection has no model of its own for the engine to hold, so
+        // there is nothing to reconcile: the engine belongs to whichever LOCAL
+        // conversation last used it. Reconciling anyway called `switchModel`,
+        // which for a cloud entry means releasing the resident weights — so a
+        // background local turn ending while the operator was reading a cloud
+        // chat dropped the weights and made the next local send reload them, for
+        // a model no visible turn was going to use.
+        //
+        // The on-device model is not the case this guard is for: `activateCloudModel`
+        // and the cloud sentinels are what it keeps away from, and an on-device
+        // selection does not reach `switchModel` from here anyway. It reads the
+        // same `.mustSettleEngine` answer only because the rule has two cases,
+        // not three — so do not read this line as a claim that the on-device
+        // model is excluded from reconciliation.
+        guard sessionSettlesEngine(selectionId) else { return }
         if CloudModelAddress.selectionIsUnresolved(
             modelId: session.selectedModelId,
             modelPath: targetPath
@@ -1497,29 +1818,63 @@ struct ContentView: View {
             showStatus(message, kind: .warning)
             return
         }
-        // Same claim as the system-model activation and the weights load: the
-        // release below is a swap of shared engine state, and "the slot is
-        // free" read a moment earlier is not the same as holding it.
-        guard let swapClaim = CompletionEngine.shared.reserveTurnSlot() else {
-            let message = "⚠️ Engine busy: a turn or subagent run is using it. Select \(model.displayName) again once it finishes."
-            metalStatus = message
-            showStatus(message, kind: .warning)
-            return
+        // Releasing the resident engine is a swap of shared state, and "the slot
+        // is free" read a moment earlier is not the same as holding it — so the
+        // claim is still required. But it is now OPTIONAL in effect: a live turn
+        // holding the slot must not make a cloud selection impossible, because
+        // pointing a conversation at a provider is not a request to abandon
+        // another chat's turn.
+        //
+        // So the release below runs only when the claim succeeds. When it does
+        // not, the resident weights are left alone — which costs nothing this
+        // activation needs: a cloud turn sends bytes to a provider and reads no
+        // mapping, no KV buffer and no shard. The weights stay resident until the
+        // turn that owns them finishes, at which point whichever conversation
+        // asks for them next finds them already there.
+        //
+        // Before this, the claim's failure was reported as "Engine busy: a turn
+        // or subagent run is using it" and the selection silently did not take —
+        // the operator was told to try again after a prefill they could see no
+        // reason to wait for.
+        let swapClaim = CompletionEngine.shared.reserveTurnSlot()
+        defer { swapClaim?.release() }
+        // One answer, read twice below: whether this activation owns the engine
+        // right now. `isHeld` and not "the claim is non-nil", because a claim can
+        // be handed back between reserving and reading, and the two callers must
+        // not disagree about whether the release happened.
+        let claimedEngine = swapClaim?.isHeld == true
+        if claimedEngine {
+            PrefixCacheManager.shared.invalidate()
+            ExpertIOThreadPool.shared.closeAllLayerFDs()
+            WorkingSetManager.shared.releaseShardMappings()
+            CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
+            BackbonePinPool.shared.release()
+            engine = nil
+            tokenizer = nil
+            summary = nil
+            modelConfig = nil
+            shardBuffers = [:]
         }
-        defer { swapClaim.release() }
-        PrefixCacheManager.shared.invalidate()
-        ExpertIOThreadPool.shared.closeAllLayerFDs()
-        WorkingSetManager.shared.releaseShardMappings()
-        CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
-        BackbonePinPool.shared.release()
-        engine = nil
-        tokenizer = nil
-        summary = nil
-        modelConfig = nil
-        shardBuffers = [:]
         isLoadingModel = false
-        installedModelPath = model.snapshotPath
-        activeLoadedModelPath = model.snapshotPath
+        // `installedModelPath` is a claim about what the ENGINE holds, and this
+        // activation installs a sentinel rather than an engine — so it may only
+        // make that claim when it actually released the resident engine.
+        //
+        // Writing it unconditionally was the second half of the switch bug. A
+        // cloud model selected while a local turn streams cannot claim the slot
+        // (the turn holds it), so the engine keeps serving those weights — but
+        // the path said `cloud://…` anyway. The app was then lying about its own
+        // state, and the lie surfaced on the NEXT selection: going back to the
+        // local chat compared its path against the sentinel, saw a mismatch, and
+        // took the weights-reload path — which stops the very turn that was
+        // still streaming perfectly well.
+        //
+        // With the claim, the engine really is empty and the sentinel is the
+        // truth. Without it, the weights are still installed and stay named.
+        if claimedEngine {
+            installedModelPath = model.snapshotPath
+            activeLoadedModelPath = model.snapshotPath
+        }
         localModelManager.setLastUsedModel(id: model.id)
         assignSelectedModel(model, toSession: targetSessionId)
         let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: model.id)
@@ -1717,7 +2072,18 @@ struct ContentView: View {
         let activationTask = Task { @MainActor in
             await previousLoad?.value
             guard self.modelLoadToken == token else { return }
-            await self.awaitGenerationTeardown()
+            // NO `awaitGenerationTeardown()` here, deliberately.
+            //
+            // That helper's first act is `stopEngineTurn()`, and a cloud
+            // activation has no business stopping an engine turn: it installs a
+            // sentinel and samples remotely. Awaiting it was the second half of
+            // the bug where picking a cloud model in one chat killed a local
+            // prefill in another (the first half was `switchModel`'s own stop).
+            //
+            // What the teardown was FOR — not unmapping buffers a live task is
+            // computing on — is handled inside `activateCloudModel` now: it
+            // releases the resident engine only when it can claim the slot, and
+            // a live turn holds the slot precisely so nothing can.
             guard self.modelLoadToken == token else { return }
             self.activateCloudModel(model, sessionId: targetSessionId)
         }
@@ -1892,7 +2258,9 @@ struct ContentView: View {
         }
         // Every conversation with a live turn, not just one: the store is the
         // authority on what is running, so a turn cannot be evicted out from
-        // under itself. (At most one key exists in this slice.)
+        // under itself. Several keys can exist — that is the point of slice 4 —
+        // and a retention pass that protected only the visible or only one live
+        // turn would delete a background conversation mid-stream.
         ids.formUnion(turns.liveSessionIds)
         ids.formUnion(retentionProtectionCounts.keys)
         ids.formUnion(SubagentManager.shared.liveRunSessionIds)
@@ -1974,27 +2342,41 @@ struct ContentView: View {
     private func showStatus(
         _ text: String,
         kind: StatusNotice.Kind? = nil,
-        sessionId: UUID? = nil
+        sessionId: UUID? = nil,
+        narration: Bool = false
     ) -> StatusNotice.Identity {
         let resolved = kind ?? StatusNoticePolicy.kind(for: text)
         assert(
             !StatusNoticePolicy.statesContradictorySeverity(text: text, kind: resolved),
             "\(text) leads with a glyph of another severity: drop the explicit kind, or the glyph"
         )
+        // Progress narration is the conversation's business, and the conversation
+        // says it on the row it belongs to. See
+        // `StatusNoticePolicy.isTurnNarration`: the floating pill is ONE window-
+        // scoped slot, so with two turns live it narrated one chat's work over
+        // whichever chat the reader was in — and the row it was duplicating was
+        // not even on screen at the time.
+        //
+        // `narration` is the explicit half of that rule. A phrase table has to
+        // be taught every new line, and two producers (a cloud turn's end
+        // figures and the agent run-end lines) had already drifted past it; a
+        // writer that KNOWS its line is the turn's own footer says so here.
+        // The identity decision itself lives in the policy so its rule is
+        // testable without a window — see `StatusNoticePolicy.outcome`.
+        statusSerial &+= 1
+        let outcome = StatusNoticePolicy.outcome(
+            text: text,
+            kind: resolved,
+            narration: narration,
+            source: .window,
+            current: statusNotice,
+            nextSerial: statusSerial
+        )
+        guard case .rendered(let identity, let isRepeat) = outcome else {
+            return outcome.identity
+        }
         statusDismissTask?.cancel()
         statusDismissTask = nil
-        // A repeat of what is already on screen keeps its identity, so it does
-        // not re-run the fade, but it does restart the dismissal timer.
-        let isRepeat = StatusNoticePolicy.isRepeat(
-            text: text, kind: resolved, source: .window, current: statusNotice
-        )
-        let identity: StatusNotice.Identity
-        if isRepeat, let current = statusNotice {
-            identity = current.id
-        } else {
-            statusSerial &+= 1
-            identity = StatusNotice.Identity(source: .window, serial: statusSerial)
-        }
         statusNotice = StatusNotice(id: identity, kind: resolved, text: text)
         // Every notice states its scope: a work pill belongs to one conversation
         // and must not float over another, while the rest are about the app.
@@ -2039,6 +2421,26 @@ struct ContentView: View {
     /// three-way disjunction inline: the expression inside a large view
     /// builder is what pushed the type checker over its budget.
     private var isModelLoadedForComposer: Bool {
+        // Asked of the CONVERSATION first, and slice 5 is what makes that
+        // necessary rather than merely nicer. `installedModelPath` describes what
+        // the ENGINE holds; it used to double as "which backend is selected",
+        // because every send installed its own model. A cloud send no longer
+        // does (see `engineInstallRequirement`), so the installed backend and the
+        // selected conversation's backend now diverge by design — a cloud chat
+        // stays sendable while the engine holds local weights for a turn
+        // streaming in another chat, and a local chat stays sendable while the
+        // engine holds a sentinel. Reading the installed backend first disabled
+        // the send button for a chat whose provider was right there.
+        let conversation = sessions.first(where: { $0.id == (selectedSessionId ?? sessions.first?.id) })
+        if let conversation {
+            if cloudModelResolution(for: conversation) != nil
+                || sessionUsesAppleFoundationModel(conversation) {
+                // Its own address is the whole requirement: nothing is loaded
+                // for a remote turn, and an unresolved sentinel is refused by
+                // `handleSendMessage` with a notice naming the repair.
+                return true
+            }
+        }
         let weightsLoaded = tokenizer != nil && summary != nil
         return weightsLoaded || isAppleFoundationModelActive || isCloudModelActive
     }
@@ -2234,11 +2636,11 @@ struct ContentView: View {
                     compactionProgressMessageId: (selectedSessionId ?? sessions.first?.id)
                         .flatMap { manualCompactions[$0]?.progressMessageId },
                     isStreamingOffDisk: isStreamingOffDisk,
-                    generationSpeed: generationSpeedTokPerSec,
-                    generationTokens: generationTotalTokens,
+                    generationSpeed: visibleTurnTelemetry.tokensPerSecond,
+                    generationTokens: visibleTurnTelemetry.totalTokens,
                     jetSpecEnabled: jetSpecEnabled,
-                    jetSpecMeanTau: jetSpecMeanTau,
-                    jetSpecDraftAccepted: jetSpecTotalDraftAccepted,
+                    jetSpecMeanTau: visibleTurnTelemetry.jetSpecMeanTau,
+                    jetSpecDraftAccepted: visibleTurnTelemetry.jetSpecDraftAccepted,
                     modelName: activeModelDisplayName,
                     isGemmaDialect: modelConfig?.isGemma4Model == true,
                     tokenizer: tokenizer,
@@ -2434,7 +2836,62 @@ struct ContentView: View {
             // so re-run retention before switching models.
             applyChatRetention()
             guard let newId = newId, let session = sessions.first(where: { $0.id == newId }) else { return }
-            if let targetPath = session.selectedModelPath, !targetPath.isEmpty, activeLoadedModelPath != targetPath {
+            // Selecting a conversation whose turns go to a provider must not
+            // move the engine, for the same reason and with the same
+            // consequence as the send path: `switchModel` -> `completeModelSwitch`
+            // -> `coordinateCloudModelActivation` releases the resident weights
+            // and unmaps their mappings, which would kill a LOCAL turn still
+            // streaming in the chat the operator just clicked away from.
+            //
+            // This is the pre-existing behaviour slice 4 left open (see the plan's
+            // "Still open, knowingly"), and it is the one that made "run a local
+            // model and a cloud model at once" unreachable: the operator selects
+            // the cloud chat to start its turn, and that selection alone stops the
+            // local one.
+            //
+            // What it still costs, stated where the feature's scope is decided:
+            // TWO LOCAL conversations cannot stream at once. Selecting the second
+            // one runs the comparison below, and a different `selectedModelPath`
+            // reaches `switchModel` -> `stopEngineTurn`, which stops the first
+            // chat's turn. So the concurrency this branch ships is local + cloud
+            // (and cloud + cloud), not local + local. Lifting it means the engine
+            // holding two models' mappings at once, which is a memory question
+            // rather than a bookkeeping one — the store already keys turns per
+            // conversation and would allow it.
+            //
+            // Leaving the engine alone is also the honest answer for what the
+            // engine should be holding: a cloud conversation's model fields
+            // ADDRESS the provider, so there is no local model of its own to
+            // install, and the engine keeps serving whichever local conversation
+            // last used it until that conversation's own send says otherwise.
+            //
+            // What selection still owes is the engine-free half, the same one
+            // the send path settles: this chat's saved sampling profile and its
+            // reasoning ladder. Dropping them here would leave the composer's
+            // sliders and Reasoning menu showing the PREVIOUS model's values
+            // until the first send corrected them.
+            guard sessionSettlesEngine(newId) else {
+                prepareCloudTurnWithoutEngine(for: session)
+                return
+            }
+            // Selecting BACK into the conversation that is currently streaming
+            // must not switch a model it is already using. `switchModel`'s first
+            // act is `stopEngineTurn()`, so "make sure the engine holds this
+            // chat's model" is the wrong request when the engine holds it
+            // PRECISELY BECAUSE this chat's turn is running on it.
+            //
+            // The paths normally agree here, and after the activation fix above
+            // they agree in the case that exposed this. This guard is the
+            // independent safety net for the rest: a chat whose stored path
+            // differs in any way the comparison below can see — a persisted path
+            // that was normalized differently, a registry re-scan that re-created
+            // the entry, a hand-edited snapshot path — would otherwise take the
+            // reload path and kill a turn that is streaming perfectly well.
+            let engineIsRunningThisChat = turns.engineSessionIds.contains(newId)
+            if let targetPath = session.selectedModelPath,
+               !targetPath.isEmpty,
+               activeLoadedModelPath != targetPath,
+               !engineIsRunningThisChat {
                 let byPath = localModelManager.getModel(byId: targetPath)
                 let byId = byPath ?? localModelManager.getModel(byId: session.selectedModelId ?? "")
                 if let model = byId {
@@ -2445,6 +2902,18 @@ struct ContentView: View {
                     let preferredProfile = ModelProfileManager.shared.getActiveProfile(for: targetPath)
                     applyProfile(preferredProfile, for: targetPath)
                 }
+            } else {
+                // The engine already holds this chat's model (or the chat has
+                // no stored path yet), so nothing is switched and NOTHING
+                // restored the window's sampling profile. A cloud chat selected
+                // in between applied ITS profile to these @State values, and
+                // because slice 5a stopped the engine moving on a cloud
+                // selection, the comparison above no longer sees a difference on
+                // the way back — so the local turn sampled with the cloud
+                // model's temperature, penalties and system prompt until a real
+                // switch. Applying the conversation's own profile here is the
+                // return half of the cloud activation's.
+                applyLocalConversationProfile(for: session)
             }
         }
         .onChange(of: sessionPersistRevision) { _ in
@@ -2738,24 +3207,52 @@ struct ContentView: View {
         preparedImages: [PreparedImage] = [],
         sessionId targetSessionId: UUID?
     ) async -> Bool {
-        guard isGeneratingText || generationTeardownTask != nil else {
+        // The turn this send interrupts is the TARGET conversation's, not the
+        // window's. "Interrupt" means "replace what is running here"; before
+        // slice 4 that could only be one turn, so the two readings agreed. They
+        // no longer do: an operator can be looking at chat B, press ⌘↵ there,
+        // and mean B's turn even while chat A streams.
+        let interruptible = turns.record(targetSessionId) != nil
+        guard interruptible || generationTeardownTask != nil else {
             // Nothing to interrupt, but the target's model must still be the
             // loaded one (the user may have switched chats since the send was
             // requested), and that load must finish before the turn starts. Refuse
             // the send if the switch was superseded, so it does not run on the old
             // engine.
             guard await ensureModelLoaded(forSession: targetSessionId) else { return false }
-            guard !isGeneratingText else { return false }
             return await handleSendMessage(trimmed, preparedImages: preparedImages, sessionId: targetSessionId)
         }
         print("⏹ [INT] interrupt requested — cancelling current generation and sending a fresh turn")
-        // The task Stop is about to cancel: the LIVE turn's, which may belong to
-        // a different conversation than the send's target (an operator sent from
-        // chat B while chat A was generating).
-        let previous = turns.liveTask(liveTurnSessionId)
-        stopAutoregressiveGeneration()
+        // The task the interrupt is about to cancel, read BEFORE the stop clears
+        // the record.
+        let previous = turns.liveTask(targetSessionId)
+        if interruptible, let targetSessionId {
+            stopGeneration(
+                sessionId: targetSessionId,
+                // Only the interrupted conversation's own queued sends: another
+                // chat's send is not what this interrupt asked to cancel.
+                cancellingQueuedRelaunches: { self.cancelDeferredRelaunches(sessionId: targetSessionId) },
+                statusText: nil
+            )
+        }
+        // Nothing else is stopped HERE. An interrupt replaces what is running
+        // in THIS conversation, and with several live turns "the engine's turn"
+        // can be a background chat's: pressing ⌘↵ in an idle cloud chat used to
+        // kill it. The engine's own gates still decide whether the replacement
+        // may start (a local send waits for the slot or is refused with the
+        // draft kept), and the teardown below is waited out because it is the
+        // engine's buffers either way.
+        //
+        // "Here" is doing work in that sentence: `ensureModelLoaded` below is
+        // not a no-op when the target's model is not the installed one, and its
+        // `switchModel` path calls `stopEngineTurn()` — a LOAD has to have the
+        // engine to itself, whichever conversation holds it. So ⌘↵ in a cloud
+        // chat whose backend differs from the installed model still ends a
+        // background LOCAL turn, because the load would otherwise unmap its
+        // mappings. That is the load's requirement, not this send's scope, and
+        // the alternative is refusing the send.
         let teardown = generationTeardownTask
-        // Hold our own pin on the target across the wait: `stopAutoregressiveGeneration`
+        // Hold our own pin on the target across the wait: `stopGeneration`
         // schedules a cleanup that releases its pin once the cancelled task exits,
         // which can run before this replacement send and leave the target prunable.
         // The count keeps the session guarded until the replacement has started.
@@ -2771,21 +3268,25 @@ struct ContentView: View {
         await previous?.value
         await teardown?.value
         let accepted: Bool
-        if isGeneratingText {
-            // A different turn started while we were waiting (the user sent
-            // another prompt), so starting ours too would run two generations
-            // against the shared KV buffers. Report rejection so the caller keeps
-            // the draft or queued item.
+        if turns.record(targetSessionId) != nil {
+            // A different turn started in the TARGET while we were waiting (the
+            // user sent another prompt into this same chat), so starting ours
+            // too would interleave two streams into one transcript. Report
+            // rejection so the caller keeps the draft or queued item.
+            //
+            // Another CONVERSATION's turn is not this check's business: its
+            // stream writes into its own messages, which is the whole point of
+            // the slice.
             accepted = false
         } else {
             // The user may have switched conversations (and models) during the
             // wait; make the target's model active and loaded so the replacement
             // turn runs against the one the conversation expects.
             let modelReady = await ensureModelLoaded(forSession: targetSessionId)
-            // The load suspends, so another turn may have started; starting ours
-            // too would run two generations against the shared KV buffers. If the
-            // switch was superseded the model is not the target's, so also refuse.
-            if isGeneratingText || !modelReady {
+            // The load suspends, so another turn may have started in the target;
+            // starting ours too would interleave two streams. If the switch was
+            // superseded the model is not the target's, so also refuse.
+            if turns.record(targetSessionId) != nil || !modelReady {
                 accepted = false
             } else {
                 accepted = await handleSendMessage(trimmed, preparedImages: preparedImages, sessionId: targetSessionId)
@@ -2819,7 +3320,11 @@ struct ContentView: View {
             // start a second generation against the shared KV buffers, and the
             // already-dequeued prompt must not be lost, so put it back at the
             // front of the queue instead.
-            if self.isGeneratingText {
+            // The queue is per conversation, so the only turn that can be
+            // ahead of this prompt is one in THIS chat — that is what the
+            // dequeue below has always meant. Another chat's turn is not in the
+            // way, and `handleSendMessage` decides on the resources anyway.
+            if self.turns.record(currentSessionId) != nil {
                 self.requeuePromptFront(next, sessionId: currentSessionId)
             } else {
                 let modelReady = await self.ensureModelLoaded(forSession: currentSessionId)
@@ -2846,12 +3351,25 @@ struct ContentView: View {
                         reason: "model has no vision support"
                     )].filter { !$0.isEmpty }.joined(separator: "\n\n"))
                 var accepted = false
-                if !self.isGeneratingText, modelReady {
+                if self.turns.record(currentSessionId) == nil, modelReady {
+                    // Whether the ENGINE was the blocker, read just before the
+                    // send so a refusal can be retried when it frees. Both
+                    // forms count: a turn holding it, and a teardown still
+                    // unwinding (whose completion retries this set). Every
+                    // other refusal has its own later event (this chat's next
+                    // turn end, a model load the user sees), while an engine
+                    // held by ANOTHER conversation has none that would ever
+                    // come back to this queue.
+                    let engineBlocked = self.sendAdmission(for: currentSessionId).turn.kind.isLocalWeights
+                        && (self.hasLiveEngineTurn || self.generationTeardownTask != nil)
                     accepted = await self.handleSendMessage(
                         text,
                         attachmentRefs: attachmentsStillVisible ? queuedAttachments : [],
                         sessionId: currentSessionId
                     )
+                    if !accepted, engineBlocked {
+                        self.queuedPromptsAwaitingEngine.insert(currentSessionId)
+                    }
                 }
                 if !accepted {
                     self.requeuePromptFront(next, sessionId: currentSessionId)
@@ -2869,6 +3387,22 @@ struct ContentView: View {
         guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
         guard !sessions[idx].queuedPrompts.contains(where: { $0.id == prompt.id }) else { return }
         sessions[idx].queuedPrompts.insert(prompt, at: 0)
+    }
+
+    /// Retries the queued prompts that were waiting for the single-flight
+    /// engine, now that it is free.
+    ///
+    /// Each session is retried once per engine-free moment and re-arms itself
+    /// if it is refused again, so this cannot spin: `dequeueAndRunNextPromptIfNeeded`
+    /// puts the prompt back and marks the session again only when the engine is
+    /// what refused it.
+    private func retryQueuedPromptsAwaitingEngine() {
+        guard !queuedPromptsAwaitingEngine.isEmpty else { return }
+        let waiting = queuedPromptsAwaitingEngine
+        queuedPromptsAwaitingEngine.removeAll()
+        for sessionId in waiting {
+            dequeueAndRunNextPromptIfNeeded(sessionId: sessionId)
+        }
     }
 
     // MARK: - Subagent Result Auto-Relay
@@ -3177,17 +3711,19 @@ struct ContentView: View {
     }
 
     /// True while this view can SEE a turn reading the process-global agent
-    /// surface: its own generation, or a stopped turn still unwinding. This is
+    /// surface: an AGENT turn (which owns it), the ENGINE's own turn (whose mask
+    /// and loaded tools live there), or a stopped turn still unwinding. This is
     /// what the composer's pill reflects, because it is the half SwiftUI
     /// observes.
     private var isModeChangeLockedByVisibleTurn: Bool {
-        // `hasLiveTurnTask` is subsumed by `isGeneratingText` (a record with a
-        // task is a record) and is kept only for readability: it names the fact
-        // this predicate is about. `generationTeardownTask` is the term that
-        // genuinely adds something — a stopped turn still unwinding holds the
-        // agent surface with no record left, so the flag alone would release
-        // the lock too early.
-        isGeneratingText || hasLiveTurnTask || generationTeardownTask != nil
+        // Not `isGeneratingText`: that is ANY live turn, and slice 4 admits a
+        // plain-chat turn beside an agent one. A background CLOUD plain turn
+        // reads none of the agent surface, so counting it disabled this chat's
+        // pill for a turn it cannot affect. `generationTeardownTask` is the term
+        // the record set cannot express: a stopped turn still unwinding holds
+        // the surface with no record left, so releasing on the records alone
+        // would be too early.
+        turns.hasAgentTurn || turns.hasEngineTurn || generationTeardownTask != nil
     }
 
     /// True while ANY turn could be reading the process-global agent surface,
@@ -3281,9 +3817,27 @@ struct ContentView: View {
         // asserted it may be one of the ones just retired below the pill, so a
         // mode left at `.plan` would keep the shared grammar on the read-only
         // surface (and its armed read tools loaded) until the next send healed
-        // it. Every send re-asserts its own mode, so clearing here costs the
-        // turn that follows nothing.
-        if AgentHarness.shared.activeMode == .plan {
+        // it. Every AGENT send re-asserts its own mode, so clearing here costs
+        // the turn that follows nothing.
+        //
+        // NEVER while an agent turn is live, though: this runs from the
+        // activation paths (`activateCloudModel`, `activateAppleFoundationModel`),
+        // which slice 4 deliberately stops from tearing a cloud turn down. So
+        // this is reachable DURING a live cloud agent turn — the one backend
+        // that never makes `CompletionEngine.isActive` true, which is the only
+        // thing `setActiveMode`'s own refusal checks. Clearing here would drop
+        // plan mode's read tools out of `loadedTools` and rebuild the grammar
+        // registry under that turn, mid-generation — the same violation of
+        // "one writer owns the shared surface" that `agentModeConflicts` exists
+        // to prevent between two SENDS. It cannot stand in for the check here:
+        // it compares a mode a send is about to assert against the modes live
+        // turns hold, and this is a teardown with no send behind it.
+        // Leaving it costs nothing in the meantime: the
+        // surface is not read by a plain turn, and the next agent turn's own
+        // `setActiveMode(turnMode)` asserts the mode it resolved (`.code`, since
+        // the conversation was just retired), which is what heals it — the same
+        // deferral contract `grammarSyncDeferred` already follows.
+        if AgentHarness.shared.activeMode == .plan, !turns.hasAgentTurn {
             AgentHarness.shared.setActiveMode(.code)
         }
         showStatus(
@@ -3308,7 +3862,29 @@ struct ContentView: View {
             sessions[idx].isAgentToolsEnabled = true
         }
         PrefixCacheManager.shared.invalidate(sessionId: sessionId)
-        AgentHarness.shared.setActiveMode(target)
+        // Published with the neighbour signal, like every other `setActiveMode`
+        // call site in this PR.
+        //
+        // The deferral inside `setActiveMode` only fires on a RE-ASSERTION, and
+        // this call is one more often than it looks: the mode being written is
+        // the CONVERSATION's, while `activeMode` is process-global, so flipping
+        // chat B to a mode chat A already installed is a re-assertion of a value
+        // the surface already holds — and rebuilding the registry for it is pure
+        // cost paid under whatever else is running.
+        //
+        // This path is the one that reaches `setActiveMode` WITHOUT the send
+        // gate's `agentModeConflicts` in front of it, which is why it needs the
+        // signal explicitly. `setPlanMode` and `approvePlanAndImplement` check
+        // `isModeChangeLocked`, and that covers agent turns and engine turns —
+        // but not a PLAIN-CHAT cloud turn, which claims neither. Such a turn
+        // reads no sampler and no grammar registry (see `syncGrammar`), so the
+        // rebuild is harmless to it; the signal is here so the rule is stated
+        // once rather than reasoned about per call site.
+        AgentHarness.$anotherTurnIsGenerating.withValue(
+            anotherTurnIsGenerating(besides: sessionId)
+        ) {
+            AgentHarness.shared.setActiveMode(target)
+        }
         showStatus(enabled
             ? "🧭 Plan Mode: reads and searches only — approve the plan to start coding."
             : "⌨️ Code Mode: the agent can write and run commands again.")
@@ -4386,29 +4962,143 @@ struct ContentView: View {
         // backend — and states that would reject it tell the user why instead
         // of silently keeping the draft.
         if let handled = dispatchChatCommand(text, sessionId: explicitSessionId) { return handled }
-        // A stopped generation may still be unwinding. Starting now would reset the
-        // shared KV buffers the cancelled task can still be using, so reject the
-        // send (leaving the draft intact) until its teardown finishes. Async callers
-        // that need to send anyway await `generationTeardownTask` first.
-        guard generationTeardownTask == nil else { return false }
-        // The send paths that must run while another turn is active (interrupt,
-        // dequeued prompts) stop it and resolve the model load first, then call
-        // here. A plain send reaching this point with a turn running elsewhere
-        // (the composer's `isGenerating` is session-scoped, so switching chats
-        // exposes the normal send path) would take the one engine slot the other
-        // turn holds and race the shared KV buffers, so reject it.
+        // A stopped GENERATION may still be unwinding. Starting one now would
+        // reset the shared KV buffers the cancelled task can still be using, so
+        // reject the send (leaving the draft intact) until its teardown
+        // finishes. Async callers that need to send anyway await
+        // `generationTeardownTask` first.
         //
-        // Still GLOBAL in this slice, deliberately: the engine is one wide, so
-        // any live turn means a second send would race it. Slice 4 replaces
-        // this with a question about the target conversation alone, which is
-        // the change that lets a cloud send through while a local turn runs.
-        guard !isGeneratingText else { return false }
-        // During a model load the outgoing tokenizer/summary are still non-nil,
-        // so a send could run on the old engine; async callers await the specific
-        // load before calling here.
-        guard !isLoadingModel else { return false }
+        // Consulted only for a send that will use the engine: a cloud or
+        // on-device turn shares none of those buffers, and refusing it for a
+        // local teardown would be the same over-broad gate this slice removes
+        // one line below. The teardown is cleared in one place and read here,
+        // so the exemption is safe: it is a local turn's buffers, never the
+        // provider's.
         guard let currentSessionId = explicitSessionId ?? selectedSessionId ?? sessions.first?.id else { return false }
         guard let sessionIdx = sessions.firstIndex(where: { $0.id == currentSessionId }) else { return false }
+        // What this send will actually be, resolved BEFORE the gates: every
+        // gate below is about one backend's resources, and answering them all
+        // with the same flag is what serialised the whole app.
+        //
+        // One value, read by every gate here and by the dispatch below. The
+        // backend and the agent answer are decided together, by a pure function,
+        // because the two hand-mirrored resolvers this replaces had already
+        // drifted: `resolvedTurnKind` preferred cloud over the on-device model
+        // while the dispatch tested the on-device model first, so a conversation
+        // carrying both facts was gated as a cloud send and launched as an
+        // on-device turn — skipping the engine guard AND the on-device capacity
+        // check.
+        let admission = sendAdmission(for: currentSessionId)
+        let sendKind = admission.turn.kind
+        let sendRunsAgentLoop = admission.turn.runsAgentLoop
+        let sendUsesEngine = sendKind.isLocalWeights
+        if sendUsesEngine {
+            guard generationTeardownTask == nil else { return false }
+        }
+        // One live turn per CONVERSATION, whatever the backend. Two turns
+        // writing into one transcript would interleave their streamed frames
+        // into the same bubble, so this half of the old gate stays global per
+        // session rather than per resource.
+        //
+        // The other half — "no turn anywhere" — is what this slice replaces.
+        // A send now competes for a RESOURCE, not for the window:
+        //
+        //  * the engine is single-flight, so a second LOCAL turn is refused
+        //    (the composer of the chat already holding it shows Stop, and an
+        //    immediate send that intends to preempt goes through
+        //    `interruptAndSendMessage`, which stops the holder first);
+        //  * the on-device model is held at capacity one until it is proven
+        //    re-entrant, so a second AFM turn is refused with a named notice;
+        //  * the agent surface is still process-global, but only its MODE is
+        //    exclusive now: several agent turns may share one, and a send that
+        //    would move it is refused with a notice naming the holder (see
+        //    `TurnStore.agentModeConflicts`);
+        //  * a PLAIN-CHAT CLOUD turn conflicts with nothing but its own
+        //    conversation, which is the concurrency this slice adds.
+        //
+        // The whole resource half is one pure verdict now — see
+        // `TurnStore.sendGateVerdict` — so the conditions live where a test can
+        // witness them rather than inline in this method.
+        let sendMode = sessions[sessionIdx].agentMode ?? .code
+        switch turns.sendGateVerdict(
+            for: admission.turn,
+            sessionId: currentSessionId,
+            sendMode: sendMode
+        ) {
+        case .allowed:
+            break
+        case .refusedConversationBusy:
+            return false
+        case .refusedEngineBusy:
+            // Silent, as before: the drag-to-here send path and the dequeued
+            // prompt both rely on `false` meaning "keep what you have", and the
+            // composer already draws this chat's own turn as a Stop control.
+            return false
+        case .refusedAppleFoundationModelBusy(let holder):
+            let busyIn = holder
+                .flatMap { id in sessions.first(where: { $0.id == id }) }?
+                .title ?? "another conversation"
+            showStatus(
+                "🍎 The on-device model is answering in \(busyIn). Send again when that turn finishes.",
+                sessionId: currentSessionId
+            )
+            return false
+        case .refusedAgentModeConflict(let conflicting, let held):
+            let names = conflicting
+                .compactMap { id in sessions.first(where: { $0.id == id })?.title }
+            let busyIn = names.isEmpty
+                ? (conflicting.count == 1 ? "another conversation" : "\(conflicting.count) other conversations")
+                : names.joined(separator: ", ")
+            // The holder is running the mode this send is NOT, so name that one
+            // rather than the send's own. Numbered separately from `busyIn`: a
+            // named pair is "A, B" with no count in it, but the unnamed fallback
+            // already carries one, and "2 other conversations are running 2 code
+            // agent turns" says it twice.
+            let heldLabel = held == .plan ? "plan" : "code"
+            let whatTheyRun = conflicting.count == 1
+                ? "a \(heldLabel) agent turn"
+                : "\(heldLabel) agent turns"
+            showStatus(
+                "⏳ \(busyIn) \(conflicting.count == 1 ? "is" : "are") running \(whatTheyRun). Two agent turns cannot use different modes at once — finish \(conflicting.count == 1 ? "that one" : "those"), or match the mode. Plain chat can run alongside.",
+                sessionId: currentSessionId
+            )
+            return false
+        }
+        // Agent turns now run CONCURRENTLY (slice 4b): each one owns its own
+        // loop-guard counters, so a second send no longer zeroes the streaks the
+        // first is accumulating.
+        //
+        // What is still shared is the tool surface's MODE — `activeMode`, plan
+        // mode's armed tools and the grammar registry are one set for the
+        // process. Two agent turns in the same mode do not DISAGREE about it: the
+        // newcomer asserts the value the incumbent already holds. Two in
+        // DIFFERENT modes would swap the registry's vocabulary mid-generation, so
+        // that is what is refused, with a notice naming the conversations that
+        // hold it. The claim is on the mode, not on "an agent turn exists".
+        //
+        // "Same mode" is agreement about `activeMode`. The loaded SET is per turn
+        // (`AgentTurnToolSet`), so one turn's `tools_load` or search-guard unload
+        // no longer reaches a same-mode neighbour, and the grammar registry is
+        // rebuilt from the asserting turn's own set (see `rebuildGrammarRegistry`
+        // and `flushDeferredGrammarSync`). What remains shared is the registry
+        // object itself, and `setActiveMode` defers its rebuild while a neighbour
+        // generates — see `grammarSyncDeferred` — so a same-mode re-assertion
+        // cannot swap the vocabulary under a live turn.
+        //
+        // No continuation can reach this line: a continuation re-enters
+        // `startAutoregressiveGeneration` directly with its own record standing,
+        // never through this gate.
+        //
+        // The mode this send will assert (resolved above with the verdict, which
+        // is why it is not re-derived here).
+        //
+        // During a model load the outgoing tokenizer/summary are still non-nil,
+        // so a local send could run on the old engine; async callers await the
+        // specific load before calling here. A cloud or on-device send never
+        // touches them.
+        if sendUsesEngine {
+            guard !isLoadingModel else { return false }
+        }
         // Attachments are refused, never dropped. A model without vision that
         // silently receives a turn whose picture vanished answers about nothing;
         // returning false keeps the composer's draft and chips intact.
@@ -4416,7 +5106,7 @@ struct ContentView: View {
             let err = "⚠️ " + ImageAttachmentMessages.cannotSeeImagesSend(
                 modelName: modelDisplayName(for: sessions[sessionIdx])
             )
-            showStatus(err, kind: .warning)
+            showStatus(err, kind: .warning, sessionId: currentSessionId)
             return false
         }
         // A cloud selection that no longer resolves must refuse here, exactly
@@ -4425,14 +5115,17 @@ struct ContentView: View {
         // model, which is both surprising and a privacy problem.
         if unresolvedCloudSelection(for: sessions[sessionIdx]) {
             let err = "⚠️ This conversation's cloud model could not be resolved. Reselect the model in the model picker."
-            showStatus(err, kind: .warning)
+            showStatus(err, kind: .warning, sessionId: currentSessionId)
             return false
         }
         // A running compaction rewrites its own session's messages when its
         // summaries land; an interleaved send would be part of the rewrite.
         // Other conversations are unaffected and must stay sendable.
         if manualCompactions[currentSessionId] != nil {
-            showStatus("⚠️ Conversation is being compacted — try again in a moment.")
+            showStatus(
+                "⚠️ Conversation is being compacted — try again in a moment.",
+                sessionId: currentSessionId
+            )
             return false
         }
         // Backstop for the send button's isModelLoaded gate: sending before the
@@ -4441,12 +5134,12 @@ struct ContentView: View {
         // fresh chats) until the app relaunched. The Apple Foundation Model
         // backend has no tokenizer/summary at all, so its sessions must pass
         // this gate on the system-model exemption alone.
-        let sendSessionUsesAFM = sessionUsesAppleFoundationModel(sessions[sessionIdx])
-        // A connected cloud provider is the third non-weights backend, so it
-        // passes the same gate exemption the system model does.
-        let sendSessionUsesCloud = cloudModelResolution(for: sessions[sessionIdx]) != nil
         let weightsEngineReady = tokenizer != nil && summary != nil
-        guard AppleFoundationModelService.sendGateAllowsSend(hasEngine: weightsEngineReady, sessionUsesSystemModel: sendSessionUsesAFM || sendSessionUsesCloud) else {
+        // Every non-weights backend passes the same gate exemption: the on-device
+        // model and a connected cloud provider, which is the split the admission
+        // above already made. Reading it rather than re-resolving is what keeps
+        // this gate describing the turn the dispatch will take.
+        guard AppleFoundationModelService.sendGateAllowsSend(hasEngine: weightsEngineReady, sessionUsesSystemModel: !sendUsesEngine) else {
             let err = "⚠️ No model loaded — select a model in Settings (bottom left) before sending."
             showStatus(err, kind: .warning)
             return false
@@ -4466,8 +5159,17 @@ struct ContentView: View {
         // queue round trip per owed id: the store read below is one hop for
         // the whole set, and every other caller is async and takes the read
         // off the main actor entirely.
+        //
+        // Gathered for exactly the backends that RENDER the directive, which is
+        // the admission's answer rather than a second reading of the
+        // conversation: a cloud send carries its reports as a trailing
+        // directive inside `startCloudGeneration`, and a hidden prompt-only row
+        // inserted for it would be skipped by `CloudMessageAssembler` on the
+        // wire and stripped by the next send. The weights engine and the
+        // on-device model both rebuild their prompt from the transcript, so the
+        // hidden row is the delivery.
         let relayCandidates: [String]
-        if !sendSessionUsesCloud {
+        if admission.turn.carriesLocalSubagentRelay {
             relayCandidates = gatherCompletedSubagentRelayResponsesSynchronously(forSession: currentSessionId)
         } else {
             relayCandidates = []
@@ -4518,7 +5220,36 @@ struct ContentView: View {
         // and every executeTool call read this, so it is set after the send is
         // accepted and before any prompt is assembled.
         let sessionMode = sendSession.agentMode ?? .code
-        AgentHarness.shared.setActiveMode(sessionMode)
+        // Only the turn that claims the process-global agent surface may move
+        // it. `setActiveMode` can add or remove plan mode's tools from the
+        // shared registry and re-syncs the grammar when the engine is idle.
+        //
+        // A plain-chat send is admitted beside an agent turn and binds no tool
+        // surface, so asserting this one's mode would arm or disarm tools under
+        // the turn that owns them -- its prompt takes `sessionMode` directly at
+        // the call sites and needs nothing from this call.
+        //
+        // An agent send asserting the mode is safe even with another agent turn
+        // live, because the gate above refused every send whose mode DIFFERS
+        // (`agentModeConflicts`): what reaches here either finds the surface
+        // already holding this mode or finds no agent turn to disturb. This is
+        // the whole of what "same mode is safe" rests on, so it holds only for
+        // as long as that gate does.
+        //
+        // The grammar rule is published around this call (slice 5b): the gate
+        // refuses a DIFFERENT mode, but a same-mode send still re-asserts the
+        // shared registry, and `setActiveMode` rebuilds it unconditionally. With
+        // a neighbour generating, that rebuild replaces the vocabulary the
+        // neighbour's next token is drawn against. `anotherTurnIsGenerating`
+        // makes the re-assertion defer instead, which costs this send nothing:
+        // the mode it asserts is the one already installed.
+        if sendRunsAgentLoop {
+            AgentHarness.$anotherTurnIsGenerating.withValue(
+                !turns.liveSessionIds.isEmpty
+            ) {
+                AgentHarness.shared.setActiveMode(sessionMode)
+            }
+        }
         let sessionModelName = modelDisplayName(for: sendSession)
         let modelSupportsThinking = supportsThinking(for: sendSession)
         let thinkingEnabled = isThinkingEnabled(for: sendSession) && modelSupportsThinking
@@ -4535,7 +5266,13 @@ struct ContentView: View {
         // tokenizer, Metal buffers, KV/prefix cache, or tool harness. Route the
         // turn to its own generation path before any chat-template formatting,
         // grammar, or agent machinery engages. Plain chat only in this phase.
-        if sendSessionUsesAFM {
+        //
+        // Tested by the ADMISSION's kind rather than by re-resolving the
+        // conversation, because the gate above admitted this send as that kind:
+        // a conversation whose fields could be read two ways must be launched as
+        // the backend it was judged against, or it claims one backend's
+        // resources and uses another's.
+        if sendKind.isAppleFoundationModel {
             let conversationDate = sessions[sessionIdx].createdAt
             let afmSystemPrompt = ModelConfig.buildEffectiveSystemPrompt(
                 userPrompt: systemPrompt,
@@ -4653,7 +5390,13 @@ struct ContentView: View {
         // rides the provider's NATIVE function calling: schemas travel in the
         // request's `tools`, so the local XML tool dialect prompt must not be
         // injected — only the procedural guidance is.
-        if let cloud = cloudModelResolution(for: sendSession) {
+        //
+        // The provider and the agent answer come from the ADMISSION rather than
+        // from a second resolution: the gate above admitted this send as a
+        // cloud turn (so the cloud half is non-nil — an unresolved selection was
+        // refused there), and the agent answer it judged is the one the record
+        // claims, so re-deriving either here is how the two drift.
+        if sendKind.isCloud, let cloud = admission.cloud {
             // The compaction digest is deliberately NOT folded in here. An
             // auto-compaction can run between this turn's steps, and a digest
             // captured at send time would be the pre-compaction one for every
@@ -4668,11 +5411,8 @@ struct ContentView: View {
                 currentDate: sessions[sessionIdx].createdAt
             ).trimmingCharacters(in: .whitespacesAndNewlines)
             let agentToolsRequested = sessions[sessionIdx].isAgentToolsEnabled ?? defaultAgentToolsEnabled
-            let cloudSpec = CloudModelRegistry.registeredSpecs(for: cloud.provider)
-                .first { $0.providerModelId == cloud.providerModelId }
-            let cloudSupportsTools = cloudSpec?.supportsTools ?? true
-            let cloudAgentMode = agentToolsRequested && cloudSupportsTools
-            if agentToolsRequested && !cloudSupportsTools {
+            let cloudAgentMode = sendRunsAgentLoop
+            if agentToolsRequested && !cloudAgentMode {
                 // Park the notice in the transcript rather than the status
                 // line: "this model cannot call tools" is a property of the
                 // model that applies to every turn, so it belongs in the
@@ -4690,7 +5430,17 @@ struct ContentView: View {
                     )
                 }
             } else if cloudAgentMode {
-                AgentHarness.shared.beginAgentSearchGuard()
+                // `web_search` comes back if a previous turn unloaded it, before
+                // the prompt is built, because `buildCloudToolGuidance` reads the
+                // live registry.
+                //
+                // The turn's COUNTERS need no seeding here: `turns.begin` mints a
+                // fresh `AgentRunGuardState` for a non-continuation, which is
+                // every send that reaches this branch. Do not seed it here: an
+                // earlier version wrote a freshly minted state into the record at
+                // this point, before the record existed, so the store refused it
+                // and the line read as load-bearing while doing nothing.
+                AgentHarness.shared.reloadWebSearchIfNeeded()
                 cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(mode: sessionMode)
             }
             return unwindRelayIfRefused(startCloudGeneration(
@@ -4706,12 +5456,23 @@ struct ContentView: View {
             ))
         }
 
-        // Runs BEFORE the system prompt is built: beginAgentSearchGuard (re)loads
-        // `web_search` into the registry, and buildSystemPrompt renders <tools> from
-        // the live registry. Calling it after the build left the first prompt of a
-        // fresh process advertising only the fundamental tools while the grammar
-        // accepted web_search — the model could call a tool the prompt denied having.
-        AgentHarness.shared.beginAgentSearchGuard()
+        // Runs BEFORE the system prompt is built.
+        //
+        // Two jobs, and slice 4b is what separates them cleanly.
+        //
+        // The first is needed by every weights turn: re-expose `web_search` in
+        // the registry, because `buildSystemPrompt` renders `<tools>` from the
+        // live registry. Building the prompt first left a fresh process
+        // advertising only the fundamental tools while the grammar accepted
+        // `web_search`, so the model could call a tool the prompt denied having.
+        //
+        // The second belonged to the AGENT turn only and is now not here at all:
+        // it was a reset of the process-global guard counters, which is why it
+        // had to be gated on `runsAgentLoop` — a plain local send admitted beside
+        // a cloud agent turn would have wiped that turn's streaks mid-run. The
+        // counters are per turn now and `turns.begin` mints them, so this line
+        // has nothing left to do.
+        AgentHarness.shared.reloadWebSearchIfNeeded()
 
         // Build prompt formatted with chat template
         var promptString = ""
@@ -4734,16 +5495,25 @@ struct ContentView: View {
 
         let agentToolsEnabled = (sessions[sessionIdx].isAgentToolsEnabled ?? defaultAgentToolsEnabled)
         if agentToolsEnabled {
-            effectiveSystem = AgentHarness.shared.buildSystemPrompt(
-                baseSystem: effectiveSystem,
-                modelName: sessionModelName,
-                currentDate: conversationDate,
-                isLingModel: modelConfig?.isLingModel == true,
-                isGemma4Model: modelConfig?.isGemma4Model == true,
-                isDeepSeekV41Model: modelConfig?.isDeepSeekV41Model == true,
-                isInkling2Model: modelConfig?.isInkling2Model == true,
-                mode: sessionMode
-            )
+            // Build the prompt against THIS turn's surface. On a continuation
+            // the record already carries the set step 0 built, so a `tools_load`
+            // issued earlier in the run is advertised here — without this the
+            // model was told its freshly loaded tool did not exist on every step
+            // after the one that loaded it. On step 0 there is no record yet and
+            // the process default is the correct seed, which is exactly what the
+            // task-local falls back to.
+            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: currentSessionId)) {
+                effectiveSystem = AgentHarness.shared.buildSystemPrompt(
+                    baseSystem: effectiveSystem,
+                    modelName: sessionModelName,
+                    currentDate: conversationDate,
+                    isLingModel: modelConfig?.isLingModel == true,
+                    isGemma4Model: modelConfig?.isGemma4Model == true,
+                    isDeepSeekV41Model: modelConfig?.isDeepSeekV41Model == true,
+                    isInkling2Model: modelConfig?.isInkling2Model == true,
+                    mode: sessionMode
+                )
+            }
         }
 
         let isSpark = (modelConfig?.isSparkModel == true)
@@ -5186,9 +5956,18 @@ struct ContentView: View {
             // checkpoint's. Duplicating the schemas costs prefill tokens, and the
             // alternative was a conversation whose prompt depends on which door
             // it came through.
+            // Read against the TURN's set, like the `<tools>` block above. The
+            // unbound form rendered `tool_declare` from the process default, so a
+            // continuation that had loaded a tool advertised it in `<tools>` and
+            // not in the template's own declaration — two surfaces disagreeing
+            // about one prompt.
             let inklingTools: [Inkling2ToolDeclaration] = agentToolsEnabled
-                ? AgentHarness.shared.availableToolDefinitions(mode: sessionMode)
-                    .map { Inkling2ToolDeclaration($0) }
+                ? AgentHarness.shared.availableToolDefinitions(
+                    // `turns` here is the local CONVERSATION array, so the store
+                    // is reached through `self`.
+                    mode: sessionMode,
+                    toolSet: self.turns.toolSet(for: currentSessionId)
+                ).map { Inkling2ToolDeclaration($0) }
                 : []
             promptString = ChatPromptFormatter.formatConversation(
                 turns: turns,
@@ -5465,16 +6244,50 @@ struct ContentView: View {
         return true
     }
 
-    /// Stops any running generation: cancels the engine's compute task and the
-    /// event consumer, drops queued approvals, and shields the generating
-    /// session from retention until the task exits. Generation only; the Stop
-    /// control first offers a visible compaction to `stopVisibleCompaction`.
+    /// Stops the VISIBLE conversation's turn, whichever backend it is on.
+    ///
+    /// Scoped to the conversation on screen rather than to "the" generation,
+    /// because with several turns live there is no single one to mean. The old
+    /// `liveTurnSessionId` was the store's only key, so "the live turn" and
+    /// "the visible one" were the same fact by accident; here it is the rule.
+    ///
+    /// A Stop with nothing to name in this chat stops nothing: before slice 4
+    /// every other conversation's turn was impossible, so "no record" could
+    /// only mean a retry that had lost its own, and the old code cancelled
+    /// deferred relaunches anyway. Now another chat's turn may be exactly what
+    /// is not named, and cancelling it would be a Stop the operator aimed at a
+    /// different conversation.
+    ///
+    /// `generationTeardownTask` and the queued relaunches stay whole-window,
+    /// because a model swap and the interrupt path genuinely have to know when
+    /// the ENGINE is free. They are not a user-facing scope: nothing here
+    /// renames them, and `cancelDeferredRelaunches()` remains the whole-window
+    /// form the local teardown needs.
     private func stopAutoregressiveGeneration() {
+        guard let visibleSessionId = selectedSessionId ?? sessions.first?.id,
+              turns.record(visibleSessionId) != nil else { return }
         stopGeneration(
-            sessionId: liveTurnSessionId,
+            sessionId: visibleSessionId,
+            cancellingQueuedRelaunches: { self.cancelDeferredRelaunches(sessionId: visibleSessionId) },
+            statusText: "⏹ Generation stopped by user."
+        )
+    }
+
+    /// Stops the turn holding the engine, named by the engine rather than by the
+    /// selection. For the paths that must free the engine and have no opinion
+    /// about which chat the operator is looking at — a load, a swap, a teardown.
+    ///
+    /// Returns false when the engine is idle, which is the honest answer to
+    /// "stop the generation" when the only live turns are cloud ones.
+    @discardableResult
+    private func stopEngineTurn() -> Bool {
+        guard let engineSessionId = turns.engineSessionId else { return false }
+        stopGeneration(
+            sessionId: engineSessionId,
             cancellingQueuedRelaunches: { self.cancelDeferredRelaunches() },
             statusText: "⏹ Generation stopped by user."
         )
+        return true
     }
 
     /// Stops the turn only when it belongs to the conversation being deleted.
@@ -5512,6 +6325,14 @@ struct ContentView: View {
         let cancelledTask = record?.task
         let engineTurnId = record?.engineTurnId
         let hadActiveGenerationTask = cancelledTask != nil
+        // Whether this turn was using the single-flight ENGINE. Only an engine
+        // turn needs a teardown: `generationTeardownTask` exists so a load or a
+        // replacement never touches KV buffers a cancelled task is still
+        // writing, and a cloud turn has no buffers, no engine turn and no
+        // mapping to wait for. Publishing one for a cloud Stop would hold the
+        // next LOCAL send shut for the duration of a provider request that
+        // never ends on the engine's schedule.
+        let usedEngine = record?.kind.isLocalWeights ?? false
         // Shield the generating session from retention *before* clearing its
         // record, since that flip can trigger a retention pass while the
         // cancelled task is still unwinding and appending to it. The session
@@ -5519,11 +6340,18 @@ struct ContentView: View {
         // again to prune it if it truly fell out of the window.
         if let cancelled = cancelledTask, let sessionId = stoppedSessionId {
             retainRetentionProtection(sessionId)
+            // The teardown slot is identified by a token: two stops can overlap
+            // once several turns are live, and the earlier task exiting must not
+            // nil the later one's handle — that would reopen the engine gate
+            // while the second cancelled task was still inside a kernel.
+            let teardownToken = UUID()
             let teardown = Task { @MainActor in
                 await cancelled.value
                 self.releaseRetentionProtection(sessionId)
                 self.applyChatRetention()
+                guard self.generationTeardownToken == teardownToken else { return }
                 self.generationTeardownTask = nil
+                self.generationTeardownToken = nil
                 // The isGeneratingText observer deliberately skips reconciliation
                 // while a teardown is pending, and this clearing produces no later
                 // state change, so restore the selected conversation's model here
@@ -5533,8 +6361,16 @@ struct ContentView: View {
                 if self.interruptSendTask == nil {
                     self.reconcileEngineWithSelection()
                 }
+                // The engine is free here too, and this is the path a LAUNCHED
+                // turn takes (its end leaves a teardown rather than reaching
+                // `endTurn`'s engine-free branch), so a queued prompt that was
+                // waiting on it is retried from here as well.
+                self.retryQueuedPromptsAwaitingEngine()
             }
-            generationTeardownTask = teardown
+            if usedEngine {
+                generationTeardownTask = teardown
+                generationTeardownToken = teardownToken
+            }
         }
         // A send waiting for the engine slot has published a QUEUED record
         // with no task (`park` drops the finished step's handle) while the
@@ -5611,7 +6447,9 @@ struct ContentView: View {
             }
         }
         if let statusText {
-            showStatus(statusText)
+            // Scoped to the conversation this Stop named: the line describes
+            // that chat's turn and must not float over another.
+            showStatus(statusText, sessionId: stoppedSessionId)
         }
     }
 
@@ -5622,11 +6460,13 @@ struct ContentView: View {
     /// Every write goes through here rather than through the registry
     /// directly, for one reason: this is the single place that knows the
     /// KIND of the turn, and re-deriving it at five call sites is how a row
-    /// ends up wearing the local mark for a cloud turn. `SessionActivity.Kind
-    /// .resolve` answers from the facts this supplies — the conversation's own
-    /// model fields, with the same precedence `cloudModelResolution(for:)` and
-    /// the send path use — so the icon and the wire cannot disagree about which
-    /// backend a chat is on.
+    /// ends up wearing the local mark for a cloud turn. The kind comes from the
+    /// live `TurnRecord` when one stands (`SessionActivity.Kind.resolve` takes
+    /// it first) because that is the admission's own answer, the one the gate
+    /// and the dispatch used; the conversation's model fields are only the
+    /// fallback for a row with no record, and they can move under a turn in a
+    /// way the record cannot. So the icon and the wire cannot disagree about
+    /// which backend a chat is on.
     ///
     /// A nil `sessionId` writes nothing: a turn with no conversation has no
     /// row to draw.
@@ -5648,6 +6488,10 @@ struct ContentView: View {
         // is still the same turn.
         let session = sessions.first(where: { $0.id == sessionId })
         let kind = SessionActivity.Kind.resolve(
+            // The turn's own backend, recorded at admission: the same answer
+            // the gate and the dispatch took, so the row cannot wear a mark
+            // for a backend the turn is not on.
+            recordKind: turns.record(sessionId)?.kind,
             explicitProviderId: provider?.id,
             standingKind: existing?.kind,
             cloudProviderId: session.flatMap { cloudModelResolution(for: $0)?.provider.id },
@@ -5681,29 +6525,78 @@ struct ContentView: View {
 
     /// Drops a parked record, but only the park its own task created. See
     /// `TurnStore.endPark` for why the token and not `isQueued` is the guard.
-    private func endPark(sessionId: UUID?, token: UUID) {
-        guard let sessionId, turns.endPark(sessionId: sessionId, token: token) else { return }
+    ///
+    /// Returns whether this token owned the standing park. The callers use that
+    /// to decide whether the queued activity mark is theirs to clear: a
+    /// preemption retry re-parks under a NEW token while the abandoned outer
+    /// task is still unwinding, and the outer task must not clear the inner
+    /// wait's clock.
+    @discardableResult
+    private func endPark(sessionId: UUID?, token: UUID) -> Bool {
+        guard let sessionId, turns.endPark(sessionId: sessionId, token: token) else { return false }
         activityRegistry.end(sessionId: sessionId)
+        return true
     }
 
-    /// Clears a session's mark only while it is still `queued`.
+    /// True when some conversation OTHER than `sessionId` is still generating.
     ///
-    /// The abandoned-relaunch path runs in a `defer` that also covers the case
-    /// where the send was relaunched by a retry: that retry has already
-    /// republished the session as `.preparing` (or `.streaming`), and clearing
-    /// it here would blank the row of a turn that is genuinely running.
-    private func endSessionActivityIfQueued(_ sessionId: UUID?) {
-        guard let sessionId,
-              activityRegistry.activity(for: sessionId)?.phase == .queued else { return }
-        activityRegistry.end(sessionId: sessionId)
+    /// The question `AgentHarness.anotherTurnIsGenerating` needs answered, and
+    /// only the window can answer it: the turn store is the sole authority on
+    /// which turns are live, and the harness deliberately knows nothing about
+    /// it (see the task-local's own comment). Excludes the asking turn because a
+    /// turn's own tool call must never defer its own upkeep: a `tools_load` that
+    /// refused to install itself would leave the model calling a tool its
+    /// grammar does not describe — the exact failure `syncGrammar`'s deferral
+    /// exists to avoid, one turn over.
+    private func anotherTurnIsGenerating(besides sessionId: UUID?) -> Bool {
+        turns.liveSessionIds.contains { $0 != sessionId }
+    }
+
+    /// Runs a tool call with the grammar registry's one-writer rule in force.
+    ///
+    /// A tool call is the moment a registry rebuild is allowed to land (the
+    /// engine is idle between steps), so it is also the moment the rule has to be
+    /// published: the harness may rebuild only when no NEIGHBOUR is generating.
+    /// Wrapping it here rather than at each of the four dispatch sites keeps the
+    /// answer and the harness's rule in one place.
+    ///
+    /// `sessionId` is the turn's, so the asking turn does not count itself.
+    private func withTurnGrammarGuard<T>(
+        sessionId: UUID?,
+        _ body: () async -> T
+    ) async -> T {
+        await AgentHarness.$anotherTurnIsGenerating.withValue(
+            anotherTurnIsGenerating(besides: sessionId)
+        ) {
+            await body()
+        }
+    }
+
+    /// Rewrites the prompt's tools block for the turn that owns `sessionId`.
+    ///
+    /// Every refresh in the agent loop goes through here so the block is
+    /// rendered from THAT turn's set. Called unbound (the historical form) it
+    /// read the process default, so a `tools_load` the turn had just made was
+    /// missing from the refreshed block and the continuation did not re-encode
+    /// for it — the model then acted on a surface its grammar allowed and its
+    /// prompt did not describe.
+    private func refreshingLoadedToolsSection(
+        inPrompt prompt: String,
+        mode: AgentMode,
+        sessionId: UUID?
+    ) -> String {
+        AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+            AgentHarness.shared.refreshingLoadedToolsSection(inPrompt: prompt, mode: mode)
+        }
     }
 
     /// Marks a live turn as spending time in a tool rather than in the model.
     ///
     /// Called immediately around each tool dispatch — and deliberately NOT
     /// around the HITL approval that precedes it, which is time a human is
-    /// deciding, not time a tool is running. The wrap is `defer`-based so a
-    /// throwing or cancelled call still puts the row back.
+    /// deciding, not time a tool is running (that gets `.awaitingApproval`
+    /// instead). The wrap is `defer`-based so a throwing or cancelled call still
+    /// puts the row back.
     ///
     /// The phase restored is the one found on the way in, not a hardcoded
     /// `.streaming`: a turn whose first agent step is a tool call has not
@@ -5719,6 +6612,45 @@ struct ContentView: View {
         }
         activityRegistry.setPhase(.runningTool, for: sessionId)
         defer { activityRegistry.setPhase(priorPhase, for: sessionId) }
+        return await body()
+    }
+
+    /// Runs an approval wait with the row parked on `.awaitingApproval`.
+    ///
+    /// The wait is a human's, not the model's: the row stops pulsing and shows a
+    /// hand, so a background agent parked on a card in another chat is visible
+    /// instead of looking productive. The phase found on the way in is restored
+    /// on the way out, and the restore is `defer`-based for the reason
+    /// `withToolActivity`'s is: the guarantee has to belong to the callee, not to
+    /// `waitForApproval`'s current habit of answering `false` instead of
+    /// throwing.
+    ///
+    /// One wrapper for BOTH tool loops. The weights loop restored with a plain
+    /// statement after its `await` while the cloud loop used a `defer`, and the
+    /// asymmetry was not a difference in the hazard — a `defer` cannot span an
+    /// `await`, so the fix that reached one call site could not be written the
+    /// same way at the other. Wrapping it here is what lets both have it.
+    ///
+    /// The restore goes through `restoreParkedPhase`, not `publishSessionActivity`:
+    /// a Stop during the wait ends the turn AND its row, and re-publishing would
+    /// mint a fresh row for a conversation that no longer has a turn. See that
+    /// method for the sequence.
+    private func withApprovalPhase<T>(
+        sessionId: UUID?,
+        _ body: () async -> T
+    ) async -> T {
+        guard let sessionId,
+              let priorPhase = activityRegistry.activity(for: sessionId)?.phase else {
+            return await body()
+        }
+        publishSessionActivity(.awaitingApproval, sessionId: sessionId)
+        defer {
+            activityRegistry.restoreParkedPhase(
+                priorPhase,
+                for: sessionId,
+                parkedAt: .awaitingApproval
+            )
+        }
         return await body()
     }
 
@@ -5789,7 +6721,37 @@ struct ContentView: View {
             return false
         }
 
-        let myGenerationId = turns.begin(sessionId: sessionId, isContinuation: false)
+        // The on-device model neither takes the engine nor runs the tool loop,
+        // so its record claims neither resource: that is what lets a cloud turn
+        // keep streaming while this one answers.
+        let myGenerationId = turns.begin(
+            sessionId: sessionId,
+            isContinuation: false,
+            kind: .appleFoundationModel,
+            runsAgentLoop: false,
+            // The on-device model runs no tool loop, so it claims no mode;
+            // `agentModeConflicts` filters on `runsAgentLoop` before it reads
+            // this. Passed as `.code` rather than resolved from the conversation,
+            // which is not in scope this early in the send -- and the parameter
+            // has no default precisely so that this is a stated choice.
+            agentMode: .code,
+            // The on-device model takes its instructions as a parameter and
+            // samples with the framework's own defaults, so it reads none of
+            // these. Recorded anyway, for the same reason the cloud path does:
+            // a record that leaves the field nil is indistinguishable from a
+            // PARK, and "this turn has no settings" is a claim only a park may
+            // make.
+            sampling: TurnSamplingSnapshot(
+                temperature: temperature,
+                topP: topP,
+                minP: minP,
+                topK: topK,
+                repetitionPenalty: repetitionPenalty,
+                presencePenalty: presencePenalty,
+                maxNewTokens: maxNewTokens,
+                systemPrompt: systemPrompt
+            )
+        )
         publishSessionActivity(.preparing, sessionId: sessionId)
         // The same turn identity the weights and cloud paths mint. The
         // on-device model has no tool loop, but `Stop` scopes delegated work by
@@ -5797,15 +6759,16 @@ struct ContentView: View {
         // an AFM turn cancel subagents an earlier turn had spawned.
         let afmTurnId = UUID()
         turns.beginIdentity(sessionId: sessionId, agentTurnId: afmTurnId)
-        AgentHarness.shared.currentSessionId = sessionId
-        AgentHarness.shared.currentTurnId = afmTurnId
-        generatedStreamText = ""
-        thinkingText = ""
-        responseText = ""
-        isThinking = false
-        generationTotalTokens = 0
-        generationElapsedMs = 0.0
-        generationSpeedTokPerSec = 0.0
+        // Deliberately no `AgentHarness.currentSessionId`/`currentTurnId`
+        // stamp here: those are the tool dispatcher's last-resort fallback, and
+        // this turn binds no tool surface at all. The on-device model runs no
+        // tools, and it is admitted BESIDE a live agent turn, so a stamp could
+        // only overwrite that turn's identity.
+        // A turn's counters start at zero for THIS conversation. The finalizer
+        // writes the last figure before `endTurn` removes the record, so
+        // nothing outlives the turn: this write exists to clear whatever the
+        // conversation's previous turn left for its header, not to keep it.
+        turns.setTelemetry(TurnTelemetry(), for: sessionId)
         // Progress, not an outcome: the on-device model spools up its session and
         // ingests the prompt before any content flows, which is longer than the
         // six seconds an informational pill lives, so the window would go silent
@@ -5921,11 +6884,10 @@ struct ContentView: View {
                     let approxTokens = AppleFoundationModelService.approximateTokenCount(for: partialText)
                     let tokPerSec = Double(approxTokens) / elapsed
                     self.activityRegistry.setPhase(.streaming, for: sessionId)
-                    self.generatedStreamText = partialText
-                    self.responseText = partialText
-                    self.generationTotalTokens = approxTokens
-                    self.generationElapsedMs = elapsed * 1000.0
-                    self.generationSpeedTokPerSec = tokPerSec
+                    self.turns.setTelemetry(
+                        TurnTelemetry(tokensPerSecond: tokPerSec, totalTokens: approxTokens),
+                        for: sessionId
+                    )
                     if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                        let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == messageId }) {
                         if self.sessions[sIdx].messages[mIdx].prefillStatus != nil {
@@ -5971,7 +6933,7 @@ struct ContentView: View {
                 }
                 let errText = "⚠️ Apple Foundation Model error: \(error.localizedDescription)"
                 self.endTurn(sessionId)
-                self.showStatus(errText, kind: .warning)
+                self.showStatus(errText, kind: .warning, sessionId: sessionId)
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == messageId }) {
                     let partialPrefix = latestPartial.isEmpty ? "" : latestPartial + "\n\n"
@@ -6023,12 +6985,16 @@ struct ContentView: View {
             let approxTokens = AppleFoundationModelService.approximateTokenCount(for: finalText)
             let finalTokPerSec = Double(approxTokens) / finalElapsed
 
+            // BEFORE `endTurn`, not after: the counters describe the turn that
+            // is ending, and a write that lands afterwards would report a figure
+            // for a conversation the store no longer names. The row is drawn
+            // from the message's own stats by then, so this is the last write
+            // that store entry ever gets.
+            self.turns.setTelemetry(
+                TurnTelemetry(tokensPerSecond: finalTokPerSec, totalTokens: approxTokens),
+                for: sessionId
+            )
             self.endTurn(sessionId)
-            self.generatedStreamText = finalText
-            self.responseText = finalText
-            self.generationTotalTokens = approxTokens
-            self.generationElapsedMs = finalElapsed * 1000.0
-            self.generationSpeedTokPerSec = finalTokPerSec
             self.showStatus("🍎 Generated ~\(approxTokens) tokens in \(String(format: "%.2f", finalElapsed * 1000.0)) ms (\(String(format: "%.1f", finalTokPerSec)) tok/s)")
 
             if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
@@ -6094,7 +7060,15 @@ struct ContentView: View {
         modelDisplayName: String,
         systemPrompt: String,
         mode: AgentMode,
-        isAgentTurn: Bool = false
+        // No default, deliberately — the same rule `TurnRecord.init` follows.
+        // This flag is copied straight onto the turn's record as
+        // `runsAgentLoop`, which decides two things: whether the turn owns an
+        // `AgentRunGuardState` (minted by `turns.begin`) and whether
+        // it claims the shared surface's mode for `agentModeConflicts`. A call
+        // site that forgot it would record a PLAIN-CHAT cloud turn and then run
+        // the agent loop with no guard state of its own — the mismatch that
+        // gate exists to make impossible.
+        isAgentTurn: Bool
     ) -> Bool {
         let displayName = modelDisplayName.isEmpty ? providerModelId : modelDisplayName
         let client: CloudChatClient
@@ -6115,32 +7089,73 @@ struct ContentView: View {
             return false
         }
 
-        let myGenerationId = turns.begin(sessionId: sessionId, isContinuation: false)
+        // A cloud turn takes no engine slot and reads none of its buffers; a
+        // PLAIN-CHAT one additionally runs no tool loop, so two of them in two
+        // conversations contend for nothing. That is the concurrency slice 4
+        // exists for, and the record says so rather than making the gate infer
+        // it from the transcript later.
+        //
+        // The agent half of the answer is resolved HERE, from the same
+        // conversation fields `handleSendMessage` gated on, so admission and the
+        // record cannot disagree about whether the shared surface is claimed.
+        let myGenerationId = turns.begin(
+            sessionId: sessionId,
+            isContinuation: false,
+            kind: .cloud(providerId: provider.id),
+            runsAgentLoop: isAgentTurn,
+            // Recorded so the send gate can tell whether a SECOND agent turn
+            // would have to move the shared tool surface. See
+            // `TurnStore.agentModeConflicts`.
+            agentMode: mode,
+            // Recorded even though this loop reads these once at entry and
+            // never re-reads them: a record that does not say what its turn
+            // samples with forces the next reader to re-derive it from the
+            // window, which is the shared state this field exists to get out
+            // of. `systemPrompt` here is the BUILT persona, which is what this
+            // path sends verbatim — see `TurnSamplingSnapshot.systemPrompt`.
+            sampling: TurnSamplingSnapshot(
+                temperature: temperature,
+                topP: topP,
+                minP: minP,
+                topK: topK,
+                repetitionPenalty: repetitionPenalty,
+                presencePenalty: presencePenalty,
+                maxNewTokens: maxNewTokens,
+                systemPrompt: systemPrompt
+            )
+        )
         // The provider is passed explicitly: this turn is about to send to it,
         // whatever the conversation's stored fields say, and the row must name
         // the backend that is actually answering.
         publishSessionActivity(.preparing, sessionId: sessionId, provider: provider)
-        // Ownership stamps the harness like the weights path does: a
-        // `spawn_subagent` issued by this turn is parented to THIS session.
-        // Without it the subagent inherits whatever local conversation ran
-        // last, so its report is relayed into the wrong transcript — or never
-        // relayed at all, because the relay filters on `parentSessionId`.
-        AgentHarness.shared.currentSessionId = sessionId
-        // A cloud turn spawns runs through the same tool surface, so it mints
-        // the same turn identity a local send does.
+        // A cloud turn mints the same turn identity a local send does: Stop
+        // scopes delegated work by it, and the identity outlives the record.
         let cloudTurnId = UUID()
         turns.beginIdentity(sessionId: sessionId, agentTurnId: cloudTurnId)
-        AgentHarness.shared.currentTurnId = cloudTurnId
-        generatedStreamText = ""
-        thinkingText = ""
-        responseText = ""
+        // NO `AgentHarness.currentSessionId`/`currentTurnId` stamp, deliberately.
+        //
+        // Those two are the tool dispatcher's LAST-RESORT fallback, for a caller
+        // that names no turn. Every in-app dispatch site names one — both turn
+        // loops in this file pass `turnId:`/`sessionId:` to `executeTool`, and so
+        // do `SubagentManager` and `AgentRunContext` — so this turn never reads
+        // the fallback and gains nothing from writing it.
+        //
+        // What it LOSES by writing it is correctness under slice 4b's
+        // concurrency. Two cloud agent turns can run at once, and the stamp is a
+        // single stored value: the second turn to start would overwrite it, so a
+        // `spawn_subagent` issued by the first would be parented to the second
+        // turn's conversation and its report relayed into the wrong transcript.
+        // The turn identity already travels correctly through `executeTool`'s
+        // `@TaskLocal` bindings, which are per task and cannot collide.
+        //
+        // The weights path still stamps `currentTurnId` because the engine is
+        // single-flight: at most one local turn is ever live, so it remains the
+        // one writer and its stamp cannot be overwritten by another turn.
         // Cloud reasoning is the provider's own default; the turn starts
         // without a thinking spinner and only lights one when real
-        // `reasoning_content` deltas arrive.
-        isThinking = false
-        generationTotalTokens = 0
-        generationElapsedMs = 0.0
-        generationSpeedTokPerSec = 0.0
+        // `reasoning_content` deltas arrive. The spinner is the MESSAGE's
+        // `isThinking`, which the first delta sets; no per-window copy exists.
+        turns.setTelemetry(TurnTelemetry(), for: sessionId)
         showStatus("☁️ \(provider.displayName) — generating…")
         if let sIdx = sessions.firstIndex(where: { $0.id == sessionId }),
            let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == messageId }) {
@@ -6191,8 +7206,12 @@ struct ContentView: View {
         // that leaves them out measures a tool-heavy agent run one to three
         // thousand tokens light on every request. Inside the loop the list is
         // re-read per step, because `tools_load` can grow it mid-run.
+        // Against the TURN's surface, so a resumed cloud step advertises what its
+        // own earlier step loaded rather than the process default.
         let openingTools = toolsEnabled
-            ? AgentHarness.shared.availableToolDefinitions(mode: mode)
+            ? AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+                AgentHarness.shared.availableToolDefinitions(mode: mode)
+            }
             : []
         let turnInputTokens = CloudMessageAssembler.approximatePromptTokens(
             system: currentPersona(),
@@ -6301,7 +7320,11 @@ struct ContentView: View {
             @MainActor func endTurnBecauseSessionVanished(_ generation: UInt64) {
                 guard self.ownsTurn(sessionId: sessionId, generationId: generation) else { return }
                 self.endTurn(sessionId)
-                self.showStatus("⚠️ This conversation was closed — the turn ended.", kind: .warning)
+                self.showStatus(
+                    "⚠️ This conversation was closed — the turn ended.",
+                    kind: .warning,
+                    sessionId: sessionId
+                )
             }
             // One pre-flight pass and one overflow-recovery pass per run.
             // The pre-flight flag is set when the pass STARTS, not when it
@@ -6345,10 +7368,15 @@ struct ContentView: View {
             // header's context figure jump UP right after the compaction that
             // shrank it.
             @MainActor func offeredToolDefinitions(isSynthesisTurn: Bool) -> [ToolDefinition] {
-                CloudAgentStepPlan.offersTools(
+                guard CloudAgentStepPlan.offersTools(
                     agentTurn: toolsEnabled,
                     isSynthesisTurn: isSynthesisTurn
-                ) ? AgentHarness.shared.availableToolDefinitions(mode: mode) : []
+                ) else { return [] }
+                // The same per-step read the request itself makes, so the
+                // estimate describes the surface the step will send.
+                return AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
+                    AgentHarness.shared.availableToolDefinitions(mode: mode)
+                }
             }
             // What the rewritten history costs as a prompt. Used only right
             // after a compaction, which is the one moment the pre-turn estimate
@@ -6723,13 +7751,10 @@ struct ContentView: View {
                     let generatedSoFar = generatedTokenCount()
                     let tokPerSec = Double(generatedSoFar) / elapsed
                     let activelyThinking = !latestThinking.isEmpty && latestText.isEmpty
-                    self.generatedStreamText = latestText
-                    self.thinkingText = latestThinking
-                    self.responseText = latestText
-                    self.isThinking = activelyThinking
-                    self.generationTotalTokens = generatedSoFar
-                    self.generationElapsedMs = elapsed * 1000.0
-                    self.generationSpeedTokPerSec = tokPerSec
+                    self.turns.setTelemetry(
+                        TurnTelemetry(tokensPerSecond: tokPerSec, totalTokens: generatedSoFar),
+                        for: sessionId
+                    )
                     if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                        let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == stepMessageId }) {
                         self.sessions[sIdx].messages[mIdx].prefillStatus = nil
@@ -7065,7 +8090,7 @@ struct ContentView: View {
                     if !runTotals.isEmpty {
                         statusText += " · ☁️ run total so far: \(runTotals.report.statusSuffix)"
                     }
-                    self.showStatus(statusText, kind: .warning)
+                    self.showStatus(statusText, kind: .warning, sessionId: sessionId)
                     if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                        let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == stepMessageId }) {
                         let partialPrefix = latestText.isEmpty ? "" : latestText + "\n\n"
@@ -7196,8 +8221,16 @@ struct ContentView: View {
                         sessionId: sessionId,
                         messageId: stepMessageId,
                         myGenerationId: myGenerationId,
-                        turnId: cloudTurnId
+                        turnId: cloudTurnId,
+                        guardState: self.turns.guardState(for: sessionId, generationId: myGenerationId)
                     )
+                    // The step's counters go straight back to the record, so the
+                    // next step starts where this one stopped instead of from
+                    // nothing. Keyed by GENERATION: an interrupted send is
+                    // replaced before its cancelled step unwinds, and charging
+                    // the replacement for this turn's failures is exactly what
+                    // the store's ownership check refuses.
+                    self.turns.setGuardState(outcome.guardState, for: sessionId, generationId: myGenerationId)
                     if outcome.cancelled {
                         if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
                            let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == stepMessageId }),
@@ -7283,9 +8316,10 @@ struct ContentView: View {
                     step += 1
                     self.showStatus(
                         failureLoop
-                            ? "🛡️ Tool loop guard hit; forcing final answer..."
-                            : "🛡️ Step budget exhausted; forcing final answer...",
-                        kind: .warning
+                            ? "🛡️ Tool loop guard hit — forcing final answer..."
+                            : "🛡️ Step budget exhausted — forcing final answer...",
+                        kind: .warning,
+                        sessionId: sessionId
                     )
                     continue
                 }
@@ -7365,14 +8399,22 @@ struct ContentView: View {
                     )
                 }
 
+                // The step's tool execution is the last suspension before this
+                // point, and a send admitted during it mints a replacement
+                // record that `endTurn` would then delete — Stop would no longer
+                // reach the live turn and the send gate would open under it.
+                // Nothing between the loop-top check and here replaces the
+                // record today, so the window is closed by gate luck rather than
+                // by a guard; the weights path's finalizer states the same rule.
+                guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId) else { return }
+                // Before `endTurn`, like the on-device finalizer: a figure
+                // written for a conversation the store no longer names is a
+                // report about nothing.
+                self.turns.setTelemetry(
+                    TurnTelemetry(tokensPerSecond: finalTokPerSec, totalTokens: generatedTokens),
+                    for: sessionId
+                )
                 self.endTurn(sessionId)
-                self.generatedStreamText = latestText
-                self.thinkingText = latestThinking
-                self.responseText = latestText
-                self.isThinking = false
-                self.generationTotalTokens = generatedTokens
-                self.generationElapsedMs = finalElapsed * 1000.0
-                self.generationSpeedTokPerSec = finalTokPerSec
                 let turnCost = runTotals.report
                 // `4.20 s` rather than "in 4200.00 ms": the old phrasing put the
                 // duration straight after the token counts, so "… in 4200.00 ms"
@@ -7383,7 +8425,12 @@ struct ContentView: View {
                 self.showStatus(
                     "☁️ \(provider.displayName) — \(turnCost.statusSuffix) · \(durationText) · \(String(format: "%.1f", finalTokPerSec)) tok/s"
                         + (truncatedAtLimit ? " · truncated at \(activeBudget.effective.formatted()) tokens." : "")
-                        + (truncationNotice != nil && !truncatedAtLimit ? " — stream ended early." : "")
+                        + (truncationNotice != nil && !truncatedAtLimit ? " — stream ended early." : ""),
+                    sessionId: sessionId,
+                    // The plain end line restates the row's own footer, so it
+                    // must not float over another chat. A TRUNCATED end is a
+                    // fault the row does not state, so it keeps its pill.
+                    narration: !truncatedAtLimit && truncationNotice == nil
                 )
                 self.dequeueAndRunNextPromptIfNeeded(sessionId: sessionId)
                 return
@@ -7417,9 +8464,15 @@ struct ContentView: View {
         sessionId: UUID,
         messageId: UUID,
         myGenerationId: UInt64,
-        turnId: UUID
-    ) async -> (cancelled: Bool, ranComplete: Bool, failureLoop: Bool) {
+        turnId: UUID,
+        guardState: AgentRunGuardState
+    ) async -> (cancelled: Bool, ranComplete: Bool, failureLoop: Bool, guardState: AgentRunGuardState) {
         let agent = AgentHarness.shared
+        // This turn's OWN counters, carried by value for the whole step. Every
+        // write below goes to this copy, and the copy goes back to the record
+        // when the step ends — the harness has no per-process counters left to
+        // race another live agent turn against.
+        var guardState = guardState
         var parsed: [ParsedToolCall?] = []
         var records: [ToolCallRecord] = []
 
@@ -7450,8 +8503,8 @@ struct ContentView: View {
                     ),
                     error: error
                 ))
-                agent.recordToolCallValidity(false)
-                agent.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                guardState.recordToolCallValidity(false)
+                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
             }
         }
 
@@ -7481,7 +8534,7 @@ struct ContentView: View {
             defer { AgentActivity.shared.end(.toolCall) }
 
             if Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId) {
-                return (true, ranComplete, false)
+                return (true, ranComplete, false, guardState)
             }
             let record = records[index]
             guard let parsedCall = parsed[index] else { continue }
@@ -7491,8 +8544,8 @@ struct ContentView: View {
             // A call whose required arguments are all empty is a broken
             // scaffold: reject it without executing and without a HITL prompt.
             if AgentHarness.hasEmptyRequiredArguments(toolName: call.name, arguments: parsedCall.arguments) {
-                agent.recordToolCallValidity(false)
-                agent.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                guardState.recordToolCallValidity(false)
+                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
                 let emptyArgJSON = AgentHarness.toolErrorJSON(
                     tool: call.name,
                     error: "Empty arguments — this call carried no usable parameters and was not executed. Either provide real arguments, or stop calling tools and answer the user directly from what you already know."
@@ -7504,7 +8557,7 @@ struct ContentView: View {
                 }
                 continue
             }
-            agent.recordToolCallValidity(true)
+            guardState.recordToolCallValidity(true)
 
             let isTurbo = TurboModeSettings.isEnabled
             // The destination the approval card displays is pinned here and
@@ -7548,17 +8601,35 @@ struct ContentView: View {
                     rec.status = .awaitingApproval
                     if let subQEndpoint { rec.pinnedEndpoint = subQEndpoint.absoluteString }
                 }
-                showStatus("🛡️ Action requires confirmation: \(call.name)")
+                // Scoped to this conversation: an approval card lives in ITS
+                // transcript, so the pill must not float over a chat that cannot
+                // answer it. The sidebar row carries the durable cue — see the
+                // `.awaitingApproval` phase below.
+                showStatus(
+                    "🛡️ Action requires confirmation: \(call.name)",
+                    sessionId: sessionId
+                )
                 // Registered before the card can be clicked, so a Stop in this
                 // conversation declines it and a Stop in another one does not.
                 ActionApprovalManager.shared.register(id: record.id, scope: .session(sessionId))
-                let approved = await ActionApprovalManager.shared.waitForApproval(
-                    id: record.id,
-                    scope: .session(sessionId)
-                )
+                // The wait is a human's, not the model's: the row stops pulsing
+                // and shows a hand, so a background agent parked on a card in
+                // another chat is visible instead of looking productive. The
+                // phase found on the way in is restored on the way out — a
+                // first-step approval has not produced a token, and "generating"
+                // would claim one — and the restore is `defer`-based inside the
+                // wrapper, so a throw or a cancellation between the two cannot
+                // leave the conversation stuck on `.awaitingApproval` for the
+                // rest of the window's life.
+                let approved = await withApprovalPhase(sessionId: sessionId) {
+                    await ActionApprovalManager.shared.waitForApproval(
+                        id: record.id,
+                        scope: .session(sessionId)
+                    )
+                }
                 if !approved {
                     let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
-                    agent.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                    guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
                     updateRecord(record.id) { rec in
                         rec.status = .rejected
                         rec.error = "Action rejected by user."
@@ -7577,34 +8648,47 @@ struct ContentView: View {
                     rec.status = .error
                     rec.error = "Cancelled by user."
                 }
-                return (true, ranComplete, false)
+                return (true, ranComplete, false, guardState)
             }
 
-            let execResult = await self.withToolActivity(sessionId: sessionId) {
-                await agent.executeTool(
-                    call: parsedCall,
-                    workingDirectory: baseWorkingDirectory,
-                    maxOutputLength: maxToolOutputLength,
-                    mode: mode,
-                    turnId: turnId,
-                    sessionId: sessionId,
-                    approvedSubQEndpoint: subQEndpoint,
-                    approvedApplyDestination: applyDestination,
-                    // A bypassed card is not a reviewed command: this call's
-                    // children get the allowlist, not the operator's credentials.
-                    unreviewed: turboBypasses
-                )
+            let execResult = await self.withTurnGrammarGuard(sessionId: sessionId) {
+                await self.withToolActivity(sessionId: sessionId) {
+                    await agent.executeTool(
+                        call: parsedCall,
+                        workingDirectory: baseWorkingDirectory,
+                        maxOutputLength: maxToolOutputLength,
+                        mode: mode,
+                        turnId: turnId,
+                        sessionId: sessionId,
+                        approvedSubQEndpoint: subQEndpoint,
+                        approvedApplyDestination: applyDestination,
+                        // A bypassed card is not a reviewed command: this call's
+                        // children get the allowlist, not the operator's credentials.
+                        unreviewed: turboBypasses,
+                        // The turn's counters go in and come back: the tool itself
+                        // moves them for a repeated search or a failed fetch.
+                        guardState: guardState,
+                        // The TURN's own surface: a `tools_load` here must not
+                        // move a neighbour's advertised tools, and the search
+                        // guard's unload must remove it for this turn only.
+                        toolSet: turns.toolSet(for: sessionId)
+                    )
+                }
             }
-            agent.recordToolCallOutcome(
+            guardState = execResult.guardState
+            guardState.recordToolCallOutcome(
                 toolName: call.name,
                 outcome: execResult.record.status.toolCallOutcome
             )
-            // A withheld call is not fingerprinted: `recordToolCallFingerprint`
-            // CLEARS every count for the mutating tools, so counting a refusal of
+            // A call that never ran is counted WITHOUT clearing: see
+            // `ToolExecutionStatus.didNotRun`. `recordToolCallFingerprint` CLEARS
+            // every count for the mutating tools, so fingerprinting a refused
             // `file_write` would reset the repeat guard on each attempt and leave
             // only the step budget bounding the loop.
-            if execResult.record.status != .withheld {
-                agent.recordToolCallFingerprint(toolName: call.name, arguments: parsedCall.arguments)
+            if execResult.record.status.didNotRun {
+                guardState.recordWithheldToolCall(toolName: call.name, arguments: parsedCall.arguments)
+            } else {
+                guardState.recordToolCallFingerprint(toolName: call.name, arguments: parsedCall.arguments)
             }
             // `isCompleted` covers every tool that ends the run (the harness's
             // loop guards set it too), matching the weights path. The rule lives
@@ -7626,11 +8710,17 @@ struct ContentView: View {
             }
         }
 
-        let failureLoop = agent.consecutiveFailedToolCalls >= agent.failedToolCallLimit
-            || agent.totalFailedToolCalls >= agent.failedToolCallTotalLimit
-            || agent.maxRepeatedToolCallCount >= agent.repeatedToolCallLimit
+        // The COUNTS are this turn's; the LIMITS are the harness's settings.
+        let failureLoop = guardState.consecutiveFailedToolCalls >= agent.failedToolCallLimit
+            || guardState.totalFailedToolCalls >= agent.failedToolCallTotalLimit
+            || guardState.maxRepeatedToolCallCount >= agent.repeatedToolCallLimit
 
-        return (Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId), ranComplete, failureLoop)
+        return (
+            Task.isCancelled || !ownsTurn(sessionId: sessionId, generationId: myGenerationId),
+            ranComplete,
+            failureLoop,
+            guardState
+        )
     }
 
     /// Builds the raw-token prompt for an agent continuation turn: the previous
@@ -7851,10 +8941,73 @@ struct ContentView: View {
         // earlier turn in another chat keeps its own, which is what keeps a
         // concurrent `spawn_subagent` parented to the right transcript once
         // slice 4 lets two turns run.
+        // One flag drives both the engine's mid-stream tool-freeze/parse ranges
+        // and the UI's agent-orchestration phase (historical semantics: the
+        // session's toggle, defaulting to the global setting).
+        //
+        // Resolved HERE rather than beside the prompt, because the queued-send
+        // branches below record a turn and the record has to say whether that
+        // turn claims the process-global agent surface: a parked send that
+        // claimed nothing would let a second agent turn start during the wait,
+        // and the first step of this one would then reset that turn's guard
+        // counters. A forced-synthesis step is NOT an agent turn — it is the
+        // final-answer pass with tools withheld — so it claims nothing either.
+        let agentToolsEnabled = sessions.first(where: { $0.id == turnSessionId })?.isAgentToolsEnabled ?? defaultAgentToolsEnabled
+        let runAgentTools = agentToolsEnabled && !forceSynthesis
+        // The turn's agent surface, resolved ONCE here and carried by value for
+        // the rest of the turn.
+        //
+        // Declared this early because the QUEUED-SEND branches below need it:
+        // a park claims the shared surface from the moment it waits, and the
+        // claim is on the MODE (see `TurnStore.agentModeConflicts`), so the mode
+        // has to be known before the wait rather than only at the launch.
+        //
+        // Step 0 resolves it from the conversation; a continuation reuses the
+        // value the turn started with, because the conversation can be deleted
+        // (retention, a manual delete) while the turn is still running, and
+        // re-deriving from a missing session would silently resume the coder.
+        let turnMode: AgentMode = isContinuation
+            ? (turns.mode(turnSessionId) ?? (sessions.first(where: { $0.id == turnSessionId })?.agentMode ?? .code))
+            : (sessions.first(where: { $0.id == turnSessionId })?.agentMode ?? .code)
         let agentTurnId = turns.continueIdentity(
             sessionId: turnSessionId,
             isContinuation: isContinuation
         )
+        // What this turn samples with, resolved ONCE and carried by value for
+        // the rest of the run.
+        //
+        // Declared here, beside `turnMode` and for the same reason: the QUEUED
+        // branches below park the send, and the profile it resolved before the
+        // wait is the one it must run with afterwards. Resolving at the launch
+        // instead would read the window's `@State` a second time, after a
+        // selection may have moved it.
+        //
+        // The RECORD wins whenever one stands, and that covers three cases with
+        // one rule rather than three:
+        //
+        //  * a CONTINUATION — every step re-enters this function, so reading
+        //    `temperature`/`systemPrompt` here meant step 1 re-encoded with
+        //    whatever profile a chat selected between the two steps had
+        //    written. This is the defect;
+        //  * a send RELAUNCHING after its own park (a preemption retry or the
+        //    engine slot) — it is not a continuation (`agentStep` is still 0),
+        //    so gating on `isContinuation` would re-read the window after the
+        //    wait, which is the same defect one step earlier;
+        //  * a FRESH send, which has no record — the send gate refuses a send
+        //    whose conversation already holds one, so a record standing here is
+        //    always this send's own. The window's values are the right answer
+        //    for it, because resolving them is what a fresh send does.
+        let turnSampling = turns.sampling(for: turnSessionId)
+            ?? TurnSamplingSnapshot(
+                temperature: temperature,
+                topP: topP,
+                minP: minP,
+                topK: topK,
+                repetitionPenalty: repetitionPenalty,
+                presencePenalty: presencePenalty,
+                maxNewTokens: maxNewTokens,
+                systemPrompt: systemPrompt
+            )
         if !preemptionRetry, isFreshOperatorSend, CompletionEngine.shared.hasActiveBackgroundTurn {
             showStatus("⏸ Stopping a background subagent so this turn can run…")
             // The send is ACCEPTED (this branch returns true) but nothing is
@@ -7865,7 +9018,19 @@ struct ContentView: View {
             // parked record the slot wait further down makes; Stop then cancels
             // exactly this task (`cancelDeferredRelaunches`), and a relaunch
             // that is refused drops the record itself.
-            let parkToken = turns.park(sessionId: turnSessionId)
+            let parkToken = turns.park(
+                sessionId: turnSessionId,
+                kind: .localWeights,
+                runsAgentLoop: runAgentTools,
+                // A park stands for a send that will claim the surface the
+                // moment it launches, so it claims the mode from the start: a
+                // second agent send must be gated on it for the whole wait, not
+                // just once it launches.
+                agentMode: turnMode,
+                // The profile resolved above, so the relaunch does not read the
+                // window's `@State` again after a selection may have moved it.
+                sampling: turnSampling
+            )
             // Tracked so Stop can cancel it: the operator pressed Stop while
             // the send sat queued behind the preemption, and without this the
             // task relaunched the stopped turn as soon as the engine drained.
@@ -7896,16 +9061,14 @@ struct ContentView: View {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     // Drops the parked record, unless this send was relaunched
-                    // out of it and a real turn now stands there.
+                    // out of it and a real turn now stands there. WHEN it owns
+                    // the park it also clears the queued activity mark, and that
+                    // ownership is the guard the mark needs: a preemption retry
+                    // re-parks under a NEW token while this abandoned outer task
+                    // is still unwinding, and a phase test alone would find the
+                    // INNER wait's `.queued` and blank its clock. So the mark is
+                    // cleared only through `endPark`, never beside it.
                     self.endPark(sessionId: turnSessionId, token: parkToken)
-                    // An abandoned relaunch (a Stop, a lost claim, a deleted
-                    // conversation) leaves nothing running, so its queued mark
-                    // must not outlive it. A launch that DID start republished
-                    // this session as `.preparing`, so only the still-queued
-                    // entry is cleared here.
-                    if !launched {
-                        self.endSessionActivityIfQueued(turnSessionId)
-                    }
                     // Every early exit below (a Stop, a lost claim, a deleted
                     // conversation) leaves the placeholder this send appended
                     // exactly as it was: an empty bubble spinning forever,
@@ -7929,7 +9092,10 @@ struct ContentView: View {
                 // still does not free the engine, so the send gives up with a
                 // message instead.
                 guard let backgroundTurn = CompletionEngine.shared.activeBackgroundTurnToken else {
-                    self.showStatus("⏳ The engine is still busy with a turn this send cannot stop, so it was not sent. Try again once it finishes.")
+                    self.showStatus(
+                        "⏳ The engine is still busy with a turn this send cannot stop, so it was not sent. Try again once it finishes.",
+                        sessionId: turnSessionId
+                    )
                     return
                 }
                 await AgentScheduler.shared.preemptLocalRuns()
@@ -7950,7 +9116,10 @@ struct ContentView: View {
                 // wait that never returns leaves every composer locked behind a
                 // notice about a subagent that is already gone.
                 guard await CompletionEngine.shared.awaitIdle(boundedBy: 60) else {
-                    self.showStatus("⏳ The engine did not come free in time, so this message was not sent. Try again once the current turn finishes.")
+                    self.showStatus(
+                        "⏳ The engine did not come free in time, so this message was not sent. Try again once the current turn finishes.",
+                        sessionId: turnSessionId
+                    )
                     return
                 }
                 guard !Task.isCancelled else { return }
@@ -8002,23 +9171,59 @@ struct ContentView: View {
         // value the turn started with, because the conversation can be deleted
         // (retention, a manual delete) while the turn is still running, and
         // re-deriving from a missing session would silently resume the coder.
-        let resolvedMode: AgentMode = generationSession?.agentMode ?? .code
-        let carriedMode = turns.mode(turnSessionId)
-        let turnMode: AgentMode = isContinuation ? (carriedMode ?? resolvedMode) : resolvedMode
         turns.setMode(turnMode, for: turnSessionId)
         // The identity minted above (before the queued-send branches, so that a
         // Stop on a queued send cannot read the previous turn's) becomes the
         // harness's current turn now that this send has actually reached the
-        // launch path.
-        AgentHarness.shared.currentTurnId = agentTurnId
-        // Asserted BEFORE the slot claim below, deliberately. `setActiveMode`
-        // skips its grammar re-sync while `CompletionEngine.isActive`, and the
-        // claim is exactly that flag, so re-asserting after the claim meant the
-        // heal this call exists for never ran. With the slot free it now does;
-        // with a server turn holding it, the sync is still refused (that turn's
-        // own mask is live) and the claim below fails, so nothing runs on the
-        // stale registry.
-        AgentHarness.shared.setActiveMode(turnMode)
+        // launch path -- but only for the turn that owns the shared surface.
+        // `currentTurnId` is the tool dispatcher's last-resort fallback, and a
+        // plain local send can be admitted beside a CLOUD agent turn: writing it
+        // here would parent that turn's `spawn_subagent` to this conversation.
+        //
+        // This path also no longer writes `currentSessionId` at all (it used to,
+        // beside this line): the two are one fallback with one writer now, and
+        // every in-app `executeTool` call passes `sessionId`/`turnId`
+        // explicitly, so a plain turn loses nothing by not stamping.
+        if runAgentTools {
+            AgentHarness.shared.currentTurnId = agentTurnId
+            // Asserted BEFORE the slot claim below, deliberately. `setActiveMode`
+            // skips its grammar re-sync while `CompletionEngine.isActive`, and the
+            // claim is exactly that flag, so re-asserting after the claim meant the
+            // heal this call exists for never ran. With the slot free it now does;
+            // with a server turn holding it, the sync is still refused (that turn's
+            // own mask is live) and the claim below fails, so nothing runs on the
+            // stale registry.
+            //
+            // Guarded with the stamp because it is the same shared surface: a
+            // plain turn moving the mode would arm or disarm plan mode's tools
+            // under the agent turn that owns them.
+            //
+            // Published with the neighbour signal for the same reason as the
+            // send gate's assertion: a continuation re-asserts the mode on every
+            // step, and a cloud turn running in another chat never makes the
+            // engine active, so without this the re-assertion rebuilt the
+            // registry under it once per step.
+            // Bound to this turn's set too: `setActiveMode` arms plan mode's
+            // read core into the surface it sees AND rebuilds the registry from
+            // it, so unbound a continuation's plan arming landed on the process
+            // default while the turn advertised its own copy. A fresh turn has
+            // no record yet, so this is nil and the process default is right.
+            //
+            // Keyed by `turnSessionId`, not the optional parameter: the two
+            // differ whenever a caller omitted `sessionId:` and let the
+            // selection name the turn, and reading the parameter there bound
+            // nil — so the arming landed on the process default and the
+            // neighbour question counted this turn as its own neighbour. The
+            // header above is the rule; this is the one place it was not
+            // followed.
+            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: turnSessionId)) {
+                AgentHarness.$anotherTurnIsGenerating.withValue(
+                    anotherTurnIsGenerating(besides: turnSessionId)
+                ) {
+                    AgentHarness.shared.setActiveMode(turnMode)
+                }
+            }
+        }
 
         // The single-flight slot is taken HERE, before the preparation below, not
         // left to the launch at the end. A server turn can claim the slot while
@@ -8043,9 +9248,22 @@ struct ContentView: View {
         // live stays deferred. Only rebuild while the claim is actually OURS:
         // with no claim another generation (or a server turn's scoped mask) is
         // live, and replacing the shared registry mid-generation is exactly
-        // what `syncGrammar`'s refusal exists to prevent.
-        if turnSlotClaim?.isHeld == true {
-            AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+        // what `syncGrammar`'s refusal exists to prevent. And only for the
+        // turn that owns the shared surface, like every other write to it: a
+        // plain local send can run beside a cloud agent turn, and its deferred
+        // rebuild is the AGENT turn's to apply, not this one's.
+        if runAgentTools, turnSlotClaim?.isHeld == true {
+            // Bound to THIS turn's set: a continuation's `tools_load` lives in
+            // the run's set, and the registry has to be derived from the surface
+            // the prompt below will advertise. Unbound, this rebuilt from the
+            // process default, so the tool the previous step loaded was in the
+            // prompt and absent from the grammar mask.
+            //
+            // `turnSessionId` for the same reason as the mode assertion above:
+            // the optional parameter is not the turn's identity.
+            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: turnSessionId)) {
+                AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+            }
         }
 
         // A send that lost the claim must not fail the way a launch error does.
@@ -8060,7 +9278,10 @@ struct ContentView: View {
         // bounded; past the patience the operator's conversation outranks a
         // background run, so it is cancelled and the send retries.
         if turnSlotClaim == nil, slotCarry == nil, !preemptionRetry {
-            showStatus("⏳ Waiting for the engine so this turn can \(isFreshOperatorSend ? "run" : "continue")…")
+            showStatus(
+                "⏳ Waiting for the engine so this turn can \(isFreshOperatorSend ? "run" : "continue")…",
+                sessionId: turnSessionId
+            )
             // The send was ACCEPTED (this branch returns true), but nothing is
             // generating yet, so the Stop button stayed invisible for the whole
             // wait: the operator could not abort their own queued send for up
@@ -8071,7 +9292,23 @@ struct ContentView: View {
             // above scopes its subagent cancellation to a turn that has spawned
             // nothing yet. A refused relaunch below drops the parked record
             // itself, and Stop clears it on the way in.
-            let parkToken = turns.park(sessionId: turnSessionId)
+            // Both queued branches park a send that will use the ENGINE: they
+            // wait for the single-flight slot, so the record must claim it or a
+            // model swap would not cancel the wait (which is the behaviour the
+            // old whole-window flag gave every queued send).
+            let parkToken = turns.park(
+                sessionId: turnSessionId,
+                kind: .localWeights,
+                runsAgentLoop: runAgentTools,
+                // A park stands for a send that will claim the surface the
+                // moment it launches, so it claims the mode from the start: a
+                // second agent send must be gated on it for the whole wait, not
+                // just once it launches.
+                agentMode: turnMode,
+                // The profile resolved above, so the relaunch does not read the
+                // window's `@State` again after a selection may have moved it.
+                sampling: turnSampling
+            )
             // Tracked so Stop can cancel it — see the preemption branch above.
             let relaunchKey = UUID()
             deferredRelaunchSessions[relaunchKey] = turnSessionId
@@ -8091,16 +9328,14 @@ struct ContentView: View {
                     self.deferredRelaunchTasks[relaunchKey] = nil
                     self.deferredRelaunchSessions[relaunchKey] = nil
                     // Drops the parked record, unless this send was relaunched
-                    // out of it and a real turn now stands there.
+                    // out of it and a real turn now stands there. WHEN it owns
+                    // the park it also clears the queued activity mark, and that
+                    // ownership is the guard the mark needs: a preemption retry
+                    // re-parks under a NEW token while this abandoned outer task
+                    // is still unwinding, and a phase test alone would find the
+                    // INNER wait's `.queued` and blank its clock. So the mark is
+                    // cleared only through `endPark`, never beside it.
                     self.endPark(sessionId: turnSessionId, token: parkToken)
-                    // An abandoned relaunch (a Stop, a lost claim, a deleted
-                    // conversation) leaves nothing running, so its queued mark
-                    // must not outlive it. A launch that DID start republished
-                    // this session as `.preparing`, so only the still-queued
-                    // entry is cleared here.
-                    if !launched {
-                        self.endSessionActivityIfQueued(turnSessionId)
-                    }
                     // See the preemption branch: an early exit here strands an
                     // empty spinning bubble, because no turn ever runs to clear
                     // its `isThinking`.
@@ -8158,7 +9393,10 @@ struct ContentView: View {
                     // ends with the reason instead, and the reports it was
                     // carrying stay undelivered so a later send relays them.
                     guard isFreshOperatorSend else {
-                        self.showStatus("⏳ This agent step waited \(Int(Self.queuedSlotWaitSeconds))s for the engine and gave up. The run's work so far is kept; send a message to continue.")
+                        self.showStatus(
+                            "⏳ This agent step waited \(Int(Self.queuedSlotWaitSeconds))s for the engine and gave up. The run's work so far is kept; send a message to continue.",
+                            sessionId: turnSessionId
+                        )
                         return
                     }
                     // Same notice the immediate preemption shows: the runs about
@@ -8174,7 +9412,10 @@ struct ContentView: View {
                     // after the await, so a successor cannot be stopped in the
                     // place of the turn this branch looked at.
                     guard let backgroundTurn = CompletionEngine.shared.activeBackgroundTurnToken else {
-                        self.showStatus("⏳ The engine is still busy with a turn this send cannot stop, so it was not sent. Try again once it finishes.")
+                        self.showStatus(
+                            "⏳ The engine is still busy with a turn this send cannot stop, so it was not sent. Try again once it finishes.",
+                            sessionId: turnSessionId
+                        )
                         return
                     }
                     self.showStatus("⏸ Stopping a background subagent so this turn can run…")
@@ -8184,7 +9425,10 @@ struct ContentView: View {
                         _ = CompletionEngine.shared.cancelBackgroundTurn(token: current)
                     }
                     guard await CompletionEngine.shared.awaitIdle(boundedBy: 60) else {
-                        self.showStatus("⏳ The engine did not come free in time, so this message was not sent. Try again once the current turn finishes.")
+                        self.showStatus(
+                            "⏳ The engine did not come free in time, so this message was not sent. Try again once the current turn finishes.",
+                            sessionId: turnSessionId
+                        )
                         return
                     }
                     guard !Task.isCancelled else { return }
@@ -8227,7 +9471,10 @@ struct ContentView: View {
 
         let generationModelName = modelDisplayName(for: generationSession)
         let cleanSystem = ModelConfig.buildEffectiveSystemPrompt(
-            userPrompt: systemPrompt,
+            // The TURN's prompt, not the window's: a cloud chat selected between
+            // two steps used to rewrite this and re-encode the continuation
+            // against a system block the run never started with.
+            userPrompt: turnSampling.systemPrompt,
             config: modelConfig,
             summary: summary,
             modelName: generationModelName,
@@ -8283,24 +9530,22 @@ struct ContentView: View {
             return false
         }
 
-        // One flag drives both the engine's mid-stream tool-freeze/parse ranges
-        // and the UI's agent-orchestration phase (historical semantics: the
-        // session's toggle, defaulting to the global setting).
-        let agentToolsEnabled = sessions.first(where: { $0.id == turnSessionId })?.isAgentToolsEnabled ?? defaultAgentToolsEnabled
-        let runAgentTools = agentToolsEnabled && !forceSynthesis
 
         let request = CompletionTurnRequest(
             promptTokenIds: promptTokenIds,
             formattedPrompt: formattedPrompt,
             sessionId: turnSessionId,
+            // The TURN's settings, for the same reason as the prompt above:
+            // these are the values the run was admitted with, and the window's
+            // are shared with every other conversation's profile.
             sampling: TurnSampling(
-                temperature: temperature,
-                topP: topP,
-                minP: minP,
-                topK: topK,
-                repetitionPenalty: repetitionPenalty,
-                presencePenalty: presencePenalty,
-                maxTokens: maxNewTokens
+                temperature: turnSampling.temperature,
+                topP: turnSampling.topP,
+                minP: turnSampling.minP,
+                topK: turnSampling.topK,
+                repetitionPenalty: turnSampling.repetitionPenalty,
+                presencePenalty: turnSampling.presencePenalty,
+                maxTokens: turnSampling.maxNewTokens
             ),
             memory: TurnMemorySettings(
                 executionMode: memoryExecutionMode,
@@ -8381,22 +9626,29 @@ struct ContentView: View {
         // fresh launch replaces whatever was standing, which can only be this
         // send's own parked record. Keyed by the `sessionId` resolved at the
         // top of this call — the same value every ownership check below uses.
-        let myGenerationId = turns.begin(sessionId: turnSessionId, isContinuation: isContinuation)
+        // The engine's turn: `.localWeights`, and the agent answer is the one
+        // this launch resolved for `runAgentTools` — a forced-synthesis step is
+        // not an agent turn even when the conversation asked for tools, because
+        // it is the final-answer pass with them withheld.
+        let myGenerationId = turns.begin(
+            sessionId: turnSessionId,
+            isContinuation: isContinuation,
+            kind: .localWeights,
+            runsAgentLoop: runAgentTools,
+            // A forced-synthesis step runs no agent loop, so its mode claim is
+            // inert; `runAgentTools` is what the gate reads, not this.
+            agentMode: turnMode,
+            // Recorded so this turn's NEXT step re-encodes with the settings it
+            // started with rather than whatever the window holds by then.
+            sampling: turnSampling
+        )
         turns.setEngineTurnId(launch.handle.generationId, for: turnSessionId)
         // The row goes live here, not at the first token: rendering and
         // tokenizing a long history is seconds a user waits through, and a
         // pane that stayed dark for it would read as a send that did not
         // register.
         publishSessionActivity(.preparing, sessionId: turnSessionId)
-        AgentHarness.shared.currentSessionId = turnSessionId
-        generatedStreamText = ""
-        thinkingText = ""
-        responseText = ""
-        isThinking = thinkingEnabled
-        isThinkingExpanded = true
-        generationTotalTokens = 0
-        generationSpeedTokPerSec = 0.0
-        generationElapsedMs = 0.0
+        turns.setTelemetry(TurnTelemetry(), for: turnSessionId)
         showStatus(thinkingEnabled ? "🧠 Reasoning..." : "⚡ Initializing Autoregressive Generation...")
 
         var priorThinking: String? = nil
@@ -8429,7 +9681,14 @@ struct ContentView: View {
                     }
                 case let .prefillProgress(status, speed, rssGB):
                     await MainActor.run {
-                        if let speedValue = speed { self.generationSpeedTokPerSec = speedValue }
+                        if let speedValue = speed {
+                            // A prefill reports a rate before any token exists:
+                            // publish the speed, leave the count where the turn
+                            // left it rather than claiming zero tokens streamed.
+                            var counters = self.turns.telemetry(for: turnSessionId)
+                            counters.tokensPerSecond = speedValue
+                            self.turns.setTelemetry(counters, for: turnSessionId)
+                        }
                         // Ingesting a prompt reports at ~10 Hz, and the status it
                         // carries is already on the transcript row and in the
                         // header pill. Repeating it here re-minted the notice's
@@ -8456,16 +9715,20 @@ struct ContentView: View {
                         // still marks the one it resolved at step 0, never
                         // whatever is selected while it streams.
                         self.activityRegistry.setPhase(.streaming, for: turnSessionId)
-                        self.generatedStreamText = frame.rawText
-                        self.thinkingText = frame.thinkingText
-                        self.responseText = frame.responseText
-                        self.isThinking = frame.isActivelyThinking
-                        self.generationTotalTokens = frame.tokensGenerated
-                        self.generationElapsedMs = frame.elapsedMs
-                        self.generationSpeedTokPerSec = frame.tokensPerSecond
-                        self.jetSpecMeanTau = frame.jetSpecMeanTau
-                        self.jetSpecTotalDraftAccepted = frame.jetSpecDraftAccepted
-                        self.jetSpecTotalDraftProposed = frame.jetSpecDraftProposed
+                        // Per-frame, already inside the 60 fps throttle above,
+                        // and `setTelemetry` compares before publishing: a frame
+                        // that moves no figure writes nothing. The JetSpec
+                        // figures ride the same value because they feed the same
+                        // header pill and belong to the same conversation.
+                        self.turns.setTelemetry(
+                            TurnTelemetry(
+                                tokensPerSecond: frame.tokensPerSecond,
+                                totalTokens: frame.tokensGenerated,
+                                jetSpecMeanTau: frame.jetSpecMeanTau,
+                                jetSpecDraftAccepted: frame.jetSpecDraftAccepted
+                            ),
+                            for: turnSessionId
+                        )
                         let jetSpecBadge = frame.jetSpecActive ? " | 🚀 JetSpec τ=\(String(format: "%.1f", frame.jetSpecMeanTau))" : ""
                         self.currentRssGB = frame.residentMemoryGB
                         self.residentExpertCount = frame.residentExpertCount
@@ -8554,7 +9817,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus(failure.message)
+                            self.showStatus(failure.message, sessionId: turnSessionId)
                             if let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -8570,7 +9833,7 @@ struct ContentView: View {
                             // send gate under a live turn.
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus(failure.message)
+                            self.showStatus(failure.message, sessionId: turnSessionId)
                             if let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -8585,7 +9848,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus(failure.message)
+                            self.showStatus(failure.message, sessionId: turnSessionId)
                             if let mId = messageId,
                                let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }) {
@@ -8696,10 +9959,18 @@ struct ContentView: View {
             let gestureOnlyTurn = runAgentTools && actionableCalls.isEmpty && !gestureSplit.skipNotices.isEmpty
             let responseHasAnswer = !AgentHarness.shared.responseTextWithoutToolCalls(finalResp)
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            // The empty-argument streak is the step's, read from the turn's own
+            // counters rather than from a shared set that another live agent
+            // turn could have moved. The post-turn decision below re-reads the
+            // record instead of reusing this value, because the tool phase
+            // between the two writes its own counters back.
+            let stepGuardState = await MainActor.run {
+                self.turns.guardState(for: turnSessionId, generationId: myGenerationId)
+            }
             let shouldForceSynthesis = runAgentTools && !willContinueAgent && !Task.isCancelled
                 && (
                     (gestureOnlyTurn && !responseHasAnswer)
-                    || (AgentHarness.shared.consecutiveEmptyToolCalls >= 2
+                    || (stepGuardState.consecutiveEmptyToolCalls >= 2
                         && finalResp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 )
                 && (priorContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -8731,19 +10002,21 @@ struct ContentView: View {
                 // handle and the prefix cache now, so this task must not touch any
                 // of them (nor schedule another turn).
                 guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                // The final counters go in BEFORE the record leaves, so every
+                // writer in this file reaches a live record. A turn that is
+                // CONTINUING keeps its record — the next step re-asserts it and
+                // hands its own task handle forward — so its counters are just
+                // the step's last frame.
+                self.turns.setTelemetry(
+                    TurnTelemetry(tokensPerSecond: finalTokPerSec, totalTokens: tokensGenerated),
+                    for: turnSessionId
+                )
                 // A turn that is CONTINUING keeps its record: the next step
                 // re-asserts it and hands its own task handle forward. Endings
                 // are for turns that are over.
                 if !willContinueAgent, !willRecoverEmptyReply {
                     self.endTurn(turnSessionId)
                 }
-                self.generatedStreamText = finalDecoded
-                self.thinkingText = finalThink
-                self.responseText = finalResp
-                self.isThinking = false
-                self.generationTotalTokens = tokensGenerated
-                self.generationElapsedMs = finalElapsedMs
-                self.generationSpeedTokPerSec = finalTokPerSec
                 let finalJetSpecBadge = effectiveJetSpec && result.jetSpecDraftProposed > 0 ? " (JetSpec τ=\(String(format: "%.1f", result.jetSpecMeanTau)), \(result.jetSpecDraftAccepted) draft tokens accepted)" : ""
                 if !willContinueAgent {
                     self.showStatus("✨ Generated \(tokensGenerated) tokens in \(String(format: "%.2f", finalElapsedMs)) ms (\(String(format: "%.1f", finalTokPerSec)) tok/s)\(finalJetSpecBadge)")
@@ -8811,9 +10084,10 @@ struct ContentView: View {
                         in: .afterSealedTurn
                     )
                     let staleSynthesisPrompt = formattedPrompt + assistantTurnText + synthesisDirective
-                    let synthesisPrompt = AgentHarness.shared.refreshingLoadedToolsSection(
+                    let synthesisPrompt = self.refreshingLoadedToolsSection(
                         inPrompt: staleSynthesisPrompt,
-                        mode: turnMode
+                        mode: turnMode,
+                        sessionId: turnSessionId
                     )
                     let synthesisToolsChanged = (synthesisPrompt != staleSynthesisPrompt)
                     let splicedTokens = self.buildSplicedContinuationTokens(
@@ -8839,7 +10113,7 @@ struct ContentView: View {
                         )
                         self.sessions[sIdx].messages.append(synthMsg)
                     }
-                    self.showStatus("🛡️ Tool loop guard hit — forcing final answer...")
+                    self.showStatus("🛡️ Tool loop guard hit — forcing final answer...", sessionId: turnSessionId)
                     self.startAutoregressiveGeneration(
                         customPrompt: synthesisPrompt,
                         promptTokens: synthesisToolsChanged ? nil : splicedTokens,
@@ -8940,6 +10214,18 @@ struct ContentView: View {
                     let baseWdURL = self.agentWorkingDirectory.isEmpty ? nil : URL(fileURLWithPath: self.agentWorkingDirectory)
                     var anyCompleted = false
                     var ranCompleteTool = false
+                    // This TURN's loop-guard counters, read once for the step and
+                    // written back before the step returns. The loops used to
+                    // mutate `AgentHarness.shared` directly, which meant two live
+                    // agent turns counted each other's failures and resets — see
+                    // `AgentRunGuardState`.
+                    //
+                    // A detached task, so the store is reached through the main
+                    // actor; a missing record yields a fresh state, which is the
+                    // right answer for a step whose turn has already ended.
+                    var guardState = await MainActor.run {
+                        self.turns.guardState(for: turnSessionId, generationId: myGenerationId)
+                    }
 
                     // A Stop can land before a call starts, or while its
                     // approval is being consumed. Both end the turn the same
@@ -8989,8 +10275,8 @@ struct ContentView: View {
                         // are all empty WITHOUT executing (and without a HITL prompt), so a
                         // broken scaffold never burns an execution step or an approval.
                         if AgentHarness.hasEmptyRequiredArguments(toolName: call.name, arguments: call.arguments) {
-                            AgentHarness.shared.recordToolCallValidity(false)
-                            AgentHarness.shared.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                            guardState.recordToolCallValidity(false)
+                            guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
                             await MainActor.run {
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
@@ -9021,7 +10307,7 @@ struct ContentView: View {
                             }
                             continue
                         }
-                        AgentHarness.shared.recordToolCallValidity(true)
+                        guardState.recordToolCallValidity(true)
 
                         // Human-In-The-Loop (HITL) Safety & Turbo Mode
                         let isTurbo = TurboModeSettings.isEnabled
@@ -9066,7 +10352,10 @@ struct ContentView: View {
                                     currentCalls[callIdx].status = .awaitingApproval
                                     if let subQEndpoint { currentCalls[callIdx].pinnedEndpoint = subQEndpoint.absoluteString }
                                     self.sessions[sIdx].messages[mIdx].toolCalls = currentCalls
-                                    self.showStatus("🛡️ Action requires confirmation: \(call.name)")
+                                    self.showStatus(
+                                        "🛡️ Action requires confirmation: \(call.name)",
+                                        sessionId: turnSessionId
+                                    )
                                 }
                             }
 
@@ -9074,10 +10363,24 @@ struct ContentView: View {
                             // that owns this turn declines it, and no other.
                             let approvalScope = ActionApprovalScope.session(turnSessionId)
                             ActionApprovalManager.shared.register(id: recordId, scope: approvalScope)
-                            let approved = await ActionApprovalManager.shared.waitForApproval(
-                                id: recordId,
-                                scope: approvalScope
-                            )
+                            // Parked on a human: the row stops pulsing and shows
+                            // a hand, so a cloud agent waiting on a card in
+                            // another chat is visible in the pane. The wrapper
+                            // restores the phase found on the way in — a
+                            // first-step approval has not produced a token, and
+                            // "generating" would claim one — and it does so with
+                            // a `defer`, which a plain statement after this
+                            // `await` could not promise. Both tool loops go
+                            // through it; the asymmetry the earlier fix left
+                            // (cloud wrapped, weights not) was an artefact of
+                            // `defer` not spanning an `await`, not a difference
+                            // in the hazard.
+                            let approved = await self.withApprovalPhase(sessionId: turnSessionId) {
+                                await ActionApprovalManager.shared.waitForApproval(
+                                    id: recordId,
+                                    scope: approvalScope
+                                )
+                            }
                             if !approved {
                                 await MainActor.run {
                                     if let mId = messageId,
@@ -9092,7 +10395,7 @@ struct ContentView: View {
                                 }
                                 let rejectJSON = AgentHarness.toolErrorJSON(tool: call.name, error: "Action rejected by user.")
                                 responseSlots[actionableCallIndices[idx]] = rejectJSON
-                                AgentHarness.shared.recordToolCallOutcome(toolName: call.name, outcome: .failed)
+                                guardState.recordToolCallOutcome(toolName: call.name, outcome: .failed)
                                 if let mId = messageId,
                                    let sIdx = self.sessions.firstIndex(where: { $0.id == turnSessionId }),
                                    let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
@@ -9113,33 +10416,51 @@ struct ContentView: View {
                             return
                         }
 
-                        let execResult = await self.withToolActivity(sessionId: turnSessionId) {
-                            await AgentHarness.shared.executeTool(
-                                call: call,
-                                workingDirectory: baseWdURL,
-                                maxOutputLength: self.maxToolOutputLength,
-                                mode: turnMode,
-                                turnId: agentTurnId,
-                                sessionId: turnSessionId,
-                                approvedSubQEndpoint: subQEndpoint,
-                                approvedApplyDestination: applyDestination,
-                                // See the local path: a Turbo bypass is not a review.
-                                unreviewed: turboBypasses
-                            )
+                        let execResult = await self.withTurnGrammarGuard(sessionId: turnSessionId) {
+                            await self.withToolActivity(sessionId: turnSessionId) {
+                                await AgentHarness.shared.executeTool(
+                                    call: call,
+                                    workingDirectory: baseWdURL,
+                                    maxOutputLength: self.maxToolOutputLength,
+                                    mode: turnMode,
+                                    turnId: agentTurnId,
+                                    sessionId: turnSessionId,
+                                    approvedSubQEndpoint: subQEndpoint,
+                                    approvedApplyDestination: applyDestination,
+                                    // See the local path: a Turbo bypass is not a review.
+                                    unreviewed: turboBypasses,
+                                    // The turn's counters go in and come back: the
+                                    // tool itself moves them for a repeated search or
+                                    // a failed fetch.
+                                    guardState: guardState,
+                                    // The turn's own surface, for the same reason as
+                                    // the local path: two cloud agent turns are live
+                                    // at once, and one's load must not move the
+                                    // other's advertised tools.
+                                    toolSet: self.turns.toolSet(for: turnSessionId)
+                                )
+                            }
                         }
+                        guardState = execResult.guardState
                         responseSlots[actionableCallIndices[idx]] = execResult.resultJSON
-                        AgentHarness.shared.recordToolCallOutcome(
+                        guardState.recordToolCallOutcome(
                             toolName: call.name,
                             outcome: execResult.record.status.toolCallOutcome
                         )
-                        // See the cloud path: a withheld call must not clear the
-                        // repeat guard on the mutating tools, and it ends nothing
-                        // either — plan mode withholds `complete` so the turn can
-                        // finish with a plan, and reading the refusal as
+                        // See the cloud path: a call that never ran is counted
+                        // without clearing the repeat guard on the mutating
+                        // tools (`ToolExecutionStatus.didNotRun`), and it ends
+                        // nothing either — plan mode withholds `complete` so the
+                        // turn can finish with a plan, and reading the refusal as
                         // completion would end the run with no plan and no
                         // handoff.
-                        if execResult.record.status != .withheld {
-                            AgentHarness.shared.recordToolCallFingerprint(
+                        if execResult.record.status.didNotRun {
+                            guardState.recordWithheldToolCall(
+                                toolName: call.name,
+                                arguments: call.arguments
+                            )
+                        } else {
+                            guardState.recordToolCallFingerprint(
                                 toolName: call.name,
                                 arguments: call.arguments
                             )
@@ -9174,7 +10495,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus("⏹ Generation stopped by user.")
+                            self.showStatus("⏹ Generation stopped by user.", sessionId: turnSessionId)
                         }
                         return
                     }
@@ -9186,15 +10507,33 @@ struct ContentView: View {
                     // A same-tool failure streak, too many failed calls overall, or one
                     // identical call re-issued past its limit means the model is stuck;
                     // stop spending steps and force a synthesis turn instead.
-                    // Read on the main actor: the harness's failure counters and
-                    // limits are main-actor state, and this turn runs on a
-                    // detached task. The `||` operands are autoclosures, which
-                    // is where the isolation diagnostic was raised.
+                    //
+                    // The COUNTS come from the step's own guardState, which is
+                    // local to this task. Only the LIMITS need the harness, and
+                    // they are settings read at the moment of the decision.
+                    //
+                    // Snapshotted into a `let` first: `guardState` is the loop's
+                    // mutable accumulator, and a concurrently-executing closure
+                    // may not read a captured `var`. The value is `Sendable` and
+                    // about to be handed back anyway, so the copy is exact.
+                    let stepEndState = guardState
                     let toolFailureLoop = await MainActor.run {
                         let harness = AgentHarness.shared
-                        return harness.consecutiveFailedToolCalls >= harness.failedToolCallLimit
-                            || harness.totalFailedToolCalls >= harness.failedToolCallTotalLimit
-                            || harness.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                        return stepEndState.consecutiveFailedToolCalls >= harness.failedToolCallLimit
+                            || stepEndState.totalFailedToolCalls >= harness.failedToolCallTotalLimit
+                            || stepEndState.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                    }
+
+                    // The step is over: hand its counters back to the record so
+                    // the next step resumes from them. Written BEFORE any of the
+                    // relaunch paths below, all of which re-enter the loop and
+                    // would otherwise start the next step from zero.
+                    await MainActor.run {
+                        self.turns.setGuardState(
+                            stepEndState,
+                            for: turnSessionId,
+                            generationId: myGenerationId
+                        )
                     }
 
                     // Resolve the cap once for this post-turn decision, so the
@@ -9294,9 +10633,10 @@ struct ContentView: View {
                         // the spliced ids carry the prompt's OLD tools block, so when the
                         // section changes the continuation must re-encode (full re-prefill)
                         // rather than splice from the stale tokens.
-                        let nextPrompt = AgentHarness.shared.refreshingLoadedToolsSection(
+                        let nextPrompt = self.refreshingLoadedToolsSection(
                             inPrompt: staleNextPrompt,
-                            mode: turnMode
+                            mode: turnMode,
+                            sessionId: turnSessionId
                         )
                         let toolsSectionChanged = (nextPrompt != staleNextPrompt)
                         let splicedTokens = self.buildSplicedContinuationTokens(
@@ -9341,17 +10681,22 @@ struct ContentView: View {
                         // hard-stopped the run — or the model kept emitting tool calls with
                         // empty arguments — give the model one final synthesis turn with
                         // tool calling disabled so it actually answers instead of spinning.
-                        // Resolved on the main actor for the same reason as the
-                        // post-turn loop check above: the harness's counters,
-                        // limits and guard action are main-actor state.
+                        //
+                        // The COUNTS and the guard action are this turn's own; only
+                        // the LIMITS are harness settings, which is why the read is
+                        // still on the main actor.
                         let (shouldForceSynthesis, escalateToSynthesis) = await MainActor.run {
                             let harness = AgentHarness.shared
+                            let state = self.turns.guardState(
+                                for: turnSessionId,
+                                generationId: myGenerationId
+                            )
                             return (
-                                harness.lastSearchGuardAction == .forceSynthesis,
-                                harness.consecutiveEmptyToolCalls >= 2
-                                    || harness.consecutiveFailedToolCalls >= harness.failedToolCallLimit
-                                    || harness.totalFailedToolCalls >= harness.failedToolCallTotalLimit
-                                    || harness.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
+                                state.lastSearchGuardAction == .forceSynthesis,
+                                state.consecutiveEmptyToolCalls >= 2
+                                    || state.consecutiveFailedToolCalls >= harness.failedToolCallLimit
+                                    || state.totalFailedToolCalls >= harness.failedToolCallTotalLimit
+                                    || state.maxRepeatedToolCallCount >= harness.repeatedToolCallLimit
                             )
                         }
                         if (shouldForceSynthesis || escalateToSynthesis) && !ranCompleteTool {
@@ -9380,9 +10725,10 @@ struct ContentView: View {
                                 in: .afterSealedTurn
                             )
                             let staleSynthesisPrompt = formattedPrompt + assistantTurnText + synthesisToolSuffix + synthesisDirective
-                            let synthesisPrompt = AgentHarness.shared.refreshingLoadedToolsSection(
+                            let synthesisPrompt = self.refreshingLoadedToolsSection(
                                 inPrompt: staleSynthesisPrompt,
-                                mode: turnMode
+                                mode: turnMode,
+                                sessionId: turnSessionId
                             )
                             let synthesisToolsChanged = (synthesisPrompt != staleSynthesisPrompt)
                             let splicedTokens = self.buildSplicedContinuationTokens(
@@ -9410,7 +10756,7 @@ struct ContentView: View {
                                     )
                                     self.sessions[sIdx].messages.append(synthMsg)
                                 }
-                                self.showStatus("🛡️ Tool loop guard hit — forcing final answer...")
+                                self.showStatus("🛡️ Tool loop guard hit — forcing final answer...", sessionId: turnSessionId)
                                 self.startAutoregressiveGeneration(
                                     customPrompt: synthesisPrompt,
                                     promptTokens: synthesisToolsChanged ? nil : splicedTokens,
@@ -9504,13 +10850,37 @@ struct ContentView: View {
                         }
 
                         await MainActor.run {
+                            // The last step's tool execution is the final place
+                            // this task can lose its turn: a send admitted while
+                            // it ran minted a REPLACEMENT record, and `endTurn`
+                            // removes whatever record stands. Ending it here
+                            // deleted the live turn's record — Stop no longer
+                            // reached it and the send gate opened under it.
+                            //
+                            // Every sibling terminator in this file guards this;
+                            // this one did not, because a `ranCompleteTool` run
+                            // skips the subagent wait whose own `stillOwnsGeneration`
+                            // re-check would otherwise have caught it. The
+                            // forward-pass terminator states the same rule.
+                            guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
                             if let notice = AgentStepBudget.runEndNotice(
                                 anyCompleted: anyCompleted,
                                 loopGuardTripped: toolFailureLoop,
                                 cap: stepCap
                             ) {
-                                self.showStatus(notice)
+                                self.showStatus(
+                                    notice,
+                                    sessionId: turnSessionId,
+                                    // The two ✨ completion lines restate the
+                                    // row's footer; the guard line names a fault
+                                    // and keeps its pill. See
+                                    // `AgentStepBudget.runEndNoticeNarratesTurnProgress`.
+                                    narration: AgentStepBudget.runEndNoticeNarratesTurnProgress(
+                                        anyCompleted: anyCompleted,
+                                        loopGuardTripped: toolFailureLoop
+                                    )
+                                )
                             }
                             self.dequeueAndRunNextPromptIfNeeded(sessionId: turnSessionId)
                         }
@@ -9532,7 +10902,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus("⏹ Generation stopped by user.")
+                            self.showStatus("⏹ Generation stopped by user.", sessionId: turnSessionId)
                         }
                         return
                     }
@@ -9581,7 +10951,7 @@ struct ContentView: View {
                             )
                             self.sessions[sIdx].messages.append(nextMsg)
                         }
-                        self.showStatus("⚠️ Tool call was cut off — asking the model to re-emit it...")
+                        self.showStatus("⚠️ Tool call was cut off — asking the model to re-emit it...", sessionId: turnSessionId)
                         self.startAutoregressiveGeneration(
                             customPrompt: nextPrompt,
                             promptTokens: splicedTokens,
@@ -9600,7 +10970,7 @@ struct ContentView: View {
                         await MainActor.run {
                             guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
                             self.endTurn(turnSessionId)
-                            self.showStatus("⏹ Generation stopped by user.")
+                            self.showStatus("⏹ Generation stopped by user.", sessionId: turnSessionId)
                         }
                         return
                     }
@@ -9742,9 +11112,9 @@ struct ContentView: View {
     /// (the selected-session fallback, the open-panel loader) reach the load task
     /// without it, so the coordination lives here too. A no-op when idle.
     private func awaitGenerationTeardown() async {
-        if isGeneratingText {
-            stopAutoregressiveGeneration()
-        }
+        // The ENGINE's turn, not "whatever is generating": a load resets this
+        // engine's buffers and mappings, and a cloud turn shares none of them.
+        stopEngineTurn()
         // The engine's compute task can outlive the consumer relay task while
         // it unwinds cooperatively at a layer boundary; loads must wait it out.
         //
@@ -9769,9 +11139,7 @@ struct ContentView: View {
             await teardown.value
             // A generation may have started while we waited: stop it and wait for
             // that teardown too, since the load resets the buffers it uses.
-            if isGeneratingText {
-                stopAutoregressiveGeneration()
-            }
+            stopEngineTurn()
             if let next = generationTeardownTask {
                 await next.value
             }
@@ -10085,8 +11453,14 @@ struct ContentView: View {
                         // vocab-size-keyed token caches, which do not encode identity.
                         GrammarConstrainedSampler.shared.invalidateTokenizerCaches()
                     }
-                    // A previous load's failure notice is no longer true.
-                    self.clearStatus()
+                    // A previous load's failure notice is no longer true. Retract
+                    // THE ONE this path raised, not whichever notice happens to
+                    // be up: a load can finish long after another chat raised an
+                    // unrelated pill, and a bare `clearStatus()` wiped it.
+                    if let failedId = self.loadFailureNoticeId {
+                        self.clearStatus(ifIdentity: failedId)
+                    }
+                    self.loadFailureNoticeId = nil
                     self.activeLoadedModelPath = filePath
                     // Publish the installed model to the headless engine (chat UI
                     // and API server share this one runtime snapshot).
@@ -10118,7 +11492,7 @@ struct ContentView: View {
                     // sidebar keeps only "Engine Load Error", which is a
                     // symptom without a cause.
                     let reason = error.localizedDescription
-                    self.showStatus("❌ Engine load failed: \(reason)")
+                    self.loadFailureNoticeId = self.showStatus("❌ Engine load failed: \(reason)")
                     self.recordLoadFailureInTranscript(reason)
                     self.summary = nil
                     self.engine = nil

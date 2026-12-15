@@ -158,4 +158,27 @@ final class AgentStepBudgetTests: XCTestCase {
         // notice rather than naming a limit that never applied.
         XCTAssertNil(AgentStepBudget.runEndNotice(anyCompleted: false, loopGuardTripped: false, cap: nil))
     }
+
+    /// The two ✨ lines restate the row's own footer; the 🛡️ guard line names a
+    /// fault and is kept. If this mapping drifts, a completion floats over an
+    /// unrelated chat or a fault is suppressed — both shipped once.
+    func testOnlyTheGuardRunEndNarratesNothing() {
+        XCTAssertTrue(
+            AgentStepBudget.runEndNoticeNarratesTurnProgress(anyCompleted: true, loopGuardTripped: false),
+            "a completion restates the row's footer"
+        )
+        XCTAssertTrue(
+            AgentStepBudget.runEndNoticeNarratesTurnProgress(anyCompleted: false, loopGuardTripped: false),
+            "a max-steps end restates the row's footer"
+        )
+        XCTAssertFalse(
+            AgentStepBudget.runEndNoticeNarratesTurnProgress(anyCompleted: false, loopGuardTripped: true),
+            "a guard stop is a fault and keeps its pill"
+        )
+        // Completion outranks a tripped guard in `runEndNotice`, so the notice
+        // shown is the completion and it narrates.
+        XCTAssertTrue(
+            AgentStepBudget.runEndNoticeNarratesTurnProgress(anyCompleted: true, loopGuardTripped: true)
+        )
+    }
 }

@@ -46,9 +46,21 @@ final class TranscriptDiagnostics {
     private var rowHeights: [String: RowMeasurement] = [:]
     private var contentHeight: CGFloat = 0
     private var viewportHeight: CGFloat = 0
+    /// The reader's offset into the content. Reported with the heights because
+    /// a blank transcript and a merely-scrolled-away transcript look identical
+    /// in every other field: an offset below zero, or beyond
+    /// `contentHeight - viewportHeight`, is content painted OUTSIDE the viewport,
+    /// which is a different defect from content that never laid out.
+    private var contentOffset: CGFloat = 0
     /// The last turn whose numbers were emitted. Cleared when a turn begins so a
     /// later turn whose key collides with it is still reported; the key is built
     /// from the message count, which repeats across conversations of one length.
+    ///
+    /// Also cleared by `beginSession()`, and that is not tidiness. The key for a
+    /// restored conversation is `<session>-restored`, so it is STABLE across every
+    /// visit to that conversation: the second time the reader switched back, the
+    /// report was suppressed as a repeat and the one visit that mattered — the
+    /// one that came back blank — emitted nothing at all.
     private(set) var lastReportedTurnKey: String?
     /// The last turn the row-height warning fired for.
     ///
@@ -76,6 +88,11 @@ final class TranscriptDiagnostics {
         self.viewportHeight = viewportHeight
     }
 
+    /// Records where the reader is in the content.
+    func record(contentOffset: CGFloat) {
+        self.contentOffset = contentOffset
+    }
+
     /// Forgets per-turn row measurements. Called when a new turn starts, so the
     /// report describes the turn that is running rather than the whole session.
     func beginTurn() {
@@ -95,6 +112,12 @@ final class TranscriptDiagnostics {
     /// per-row measurements need clearing.
     func beginSession() {
         rowHeights.removeAll(keepingCapacity: true)
+        // A restored conversation's key is stable, so without this every visit
+        // after the first reported nothing — including a visit that came back
+        // blank. The warning latch is cleared for the same reason: it is keyed on
+        // the turn, and the turn here is the visit.
+        lastReportedTurnKey = nil
+        warnedTurnKey = nil
     }
 
     /// Emits the turn's numbers once, when the turn settles.
@@ -130,7 +153,10 @@ final class TranscriptDiagnostics {
         DiagLog.info(
             Self.category,
             "turn=\(turnKey) contentHeight=\(Self.points(contentHeight))pt "
-                + "viewport=\(Self.points(viewportHeight))pt realizedRows=\(realized) "
+                + "viewport=\(Self.points(viewportHeight))pt "
+                + "offset=\(Self.signedPoints(contentOffset))pt "
+                + "maxOffset=\(Self.points(max(0, contentHeight - viewportHeight)))pt "
+                + "realizedRows=\(realized) "
                 + "tallestRow=\(Self.points(tallestHeight))pt tallestRowKind=\(tallestLabel) "
                 + "rows=\(segmentCount) "
                 + "blocks=\(blockCount) "
@@ -164,6 +190,18 @@ final class TranscriptDiagnostics {
         // `Int.max`, so the cast still trapped for large finite values. 2^53 is
         // the largest integer a `Double` holds exactly, and no height is close.
         let clamped = min(max(value, 0), maximumFormattableHeight)
+        return String(Int(clamped.rounded()))
+    }
+
+    /// One SIDED value, for a figure that legitimately goes below zero.
+    ///
+    /// The reader's offset is the case: content painted ABOVE the viewport
+    /// origin reports a negative offset, and flattening it to 0 with `points`
+    /// hid exactly the off-viewport state `offset=` exists to report. The bounds
+    /// and the non-finite handling are `points`'s, only the floor moves.
+    private static func signedPoints(_ value: CGFloat) -> String {
+        guard value.isFinite else { return "unknown" }
+        let clamped = min(max(value, -maximumFormattableHeight), maximumFormattableHeight)
         return String(Int(clamped.rounded()))
     }
 

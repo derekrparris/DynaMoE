@@ -20,7 +20,9 @@
 //  - Orange is "attention", so a turn that is only QUEUED wears it — on every
 //    backend, because waiting is a property of the slot rather than of the
 //    thing that will eventually answer. It does NOT pulse: a pulse would claim
-//    progress that is not happening.
+//    progress that is not happening. A turn PARKED on a human's approval wears
+//    the same orange for the same reason — nobody is progressing, and the one
+//    thing on screen that can move it is a click in that conversation.
 //
 //  Motion is the transcript's existing 0.85 s pace pulse (`DESIGN.md` reserves
 //  0.85 s for exactly this), reused rather than reinvented, and shared as one
@@ -211,6 +213,13 @@ struct SessionActivityIcon: View {
         if activity.phase == .queued {
             Image(systemName: "clock")
                 .foregroundColor(.orange.opacity(0.7))
+        } else if activity.phase == .awaitingApproval {
+            // A hand, not a clock: the wait is a decision only the operator can
+            // make, and it is actionable in a way a slot wait is not. Static
+            // orange for the same reason — nothing is progressing until they
+            // answer, and this row may not be the one on screen.
+            Image(systemName: "hand.raised.fill")
+                .foregroundColor(.orange.opacity(0.85))
         } else {
             switch activity.kind {
             case .localWeights:

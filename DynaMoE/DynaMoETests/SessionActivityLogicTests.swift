@@ -54,6 +54,35 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertTrue(registry.hasLocalTurn)
     }
 
+    /// A PARKED send has not claimed the engine, so it must not green the pill
+    /// that says the engine is busy. The row draws the waiting clock; the pill
+    /// follows it.
+    func testHasLocalTurnExcludesAQueuedSend() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, kind: .localWeights, phase: .queued))
+        XCTAssertFalse(
+            registry.hasLocalTurn,
+            "a send waiting for the slot is not holding the engine"
+        )
+        registry.setPhase(.preparing, for: session)
+        XCTAssertTrue(registry.hasLocalTurn, "the claim is the answer, and preparing holds it")
+    }
+
+    /// A turn parked on approval still holds its engine turn, so it keeps the
+    /// pill green — but it is not WORKING, which is what the row cares about.
+    func testAnAwaitingApprovalTurnHoldsTheSlotButIsNotWorking() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, kind: .localWeights, phase: .awaitingApproval))
+        XCTAssertTrue(registry.hasLocalTurn)
+        XCTAssertFalse(SessionActivity.Phase.awaitingApproval.isWorking)
+        XCTAssertTrue(
+            SessionActivity.Phase.awaitingApproval.holdsEngineSlot,
+            "an approval parks a LIVE turn, which still owns its engine turn"
+        )
+    }
+
     // MARK: - Write discipline (the per-frame redraw guard)
 
     /// A caller that re-asserts its state on every streamed frame must not
@@ -203,13 +232,116 @@ final class SessionActivityLogicTests: XCTestCase {
         XCTAssertEqual(counting.count, 0, "an empty difference must not publish")
     }
 
+    // MARK: - Restoring a parked phase
+
+    /// A Stop during an approval wait must leave NO row behind.
+    ///
+    /// The sequence this pins: the tool loop parks the row on
+    /// `.awaitingApproval`, the operator presses Stop, `endTurn` drops the record
+    /// and the row, and the resumed waiter then restores the phase it found on
+    /// the way in. Restoring through `begin` — which is what the two tool loops
+    /// did — re-created the entry, so the sidebar drew a hand over a conversation
+    /// with no turn. Nothing cleared it: the loop's ownership check returns
+    /// without a second `endTurn`, and `reconcileSessionActivity` only runs on an
+    /// `isGeneratingText` flip or a nil-session Stop, neither of which a Stop in
+    /// a chat with a second live turn produces.
+    func testRestoringAParkedPhaseDoesNotResurrectAStoppedTurnsRow() {
+        let registry = SessionActivityRegistry()
+        let stopped = UUID()
+        registry.begin(activity(stopped, phase: .streaming))
+        registry.setPhase(.awaitingApproval, for: stopped)
+
+        // Stop: `endTurn` ends the record and the row together.
+        registry.end(sessionId: stopped)
+
+        let restored = registry.restoreParkedPhase(
+            .streaming,
+            for: stopped,
+            parkedAt: .awaitingApproval
+        )
+
+        XCTAssertFalse(restored, "a row that is gone is not this wait's to restore")
+        XCTAssertNil(
+            registry.activity(for: stopped),
+            "the sidebar must not name activity for a conversation with no turn"
+        )
+        XCTAssertTrue(registry.runningSessionIds.isEmpty)
+    }
+
+    /// The ordinary case still restores: the wait ends, the turn lives on, and
+    /// the row goes back to the phase it was parked from.
+    func testRestoringAParkedPhasePutsTheRowBack() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, kind: .cloud(providerId: "p"), phase: .streaming))
+        registry.setPhase(.awaitingApproval, for: session)
+
+        XCTAssertTrue(
+            registry.restoreParkedPhase(.streaming, for: session, parkedAt: .awaitingApproval)
+        )
+        XCTAssertEqual(registry.activity(for: session)?.phase, .streaming)
+        XCTAssertEqual(
+            registry.activity(for: session)?.kind,
+            .cloud(providerId: "p"),
+            "restoring a phase must not touch the kind the row wears"
+        )
+    }
+
+    /// A row a NEW turn has already published over is not the old wait's to
+    /// move. The guard is the phase, so a `.preparing` row means a fresh turn
+    /// owns it and the stale restore is inert.
+    func testRestoringAParkedPhaseLeavesANewerTurnsRowAlone() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, phase: .streaming))
+        registry.setPhase(.awaitingApproval, for: session)
+        // The parked turn ended and the next send published over the same id.
+        registry.begin(activity(session, phase: .preparing))
+
+        XCTAssertFalse(
+            registry.restoreParkedPhase(.streaming, for: session, parkedAt: .awaitingApproval)
+        )
+        XCTAssertEqual(
+            registry.activity(for: session)?.phase,
+            .preparing,
+            "the new turn's phase must survive the old wait's restore"
+        )
+    }
+
+    /// An inert restore publishes nothing, for the same reason `setPhase` and
+    /// `end` do: the sidebar must not rebuild to draw a list it already has.
+    func testAnInertRestorePublishesNothing() {
+        let registry = SessionActivityRegistry()
+        let session = UUID()
+        registry.begin(activity(session, phase: .streaming))
+        let counting = PublicationCounter(registry)
+
+        XCTAssertFalse(
+            registry.restoreParkedPhase(.streaming, for: session, parkedAt: .awaitingApproval),
+            "the row is not parked, so there is nothing to put back"
+        )
+        XCTAssertEqual(counting.count, 0)
+    }
+
     // MARK: - Phases
 
     func testOnlyAWorkingPhasePulses() {
         XCTAssertFalse(SessionActivity.Phase.queued.isWorking, "waiting is not progress")
+        XCTAssertFalse(
+            SessionActivity.Phase.awaitingApproval.isWorking,
+            "waiting on a human is not progress either"
+        )
         XCTAssertTrue(SessionActivity.Phase.preparing.isWorking)
         XCTAssertTrue(SessionActivity.Phase.streaming.isWorking)
         XCTAssertTrue(SessionActivity.Phase.runningTool.isWorking)
+    }
+
+    func testOnlyAQueuedPhaseIsOffTheEngine() {
+        XCTAssertFalse(SessionActivity.Phase.queued.holdsEngineSlot)
+        XCTAssertTrue(SessionActivity.Phase.preparing.holdsEngineSlot)
+        XCTAssertTrue(SessionActivity.Phase.streaming.holdsEngineSlot)
+        XCTAssertTrue(SessionActivity.Phase.runningTool.holdsEngineSlot)
+        XCTAssertTrue(SessionActivity.Phase.awaitingApproval.holdsEngineSlot)
     }
 
     func testTooltipNamesTheBackendAndTheActivity() {
@@ -233,14 +365,41 @@ final class SessionActivityLogicTests: XCTestCase {
 
         let queued = activity(kind: .localWeights, phase: .queued)
         XCTAssertTrue(queued.tooltip.lowercased().contains("waiting"))
+
+        let waitingOnHuman = activity(kind: .localWeights, phase: .awaitingApproval)
+        XCTAssertTrue(waitingOnHuman.tooltip.contains("approval"))
+        let cloudApproval = activity(kind: .cloud(providerId: "p"), phase: .awaitingApproval, providerName: "P")
+        XCTAssertTrue(cloudApproval.tooltip.contains("P"))
+        XCTAssertTrue(cloudApproval.tooltip.contains("approval"))
     }
 
     // MARK: - Backend precedence
 
-    /// The precedence the send path applies, tested directly now that it is
-    /// pure: an explicitly resolved provider wins over the conversation's own
-    /// address, which wins over the on-device model, which wins over the
-    /// weights engine.
+    /// The live turn's own backend wins over every conversation field, because
+    /// it is the admission's answer rather than a re-reading of the chat. A
+    /// conversation carrying both an on-device model id and a cloud address
+    /// runs on the on-device model (the dispatch's order), so its row must wear
+    /// that mark even though the fallback order below would pick cloud.
+    func testResolvePrefersTheLiveTurnsRecordedKind() {
+        XCTAssertEqual(
+            SessionActivity.Kind.resolve(
+                recordKind: .appleFoundationModel,
+                explicitProviderId: "cloud",
+                cloudProviderId: "conversation",
+                usesAppleFoundationModel: true
+            ),
+            .appleFoundationModel
+        )
+        XCTAssertEqual(
+            SessionActivity.Kind.resolve(recordKind: .localWeights, cloudProviderId: "conversation"),
+            .localWeights,
+            "a turn admitted on the engine stays local even if its chat is repointed mid-turn"
+        )
+    }
+
+    /// The fallback precedence, for a row with no record: an explicitly
+    /// resolved provider wins over the conversation's own address, which wins
+    /// over the on-device model, which wins over the weights engine.
     func testResolvePrefersTheExplicitProvider() {
         XCTAssertEqual(
             SessionActivity.Kind.resolve(

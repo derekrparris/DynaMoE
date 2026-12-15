@@ -5,12 +5,15 @@
 //  Which conversations are working right now, and on what.
 //
 //  The window knows this as `TurnStore` (`TurnStore.swift`): the live turns,
-//  keyed by the conversation each writes into. Exactly one turn can be in flight
-//  today — the weights engine is single-flight and every send path refuses while
-//  any record stands — so the store is enough to gate a send and to draw one
-//  Stop button. It is not enough to answer "which rows in the left pane are
-//  live, and are they local or remote", which is the question the sidebar asks
-//  once per row, per frame.
+//  keyed by the conversation each writes into. Several of them can be in flight
+//  at once — the engine and the on-device model are each held at capacity one,
+//  the shared agent surface is held one MODE at a time (several turns may share
+//  it), and a plain-chat cloud turn contends for none of them — so the store
+//  answers "may this send start", and
+//  each conversation's composer draws its own Stop from its own record. It is
+//  not enough to answer "which rows in the left pane are live, and are they
+//  local or remote", which is the question the sidebar asks once per row, per
+//  frame.
 //
 //  This is the read model for that question. It is deliberately a SEPARATE
 //  registry rather than a computed property over the window's state:
@@ -27,12 +30,13 @@
 //    reader can compare two entries without touching either.
 //
 //  Nothing here decides anything. The turn machinery still owns the truth
-//  (`TurnStore.isGenerating` gates sends, `TurnStore.ownsTurn` guards state);
-//  this mirrors it so the pane can draw it. `ContentView.endTurn` — the one
-//  terminator of a turn — ends that session's entry synchronously, so no exit
-//  path can forget it, and the falling generating flag reconciles any row no
-//  record names. A stuck indicator has no path to survive: it is impossible
-//  rather than merely unlikely.
+//  (`TurnStore.hasEngineTurn` / `hasAgentTurn` / `hasAppleFoundationModelTurn`
+//  gate a send, `TurnStore.ownsTurn` guards state); this mirrors it so the pane
+//  can draw it. `ContentView.endTurn` — the terminator every exit path calls —
+//  ends that session's entry synchronously, so no exit path can forget it, and
+//  `reconcileSessionActivity` clears any row `turns.liveSessionIds` does not
+//  name. A stuck indicator has no path to survive: it is impossible rather than
+//  merely unlikely.
 //
 
 import Foundation
@@ -67,21 +71,39 @@ nonisolated struct SessionActivity: Equatable, Sendable, Identifiable {
             return false
         }
 
+        /// True for the on-device system model, the one backend currently held
+        /// at capacity one by the send gate.
+        var isAppleFoundationModel: Bool {
+            if case .appleFoundationModel = self { return true }
+            return false
+        }
+
         /// The backend a turn is on, from facts the caller has already resolved.
         ///
-        /// This is the precedence `publishSessionActivity` applies, isolated as
-        /// pure logic so it can be tested without a window: an explicitly
-        /// resolved provider wins (the cloud send is about to talk to it), then
-        /// the kind a standing entry already recorded (a queued send has not
-        /// resolved anything yet), then the conversation's own cloud address,
-        /// then the on-device model, then the weights engine. The caller
-        /// supplies the facts; this decides nothing about where they come from.
+        /// `recordKind` is the live turn's own backend, as its `TurnRecord`
+        /// carries it from admission, and it wins over everything: the record is
+        /// the answer the gate and the dispatch both used, so a row derived from
+        /// the conversation's current fields could disagree with the turn that
+        /// is actually running (a `switchModel` mid-turn moves those fields and
+        /// cannot move the record). It is what keeps this read model from
+        /// putting a cloud mark on a conversation answering on the on-device
+        /// model, which its own cloud-first order below would do.
+        ///
+        /// With no record standing, the order is the one a row with nothing
+        /// live needs: an explicitly resolved provider (the cloud send is about
+        /// to talk to it), then the kind a standing entry already recorded (a
+        /// queued send has not resolved anything yet), then the conversation's
+        /// own cloud address, then the on-device model, then the weights
+        /// engine. The caller supplies the facts; this decides nothing about
+        /// where they come from.
         static func resolve(
+            recordKind: SessionActivity.Kind? = nil,
             explicitProviderId: String? = nil,
             standingKind: SessionActivity.Kind? = nil,
             cloudProviderId: String? = nil,
             usesAppleFoundationModel: Bool = false
         ) -> SessionActivity.Kind {
+            if let recordKind { return recordKind }
             if let explicitProviderId { return .cloud(providerId: explicitProviderId) }
             if let standingKind { return standingKind }
             if let cloudProviderId { return .cloud(providerId: cloudProviderId) }
@@ -105,17 +127,35 @@ nonisolated struct SessionActivity: Equatable, Sendable, Identifiable {
         case streaming
         /// Spending time in a tool call rather than in the model.
         case runningTool
+        /// PARKED on a human: a tool call is waiting for the operator to approve
+        /// or reject it.
+        ///
+        /// Distinct from `runningTool` because the time is a person's, not the
+        /// model's — and distinct from `queued` because the turn DOES hold its
+        /// slot. Without this a background agent waiting on a card in another
+        /// chat wore the same working pulse as one producing tokens, so an
+        /// agent could sit still indefinitely with no cue anywhere on screen.
+        case awaitingApproval
 
         /// Whether the row should carry the working pulse.
         ///
         /// A queued turn is NOT working: it is waiting, and a pulse would claim
-        /// progress that is not happening. That is what `clock` is for.
+        /// progress that is not happening. That is what `clock` is for. An
+        /// awaiting-approval turn is waiting on a human for the same reason.
         var isWorking: Bool {
             switch self {
-            case .queued: return false
+            case .queued, .awaitingApproval: return false
             case .preparing, .streaming, .runningTool: return true
             }
         }
+
+        /// Whether a turn in this phase holds the single generation slot.
+        ///
+        /// A queued send has not claimed it yet; everything else has, including
+        /// a turn parked on approval (the engine turn stays live across its
+        /// steps). The bottom model pill reads this, so a parked SEND cannot
+        /// make it say the engine is busy.
+        var holdsEngineSlot: Bool { self != .queued }
     }
 
     var id: UUID { sessionId }
@@ -160,25 +200,29 @@ final class SessionActivityRegistry: ObservableObject {
     /// sessions: `ImageAttachmentStore.prune(liveSessionIds:)` means "every
     /// conversation that still exists", and the two must not read alike.
     ///
-    /// No app caller yet (tests only). Slice 4 uses it where retention and
-    /// model switching currently assume one turn: protect
-    /// `runningSessionIds ∪ SubagentManager.liveRunSessionIds` instead of the
-    /// single generating session.
+    /// Read by `ContentView.reconcileSessionActivity` as the set of rows that
+    /// must be accounted for, and by retention alongside
+    /// `SubagentManager.liveRunSessionIds`.
     var runningSessionIds: Set<UUID> { Set(activities.keys) }
 
-    /// True while any conversation is on the weights engine. Exactly one row
-    /// may ever show the local mark, and this is what the bottom status pill
-    /// reads so it cannot disagree with them.
+    /// True while any conversation is actually holding the weights engine. At
+    /// most one row may ever show the local mark — the engine is single-flight —
+    /// and this is what the bottom status pill reads so it cannot disagree.
+    ///
+    /// A QUEUED send is excluded: it has not claimed the slot, so its row draws
+    /// the waiting clock, and greening the pill for it claimed the engine was
+    /// busy with work it had not begun.
     var hasLocalTurn: Bool {
-        activities.values.contains { $0.kind.isLocalWeights }
+        activities.values.contains { $0.kind.isLocalWeights && $0.phase.holdsEngineSlot }
     }
 
     /// True while any conversation is working, local or remote.
     ///
-    /// No app caller yet (tests only): today's single-turn UI has nothing to
-    /// ask it. Slice 4 is what needs it, for the controls that must stay
-    /// enabled while SOME turn runs (the `switchModel` teardown guard reads
-    /// the local half via `hasLocalTurn`).
+    /// No app caller yet (tests only): the controls that must stay enabled
+    /// while SOME turn runs ask the store instead, and the `switchModel`
+    /// teardown guard reads the LOCAL half via `hasLocalTurn` and
+    /// `turns.hasEngineTurn`. Kept because it is the honest question a
+    /// multi-turn UI eventually asks, and because the tests pin it.
     var hasLiveTurn: Bool { !activities.isEmpty }
 
     func activity(for sessionId: UUID) -> SessionActivity? {
@@ -215,6 +259,43 @@ final class SessionActivityRegistry: ObservableObject {
         guard var entry = activities[sessionId], entry.phase != phase else { return }
         entry.phase = phase
         activities[sessionId] = entry
+    }
+
+    /// Puts a row back to the phase a wait found it in, and only while that row
+    /// is still the one the wait parked.
+    ///
+    /// The `begin`-based restore this replaces RE-CREATED a row for a
+    /// conversation whose turn had already ended. A Stop during an approval wait
+    /// calls `endTurn` — record and row both gone — and then resumes the waiter
+    /// with `false`, so the restore ran against nothing and `begin` minted a
+    /// fresh entry: a sidebar row wearing a hand for an idle chat. Nothing
+    /// cleaned it up, because the tool loop's ownership check then returns
+    /// without a second `endTurn`, and `reconcileSessionActivity` only runs on an
+    /// `isGeneratingText` flip or a nil-session Stop — neither of which a Stop in
+    /// a chat with a second live turn produces.
+    ///
+    /// The guard is the PHASE, and it is the whole guard: a row that is gone
+    /// reads nil, and a row a NEW turn has published over no longer shows the
+    /// parked phase. Both are "this wait no longer owns the row", which is the
+    /// only question worth asking — and asking it here rather than at each call
+    /// site is what makes the two approval paths (weights and cloud) share one
+    /// answer instead of each re-deriving it.
+    ///
+    /// Returns whether it restored, so a caller can tell a real transition from
+    /// an inert one.
+    @discardableResult
+    func restoreParkedPhase(
+        _ phase: SessionActivity.Phase,
+        for sessionId: UUID,
+        parkedAt parked: SessionActivity.Phase
+    ) -> Bool {
+        guard var entry = activities[sessionId], entry.phase == parked else { return false }
+        // Restoring the phase it is already parked at is not a transition, and
+        // writing it would rebuild the sidebar to draw an identical row.
+        guard entry.phase != phase else { return true }
+        entry.phase = phase
+        activities[sessionId] = entry
+        return true
     }
 
     /// Forgets one conversation's turn. Idempotent, and inert when there is
@@ -261,6 +342,12 @@ extension SessionActivity {
             case .localWeights: return "Local model — running a tool"
             case .appleFoundationModel: return "Apple Foundation Model — running a tool"
             case .cloud: return "\(cloudName) — running a tool"
+            }
+        case .awaitingApproval:
+            switch kind {
+            case .localWeights: return "Local model — waiting for your approval to run a tool"
+            case .appleFoundationModel: return "Apple Foundation Model — waiting for your approval to run a tool"
+            case .cloud: return "\(cloudName) — waiting for your approval to run a tool"
             }
         }
     }
