@@ -241,6 +241,23 @@ final class UserDefaultSystemPromptTests: XCTestCase {
         XCTAssertTrue(stored.isCustomized)
     }
 
+    /// Trailing whitespace from the `TextEditor` is not part of a
+    /// customization: the stored prompt is trimmed, matching
+    /// `setUserDefaultSystemPrompt`.
+    func testProfilePromptToStoreTrimsTheStoredPrompt() {
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let stored = ModelConfig.profilePromptToStore(
+            livePrompt: "  a prompt the user typed for this profile\n",
+            type: .coder,
+            modelName: "deepseek-ai/DeepSeek-V4.1-Flash",
+            defaults: defaults
+        )
+        XCTAssertEqual(stored.prompt, "a prompt the user typed for this profile")
+        XCTAssertTrue(stored.isCustomized)
+    }
+
     /// A live prompt equal to the shipped text is not a customization, even
     /// with no saved default: the profile keeps deferring to the user default.
     func testSavingTheShippedPromptStoresItAsNotCustomized() {
@@ -730,6 +747,22 @@ final class UserDefaultSystemPromptTests: XCTestCase {
             ModelConfig.isShippedProfilePrompt(qwenCoder, type: .coder, modelName: cloudId),
             "a cloud profile must not be answered by a local family's shipped prompt"
         )
+    }
+
+    /// Every family `defaultFor` gates on is covered by the migration scan, so
+    /// a legacy profile holding that family's shipped text is not misclassified
+    /// as a customization. `localFamilyProfileNames` is the one family list;
+    /// `defaultFor` is the source of truth for the prompts.
+    func testEveryGatedFamilyIsCoveredByTheMigrationScan() {
+        for name in GenerationProfileSettings.localFamilyProfileNames {
+            for type in ModelProfileType.allCases {
+                let shipped = ModelConfig.shippedProfilePrompt(type: type, modelName: name)
+                XCTAssertTrue(
+                    ModelConfig.isAnyShippedProfilePrompt(shipped, type: type),
+                    "\(name) \(type.rawValue) shipped prompt must be in the migration scan"
+                )
+            }
+        }
     }
 
     /// Incidental whitespace around a shipped prompt is still that prompt.

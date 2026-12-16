@@ -1043,6 +1043,11 @@ public struct ModelConfig: Codable {
     /// Distinct from `getUserDefaultSystemPrompt()`'s fallback: that answers
     /// "You are a helpful AI assistant." when nothing was saved, which must NOT
     /// override the shipped profile prompts. Only an explicit save does.
+    ///
+    /// The public predicate for "was a default explicitly saved". The resolve
+    /// path (`resolvedSystemPrompt`) and `profilePromptToStore` do not call it:
+    /// they read `savedUserDefaultSystemPrompt` directly — the same helper this
+    /// wraps — so the answer and the text cannot drift apart.
     public static func hasUserDefaultSystemPrompt(defaults: UserDefaults = .standard) -> Bool {
         savedUserDefaultSystemPrompt(defaults: defaults) != nil
     }
@@ -1081,9 +1086,10 @@ public struct ModelConfig: Codable {
     /// Resolution: a profile whose `isSystemPromptCustomized` flag is set is a
     /// deliberate per-profile customization and wins. A profile on its shipped
     /// prompt defers to the user default when one has been explicitly saved
-    /// (`hasUserDefaultSystemPrompt`). With no saved default the shipped profile
-    /// prompt is used unchanged, so the Coder/Assistant distinction is preserved
-    /// for anyone who never saved one.
+    /// (`savedUserDefaultSystemPrompt`, the read `hasUserDefaultSystemPrompt`
+    /// wraps). With no saved default the shipped profile prompt is used
+    /// unchanged, so the Coder/Assistant distinction is preserved for anyone
+    /// who never saved one.
     ///
     /// The flag is STORED on the profile rather than re-derived by comparing
     /// `profilePrompt` against the current shipped text: a shipped prompt edited
@@ -1168,9 +1174,16 @@ public struct ModelConfig: Codable {
     /// it coincides with the generic/ornith text) would be misclassified as a
     /// customization during migration. Migration runs once, so the flag it
     /// writes is authoritative from then on.
+    ///
+    /// The scan is over `GenerationProfileSettings.localFamilyProfileNames`,
+    /// the family set `defaultFor` gates on — that function is the source of
+    /// truth for the prompts themselves, and the list lives next to it so a
+    /// family added to the gate is added to the scan in the same edit.
     public static func shippedProfilePrompts(type: ModelProfileType) -> [String] {
         var prompts: [String] = []
-        for name in [nil, "qwen", "ornith", "nanbeige"] as [String?] {
+        var names: [String?] = [nil]
+        names.append(contentsOf: GenerationProfileSettings.localFamilyProfileNames)
+        for name in names {
             let prompt = shippedProfilePrompt(type: type, modelName: name)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !prompts.contains(prompt) { prompts.append(prompt) }
@@ -1227,7 +1240,7 @@ public struct ModelConfig: Codable {
     /// would look like it did not persist again. Store the shipped prompt with
     /// `isCustomized: false` instead, so the profile keeps deferring to the user
     /// default. A live prompt equal to the shipped prompt is likewise not a
-    /// customization; anything else is stored verbatim as one.
+    /// customization; anything else is stored as one (trimmed).
     ///
     /// `storedProfile` is the profile currently stored for this model and type
     /// (the caller reads it from `ModelProfileManager.getProfile`). It is what
@@ -1241,6 +1254,12 @@ public struct ModelConfig: Codable {
     ///
     /// `modelPath` must be the path of the model `modelName` identifies (or
     /// nil) — see `shippedProfilePrompt`.
+    ///
+    /// A customization is returned trimmed, matching
+    /// `setUserDefaultSystemPrompt`: trailing whitespace from the `TextEditor`
+    /// is not part of it. An UNCHANGED prompt is returned as the profile
+    /// already stores it, verbatim — trimming there would rewrite stored text
+    /// on a save that never touched the prompt.
     public static func profilePromptToStore(
         livePrompt: String,
         type: ModelProfileType,
@@ -1257,7 +1276,7 @@ public struct ModelConfig: Codable {
         if let storedProfile,
            let storedFlag = storedProfile.isSystemPromptCustomized,
            promptsMatch(livePrompt, storedProfile.systemPrompt) {
-            return (livePrompt, storedFlag)
+            return (storedProfile.systemPrompt, storedFlag)
         }
         if let savedDefault = savedUserDefaultSystemPrompt(defaults: defaults),
            liveTrimmed == savedDefault {
@@ -1272,7 +1291,7 @@ public struct ModelConfig: Codable {
                 false
             )
         }
-        return (livePrompt, true)
+        return (liveTrimmed, true)
     }
 
     /// Returns the required system prompt mandatory for specific models to function properly (e.g. Nanbeige instruct tuning)

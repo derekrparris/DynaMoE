@@ -1337,8 +1337,17 @@ struct SettingsSheetView: View {
                         }
 
                         Button(action: {
-                            let modelKey = activeModelPath ?? localModelManager.defaultModelId
-                            saveCurrentGenerationToProfile(modelId: modelKey)
+                            // The active model's OWN id/path pair, not the raw
+                            // window path passed as a name: `defaultFor`'s
+                            // family gate reads the name, and a snapshot path
+                            // only matches by accident of its directory name.
+                            // Same pair the System Prompt card's "Reset to
+                            // Default" uses.
+                            let activeModel = activeGenerationModel()
+                            saveCurrentGenerationToProfile(
+                                modelId: activeModel?.id ?? activeModelPath ?? localModelManager.defaultModelId,
+                                modelPath: activeModel?.snapshotPath ?? activeModelPath
+                            )
                         }) {
                             Label("Save", systemImage: "square.and.arrow.down")
                         }
@@ -3304,7 +3313,7 @@ struct SettingsSheetView: View {
         }
         let isCurrentActive = isActiveGenerationModel(model)
         if isCurrentActive && type == activeProfile {
-            applyDraftToActiveSession(model: model)
+            applyDraftToActiveSession(model: model, type: type)
         }
     }
 
@@ -3340,7 +3349,7 @@ struct SettingsSheetView: View {
             // had just edited it there would have it replaced by a button that
             // says nothing about prompts. "Apply to Session" still writes all of
             // it, because that is what it is for.
-            applyDraftToActiveSession(model: model, includingSystemPrompt: false)
+            applyDraftToActiveSession(model: model, type: type, includingSystemPrompt: false)
         }
     }
 
@@ -3352,6 +3361,7 @@ struct SettingsSheetView: View {
     /// composer.
     private func applyDraftToActiveSession(
         model: DiscoveredModel,
+        type: ModelProfileType,
         includingSystemPrompt: Bool = true
     ) {
         temperature = editingDraft.temperature
@@ -3370,12 +3380,17 @@ struct SettingsSheetView: View {
             // The name/path pair is the EDITED model's own, never the window's
             // active path: `defaultFor`'s cloud gate reads the path, and a
             // mismatched pair would answer for the wrong family.
-            let stored = profileManager.getProfile(for: model.id, type: inspectingProfileType)
+            //
+            // `type` is the caller's, not the `@State` `inspectingProfileType`:
+            // the two are equal on every current path (`loadProfileDraft` sets
+            // it), but a parameterised caller must not silently read a
+            // different profile's flag.
+            let stored = profileManager.getProfile(for: model.id, type: type)
             let isCustomized = ModelConfig.profilePromptCustomization(
                 draftPrompt: editingDraft.systemPrompt,
                 storedPrompt: stored.systemPrompt,
                 storedIsCustomized: stored.isSystemPromptCustomized,
-                type: inspectingProfileType,
+                type: type,
                 modelName: model.id,
                 modelPath: model.snapshotPath
             )
@@ -3390,7 +3405,11 @@ struct SettingsSheetView: View {
         jetSpecMaxExpertCap = editingDraft.jetSpecMaxExpertCap
     }
 
-    private func saveCurrentGenerationToProfile(modelId: String?) {
+    /// `modelId` / `modelPath` are the active model's OWN pair (see
+    /// `activeGenerationModel()`), never the window path passed as a name —
+    /// `defaultFor`'s family gate reads the name, and `saveProfile` writes
+    /// under `normalizeKey(modelId)`.
+    private func saveCurrentGenerationToProfile(modelId: String?, modelPath: String?) {
         // Store the SHIPPED prompt when the live prompt is just the saved user
         // default: freezing the global default into the profile would make the
         // next "Save as Default" look like it did not persist. The flag rides
@@ -3405,7 +3424,7 @@ struct SettingsSheetView: View {
             livePrompt: systemPrompt,
             type: activeProfile,
             modelName: modelId,
-            modelPath: activeModelPath,
+            modelPath: modelPath,
             storedProfile: storedProfile
         )
         let settings = GenerationProfileSettings(
@@ -3427,7 +3446,7 @@ struct SettingsSheetView: View {
             for: modelId,
             type: activeProfile,
             settings: settings,
-            modelPath: activeModelPath
+            modelPath: modelPath
         )
         profileFeedbackText = "Saved to \(activeProfile.rawValue) Profile!"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
@@ -3721,7 +3740,7 @@ struct SettingsSheetView: View {
                 if isCurrentActive {
                     Button(action: {
                         activeProfile = inspectingProfileType
-                        applyDraftToActiveSession(model: model)
+                        applyDraftToActiveSession(model: model, type: inspectingProfileType)
                         profileFeedbackText = "Applied to Session!"
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                             profileFeedbackText = nil

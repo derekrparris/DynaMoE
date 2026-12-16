@@ -161,6 +161,13 @@ public struct GenerationProfileSettings: Codable, Equatable, Hashable {
         return !ModelConfig.isShippedProfilePrompt(systemPrompt, type: type, modelName: modelName)
     }
 
+    /// The local families this gate recognises by name. `ModelConfig`'s
+    /// `shippedProfilePrompts` scans the same list so migration recognises a
+    /// legacy profile holding any family's shipped text — a family added to the
+    /// gate below must be added here too, or its legacy profiles would be
+    /// misclassified as customizations at migration.
+    public static let localFamilyProfileNames: [String] = ["qwen", "ornith", "nanbeige"]
+
     /// `modelPath` is asked about only where the NAME cannot answer, which is
     /// Nanbeige 4.3: its identity is structural (`ModelConfig.isNanbeige43Shape`),
     /// so a renamed copy would otherwise fall through to the generic profile.
@@ -197,6 +204,9 @@ public struct GenerationProfileSettings: Codable, Equatable, Hashable {
             || CloudModelAddress.isCloudPath(modelName)
             || CloudModelAddress.isCloudPath(modelPath)
         let nameLower = isCloud ? "" : (modelName ?? "").lowercased()
+        // The family names are `localFamilyProfileNames`; this gate is the
+        // source of truth for the prompts, and `shippedProfilePrompts` scans
+        // that same list for migration.
         let isQwen = nameLower.contains("qwen")
         let isOrnith = nameLower.contains("ornith")
         let isNanbeige = nameLower.contains("nanbeige")
@@ -808,9 +818,7 @@ public final class ModelProfileManager: ObservableObject {
         // deleted the entry and let the unordered family scan decide what the
         // reset landed on. The structural check covers a renamed copy, whose
         // name no longer says Nanbeige but whose tensors still do.
-        let isSeededFamily = lower.contains("ornith")
-            || lower.contains("qwen")
-            || lower.contains("nanbeige")
+        let isSeededFamily = GenerationProfileSettings.localFamilyProfileNames.contains { lower.contains($0) }
             || (!isCloudAddress && (modelPath.map { ModelConfig.isNanbeige43Snapshot($0) } ?? false))
         if isSeededFamily {
             if profilesByModel[key] == nil {
@@ -948,6 +956,16 @@ public final class ModelProfileManager: ObservableObject {
     /// prompt, not a customization. Anything else is a deliberate
     /// customization. Once stored, the flag is authoritative and a later
     /// release's shipped-prompt edit cannot flip it.
+    ///
+    /// Known limitation: the scan is across ALL local families, so a pre-flag
+    /// CLOUD profile whose prompt happens to equal a local family's shipped
+    /// text (the Qwen coder text) is marked not-customized and will defer to
+    /// the saved user default — even though that same text IS a customization
+    /// for a cloud address (`isShippedProfilePrompt` answers the generic
+    /// prompt for a cloud id; see `testACloudProfileResolvesToTheGenericPrompt`).
+    /// Only profiles written before the flag existed are affected, and
+    /// migration runs once, so the flag it writes is authoritative from then
+    /// on.
     private static func migratingSystemPromptCustomization(
         _ profiles: [String: [String: GenerationProfileSettings]]
     ) -> [String: [String: GenerationProfileSettings]] {
