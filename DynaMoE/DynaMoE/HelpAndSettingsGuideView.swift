@@ -440,6 +440,11 @@ struct HelpAndSettingsGuideView: View {
                 Text("DynaMoE automatically merges your custom system prompt in Settings with the instruct persona a family requires (e.g. Ornith, DeepSeek-R1) into a single cohesive instruction block during inference. Families that need none, such as Nanbeige 4.3, get your prompt unchanged.")
                     .font(.system(size: 12))
             }
+
+            infoBox(title: "Which System Prompt Is Used", icon: "text.quote") {
+                Text("The Generation tab's **User Default System Prompt** is the persona for every conversation. A profile (Models ▸ Configure Profiles) also carries a **Profile System Prompt**: if you customized that prompt, the profile's prompt wins; if the profile is still on its shipped prompt, the saved User Default System Prompt is used instead. With no saved default, the shipped Coder/Assistant prompts apply unchanged. Pressing **Save** in the Generation tab's Active Profile banner stores the shipped prompt (not the live default) when the profile was still on its shipped prompt, so the profile keeps deferring to the User Default System Prompt.")
+                    .font(.system(size: 12))
+            }
         }
     }
 

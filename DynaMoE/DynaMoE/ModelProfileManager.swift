@@ -95,6 +95,19 @@ public struct GenerationProfileSettings: Codable, Equatable, Hashable {
     public var presencePenalty: Float
     public var maxNewTokens: Int
     public var systemPrompt: String
+    /// Whether `systemPrompt` is a deliberate per-profile customization rather
+    /// than the shipped prompt for this profile's model and type.
+    ///
+    /// Stored rather than re-derived by comparing `systemPrompt` against the
+    /// CURRENT shipped text: a shipped prompt edited in a later release would
+    /// otherwise turn every existing profile still holding the old text into a
+    /// "deliberate customization" and shadow the saved user default —
+    /// reintroducing the bug this rule exists to fix.
+    ///
+    /// `nil` only for a profile decoded from storage written before the flag
+    /// existed; `ModelProfileManager.loadFromStorage` fills it in once from
+    /// the shipped prompts of this release. New profiles start `false`.
+    public var isSystemPromptCustomized: Bool?
     public var jetSpecEnabled: Bool
     public var jetSpecMaxDepth: Int
     public var jetSpecBranchingFactor: Int
@@ -109,6 +122,7 @@ public struct GenerationProfileSettings: Codable, Equatable, Hashable {
         presencePenalty: Float = 0.0,
         maxNewTokens: Int,
         systemPrompt: String,
+        isSystemPromptCustomized: Bool? = false,
         jetSpecEnabled: Bool = true,
         jetSpecMaxDepth: Int = 3,
         jetSpecBranchingFactor: Int = 2,
@@ -122,10 +136,25 @@ public struct GenerationProfileSettings: Codable, Equatable, Hashable {
         self.presencePenalty = presencePenalty
         self.maxNewTokens = maxNewTokens
         self.systemPrompt = systemPrompt
+        self.isSystemPromptCustomized = isSystemPromptCustomized
         self.jetSpecEnabled = jetSpecEnabled
         self.jetSpecMaxDepth = jetSpecMaxDepth
         self.jetSpecBranchingFactor = jetSpecBranchingFactor
         self.jetSpecMaxExpertCap = jetSpecMaxExpertCap
+    }
+
+    /// Whether this profile's prompt is a deliberate customization.
+    ///
+    /// Reads the stored flag — the resolve path, so it takes no `modelPath` and
+    /// stats no snapshot. Only a profile decoded before the flag existed (`nil`)
+    /// falls back to comparing against the shipped text, and
+    /// `ModelProfileManager.loadFromStorage` migrates those on load, so the
+    /// fallback is a safety net, not the normal path. The name-only comparison
+    /// is enough for it: every path that stores a profile (save, reset) has
+    /// already set the flag with the model's own path.
+    public func promptIsCustomized(type: ModelProfileType, modelName: String? = nil) -> Bool {
+        if let flag = isSystemPromptCustomized { return flag }
+        return !ModelConfig.isShippedProfilePrompt(systemPrompt, type: type, modelName: modelName)
     }
 
     /// `modelPath` is asked about only where the NAME cannot answer, which is
@@ -133,6 +162,11 @@ public struct GenerationProfileSettings: Codable, Equatable, Hashable {
     /// so a renamed copy would otherwise fall through to the generic profile.
     /// Every other family here is matched by name because its name is the only
     /// discriminator that exists.
+    ///
+    /// `modelPath` must be THAT model's own path (or nil). The cloud gate below
+    /// reads it, so a path belonging to a different model silently collapses the
+    /// family answer to the generic profile — pass the path of the model
+    /// `modelName` identifies, never the window's currently loaded path.
     ///
     /// A cloud model id is asked about NEITHER. The name of a provider model
     /// id describes someone else's checkpoint on someone else's hardware: Zen
@@ -621,10 +655,44 @@ public final class ModelProfileManager: ObservableObject {
         return seeded
     }
 
-    public func saveProfile(for modelId: String?, type: ModelProfileType, settings: GenerationProfileSettings) {
+    /// Saves one profile.
+    ///
+    /// The single choke point for a profile write, so the
+    /// `isSystemPromptCustomized` invariant is enforced here rather than
+    /// trusted at every call site: a settings value that says "not customized"
+    /// while its prompt is NOT the shipped prompt for this model is promoted to
+    /// customized. One-way — a caller's explicit `true` is never demoted — and
+    /// a prompt equal to the shipped text is left alone, so a reset or a
+    /// save-while-on-the-shipped-prompt keeps deferring to the user default.
+    ///
+    /// `modelPath` is the path of the model `modelId` identifies (or nil) —
+    /// see `GenerationProfileSettings.defaultFor`.
+    public func saveProfile(
+        for modelId: String?,
+        type: ModelProfileType,
+        settings: GenerationProfileSettings,
+        modelPath: String? = nil
+    ) {
+        var normalized = settings
+        if normalized.isSystemPromptCustomized == nil {
+            normalized.isSystemPromptCustomized = !ModelConfig.isShippedProfilePrompt(
+                normalized.systemPrompt,
+                type: type,
+                modelName: modelId,
+                modelPath: modelPath
+            )
+        } else if normalized.isSystemPromptCustomized == false,
+                  !ModelConfig.isShippedProfilePrompt(
+                      normalized.systemPrompt,
+                      type: type,
+                      modelName: modelId,
+                      modelPath: modelPath
+                  ) {
+            normalized.isSystemPromptCustomized = true
+        }
         let key = normalizeKey(modelId ?? "default")
         var current = profilesByModel[key] ?? [:]
-        current[type.rawValue] = settings
+        current[type.rawValue] = normalized
         profilesByModel[key] = current
         saveToStorage()
     }
@@ -670,11 +738,13 @@ public final class ModelProfileManager: ObservableObject {
         // is what step 5 would have answered with anyway.
         let isCloudAddress = CloudModelAddress.isCloudModelId(modelId)
             || CloudModelAddress.isCloudPath(modelId)
-        let defaultSettings = GenerationProfileSettings.defaultFor(
+        var defaultSettings = GenerationProfileSettings.defaultFor(
             type: type,
             modelName: modelId,
             modelPath: modelPath
         )
+        // A reset profile is on its shipped prompt, not a customization.
+        defaultSettings.isSystemPromptCustomized = false
 
         let lower = isCloudAddress ? "" : (modelId ?? "").lowercased()
         // The three families `seedOfficialProfiles` seeds are the ones whose
@@ -805,8 +875,40 @@ public final class ModelProfileManager: ObservableObject {
 
         if let data = defaults.data(forKey: profilesKey),
            let decoded = try? JSONDecoder().decode([String: [String: GenerationProfileSettings]].self, from: data) {
-            self.profilesByModel = decoded
+            let migrated = Self.migratingSystemPromptCustomization(decoded)
+            self.profilesByModel = migrated
+            if migrated != decoded {
+                saveToStorage()
+            }
         }
+    }
+
+    /// Fills in `isSystemPromptCustomized` for profiles written before the flag
+    /// existed.
+    ///
+    /// A pre-flag profile's prompt is compared against every shipped prompt for
+    /// its type, not only the one its key names: a shipped prompt edited in an
+    /// earlier release (the Qwen coder prompt, 478501a) is still another
+    /// family's shipped text, and a profile still holding it is on a shipped
+    /// prompt, not a customization. Anything else is a deliberate
+    /// customization. Once stored, the flag is authoritative and a later
+    /// release's shipped-prompt edit cannot flip it.
+    private static func migratingSystemPromptCustomization(
+        _ profiles: [String: [String: GenerationProfileSettings]]
+    ) -> [String: [String: GenerationProfileSettings]] {
+        var migrated = profiles
+        for (key, byType) in profiles {
+            for (typeRaw, var settings) in byType {
+                guard settings.isSystemPromptCustomized == nil,
+                      let type = ModelProfileType(rawValue: typeRaw) else { continue }
+                settings.isSystemPromptCustomized = !ModelConfig.isAnyShippedProfilePrompt(
+                    settings.systemPrompt,
+                    type: type
+                )
+                migrated[key]?[typeRaw] = settings
+            }
+        }
+        return migrated
     }
 
     private func saveToStorage() {

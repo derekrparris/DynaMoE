@@ -1327,9 +1327,7 @@ struct SettingsSheetView: View {
                             maxNewTokens = settings.maxNewTokens
                             systemPrompt = ModelConfig.resolvedSystemPrompt(
                                 profilePrompt: settings.systemPrompt,
-                                type: newProfile,
-                                modelName: modelKey,
-                                modelPath: activeModelPath
+                                isCustomized: settings.promptIsCustomized(type: newProfile, modelName: modelKey)
                             )
                             jetSpecEnabled = settings.jetSpecEnabled
                             jetSpecMaxDepth = settings.jetSpecMaxDepth
@@ -1547,7 +1545,23 @@ struct SettingsSheetView: View {
                         }
 
                         Button("Reset to Default") {
-                            systemPrompt = ModelConfig.getUserDefaultSystemPrompt()
+                            // The prompt the app applies when the profile is on
+                            // its shipped prompt: the saved user default when
+                            // one exists, the shipped prompt otherwise. It used
+                            // to fall back to the generic "You are a helpful AI
+                            // assistant." even with nothing saved — not a
+                            // shipped prompt — so pressing the banner's Save
+                            // afterwards stored that fallback into the profile
+                            // as a "customization".
+                            let shipped = ModelConfig.shippedProfilePrompt(
+                                type: activeProfile,
+                                modelName: activeModelPath ?? localModelManager.defaultModelId,
+                                modelPath: activeModelPath
+                            )
+                            systemPrompt = ModelConfig.resolvedSystemPrompt(
+                                profilePrompt: shipped,
+                                isCustomized: false
+                            )
                         }
                         .buttonStyle(.plain)
                         .font(.caption2)
@@ -3234,14 +3248,42 @@ struct SettingsSheetView: View {
     }
 
     private func saveProfileDraft(model: DiscoveredModel, type: ModelProfileType) {
-        profileManager.saveProfile(for: model.id, type: type, settings: editingDraft)
+        // The editor lets the user edit the profile prompt directly, so the
+        // customization flag is derived from the draft as saved: a prompt equal
+        // to the shipped text is not a customization (store the shipped text,
+        // so the profile keeps deferring to the saved user default), anything
+        // else is stored verbatim as one. The user-default rule does NOT apply
+        // here — the profile editor is the per-profile surface, not the global
+        // default one.
+        var draft = editingDraft
+        let shipped = ModelConfig.shippedProfilePrompt(
+            type: type,
+            modelName: model.id,
+            modelPath: model.snapshotPath
+        )
+        let isShipped = ModelConfig.isShippedProfilePrompt(
+            editingDraft.systemPrompt,
+            type: type,
+            modelName: model.id,
+            modelPath: model.snapshotPath
+        )
+        if isShipped { draft.systemPrompt = shipped }
+        draft.isSystemPromptCustomized = !isShipped
+        profileManager.saveProfile(
+            for: model.id,
+            type: type,
+            settings: draft,
+            modelPath: model.snapshotPath
+        )
+        // Show what was actually stored, so the editor and the profile agree.
+        editingDraft = draft
         profileFeedbackText = "Saved \(type.rawValue) Profile!"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
             profileFeedbackText = nil
         }
         let isCurrentActive = isActiveGenerationModel(model)
         if isCurrentActive && type == activeProfile {
-            applyDraftToActiveSession()
+            applyDraftToActiveSession(model: model)
         }
     }
 
@@ -3277,7 +3319,7 @@ struct SettingsSheetView: View {
             // had just edited it there would have it replaced by a button that
             // says nothing about prompts. "Apply to Session" still writes all of
             // it, because that is what it is for.
-            applyDraftToActiveSession(includingSystemPrompt: false)
+            applyDraftToActiveSession(model: model, includingSystemPrompt: false)
         }
     }
 
@@ -3287,7 +3329,10 @@ struct SettingsSheetView: View {
     /// things: Apply to Session copies the profile wholesale, while Reset to
     /// Defaults must not silently replace a prompt the user typed in the
     /// composer.
-    private func applyDraftToActiveSession(includingSystemPrompt: Bool = true) {
+    private func applyDraftToActiveSession(
+        model: DiscoveredModel,
+        includingSystemPrompt: Bool = true
+    ) {
         temperature = editingDraft.temperature
         topP = editingDraft.topP
         minP = editingDraft.minP
@@ -3296,11 +3341,20 @@ struct SettingsSheetView: View {
         presencePenalty = editingDraft.presencePenalty
         maxNewTokens = editingDraft.maxNewTokens
         if includingSystemPrompt {
+            // The draft is what the editor shows, so the customization flag is
+            // derived from the draft's prompt as edited — not from the stored
+            // flag, which an unsaved edit in the editor would leave stale.
+            // The name/path pair is the EDITED model's own, never the window's
+            // active path: `defaultFor`'s cloud gate reads the path, and a
+            // mismatched pair would answer for the wrong family.
             systemPrompt = ModelConfig.resolvedSystemPrompt(
                 profilePrompt: editingDraft.systemPrompt,
-                type: inspectingProfileType,
-                modelName: activeModelPath ?? localModelManager.defaultModelId,
-                modelPath: activeModelPath
+                isCustomized: !ModelConfig.isShippedProfilePrompt(
+                    editingDraft.systemPrompt,
+                    type: inspectingProfileType,
+                    modelName: model.id,
+                    modelPath: model.snapshotPath
+                )
             )
         }
         jetSpecEnabled = editingDraft.jetSpecEnabled
@@ -3310,6 +3364,16 @@ struct SettingsSheetView: View {
     }
 
     private func saveCurrentGenerationToProfile(modelId: String?) {
+        // Store the SHIPPED prompt when the live prompt is just the saved user
+        // default: freezing the global default into the profile would make the
+        // next "Save as Default" look like it did not persist. The flag rides
+        // with the prompt so the resolve path never re-derives it from text.
+        let storedPrompt = ModelConfig.profilePromptToStore(
+            livePrompt: systemPrompt,
+            type: activeProfile,
+            modelName: modelId,
+            modelPath: activeModelPath
+        )
         let settings = GenerationProfileSettings(
             temperature: temperature,
             topP: topP,
@@ -3318,21 +3382,19 @@ struct SettingsSheetView: View {
             repetitionPenalty: repetitionPenalty,
             presencePenalty: presencePenalty,
             maxNewTokens: maxNewTokens,
-            // Store the SHIPPED prompt when the live prompt is just the saved
-            // user default: freezing the global default into the profile would
-            // make the next "Save as Default" look like it did not persist.
-            systemPrompt: ModelConfig.profilePromptToStore(
-                livePrompt: systemPrompt,
-                type: activeProfile,
-                modelName: modelId,
-                modelPath: activeModelPath
-            ),
+            systemPrompt: storedPrompt.prompt,
+            isSystemPromptCustomized: storedPrompt.isCustomized,
             jetSpecEnabled: jetSpecEnabled,
             jetSpecMaxDepth: jetSpecMaxDepth,
             jetSpecBranchingFactor: jetSpecBranchingFactor,
             jetSpecMaxExpertCap: jetSpecMaxExpertCap
         )
-        profileManager.saveProfile(for: modelId, type: activeProfile, settings: settings)
+        profileManager.saveProfile(
+            for: modelId,
+            type: activeProfile,
+            settings: settings,
+            modelPath: activeModelPath
+        )
         profileFeedbackText = "Saved to \(activeProfile.rawValue) Profile!"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
             profileFeedbackText = nil
@@ -3625,7 +3687,7 @@ struct SettingsSheetView: View {
                 if isCurrentActive {
                     Button(action: {
                         activeProfile = inspectingProfileType
-                        applyDraftToActiveSession()
+                        applyDraftToActiveSession(model: model)
                         profileFeedbackText = "Applied to Session!"
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                             profileFeedbackText = nil

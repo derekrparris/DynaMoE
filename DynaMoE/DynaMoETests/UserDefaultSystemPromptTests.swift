@@ -10,11 +10,18 @@
 //  clobbered — the save appeared not to persist.
 //
 //  `ModelConfig.resolvedSystemPrompt` is the rule that fixes it: a profile
-//  prompt that differs from the shipped default is a deliberate per-profile
-//  customization and wins; a profile still holding the shipped default defers
+//  flagged as customized (`isSystemPromptCustomized`) is a deliberate
+//  per-profile customization and wins; a profile on its shipped prompt defers
 //  to the user default when one has been explicitly saved. With no saved
 //  default the shipped profile prompt is used unchanged, so the Coder/Assistant
 //  distinction is preserved for anyone who never saved one.
+//
+//  The flag is STORED on the profile rather than re-derived from the prompt
+//  text on every resolve: a shipped prompt edited in a later release (the Qwen
+//  coder prompt, 478501a) would otherwise turn every existing profile still
+//  holding the old text into a "customization" and shadow the saved default.
+//  The text comparison is asked once — on save, and when a pre-flag profile is
+//  migrated — and the flag is authoritative afterwards.
 //
 //  Every case builds its own `UserDefaults` suite: the app's own domain is
 //  shared with this test host, and a probe that wrote through `.standard`
@@ -34,6 +41,17 @@ final class UserDefaultSystemPromptTests: XCTestCase {
         return (defaults, suite)
     }
 
+    /// A directory whose `config.json` has the Nanbeige 4.3 shape but whose
+    /// name says nothing about the family — a renamed copy of the checkpoint.
+    private func renamedNanbeigeDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("renamed-copy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let config = #"{"model_type":"llama","architectures":["LlamaForCausalLM"],"vocab_size":166912}"#
+        try config.write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        return dir
+    }
+
     // MARK: - The saved default is what a shipped profile prompt defers to
 
     func testASavedDefaultReplacesAShippedProfilePrompt() {
@@ -43,11 +61,10 @@ final class UserDefaultSystemPromptTests: XCTestCase {
         let saved = "You are a custom persona. Always sign off with a turtle."
         ModelConfig.setUserDefaultSystemPrompt(saved, defaults: defaults)
 
-        let shippedCoder = GenerationProfileSettings.defaultFor(type: .coder).systemPrompt
+        let shippedCoder = ModelConfig.shippedProfilePrompt(type: .coder)
         let resolved = ModelConfig.resolvedSystemPrompt(
             profilePrompt: shippedCoder,
-            type: .coder,
-            modelName: "deepseek-ai/DeepSeek-V4.1-Flash",
+            isCustomized: false,
             defaults: defaults
         )
         XCTAssertEqual(resolved, saved, "a profile still holding the shipped prompt must defer to the saved default")
@@ -61,8 +78,7 @@ final class UserDefaultSystemPromptTests: XCTestCase {
 
         let resolved = ModelConfig.resolvedSystemPrompt(
             profilePrompt: "You are a bespoke per-profile persona.",
-            type: .coder,
-            modelName: "deepseek-ai/DeepSeek-V4.1-Flash",
+            isCustomized: true,
             defaults: defaults
         )
         XCTAssertEqual(resolved, "You are a bespoke per-profile persona.",
@@ -73,16 +89,16 @@ final class UserDefaultSystemPromptTests: XCTestCase {
         let (defaults, suite) = scratchDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let shippedCoder = GenerationProfileSettings.defaultFor(type: .coder).systemPrompt
-        let shippedAssistant = GenerationProfileSettings.defaultFor(type: .assistant).systemPrompt
+        let shippedCoder = ModelConfig.shippedProfilePrompt(type: .coder)
+        let shippedAssistant = ModelConfig.shippedProfilePrompt(type: .assistant)
 
         XCTAssertEqual(
-            ModelConfig.resolvedSystemPrompt(profilePrompt: shippedCoder, type: .coder, defaults: defaults),
+            ModelConfig.resolvedSystemPrompt(profilePrompt: shippedCoder, isCustomized: false, defaults: defaults),
             shippedCoder,
             "no saved default must leave the Coder profile prompt alone"
         )
         XCTAssertEqual(
-            ModelConfig.resolvedSystemPrompt(profilePrompt: shippedAssistant, type: .assistant, defaults: defaults),
+            ModelConfig.resolvedSystemPrompt(profilePrompt: shippedAssistant, isCustomized: false, defaults: defaults),
             shippedAssistant,
             "no saved default must leave the Assistant profile prompt alone"
         )
@@ -112,6 +128,36 @@ final class UserDefaultSystemPromptTests: XCTestCase {
         XCTAssertEqual(ModelConfig.getUserDefaultSystemPrompt(defaults: defaults), "You are a saved persona.")
     }
 
+    // MARK: - The flag, not the text, decides on the resolve path
+
+    /// The release-edit hazard the flag exists for.
+    ///
+    /// A profile saved before a shipped prompt was edited still holds the OLD
+    /// text. Re-deriving "is this shipped?" by comparing against the CURRENT
+    /// shipped text would call that a customization and shadow the saved
+    /// default — reintroducing the bug this PR fixes. The stored flag says
+    /// "not customized", and that is what the resolve path reads.
+    func testAnOldShippedPromptWithTheFlagClearStillDefers() {
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        ModelConfig.setUserDefaultSystemPrompt("global default", defaults: defaults)
+
+        let oldShippedText = "You are an expert software engineer and programming assistant. Provide clear, correct, and high-performance code with minimal filler."
+        XCTAssertFalse(
+            ModelConfig.isShippedProfilePrompt(oldShippedText, type: .coder, modelName: "qwen/qwen3.8-flash-next-fp8"),
+            "precondition: the old Qwen coder text is no longer this release's shipped text"
+        )
+
+        let resolved = ModelConfig.resolvedSystemPrompt(
+            profilePrompt: oldShippedText,
+            isCustomized: false,
+            defaults: defaults
+        )
+        XCTAssertEqual(resolved, "global default",
+                       "a profile whose stored flag says shipped must defer, even if the shipped text has since changed")
+    }
+
     // MARK: - Saving the live settings to a profile must not freeze the default
 
     /// The Generation tab's Save button writes the live prompt into the active
@@ -125,7 +171,7 @@ final class UserDefaultSystemPromptTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         ModelConfig.setUserDefaultSystemPrompt("global default persona", defaults: defaults)
-        let shippedCoder = GenerationProfileSettings.defaultFor(type: .coder).systemPrompt
+        let shippedCoder = ModelConfig.shippedProfilePrompt(type: .coder)
 
         let stored = ModelConfig.profilePromptToStore(
             livePrompt: "global default persona",
@@ -133,8 +179,10 @@ final class UserDefaultSystemPromptTests: XCTestCase {
             modelName: "deepseek-ai/DeepSeek-V4.1-Flash",
             defaults: defaults
         )
-        XCTAssertEqual(stored, shippedCoder,
+        XCTAssertEqual(stored.prompt, shippedCoder,
                        "the live user default must not be frozen into the profile as a customization")
+        XCTAssertFalse(stored.isCustomized,
+                       "a profile that was on its shipped prompt must stay deferring")
     }
 
     func testSavingACustomizedLivePromptToAProfileStoresItVerbatim() {
@@ -149,7 +197,8 @@ final class UserDefaultSystemPromptTests: XCTestCase {
             modelName: "deepseek-ai/DeepSeek-V4.1-Flash",
             defaults: defaults
         )
-        XCTAssertEqual(stored, "a prompt the user typed for this profile")
+        XCTAssertEqual(stored.prompt, "a prompt the user typed for this profile")
+        XCTAssertTrue(stored.isCustomized)
     }
 
     func testWithNoSavedDefaultTheLivePromptIsStoredVerbatim() {
@@ -162,8 +211,28 @@ final class UserDefaultSystemPromptTests: XCTestCase {
             modelName: "deepseek-ai/DeepSeek-V4.1-Flash",
             defaults: defaults
         )
-        XCTAssertEqual(stored, "whatever is live")
+        XCTAssertEqual(stored.prompt, "whatever is live")
+        XCTAssertTrue(stored.isCustomized)
     }
+
+    /// A live prompt equal to the shipped text is not a customization, even
+    /// with no saved default: the profile keeps deferring to the user default.
+    func testSavingTheShippedPromptStoresItAsNotCustomized() {
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let shippedCoder = ModelConfig.shippedProfilePrompt(type: .coder)
+        let stored = ModelConfig.profilePromptToStore(
+            livePrompt: shippedCoder,
+            type: .coder,
+            modelName: "deepseek-ai/DeepSeek-V4.1-Flash",
+            defaults: defaults
+        )
+        XCTAssertEqual(stored.prompt, shippedCoder)
+        XCTAssertFalse(stored.isCustomized)
+    }
+
+    // MARK: - Shipped-prompt detection
 
     /// A seeded family profile (Ornith/Qwen/Nanbeige) stores its own shipped
     /// prompt; the resolver must compare against THAT family's shipped prompt,
@@ -174,13 +243,162 @@ final class UserDefaultSystemPromptTests: XCTestCase {
 
         ModelConfig.setUserDefaultSystemPrompt("global default", defaults: defaults)
 
-        let shippedOrnithCoder = GenerationProfileSettings.defaultFor(type: .coder, modelName: "ornith").systemPrompt
+        let shippedOrnithCoder = ModelConfig.shippedProfilePrompt(type: .coder, modelName: "ornith")
+        XCTAssertTrue(
+            ModelConfig.isShippedProfilePrompt(
+                shippedOrnithCoder,
+                type: .coder,
+                modelName: "mlx-community/ornith-1.5-9b-optiq-4bit"
+            )
+        )
         let resolved = ModelConfig.resolvedSystemPrompt(
             profilePrompt: shippedOrnithCoder,
-            type: .coder,
-            modelName: "mlx-community/ornith-1.5-9b-optiq-4bit",
+            isCustomized: false,
             defaults: defaults
         )
         XCTAssertEqual(resolved, "global default")
+    }
+
+    /// The path-resolved arm: a renamed Nanbeige copy's shipped prompt is the
+    /// NANBEIGE prompt, which the name-only resolution cannot see. Without the
+    /// second resolution the profile would look like a customization.
+    func testThePathResolvedShippedPromptCountsAsShipped() throws {
+        let dir = try renamedNanbeigeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let shippedByName = ModelConfig.shippedProfilePrompt(type: .coder, modelName: "renamed-copy")
+        let shippedByPath = ModelConfig.shippedProfilePrompt(
+            type: .coder,
+            modelName: "renamed-copy",
+            modelPath: dir.path
+        )
+        XCTAssertNotEqual(shippedByName, shippedByPath,
+                          "precondition: the renamed copy's shipped prompt differs from the generic one")
+
+        XCTAssertTrue(
+            ModelConfig.isShippedProfilePrompt(
+                shippedByPath,
+                type: .coder,
+                modelName: "renamed-copy",
+                modelPath: dir.path
+            ),
+            "a prompt equal to the path-resolved shipped text is still the shipped default"
+        )
+    }
+
+    func testProfilePromptToStoreReturnsThePathResolvedShippedPrompt() throws {
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dir = try renamedNanbeigeDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        ModelConfig.setUserDefaultSystemPrompt("global default persona", defaults: defaults)
+        let shippedByPath = ModelConfig.shippedProfilePrompt(
+            type: .coder,
+            modelName: "renamed-copy",
+            modelPath: dir.path
+        )
+
+        let stored = ModelConfig.profilePromptToStore(
+            livePrompt: "global default persona",
+            type: .coder,
+            modelName: "renamed-copy",
+            modelPath: dir.path,
+            defaults: defaults
+        )
+        XCTAssertEqual(stored.prompt, shippedByPath,
+                       "the stored prompt must be the one this model actually ships")
+        XCTAssertFalse(stored.isCustomized)
+    }
+
+    /// A cloud address ships the GENERIC prompt, never a local family's — even
+    /// when the provider's model id names one (`qwen3-coder` on Zen). A cloud
+    /// profile holding the Qwen coder text is therefore a customization.
+    func testACloudProfileResolvesToTheGenericPrompt() {
+        let genericCoder = ModelConfig.shippedProfilePrompt(type: .coder)
+        let qwenCoder = ModelConfig.shippedProfilePrompt(type: .coder, modelName: "qwen")
+        XCTAssertNotEqual(genericCoder, qwenCoder, "precondition: the Qwen coder prompt differs from the generic one")
+
+        let cloudId = "cloud-model-zen-qwen3-coder"
+        XCTAssertTrue(
+            ModelConfig.isShippedProfilePrompt(genericCoder, type: .coder, modelName: cloudId),
+            "a cloud profile holding the generic prompt is on its shipped prompt"
+        )
+        XCTAssertFalse(
+            ModelConfig.isShippedProfilePrompt(qwenCoder, type: .coder, modelName: cloudId),
+            "a cloud profile must not be answered by a local family's shipped prompt"
+        )
+    }
+
+    /// Incidental whitespace around a shipped prompt is still that prompt.
+    func testShippedPromptWithIncidentalWhitespaceCountsAsShipped() {
+        let shippedCoder = ModelConfig.shippedProfilePrompt(type: .coder)
+        XCTAssertTrue(
+            ModelConfig.isShippedProfilePrompt("  \(shippedCoder)\n", type: .coder),
+            "leading/trailing whitespace must not turn a shipped prompt into a customization"
+        )
+    }
+
+    // MARK: - Migration and reset
+
+    /// A profile decoded from storage written before the flag existed gets the
+    /// flag filled in once: a prompt equal to ANY shipped text for its type is
+    /// not a customization; anything else is.
+    func testMigrationFillsTheFlagForLegacyProfiles() throws {
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let legacy: [String: [String: GenerationProfileSettings]] = [
+            "qwen/qwen3.8-flash-next-fp8": [
+                ModelProfileType.coder.rawValue: GenerationProfileSettings(
+                    temperature: 1.0, topP: 0.95, minP: 0, topK: 20,
+                    repetitionPenalty: 1.0, maxNewTokens: 8192,
+                    systemPrompt: "You are an expert software engineer and programming assistant. Provide clear, correct, and high-performance code with minimal filler.",
+                    isSystemPromptCustomized: nil
+                )
+            ],
+            "custom/model": [
+                ModelProfileType.coder.rawValue: GenerationProfileSettings(
+                    temperature: 0.6, topP: 0.95, minP: 0, topK: 20,
+                    repetitionPenalty: 1.0, maxNewTokens: 4096,
+                    systemPrompt: "You are a bespoke per-profile persona.",
+                    isSystemPromptCustomized: nil
+                )
+            ]
+        ]
+        defaults.set(try JSONEncoder().encode(legacy), forKey: "dynamoe_model_profiles_v1")
+        // Already seeded, so `seedOfficialProfiles` does not overwrite the
+        // legacy Qwen entry this test is about.
+        defaults.set(true, forKey: "dynamoe_seeded_official_profiles_v3")
+
+        let manager = ModelProfileManager(defaults: defaults)
+        let migratedShipped = manager.getProfile(for: "qwen/qwen3.8-flash-next-fp8", type: .coder)
+        XCTAssertEqual(migratedShipped.isSystemPromptCustomized, false,
+                       "a legacy profile holding a shipped prompt is not a customization")
+        let migratedCustom = manager.getProfile(for: "custom/model", type: .coder)
+        XCTAssertEqual(migratedCustom.isSystemPromptCustomized, true,
+                       "a legacy profile holding anything else is a customization")
+    }
+
+    /// Reset puts the profile back on its shipped prompt, so it defers again.
+    func testResetProfileClearsTheCustomizationFlag() {
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let manager = ModelProfileManager(defaults: defaults)
+        var custom = manager.getProfile(for: "qwen/qwen3.8-flash-next-fp8", type: .coder)
+        custom.systemPrompt = "a prompt the user typed for this profile"
+        custom.isSystemPromptCustomized = true
+        manager.saveProfile(for: "qwen/qwen3.8-flash-next-fp8", type: .coder, settings: custom)
+        XCTAssertEqual(
+            manager.getProfile(for: "qwen/qwen3.8-flash-next-fp8", type: .coder).isSystemPromptCustomized,
+            true
+        )
+
+        manager.resetProfile(for: "qwen/qwen3.8-flash-next-fp8", type: .coder)
+        XCTAssertEqual(
+            manager.getProfile(for: "qwen/qwen3.8-flash-next-fp8", type: .coder).isSystemPromptCustomized,
+            false
+        )
     }
 }
