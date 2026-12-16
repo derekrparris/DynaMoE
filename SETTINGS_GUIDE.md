@@ -286,6 +286,7 @@ At the top of the Generation section, an active profile banner indicates which p
 DynaMoE features an intelligent **System Prompt Conjunction Engine**:
 - A few families require a specific system instruction (Ornith, DeepSeek-R1). Nanbeige 4.3 does not: its template has a Chinese default line, but that line is only the fallback for a conversation with no system message, and DynaMoE always sends one, so the persona is deliberately not injected.
 - In DynaMoE, your custom system prompt entered in Settings is never overwritten; instead, it is merged *in conjunction* with the model's mandatory instruct requirements.
+- **Which prompt is used.** The Generation tab's **User Default System Prompt** is the persona for every conversation. A profile (Models ▸ Configure Profiles) carries its own **Profile System Prompt**: if you customized that prompt, the profile's prompt wins; if the profile is still on its shipped prompt, the saved User Default System Prompt is used instead. With no saved default, the shipped Coder/Assistant prompts apply unchanged. Pressing **Save** in the Generation tab's Active Profile banner stores the shipped prompt (not the live default) when the profile was still on its shipped prompt, so the profile keeps deferring to the User Default System Prompt.
 - Example merged prompt:
   ```text
   [Model Instruct Persona: You are Ornith, a helpful AI assistant developed by...]

@@ -1038,18 +1038,260 @@ public struct ModelConfig: Codable {
 
     public static let userDefaultSystemPromptKey = "dynamoe_user_default_system_prompt"
 
+    /// Whether the user has explicitly saved a default system prompt.
+    ///
+    /// Distinct from `getUserDefaultSystemPrompt()`'s fallback: that answers
+    /// "You are a helpful AI assistant." when nothing was saved, which must NOT
+    /// override the shipped profile prompts. Only an explicit save does.
+    ///
+    /// The public predicate for "was a default explicitly saved". The resolve
+    /// path (`resolvedSystemPrompt`) and `profilePromptToStore` do not call it:
+    /// they read `savedUserDefaultSystemPrompt` directly — the same helper this
+    /// wraps — so the answer and the text cannot drift apart.
+    public static func hasUserDefaultSystemPrompt(defaults: UserDefaults = .standard) -> Bool {
+        savedUserDefaultSystemPrompt(defaults: defaults) != nil
+    }
+
     /// Reads the saved user default system prompt from UserDefaults
-    public static func getUserDefaultSystemPrompt() -> String {
-        let saved = UserDefaults.standard.string(forKey: userDefaultSystemPromptKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let saved = saved, !saved.isEmpty {
-            return saved
-        }
-        return "You are a helpful AI assistant."
+    public static func getUserDefaultSystemPrompt(defaults: UserDefaults = .standard) -> String {
+        savedUserDefaultSystemPrompt(defaults: defaults) ?? "You are a helpful AI assistant."
+    }
+
+    /// The saved user default, trimmed, or nil when nothing (or only
+    /// whitespace) was saved. The ONE place the key is read and trimmed, so
+    /// `hasUserDefaultSystemPrompt` and `getUserDefaultSystemPrompt` cannot
+    /// drift apart.
+    private static func savedUserDefaultSystemPrompt(defaults: UserDefaults) -> String? {
+        let saved = defaults.string(forKey: userDefaultSystemPromptKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let saved, !saved.isEmpty else { return nil }
+        return saved
     }
 
     /// Persists the user's default system prompt to UserDefaults
-    public static func setUserDefaultSystemPrompt(_ prompt: String) {
-        UserDefaults.standard.set(prompt.trimmingCharacters(in: .whitespacesAndNewlines), forKey: userDefaultSystemPromptKey)
+    public static func setUserDefaultSystemPrompt(_ prompt: String, defaults: UserDefaults = .standard) {
+        defaults.set(prompt.trimmingCharacters(in: .whitespacesAndNewlines), forKey: userDefaultSystemPromptKey)
+    }
+
+    /// The system prompt a profile should actually apply to the live session.
+    ///
+    /// The "User Default System Prompt" (Settings ▸ Generation) is the persona
+    /// for every conversation, but a profile carries its own `systemPrompt` and
+    /// `applyProfile` writes that into the live session on every model switch,
+    /// profile switch, session selection and launch. Every seeded profile stores
+    /// the SHIPPED prompt, so without this resolution the saved user default was
+    /// written to UserDefaults and then immediately overwritten by the profile's
+    /// shipped text — "Save as Default" appeared to do nothing.
+    ///
+    /// Resolution: a profile whose `isSystemPromptCustomized` flag is set is a
+    /// deliberate per-profile customization and wins. A profile on its shipped
+    /// prompt defers to the user default when one has been explicitly saved
+    /// (`savedUserDefaultSystemPrompt`, the read `hasUserDefaultSystemPrompt`
+    /// wraps). With no saved default the shipped profile prompt is used
+    /// unchanged, so the Coder/Assistant distinction is preserved for anyone
+    /// who never saved one.
+    ///
+    /// The flag is STORED on the profile rather than re-derived by comparing
+    /// `profilePrompt` against the current shipped text: a shipped prompt edited
+    /// in a later release (the Qwen coder prompt, 478501a) would otherwise turn
+    /// every existing profile still holding the old text into a "customization"
+    /// and shadow the saved default — reintroducing this exact bug. The
+    /// comparison is asked once, when the profile is saved or migrated
+    /// (`isShippedProfilePrompt`), and the flag is authoritative afterwards.
+    public static func resolvedSystemPrompt(
+        profilePrompt: String,
+        isCustomized: Bool,
+        defaults: UserDefaults = .standard
+    ) -> String {
+        guard !isCustomized else { return profilePrompt }
+        // One read of the key: the saved default when there is one, else the
+        // profile's own prompt. `getUserDefaultSystemPrompt`'s fallback text is
+        // deliberately not consulted here — it is not an explicit save.
+        return savedUserDefaultSystemPrompt(defaults: defaults) ?? profilePrompt
+    }
+
+    /// The prompt this release ships for `type` on the model `modelName` /
+    /// `modelPath` names.
+    ///
+    /// `modelPath` must be THAT model's own path (or nil): `defaultFor`'s cloud
+    /// gate reads it, so a path belonging to a different model would answer for
+    /// the wrong family.
+    public static func shippedProfilePrompt(
+        type: ModelProfileType,
+        modelName: String? = nil,
+        modelPath: String? = nil
+    ) -> String {
+        GenerationProfileSettings.defaultFor(
+            type: type,
+            modelName: modelName,
+            modelPath: modelPath
+        ).systemPrompt
+    }
+
+    /// Whether `prompt` is the shipped prompt for this profile's model and type.
+    ///
+    /// Asked when a profile is SAVED (the user's edit compared against the
+    /// shipped text the editor shows) and when a pre-flag profile is migrated —
+    /// never on the resolve path, which reads the stored
+    /// `isSystemPromptCustomized` flag. That is what keeps a shipped prompt
+    /// edited in a later release from turning every existing profile still
+    /// holding the old text into a "customization".
+    ///
+    /// Both resolutions are compared: `getProfile` resolves a profile by name
+    /// (no path), while `resetProfile` can store a family default resolved with
+    /// the path (a renamed Nanbeige copy). A prompt equal to either shipped text
+    /// is still the shipped default, not a customization.
+    public static func isShippedProfilePrompt(
+        _ prompt: String,
+        type: ModelProfileType,
+        modelName: String? = nil,
+        modelPath: String? = nil
+    ) -> Bool {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shippedByName = shippedProfilePrompt(type: type, modelName: modelName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == shippedByName { return true }
+        // No path means no second resolution to ask — and no snapshot stat.
+        guard let modelPath, !modelPath.isEmpty else { return false }
+        let shippedByPath = shippedProfilePrompt(
+            type: type,
+            modelName: modelName,
+            modelPath: modelPath
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == shippedByPath
+    }
+
+    /// Every prompt this release ships for `type`, across all local families.
+    ///
+    /// Used only to migrate a profile saved before `isSystemPromptCustomized`
+    /// existed: a pre-flag profile holding ANY shipped text (including a family
+    /// prompt edited in an earlier release) is on a shipped prompt, not a
+    /// customization. The stored flag is authoritative afterwards.
+    ///
+    /// Known limitation: this list can only know the texts THIS release ships.
+    /// A family prompt edited in an earlier release to a text that matches no
+    /// current shipped text (the old Qwen coder text is recognised only because
+    /// it coincides with the generic/ornith text) would be misclassified as a
+    /// customization during migration. Migration runs once, so the flag it
+    /// writes is authoritative from then on.
+    ///
+    /// The scan is over `GenerationProfileSettings.localFamilyProfileNames`,
+    /// the family set `defaultFor` gates on — that function is the source of
+    /// truth for the prompts themselves, and the list lives next to it so a
+    /// family added to the gate is added to the scan in the same edit.
+    public static func shippedProfilePrompts(type: ModelProfileType) -> [String] {
+        var prompts: [String] = []
+        var names: [String?] = [nil]
+        names.append(contentsOf: GenerationProfileSettings.localFamilyProfileNames)
+        for name in names {
+            let prompt = shippedProfilePrompt(type: type, modelName: name)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prompts.contains(prompt) { prompts.append(prompt) }
+        }
+        return prompts
+    }
+
+    /// Whether `prompt` is any shipped prompt for `type` (see
+    /// `shippedProfilePrompts`). Migration only.
+    public static func isAnyShippedProfilePrompt(_ prompt: String, type: ModelProfileType) -> Bool {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return shippedProfilePrompts(type: type).contains(trimmed)
+    }
+
+    /// Whether two prompts are the same text, ignoring incidental whitespace.
+    public static func promptsMatch(_ a: String, _ b: String) -> Bool {
+        a.trimmingCharacters(in: .whitespacesAndNewlines)
+            == b.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The customization flag to store for a profile-editor draft, given the
+    /// profile currently stored for the same model and type.
+    ///
+    /// The editor loads the STORED profile, so an untouched draft prompt is the
+    /// stored text — which, for a profile saved before a shipped prompt was
+    /// edited in a later release, is the OLD shipped text. Re-deriving the flag
+    /// from that text would flip the profile to "customized" on an unrelated
+    /// save (tweak temperature, hit Save) and shadow the saved user default —
+    /// the exact bug the stored flag exists to prevent. So the stored flag is
+    /// preserved while the draft prompt is unchanged from the stored prompt; the
+    /// text comparison is asked only when the user actually edited the prompt.
+    public static func profilePromptCustomization(
+        draftPrompt: String,
+        storedPrompt: String,
+        storedIsCustomized: Bool?,
+        type: ModelProfileType,
+        modelName: String? = nil,
+        modelPath: String? = nil
+    ) -> Bool {
+        if promptsMatch(draftPrompt, storedPrompt), let storedIsCustomized {
+            return storedIsCustomized
+        }
+        return !isShippedProfilePrompt(draftPrompt, type: type, modelName: modelName, modelPath: modelPath)
+    }
+
+    /// The prompt — and the customization flag — to STORE in a profile when the
+    /// live settings are saved to it.
+    ///
+    /// The Generation tab's Save button writes the live `systemPrompt` into the
+    /// active profile. When that live prompt is just the saved user default
+    /// (because the profile was still on its shipped prompt), storing it would
+    /// turn the global default into a per-profile customization — and the next
+    /// time the user default changes, the frozen copy would win and the save
+    /// would look like it did not persist again. Store the shipped prompt with
+    /// `isCustomized: false` instead, so the profile keeps deferring to the user
+    /// default. A live prompt equal to the shipped prompt is likewise not a
+    /// customization; anything else is stored as one (trimmed).
+    ///
+    /// `storedProfile` is the profile currently stored for this model and type
+    /// (the caller reads it from `ModelProfileManager.getProfile`). It is what
+    /// tells "the live prompt is the saved default because the profile was on
+    /// its shipped prompt" apart from "the live prompt is the saved default
+    /// because the user customized the profile to that text": when the live
+    /// prompt equals the stored prompt, the stored flag is authoritative and the
+    /// customization is kept. Without it, a customized profile whose prompt
+    /// happens to equal the saved default would be silently demoted to the
+    /// shipped prompt.
+    ///
+    /// `modelPath` must be the path of the model `modelName` identifies (or
+    /// nil) — see `shippedProfilePrompt`.
+    ///
+    /// A customization is returned trimmed, matching
+    /// `setUserDefaultSystemPrompt`: trailing whitespace from the `TextEditor`
+    /// is not part of it. An UNCHANGED prompt is returned as the profile
+    /// already stores it, verbatim — trimming there would rewrite stored text
+    /// on a save that never touched the prompt.
+    public static func profilePromptToStore(
+        livePrompt: String,
+        type: ModelProfileType,
+        modelName: String? = nil,
+        modelPath: String? = nil,
+        storedProfile: GenerationProfileSettings? = nil,
+        defaults: UserDefaults = .standard
+    ) -> (prompt: String, isCustomized: Bool) {
+        let liveTrimmed = livePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The live prompt is exactly what the profile already stores: the stored
+        // flag is authoritative. A customized profile whose prompt equals the
+        // saved user default keeps its customization; a profile on its shipped
+        // prompt keeps deferring, even when the shipped text has since changed.
+        if let storedProfile,
+           let storedFlag = storedProfile.isSystemPromptCustomized,
+           promptsMatch(livePrompt, storedProfile.systemPrompt) {
+            return (storedProfile.systemPrompt, storedFlag)
+        }
+        if let savedDefault = savedUserDefaultSystemPrompt(defaults: defaults),
+           liveTrimmed == savedDefault {
+            return (
+                shippedProfilePrompt(type: type, modelName: modelName, modelPath: modelPath),
+                false
+            )
+        }
+        if isShippedProfilePrompt(livePrompt, type: type, modelName: modelName, modelPath: modelPath) {
+            return (
+                shippedProfilePrompt(type: type, modelName: modelName, modelPath: modelPath),
+                false
+            )
+        }
+        return (liveTrimmed, true)
     }
 
     /// Returns the required system prompt mandatory for specific models to function properly (e.g. Nanbeige instruct tuning)

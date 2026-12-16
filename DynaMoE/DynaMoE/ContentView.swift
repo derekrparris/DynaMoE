@@ -1142,30 +1142,23 @@ struct ContentView: View {
         self.repetitionPenalty = settings.repetitionPenalty
         self.presencePenalty = settings.presencePenalty
         self.maxNewTokens = settings.maxNewTokens
-        self.systemPrompt = settings.systemPrompt
+        // The profile's prompt is the shipped default unless the user customized
+        // it in Models ▸ Configure Profiles. When it is still the shipped text,
+        // the saved User Default System Prompt (Settings ▸ Generation) wins —
+        // otherwise "Save as Default" was written to UserDefaults and then
+        // overwritten here on every model switch, profile switch, session
+        // selection and launch.
+        //
+        // The customization flag is STORED on the profile, so this reads no
+        // shipped text and stats no snapshot: the resolve path is pure.
+        self.systemPrompt = ModelConfig.resolvedSystemPrompt(
+            profilePrompt: settings.systemPrompt,
+            isCustomized: settings.promptIsCustomized(type: profile, modelName: modelKey)
+        )
         self.jetSpecEnabled = settings.jetSpecEnabled
         self.jetSpecMaxDepth = settings.jetSpecMaxDepth
         self.jetSpecBranchingFactor = settings.jetSpecBranchingFactor
         self.jetSpecMaxExpertCap = settings.jetSpecMaxExpertCap
-    }
-
-    private func saveCurrentSettingsToProfile(_ profile: ModelProfileType, for modelIdentifier: String? = nil) {
-        let modelKey = modelIdentifier ?? activeModelDisplayName ?? localModelManager.defaultModelId
-        let settings = GenerationProfileSettings(
-            temperature: self.temperature,
-            topP: self.topP,
-            minP: self.minP,
-            topK: self.topK,
-            repetitionPenalty: self.repetitionPenalty,
-            presencePenalty: self.presencePenalty,
-            maxNewTokens: self.maxNewTokens,
-            systemPrompt: self.systemPrompt,
-            jetSpecEnabled: self.jetSpecEnabled,
-            jetSpecMaxDepth: self.jetSpecMaxDepth,
-            jetSpecBranchingFactor: self.jetSpecBranchingFactor,
-            jetSpecMaxExpertCap: self.jetSpecMaxExpertCap
-        )
-        ModelProfileManager.shared.saveProfile(for: modelKey, type: profile, settings: settings)
     }
 
     /// Starts a model switch. Returns the task that finishes once the requested
