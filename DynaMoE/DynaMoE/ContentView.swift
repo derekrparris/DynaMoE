@@ -633,12 +633,12 @@ struct ContentView: View {
     @State private var sessionStorage = SessionStorage([
         // The launch placeholder is replaced by the history load on a normal
         // start; when history is unavailable it stays, so it snapshots the
-        // system default like any other new chat.
-        // nil when the setting is unset, so an unset default stays "inherit"
-        // rather than becoming an explicit "no directory".
+        // system default exactly as `onNewChat` does. `""` when no default is
+        // set: a chat created now records "no directory" and does not start
+        // following a default the operator sets later.
         ChatSession(
             title: "New Chat",
-            workingDirectory: UserDefaults.standard.string(forKey: "dynamoe_agent_working_directory")
+            workingDirectory: UserDefaults.standard.string(forKey: MCPManager.workspaceKey) ?? ""
         )
     ])
     /// Bumped on every `sessions` mutation, whole-value or in place. Watching this
@@ -690,7 +690,7 @@ struct ContentView: View {
     @AppStorage("dynamoe_thinking_enabled") private var defaultThinkingEnabled: Bool = true
     @AppStorage("dynamoe_thinking_effort") private var defaultThinkingEffort: String = ThinkingEffort.high.rawValue
     @AppStorage("dynamoe_agent_tools_enabled") private var defaultAgentToolsEnabled: Bool = false
-    @AppStorage("dynamoe_agent_working_directory") private var agentWorkingDirectory: String = ""
+    @AppStorage(MCPManager.workspaceKey) private var agentWorkingDirectory: String = ""
     @AppStorage("dynamoe_max_tool_output_length") private var maxToolOutputLength: Int = 4000
     /// Observed only so a Turbo flip is announced and logged wherever it came
     /// from: the composer pill, Settings, the approval card, or the plan
@@ -2695,12 +2695,19 @@ struct ContentView: View {
                 )
                 .navigationSplitViewColumnWidth(min: max(180, 220 * zoomManager.zoomScale), ideal: max(210, 260 * zoomManager.zoomScale), max: max(260, 320 * zoomManager.zoomScale))
             } detail: {
+                // The conversation the composer is showing. Resolved once so
+                // every per-session fact below names the SAME session.
+                let visibleSessionId = selectedSessionId ?? sessions.first?.id
                 let chatDetail: ChatDetailView = ChatDetailView(
                     session: activeSessionBinding,
                     promptText: $chatPromptText,
-                    isGenerating: turns.record(selectedSessionId ?? sessions.first?.id) != nil,
+                    isGenerating: turns.record(visibleSessionId) != nil,
                     isModeChangeLocked: isModeChangeLockedByVisibleTurn,
-                    compactionProgressMessageId: (selectedSessionId ?? sessions.first?.id)
+                    // Per SESSION, not per process: the working directory is
+                    // resolved per turn from the conversation, so an idle chat
+                    // can still pick its folder while another one runs.
+                    isWorkingDirectoryLocked: turns.record(visibleSessionId) != nil,
+                    compactionProgressMessageId: visibleSessionId
                         .flatMap { manualCompactions[$0]?.progressMessageId },
                     isStreamingOffDisk: isStreamingOffDisk,
                     generationSpeed: visibleTurnTelemetry.tokensPerSecond,
@@ -2765,10 +2772,8 @@ struct ContentView: View {
                     },
                     onSetThinking: setThinking,
                     onToggleAgentTools: setAgentTools,
-                    onSetWorkingDirectory: { value in
-                        if let sid = selectedSessionId ?? sessions.first?.id {
-                            setWorkingDirectory(value, sessionId: sid)
-                        }
+                    onSetWorkingDirectory: { value, sid in
+                        setWorkingDirectory(value, sessionId: sid)
                     },
                     resolvedWorkingDirectory: resolvedWorkingDirectory(for: activeSessionBinding.wrappedValue),
                     systemWorkingDirectory: agentWorkingDirectory,
@@ -5515,7 +5520,14 @@ struct ContentView: View {
                 // this point, before the record existed, so the store refused it
                 // and the line read as load-bearing while doing nothing.
                 AgentHarness.shared.reloadWebSearchIfNeeded()
-                cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(mode: sessionMode)
+                cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(
+                    mode: sessionMode,
+                    // THIS conversation's directory, the same one
+                    // `executeCloudToolCalls` hands the tools: the cloud
+                    // prompt names it so a relative path cannot resolve
+                    // against a directory the model cannot see.
+                    workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
+                )
             }
             return unwindRelayIfRefused(startCloudGeneration(
                 sessionId: currentSessionId,

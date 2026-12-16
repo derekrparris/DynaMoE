@@ -110,6 +110,60 @@ final class WorkingDirectoryTests: XCTestCase {
         XCTAssertFalse(prompt.contains("# Workspace"), prompt)
     }
 
+    /// A cloud turn assembles its own prompt, so the block has to be rendered
+    /// by `buildCloudToolGuidance` too: `executeCloudToolCalls` resolves the
+    /// per-session directory and hands it to the tools, so a cloud model whose
+    /// prompt never named it would resolve a relative path against a directory
+    /// it has no way to know.
+    func testTheCloudGuidanceNamesTheWorkingDirectoryWhenOneIsSupplied() throws {
+        let guidance = AgentHarness.shared.buildCloudToolGuidance(
+            mode: .code,
+            workingDirectory: URL(fileURLWithPath: "/tmp/project-a")
+        )
+        XCTAssertTrue(guidance.contains("# Workspace"), guidance)
+        XCTAssertTrue(guidance.contains("Working directory: /tmp/project-a"), guidance)
+        XCTAssertTrue(guidance.contains("Relative paths in tool calls resolve against this directory."), guidance)
+        // Same placement as the local prompt: after the tool block.
+        let tools = try XCTUnwrap(guidance.range(of: "# Tools"))
+        let workspace = try XCTUnwrap(guidance.range(of: "# Workspace"))
+        XCTAssertLessThan(tools.lowerBound, workspace.lowerBound)
+    }
+
+    func testTheCloudGuidanceOmitsTheWorkspaceBlockWhenNoDirectoryIsSupplied() {
+        let guidance = AgentHarness.shared.buildCloudToolGuidance(mode: .code)
+        XCTAssertFalse(guidance.contains("# Workspace"), guidance)
+    }
+
+    /// The dialect prompts' path rule must not point at a `# Workspace` section
+    /// that was not rendered: with no directory the prompt has no such heading,
+    /// and a rule that names one teaches the model to distrust the prompt.
+    func testTheDialectPathRuleNamesTheWorkspaceSectionOnlyWhenOneIsRendered() {
+        let withDirectory = AgentHarness.shared.buildSystemPrompt(
+            baseSystem: "You are a test assistant.",
+            mode: .code,
+            workingDirectory: URL(fileURLWithPath: "/tmp/project-a")
+        )
+        XCTAssertTrue(withDirectory.contains("# Workspace"), withDirectory)
+        XCTAssertTrue(
+            withDirectory.contains("a relative path resolves against the directory named in the `# Workspace` section"),
+            withDirectory
+        )
+
+        let without = AgentHarness.shared.buildSystemPrompt(
+            baseSystem: "You are a test assistant.",
+            mode: .code
+        )
+        XCTAssertFalse(without.contains("# Workspace"), without)
+        XCTAssertFalse(
+            without.contains("named in the `# Workspace` section"),
+            "no workspace block was rendered, so no rule may name one"
+        )
+        XCTAssertTrue(
+            without.contains("never assume the working directory already contains the file"),
+            without
+        )
+    }
+
     /// The workspace block must sit OUTSIDE the span `refreshingLoadedToolsSection`
     /// rewrites (between `# Tools` and the subagent heading), or a `tools_load`
     /// mid-run would delete it and break the "refreshed == freshly built" rule.
@@ -124,6 +178,38 @@ final class WorkingDirectoryTests: XCTestCase {
         XCTAssertTrue(refreshed.contains("# Workspace"), refreshed)
         XCTAssertTrue(refreshed.contains("Working directory: /tmp/project-a"), refreshed)
         XCTAssertEqual(refreshed, prompt, "an unchanged registry must leave the prompt byte-identical")
+    }
+
+    // MARK: - Subagent inheritance
+
+    /// `spawn_subagent` inherits the turn's directory: `executeTool` hands the
+    /// tool the resolved per-conversation URL, and the legacy pipeline passes
+    /// it straight through to the instance. `backend: "legacy"` is pinned so
+    /// the case never reads the operator's Settings value.
+    @MainActor
+    func testASpawnedSubagentInheritsTheTurnsDirectory() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dynamoe-wd-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let result = try await SpawnSubagentTool().execute(
+            arguments: [
+                "role": "Shader Optimizer",
+                "task_description": "Analyze vector alignment in compute kernel",
+                "run_in_background": false,
+                "backend": "legacy"
+            ],
+            workingDirectory: directory,
+            maxOutputLength: 4_000
+        )
+        XCTAssertFalse(result.isCompleted)
+        let spawned = SubagentManager.shared.allSubagents.first {
+            $0.role == "Shader Optimizer" && $0.workingDirectory == directory
+        }
+        XCTAssertNotNil(spawned, "the spawn must inherit the turn's working directory")
+        spawned?.cancel(reason: "test teardown")
+        SubagentManager.shared.clearCompleted()
     }
 
     // MARK: - Helpers

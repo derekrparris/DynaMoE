@@ -27,6 +27,12 @@ struct ChatDetailView: View {
     /// it is disabled for the duration instead of offering a change the app will
     /// refuse.
     var isModeChangeLocked: Bool = false
+    /// True while a turn is live in THIS conversation. The working directory is
+    /// resolved per turn from the session, so its lock is per session too —
+    /// unlike `isModeChangeLocked`, which guards the process-global agent mode
+    /// and has to stay process-wide. Two sessions can run at once, and the idle
+    /// one must still be able to pick its folder.
+    var isWorkingDirectoryLocked: Bool = false
     /// The progress bubble /compact is streaming its summary into, or nil.
     /// Rendering flags are scoped to this message id, never a bare
     /// "compacting" boolean, so historical bubbles keep their settled
@@ -299,7 +305,12 @@ struct ChatDetailView: View {
     /// Sets THIS conversation's working directory. `nil` restores inheritance
     /// of the system default, `""` clears it (no directory), a path pins it.
     /// The system setting is not touched: it is the default new chats inherit.
-    var onSetWorkingDirectory: ((String?) -> Void)? = nil
+    ///
+    /// The session id travels WITH the value rather than being re-read from the
+    /// selection at the call site: the folder panel is modal today, but a
+    /// non-modal panel would let the selection move under it and apply the
+    /// choice to the wrong conversation.
+    var onSetWorkingDirectory: ((String?, UUID) -> Void)? = nil
     /// The directory this conversation's tools run in, already resolved
     /// (session value, else the system default). Empty = none.
     var resolvedWorkingDirectory: String = ""
@@ -971,6 +982,17 @@ struct ChatDetailView: View {
         session?.workingDirectory
     }
 
+    /// True when a directory is pinned but no longer exists on disk (deleted or
+    /// moved). The tools would fail at spawn on every `shell_run`, so the pill
+    /// says so before a turn burns steps on it.
+    private var workingDirectoryIsMissing: Bool {
+        let path = resolvedWorkingDirectory
+        guard !path.isEmpty else { return false }
+        var isDirectory: ObjCBool = false
+        return !FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+            || !isDirectory.boolValue
+    }
+
     /// What the pill shows: the directory's name, or "Workspace" when there is
     /// none. The full path lives in the tooltip — the pill is a glance.
     private var workingDirectoryLabel: String {
@@ -993,7 +1015,7 @@ struct ChatDetailView: View {
     /// mid-run would leave the prompt and the tools disagreeing.
     private var workingDirectoryMenu: some View {
         Menu {
-            Button(action: { onSetWorkingDirectory?(nil) }) {
+            Button(action: { setWorkingDirectory(nil) }) {
                 HStack {
                     if sessionWorkingDirectory == nil {
                         Image(systemName: "checkmark")
@@ -1012,7 +1034,7 @@ struct ChatDetailView: View {
                 Label("Choose Folder…", systemImage: "folder.badge.plus")
             }
 
-            Button(action: { onSetWorkingDirectory?("") }) {
+            Button(action: { setWorkingDirectory("") }) {
                 HStack {
                     if sessionWorkingDirectory == "" {
                         Image(systemName: "checkmark")
@@ -1028,9 +1050,13 @@ struct ChatDetailView: View {
             }
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: resolvedWorkingDirectory.isEmpty ? "folder" : "folder.fill")
+                Image(systemName: workingDirectoryIsMissing
+                      ? "folder.badge.questionmark"
+                      : (resolvedWorkingDirectory.isEmpty ? "folder" : "folder.fill"))
                     .font(.system(size: max(8.5, 10 * zoomManager.zoomScale)))
-                    .foregroundColor(resolvedWorkingDirectory.isEmpty ? .secondary : .teal)
+                    .foregroundColor(workingDirectoryIsMissing
+                                     ? .orange
+                                     : (resolvedWorkingDirectory.isEmpty ? .secondary : .teal))
                 Text(workingDirectoryLabel)
                     .font(.system(size: max(9.5, 11.5 * zoomManager.zoomScale), weight: .medium))
                     .foregroundColor(resolvedWorkingDirectory.isEmpty ? .secondary : .primary)
@@ -1043,28 +1069,36 @@ struct ChatDetailView: View {
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 4.5)
-            .background(resolvedWorkingDirectory.isEmpty ? Color.secondary.opacity(0.08) : Color.teal.opacity(0.12))
+            .background(workingDirectoryIsMissing
+                        ? Color.orange.opacity(0.12)
+                        : (resolvedWorkingDirectory.isEmpty ? Color.secondary.opacity(0.08) : Color.teal.opacity(0.12)))
             .cornerRadius(10)
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .stroke(resolvedWorkingDirectory.isEmpty ? Color.clear : Color.teal.opacity(0.3), lineWidth: 1)
+                    .stroke(workingDirectoryIsMissing
+                            ? Color.orange.opacity(0.4)
+                            : (resolvedWorkingDirectory.isEmpty ? Color.clear : Color.teal.opacity(0.3)),
+                            lineWidth: 1)
             )
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .disabled(isModeChangeLocked)
-        .opacity(isModeChangeLocked ? 0.45 : 1)
+        .disabled(isWorkingDirectoryLocked)
+        .opacity(isWorkingDirectoryLocked ? 0.45 : 1)
         .help(workingDirectoryHelp)
         .accessibilityLabel("Working directory: \(workingDirectoryLabel)")
         .transition(.opacity.combined(with: .scale))
     }
 
     private var workingDirectoryHelp: String {
-        if isModeChangeLocked {
+        if isWorkingDirectoryLocked {
             return "The working directory cannot change while a turn is running in this chat."
         }
         if resolvedWorkingDirectory.isEmpty {
             return "No working directory: tools run in the app's own directory. Choose a folder to give this chat a project."
+        }
+        if workingDirectoryIsMissing {
+            return "This folder no longer exists on disk: \(resolvedWorkingDirectory)\nChoose another folder or clear it — tools would fail at spawn."
         }
         // Reaching here means the directory is non-empty, so the session value
         // is either a path (set for this chat) or nil (inherited).
@@ -1086,8 +1120,15 @@ struct ChatDetailView: View {
             panel.directoryURL = URL(fileURLWithPath: resolvedWorkingDirectory)
         }
         if panel.runModal() == .OK, let url = panel.url {
-            onSetWorkingDirectory?(url.path)
+            setWorkingDirectory(url.path)
         }
+    }
+
+    /// Applies a choice to the conversation this view is showing, naming it
+    /// explicitly so the callback cannot land on a different selection.
+    private func setWorkingDirectory(_ value: String?) {
+        guard let sid = session?.id else { return }
+        onSetWorkingDirectory?(value, sid)
     }
 
     var body: some View {

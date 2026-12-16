@@ -5841,12 +5841,36 @@ public final class AgentHarness {
         )
     }
 
+    /// The `# Workspace` block both prompt builders render for a conversation
+    /// with a directory. One spelling, so the local and cloud prompts cannot
+    /// disagree about what the model is told about its cwd.
+    static func workspaceSection(for directory: URL) -> String {
+        """
+
+        # Workspace
+
+        Working directory: \(directory.path)
+        Relative paths in tool calls resolve against this directory.
+        """
+    }
+
+    /// The dialect prompts' file-path rule. It names the `# Workspace` section
+    /// only when one was rendered: the rule used to say "never assume the
+    /// working directory already contains the file" unconditionally, which
+    /// contradicted the workspace block once a conversation had a directory.
+    static func filePathRule(hasWorkspace: Bool) -> String {
+        let base = "- For any file the user names, prefer its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename"
+        return hasWorkspace
+            ? base + "; a relative path resolves against the directory named in the `# Workspace` section, so do not assume it already contains the file."
+            : base + ", and never assume the working directory already contains the file."
+    }
+
     /// Agent-mode instructions for a remote provider that calls tools through
     /// the API's native function-calling interface. Deliberately not
     /// `buildSystemPrompt`: that prompt teaches the local `<tool_call>` /
     /// `<parameter>` dialects, which would fight the wire format a cloud model
     /// is actually constrained to. Only the procedural guidance is shared.
-    public func buildCloudToolGuidance(mode: AgentMode = .code) -> String {
+    public func buildCloudToolGuidance(mode: AgentMode = .code, workingDirectory: URL? = nil) -> String {
         let loadedNow = turnLoadedTools
         let unloadedCount = tools.keys.filter { name in
             loadedNow[name] == nil
@@ -5866,6 +5890,12 @@ public final class AgentHarness {
                 canDelegate: SubagentFeatureSettings.isEnabled()
             ) + "\n"
         }
+        // The path rule names the `# Workspace` section only when one is
+        // rendered below: pointing a model at a heading that is not in its
+        // prompt is how it learns to distrust the prompt.
+        let cloudPathRule = workingDirectory == nil
+            ? "- Use absolute paths. For a file the user names, call the tool with that exact path."
+            : "- Prefer absolute paths. For a file the user names, call the tool with that exact path; a relative path resolves against the directory named in the `# Workspace` section."
         prompt += """
 
         # Tools
@@ -5874,7 +5904,7 @@ public final class AgentHarness {
 
         - Do not narrate a call, promise to act, or describe what you would do: issue the call.
         - Read tool results before deciding the next step. Never repeat an identical call hoping for a different result.
-        - Use absolute paths. For a file the user names, call the tool with that exact path.
+        \(cloudPathRule)
         - Tool results arrive as PLAIN TEXT: a `[tool_name] status` header, `key: value` metadata lines, then `--- field ---` sections. Read the `--- content ---` section as the actual file/page text; `<<<TRUNCATED: …>>>` markers are harness annotations, not file content.
         """
         if mode == .plan {
@@ -5906,6 +5936,14 @@ public final class AgentHarness {
         let skillsSection = buildSkillsSection()
         if !skillsSection.isEmpty {
             prompt += "\n\n" + skillsSection
+        }
+        // Same block, same place as `buildSystemPrompt`. A cloud turn's tools
+        // run in this conversation's directory (`executeCloudToolCalls`
+        // resolves it), so the model has to be told what that directory is:
+        // "use absolute paths" alone leaves a relative path resolving against
+        // a directory the model has no way to name.
+        if let workspace = workingDirectory {
+            prompt += Self.workspaceSection(for: workspace)
         }
         if mode == .plan {
             prompt += """
@@ -6376,13 +6414,7 @@ public final class AgentHarness {
         // did (`workerWorkspaceSection`). With a directory per conversation the
         // model cannot infer it, and a wrong guess costs a failed shell_run.
         if let workspace = workingDirectory {
-            prompt += """
-
-            # Workspace
-
-            Working directory: \(workspace.path)
-            Relative paths in tool calls resolve against this directory.
-            """
+            prompt += Self.workspaceSection(for: workspace)
         }
 
         // The local prompt is assembled here rather than by
@@ -6456,7 +6488,7 @@ public final class AgentHarness {
             - Required parameters MUST be specified
             - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
             - When the user asks to inspect, read, edit, modify, or process a file, or run terminal commands, you MUST call the function immediately without conversational promises
-            - For any file the user names, use its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename, and never assume the working directory already contains the file.
+            \(AgentHarness.filePathRule(hasWorkspace: workingDirectory != nil))
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 
             \(AgentHarness.webResearchGroundingRules())
@@ -6477,7 +6509,7 @@ public final class AgentHarness {
             - Required parameters MUST be specified
             - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
             - When the user asks to inspect, read, edit, modify, or process a file, or run terminal commands, you MUST call the function immediately without conversational promises
-            - For any file the user names, use its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename, and never assume the working directory already contains the file.
+            \(AgentHarness.filePathRule(hasWorkspace: workingDirectory != nil))
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 
             \(AgentHarness.webResearchGroundingRules())
@@ -6535,7 +6567,7 @@ public final class AgentHarness {
             - Required parameters MUST be specified
             - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
             - When the user asks to inspect, read, edit, modify, or process a file, or run terminal commands, you MUST call the function immediately without conversational promises
-            - For any file the user names, use its EXACT absolute path (e.g. /Users/me/Downloads/data.csv) in the command. Never `cd` into a folder and then reference a bare filename, and never assume the working directory already contains the file.
+            \(AgentHarness.filePathRule(hasWorkspace: workingDirectory != nil))
             - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 
             \(AgentHarness.webResearchGroundingRules())

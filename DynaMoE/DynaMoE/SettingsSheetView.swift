@@ -198,7 +198,7 @@ struct SettingsSheetView: View {
     @AppStorage("dynamoe_chat_retention_limit") private var chatRetentionLimit: Int = 10
     @AppStorage("dynamoe_agent_turbo_mode") private var isTurboModeEnabled: Bool = false
     @AppStorage("dynamoe_agent_grammar_masking") private var isGrammarMaskingEnabled: Bool = true
-    @AppStorage("dynamoe_agent_working_directory") private var agentWorkingDirectory: String = ""
+    @AppStorage(MCPManager.workspaceKey) private var agentWorkingDirectory: String = ""
     // Delegated runs (SUBAGENTS.md §11). The master switch is read by
     // `AgentHarness.toolUnavailableReason` at discover/load/call time, so it
     // takes effect on the next turn; `onChange` only withdraws a tool that was
