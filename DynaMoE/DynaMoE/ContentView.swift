@@ -631,7 +631,15 @@ struct ContentView: View {
     }
     /// Backing storage for `sessions`.
     @State private var sessionStorage = SessionStorage([
-        ChatSession(title: "New Chat")
+        // The launch placeholder is replaced by the history load on a normal
+        // start; when history is unavailable it stays, so it snapshots the
+        // system default exactly as `onNewChat` does. `""` when no default is
+        // set: a chat created now records "no directory" and does not start
+        // following a default the operator sets later.
+        ChatSession(
+            title: "New Chat",
+            workingDirectory: UserDefaults.standard.string(forKey: MCPManager.workspaceKey) ?? ""
+        )
     ])
     /// Bumped on every `sessions` mutation, whole-value or in place. Watching this
     /// O(1) counter replaces observing the full `[ChatSession]` array (or a
@@ -682,7 +690,7 @@ struct ContentView: View {
     @AppStorage("dynamoe_thinking_enabled") private var defaultThinkingEnabled: Bool = true
     @AppStorage("dynamoe_thinking_effort") private var defaultThinkingEffort: String = ThinkingEffort.high.rawValue
     @AppStorage("dynamoe_agent_tools_enabled") private var defaultAgentToolsEnabled: Bool = false
-    @AppStorage("dynamoe_agent_working_directory") private var agentWorkingDirectory: String = ""
+    @AppStorage(MCPManager.workspaceKey) private var agentWorkingDirectory: String = ""
     @AppStorage("dynamoe_max_tool_output_length") private var maxToolOutputLength: Int = 4000
     /// Observed only so a Turbo flip is announced and logged wherever it came
     /// from: the composer pill, Settings, the approval card, or the plan
@@ -722,6 +730,36 @@ struct ContentView: View {
             return enabled
         }
         return defaultAgentToolsEnabled
+    }
+
+    /// The directory a conversation's tools run in.
+    ///
+    /// Three states on the session, matching the system setting's own
+    /// representation (`agentWorkingDirectory`, where "" means unset):
+    ///   * `nil`  — a conversation written before per-session directories
+    ///              existed, or never set: inherit the SYSTEM default, resolved
+    ///              live so a Settings change reaches it.
+    ///   * `""`   — explicitly cleared: no directory (tools fall back to the
+    ///              process cwd, exactly as an empty setting does today).
+    ///   * a path — that directory.
+    ///
+    /// A NEW conversation snapshots the system default at creation, so it never
+    /// reads `nil` and a later Settings change does not move it.
+    ///
+    /// Takes the SESSION rather than reading the selection: both tool loops
+    /// resolve this for the conversation the TURN belongs to, which is not
+    /// necessarily the one on screen when two sessions run at once.
+    private func resolvedWorkingDirectory(for session: ChatSession?) -> String {
+        session?.workingDirectory ?? agentWorkingDirectory
+    }
+
+    /// The same resolution as a URL, nil when there is no directory. The one
+    /// conversion both tool loops use, so they cannot disagree about what an
+    /// empty string means.
+    private func resolvedWorkingDirectoryURL(for sessionId: UUID) -> URL? {
+        let session = sessions.first(where: { $0.id == sessionId })
+        let path = resolvedWorkingDirectory(for: session)
+        return path.isEmpty ? nil : URL(fileURLWithPath: path)
     }
 
     var isStreamingOffDisk: Bool {
@@ -2459,6 +2497,37 @@ struct ContentView: View {
         sessions[idx].messages.append(ChatMessage(role: .system, content: text))
     }
 
+    /// Applies the composer's Working Directory choice to ONE conversation.
+    ///
+    /// `nil` restores inheritance of the system default, `""` clears it (no
+    /// directory), and a path pins it. The system setting is NOT touched: it is
+    /// the default new chats inherit, and a per-chat choice must not rewrite it.
+    ///
+    /// The directory is part of the agent system prompt (`# Workspace`), so a
+    /// change invalidates this conversation's prefix pin — the same reason
+    /// `setThinking` does. Without it the next turn would splice onto a prefix
+    /// whose system block named the previous directory.
+    ///
+    /// Refused while a turn is live in this conversation: the prompt was built
+    /// once for that turn and the tools would start resolving somewhere else
+    /// mid-run. The composer pill is disabled for the same reason; this is the
+    /// backstop for a `/` command or a programmatic caller.
+    private func setWorkingDirectory(_ value: String?, sessionId: UUID) {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        guard turns.record(sessionId) == nil else {
+            showStatus(
+                "⏳ The working directory cannot change while a turn is running in this chat.",
+                kind: .warning,
+                sessionId: sessionId
+            )
+            return
+        }
+        let normalized: String? = value.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard sessions[idx].workingDirectory != normalized else { return }
+        sessions[idx].workingDirectory = normalized
+        PrefixCacheManager.shared.invalidate(sessionId: sessionId)
+    }
+
     /// Applies the composer's Thinking choice to the conversation and to the
     /// app-wide defaults.
     private func setThinking(enabled: Bool, effort: ThinkingEffort?) {
@@ -2547,7 +2616,11 @@ struct ContentView: View {
                             title: "New Chat",
                             selectedModelId: selection.id,
                             selectedModelName: selection.name,
-                            selectedModelPath: selection.path
+                            selectedModelPath: selection.path,
+                            // Snapshot the system default: a new chat inherits
+                            // it, and a later Settings change must not move a
+                            // chat the operator is already working in.
+                            workingDirectory: agentWorkingDirectory
                         )
                         sessions.insert(newSession, at: 0)
                         selectedSessionId = newSession.id
@@ -2610,7 +2683,8 @@ struct ContentView: View {
                                 title: "New Chat",
                                 selectedModelId: selection.id,
                                 selectedModelName: selection.name,
-                                selectedModelPath: selection.path
+                                selectedModelPath: selection.path,
+                                workingDirectory: agentWorkingDirectory
                             )
                             sessions.append(newSession)
                             selectedSessionId = newSession.id
@@ -2621,12 +2695,19 @@ struct ContentView: View {
                 )
                 .navigationSplitViewColumnWidth(min: max(180, 220 * zoomManager.zoomScale), ideal: max(210, 260 * zoomManager.zoomScale), max: max(260, 320 * zoomManager.zoomScale))
             } detail: {
+                // The conversation the composer is showing. Resolved once so
+                // every per-session fact below names the SAME session.
+                let visibleSessionId = selectedSessionId ?? sessions.first?.id
                 let chatDetail: ChatDetailView = ChatDetailView(
                     session: activeSessionBinding,
                     promptText: $chatPromptText,
-                    isGenerating: turns.record(selectedSessionId ?? sessions.first?.id) != nil,
+                    isGenerating: turns.record(visibleSessionId) != nil,
                     isModeChangeLocked: isModeChangeLockedByVisibleTurn,
-                    compactionProgressMessageId: (selectedSessionId ?? sessions.first?.id)
+                    // Per SESSION, not per process: the working directory is
+                    // resolved per turn from the conversation, so an idle chat
+                    // can still pick its folder while another one runs.
+                    isWorkingDirectoryLocked: turns.record(visibleSessionId) != nil,
+                    compactionProgressMessageId: visibleSessionId
                         .flatMap { manualCompactions[$0]?.progressMessageId },
                     isStreamingOffDisk: isStreamingOffDisk,
                     generationSpeed: visibleTurnTelemetry.tokensPerSecond,
@@ -2691,6 +2772,11 @@ struct ContentView: View {
                     },
                     onSetThinking: setThinking,
                     onToggleAgentTools: setAgentTools,
+                    onSetWorkingDirectory: { value, sid in
+                        setWorkingDirectory(value, sessionId: sid)
+                    },
+                    resolvedWorkingDirectory: resolvedWorkingDirectory(for: activeSessionBinding.wrappedValue),
+                    systemWorkingDirectory: agentWorkingDirectory,
                     onSetPlanMode: { enabled in
                         if let sid = selectedSessionId ?? sessions.first?.id {
                             _ = setPlanMode(enabled, sessionId: sid)
@@ -5434,7 +5520,14 @@ struct ContentView: View {
                 // this point, before the record existed, so the store refused it
                 // and the line read as load-bearing while doing nothing.
                 AgentHarness.shared.reloadWebSearchIfNeeded()
-                cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(mode: sessionMode)
+                cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(
+                    mode: sessionMode,
+                    // THIS conversation's directory, the same one
+                    // `executeCloudToolCalls` hands the tools: the cloud
+                    // prompt names it so a relative path cannot resolve
+                    // against a directory the model cannot see.
+                    workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
+                )
             }
             return unwindRelayIfRefused(startCloudGeneration(
                 sessionId: currentSessionId,
@@ -5504,7 +5597,10 @@ struct ContentView: View {
                     isGemma4Model: modelConfig?.isGemma4Model == true,
                     isDeepSeekV41Model: modelConfig?.isDeepSeekV41Model == true,
                     isInkling2Model: modelConfig?.isInkling2Model == true,
-                    mode: sessionMode
+                    mode: sessionMode,
+                    // THIS conversation's directory: the prompt names it, so the
+                    // model can resolve relative paths without guessing.
+                    workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
                 )
             }
         }
@@ -8517,9 +8613,9 @@ struct ContentView: View {
             sessions[sIdx].messages[mIdx].toolCalls = current
         }
 
-        let baseWorkingDirectory = agentWorkingDirectory.isEmpty
-            ? nil
-            : URL(fileURLWithPath: agentWorkingDirectory)
+        // Resolved from THIS turn's conversation, not the window's selection:
+        // two sessions can be live at once and each runs in its own directory.
+        let baseWorkingDirectory = resolvedWorkingDirectoryURL(for: sessionId)
         var ranComplete = false
 
         for (index, call) in calls.enumerated() {
@@ -9655,6 +9751,13 @@ struct ContentView: View {
             }
         }
 
+        // Resolved HERE, on the main actor, and captured by value: the tool
+        // loop below runs inside the detached task, where reading the window's
+        // `sessions` is a main-actor violation. Resolving once also means a
+        // mid-turn edit cannot move the directory under a running step — the
+        // composer pill is disabled for the same reason.
+        let turnWorkingDirectory = resolvedWorkingDirectoryURL(for: turnSessionId)
+
         let generationTask = Task.detached(priority: .userInitiated) {
             var finishedResult: TurnResult? = nil
             // Last streamed frame's facts: what a failed or cancelled turn
@@ -10204,7 +10307,9 @@ struct ContentView: View {
                 let initialRecords = actionableCallIndices.map { recordsByCallIndex[$0]! }
 
                 if !actionableCalls.isEmpty {
-                    let baseWdURL = self.agentWorkingDirectory.isEmpty ? nil : URL(fileURLWithPath: self.agentWorkingDirectory)
+                    // Resolved before the detached task, from THIS turn's
+                    // conversation rather than the window's selection.
+                    let baseWdURL = turnWorkingDirectory
                     var anyCompleted = false
                     var ranCompleteTool = false
                     // This TURN's loop-guard counters, read once for the step and
