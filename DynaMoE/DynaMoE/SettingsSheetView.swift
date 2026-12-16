@@ -3248,27 +3248,43 @@ struct SettingsSheetView: View {
     }
 
     private func saveProfileDraft(model: DiscoveredModel, type: ModelProfileType) {
-        // The editor lets the user edit the profile prompt directly, so the
-        // customization flag is derived from the draft as saved: a prompt equal
-        // to the shipped text is not a customization (store the shipped text,
-        // so the profile keeps deferring to the saved user default), anything
-        // else is stored verbatim as one. The user-default rule does NOT apply
-        // here — the profile editor is the per-profile surface, not the global
-        // default one.
+        // The editor loads the STORED profile, so an untouched draft prompt is
+        // the stored text — which, for a profile saved before a shipped prompt
+        // was edited in a later release, is the OLD shipped text. Re-deriving
+        // the flag from that text would flip the profile to "customized" on an
+        // unrelated save (tweak temperature, hit Save) and shadow the saved
+        // user default — the release-edit hazard the stored flag exists to
+        // prevent. So the stored flag is preserved while the draft prompt is
+        // unchanged from the stored prompt; the text comparison is asked only
+        // when the user actually edited the prompt.
+        //
+        // The user-default rule does NOT apply here — the profile editor is the
+        // per-profile surface, not the global default one.
         var draft = editingDraft
-        let shipped = ModelConfig.shippedProfilePrompt(
+        let stored = profileManager.getProfile(for: model.id, type: type)
+        let promptEdited = !ModelConfig.promptsMatch(draft.systemPrompt, stored.systemPrompt)
+        let isCustomized = ModelConfig.profilePromptCustomization(
+            draftPrompt: draft.systemPrompt,
+            storedPrompt: stored.systemPrompt,
+            storedIsCustomized: stored.isSystemPromptCustomized,
             type: type,
             modelName: model.id,
             modelPath: model.snapshotPath
         )
-        let isShipped = ModelConfig.isShippedProfilePrompt(
-            editingDraft.systemPrompt,
-            type: type,
-            modelName: model.id,
-            modelPath: model.snapshotPath
-        )
-        if isShipped { draft.systemPrompt = shipped }
-        draft.isSystemPromptCustomized = !isShipped
+        // Only an EDITED prompt is normalized to the shipped text: a prompt
+        // equal to the shipped text is not a customization (store the shipped
+        // text, so the profile keeps deferring to the saved user default).
+        // An untouched prompt is stored verbatim — normalizing it would
+        // silently rewrite the stored text (e.g. a renamed Nanbeige copy's
+        // name-resolved prompt) on a save that never touched the prompt.
+        if promptEdited && !isCustomized {
+            draft.systemPrompt = ModelConfig.shippedProfilePrompt(
+                type: type,
+                modelName: model.id,
+                modelPath: model.snapshotPath
+            )
+        }
+        draft.isSystemPromptCustomized = isCustomized
         profileManager.saveProfile(
             for: model.id,
             type: type,
@@ -3341,20 +3357,26 @@ struct SettingsSheetView: View {
         presencePenalty = editingDraft.presencePenalty
         maxNewTokens = editingDraft.maxNewTokens
         if includingSystemPrompt {
-            // The draft is what the editor shows, so the customization flag is
-            // derived from the draft's prompt as edited — not from the stored
-            // flag, which an unsaved edit in the editor would leave stale.
+            // The flag is derived the same way `saveProfileDraft` derives it:
+            // the stored flag is preserved while the draft prompt is unchanged
+            // from the stored prompt (a profile holding a pre-edit shipped text
+            // must still defer to the saved user default), and the text
+            // comparison is asked only when the user edited the prompt.
             // The name/path pair is the EDITED model's own, never the window's
             // active path: `defaultFor`'s cloud gate reads the path, and a
             // mismatched pair would answer for the wrong family.
+            let stored = profileManager.getProfile(for: model.id, type: inspectingProfileType)
+            let isCustomized = ModelConfig.profilePromptCustomization(
+                draftPrompt: editingDraft.systemPrompt,
+                storedPrompt: stored.systemPrompt,
+                storedIsCustomized: stored.isSystemPromptCustomized,
+                type: inspectingProfileType,
+                modelName: model.id,
+                modelPath: model.snapshotPath
+            )
             systemPrompt = ModelConfig.resolvedSystemPrompt(
                 profilePrompt: editingDraft.systemPrompt,
-                isCustomized: !ModelConfig.isShippedProfilePrompt(
-                    editingDraft.systemPrompt,
-                    type: inspectingProfileType,
-                    modelName: model.id,
-                    modelPath: model.snapshotPath
-                )
+                isCustomized: isCustomized
             )
         }
         jetSpecEnabled = editingDraft.jetSpecEnabled
@@ -3368,11 +3390,18 @@ struct SettingsSheetView: View {
         // default: freezing the global default into the profile would make the
         // next "Save as Default" look like it did not persist. The flag rides
         // with the prompt so the resolve path never re-derives it from text.
+        //
+        // The stored profile is passed in so a customized profile whose live
+        // prompt happens to equal the saved default keeps its customization:
+        // the stored flag is authoritative when the live prompt is unchanged
+        // from the stored prompt.
+        let storedProfile = profileManager.getProfile(for: modelId, type: activeProfile)
         let storedPrompt = ModelConfig.profilePromptToStore(
             livePrompt: systemPrompt,
             type: activeProfile,
             modelName: modelId,
-            modelPath: activeModelPath
+            modelPath: activeModelPath,
+            storedProfile: storedProfile
         )
         let settings = GenerationProfileSettings(
             temperature: temperature,

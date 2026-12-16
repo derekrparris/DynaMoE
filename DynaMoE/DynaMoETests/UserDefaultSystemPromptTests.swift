@@ -52,6 +52,32 @@ final class UserDefaultSystemPromptTests: XCTestCase {
         return dir
     }
 
+    /// A manager whose storage already holds a profile for `modelId` with
+    /// `prompt` and an explicit `isSystemPromptCustomized` flag — the state a
+    /// profile saved in an EARLIER release is in after a shipped prompt was
+    /// edited. Written straight to storage (not through `saveProfile`, which
+    /// would see a prompt change and promote it).
+    private func managerWithStoredProfile(
+        modelId: String,
+        type: ModelProfileType,
+        prompt: String,
+        isCustomized: Bool
+    ) throws -> (ModelProfileManager, UserDefaults, String) {
+        let (defaults, suite) = scratchDefaults()
+        let key = ModelProfileManager(defaults: defaults).normalizeKey(modelId)
+        var settings = GenerationProfileSettings.defaultFor(type: type, modelName: modelId)
+        settings.systemPrompt = prompt
+        settings.isSystemPromptCustomized = isCustomized
+        let stored: [String: [String: GenerationProfileSettings]] = [
+            key: [type.rawValue: settings]
+        ]
+        defaults.set(try JSONEncoder().encode(stored), forKey: "dynamoe_model_profiles_v1")
+        // Already seeded, so `seedOfficialProfiles` does not overwrite the
+        // stored entry this test is about.
+        defaults.set(true, forKey: "dynamoe_seeded_official_profiles_v3")
+        return (ModelProfileManager(defaults: defaults), defaults, suite)
+    }
+
     // MARK: - The saved default is what a shipped profile prompt defers to
 
     func testASavedDefaultReplacesAShippedProfilePrompt() {
@@ -230,6 +256,241 @@ final class UserDefaultSystemPromptTests: XCTestCase {
         )
         XCTAssertEqual(stored.prompt, shippedCoder)
         XCTAssertFalse(stored.isCustomized)
+    }
+
+    // MARK: - The editor save path must not re-derive the flag from stored text
+
+    /// Finding 1: the release-edit hazard through the profile editor.
+    ///
+    /// The editor loads the STORED profile, so an untouched draft prompt is the
+    /// stored text — for a profile saved before a shipped prompt was edited,
+    /// the OLD shipped text. Saving an unrelated field (temperature) must not
+    /// re-derive the flag from that text and flip the profile to "customized",
+    /// which would shadow the saved user default.
+    func testAnUnrelatedEditorSaveOfAnOldShippedPromptKeepsTheFlagClear() throws {
+        let oldShippedText = "You are an expert software engineer and programming assistant. Provide clear, correct, and high-performance code with minimal filler."
+        let modelId = "qwen/qwen3.8-flash-next-fp8"
+        // A profile saved before the Qwen coder prompt was edited: old text,
+        // flag clear.
+        let (manager, defaults, suite) = try managerWithStoredProfile(
+            modelId: modelId, type: .coder, prompt: oldShippedText, isCustomized: false
+        )
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        ModelConfig.setUserDefaultSystemPrompt("global default", defaults: defaults)
+        XCTAssertEqual(manager.getProfile(for: modelId, type: .coder).isSystemPromptCustomized, false,
+                       "precondition: the stored flag says shipped")
+
+        // The editor loads the stored profile, tweaks temperature, hits Save.
+        let stored = manager.getProfile(for: modelId, type: .coder)
+        var draft = stored
+        draft.temperature = 0.42
+        let isCustomized = ModelConfig.profilePromptCustomization(
+            draftPrompt: draft.systemPrompt,
+            storedPrompt: stored.systemPrompt,
+            storedIsCustomized: stored.isSystemPromptCustomized,
+            type: .coder,
+            modelName: modelId
+        )
+        XCTAssertFalse(isCustomized,
+                       "an untouched prompt must keep the stored flag, not re-derive it from the old text")
+        draft.isSystemPromptCustomized = isCustomized
+        manager.saveProfile(for: modelId, type: .coder, settings: draft)
+
+        let after = manager.getProfile(for: modelId, type: .coder)
+        XCTAssertEqual(after.isSystemPromptCustomized, false,
+                       "an unrelated editor save must not flip the profile to customized")
+        XCTAssertEqual(after.temperature, 0.42, accuracy: 0.0001)
+
+        // And the profile still defers to the saved user default.
+        let resolved = ModelConfig.resolvedSystemPrompt(
+            profilePrompt: after.systemPrompt,
+            isCustomized: after.promptIsCustomized(type: .coder, modelName: modelId),
+            defaults: defaults
+        )
+        XCTAssertEqual(resolved, "global default",
+                       "the profile must still defer to the saved default after the editor save")
+    }
+
+    /// Finding 1, `applyDraftToActiveSession` half: the live prompt for an
+    /// untouched draft of an old-shipped-text profile must be the saved user
+    /// default, not the stale shipped text.
+    func testApplyingAnUntouchedOldShippedDraftUsesTheSavedDefault() throws {
+        let oldShippedText = "You are an expert software engineer and programming assistant. Provide clear, correct, and high-performance code with minimal filler."
+        let modelId = "qwen/qwen3.8-flash-next-fp8"
+        let (manager, defaults, suite) = try managerWithStoredProfile(
+            modelId: modelId, type: .coder, prompt: oldShippedText, isCustomized: false
+        )
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        ModelConfig.setUserDefaultSystemPrompt("global default", defaults: defaults)
+
+        let stored = manager.getProfile(for: modelId, type: .coder)
+        let isCustomized = ModelConfig.profilePromptCustomization(
+            draftPrompt: stored.systemPrompt,
+            storedPrompt: stored.systemPrompt,
+            storedIsCustomized: stored.isSystemPromptCustomized,
+            type: .coder,
+            modelName: modelId
+        )
+        let live = ModelConfig.resolvedSystemPrompt(
+            profilePrompt: stored.systemPrompt,
+            isCustomized: isCustomized,
+            defaults: defaults
+        )
+        XCTAssertEqual(live, "global default",
+                       "Apply to Session on an untouched old-shipped draft must use the saved default")
+    }
+
+    /// An EDITED prompt in the editor is still classified from its text: equal
+    /// to the shipped text is not a customization, anything else is.
+    func testAnEditedEditorPromptIsClassifiedFromItsText() {
+        let shippedCoder = ModelConfig.shippedProfilePrompt(type: .coder)
+        let storedPrompt = "old stored text"
+
+        XCTAssertFalse(
+            ModelConfig.profilePromptCustomization(
+                draftPrompt: shippedCoder,
+                storedPrompt: storedPrompt,
+                storedIsCustomized: true,
+                type: .coder
+            ),
+            "editing the prompt back to the shipped text clears the customization"
+        )
+        XCTAssertTrue(
+            ModelConfig.profilePromptCustomization(
+                draftPrompt: "a bespoke persona",
+                storedPrompt: storedPrompt,
+                storedIsCustomized: false,
+                type: .coder
+            ),
+            "editing the prompt to something else makes it a customization"
+        )
+    }
+
+    /// The choke point's promotion rule must not undo the editor fix: saving a
+    /// profile whose prompt is UNCHANGED from what is stored keeps the stored
+    /// flag, even when that text no longer matches the current shipped text.
+    func testSavingAnUnchangedOldShippedPromptDoesNotPromoteIt() throws {
+        let oldShippedText = "You are an expert software engineer and programming assistant. Provide clear, correct, and high-performance code with minimal filler."
+        let modelId = "qwen/qwen3.8-flash-next-fp8"
+        let (manager, defaults, suite) = try managerWithStoredProfile(
+            modelId: modelId, type: .coder, prompt: oldShippedText, isCustomized: false
+        )
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // A save with the same prompt and the flag still clear.
+        var again = manager.getProfile(for: modelId, type: .coder)
+        again.temperature = 0.5
+        manager.saveProfile(for: modelId, type: .coder, settings: again)
+
+        XCTAssertEqual(manager.getProfile(for: modelId, type: .coder).isSystemPromptCustomized, false,
+                       "an unchanged prompt must not be promoted to customized")
+    }
+
+    /// The promotion rule still fires when the prompt CHANGED to a non-shipped
+    /// text with the flag clear: the invariant is enforced at the choke point.
+    func testSavingAChangedNonShippedPromptWithTheFlagClearPromotesIt() {
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let modelId = "qwen/qwen3.8-flash-next-fp8"
+        let manager = ModelProfileManager(defaults: defaults)
+
+        var draft = manager.getProfile(for: modelId, type: .coder)
+        draft.systemPrompt = "a bespoke persona"
+        draft.isSystemPromptCustomized = false
+        manager.saveProfile(for: modelId, type: .coder, settings: draft)
+
+        XCTAssertEqual(manager.getProfile(for: modelId, type: .coder).isSystemPromptCustomized, true,
+                       "a changed non-shipped prompt with the flag clear must be promoted")
+    }
+
+    // MARK: - The banner Save must not drop a customized profile
+
+    /// Finding 2: a customized profile whose live prompt equals the saved user
+    /// default must keep its customization. The stored profile is what tells
+    /// "the live prompt is the saved default because the profile was on its
+    /// shipped prompt" apart from "the live prompt is the saved default because
+    /// the user customized the profile to that text".
+    func testSavingACustomizedProfileWhoseLivePromptEqualsTheSavedDefaultKeepsTheCustomization() {
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let modelId = "deepseek-ai/DeepSeek-V4.1-Flash"
+        let manager = ModelProfileManager(defaults: defaults)
+
+        // User customizes the profile to "bespoke persona" (flag true).
+        var custom = manager.getProfile(for: modelId, type: .coder)
+        custom.systemPrompt = "bespoke persona"
+        custom.isSystemPromptCustomized = true
+        manager.saveProfile(for: modelId, type: .coder, settings: custom)
+
+        // User opens the Generation tab and hits Save as Default.
+        ModelConfig.setUserDefaultSystemPrompt("bespoke persona", defaults: defaults)
+
+        // Then hits the banner Save with the live prompt unchanged.
+        let storedProfile = manager.getProfile(for: modelId, type: .coder)
+        let stored = ModelConfig.profilePromptToStore(
+            livePrompt: "bespoke persona",
+            type: .coder,
+            modelName: modelId,
+            storedProfile: storedProfile,
+            defaults: defaults
+        )
+        XCTAssertEqual(stored.prompt, "bespoke persona",
+                       "the customization must not be discarded")
+        XCTAssertTrue(stored.isCustomized,
+                      "a customized profile whose live prompt equals the saved default keeps its customization")
+    }
+
+    /// The other half of finding 2: a profile still on its shipped prompt whose
+    /// live prompt is the saved default still stores the shipped prompt and
+    /// keeps deferring.
+    func testSavingAShippedProfileWhoseLivePromptEqualsTheSavedDefaultStillDefers() {
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let modelId = "deepseek-ai/DeepSeek-V4.1-Flash"
+        let manager = ModelProfileManager(defaults: defaults)
+
+        ModelConfig.setUserDefaultSystemPrompt("global default persona", defaults: defaults)
+        let storedProfile = manager.getProfile(for: modelId, type: .coder)
+        let shippedCoder = ModelConfig.shippedProfilePrompt(type: .coder, modelName: modelId)
+
+        let stored = ModelConfig.profilePromptToStore(
+            livePrompt: "global default persona",
+            type: .coder,
+            modelName: modelId,
+            storedProfile: storedProfile,
+            defaults: defaults
+        )
+        XCTAssertEqual(stored.prompt, shippedCoder)
+        XCTAssertFalse(stored.isCustomized,
+                       "a profile on its shipped prompt must keep deferring to the saved default")
+    }
+
+    /// A profile holding an old shipped text with the flag clear, saved with
+    /// the live prompt unchanged, keeps the stored flag and the stored text.
+    func testSavingAnUnchangedOldShippedProfileKeepsItsStoredFlagAndText() throws {
+        let oldShippedText = "You are an expert software engineer and programming assistant. Provide clear, correct, and high-performance code with minimal filler."
+        let modelId = "qwen/qwen3.8-flash-next-fp8"
+        let (manager, defaults, suite) = try managerWithStoredProfile(
+            modelId: modelId, type: .coder, prompt: oldShippedText, isCustomized: false
+        )
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let storedProfile = manager.getProfile(for: modelId, type: .coder)
+        let stored = ModelConfig.profilePromptToStore(
+            livePrompt: oldShippedText,
+            type: .coder,
+            modelName: modelId,
+            storedProfile: storedProfile,
+            defaults: defaults
+        )
+        XCTAssertEqual(stored.prompt, oldShippedText)
+        XCTAssertFalse(stored.isCustomized,
+                       "an unchanged old shipped prompt must keep the stored flag clear")
     }
 
     // MARK: - Shipped-prompt detection

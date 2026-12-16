@@ -1159,6 +1159,13 @@ public struct ModelConfig: Codable {
     /// existed: a pre-flag profile holding ANY shipped text (including a family
     /// prompt edited in an earlier release) is on a shipped prompt, not a
     /// customization. The stored flag is authoritative afterwards.
+    ///
+    /// Known limitation: this list can only know the texts THIS release ships.
+    /// A family prompt edited in an earlier release to a text that matches no
+    /// current shipped text (the old Qwen coder text is recognised only because
+    /// it coincides with the generic/ornith text) would be misclassified as a
+    /// customization during migration. Migration runs once, so the flag it
+    /// writes is authoritative from then on.
     public static func shippedProfilePrompts(type: ModelProfileType) -> [String] {
         var prompts: [String] = []
         for name in [nil, "qwen", "ornith", "nanbeige"] as [String?] {
@@ -1176,6 +1183,37 @@ public struct ModelConfig: Codable {
         return shippedProfilePrompts(type: type).contains(trimmed)
     }
 
+    /// Whether two prompts are the same text, ignoring incidental whitespace.
+    public static func promptsMatch(_ a: String, _ b: String) -> Bool {
+        a.trimmingCharacters(in: .whitespacesAndNewlines)
+            == b.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The customization flag to store for a profile-editor draft, given the
+    /// profile currently stored for the same model and type.
+    ///
+    /// The editor loads the STORED profile, so an untouched draft prompt is the
+    /// stored text — which, for a profile saved before a shipped prompt was
+    /// edited in a later release, is the OLD shipped text. Re-deriving the flag
+    /// from that text would flip the profile to "customized" on an unrelated
+    /// save (tweak temperature, hit Save) and shadow the saved user default —
+    /// the exact bug the stored flag exists to prevent. So the stored flag is
+    /// preserved while the draft prompt is unchanged from the stored prompt; the
+    /// text comparison is asked only when the user actually edited the prompt.
+    public static func profilePromptCustomization(
+        draftPrompt: String,
+        storedPrompt: String,
+        storedIsCustomized: Bool?,
+        type: ModelProfileType,
+        modelName: String? = nil,
+        modelPath: String? = nil
+    ) -> Bool {
+        if promptsMatch(draftPrompt, storedPrompt), let storedIsCustomized {
+            return storedIsCustomized
+        }
+        return !isShippedProfilePrompt(draftPrompt, type: type, modelName: modelName, modelPath: modelPath)
+    }
+
     /// The prompt — and the customization flag — to STORE in a profile when the
     /// live settings are saved to it.
     ///
@@ -1189,6 +1227,16 @@ public struct ModelConfig: Codable {
     /// default. A live prompt equal to the shipped prompt is likewise not a
     /// customization; anything else is stored verbatim as one.
     ///
+    /// `storedProfile` is the profile currently stored for this model and type
+    /// (the caller reads it from `ModelProfileManager.getProfile`). It is what
+    /// tells "the live prompt is the saved default because the profile was on
+    /// its shipped prompt" apart from "the live prompt is the saved default
+    /// because the user customized the profile to that text": when the live
+    /// prompt equals the stored prompt, the stored flag is authoritative and the
+    /// customization is kept. Without it, a customized profile whose prompt
+    /// happens to equal the saved default would be silently demoted to the
+    /// shipped prompt.
+    ///
     /// `modelPath` must be the path of the model `modelName` identifies (or
     /// nil) — see `shippedProfilePrompt`.
     public static func profilePromptToStore(
@@ -1196,9 +1244,19 @@ public struct ModelConfig: Codable {
         type: ModelProfileType,
         modelName: String? = nil,
         modelPath: String? = nil,
+        storedProfile: GenerationProfileSettings? = nil,
         defaults: UserDefaults = .standard
     ) -> (prompt: String, isCustomized: Bool) {
         let liveTrimmed = livePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The live prompt is exactly what the profile already stores: the stored
+        // flag is authoritative. A customized profile whose prompt equals the
+        // saved user default keeps its customization; a profile on its shipped
+        // prompt keeps deferring, even when the shipped text has since changed.
+        if let storedProfile,
+           let storedFlag = storedProfile.isSystemPromptCustomized,
+           promptsMatch(livePrompt, storedProfile.systemPrompt) {
+            return (livePrompt, storedFlag)
+        }
         if hasUserDefaultSystemPrompt(defaults: defaults),
            liveTrimmed == getUserDefaultSystemPrompt(defaults: defaults) {
             return (

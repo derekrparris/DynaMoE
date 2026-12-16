@@ -149,9 +149,13 @@ public struct GenerationProfileSettings: Codable, Equatable, Hashable {
     /// stats no snapshot. Only a profile decoded before the flag existed (`nil`)
     /// falls back to comparing against the shipped text, and
     /// `ModelProfileManager.loadFromStorage` migrates those on load, so the
-    /// fallback is a safety net, not the normal path. The name-only comparison
-    /// is enough for it: every path that stores a profile (save, reset) has
-    /// already set the flag with the model's own path.
+    /// fallback is a safety net, not the normal path.
+    ///
+    /// The fallback is name-only, which is enough for the post-migration case
+    /// (the flag is filled in on load and every write path sets it with the
+    /// model's own path) but NOT for a renamed Nanbeige copy that somehow
+    /// reaches here with a nil flag: its shipped prompt is path-resolved, so the
+    /// name-only comparison would call it a customization.
     public func promptIsCustomized(type: ModelProfileType, modelName: String? = nil) -> Bool {
         if let flag = isSystemPromptCustomized { return flag }
         return !ModelConfig.isShippedProfilePrompt(systemPrompt, type: type, modelName: modelName)
@@ -665,6 +669,15 @@ public final class ModelProfileManager: ObservableObject {
     /// a prompt equal to the shipped text is left alone, so a reset or a
     /// save-while-on-the-shipped-prompt keeps deferring to the user default.
     ///
+    /// The promotion only applies when the prompt CHANGED from what is stored.
+    /// A profile saved before a shipped prompt was edited in a later release
+    /// still holds the old shipped text with the flag clear; re-deriving the
+    /// flag from that text on an unrelated save would flip it to a
+    /// "customization" and shadow the saved user default — the release-edit
+    /// hazard the stored flag exists to prevent. An unchanged prompt keeps the
+    /// stored flag (and, for a pre-flag profile, the flag migration would have
+    /// given it).
+    ///
     /// `modelPath` is the path of the model `modelId` identifies (or nil) —
     /// see `GenerationProfileSettings.defaultFor`.
     public func saveProfile(
@@ -674,14 +687,24 @@ public final class ModelProfileManager: ObservableObject {
         modelPath: String? = nil
     ) {
         var normalized = settings
+        let key = normalizeKey(modelId ?? "default")
+        let stored = profilesByModel[key]?[type.rawValue]
+        let promptUnchanged = stored.map {
+            ModelConfig.promptsMatch($0.systemPrompt, normalized.systemPrompt)
+        } ?? false
         if normalized.isSystemPromptCustomized == nil {
-            normalized.isSystemPromptCustomized = !ModelConfig.isShippedProfilePrompt(
-                normalized.systemPrompt,
-                type: type,
-                modelName: modelId,
-                modelPath: modelPath
-            )
+            if promptUnchanged, let storedFlag = stored?.isSystemPromptCustomized {
+                normalized.isSystemPromptCustomized = storedFlag
+            } else {
+                normalized.isSystemPromptCustomized = !ModelConfig.isShippedProfilePrompt(
+                    normalized.systemPrompt,
+                    type: type,
+                    modelName: modelId,
+                    modelPath: modelPath
+                )
+            }
         } else if normalized.isSystemPromptCustomized == false,
+                  !promptUnchanged,
                   !ModelConfig.isShippedProfilePrompt(
                       normalized.systemPrompt,
                       type: type,
@@ -690,7 +713,6 @@ public final class ModelProfileManager: ObservableObject {
                   ) {
             normalized.isSystemPromptCustomized = true
         }
-        let key = normalizeKey(modelId ?? "default")
         var current = profilesByModel[key] ?? [:]
         current[type.rawValue] = normalized
         profilesByModel[key] = current
