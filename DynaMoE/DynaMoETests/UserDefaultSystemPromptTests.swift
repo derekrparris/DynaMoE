@@ -493,6 +493,147 @@ final class UserDefaultSystemPromptTests: XCTestCase {
                        "an unchanged old shipped prompt must keep the stored flag clear")
     }
 
+    // MARK: - The choke point must compare against the profile the editor LOADED
+
+    /// The release-edit hazard through a FAMILY-MATCHED model.
+    ///
+    /// `getProfile` answers a local checkpoint that is not one of the seeded
+    /// keys (`mlx-community/Qwen3-8B-4bit`) from the seeded family entry under
+    /// a DIFFERENT key. `saveProfile` used to look only under
+    /// `normalizeKey(modelId)`, find nothing, call the prompt "changed", and
+    /// promote the old shipped text to a customization — shadowing the saved
+    /// user default on an unrelated editor save. The choke point now compares
+    /// against the profile `getProfile` answers with.
+    func testAnUntouchedEditorSaveOfAFamilyMatchedOldShippedPromptKeepsTheFlagClear() throws {
+        let oldQwenCoder = "You are an expert software engineer and programming assistant. Provide clear, correct, and high-performance code with minimal filler."
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var seeded = GenerationProfileSettings.defaultFor(type: .coder, modelName: "qwen")
+        seeded.systemPrompt = oldQwenCoder
+        seeded.isSystemPromptCustomized = false
+        let stored: [String: [String: GenerationProfileSettings]] = [
+            "qwen": [ModelProfileType.coder.rawValue: seeded],
+            "qwen/qwen3.8-flash-next-fp8": [ModelProfileType.coder.rawValue: seeded],
+            "qwen3.8-flash-next-fp8": [ModelProfileType.coder.rawValue: seeded]
+        ]
+        defaults.set(try JSONEncoder().encode(stored), forKey: "dynamoe_model_profiles_v1")
+        defaults.set(true, forKey: "dynamoe_seeded_official_profiles_v3")
+
+        let manager = ModelProfileManager(defaults: defaults)
+        ModelConfig.setUserDefaultSystemPrompt("global default", defaults: defaults)
+
+        let modelId = "mlx-community/Qwen3-8B-4bit"
+        let before = manager.getProfile(for: modelId, type: .coder)
+        XCTAssertEqual(before.systemPrompt, oldQwenCoder, "precondition: family match answers with the old-text profile")
+        XCTAssertEqual(before.isSystemPromptCustomized, false, "precondition: stored flag is clear")
+
+        // The editor: load the stored profile, tweak temperature, hit Save.
+        var draft = before
+        draft.temperature = 0.42
+        let isCustomized = ModelConfig.profilePromptCustomization(
+            draftPrompt: draft.systemPrompt,
+            storedPrompt: before.systemPrompt,
+            storedIsCustomized: before.isSystemPromptCustomized,
+            type: .coder,
+            modelName: modelId
+        )
+        XCTAssertFalse(isCustomized, "untouched prompt keeps the stored flag")
+        draft.isSystemPromptCustomized = isCustomized
+        manager.saveProfile(for: modelId, type: .coder, settings: draft)
+
+        let after = manager.getProfile(for: modelId, type: .coder)
+        XCTAssertEqual(after.isSystemPromptCustomized, false,
+                       "an untouched editor save of a family-matched old shipped prompt must keep the flag clear")
+        let liveAfter = ModelConfig.resolvedSystemPrompt(
+            profilePrompt: after.systemPrompt,
+            isCustomized: after.promptIsCustomized(type: .coder, modelName: modelId),
+            defaults: defaults
+        )
+        XCTAssertEqual(liveAfter, "global default",
+                       "after an unrelated editor save the profile must still defer to the saved default")
+    }
+
+    /// The same shape for the banner Save (`profilePromptToStore` -> `saveProfile`):
+    /// a family-matched profile holding the old shipped text with the flag clear
+    /// and no saved default yet must not be promoted by the choke point.
+    func testABannerSaveOfAFamilyMatchedOldShippedProfileKeepsTheFlagClear() throws {
+        let oldQwenCoder = "You are an expert software engineer and programming assistant. Provide clear, correct, and high-performance code with minimal filler."
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var seeded = GenerationProfileSettings.defaultFor(type: .coder, modelName: "qwen")
+        seeded.systemPrompt = oldQwenCoder
+        seeded.isSystemPromptCustomized = false
+        let stored: [String: [String: GenerationProfileSettings]] = [
+            "qwen": [ModelProfileType.coder.rawValue: seeded],
+            "qwen/qwen3.8-flash-next-fp8": [ModelProfileType.coder.rawValue: seeded],
+            "qwen3.8-flash-next-fp8": [ModelProfileType.coder.rawValue: seeded]
+        ]
+        defaults.set(try JSONEncoder().encode(stored), forKey: "dynamoe_model_profiles_v1")
+        defaults.set(true, forKey: "dynamoe_seeded_official_profiles_v3")
+
+        let manager = ModelProfileManager(defaults: defaults)
+        let modelId = "mlx-community/Qwen3-8B-4bit"
+
+        let storedProfile = manager.getProfile(for: modelId, type: .coder)
+        let toStore = ModelConfig.profilePromptToStore(
+            livePrompt: oldQwenCoder,
+            type: .coder,
+            modelName: modelId,
+            storedProfile: storedProfile,
+            defaults: defaults
+        )
+        XCTAssertEqual(toStore.prompt, oldQwenCoder)
+        XCTAssertFalse(toStore.isCustomized, "precondition: the store helper keeps the stored flag")
+
+        var settings = storedProfile
+        settings.systemPrompt = toStore.prompt
+        settings.isSystemPromptCustomized = toStore.isCustomized
+        manager.saveProfile(for: modelId, type: .coder, settings: settings)
+
+        let after = manager.getProfile(for: modelId, type: .coder)
+        XCTAssertEqual(after.isSystemPromptCustomized, false,
+                       "the choke point must not promote an unchanged old shipped prompt")
+
+        // And a saved default still reaches it.
+        ModelConfig.setUserDefaultSystemPrompt("global default", defaults: defaults)
+        let live = ModelConfig.resolvedSystemPrompt(
+            profilePrompt: after.systemPrompt,
+            isCustomized: after.promptIsCustomized(type: .coder, modelName: modelId),
+            defaults: defaults
+        )
+        XCTAssertEqual(live, "global default",
+                       "the profile must still defer to the saved default after the banner save")
+    }
+
+    /// The promotion rule still fires for a family-matched model when the prompt
+    /// genuinely CHANGED to a non-shipped text with the flag clear.
+    func testAChangedPromptOnAFamilyMatchedModelIsStillPromoted() throws {
+        let oldQwenCoder = "You are an expert software engineer and programming assistant. Provide clear, correct, and high-performance code with minimal filler."
+        let (defaults, suite) = scratchDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var seeded = GenerationProfileSettings.defaultFor(type: .coder, modelName: "qwen")
+        seeded.systemPrompt = oldQwenCoder
+        seeded.isSystemPromptCustomized = false
+        let stored: [String: [String: GenerationProfileSettings]] = [
+            "qwen": [ModelProfileType.coder.rawValue: seeded]
+        ]
+        defaults.set(try JSONEncoder().encode(stored), forKey: "dynamoe_model_profiles_v1")
+        defaults.set(true, forKey: "dynamoe_seeded_official_profiles_v3")
+
+        let manager = ModelProfileManager(defaults: defaults)
+        let modelId = "mlx-community/Qwen3-8B-4bit"
+        var draft = manager.getProfile(for: modelId, type: .coder)
+        draft.systemPrompt = "a bespoke persona"
+        draft.isSystemPromptCustomized = false
+        manager.saveProfile(for: modelId, type: .coder, settings: draft)
+
+        XCTAssertEqual(manager.getProfile(for: modelId, type: .coder).isSystemPromptCustomized, true,
+                       "a changed non-shipped prompt with the flag clear must still be promoted")
+    }
+
     // MARK: - Shipped-prompt detection
 
     /// A seeded family profile (Ornith/Qwen/Nanbeige) stores its own shipped

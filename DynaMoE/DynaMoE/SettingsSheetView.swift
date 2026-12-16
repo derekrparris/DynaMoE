@@ -1553,10 +1553,15 @@ struct SettingsSheetView: View {
                             // shipped prompt — so pressing the banner's Save
                             // afterwards stored that fallback into the profile
                             // as a "customization".
+                            // The active model's OWN id/path pair, not the raw
+                            // window path passed as a name: `defaultFor`'s
+                            // family gate reads the name, and a snapshot path
+                            // only matches by accident of its directory name.
+                            let activeModel = activeGenerationModel()
                             let shipped = ModelConfig.shippedProfilePrompt(
                                 type: activeProfile,
-                                modelName: activeModelPath ?? localModelManager.defaultModelId,
-                                modelPath: activeModelPath
+                                modelName: activeModel?.id ?? activeModelPath ?? localModelManager.defaultModelId,
+                                modelPath: activeModel?.snapshotPath ?? activeModelPath
                             )
                             systemPrompt = ModelConfig.resolvedSystemPrompt(
                                 profilePrompt: shipped,

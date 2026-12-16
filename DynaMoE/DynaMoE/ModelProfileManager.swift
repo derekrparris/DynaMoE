@@ -489,10 +489,21 @@ public final class ModelProfileManager: ObservableObject {
         !CloudModelAddress.isCloudModelId(key) && !CloudModelAddress.isCloudPath(key)
     }
 
-    public func getProfile(for modelId: String?, type: ModelProfileType) -> GenerationProfileSettings {
-        guard let modelId = modelId, !modelId.isEmpty else {
-            return GenerationProfileSettings.defaultFor(type: type)
-        }
+    /// The stored profile `getProfile` answers with — steps 1-4 of
+    /// `getProfile`, without the step-5 default fallback.
+    ///
+    /// `saveProfile` asks this rather than `profilesByModel[normalizeKey(modelId)]`
+    /// so the profile it compares against is the one the editor LOADED. A local
+    /// checkpoint that is not one of the seeded keys (`mlx-community/Qwen3-8B-4bit`,
+    /// `ornith-ai/Ornith-1.5-35B-A3B-FP8`) is answered by the family scan from a
+    /// seeded entry under a different key; looking only under the normalized key
+    /// found nothing, made `promptUnchanged` false, and promoted an untouched
+    /// old shipped prompt to a "customization" — shadowing the saved user default
+    /// on an unrelated editor save (tweak temperature, hit Save).
+    private func storedProfile(
+        for modelId: String,
+        type: ModelProfileType
+    ) -> GenerationProfileSettings? {
         // A cloud address answers only to a cloud key. Every rule below this
         // point is a guess about LOCAL checkpoints — a short repo name, a family
         // name — and both of them are wrong for a provider's model id, whose name
@@ -571,6 +582,17 @@ public final class ModelProfileManager: ObservableObject {
                     return settings
                 }
             }
+        }
+
+        return nil
+    }
+
+    public func getProfile(for modelId: String?, type: ModelProfileType) -> GenerationProfileSettings {
+        guard let modelId = modelId, !modelId.isEmpty else {
+            return GenerationProfileSettings.defaultFor(type: type)
+        }
+        if let stored = storedProfile(for: modelId, type: type) {
+            return stored
         }
 
         // 5. Fallback to model-specific default
@@ -688,7 +710,18 @@ public final class ModelProfileManager: ObservableObject {
     ) {
         var normalized = settings
         let key = normalizeKey(modelId ?? "default")
-        let stored = profilesByModel[key]?[type.rawValue]
+        // The stored profile the editor LOADED, not merely the one under the
+        // normalized key: a family-matched local checkpoint is answered from a
+        // seeded entry under a different key, and comparing against nothing
+        // made `promptUnchanged` false and promoted an untouched old shipped
+        // prompt to a "customization" (see `storedProfile(for:type:)`).
+        let stored: GenerationProfileSettings? = {
+            if let modelId, !modelId.isEmpty,
+               let matched = storedProfile(for: modelId, type: type) {
+                return matched
+            }
+            return profilesByModel[key]?[type.rawValue]
+        }()
         let promptUnchanged = stored.map {
             ModelConfig.promptsMatch($0.systemPrompt, normalized.systemPrompt)
         } ?? false

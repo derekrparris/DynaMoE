@@ -1098,8 +1098,10 @@ public struct ModelConfig: Codable {
         defaults: UserDefaults = .standard
     ) -> String {
         guard !isCustomized else { return profilePrompt }
-        guard hasUserDefaultSystemPrompt(defaults: defaults) else { return profilePrompt }
-        return getUserDefaultSystemPrompt(defaults: defaults)
+        // One read of the key: the saved default when there is one, else the
+        // profile's own prompt. `getUserDefaultSystemPrompt`'s fallback text is
+        // deliberately not consulted here — it is not an explicit save.
+        return savedUserDefaultSystemPrompt(defaults: defaults) ?? profilePrompt
     }
 
     /// The prompt this release ships for `type` on the model `modelName` /
@@ -1257,8 +1259,8 @@ public struct ModelConfig: Codable {
            promptsMatch(livePrompt, storedProfile.systemPrompt) {
             return (livePrompt, storedFlag)
         }
-        if hasUserDefaultSystemPrompt(defaults: defaults),
-           liveTrimmed == getUserDefaultSystemPrompt(defaults: defaults) {
+        if let savedDefault = savedUserDefaultSystemPrompt(defaults: defaults),
+           liveTrimmed == savedDefault {
             return (
                 shippedProfilePrompt(type: type, modelName: modelName, modelPath: modelPath),
                 false
