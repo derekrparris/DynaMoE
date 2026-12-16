@@ -6325,7 +6325,7 @@ public final class AgentHarness {
         """
     }
 
-    public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, mode: AgentMode = .code) -> String {
+    public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, mode: AgentMode = .code, workingDirectory: URL? = nil) -> String {
         var cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanBase.isEmpty {
             cleanBase = "You are an expert AI software engineering and reasoning assistant with direct access to local macOS development tools."
@@ -6364,6 +6364,25 @@ public final class AgentHarness {
         let skillsSection = buildSkillsSection()
         if !skillsSection.isEmpty {
             prompt += "\n\n" + skillsSection
+        }
+
+        // Where this conversation's tools run. Deliberately AFTER the skills
+        // section and never between `# Tools` and the subagent heading:
+        // `refreshingLoadedToolsSection` rewrites everything in that span, so a
+        // block placed inside it would be deleted on the next `tools_load` and
+        // break the "refreshed == freshly built" invariant.
+        //
+        // The coordinator never stated this before — only run-scoped workers
+        // did (`workerWorkspaceSection`). With a directory per conversation the
+        // model cannot infer it, and a wrong guess costs a failed shell_run.
+        if let workspace = workingDirectory {
+            prompt += """
+
+            # Workspace
+
+            Working directory: \(workspace.path)
+            Relative paths in tool calls resolve against this directory.
+            """
         }
 
         // The local prompt is assembled here rather than by

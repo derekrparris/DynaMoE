@@ -1882,9 +1882,9 @@ struct SettingsSheetView: View {
             // Working Directory Picker
             SettingsCard(header: "Workspace") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Agent Working Directory (CWD)")
+                    Text("Default Agent Working Directory (CWD)")
                         .font(.system(size: 13, weight: .medium))
-                    Text("Commands like zsh, find, and ripgrep run relative to this base directory.")
+                    Text("Commands like zsh, find, and ripgrep run relative to this base directory. New chats start here and each chat can pick its own folder from the composer's workspace pill.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 

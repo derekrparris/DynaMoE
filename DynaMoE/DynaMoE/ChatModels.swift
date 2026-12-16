@@ -359,6 +359,22 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
     /// `isAgentToolsEnabled`, so a plan survives a relaunch and switching chats
     /// cannot leave one conversation's read-only promise over another's writes.
     public var agentMode: AgentMode?
+    /// The directory this conversation's tools run in, per conversation so two
+    /// concurrent sessions can work in two different projects.
+    ///
+    /// Three states, matching the system setting's own representation
+    /// (`dynamoe_agent_working_directory`, where "" means unset):
+    ///   * `nil`  — written before per-session directories existed, or never
+    ///              set: inherit the SYSTEM default, resolved live.
+    ///   * `""`   — explicitly cleared by the operator: no directory, so tools
+    ///              fall back to the process cwd exactly as an empty setting does.
+    ///   * a path — that directory.
+    ///
+    /// A NEW conversation snapshots the system default into this field at
+    /// creation, so a later change to the default does not silently move a chat
+    /// the operator has been working in. Legacy sessions keep `nil` and resolve
+    /// through `ContentView.resolvedWorkingDirectory(for:)`.
+    public var workingDirectory: String?
     public var queuedPrompts: [QueuedPrompt]
     /// Rolling general summary of everything a manual /compact removed from
     /// `messages`, written by the Apple Foundation Model and merged forward at
@@ -410,6 +426,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         cloudReasoningEffort: String? = nil,
         isAgentToolsEnabled: Bool? = nil,
         agentMode: AgentMode? = nil,
+        workingDirectory: String? = nil,
         queuedPrompts: [QueuedPrompt] = [],
         rollingSummary: String? = nil,
         recentWorkDigest: String? = nil,
@@ -435,6 +452,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         // too; this keeps the pair from ever being representable apart.
         self.isAgentToolsEnabled = agentMode == .plan ? true : isAgentToolsEnabled
         self.agentMode = agentMode
+        self.workingDirectory = workingDirectory
         self.queuedPrompts = queuedPrompts
         self.rollingSummary = rollingSummary
         self.recentWorkDigest = recentWorkDigest
@@ -448,6 +466,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         case selectedModelId, selectedModelName, selectedModelPath
         case isThinkingEnabled, thinkingEffort, cloudReasoningEffort, isAgentToolsEnabled
         case agentMode
+        case workingDirectory
         case queuedPrompts
         case rollingSummary, recentWorkDigest
         case titleOrigin
@@ -489,6 +508,9 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         if self.agentMode == .plan {
             self.isAgentToolsEnabled = true
         }
+        // No normalization: all three states (nil = inherit, "" = none, a path)
+        // are representable, so a stored value is restored verbatim.
+        self.workingDirectory = try container.decodeIfPresent(String.self, forKey: .workingDirectory)
         self.queuedPrompts = try container.decodeIfPresent([QueuedPrompt].self, forKey: .queuedPrompts) ?? []
         self.rollingSummary = try container.decodeIfPresent(String.self, forKey: .rollingSummary)
         self.recentWorkDigest = try container.decodeIfPresent(String.self, forKey: .recentWorkDigest)
@@ -512,6 +534,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         try container.encodeIfPresent(cloudReasoningEffort, forKey: .cloudReasoningEffort)
         try container.encodeIfPresent(isAgentToolsEnabled, forKey: .isAgentToolsEnabled)
         try container.encodeIfPresent(agentMode?.rawValue, forKey: .agentMode)
+        try container.encodeIfPresent(workingDirectory, forKey: .workingDirectory)
         try container.encode(queuedPrompts, forKey: .queuedPrompts)
         try container.encodeIfPresent(rollingSummary, forKey: .rollingSummary)
         try container.encodeIfPresent(recentWorkDigest, forKey: .recentWorkDigest)
