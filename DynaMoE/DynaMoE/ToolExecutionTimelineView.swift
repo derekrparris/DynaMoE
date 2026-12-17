@@ -208,6 +208,7 @@ struct TimelineStepCardView: View {
         case "web_fetch": return "arrow.down.doc.fill"
         case "skill_load": return "book.closed.fill"
         case "subq_decide": return "arrow.triangle.branch"
+        case "view_image": return "photo"
         case "complete": return "checkmark.seal.fill"
         default: return "wrench.and.screwdriver.fill"
         }
@@ -228,7 +229,7 @@ struct TimelineStepCardView: View {
         switch call.name {
         case "shell_run":
             return call.arguments["command"] ?? call.rawArguments
-        case "file_read", "file_write", "file_edit":
+        case "file_read", "file_write", "file_edit", "view_image":
             if let path = call.arguments["path"] {
                 return (path as NSString).lastPathComponent
             }

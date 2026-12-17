@@ -381,4 +381,27 @@ nonisolated public enum Inkling2ToolDialect {
         Inkling2Prompt(markers: markers)
             .textBlock(payload, roleMarker: markers.tool + name)
     }
+
+    /// A tool result that carries pictures (`view_image`).
+    ///
+    /// The family's template gives a picture its own typed content block, so the
+    /// result is built from PARTS rather than by splicing a marker into the
+    /// payload: the pictures go first, then the text block. It goes through the
+    /// same `render(parts:role:toolName:)` the history rebuild uses, which is
+    /// what keeps a live continuation and a rebuilt history byte-identical.
+    public static func resultTurn(
+        name: String,
+        payload: String,
+        grids: [Inkling2ImageGrid],
+        markers: Inkling2PromptMarkers = .familyDefault
+    ) -> String {
+        guard !grids.isEmpty else {
+            return resultTurn(name: name, payload: payload, markers: markers)
+        }
+        var parts: [Inkling2ContentPart] = grids.map { .image($0) }
+        if !payload.isEmpty { parts.append(.text(payload)) }
+        let prompt = Inkling2Prompt(markers: markers)
+        return (try? prompt.render(parts: parts, role: "tool", toolName: name))
+            ?? resultTurn(name: name, payload: payload, markers: markers)
+    }
 }

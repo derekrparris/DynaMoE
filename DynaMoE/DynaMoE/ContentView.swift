@@ -1689,6 +1689,7 @@ struct ContentView: View {
         ExpertIOThreadPool.shared.closeAllLayerFDs()
         WorkingSetManager.shared.releaseShardMappings()
         CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
+        AgentHarness.shared.syncViewImageAvailability()
         BackbonePinPool.shared.release()
         engine = nil
         tokenizer = nil
@@ -1879,6 +1880,7 @@ struct ContentView: View {
             ExpertIOThreadPool.shared.closeAllLayerFDs()
             WorkingSetManager.shared.releaseShardMappings()
             CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
+        AgentHarness.shared.syncViewImageAvailability()
             BackbonePinPool.shared.release()
             engine = nil
             tokenizer = nil
@@ -2264,6 +2266,16 @@ struct ContentView: View {
             for message in session.messages {
                 for ref in message.attachments ?? [] {
                     paths.insert(ref.relativePath)
+                }
+                // A picture a `view_image` call produced lives in the asset store
+                // too, referenced from the tool record rather than the message.
+                // Leaving it out of the live set made the orphan pass delete it,
+                // and the next history rebuild then had a placeholder with no
+                // image behind it.
+                for call in message.toolCalls ?? [] {
+                    for ref in call.attachments ?? [] {
+                        paths.insert(ref.relativePath)
+                    }
                 }
             }
             for prompt in session.queuedPrompts {
@@ -5764,10 +5776,27 @@ struct ContentView: View {
                     // as-is; the live loop applies the same rendering once.
                     for call in msg.toolCalls ?? [] {
                         guard let output = call.output ?? call.error, !output.isEmpty else { continue }
+                        // A tool result that carries pictures (`view_image`) puts
+                        // them back in the prompt exactly where the live
+                        // continuation put them: one placeholder per image, before
+                        // the payload, and the RGB buffers in the same order. A
+                        // rebuild that dropped them would lose the prefix AND
+                        // leave the model a result it cannot see.
+                        let refs = call.attachments ?? []
+                        let decoded = ToolResultImages.turnImages(
+                            for: refs,
+                            family: ToolResultImageFamily.resolve(
+                                isDeepSeekV41: true,
+                                isInkling2: false,
+                                supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
+                            )
+                        )
+                        turnImages.append(contentsOf: decoded)
                         turns.append(.init(
                             role: .user,
                             text: output,
-                            kind: .toolResult(name: call.name)
+                            kind: .toolResult(name: call.name),
+                            imageCount: decoded.count
                         ))
                     }
                 }
@@ -6023,8 +6052,25 @@ struct ContentView: View {
                     }
                     for call in msg.toolCalls ?? [] {
                         guard let output = call.output ?? call.error, !output.isEmpty else { continue }
+                        // A tool result that carries pictures (`view_image`): the
+                        // template gives a picture its own typed content block, so
+                        // the grid is a PART of the turn. The RGB buffers go into
+                        // `turnImages` in the same order the grids are rendered.
+                        let refs = call.attachments ?? []
+                        let decoded = ToolResultImages.turnImages(
+                            for: refs,
+                            family: ToolResultImageFamily.resolve(
+                                isDeepSeekV41: false,
+                                isInkling2: true,
+                                supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
+                            )
+                        )
+                        turnImages.append(contentsOf: decoded)
                         turns.append(.init(
-                            role: .user, text: output, kind: .toolResult(name: call.name)
+                            role: .user,
+                            text: output,
+                            kind: .toolResult(name: call.name),
+                            imageGrids: decoded.map { ToolResultImages.inklingGrid(for: $0) }
                         ))
                     }
                 }
@@ -10031,6 +10077,11 @@ struct ContentView: View {
             let actionableCallIndices = gestureSplit.actionableIndices
             let actionableCalls = actionableCallIndices.map { parsedResult.calls[$0] }
             var responseSlots = [String?](repeating: nil, count: parsedResult.calls.count)
+            // Pictures a call produced (`view_image`), keyed by the call's index
+            // in `parsedResult.calls`. A parallel map rather than a richer slot
+            // type because every other writer of `responseSlots` writes a plain
+            // string and has no images to give.
+            var responseImages: [Int: [ImageAttachmentRef]] = [:]
             for (idx, notice) in gestureSplit.skipNotices { responseSlots[idx] = notice }
             if !gestureSplit.skipNotices.isEmpty {
                 print("🧹 [AGENT] dropped \(gestureSplit.skipNotices.count) no-op gesture call(s) — treating turn as finished")
@@ -10541,6 +10592,9 @@ struct ContentView: View {
                         }
                         guardState = execResult.guardState
                         responseSlots[actionableCallIndices[idx]] = execResult.resultJSON
+                        if let refs = execResult.record.attachments, !refs.isEmpty {
+                            responseImages[actionableCallIndices[idx]] = refs
+                        }
                         guardState.recordToolCallOutcome(
                             toolName: call.name,
                             outcome: execResult.record.status.toolCallOutcome
@@ -10601,6 +10655,14 @@ struct ContentView: View {
                     // Transcript order: one result per call the assistant emitted,
                     // gestures included.
                     let toolResponses = responseSlots.compactMap { $0 }
+                    // The pictures those results carry, in the SAME transcript
+                    // order: one entry per response, empty for a text-only one.
+                    // Derived from the same `responseSlots` walk so the two lists
+                    // cannot disagree about which result an image belongs to.
+                    let toolResponseImages: [[ImageAttachmentRef]] = responseSlots.enumerated().compactMap { index, slot in
+                        guard slot != nil else { return nil }
+                        return responseImages[index] ?? []
+                    }
 
                     // A same-tool failure streak, too many failed calls overall, or one
                     // identical call re-issued past its limit means the model is stuck;
@@ -10647,9 +10709,33 @@ struct ContentView: View {
                     // any message block on Inkling 2 and outside the `tool▁output`
                     // pair on DeepSeek V4.1 -- because it had its own (absent) copy
                     // of this decision.
+                    // Which family's image channel a tool result can use, resolved
+                    // from the same two facts the composer's attachment path uses.
+                    let toolImageFamily = ToolResultImageFamily.resolve(
+                        isDeepSeekV41: modelConfig?.isDeepSeekV41Model == true,
+                        isInkling2: modelConfig?.isInkling2Model == true,
+                        supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
+                    )
+                    // The RGB buffers for the images a step's results carry, in
+                    // transcript order. A ref that cannot be decoded is dropped,
+                    // and the placeholder count is taken from what came back — a
+                    // placeholder with no image behind it is the one mismatch both
+                    // families refuse by name.
+                    func decodedToolImages(
+                        _ images: [[ImageAttachmentRef]]
+                    ) -> [[TurnImage]] {
+                        images.map { ToolResultImages.turnImages(for: $0, family: toolImageFamily) }
+                    }
+                    // Takes the ALREADY-DECODED pictures: the same buffers the
+                    // continuation appends to `turnImages`, so a step decodes
+                    // each picture once and the placeholder count is the length
+                    // of the array the engine will bind.
                     func framedToolResponses(
-                        _ responses: [String]
+                        _ responses: [String],
+                        decodedImages: [[TurnImage]] = []
                     ) -> (turn: String, separator: String) {
+                        let decoded = decodedImages
+                        let counts = decoded.map(\.count)
                         if modelConfig?.isGemma4Model == true {
                             return (AgentHarness.shared.formatGemmaToolResponseTurn(
                                 responses: responses, thinkingEnabled: thinkingEnabled
@@ -10673,6 +10759,7 @@ struct ContentView: View {
                             // downstream would add that marker.
                             return (AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(
                                 responses: responses,
+                                imageCounts: counts,
                                 thinkingEnabled: thinkingEnabled,
                                 promptDialect: CompletionEngine.shared.promptDialect
                             ), "")
@@ -10682,7 +10769,7 @@ struct ContentView: View {
                             // block. No assistant prefix -- the template ends a
                             // prompt after the last message, so generation begins
                             // right after the result's end marker.
-                            let turn = responses.map { response in
+                            let turn = responses.enumerated().map { index, response in
                                 // The result JSON names its tool; the name is also
                                 // what the model saw in the call block, so a
                                 // result that lost it is named "tool" rather
@@ -10690,9 +10777,17 @@ struct ContentView: View {
                                 let name = (try? JSONSerialization.jsonObject(
                                     with: Data(response.utf8)
                                 ) as? [String: Any])?["tool"] as? String ?? "tool"
+                                // A result that carries pictures is built from
+                                // parts: the template gives a picture its own
+                                // typed content block, so the grid is a PART of
+                                // the turn rather than a marker spliced into the
+                                // text.
+                                let grids = (index < decoded.count ? decoded[index] : [])
+                                    .map { ToolResultImages.inklingGrid(for: $0) }
                                 return Inkling2ToolDialect.resultTurn(
                                     name: name,
-                                    payload: AgentHarness.renderToolResultForModel(response)
+                                    payload: AgentHarness.renderToolResultForModel(response),
+                                    grids: grids
                                 )
                             }.joined()
                             return (turn, "")
@@ -10716,8 +10811,21 @@ struct ContentView: View {
                         let allResponses = toolResponses + relayResponses
 
                         let isGemma4Continuation = (modelConfig?.isGemma4Model == true)
+                        // The relay responses are text-only, so the image list is
+                        // padded to match: one entry per response, in the same
+                        // order `framedToolResponses` walks them.
+                        let allResponseImages = toolResponseImages
+                            + Array(repeating: [ImageAttachmentRef](), count: relayResponses.count)
+                        // Decoded ONCE: the same buffers feed the placeholder
+                        // count and the engine's image list.
+                        let allDecodedImages = decodedToolImages(allResponseImages)
                         let (toolResponseTurn, continuationSeparator) =
-                            framedToolResponses(allResponses)
+                            framedToolResponses(allResponses, decodedImages: allDecodedImages)
+                        // The pictures this step's results carry, in prompt order,
+                        // appended AFTER the images the prompt already had. The
+                        // engine expands the placeholders they left in the suffix
+                        // and binds their rows there.
+                        let nextTurnImages = images + allDecodedImages.flatMap { $0 }
                         let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                         // Gemma keeps the tool call and its response in one model turn (no
                         // <turn|> between them), so the assistant text is not closed here and
@@ -10765,7 +10873,7 @@ struct ContentView: View {
                             self.startAutoregressiveGeneration(
                                 customPrompt: nextPrompt,
                                 promptTokens: toolsSectionChanged ? nil : splicedTokens,
-                                images: images,
+                                images: nextTurnImages,
                                 carriedImageSpans: promptImageSpans,
                                 sessionId: turnSessionId,
                                 messageId: nextAssistantMsgId,
@@ -10807,10 +10915,19 @@ struct ContentView: View {
                             // that follows would then be read as part of the tool's
                             // own payload rather than as a new message.
                             let synthesisToolSuffix: String
+                            // The pictures those results carry travel with them
+                            // here too: the suffix is appended to the SAME prompt
+                            // the continuation above would have extended, so a
+                            // placeholder count that disagreed with the image list
+                            // would refuse the synthesis turn.
+                            let synthesisDecodedImages = decodedToolImages(toolResponseImages)
+                            let synthesisImages = images + synthesisDecodedImages.flatMap { $0 }
                             if toolResponses.isEmpty {
                                 synthesisToolSuffix = "\n"
                             } else {
-                                let (toolTurn, toolSeparator) = framedToolResponses(toolResponses)
+                                let (toolTurn, toolSeparator) = framedToolResponses(
+                                    toolResponses, decodedImages: synthesisDecodedImages
+                                )
                                 synthesisToolSuffix = toolSeparator + toolTurn
                             }
                             let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
@@ -10858,7 +10975,7 @@ struct ContentView: View {
                                 self.startAutoregressiveGeneration(
                                     customPrompt: synthesisPrompt,
                                     promptTokens: synthesisToolsChanged ? nil : splicedTokens,
-                                    images: images,
+                                    images: synthesisImages,
                                     carriedImageSpans: promptImageSpans,
                                     sessionId: turnSessionId,
                                     messageId: synthesisMsgId,
@@ -11563,6 +11680,10 @@ struct ContentView: View {
                     // Publish the installed model to the headless engine (chat UI
                     // and API server share this one runtime snapshot).
                     CompletionEngine.shared.configure(summary: loadedSummary, modelConfig: cfg, tokenizer: tok, shardBuffers: buffers, activeLoadedModelPath: filePath, shardFileOrigins: shardFileOrigins)
+                    // `view_image` is only meaningful while a vision-capable
+                    // checkpoint is loaded, and its schema is paid on every turn,
+                    // so the loaded set follows the model.
+                    AgentHarness.shared.syncViewImageAvailability()
                     // The engine is actually installed now; this is what
                     // `ensureModelLoaded` verifies before an async send.
                     self.installedModelPath = filePath
@@ -11599,6 +11720,7 @@ struct ContentView: View {
                     // retained multi-GB pin would be pure waste until the next load.
                     BackbonePinPool.shared.release()
                     CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
+        AgentHarness.shared.syncViewImageAvailability()
                     // The installed model is being torn down, so drop its shard registry
                     // as well: the residency cadence would otherwise keep probing these
                     // addresses every 2 s after their mmaps are gone — and if the next

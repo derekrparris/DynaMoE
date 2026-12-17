@@ -159,6 +159,197 @@ nonisolated public enum DeepSeekV41TurnImages {
         return (plan.tokenIds, plan.rows, plan.spans)
     }
 
+    /// Prices a prompt that carries SOME of its images already expanded and the
+    /// rest as bare placeholders — a continuation whose previous step called
+    /// `view_image`.
+    ///
+    /// The carried ranges are validated exactly as `priceCarried` validates them,
+    /// and every placeholder OUTSIDE those ranges must belong to one of the new
+    /// images. A placeholder inside or before a carried range is refused: its
+    /// span would have to be inserted in the middle of an existing one, shifting
+    /// every row after it.
+    public static func priceMixed(
+        tokenIds: [UInt32],
+        images: [DeepSeekV41ImageInput],
+        carriedRanges: [Range<Int>],
+        spec: DeepSeekV41VisionSpec?,
+        costModel: DeepSeekV41VisionCostModel = .measured
+    ) throws -> Price {
+        guard let spec else {
+            guard images.isEmpty else {
+                throw DeepSeekV41TurnImageError.noTower(images: images.count)
+            }
+            return Price(promptTokens: tokenIds.count, extraPositions: 0, estimates: [])
+        }
+        guard !carriedRanges.isEmpty else {
+            return try price(
+                tokenIds: tokenIds, images: images, spec: spec, costModel: costModel
+            )
+        }
+        _ = try validateCarried(
+            tokenIds: tokenIds, ranges: carriedRanges, spec: spec, claimAll: false
+        )
+        guard images.count >= carriedRanges.count else {
+            throw DeepSeekV41TurnImageError.carriedSpanCountMismatch(
+                spans: carriedRanges.count, images: images.count
+            )
+        }
+        let marker = UInt32(clamping: spec.imageTokenID)
+        let newImages = Array(images[carriedRanges.count...])
+        let lastCarriedEnd = carriedRanges.map(\.upperBound).max() ?? 0
+        let placeholdersAfter = tokenIds[lastCarriedEnd...].filter { $0 == marker }.count
+        guard placeholdersAfter == newImages.count else {
+            throw DeepSeekV41TurnImageError.placeholderCountMismatch(
+                images: newImages.count, placeholders: placeholdersAfter
+            )
+        }
+        var estimates: [DeepSeekV41VisionPricing.Estimate] = []
+        estimates.reserveCapacity(newImages.count)
+        for (index, image) in newImages.enumerated() {
+            guard image.isWellFormed else {
+                throw DeepSeekV41TurnImageError.malformedImage(index: carriedRanges.count + index)
+            }
+            guard let estimate = DeepSeekV41VisionPricing.estimate(
+                width: image.width, height: image.height, spec: spec, costModel: costModel
+            ) else {
+                throw DeepSeekV41TurnImageError.malformedImage(index: carriedRanges.count + index)
+            }
+            estimates.append(estimate)
+        }
+        let spanPositions = estimates.reduce(0) { $0 + $1.spanPositions }
+        let extra = spanPositions - newImages.count
+        // The carried spans are already in the prompt; only the new ones grow it.
+        return Price(
+            promptTokens: tokenIds.count + extra,
+            extraPositions: extra,
+            estimates: estimates
+        )
+    }
+
+    /// Binds rows for a prompt that carries some spans already and expands the
+    /// rest. The mixed sibling of `bind` / `place`.
+    ///
+    /// `carriedSpans` are the already-encoded spans for `carriedRanges`, in the
+    /// same order — the digest-keyed encodes `place` would have used. The new
+    /// images are the tail of `images` (`images[carriedRanges.count...]`), which
+    /// is what makes `images` the full list in prompt order.
+    ///
+    /// Returns the SAME ids it was given (the carried spans are not rewritten),
+    /// the rows for every image position, and the full span list in prompt order
+    /// — carried ranges first, then the newly expanded ones — so the next
+    /// continuation can carry all of them and fall back to `place`.
+    public static func bindMixed(
+        tokenIds: [UInt32],
+        images: [DeepSeekV41ImageInput],
+        carriedRanges: [Range<Int>],
+        carriedSpans: [DeepSeekV41ImagePrompt.ImageSpan],
+        spec: DeepSeekV41VisionSpec?,
+        rowWidth: Int,
+        encode: (DeepSeekV41ImageInput) throws -> DeepSeekV41ImagePrompt.ImageSpan
+    ) throws -> (tokenIds: [UInt32], rows: [Int: [Float]], spans: [Range<Int>]) {
+        guard !carriedRanges.isEmpty else {
+            return try bind(
+                tokenIds: tokenIds, images: images, spec: spec, rowWidth: rowWidth, encode: encode
+            )
+        }
+        guard let spec else { throw DeepSeekV41TurnImageError.noTower(images: images.count) }
+        guard images.count >= carriedRanges.count else {
+            throw DeepSeekV41TurnImageError.carriedSpanCountMismatch(
+                spans: carriedRanges.count, images: images.count
+            )
+        }
+        guard carriedSpans.count == carriedRanges.count else {
+            throw DeepSeekV41TurnImageError.carriedSpanCountMismatch(
+                spans: carriedRanges.count, images: carriedSpans.count
+            )
+        }
+        let carriedCounts = try validateCarried(
+            tokenIds: tokenIds, ranges: carriedRanges, spec: spec, claimAll: false
+        )
+        let marker = UInt32(clamping: spec.imageTokenID)
+        let lastCarriedEnd = carriedRanges.map(\.upperBound).max() ?? 0
+
+        // Rows for the carried positions, from the encodes the caller holds. The
+        // recorded length and the encoded one have to agree, exactly as `place`
+        // checks: a stale span would shift every row after it.
+        var rows: [Int: [Float]] = [:]
+        for (index, range) in carriedRanges.enumerated() {
+            let span = carriedSpans[index]
+            // A span whose row list does not match its own grid is a decoder bug,
+            // not a layout to place — the same check `place` makes.
+            guard span.rows.count == span.tokenCount else {
+                throw DeepSeekV41ImagePromptError.spanLengthMismatch(
+                    image: index, expected: span.tokenCount, actual: span.rows.count
+                )
+            }
+            guard span.tokenCount == carriedCounts[index] else {
+                throw DeepSeekV41TurnImageError.carriedSpanMismatch(
+                    reason: "image \(index + 1) encodes \(span.tokenCount) positions but the prompt's "
+                        + "span is \(carriedCounts[index]) long"
+                )
+            }
+            for (position, row) in span.rows.enumerated() where row.count != rowWidth {
+                throw DeepSeekV41ImagePromptError.rowWidthMismatch(
+                    image: index, position: position, expected: rowWidth, actual: row.count
+                )
+            }
+            let start = range.lowerBound
+            for (offset, row) in span.rows.enumerated() {
+                rows[start + offset] = row
+            }
+        }
+
+        // The new images' spans, encoded in prompt order.
+        var newSpans: [DeepSeekV41ImagePrompt.ImageSpan] = []
+        newSpans.reserveCapacity(images.count - carriedRanges.count)
+        for (offset, image) in images[carriedRanges.count...].enumerated() {
+            guard image.isWellFormed else {
+                throw DeepSeekV41TurnImageError.malformedImage(index: carriedRanges.count + offset)
+            }
+            newSpans.append(try encode(image))
+        }
+
+        // Walk the prompt once: copy carried ranges verbatim, expand each
+        // placeholder after them with the next new span.
+        var out: [UInt32] = []
+        out.reserveCapacity(tokenIds.count + newSpans.reduce(0) { $0 + max(0, $1.tokenCount - 1) })
+        var spans: [Range<Int>] = carriedRanges
+        var next = 0
+        var position = 0
+        var carriedIndex = 0
+        while position < tokenIds.count {
+            if carriedIndex < carriedRanges.count,
+               position == carriedRanges[carriedIndex].lowerBound {
+                let range = carriedRanges[carriedIndex]
+                out.append(contentsOf: tokenIds[range])
+                position = range.upperBound
+                carriedIndex += 1
+                continue
+            }
+            let id = tokenIds[position]
+            if id == marker, position >= lastCarriedEnd, next < newSpans.count {
+                let span = newSpans[next]
+                next += 1
+                let start = out.count
+                out.append(contentsOf: Array(repeating: marker, count: span.tokenCount))
+                for (offset, row) in span.rows.enumerated() {
+                    rows[start + offset] = row
+                }
+                spans.append(start..<out.count)
+                position += 1
+                continue
+            }
+            out.append(id)
+            position += 1
+        }
+        guard next == newSpans.count else {
+            throw DeepSeekV41TurnImageError.bindingFailed(
+                unusedImages: newSpans.count - next, unfilledPlaceholders: 0
+            )
+        }
+        return (out, rows, spans)
+    }
+
     /// Checks a prompt whose spans a previous turn already expanded, without
     /// reading a weight.
     ///
@@ -237,13 +428,21 @@ nonisolated public enum DeepSeekV41TurnImages {
         return (tokenIds, rows)
     }
 
-    /// The shared half of the two carried-prompt entry points: every span is in
-    /// bounds and holds the image token, and the prompt carries no image token the
-    /// layout does not claim.
+    /// The shared half of the carried-prompt entry points: every span is in
+    /// bounds and holds the image token, and — when `claimAll` — the prompt
+    /// carries no image token the layout does not claim.
+    ///
+    /// `claimAll` is false for the MIXED path only: a continuation whose previous
+    /// step called `view_image` carries its earlier spans expanded and leaves the
+    /// new pictures as bare placeholders after them, so an unclaimed image token
+    /// is expected there and is what `bindMixed` expands. Every other caller
+    /// keeps the strict rule, which is what makes "the model answered about
+    /// something else" impossible for a plain carried prompt.
     private static func validateCarried(
         tokenIds: [UInt32],
         ranges: [Range<Int>],
-        spec: DeepSeekV41VisionSpec
+        spec: DeepSeekV41VisionSpec,
+        claimAll: Bool = true
     ) throws -> [Int] {
         let marker = UInt32(clamping: spec.imageTokenID)
         var counts: [Int] = []
@@ -280,12 +479,14 @@ nonisolated public enum DeepSeekV41TurnImages {
             counts.append(range.count)
             claimed += range.count
         }
-        let present = tokenIds.reduce(into: 0) { count, id in if id == marker { count += 1 } }
-        guard present == claimed else {
-            throw DeepSeekV41TurnImageError.carriedSpanMismatch(
-                reason: "the prompt carries \(present) image token(s) but its recorded spans claim "
-                    + "\(claimed)"
-            )
+        if claimAll {
+            let present = tokenIds.reduce(into: 0) { count, id in if id == marker { count += 1 } }
+            guard present == claimed else {
+                throw DeepSeekV41TurnImageError.carriedSpanMismatch(
+                    reason: "the prompt carries \(present) image token(s) but its recorded spans claim "
+                        + "\(claimed)"
+                )
+            }
         }
         return counts
     }

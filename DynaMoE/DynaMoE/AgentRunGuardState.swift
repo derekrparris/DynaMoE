@@ -96,6 +96,21 @@ nonisolated public struct AgentRunGuardState: Equatable, Sendable {
     /// The highest still-valid repeat count (cleared when a mutation resets it).
     public var maxRepeatedToolCallCount: Int = 0
 
+    // MARK: - view_image budget
+
+    /// `view_image` calls that produced a picture in this turn.
+    ///
+    /// Scoped to the turn for the same reason the search budget is: an image
+    /// that is in the prompt stays there for every later step of THIS turn, and
+    /// an image turn re-prefills from position 0, so each new picture is paid
+    /// for again on every step after it. A new user message starts from zero,
+    /// and the pictures an earlier turn viewed are already in its history.
+    public var viewImageCount: Int = 0
+    /// Digests of the pictures already attached in this turn, so a second
+    /// `view_image` of the same file is answered with a note instead of a
+    /// second copy of the same span.
+    public var viewedImageDigests: [String] = []
+
     // MARK: - Web fetch failure guard
 
     /// Consecutive web-fetch attempts that failed: a `web_fetch` error, or a
@@ -120,6 +135,29 @@ nonisolated extension AgentRunGuardState {
         if overflow > 0 {
             recentSearchResultURLs.removeFirst(overflow)
         }
+    }
+
+    /// Whether this turn may add another picture to its prompt.
+    ///
+    /// A repeat of a digest already attached is NOT charged: the encode is
+    /// cached, and the answer is a note rather than a new span.
+    public func viewImageVerdict(
+        digest: String,
+        budget: Int
+    ) -> ViewImageVerdict {
+        if !digest.isEmpty, viewedImageDigests.contains(digest) {
+            return .alreadyVisible
+        }
+        if viewImageCount >= budget {
+            return .budgetExhausted(limit: budget)
+        }
+        return .allowed
+    }
+
+    /// Charges one picture to the turn's budget.
+    public mutating func recordViewedImage(digest: String) {
+        viewImageCount += 1
+        if !digest.isEmpty { viewedImageDigests.append(digest) }
     }
 
     /// Feeds the consecutive-failure counter behind the fetch guardrail.
@@ -211,6 +249,17 @@ nonisolated extension AgentRunGuardState {
 }
 
 // MARK: - Web search loop guard logic
+
+/// What one `view_image` call means for the turn's budget.
+nonisolated public enum ViewImageVerdict: Equatable, Sendable {
+    /// The picture may be added to the prompt.
+    case allowed
+    /// The same picture is already attached in this turn: answer with a note,
+    /// add no span.
+    case alreadyVisible
+    /// The turn has spent its picture budget.
+    case budgetExhausted(limit: Int)
+}
 
 /// What one `web_search` result means for the turn's guard state.
 nonisolated public struct AgentSearchGuardVerdict: Equatable, Sendable {

@@ -69,6 +69,11 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
     /// reconstructed history replayed an argument the call never carried. A
     /// separate field keeps `arguments` exactly what the model emitted.
     public var pinnedEndpoint: String?
+    /// Pictures this call produced, in prompt order (`view_image`). The pixels
+    /// live in the asset store; only the metadata rides here, exactly as a user
+    /// attachment does. Nil for every text-only call and for every record that
+    /// predates the tool.
+    public var attachments: [ImageAttachmentRef]?
 
     public init(
         id: UUID = UUID(),
@@ -81,7 +86,8 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
         executionDurationSeconds: Double? = nil,
         timestamp: Date = Date(),
         isGesture: Bool = false,
-        pinnedEndpoint: String? = nil
+        pinnedEndpoint: String? = nil,
+        attachments: [ImageAttachmentRef]? = nil
     ) {
         self.id = id
         self.name = name
@@ -94,13 +100,14 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
         self.timestamp = timestamp
         self.isGesture = isGesture
         self.pinnedEndpoint = pinnedEndpoint
+        self.attachments = attachments
     }
 
     // MARK: - Codable
 
     private enum CodingKeys: String, CodingKey {
         case id, name, arguments, rawArguments, status, output, error
-        case executionDurationSeconds, timestamp, isGesture, pinnedEndpoint
+        case executionDurationSeconds, timestamp, isGesture, pinnedEndpoint, attachments
         /// Written beside a withheld `status` and read back as the real meaning.
         /// See `encode(to:)`.
         case withheldInPlanMode
@@ -128,6 +135,7 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
         timestamp = try container.decode(Date.self, forKey: .timestamp)
         isGesture = try container.decodeIfPresent(Bool.self, forKey: .isGesture) ?? false
         pinnedEndpoint = try container.decodeIfPresent(String.self, forKey: .pinnedEndpoint)
+        attachments = try container.decodeIfPresent([ImageAttachmentRef].self, forKey: .attachments)
         let recorded = try container.decode(ToolExecutionStatus.self, forKey: .status)
         let flagged = try container.decodeIfPresent(Bool.self, forKey: .withheldInPlanMode) ?? false
         status = (flagged || recorded == .withheld) ? .withheld : recorded
@@ -145,6 +153,7 @@ nonisolated public struct ToolCallRecord: Identifiable, Codable, Equatable, Send
         try container.encode(timestamp, forKey: .timestamp)
         try container.encode(isGesture, forKey: .isGesture)
         try container.encodeIfPresent(pinnedEndpoint, forKey: .pinnedEndpoint)
+        try container.encodeIfPresent(attachments, forKey: .attachments)
         // `.withheld` did not exist before plan mode, and an unknown raw value
         // fails the decode of the WHOLE record and with it the session file. It
         // is therefore persisted as the closest status an older build knows, with
