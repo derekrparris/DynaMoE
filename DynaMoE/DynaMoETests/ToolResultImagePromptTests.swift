@@ -122,6 +122,38 @@ final class ToolResultImagePromptTests: XCTestCase {
         ))
     }
 
+    /// A stray marker BEFORE the carried range slips past `validateCarried(
+    /// claimAll: false)` and `priceMixed` (which only counts placeholders after
+    /// `lastCarriedEnd`). `bindMixed` is public and tested directly, so it must
+    /// refuse on its own rather than return a prompt holding an unexpanded
+    /// image token.
+    func testBindMixedRefusesAStrayMarkerBeforeTheCarriedRange() {
+        let tokenIds: [UInt32] = [7, marker] + Array(repeating: marker, count: 4) + [8, marker, 9]
+        XCTAssertThrowsError(try DeepSeekV41TurnImages.bindMixed(
+            tokenIds: tokenIds,
+            images: [input(sha: "a"), input(sha: "b")],
+            carriedRanges: [2..<6],
+            carriedSpans: [span()],
+            spec: spec(),
+            rowWidth: 4,
+            encode: { _ in self.span() }
+        )) { error in
+            guard case .carriedSpanMismatch = error as? DeepSeekV41TurnImageError else {
+                return XCTFail("expected carriedSpanMismatch, got \(error)")
+            }
+        }
+    }
+
+    func testPriceMixedRefusesAStrayMarkerBeforeTheCarriedRange() {
+        let tokenIds: [UInt32] = [7, marker] + Array(repeating: marker, count: 4) + [8, marker, 9]
+        XCTAssertThrowsError(try DeepSeekV41TurnImages.priceMixed(
+            tokenIds: tokenIds,
+            images: [input(), input()],
+            carriedRanges: [2..<6],
+            spec: spec()
+        ))
+    }
+
     // MARK: - Inkling mixed place-and-expand
 
     private func inklingSpan(cells: Int = 1) -> Inkling2ImagePrompt.ImageSpan {

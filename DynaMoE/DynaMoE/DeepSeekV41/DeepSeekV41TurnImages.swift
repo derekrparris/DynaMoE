@@ -203,6 +203,18 @@ nonisolated public enum DeepSeekV41TurnImages {
                 images: newImages.count, placeholders: placeholdersAfter
             )
         }
+        // The same coverage rule `bindMixed` closes with: a stray marker before
+        // the carried range is not counted above and would be copied verbatim
+        // into the expansion, so refuse it here too rather than price a prompt
+        // that cannot be bound.
+        let covered = carriedRanges.reduce(0) { $0 + $1.count } + newImages.count
+        let markersInPrompt = tokenIds.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
+        guard markersInPrompt == covered else {
+            throw DeepSeekV41TurnImageError.carriedSpanMismatch(
+                reason: "the prompt carries \(markersInPrompt) image token(s) but its spans cover "
+                    + "\(covered): an image token outside a span would run as ordinary text"
+            )
+        }
         var estimates: [DeepSeekV41VisionPricing.Estimate] = []
         estimates.reserveCapacity(newImages.count)
         for (index, image) in newImages.enumerated() {
@@ -345,6 +357,23 @@ nonisolated public enum DeepSeekV41TurnImages {
         guard next == newSpans.count else {
             throw DeepSeekV41TurnImageError.bindingFailed(
                 unusedImages: newSpans.count - next, unfilledPlaceholders: 0
+            )
+        }
+        // Every image token in the result must be covered by a span, the same
+        // invariant `Inkling2ImagePrompt.placeAndExpand` closes with. A stray
+        // marker BEFORE the carried range slips past `validateCarried(claimAll:
+        // false)` and `priceMixed` (which only counts placeholders after
+        // `lastCarriedEnd`), and the walk above copies it verbatim — so without
+        // this the function would return a prompt holding an unexpanded image
+        // token. The engine's `bound.tokenIds.count == pricedPromptTokens` guard
+        // catches it and fails closed, but `bindMixed` is public and tested
+        // directly, so it must refuse on its own.
+        let covered = spans.reduce(0) { $0 + $1.count }
+        let markersInPrompt = out.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
+        guard markersInPrompt == covered else {
+            throw DeepSeekV41TurnImageError.carriedSpanMismatch(
+                reason: "the prompt carries \(markersInPrompt) image token(s) but its spans cover "
+                    + "\(covered): an image token outside a span would run as ordinary text"
             )
         }
         return (out, rows, spans)

@@ -2438,7 +2438,7 @@ struct SettingsSheetView: View {
                     toolSummaryCard(name: "lint_diagnostics", icon: "stethoscope", desc: "Runs native swiftc/metal/clang compiler checks for instant self-healing error reporting.")
                     toolSummaryCard(name: "skill_load", icon: "book.closed.fill", desc: "Reads an installed skill's SKILL.md and support files by name; no arguments lists every installed skill.")
                     toolSummaryCard(name: "subq_decide", icon: "arrow.triangle.branch", desc: "Asks SubQ's decisions-only model for probabilities and confidence on yes/no, choice and score questions.")
-                    toolSummaryCard(name: "view_image", icon: "photo", desc: "Opens an image file and shows it to the model. Only available while a vision-capable local model is loaded.")
+                    toolSummaryCard(name: "view_image", icon: "photo", desc: "Opens an image file and shows it to the model. Available while a vision-capable local model is loaded or the cloud model is marked vision-capable.")
                     toolSummaryCard(name: "web_search", icon: "globe", desc: "Live web search via Headless Chrome / Brave. Returns titles, URLs, and real-time snippets.")
                     toolSummaryCard(name: "web_fetch", icon: "arrow.down.doc.fill", desc: "Fetches and reads web pages with automatic HTML stripping and markdown extraction.")
                     toolSummaryCard(name: "complete", icon: "checkmark.seal.fill", desc: "Signals task completion with final structured summary.")

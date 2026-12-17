@@ -45,16 +45,6 @@ nonisolated enum ToolResultImageFamily: Equatable, Sendable {
         if isInkling2 { return .inkling2 }
         return .none
     }
-
-    /// The placeholder token the renderer writes once per image. Nil when the
-    /// family cannot read pixels.
-    var placeholder: String? {
-        switch self {
-        case .deepSeekV41: return DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder
-        case .inkling2: return Inkling2PromptMarkers.familyDefault.imagePlaceholder
-        case .none: return nil
-        }
-    }
 }
 
 nonisolated enum ToolResultImages {
@@ -103,11 +93,5 @@ nonisolated enum ToolResultImages {
             cellRows: max(1, (image.height + cell - 1) / cell),
             cellColumns: max(1, (image.width + cell - 1) / cell)
         )
-    }
-
-    /// What a family with no tower is told instead of pixels. The same notice
-    /// the composer's attachment path uses, so one fact has one wording.
-    static func omittedNotice(count: Int) -> String {
-        CloudMessageAssembler.omittedImagesNotice(count: count, reason: "model has no vision support")
     }
 }

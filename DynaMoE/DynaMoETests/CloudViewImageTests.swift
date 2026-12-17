@@ -115,6 +115,110 @@ final class CloudViewImageTests: XCTestCase {
         XCTAssertFalse(assembled.contains { $0.role == "user" })
     }
 
+    /// Every `role: "tool"` message answering one assistant turn must be
+    /// CONSECUTIVE immediately after its `tool_calls` message. Interleaving the
+    /// follow-up user message between two tool results leaves the second call
+    /// unpaired — a hard 400 on most OpenAI-compatible providers, landing on the
+    /// very retry path meant to rescue the request.
+    func testFollowUpShapeKeepsEveryToolMessageConsecutive() throws {
+        let first = record(attachments: [ref(name: "a.png")])
+        let second = record(attachments: nil)
+        let assembled = CloudMessageAssembler.assemble(
+            from: [ChatMessage(role: .assistant, content: "", toolCalls: [first, second])],
+            toolImageDataURLs: [first.id: ["data:image/png;base64,AAAA"]],
+            toolImageDelivery: .followUpUserMessage
+        )
+        // assistant(tool_calls), tool, tool, user(image) — the user message last.
+        XCTAssertEqual(assembled.map(\.role), ["assistant", "tool", "tool", "user"])
+        XCTAssertEqual(assembled[1].toolCallId, CloudMessageAssembler.wireCallId(for: first))
+        XCTAssertEqual(assembled[2].toolCallId, CloudMessageAssembler.wireCallId(for: second))
+        XCTAssertEqual(assembled[3].imageParts, ["data:image/png;base64,AAAA"])
+    }
+
+    func testFollowUpShapeBatchesBothFollowUpsAfterTheToolBlock() throws {
+        let first = record(attachments: [ref(name: "a.png")])
+        let second = record(attachments: [ref(name: "b.png")])
+        let assembled = CloudMessageAssembler.assemble(
+            from: [ChatMessage(role: .assistant, content: "", toolCalls: [first, second])],
+            toolImageDataURLs: [
+                first.id: ["data:image/png;base64,AAAA"],
+                second.id: ["data:image/png;base64,BBBB"]
+            ],
+            toolImageDelivery: .followUpUserMessage
+        )
+        XCTAssertEqual(assembled.map(\.role), ["assistant", "tool", "tool", "user", "user"])
+        XCTAssertEqual(assembled[3].imageParts, ["data:image/png;base64,AAAA"])
+        XCTAssertEqual(assembled[4].imageParts, ["data:image/png;base64,BBBB"])
+    }
+
+    // MARK: - Mid-turn records
+
+    /// A `view_image` executed in step N writes a record with a fresh id. The
+    /// turn's `toolImageDataURLs` map is seeded from the pre-turn snapshot, so
+    /// the cloud loop has to notice the new record and encode it — otherwise
+    /// step N+1 sends a text-only tool message and the model is told the image
+    /// is attached while never receiving it.
+    func testAStepRecordWithPicturesAndNoEncodedURLsIsPickedUp() {
+        let fresh = record(attachments: [ref()])
+        let alreadyEncoded = record(attachments: [ref(name: "old.png")])
+        let textOnly = record(attachments: nil)
+        let missing = ContentView.toolRecordsNeedingImageEncoding(
+            [fresh, alreadyEncoded, textOnly],
+            encoded: [alreadyEncoded.id: ["data:image/png;base64,AAAA"]]
+        )
+        XCTAssertEqual(missing.map(\.id), [fresh.id])
+    }
+
+    /// The local loop's persisted record must carry the pictures. The live
+    /// continuation reads `execResult.record.attachments` directly, so a
+    /// single-step test looks fine; the PERSISTED record is what the history
+    /// rebuild and the asset store's orphan pass read.
+    func testApplyExecutionOutcomeCopiesAttachmentsOntoThePersistedRecord() {
+        let attachment = ref()
+        var persisted = ToolCallRecord(
+            name: "view_image", arguments: ["path": "/tmp/shot.png"], status: .running
+        )
+        let executed = ToolCallRecord(
+            id: persisted.id, name: "view_image", arguments: ["path": "/tmp/shot.png"],
+            status: .success, output: "Viewed shot.png (1024x768).",
+            executionDurationSeconds: 0.25, attachments: [attachment]
+        )
+        ContentView.applyExecutionOutcome(&persisted, from: executed)
+        XCTAssertEqual(persisted.status, .success)
+        XCTAssertEqual(persisted.output, "Viewed shot.png (1024x768).")
+        XCTAssertEqual(persisted.executionDurationSeconds, 0.25)
+        XCTAssertEqual(persisted.attachments, [attachment])
+    }
+
+    /// The round trip the local loop's bug broke: a persisted record carrying
+    /// its pictures must produce image parts on the next turn's assembled
+    /// history, and its asset must stay in the retention live set.
+    func testAPersistedToolImageSurvivesTheHistoryRebuildAndRetention() throws {
+        let attachment = ref()
+        var persisted = ToolCallRecord(
+            name: "view_image", arguments: ["path": "/tmp/shot.png"], status: .running
+        )
+        let executed = ToolCallRecord(
+            id: persisted.id, name: "view_image", arguments: ["path": "/tmp/shot.png"],
+            status: .success, output: "Viewed shot.png (1024x768).", attachments: [attachment]
+        )
+        ContentView.applyExecutionOutcome(&persisted, from: executed)
+
+        let message = ChatMessage(role: .assistant, content: "", toolCalls: [persisted])
+        let assembled = CloudMessageAssembler.assemble(
+            from: [message],
+            toolImageDataURLs: [persisted.id: ["data:image/png;base64,AAAA"]]
+        )
+        let toolMessage = try XCTUnwrap(assembled.first(where: { $0.role == "tool" }))
+        XCTAssertEqual(toolMessage.imageParts, ["data:image/png;base64,AAAA"])
+
+        let session = ChatSession(
+            id: UUID(), title: "t", messages: [message], createdAt: Date(), updatedAt: Date()
+        )
+        let live = ContentView.attachmentRelativePaths(in: [session])
+        XCTAssertTrue(live.contains(attachment.relativePath), "the asset must stay in the retention live set")
+    }
+
     func testCarriesToolImagesOnlyCountsAPartsArrayOnAToolMessage() {
         let withParts = CloudChatMessage(role: "tool", content: "x", imageParts: ["data:image/png;base64,AAAA"])
         let userWithParts = CloudChatMessage(role: "user", content: "x", imageParts: ["data:image/png;base64,AAAA"])

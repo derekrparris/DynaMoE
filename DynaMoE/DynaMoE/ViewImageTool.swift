@@ -49,7 +49,7 @@ public final class ViewImageTool: ImageProducingTool {
 
     public let definition = ToolDefinition(
         name: "view_image",
-        description: "Opens an image file and shows it to you: the picture becomes part of this conversation, so you can read text in a screenshot, inspect a diagram or chart, or check a rendered UI. Use this instead of guessing what an image contains. The image is downscaled to 1024 px on its long edge. Only works while a vision-capable local model is loaded.",
+        description: "Opens an image file and shows it to you: the picture becomes part of this conversation, so you can read text in a screenshot, inspect a diagram or chart, or check a rendered UI. Use this instead of guessing what an image contains. The image is downscaled to 1024 px on its long edge. Works with a vision-capable local model or a cloud model marked vision-capable.",
         parameters: [
             "type": AnyCodable("object"),
             "properties": AnyCodable([

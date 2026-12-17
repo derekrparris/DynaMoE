@@ -1072,21 +1072,55 @@ struct ContentView: View {
     /// off the main actor for the same reason: a 4 MB PNG becomes ~5.3 MB of
     /// base64 and the cloud loop re-assembles its history on every step.
     private nonisolated static func buildToolImageDataURLs(for messages: [ChatMessage]) -> [UUID: [String]] {
+        buildToolImageDataURLs(for: messages.flatMap { $0.toolCalls ?? [] })
+    }
+
+    /// The same encoder over a bare record list, so the cloud loop can encode
+    /// the records a step just produced without re-walking the whole history.
+    private nonisolated static func buildToolImageDataURLs(for records: [ToolCallRecord]) -> [UUID: [String]] {
         var payload: [UUID: [String]] = [:]
         let store = ImageAttachmentStore.shared
-        for message in messages {
-            for call in message.toolCalls ?? [] {
-                guard let refs = call.attachments, !refs.isEmpty else { continue }
-                let urls = refs.compactMap { ref -> String? in
-                    guard let data = store.data(for: ref) else { return nil }
-                    return PreparedImage.dataURL(mimeType: ref.mimeType, data: data)
-                }
-                if !urls.isEmpty {
-                    payload[call.id] = urls
-                }
+        for call in records {
+            guard let refs = call.attachments, !refs.isEmpty else { continue }
+            let urls = refs.compactMap { ref -> String? in
+                guard let data = store.data(for: ref) else { return nil }
+                return PreparedImage.dataURL(mimeType: ref.mimeType, data: data)
+            }
+            if !urls.isEmpty {
+                payload[call.id] = urls
             }
         }
         return payload
+    }
+
+    /// The records a step produced whose pictures are not yet encoded into the
+    /// turn's `toolImageDataURLs` map. The map is seeded from the pre-turn
+    /// history, so a `view_image` executed mid-turn is exactly a record with
+    /// attachments and no entry — the cloud loop encodes these and merges.
+    nonisolated static func toolRecordsNeedingImageEncoding(
+        _ records: [ToolCallRecord],
+        encoded: [UUID: [String]]
+    ) -> [ToolCallRecord] {
+        records.filter { $0.attachments?.isEmpty == false && encoded[$0.id] == nil }
+    }
+
+    /// Copies a finished call's outcome onto the record the transcript persists.
+    ///
+    /// ONE owner for this copy, because the two turn loops had drifted: the
+    /// cloud loop copied `attachments` and the local loop did not, so a local
+    /// `view_image` worked for the live continuation (which reads the result
+    /// directly) and then vanished from the persisted record — the history
+    /// rebuild emitted no placeholder, and the asset store's orphan pass
+    /// deleted the file.
+    nonisolated static func applyExecutionOutcome(
+        _ record: inout ToolCallRecord,
+        from result: ToolCallRecord
+    ) {
+        record.status = result.status
+        record.output = result.output
+        record.error = result.error
+        record.executionDurationSeconds = result.executionDurationSeconds
+        record.attachments = result.attachments
     }
 
     /// Graded thinking level shown selected in the chat menu: the conversation's
@@ -1904,7 +1938,7 @@ struct ContentView: View {
             ExpertIOThreadPool.shared.closeAllLayerFDs()
             WorkingSetManager.shared.releaseShardMappings()
             CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
-        AgentHarness.shared.syncViewImageAvailability()
+            AgentHarness.shared.syncViewImageAvailability()
             BackbonePinPool.shared.release()
             engine = nil
             tokenizer = nil
@@ -2284,7 +2318,7 @@ struct ContentView: View {
     /// Every asset path a live conversation still references, for the attachment
     /// store's orphan pass. Queued prompts count: their images are already on
     /// disk waiting for the turn that will send them.
-    private static func attachmentRelativePaths(in sessions: [ChatSession]) -> Set<String> {
+    static func attachmentRelativePaths(in sessions: [ChatSession]) -> Set<String> {
         var paths: Set<String> = []
         for session in sessions {
             for message in session.messages {
@@ -7512,9 +7546,11 @@ struct ContentView: View {
             // only for the assembler to replace it with a notice is pure waste.
             let imageDataURLs: [UUID: [String]]
             // The same for a tool result's pictures (`view_image`), keyed by the
-            // `ToolCallRecord.id` that produced them. Built once per turn for
-            // the same reason: the history is re-assembled on every step.
-            let toolImageDataURLs: [UUID: [String]]
+            // `ToolCallRecord.id` that produced them. Seeded from the pre-turn
+            // history and APPENDED after each step: a `view_image` executed
+            // mid-turn writes a record with a fresh id, and a dictionary frozen
+            // at send time would answer nil for it on the very next step.
+            var toolImageDataURLs: [UUID: [String]]
             // Which shape this model's tool pictures ride: the parts array on
             // the tool message (the default), or a trailing user message for a
             // model registered as refusing the former.
@@ -7543,6 +7579,11 @@ struct ContentView: View {
             // run: a second refusal means this model cannot take tool pictures
             // at all, and the `imagesAllowed` path below handles that.
             var didRetryToolImageShape = false
+            // Set when the follow-up retry is ISSUED, and persisted to the
+            // registry only once a step actually SUCCEEDS with that shape. A
+            // single 400 whose summary happened to match `indicatesImageRejection`
+            // would otherwise mis-register the model forever.
+            var pendingToolImageFollowUpRegistration = false
             // The reply budget the request carries can move DURING the run. A
             // provider may refuse a number derived from the model's window
             // without publishing its own output cap; the retry below lowers it
@@ -8103,9 +8144,10 @@ struct ContentView: View {
                    CloudTurnFailure.indicatesImageRejection(summary) {
                     didRetryToolImageShape = true
                     toolImageDelivery = .followUpUserMessage
-                    CloudModelRegistry.setToolImageFollowUp(
-                        true, forModel: providerModelId, provider: provider
-                    )
+                    // Persisted only after the retry SUCCEEDS (see the success
+                    // path below): one 400 with a matching summary is evidence
+                    // the shape was refused, not proof the follow-up shape works.
+                    pendingToolImageFollowUpRegistration = true
                     self.showStatus("⚠️ \(provider.displayName) refused an image on a tool result — retrying with it as a follow-up message.")
                     turnLog.recordChatTurn(
                         status: 400,
@@ -8350,6 +8392,16 @@ struct ContentView: View {
                     return
                 }
 
+                // The step came back without a failure: if it was the follow-up
+                // retry, the shape is now PROVEN for this model, so record it
+                // for later turns. A retry that failed again never reaches here.
+                if pendingToolImageFollowUpRegistration {
+                    pendingToolImageFollowUpRegistration = false
+                    CloudModelRegistry.setToolImageFollowUp(
+                        true, forModel: providerModelId, provider: provider
+                    )
+                }
+
                 let finalElapsed = max(CFAbsoluteTimeGetCurrent() - generationStartTime, 0.001)
                 let generatedTokens = generatedTokenCount()
                 // A stream cut mid-reply after sending chunks was still
@@ -8490,6 +8542,30 @@ struct ContentView: View {
                     }
                     ranComplete = outcome.ranComplete
                     failureLoop = outcome.failureLoop
+
+                    // A `view_image` executed in THIS step wrote a fresh record
+                    // with a fresh id into the live session. The dictionary was
+                    // built from the pre-turn snapshot, so the next step's
+                    // `assemble` would look up `toolImageDataURLs[record.id]`,
+                    // find nil, and send a text-only tool message — telling the
+                    // model the image is attached while never sending it, which
+                    // also made `carriesToolImages(outbound)` false and left the
+                    // two-stage refusal path dead for same-turn images. Encode
+                    // the step's new records now, off the main actor, and merge.
+                    if imagesAllowed,
+                       let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
+                       let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == stepMessageId }),
+                       let stepRecords = self.sessions[sIdx].messages[mIdx].toolCalls {
+                        let missing = Self.toolRecordsNeedingImageEncoding(
+                            stepRecords, encoded: toolImageDataURLs
+                        )
+                        if !missing.isEmpty {
+                            let encoded = await Task.detached(priority: .userInitiated) {
+                                Self.buildToolImageDataURLs(for: missing)
+                            }.value
+                            toolImageDataURLs.merge(encoded) { _, new in new }
+                        }
+                    }
 
                     if CloudAgentLoopPolicy.shouldContinue(
                         stepCallCount: stepToolCalls.count,
@@ -8950,15 +9026,7 @@ struct ContentView: View {
             }
 
             updateRecord(record.id) { rec in
-                rec.status = execResult.record.status
-                rec.output = execResult.record.output
-                rec.error = execResult.record.error
-                rec.executionDurationSeconds = execResult.record.executionDurationSeconds
-                // The pictures a `view_image` call produced. The local loop
-                // copies these; this one dropped them, so a cloud conversation
-                // persisted a record with no image and the next step had
-                // nothing to send.
-                rec.attachments = execResult.record.attachments
+                Self.applyExecutionOutcome(&rec, from: execResult.record)
             }
         }
 
@@ -10751,10 +10819,7 @@ struct ContentView: View {
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
                                var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls,
                                let callIdx = currentCalls.firstIndex(where: { $0.id == recordId }) {
-                                currentCalls[callIdx].status = execResult.record.status
-                                currentCalls[callIdx].output = execResult.record.output
-                                currentCalls[callIdx].error = execResult.record.error
-                                currentCalls[callIdx].executionDurationSeconds = execResult.record.executionDurationSeconds
+                                Self.applyExecutionOutcome(&currentCalls[callIdx], from: execResult.record)
                                 self.sessions[sIdx].messages[mIdx].toolCalls = currentCalls
                             }
                         }
@@ -11837,7 +11902,7 @@ struct ContentView: View {
                     // retained multi-GB pin would be pure waste until the next load.
                     BackbonePinPool.shared.release()
                     CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
-        AgentHarness.shared.syncViewImageAvailability()
+                    AgentHarness.shared.syncViewImageAvailability()
                     // The installed model is being torn down, so drop its shard registry
                     // as well: the residency cadence would otherwise keep probing these
                     // addresses every 2 s after their mmaps are gone — and if the next

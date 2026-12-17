@@ -8551,11 +8551,13 @@ public final class AgentHarness {
 
     /// Content digest of a file, for the `view_image` repeat check.
     ///
-    /// The same SHA-256 the asset store records for a prepared image, computed
-    /// over the SOURCE bytes here because the prepared bytes do not exist yet at
-    /// decision time. Two different files with the same content therefore count
-    /// as one picture, which is the right answer: the prompt would carry the
-    /// same span twice.
+    /// This is the SHA-256 of the SOURCE bytes on disk, and it is deliberately
+    /// NOT the digest the asset store records (`PreparedImage.sha256`, which is
+    /// over the re-encoded bytes): the prepared bytes do not exist yet at
+    /// decision time, and both sides of this check use the source digest, so
+    /// the two agree with each other. Two different files with the same content
+    /// therefore count as one picture, which is the right answer: the prompt
+    /// would carry the same span twice.
     nonisolated public static func fileDigest(at url: URL) -> String {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return "" }
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()

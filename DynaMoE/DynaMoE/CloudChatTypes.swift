@@ -1761,6 +1761,14 @@ public nonisolated enum CloudMessageAssembler {
                 toolCalls: calls
             )
         ]
+        // The follow-up shape's user messages are collected here and appended
+        // AFTER the last tool message. OpenAI-compatible APIs require every
+        // `role: "tool"` message answering one assistant turn to be CONSECUTIVE
+        // immediately after its `tool_calls` message: interleaving a `user`
+        // message between two tool results leaves the second call unpaired,
+        // which is a hard 400 on most providers — and it would land on the very
+        // retry path meant to rescue the request.
+        var followUps: [CloudChatMessage] = []
         for record in records {
             let urls = toolImageDataURLs[record.id] ?? []
             let text = toolResultContent(for: record)
@@ -1778,9 +1786,9 @@ public nonisolated enum CloudMessageAssembler {
                 ))
             case .followUpUserMessage:
                 // The tool message stays text-only and the pictures ride a
-                // user message right after it. The result still says what it
-                // is looking at, so a model that reads only the text is not
-                // told a picture it cannot see was attached.
+                // user message after the whole tool block. The result still
+                // says what it is looking at, so a model that reads only the
+                // text is not told a picture it cannot see was attached.
                 exchange.append(CloudChatMessage(
                     role: "tool",
                     content: text,
@@ -1788,7 +1796,7 @@ public nonisolated enum CloudMessageAssembler {
                 ))
                 if !urls.isEmpty {
                     let noun = urls.count == 1 ? "image" : "\(urls.count) images"
-                    exchange.append(CloudChatMessage(
+                    followUps.append(CloudChatMessage(
                         role: "user",
                         content: "[\(noun) from the tool result above]",
                         imageParts: urls
@@ -1796,6 +1804,7 @@ public nonisolated enum CloudMessageAssembler {
                 }
             }
         }
+        exchange.append(contentsOf: followUps)
         return exchange
     }
 
