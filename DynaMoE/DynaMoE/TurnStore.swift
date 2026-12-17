@@ -1081,6 +1081,23 @@ struct TurnStore {
         records[sessionId]?.guardState = guardState
     }
 
+    /// Seeds a fresh turn's guard state with pictures that are already in the
+    /// conversation's history. They are not charged to this turn's budget; the
+    /// entries only let `view_image` answer "already visible" when the same
+    /// file is requested again in a later turn.
+    mutating func seedViewedImageDigests(
+        _ digests: [String],
+        for sessionId: UUID,
+        generationId: UInt64
+    ) {
+        guard records[sessionId]?.generationId == generationId else { return }
+        var state = records[sessionId]?.guardState ?? AgentRunGuardState()
+        for digest in digests where !digest.isEmpty && !state.viewedImageDigests.contains(digest) {
+            state.viewedImageDigests.append(digest)
+        }
+        records[sessionId]?.guardState = state
+    }
+
 
     /// Records the operator turn whose generation is now active, replacing any
     /// the conversation carried before.

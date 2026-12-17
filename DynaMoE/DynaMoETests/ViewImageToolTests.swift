@@ -39,6 +39,7 @@ private enum ViewImageTestFactory {
     }
 }
 
+@MainActor
 final class ViewImageToolTests: XCTestCase {
 
     private func call(_ path: String) -> ParsedToolCall {
@@ -140,7 +141,18 @@ final class ViewImageToolTests: XCTestCase {
     // MARK: - Availability
 
     func testViewImageIsUnavailableWithoutAVisionModel() {
-        // No model loaded in the test process, so the gate answers with a reason.
+        // Explicitly clear the shared engine so this does not depend on whether
+        // an earlier test loaded a vision checkpoint and skipped its cleanup.
+        CompletionEngine.shared.configure(
+            summary: nil, modelConfig: nil, tokenizer: nil,
+            shardBuffers: [:], activeLoadedModelPath: nil
+        )
+        defer {
+            CompletionEngine.shared.configure(
+                summary: nil, modelConfig: nil, tokenizer: nil,
+                shardBuffers: [:], activeLoadedModelPath: nil
+            )
+        }
         let reason = AgentHarness.toolUnavailableReason("view_image")
         XCTAssertNotNil(reason)
         XCTAssertTrue(reason?.contains("vision") == true)
@@ -186,6 +198,54 @@ final class ViewImageToolTests: XCTestCase {
         XCTAssertEqual(second.viewImageCount, 1)
     }
 
+    func testPreviouslyViewedImageDigestsComeFromPersistedToolAttachments() {
+        let ref = ImageAttachmentRef(
+            fileName: "shot.png", pixelWidth: 10, pixelHeight: 10, byteCount: 100,
+            sha256: "prepared-sha", relativePath: "s/1.png", mimeType: "image/png",
+            sourceDigest: "source-sha"
+        )
+        let duplicate = ImageAttachmentRef(
+            fileName: "copy.png", pixelWidth: 10, pixelHeight: 10, byteCount: 100,
+            sha256: "prepared-sha-2", relativePath: "s/2.png", mimeType: "image/png",
+            sourceDigest: "source-sha"
+        )
+        let userAttachment = ImageAttachmentRef(
+            fileName: "user.png", pixelWidth: 10, pixelHeight: 10, byteCount: 100,
+            sha256: "user-sha", relativePath: "s/3.png", mimeType: "image/png"
+        )
+        let message = ChatMessage(role: .assistant, content: "", toolCalls: [
+            ToolCallRecord(
+                name: "view_image", arguments: ["path": "/tmp/shot.png"], status: .success,
+                output: "Viewed shot.png.", attachments: [ref, duplicate, userAttachment]
+            )
+        ])
+        XCTAssertEqual(
+            ContentView.previouslyViewedImageDigests(in: [message]),
+            ["source-sha"]
+        )
+    }
+
+    /// A later turn starts with the earlier turn's pictures seeded so requesting
+    /// the same file again is "already visible", not a duplicate asset and span.
+    func testSeedViewedImageDigestsSurvivesIntoTheNextTurnsVerdict() {
+        var store = TurnStore()
+        let sessionId = UUID()
+        let generationId = store.begin(
+            sessionId: sessionId,
+            isContinuation: false,
+            kind: .localWeights,
+            runsAgentLoop: true,
+            agentMode: .code
+        )
+        store.seedViewedImageDigests(
+            ["source-sha"], for: sessionId, generationId: generationId
+        )
+        let state = store.guardState(for: sessionId, generationId: generationId)
+        XCTAssertEqual(state.viewImageVerdict(digest: "source-sha", budget: 4), .alreadyVisible)
+        XCTAssertEqual(state.viewImageCount, 0, "a seeded prior turn costs this turn no budget")
+        XCTAssertEqual(state.viewImageVerdict(digest: "new-sha", budget: 4), .allowed)
+    }
+
     func testAFileDigestIsStableAndContentAddressed() throws {
         let directory = try ViewImageTestFactory.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -212,5 +272,54 @@ final class ViewImageToolTests: XCTestCase {
         try handle.truncate(atOffset: UInt64(ImageAttachmentPreparer.maxSourceBytes) + 1)
         try handle.close()
         XCTAssertEqual(AgentHarness.fileDigest(at: big), "", "an oversized file must answer empty, not be hashed")
+    }
+
+    /// Any tool that conforms to `ImageProducingTool` keeps its attachments;
+    /// the harness must not special-case the `view_image` name.
+    func testTheHarnessKeepsAttachmentsFromAnyImageProducingTool() async {
+        let attachment = ImageAttachmentRef(
+            fileName: "shot.png", pixelWidth: 10, pixelHeight: 10, byteCount: 100,
+            sha256: "abc", relativePath: "s/1.png", mimeType: "image/png"
+        )
+        let tool = FakeImageProducingTool(attachment: attachment)
+        let harness = AgentHarness.shared
+        harness.registerTool(tool)
+        defer { harness.unregisterTool(named: tool.definition.function.name) }
+        let result = await harness.executeTool(
+            call: ParsedToolCall(
+                name: tool.definition.function.name, arguments: [:],
+                rawArguments: "", rawText: ""
+            )
+        )
+        XCTAssertEqual(result.record.attachments, [attachment])
+    }
+}
+
+private final class FakeImageProducingTool: ImageProducingTool {
+    let attachment: ImageAttachmentRef
+    let definition = ToolDefinition(
+        name: "fake_image_producing_tool", description: "test", parameters: [:]
+    )
+
+    init(attachment: ImageAttachmentRef) {
+        self.attachment = attachment
+    }
+
+    func execute(
+        arguments: [String: Any], workingDirectory: URL?, maxOutputLength: Int
+    ) async throws -> (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool) {
+        (AgentHarness.toolSuccessJSON(tool: definition.function.name, data: [:]), nil, nil, false)
+    }
+
+    func executeProducingImages(
+        arguments: [String: Any], workingDirectory: URL?, maxOutputLength: Int
+    ) async throws -> (
+        resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool,
+        attachments: [ImageAttachmentRef]
+    ) {
+        (
+            AgentHarness.toolSuccessJSON(tool: definition.function.name, data: [:]),
+            nil, nil, false, [attachment]
+        )
     }
 }

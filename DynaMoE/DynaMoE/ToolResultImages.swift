@@ -24,6 +24,27 @@
 
 import Foundation
 
+/// Which image-expansion path a turn takes, from its full image list and the
+/// already-expanded prefix its prompt carries.
+///
+/// One resolver for both families' engine branches so the price/bind dispatch
+/// is a single tested rule rather than duplicated count arithmetic.
+nonisolated enum TurnImageLayout: Equatable, Sendable {
+    /// No carried spans: every picture is still a bare placeholder.
+    case fresh
+    /// The prompt already carries every picture's span; nothing new to expand.
+    case carriedOnly
+    /// Some spans are carried and pictures a `view_image` call just added are
+    /// still bare placeholders after them.
+    case mixed
+
+    static func resolve(imageCount: Int, carriedSpanCount: Int) -> TurnImageLayout {
+        if carriedSpanCount <= 0 { return .fresh }
+        if imageCount <= carriedSpanCount { return .carriedOnly }
+        return .mixed
+    }
+}
+
 /// Which family's image channel a tool result can use.
 nonisolated enum ToolResultImageFamily: Equatable, Sendable {
     case deepSeekV41

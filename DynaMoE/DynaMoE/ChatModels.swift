@@ -181,6 +181,12 @@ nonisolated public struct ImageAttachmentRef: Identifiable, Codable, Equatable, 
     public var relativePath: String
     /// Wire MIME type of the stored bytes ("image/png" or "image/jpeg").
     public var mimeType: String
+    /// SHA-256 of the SOURCE file on disk, for `view_image`'s repeat check
+    /// across turns. Distinct from `sha256`, which is over the re-encoded
+    /// bytes: the source digest is what lets a later turn know the same file
+    /// is already in the conversation without preparing it again. Nil for user
+    /// attachments and for records written before this field existed.
+    public var sourceDigest: String?
 
     public init(
         id: UUID = UUID(),
@@ -190,7 +196,8 @@ nonisolated public struct ImageAttachmentRef: Identifiable, Codable, Equatable, 
         byteCount: Int,
         sha256: String,
         relativePath: String,
-        mimeType: String
+        mimeType: String,
+        sourceDigest: String? = nil
     ) {
         self.id = id
         self.fileName = fileName
@@ -200,6 +207,7 @@ nonisolated public struct ImageAttachmentRef: Identifiable, Codable, Equatable, 
         self.sha256 = sha256
         self.relativePath = relativePath
         self.mimeType = mimeType
+        self.sourceDigest = sourceDigest
     }
 
     /// Metadata-only rendering for prompts, request logs, and Console lines.

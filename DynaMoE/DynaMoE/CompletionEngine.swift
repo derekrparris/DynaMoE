@@ -944,8 +944,13 @@ public final class CompletionEngine: @unchecked Sendable {
             // the already-expanded prefix, so a step that called `view_image`
             // leaves new pictures as bare placeholders after that prefix.
             let inklingNewImageCount = request.images.count - carriedImageSpans.count
+            let inklingLayout = TurnImageLayout.resolve(
+                imageCount: request.images.count,
+                carriedSpanCount: carriedImageSpans.count
+            )
             let pricedPromptTokens: Int
-            if carriedImageSpans.isEmpty {
+            switch inklingLayout {
+            case .fresh:
                 let marker = UInt32(clamping: inklingConfig.imageTokenID)
                 let placeholders = request.promptTokenIds.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
                 guard placeholders == request.images.count else {
@@ -957,9 +962,9 @@ public final class CompletionEngine: @unchecked Sendable {
                 }
                 pricedPromptTokens = request.promptTokenIds.count - placeholders
                     + imageGrids.reduce(0) { $0 + $1.languagePositions }
-            } else if inklingNewImageCount <= 0 {
+            case .carriedOnly:
                 pricedPromptTokens = request.promptTokenIds.count
-            } else {
+            case .mixed:
                 // The carried spans are already in the prompt; the new pictures
                 // grow it by (cells - 1) each, exactly as the first turn priced.
                 let marker = UInt32(clamping: inklingConfig.imageTokenID)
@@ -1391,7 +1396,8 @@ public final class CompletionEngine: @unchecked Sendable {
                     }
                     stateLock.unlock()
                 }
-                if carriedImageSpans.isEmpty {
+                switch inklingLayout {
+                case .fresh:
                     let plan = try Inkling2ImagePrompt.expand(
                         tokenIds: request.promptTokenIds,
                         spans: encoded,
@@ -1411,7 +1417,7 @@ public final class CompletionEngine: @unchecked Sendable {
                             sha256: image.sha256, width: image.width, height: image.height, range: range
                         )
                     }
-                } else if inklingNewImageCount > 0 {
+                case .mixed:
                     // A continuation whose previous step called `view_image`: the
                     // carried spans are re-placed and each placeholder after them
                     // is expanded with the next new span. `encoded` is the full
@@ -1436,7 +1442,7 @@ public final class CompletionEngine: @unchecked Sendable {
                             sha256: image.sha256, width: image.width, height: image.height, range: range
                         )
                     }
-                } else {
+                case .carriedOnly:
                     let plan = try Inkling2ImagePrompt.place(
                         tokenIds: request.promptTokenIds,
                         spans: encoded,
@@ -1988,23 +1994,26 @@ public final class CompletionEngine: @unchecked Sendable {
             // the already-expanded prefix. A step that called `view_image` adds
             // pictures AFTER that prefix, so the two counts differ and the mixed
             // price/bind applies. A continuation that re-sends no pixels at all
-            // (the ordinary case) has `newImageCount <= 0` and keeps the
-            // carried-only path.
-            let newImageCount = turnImages.count - carriedSpans.count
+            // (the ordinary case) resolves to `.carriedOnly`.
+            let deepSeekLayout = TurnImageLayout.resolve(
+                imageCount: turnImages.count,
+                carriedSpanCount: carriedSpans.count
+            )
             let pricedPromptTokens: Int
-            if carriedSpans.isEmpty {
+            switch deepSeekLayout {
+            case .fresh:
                 pricedPromptTokens = try DeepSeekV41TurnImages.price(
                     tokenIds: request.promptTokenIds,
                     images: turnImages,
                     spec: dsConfig.vision
                 ).promptTokens
-            } else if newImageCount <= 0 {
+            case .carriedOnly:
                 pricedPromptTokens = try DeepSeekV41TurnImages.priceCarried(
                     tokenIds: request.promptTokenIds,
                     ranges: carriedSpans.map(\.range),
                     spec: dsConfig.vision
                 )
-            } else {
+            case .mixed:
                 pricedPromptTokens = try DeepSeekV41TurnImages.priceMixed(
                     tokenIds: request.promptTokenIds,
                     images: turnImages,
@@ -2199,7 +2208,7 @@ public final class CompletionEngine: @unchecked Sendable {
                             range: range
                         )
                     }
-                } else if newImageCount > 0 {
+                } else if deepSeekLayout == .mixed {
                     // A continuation whose previous step called `view_image`: the
                     // prompt carries its earlier spans already expanded and the new
                     // pictures as bare placeholders after them. The carried prefix

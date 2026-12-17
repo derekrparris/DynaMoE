@@ -45,6 +45,12 @@ public protocol ImageProducingTool: AgentTool {
     )
 }
 
+/// Result of the detached prepare-and-store step.
+nonisolated private enum ViewImagePreparationOutcome: Sendable {
+    case prepared(PreparedImage, ImageAttachmentRef)
+    case failed(String)
+}
+
 public final class ViewImageTool: ImageProducingTool {
 
     public let definition = ToolDefinition(
@@ -123,17 +129,39 @@ public final class ViewImageTool: ImageProducingTool {
         // when Application Support cannot be resolved.
         let sessionId = AgentHarness.executingSessionId ?? UUID()
 
-        let prepared: PreparedImage
-        do {
-            prepared = try ImageAttachmentPreparer.prepare(fileURL: url)
-        } catch let error as ImageAttachmentError {
-            return fail(error.errorDescription ?? "Could not read \(url.lastPathComponent) as an image.")
-        } catch {
-            return fail("Could not read \(url.lastPathComponent) as an image: \(error.localizedDescription)")
-        }
+        // Decode, re-encode and write off the calling actor: both turn loops
+        // call `executeTool` from the main actor, and a large image's ImageIO
+        // pass is long enough to stall the UI visibly.
+        let outcome: ViewImagePreparationOutcome = await Task.detached(
+            priority: .userInitiated
+        ) {
+            do {
+                let prepared = try ImageAttachmentPreparer.prepare(fileURL: url)
+                guard let ref = ImageAttachmentStore.shared.write(prepared, sessionId: sessionId) else {
+                    return .failed(
+                        "The image was read but could not be stored, so it cannot be shown to you."
+                    )
+                }
+                return .prepared(prepared, ref)
+            } catch let error as ImageAttachmentError {
+                return .failed(
+                    error.errorDescription ?? "Could not read \(url.lastPathComponent) as an image."
+                )
+            } catch {
+                return .failed(
+                    "Could not read \(url.lastPathComponent) as an image: \(error.localizedDescription)"
+                )
+            }
+        }.value
 
-        guard let ref = ImageAttachmentStore.shared.write(prepared, sessionId: sessionId) else {
-            return fail("The image was read but could not be stored, so it cannot be shown to you.")
+        let prepared: PreparedImage
+        let ref: ImageAttachmentRef
+        switch outcome {
+        case .prepared(let image, let attachment):
+            prepared = image
+            ref = attachment
+        case .failed(let message):
+            return fail(message)
         }
 
         // The model is told what it is looking at in words as well as pixels: the

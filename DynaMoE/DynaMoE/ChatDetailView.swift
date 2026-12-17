@@ -6458,6 +6458,13 @@ struct ToolCallCardView: View {
             }
             .buttonStyle(.plain)
 
+            // The operator sees what the model saw: a tool that carries a
+            // picture (view_image) shows its thumbnails in the transcript,
+            // clickable to open the asset, rather than only the file name.
+            if let attachments = call.attachments, !attachments.isEmpty {
+                TranscriptAttachmentStrip(attachments: attachments)
+            }
+
             if isExpanded {
                 VStack(alignment: .leading, spacing: 6) {
                     // Full Arguments

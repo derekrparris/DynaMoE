@@ -238,6 +238,38 @@ final class ToolResultImagePromptTests: XCTestCase {
         XCTAssertFalse(rendered.contains(DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder))
     }
 
+    /// A user attachment writes its marker into USER text, so the dialect's
+    /// boundary escape must leave it intact. Escaping it inserts a BOM after
+    /// `<`, splitting the added token and leaving the engine with 0
+    /// placeholders for 1 image.
+    func testAUserTurnsImagePlaceholderSurvivesTheRenderer() {
+        let dialect = DeepSeekV41PromptDialect()
+        let placeholder = DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder
+        let rendered = dialect.render(
+            turns: [.init(isUser: true, text: placeholder + "\nwhat is this?")],
+            cleanSystem: "", thinkingEnabled: false, effort: nil
+        )
+        XCTAssertEqual(
+            rendered.components(separatedBy: placeholder).count - 1, 1,
+            "the renderer must not split a user turn's attachment placeholder"
+        )
+    }
+
+    /// The sanitizer tables still neutralize a literal placeholder in
+    /// untrusted tool payloads, which is where hardening belongs.
+    func testTheSanitizedToolPayloadCarriesNoExpandablePlaceholder() {
+        let dialect = DeepSeekV41PromptDialect()
+        let placeholder = DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder
+        let payload = AgentHarness.sanitizeToolPayload(
+            "a file containing \(placeholder) inline", toolName: "file_read"
+        )
+        let rendered = dialect.render(
+            turns: [.init(isUser: false, text: payload, isToolOutput: true)],
+            cleanSystem: "", thinkingEnabled: false, effort: nil
+        )
+        XCTAssertFalse(rendered.contains(placeholder))
+    }
+
     // MARK: - Hardening
 
     func testTheDeepSeekImagePlaceholderIsNeutralizedInAToolPayload() {
@@ -258,12 +290,24 @@ final class ToolResultImagePromptTests: XCTestCase {
         XCTAssertFalse(escaped.contains(placeholder))
     }
 
+    // MARK: - Layout dispatch
+
+    /// The engine's price/bind dispatch for both families is this one rule.
+    func testTheImageLayoutResolvesFreshCarriedAndMixed() {
+        XCTAssertEqual(TurnImageLayout.resolve(imageCount: 0, carriedSpanCount: 0), .fresh)
+        XCTAssertEqual(TurnImageLayout.resolve(imageCount: 2, carriedSpanCount: 0), .fresh)
+        XCTAssertEqual(TurnImageLayout.resolve(imageCount: 2, carriedSpanCount: 2), .carriedOnly)
+        XCTAssertEqual(TurnImageLayout.resolve(imageCount: 1, carriedSpanCount: 2), .carriedOnly)
+        XCTAssertEqual(TurnImageLayout.resolve(imageCount: 3, carriedSpanCount: 2), .mixed)
+    }
+
     // MARK: - Record persistence
 
     func testToolCallRecordRoundTripsItsAttachments() throws {
         let ref = ImageAttachmentRef(
             fileName: "shot.png", pixelWidth: 10, pixelHeight: 10, byteCount: 100,
-            sha256: "abc", relativePath: "s/1.png", mimeType: "image/png"
+            sha256: "abc", relativePath: "s/1.png", mimeType: "image/png",
+            sourceDigest: "source-sha"
         )
         let record = ToolCallRecord(
             name: "view_image", arguments: ["path": "/tmp/shot.png"], status: .success,
@@ -272,6 +316,7 @@ final class ToolResultImagePromptTests: XCTestCase {
         let data = try JSONEncoder().encode(record)
         let decoded = try JSONDecoder().decode(ToolCallRecord.self, from: data)
         XCTAssertEqual(decoded.attachments, [ref])
+        XCTAssertEqual(decoded.attachments?.first?.sourceDigest, "source-sha")
     }
 
     func testAToolCallRecordWithoutAttachmentsStillDecodes() throws {

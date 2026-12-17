@@ -242,11 +242,22 @@ final class CloudViewImageTests: XCTestCase {
 
     // MARK: - The gate
 
+    /// Clears the shared engine so gate tests do not depend on whether an
+    /// earlier test left a vision checkpoint configured.
+    private func clearLoadedModel() {
+        CompletionEngine.shared.configure(
+            summary: nil, modelConfig: nil, tokenizer: nil,
+            shardBuffers: [:], activeLoadedModelPath: nil
+        )
+    }
+
     func testTheGateIsOpenWhenTheCloudModelIsVisionCapable() {
-        // No local tower is loaded in the test process, so the cloud flag is the
-        // only ground that can open the gate. Both cloud flags are bound: the
-        // turn flag says "this is a cloud turn" (so the local tower is not
+        // No local tower is loaded for this test, so the cloud flag is the only
+        // ground that can open the gate. Both cloud flags are bound: the turn
+        // flag says "this is a cloud turn" (so the local tower is not
         // consulted), the capability flag says its model reads images.
+        clearLoadedModel()
+        defer { clearLoadedModel() }
         XCTAssertNotNil(AgentHarness.toolUnavailableReason("view_image"))
         let reason = AgentHarness.$executingCloudTurn.withValue(true) {
             AgentHarness.$executingCloudVisionCapable.withValue(true) {
@@ -257,6 +268,8 @@ final class CloudViewImageTests: XCTestCase {
     }
 
     func testTheGateNamesBothGroundsWhenClosed() {
+        clearLoadedModel()
+        defer { clearLoadedModel() }
         let reason = AgentHarness.toolUnavailableReason("view_image")
         XCTAssertTrue(reason?.contains("vision") == true)
         XCTAssertTrue(reason?.contains("cloud") == true)

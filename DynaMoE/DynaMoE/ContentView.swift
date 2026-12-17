@@ -1065,6 +1065,24 @@ struct ContentView: View {
         return payload
     }
 
+    /// Source digests of the pictures `view_image` already placed in this
+    /// conversation. Seeded into a fresh turn's guard state so a later turn
+    /// that views the same file answers "already visible" instead of writing a
+    /// second asset and a second image span.
+    nonisolated static func previouslyViewedImageDigests(in messages: [ChatMessage]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for message in messages {
+            for call in message.toolCalls ?? [] {
+                for ref in call.attachments ?? [] {
+                    guard let digest = ref.sourceDigest, !digest.isEmpty else { continue }
+                    if seen.insert(digest).inserted { out.append(digest) }
+                }
+            }
+        }
+        return out
+    }
+
     /// Reads each TOOL RESULT's pictures once and encodes them as `image_url`
     /// data URLs, keyed by the `ToolCallRecord.id` that produced them.
     ///
@@ -7333,6 +7351,16 @@ struct ContentView: View {
         // whatever the conversation's stored fields say, and the row must name
         // the backend that is actually answering.
         publishSessionActivity(.preparing, sessionId: sessionId, provider: provider)
+        // Pictures earlier turns viewed are already in the history, so this
+        // turn's `view_image` dedupe starts knowing them: re-viewing the same
+        // file answers "already visible" rather than duplicating its asset and
+        // span.
+        if let sIdx = sessions.firstIndex(where: { $0.id == sessionId }) {
+            let prior = Self.previouslyViewedImageDigests(in: sessions[sIdx].messages)
+            if !prior.isEmpty {
+                turns.seedViewedImageDigests(prior, for: sessionId, generationId: myGenerationId)
+            }
+        }
         // A cloud turn mints the same turn identity a local send does: Stop
         // scopes delegated work by it, and the identity outlives the record.
         let cloudTurnId = UUID()
@@ -8197,6 +8225,10 @@ struct ContentView: View {
                    CloudTurnFailure.indicatesImageRejection(summary) {
                     didRetryWithoutImages = true
                     imagesAllowed = false
+                    // The follow-up shape is no longer being tested: this retry
+                    // drops images entirely, so a success here must not record a
+                    // shape that was never proven.
+                    pendingToolImageFollowUpRegistration = false
                     CloudModelRegistry.setVisionSupport(false, forModel: providerModelId, provider: provider)
                     self.applyVisionCapabilityChange(
                         provider: provider,
@@ -9995,6 +10027,12 @@ struct ContentView: View {
             sampling: turnSampling
         )
         turns.setEngineTurnId(launch.handle.generationId, for: turnSessionId)
+        if !isContinuation, let sIdx = sessions.firstIndex(where: { $0.id == turnSessionId }) {
+            let prior = Self.previouslyViewedImageDigests(in: sessions[sIdx].messages)
+            if !prior.isEmpty {
+                turns.seedViewedImageDigests(prior, for: turnSessionId, generationId: myGenerationId)
+            }
+        }
         // The row goes live here, not at the first token: rendering and
         // tokenizing a long history is seconds a user waits through, and a
         // pane that stayed dark for it would read as a send that did not

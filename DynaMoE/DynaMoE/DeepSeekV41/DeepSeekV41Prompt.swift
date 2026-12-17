@@ -600,14 +600,14 @@ nonisolated public struct DeepSeekV41PromptDialect: Sendable, Equatable {
             markers.toolCallSeparator, markers.toolCallsEnd, markers.toolCallBegin,
             markers.toolCallEnd, markers.toolOutputBegin, markers.toolOutputEnd,
             markers.toolOutputsBegin, markers.toolOutputsEnd,
-            markers.reasoningOpen, markers.reasoningClose,
-            // The image placeholder is an ADDED TOKEN the engine EXPANDS into a
-            // span, so a literal one inside a tool payload would ask for a
-            // picture nobody attached — and break the placeholder count both
-            // families refuse by name. Taken from the marker struct rather than
-            // retyped.
-            DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder
+            markers.reasoningOpen, markers.reasoningClose
         ]
+        // The image placeholder is deliberately NOT here. A user turn carries
+        // its attachment markers in `turn.text`, and escaping them would split
+        // the added token (this function inserts a BOM after `<`), leaving the
+        // engine with 0 placeholders for 1 image. Untrusted tool payloads are
+        // neutralized by `PromptMarkers` before they reach this renderer, and
+        // structural placeholders are written after escaping.
         .filter { !$0.isEmpty }
         .sorted { $0.count > $1.count }
         var out = text

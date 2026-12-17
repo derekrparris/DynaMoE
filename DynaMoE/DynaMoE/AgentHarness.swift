@@ -8157,16 +8157,19 @@ public final class AgentHarness {
             // one's budget.
             var guardStateOut = guardState
             var producedAttachments: [ImageAttachmentRef] = []
+            let imageProducingTool = tool as? ImageProducingTool
             let baseResult: (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool)
             if call.name == "view_image" {
                 // The picture budget is decided BEFORE the tool runs: a call past
                 // the cap must not decode, prepare and store an image it will
                 // never be allowed to show. A repeat of a digest already attached
-                // in this turn is answered with a note and adds no span — the
-                // encode is cached, but the prompt positions would not be.
+                // in this turn (or in an earlier turn of this conversation) is
+                // answered with a note and adds no span.
                 let rawPath = (call.arguments["path"] as? String) ?? ""
                 let resolved = Self.resolvePath(rawPath, workingDirectory: wd)
-                let digest = Self.fileDigest(at: resolved)
+                let digest = await Task.detached(priority: .utility) {
+                    AgentHarness.fileDigest(at: resolved)
+                }.value
                 switch guardStateOut.viewImageVerdict(
                     digest: digest, budget: viewImageBudgetPerTurn
                 ) {
@@ -8186,7 +8189,7 @@ public final class AgentHarness {
                     // ONE call, not `execute` then a second producing pass: the
                     // tool prepares and stores the image, and running it twice
                     // would write two assets for one picture.
-                    if let producing = tool as? ImageProducingTool {
+                    if let producing = imageProducingTool {
                         let full = try await producing.executeProducingImages(
                             arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen
                         )
@@ -8199,6 +8202,13 @@ public final class AgentHarness {
                     // Charged only when a picture actually came back: a refused
                     // or undecodable file costs the turn nothing.
                     if !producedAttachments.isEmpty {
+                        if !digest.isEmpty {
+                            producedAttachments = producedAttachments.map { ref in
+                                var ref = ref
+                                ref.sourceDigest = digest
+                                return ref
+                            }
+                        }
                         guardStateOut.recordViewedImage(digest: digest)
                     }
                 }
@@ -8219,6 +8229,16 @@ public final class AgentHarness {
                 // this is the one place that holds both the result and the turn
                 // it belongs to.
                 guardStateOut.noteSearchResultURLs(Self.searchResultURLs(in: raw.resultJSON))
+            } else if let producing = imageProducingTool {
+                // Any tool that declares it can produce pictures takes the
+                // producing path, not just `view_image` by name: a second image
+                // tool would otherwise run `execute` and silently lose its
+                // attachments.
+                let full = try await producing.executeProducingImages(
+                    arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen
+                )
+                baseResult = (full.resultJSON, full.stdout, full.stderr, full.isCompleted)
+                producedAttachments = full.attachments
             } else {
                 baseResult = try await tool.execute(arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen)
             }

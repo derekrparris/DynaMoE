@@ -468,6 +468,12 @@ struct TimelineStepCardView: View {
             }
             .buttonStyle(.plain)
 
+            // What the model saw: a picture the tool carried (view_image)
+            // renders as thumbnails, clickable to open the asset.
+            if let attachments = call.attachments, !attachments.isEmpty {
+                TranscriptAttachmentStrip(attachments: attachments)
+            }
+
             // HITL Action Confirmation Panel if awaiting approval
             if call.status == .awaitingApproval {
                 ActionConfirmationView(
