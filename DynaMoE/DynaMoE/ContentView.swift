@@ -5590,14 +5590,26 @@ struct ContentView: View {
                 // this point, before the record existed, so the store refused it
                 // and the line read as load-bearing while doing nothing.
                 AgentHarness.shared.reloadWebSearchIfNeeded()
-                cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(
-                    mode: sessionMode,
-                    // THIS conversation's directory, the same one
-                    // `executeCloudToolCalls` hands the tools: the cloud
-                    // prompt names it so a relative path cannot resolve
-                    // against a directory the model cannot see.
-                    workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
+                // The guidance counts installed-but-unloaded tools through the
+                // same gate the `tools` array reads, so it is bound to THIS
+                // cloud turn: without it a text-only cloud model was told
+                // `view_image` was installed and loadable whenever a local
+                // vision tower happened to be loaded.
+                let cloudVisionCapable = visionSupport(
+                    forProvider: cloud.provider, providerModelId: cloud.providerModelId
                 )
+                cloudSystemPrompt += "\n\n" + AgentHarness.$executingCloudTurn.withValue(true) {
+                    AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
+                        AgentHarness.shared.buildCloudToolGuidance(
+                            mode: sessionMode,
+                            // THIS conversation's directory, the same one
+                            // `executeCloudToolCalls` hands the tools: the cloud
+                            // prompt names it so a relative path cannot resolve
+                            // against a directory the model cannot see.
+                            workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
+                        )
+                    }
+                }
             }
             return unwindRelayIfRefused(startCloudGeneration(
                 sessionId: currentSessionId,
@@ -7413,7 +7425,11 @@ struct ContentView: View {
         // own earlier step loaded rather than the process default.
         let openingTools = toolsEnabled
             ? AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
-                AgentHarness.shared.availableToolDefinitions(mode: mode)
+                AgentHarness.$executingCloudTurn.withValue(true) {
+                    AgentHarness.$executingCloudVisionCapable.withValue(visionCapable) {
+                        AgentHarness.shared.availableToolDefinitions(mode: mode)
+                    }
+                }
             }
             : []
         let turnInputTokens = CloudMessageAssembler.approximatePromptTokens(
@@ -7610,9 +7626,13 @@ struct ContentView: View {
                     // function with no conversation context, so the cloud
                     // answer is bound here too: without it `view_image` is
                     // filtered out of the `tools` array on a cloud turn even
-                    // though the set carries it.
-                    AgentHarness.$executingCloudVisionCapable.withValue(visionCapable) {
-                        AgentHarness.shared.availableToolDefinitions(mode: mode)
+                    // though the set carries it. `executingCloudTurn` is bound
+                    // as well, so the LOCAL tower's capability cannot open the
+                    // gate for a text-only cloud model.
+                    AgentHarness.$executingCloudTurn.withValue(true) {
+                        AgentHarness.$executingCloudVisionCapable.withValue(visionCapable) {
+                            AgentHarness.shared.availableToolDefinitions(mode: mode)
+                        }
                     }
                 }
             }
@@ -8895,7 +8915,17 @@ struct ContentView: View {
             // background subagents) is refused by `executeTool` without running,
             // so it must not raise a card for an action that cannot happen —
             // nor pay for the apply destination read below.
-            let isUnavailable = AgentHarness.toolUnavailableReason(call.name) != nil
+            // Bound to THIS cloud turn: the gate is a static function with no
+            // conversation context, and a cloud turn has no local ground. Read
+            // unbound, a cloud vision model with no local tower answered
+            // "unavailable" here while `executeTool` (bound below) allowed the
+            // call — harmless today because `view_image` is not approval-gated,
+            // but a card would be silently skipped if it ever became one.
+            let isUnavailable = AgentHarness.$executingCloudTurn.withValue(true) {
+                AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
+                    AgentHarness.toolUnavailableReason(call.name) != nil
+                }
+            }
             let applyDestination = call.name == "apply_subagent_changes" && !isUnavailable
                 ? await ApplySubagentChangesTool.approvalExpectation(arguments: parsedCall.arguments)
                 : nil
@@ -8974,27 +9004,29 @@ struct ContentView: View {
 
             let execResult = await self.withTurnGrammarGuard(sessionId: sessionId) {
                 await self.withToolActivity(sessionId: sessionId) {
-                    await AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
-                        await agent.executeTool(
-                            call: parsedCall,
-                            workingDirectory: baseWorkingDirectory,
-                            maxOutputLength: maxToolOutputLength,
-                            mode: mode,
-                            turnId: turnId,
-                            sessionId: sessionId,
-                            approvedSubQEndpoint: subQEndpoint,
-                            approvedApplyDestination: applyDestination,
-                            // A bypassed card is not a reviewed command: this call's
-                            // children get the allowlist, not the operator's credentials.
-                            unreviewed: turboBypasses,
-                            // The turn's counters go in and come back: the tool itself
-                            // moves them for a repeated search or a failed fetch.
-                            guardState: guardState,
-                            // The TURN's own surface: a `tools_load` here must not
-                            // move a neighbour's advertised tools, and the search
-                            // guard's unload must remove it for this turn only.
-                            toolSet: turns.toolSet(for: sessionId)
-                        )
+                    await AgentHarness.$executingCloudTurn.withValue(true) {
+                        await AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
+                            await agent.executeTool(
+                                call: parsedCall,
+                                workingDirectory: baseWorkingDirectory,
+                                maxOutputLength: maxToolOutputLength,
+                                mode: mode,
+                                turnId: turnId,
+                                sessionId: sessionId,
+                                approvedSubQEndpoint: subQEndpoint,
+                                approvedApplyDestination: applyDestination,
+                                // A bypassed card is not a reviewed command: this call's
+                                // children get the allowlist, not the operator's credentials.
+                                unreviewed: turboBypasses,
+                                // The turn's counters go in and come back: the tool itself
+                                // moves them for a repeated search or a failed fetch.
+                                guardState: guardState,
+                                // The TURN's own surface: a `tools_load` here must not
+                                // move a neighbour's advertised tools, and the search
+                                // guard's unload must remove it for this turn only.
+                                toolSet: turns.toolSet(for: sessionId)
+                            )
+                        }
                     }
                 }
             }

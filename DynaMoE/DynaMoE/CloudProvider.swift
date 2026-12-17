@@ -922,6 +922,11 @@ public nonisolated enum CloudModelRegistry {
         defaults.removeObject(forKey: modelsDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: noToolsDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: visionDefaultsKey(for: provider.id))
+        // The tool-image delivery shape is a fact about the endpoint that
+        // refused a parts array, not about the model: re-pointing the provider
+        // at another base URL must not inherit a follow-up registration learned
+        // from the old one.
+        defaults.removeObject(forKey: toolImageFollowUpDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: CloudContextPolicy.observedLimitsKey(for: provider.id))
         // Observed ladders and refusals describe the endpoint that answered;
         // an operator override describes the model and survives, exactly like
@@ -975,6 +980,10 @@ public nonisolated enum CloudModelRegistry {
         var withVision = modelIdsWithVisionSupport(for: provider, defaults: defaults)
         if withVision.remove(providerModelId) != nil {
             setModelIdsWithVisionSupport(withVision, for: provider, defaults: defaults)
+        }
+        var needingFollowUp = modelIdsNeedingToolImageFollowUp(for: provider, defaults: defaults)
+        if needingFollowUp.remove(providerModelId) != nil {
+            setModelIdsNeedingToolImageFollowUp(needingFollowUp, for: provider, defaults: defaults)
         }
         CloudContextPolicy.removeOverride(
             model: providerModelId,

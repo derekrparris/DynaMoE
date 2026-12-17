@@ -11993,6 +11993,19 @@ final class DynaMoETests: XCTestCase {
         let emptyErr = await empty.runTool(named: "phantom_tool", arguments: [:])
         XCTAssertTrue(emptyErr.json.contains("whitelist names no installed tool"), emptyErr.json)
 
+        // This legacy pipeline path runs on the SHARED harness, where
+        // `isRunScoped` is false and the forbidden set is never consulted by
+        // `executeTool`. A whitelist naming a forbidden tool must still be
+        // refused here — `view_image` would store an asset whose attachments
+        // this path discards, telling the model it can see a picture it never
+        // received.
+        let forbidden = executor(allowed: ["view_image"])
+        let forbiddenResult = await forbidden.runTool(named: "view_image", arguments: ["path": "/tmp/nope.png"])
+        XCTAssertTrue(
+            forbiddenResult.json.contains("not available inside a subagent run"),
+            forbiddenResult.json
+        )
+
         harness.resetLoadedToolsToCore()
     }
 

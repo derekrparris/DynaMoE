@@ -197,4 +197,20 @@ final class ViewImageToolTests: XCTestCase {
         XCTAssertEqual(AgentHarness.fileDigest(at: a), AgentHarness.fileDigest(at: b))
         XCTAssertFalse(AgentHarness.fileDigest(at: a).isEmpty)
     }
+
+    /// The size cap is checked BEFORE the read: a model-chosen path can name a
+    /// multi-GB file with an image extension, and `ImageAttachmentPreparer`
+    /// refuses anything over `maxSourceBytes` anyway. Hashing it first read the
+    /// whole thing for an answer that was already "too large".
+    func testAnOversizedFileIsNotHashed() throws {
+        let directory = try ViewImageTestFactory.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let big = directory.appendingPathComponent("huge.png")
+        // A sparse file: the size is what the cap reads, not the bytes on disk.
+        FileManager.default.createFile(atPath: big.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: big)
+        try handle.truncate(atOffset: UInt64(ImageAttachmentPreparer.maxSourceBytes) + 1)
+        try handle.close()
+        XCTAssertEqual(AgentHarness.fileDigest(at: big), "", "an oversized file must answer empty, not be hashed")
+    }
 }

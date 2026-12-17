@@ -2127,6 +2127,18 @@ final class SubagentToolExecutor {
             let err = "Tool '\(name)' is not in this subagent's allowed_tools (\(allowedTools.sorted().joined(separator: ", ")))."
             return (AgentHarness.toolErrorJSON(tool: name, error: err), err)
         }
+        // This LEGACY PIPELINE path runs on the SHARED harness, where
+        // `isRunScoped` is false and `runScopeDecision` short-circuits — so the
+        // forbidden set is never consulted by `executeTool` here. A canned
+        // pipeline whose `allowedTools` named a forbidden tool would run it, and
+        // `view_image` in particular would store an asset whose attachments this
+        // path discards (it returns only `resultJSON`/`readable`), telling the
+        // model it can see a picture it never received. Refuse it by name, the
+        // same way the run-scoped harness does.
+        guard !AgentHarness.runScopedForbiddenToolNames.contains(name) else {
+            let err = "Tool '\(name)' is not available inside a subagent run."
+            return (AgentHarness.toolErrorJSON(tool: name, error: err), err)
+        }
 
         // A subagent runs without a human in the loop, so a call the harness
         // would gate on approval cannot be honoured here. `subq_decide` is the

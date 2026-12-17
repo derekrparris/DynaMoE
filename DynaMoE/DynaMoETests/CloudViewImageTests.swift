@@ -244,10 +244,14 @@ final class CloudViewImageTests: XCTestCase {
 
     func testTheGateIsOpenWhenTheCloudModelIsVisionCapable() {
         // No local tower is loaded in the test process, so the cloud flag is the
-        // only ground that can open the gate.
+        // only ground that can open the gate. Both cloud flags are bound: the
+        // turn flag says "this is a cloud turn" (so the local tower is not
+        // consulted), the capability flag says its model reads images.
         XCTAssertNotNil(AgentHarness.toolUnavailableReason("view_image"))
-        let reason = AgentHarness.$executingCloudVisionCapable.withValue(true) {
-            AgentHarness.toolUnavailableReason("view_image")
+        let reason = AgentHarness.$executingCloudTurn.withValue(true) {
+            AgentHarness.$executingCloudVisionCapable.withValue(true) {
+                AgentHarness.toolUnavailableReason("view_image")
+            }
         }
         XCTAssertNil(reason)
     }
@@ -256,6 +260,104 @@ final class CloudViewImageTests: XCTestCase {
         let reason = AgentHarness.toolUnavailableReason("view_image")
         XCTAssertTrue(reason?.contains("vision") == true)
         XCTAssertTrue(reason?.contains("cloud") == true)
+    }
+
+    /// A loaded LOCAL vision tower must not open the gate for a TEXT-ONLY cloud
+    /// turn. The local ground is the loaded checkpoint's capability, which says
+    /// nothing about what THIS conversation's cloud model can see: offering
+    /// `view_image` there runs the tool, stores the asset, and sends the tool
+    /// message text-only — telling the model it can see a picture it never got.
+    func testALoadedLocalTowerDoesNotOpenTheGateForATextOnlyCloudTurn() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dsv41-cloud-gate-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            CompletionEngine.shared.configure(
+                summary: nil, modelConfig: nil, tokenizer: nil,
+                shardBuffers: [:], activeLoadedModelPath: nil
+            )
+            ModelConfig.invalidateVisionCache()
+            try? FileManager.default.removeItem(at: root)
+        }
+        ModelConfig.invalidateVisionCache()
+
+        // A snapshot that advertises AND ships a tower, so `supportsVision` is
+        // true for it — the local ground the gate used to prefer.
+        let base = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: Data(DeepSeekV41DSparkBlockGoldenTests.configJSON.utf8)
+            ) as? [String: Any]
+        )
+        var config = base
+        config["vision_config"] = [
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "num_attention_heads": 2,
+            "intermediate_size": 16,
+            "patch_size": 14,
+            "downsample_ratio": 3,
+            "image_token_id": 129_264
+        ]
+        try JSONSerialization.data(withJSONObject: config)
+            .write(to: root.appendingPathComponent("config.json"))
+        let weightMap: [String: Any] = [
+            "weight_map": [
+                "vision.blocks.0.attn.wqkv.weight": "model-00001-of-00001.safetensors",
+                "vision.blocks.0.mlp.w2.weight": "model-00001-of-00001.safetensors",
+                "aligner.w2.weight": "model-00001-of-00001.safetensors",
+                "image_start": "model-00001-of-00001.safetensors",
+                "image_end": "model-00001-of-00001.safetensors",
+                "image_newline": "model-00001-of-00001.safetensors"
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: weightMap)
+            .write(to: root.appendingPathComponent("model.safetensors.index.json"))
+        try Data().write(to: root.appendingPathComponent("model-00001-of-00001.safetensors"))
+        XCTAssertTrue(ModelConfig.supportsVision(modelPath: root.path), "precondition: the local ground is open")
+
+        CompletionEngine.shared.configure(
+            summary: nil, modelConfig: nil, tokenizer: nil,
+            shardBuffers: [:], activeLoadedModelPath: root.path
+        )
+
+        // A LOCAL turn: the tower is the ground, so the gate is open.
+        XCTAssertNil(AgentHarness.toolUnavailableReason("view_image"))
+
+        // A TEXT-ONLY cloud turn: the local tower must not leak in.
+        let textOnlyCloud = AgentHarness.$executingCloudTurn.withValue(true) {
+            AgentHarness.$executingCloudVisionCapable.withValue(false) {
+                AgentHarness.toolUnavailableReason("view_image")
+            }
+        }
+        XCTAssertNotNil(textOnlyCloud, "a text-only cloud turn must not see view_image just because a local tower is loaded")
+
+        // A VISION cloud turn: open on its own ground.
+        let visionCloud = AgentHarness.$executingCloudTurn.withValue(true) {
+            AgentHarness.$executingCloudVisionCapable.withValue(true) {
+                AgentHarness.toolUnavailableReason("view_image")
+            }
+        }
+        XCTAssertNil(visionCloud)
+    }
+
+    /// The gate must also filter `view_image` out of the `tools` array a
+    /// text-only cloud turn sends, even when the turn's set carries it (seeded
+    /// from a process default that had a local tower loaded).
+    func testAvailableToolDefinitionsDropsViewImageOnATextOnlyCloudTurn() {
+        let harness = AgentHarness.shared
+        let set = AgentTurnToolSet(tools: harness.tools)
+        let cloud = AgentHarness.$executingCloudTurn.withValue(true) {
+            AgentHarness.$executingCloudVisionCapable.withValue(false) {
+                harness.availableToolDefinitions(mode: .code, toolSet: set).map(\.function.name)
+            }
+        }
+        XCTAssertFalse(cloud.contains("view_image"))
+        let vision = AgentHarness.$executingCloudTurn.withValue(true) {
+            AgentHarness.$executingCloudVisionCapable.withValue(true) {
+                harness.availableToolDefinitions(mode: .code, toolSet: set).map(\.function.name)
+            }
+        }
+        XCTAssertTrue(vision.contains("view_image"))
     }
 
     // MARK: - The registry flag
@@ -304,5 +406,40 @@ final class CloudViewImageTests: XCTestCase {
             CloudModelRegistry.modelIdsNeedingToolImageFollowUp(for: provider, defaults: defaults).contains("m1"),
             "a vision mark says nothing about the tool-message shape"
         )
+    }
+
+    /// Re-pointing a provider at another base URL must not inherit a follow-up
+    /// registration learned from the old endpoint.
+    func testClearEndpointStateDropsTheToolImageFollowUpFlag() {
+        let provider = CloudProvider(
+            id: "testprov", displayName: "Test", openAIBaseURL: URL(string: "https://example.test/v1")!
+        )
+        let defaults = UserDefaults(suiteName: "dynamoe-cloud-view-image-\(UUID().uuidString)")!
+        CloudModelRegistry.setToolImageFollowUp(true, forModel: "m1", provider: provider, defaults: defaults)
+        XCTAssertTrue(CloudModelRegistry.modelIdsNeedingToolImageFollowUp(for: provider, defaults: defaults).contains("m1"))
+        CloudModelRegistry.clearEndpointState(for: provider, defaults: defaults)
+        XCTAssertTrue(
+            CloudModelRegistry.modelIdsNeedingToolImageFollowUp(for: provider, defaults: defaults).isEmpty,
+            "a different endpoint must not inherit the old one's follow-up shape"
+        )
+        XCTAssertEqual(
+            CloudModelRegistry.toolImageDelivery(forModel: "m1", provider: provider, defaults: defaults),
+            .toolMessageParts
+        )
+    }
+
+    /// Removing one model drops its follow-up registration without disturbing
+    /// its neighbours.
+    func testRemoveRegisteredModelDropsItsToolImageFollowUpFlag() {
+        let provider = CloudProvider(
+            id: "testprov", displayName: "Test", openAIBaseURL: URL(string: "https://example.test/v1")!
+        )
+        let defaults = UserDefaults(suiteName: "dynamoe-cloud-view-image-\(UUID().uuidString)")!
+        CloudModelRegistry.setToolImageFollowUp(true, forModel: "m1", provider: provider, defaults: defaults)
+        CloudModelRegistry.setToolImageFollowUp(true, forModel: "m2", provider: provider, defaults: defaults)
+        CloudModelRegistry.removeRegisteredModel("m1", for: provider, defaults: defaults)
+        let remaining = CloudModelRegistry.modelIdsNeedingToolImageFollowUp(for: provider, defaults: defaults)
+        XCTAssertFalse(remaining.contains("m1"))
+        XCTAssertTrue(remaining.contains("m2"), "the flag is per model")
     }
 }

@@ -4905,20 +4905,26 @@ public final class AgentHarness {
             guard !SubQDecisionKeySource.hasAnyKey() else { return nil }
             return "no SubQ decisions key is configured (Settings → Agent & Tools → Skills, under SubQ Decisions)."
         case "view_image":
-            // Two grounds, and either is enough. A LOCAL turn needs a loaded
-            // checkpoint with a vision tower: a family with no tower, or a
-            // snapshot whose tower shards are not installed, cannot read a
-            // picture. `supportsVision` is stamped on the snapshot directory, so
-            // a download that finishes while the app is open turns this on
-            // without a restart.
-            if ModelConfig.supportsVision(modelPath: CompletionEngine.shared.loadedModelPath) {
-                return nil
+            // A CLOUD turn is answered by its provider, not by the loaded
+            // checkpoint: the local tower's capability says nothing about what
+            // THIS conversation's model can see. A text-only cloud model must
+            // not be offered `view_image` just because a vision checkpoint
+            // happens to be loaded in the app — the tool would run, store the
+            // asset, and the tool message would go out text-only, telling the
+            // model it can see a picture it never received. The cloud send path
+            // binds the turn flag and whether its model is marked
+            // vision-capable, because a static function has no way to know
+            // which conversation is asking.
+            if AgentHarness.executingCloudTurn {
+                if AgentHarness.executingCloudVisionCapable { return nil }
+                return "this cloud model is not marked vision-capable (view_image needs a cloud model marked vision-capable, or a local model with a vision tower)."
             }
-            // A CLOUD turn has no local tower; its provider reads the picture.
-            // The cloud send path binds whether THIS conversation's model is
-            // marked vision-capable, because a static function has no way to
-            // know which conversation is asking.
-            if AgentHarness.executingCloudVisionCapable {
+            // A LOCAL turn needs a loaded checkpoint with a vision tower: a
+            // family with no tower, or a snapshot whose tower shards are not
+            // installed, cannot read a picture. `supportsVision` is stamped on
+            // the snapshot directory, so a download that finishes while the app
+            // is open turns this on without a restart.
+            if ModelConfig.supportsVision(modelPath: CompletionEngine.shared.loadedModelPath) {
                 return nil
             }
             return "no vision-capable model is loaded (view_image needs a local model with a vision tower, or a cloud model marked vision-capable)."
@@ -5675,16 +5681,31 @@ public final class AgentHarness {
     /// `SSH_AUTH_SOCK` just because Turbo Mode is on.
     @TaskLocal static var executingUnreviewedToolCall = false
 
-    /// True while the tool being executed belongs to a CLOUD turn whose model is
-    /// marked vision-capable.
+    /// True while the code is acting for a CLOUD turn: its `tools` array, its
+    /// tool execution, its discovery list.
     ///
     /// `toolUnavailableReason` is a static function with no conversation
     /// context, and `view_image` is available on two different grounds: a local
     /// vision tower is loaded, or the cloud model answering this turn takes
-    /// images. The cloud send path knows the second and binds it here around
-    /// `executeTool`, the same way `executingSessionId` and `executingTurnMode`
-    /// carry the turn's identity. A local turn leaves it false and falls back to
-    /// the loaded-model check.
+    /// images. A cloud turn has NO local ground — its provider reads the
+    /// picture, so the loaded checkpoint's capability says nothing about what
+    /// this turn can show. Without this flag the local-tower check won, and a
+    /// text-only cloud model was offered `view_image` whenever a vision
+    /// checkpoint happened to be loaded in the app.
+    ///
+    /// The cloud send path binds it around `availableToolDefinitions` (the
+    /// `tools` array and the prompt's tool block) and around the whole of
+    /// `executeCloudToolCalls` (the availability check that gates the approval
+    /// card, and `executeTool` itself). A local turn leaves it false and falls
+    /// back to the loaded-model check.
+    @TaskLocal static var executingCloudTurn = false
+
+    /// True while the tool being executed belongs to a CLOUD turn whose model is
+    /// marked vision-capable.
+    ///
+    /// Only meaningful together with `executingCloudTurn`: it answers "does
+    /// THIS cloud turn's model read images", and the gate consults it only on a
+    /// cloud turn. Bound alongside `executingCloudTurn` at the same sites.
     @TaskLocal static var executingCloudVisionCapable = false
 
     /// True while some OTHER live turn is mid-generation and the grammar
@@ -8559,6 +8580,16 @@ public final class AgentHarness {
     /// therefore count as one picture, which is the right answer: the prompt
     /// would carry the same span twice.
     nonisolated public static func fileDigest(at url: URL) -> String {
+        // The size cap is checked BEFORE the read: a model-chosen path can name
+        // a multi-GB file with an image extension, and `ImageAttachmentPreparer`
+        // refuses anything over `maxSourceBytes` anyway. Hashing it first read
+        // the whole thing for an answer that was already "too large". An
+        // oversized file answers "" — the same value a missing one gives, which
+        // `viewImageVerdict` treats as "no digest to dedupe on".
+        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           size > ImageAttachmentPreparer.maxSourceBytes {
+            return ""
+        }
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return "" }
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }

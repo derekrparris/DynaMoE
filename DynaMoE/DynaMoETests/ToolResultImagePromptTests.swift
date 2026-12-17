@@ -178,6 +178,22 @@ final class ToolResultImagePromptTests: XCTestCase {
         XCTAssertEqual(plan.rows.keys.sorted(), [1, 3, 4])
     }
 
+    /// With no carried ranges `previousEnd` stays 0 and every marker becomes
+    /// eligible — `expand` by another name. The engine only calls this when
+    /// `carriedImageSpans` is non-empty, so the empty case is refused rather
+    /// than silently degenerating.
+    func testPlaceAndExpandRefusesEmptyRanges() {
+        let inklingMarker = UInt32(200_054)
+        let tokenIds: [UInt32] = [7, inklingMarker, 8]
+        XCTAssertThrowsError(try Inkling2ImagePrompt.placeAndExpand(
+            tokenIds: tokenIds,
+            spans: [inklingSpan()],
+            at: [],
+            imageTokenID: 200_054,
+            rowWidth: 2
+        ))
+    }
+
     func testPlaceAndExpandRefusesAMarkerOutsideEverySpan() {
         let inklingMarker = UInt32(200_054)
         // Two bare placeholders but only one new span.

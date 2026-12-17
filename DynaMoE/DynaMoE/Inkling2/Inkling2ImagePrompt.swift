@@ -236,6 +236,11 @@ nonisolated public enum Inkling2ImagePrompt {
     ///
     /// Returns the ids with the new spans expanded, the rows for every image
     /// position, and the full span list (carried + new).
+    ///
+    /// `ranges` must be non-empty: with none, `previousEnd` stays 0 and every
+    /// marker in the prompt becomes eligible, which is `expand` by another
+    /// name. The engine only calls this when `carriedImageSpans` is non-empty,
+    /// so the empty case is refused here rather than silently degenerating.
     public static func placeAndExpand(
         tokenIds: [UInt32],
         spans: [ImageSpan],
@@ -245,6 +250,9 @@ nonisolated public enum Inkling2ImagePrompt {
     ) throws -> Plan {
         guard imageTokenID >= 0, imageTokenID <= Int(UInt32.max) else {
             throw Inkling2ImagePromptError.invalidImageTokenID(imageTokenID)
+        }
+        guard !ranges.isEmpty else {
+            throw Inkling2ImagePromptError.spanCountMismatch(spans: spans.count, ranges: 0)
         }
         guard spans.count >= ranges.count else {
             throw Inkling2ImagePromptError.spanCountMismatch(spans: spans.count, ranges: ranges.count)
