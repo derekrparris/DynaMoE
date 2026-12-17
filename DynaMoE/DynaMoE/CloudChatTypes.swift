@@ -1513,6 +1513,24 @@ public nonisolated enum CloudImageDelivery: Equatable, Sendable {
     case newestUserTurnOnly
 }
 
+/// Where a tool result's pictures ride on the wire.
+///
+/// A picture reaches a cloud provider as an `image_url` content part, and a
+/// `role: "tool"` message is the one place providers disagree about accepting
+/// one. OpenAI documents a parts array on a tool message; several providers
+/// accept a parts array on `user` messages only. So the shape is a per-model
+/// registration fact (`CloudModelRegistry.toolImageDefaultsKey`) with a
+/// refusal fallback, not a guess.
+public nonisolated enum CloudToolImageDelivery: Equatable, Sendable {
+    /// The parts array on the `tool` message itself. The default: it is the
+    /// shape OpenAI documents, and it keeps the call/result pair one exchange.
+    case toolMessageParts
+    /// The `tool` message stays text-only and the pictures ride a `user`
+    /// message immediately after it. For a provider that refuses a parts array
+    /// on a tool message.
+    case followUpUserMessage
+}
+
 /// Builds one agent step's request. The ordering is the whole point: the
 /// system message is the request's first token, so a mid-run coordinator
 /// directive is APPENDED as its own user turn rather than merged into the
@@ -1551,7 +1569,9 @@ public nonisolated enum CloudMessageAssembler {
         excludingMessageIds: Set<UUID> = [],
         imageDataURLs: [UUID: [String]] = [:],
         imagesSupported: Bool = true,
-        imageDelivery: CloudImageDelivery = .all
+        imageDelivery: CloudImageDelivery = .all,
+        toolImageDataURLs: [UUID: [String]] = [:],
+        toolImageDelivery: CloudToolImageDelivery = .toolMessageParts
     ) -> [CloudChatMessage] {
         // Resolved before the loop: "newest" must mean the newest in the
         // conversation, not the newest seen so far.
@@ -1584,7 +1604,15 @@ public nonisolated enum CloudMessageAssembler {
             let content = AppleFoundationModelService.stripLeadingSpeakerLabel(message.content)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if message.role == .assistant, let records = message.toolCalls, !records.isEmpty {
-                assembled.append(contentsOf: toolExchange(content: content, records: records))
+                // A tool result's pictures ride the same way a user turn's do,
+                // and are gated by the same `imagesSupported` answer: a model
+                // that cannot take an image at all gets the notice instead.
+                assembled.append(contentsOf: toolExchange(
+                    content: content,
+                    records: records,
+                    toolImageDataURLs: imagesSupported ? toolImageDataURLs : [:],
+                    toolImageDelivery: toolImageDelivery
+                ))
                 continue
             }
             let attachments = message.role == .user ? (message.attachments ?? []) : []
@@ -1686,6 +1714,19 @@ public nonisolated enum CloudMessageAssembler {
         return (content, resolvedURLs, descriptions)
     }
 
+    /// Whether any TOOL message in an assembled request carries pictures.
+    ///
+    /// The refusal path needs to tell a tool-image refusal from a user-image
+    /// one: they mean different things (a shape problem vs a vision problem)
+    /// and take different recoveries. A `role: "tool"` message with image parts
+    /// is the `.toolMessageParts` shape; the follow-up shape puts them on a
+    /// user message, which this deliberately does not count.
+    public static func carriesToolImages(_ messages: [CloudChatMessage]) -> Bool {
+        messages.contains { message in
+            message.role == "tool" && !(message.imageParts ?? []).isEmpty
+        }
+    }
+
     /// The text a turn carries in place of pixels it could not send.
     public static func omittedImagesNotice(count: Int, reason: String) -> String {
         let noun = count == 1 ? "image" : "images"
@@ -1700,7 +1741,12 @@ public nonisolated enum CloudMessageAssembler {
     /// call. Every call gets exactly one result — an unanswered `tool_calls`
     /// entry is a hard API error on the next request — so a record whose run
     /// never produced output (cancelled mid-flight) still reports its status.
-    private static func toolExchange(content: String, records: [ToolCallRecord]) -> [CloudChatMessage] {
+    private static func toolExchange(
+        content: String,
+        records: [ToolCallRecord],
+        toolImageDataURLs: [UUID: [String]] = [:],
+        toolImageDelivery: CloudToolImageDelivery = .toolMessageParts
+    ) -> [CloudChatMessage] {
         let calls = records.map { record in
             CloudChatToolCall(
                 id: wireCallId(for: record),
@@ -1716,11 +1762,39 @@ public nonisolated enum CloudMessageAssembler {
             )
         ]
         for record in records {
-            exchange.append(CloudChatMessage(
-                role: "tool",
-                content: toolResultContent(for: record),
-                toolCallId: wireCallId(for: record)
-            ))
+            let urls = toolImageDataURLs[record.id] ?? []
+            let text = toolResultContent(for: record)
+            switch toolImageDelivery {
+            case .toolMessageParts:
+                // The parts array on the tool message itself. `encode` emits
+                // `[{"type":"text"},{"type":"image_url",…}]` when `imageParts`
+                // is non-empty and a bare string otherwise, so a text-only
+                // result is byte-identical to what it was before.
+                exchange.append(CloudChatMessage(
+                    role: "tool",
+                    content: text,
+                    toolCallId: wireCallId(for: record),
+                    imageParts: urls.isEmpty ? nil : urls
+                ))
+            case .followUpUserMessage:
+                // The tool message stays text-only and the pictures ride a
+                // user message right after it. The result still says what it
+                // is looking at, so a model that reads only the text is not
+                // told a picture it cannot see was attached.
+                exchange.append(CloudChatMessage(
+                    role: "tool",
+                    content: text,
+                    toolCallId: wireCallId(for: record)
+                ))
+                if !urls.isEmpty {
+                    let noun = urls.count == 1 ? "image" : "\(urls.count) images"
+                    exchange.append(CloudChatMessage(
+                        role: "user",
+                        content: "[\(noun) from the tool result above]",
+                        imageParts: urls
+                    ))
+                }
+            }
         }
         return exchange
     }

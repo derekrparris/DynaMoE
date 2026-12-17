@@ -4905,16 +4905,23 @@ public final class AgentHarness {
             guard !SubQDecisionKeySource.hasAnyKey() else { return nil }
             return "no SubQ decisions key is configured (Settings → Agent & Tools → Skills, under SubQ Decisions)."
         case "view_image":
-            // The loaded checkpoint is the authority: a family with no tower, or
-            // a snapshot whose tower shards are not installed, cannot read a
-            // picture, so the tool is not advertised and a call is refused by
-            // name. `supportsVision` is stamped on the snapshot directory, so a
-            // download that finishes while the app is open turns this on without
-            // a restart.
-            guard ModelConfig.supportsVision(modelPath: CompletionEngine.shared.loadedModelPath) else {
-                return "no vision-capable model is loaded (view_image needs a local model with a vision tower)."
+            // Two grounds, and either is enough. A LOCAL turn needs a loaded
+            // checkpoint with a vision tower: a family with no tower, or a
+            // snapshot whose tower shards are not installed, cannot read a
+            // picture. `supportsVision` is stamped on the snapshot directory, so
+            // a download that finishes while the app is open turns this on
+            // without a restart.
+            if ModelConfig.supportsVision(modelPath: CompletionEngine.shared.loadedModelPath) {
+                return nil
             }
-            return nil
+            // A CLOUD turn has no local tower; its provider reads the picture.
+            // The cloud send path binds whether THIS conversation's model is
+            // marked vision-capable, because a static function has no way to
+            // know which conversation is asking.
+            if AgentHarness.executingCloudVisionCapable {
+                return nil
+            }
+            return "no vision-capable model is loaded (view_image needs a local model with a vision tower, or a cloud model marked vision-capable)."
         default:
             guard Self.delegationToolNames.contains(name),
                   !SubagentFeatureSettings.isEnabled() else { return nil }
@@ -5667,6 +5674,18 @@ public final class AgentHarness {
     /// cannot read the operator's `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN` or
     /// `SSH_AUTH_SOCK` just because Turbo Mode is on.
     @TaskLocal static var executingUnreviewedToolCall = false
+
+    /// True while the tool being executed belongs to a CLOUD turn whose model is
+    /// marked vision-capable.
+    ///
+    /// `toolUnavailableReason` is a static function with no conversation
+    /// context, and `view_image` is available on two different grounds: a local
+    /// vision tower is loaded, or the cloud model answering this turn takes
+    /// images. The cloud send path knows the second and binds it here around
+    /// `executeTool`, the same way `executingSessionId` and `executingTurnMode`
+    /// carry the turn's identity. A local turn leaves it false and falls back to
+    /// the loaded-model check.
+    @TaskLocal static var executingCloudVisionCapable = false
 
     /// True while some OTHER live turn is mid-generation and the grammar
     /// registry must not be rebuilt under it.

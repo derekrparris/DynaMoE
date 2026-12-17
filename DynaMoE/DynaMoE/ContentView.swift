@@ -1065,6 +1065,30 @@ struct ContentView: View {
         return payload
     }
 
+    /// Reads each TOOL RESULT's pictures once and encodes them as `image_url`
+    /// data URLs, keyed by the `ToolCallRecord.id` that produced them.
+    ///
+    /// The same encoder and the same cost bound as `buildImageDataURLs`, and
+    /// off the main actor for the same reason: a 4 MB PNG becomes ~5.3 MB of
+    /// base64 and the cloud loop re-assembles its history on every step.
+    private nonisolated static func buildToolImageDataURLs(for messages: [ChatMessage]) -> [UUID: [String]] {
+        var payload: [UUID: [String]] = [:]
+        let store = ImageAttachmentStore.shared
+        for message in messages {
+            for call in message.toolCalls ?? [] {
+                guard let refs = call.attachments, !refs.isEmpty else { continue }
+                let urls = refs.compactMap { ref -> String? in
+                    guard let data = store.data(for: ref) else { return nil }
+                    return PreparedImage.dataURL(mimeType: ref.mimeType, data: data)
+                }
+                if !urls.isEmpty {
+                    payload[call.id] = urls
+                }
+            }
+        }
+        return payload
+    }
+
     /// Graded thinking level shown selected in the chat menu: the conversation's
     /// choice or the clamped app default. Only meaningful for level-capable models.
     var thinkingEffortForActiveSession: ThinkingEffort {
@@ -7316,6 +7340,16 @@ struct ContentView: View {
 
         let sessionMessagesForImages = sessions.first(where: { $0.id == sessionId })?.messages ?? []
         let visionCapable = visionSupport(forProvider: provider, providerModelId: providerModelId)
+        // A cloud model marked vision-capable can take a picture from a tool
+        // result, so `view_image` is armed into THIS turn's set. The process
+        // default only carries it while a LOCAL vision tower is loaded, which a
+        // cloud-only user never has — and the set is seeded from that default
+        // at `turns.begin`, before this answer exists.
+        if visionCapable, let tool = AgentHarness.shared.tools["view_image"] {
+            turns.toolSet(for: sessionId)?.mutate { set in
+                if set["view_image"] == nil { set["view_image"] = tool }
+            }
+        }
         // Resolved on the main actor before the task: an AppStorage read from
         // inside the loop would be a main-actor hop per step.
         let imageDeliveryPolicy: CloudImageDelivery = cloudResendImages ? .all : .newestUserTurnOnly
@@ -7477,17 +7511,38 @@ struct ContentView: View {
             // Skipped entirely for a text-only model: encoding megabytes of base64
             // only for the assembler to replace it with a notice is pure waste.
             let imageDataURLs: [UUID: [String]]
+            // The same for a tool result's pictures (`view_image`), keyed by the
+            // `ToolCallRecord.id` that produced them. Built once per turn for
+            // the same reason: the history is re-assembled on every step.
+            let toolImageDataURLs: [UUID: [String]]
+            // Which shape this model's tool pictures ride: the parts array on
+            // the tool message (the default), or a trailing user message for a
+            // model registered as refusing the former.
+            var toolImageDelivery = CloudModelRegistry.toolImageDelivery(
+                forModel: providerModelId, provider: provider
+            )
             if visionCapable {
-                imageDataURLs = await Task.detached(priority: .userInitiated) {
-                    Self.buildImageDataURLs(for: sessionMessagesForImages)
+                let built = await Task.detached(priority: .userInitiated) {
+                    (
+                        Self.buildImageDataURLs(for: sessionMessagesForImages),
+                        Self.buildToolImageDataURLs(for: sessionMessagesForImages)
+                    )
                 }.value
+                imageDataURLs = built.0
+                toolImageDataURLs = built.1
             } else {
                 imageDataURLs = [:]
+                toolImageDataURLs = [:]
             }
             // Cleared for the rest of the run if the provider rejects an image:
             // every later step then carries the metadata-only notice instead.
             var imagesAllowed = visionCapable
             var didRetryWithoutImages = false
+            // Set once the provider has refused a tool-message parts array and
+            // the step has been retried with the follow-up shape. One retry per
+            // run: a second refusal means this model cannot take tool pictures
+            // at all, and the `imagesAllowed` path below handles that.
+            var didRetryToolImageShape = false
             // The reply budget the request carries can move DURING the run. A
             // provider may refuse a number derived from the model's window
             // without publishing its own output cap; the retry below lowers it
@@ -7510,7 +7565,14 @@ struct ContentView: View {
                 // The same per-step read the request itself makes, so the
                 // estimate describes the surface the step will send.
                 return AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
-                    AgentHarness.shared.availableToolDefinitions(mode: mode)
+                    // The gate `availableToolDefinitions` consults is a static
+                    // function with no conversation context, so the cloud
+                    // answer is bound here too: without it `view_image` is
+                    // filtered out of the `tools` array on a cloud turn even
+                    // though the set carries it.
+                    AgentHarness.$executingCloudVisionCapable.withValue(visionCapable) {
+                        AgentHarness.shared.availableToolDefinitions(mode: mode)
+                    }
                 }
             }
             // What the rewritten history costs as a prompt. Used only right
@@ -7530,7 +7592,9 @@ struct ContentView: View {
                         excludingMessageIds: [currentMessageId],
                         imageDataURLs: imagesAllowed ? imageDataURLs : [:],
                         imagesSupported: imagesAllowed,
-                        imageDelivery: imageDeliveryPolicy
+                        imageDelivery: imageDeliveryPolicy,
+                        toolImageDataURLs: imagesAllowed ? toolImageDataURLs : [:],
+                        toolImageDelivery: toolImageDelivery
                     ),
                     tools: offeredToolDefinitions(isSynthesisTurn: isSynthesisTurn)
                 )
@@ -7626,7 +7690,9 @@ struct ContentView: View {
                             excludingMessageIds: [currentMessageId],
                             imageDataURLs: imagesAllowed ? imageDataURLs : [:],
                             imagesSupported: imagesAllowed,
-                            imageDelivery: imageDeliveryPolicy
+                            imageDelivery: imageDeliveryPolicy,
+                            toolImageDataURLs: imagesAllowed ? toolImageDataURLs : [:],
+                            toolImageDelivery: toolImageDelivery
                         ),
                         tools: stepTools
                     )
@@ -7741,7 +7807,9 @@ struct ContentView: View {
                         excludingMessageIds: [currentMessageId],
                         imageDataURLs: imagesAllowed ? imageDataURLs : [:],
                         imagesSupported: imagesAllowed,
-                        imageDelivery: imageDeliveryPolicy
+                        imageDelivery: imageDeliveryPolicy,
+                        toolImageDataURLs: imagesAllowed ? toolImageDataURLs : [:],
+                        toolImageDelivery: toolImageDelivery
                     ),
                     directive: stepDirective
                 )
@@ -8015,6 +8083,42 @@ struct ContentView: View {
                         toolCalls: []
                     )
                     return
+                }
+
+                // A provider can refuse an image part on a `role: "tool"`
+                // message while still accepting one on a user turn — several
+                // accept a parts array on `user` messages only. That is a
+                // SHAPE problem, not a vision problem: retry the same step with
+                // the follow-up shape and record it for this model, so a later
+                // turn does not fail the same way. Deliberately before the
+                // `imagesAllowed` block below, which would un-mark the model
+                // vision-capable for a refusal that says nothing about vision.
+                if imagesAllowed,
+                   toolImageDelivery == .toolMessageParts,
+                   !didRetryToolImageShape,
+                   CloudMessageAssembler.carriesToolImages(outbound),
+                   let failure = serviceFailure,
+                   case .httpStatus(let code, let summary) = failure,
+                   code == 400 || code == 422,
+                   CloudTurnFailure.indicatesImageRejection(summary) {
+                    didRetryToolImageShape = true
+                    toolImageDelivery = .followUpUserMessage
+                    CloudModelRegistry.setToolImageFollowUp(
+                        true, forModel: providerModelId, provider: provider
+                    )
+                    self.showStatus("⚠️ \(provider.displayName) refused an image on a tool result — retrying with it as a follow-up message.")
+                    turnLog.recordChatTurn(
+                        status: 400,
+                        errorMessage: "Tool-result image part rejected by the provider; retrying with the follow-up shape.",
+                        outputTokens: 0,
+                        finishReason: nil,
+                        thinking: latestThinking,
+                        response: latestText,
+                        toolCalls: []
+                    )
+                    carriedStepDirective = stepDirective
+                    carriedStepReports = stepRelayReports
+                    continue
                 }
 
                 // A model registered as vision-capable can still refuse an image
@@ -8357,7 +8461,8 @@ struct ContentView: View {
                         messageId: stepMessageId,
                         myGenerationId: myGenerationId,
                         turnId: cloudTurnId,
-                        guardState: self.turns.guardState(for: sessionId, generationId: myGenerationId)
+                        guardState: self.turns.guardState(for: sessionId, generationId: myGenerationId),
+                        cloudVisionCapable: imagesAllowed
                     )
                     // The step's counters go straight back to the record, so the
                     // next step starts where this one stopped instead of from
@@ -8600,7 +8705,12 @@ struct ContentView: View {
         messageId: UUID,
         myGenerationId: UInt64,
         turnId: UUID,
-        guardState: AgentRunGuardState
+        guardState: AgentRunGuardState,
+        // Whether THIS conversation's cloud model is marked vision-capable.
+        // `view_image` is available on a cloud turn only when it is, and the
+        // gate is a static function with no conversation context, so the answer
+        // travels in and is bound as a task-local around the call.
+        cloudVisionCapable: Bool
     ) async -> (cancelled: Bool, ranComplete: Bool, failureLoop: Bool, guardState: AgentRunGuardState) {
         let agent = AgentHarness.shared
         // This turn's OWN counters, carried by value for the whole step. Every
@@ -8788,26 +8898,28 @@ struct ContentView: View {
 
             let execResult = await self.withTurnGrammarGuard(sessionId: sessionId) {
                 await self.withToolActivity(sessionId: sessionId) {
-                    await agent.executeTool(
-                        call: parsedCall,
-                        workingDirectory: baseWorkingDirectory,
-                        maxOutputLength: maxToolOutputLength,
-                        mode: mode,
-                        turnId: turnId,
-                        sessionId: sessionId,
-                        approvedSubQEndpoint: subQEndpoint,
-                        approvedApplyDestination: applyDestination,
-                        // A bypassed card is not a reviewed command: this call's
-                        // children get the allowlist, not the operator's credentials.
-                        unreviewed: turboBypasses,
-                        // The turn's counters go in and come back: the tool itself
-                        // moves them for a repeated search or a failed fetch.
-                        guardState: guardState,
-                        // The TURN's own surface: a `tools_load` here must not
-                        // move a neighbour's advertised tools, and the search
-                        // guard's unload must remove it for this turn only.
-                        toolSet: turns.toolSet(for: sessionId)
-                    )
+                    await AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
+                        await agent.executeTool(
+                            call: parsedCall,
+                            workingDirectory: baseWorkingDirectory,
+                            maxOutputLength: maxToolOutputLength,
+                            mode: mode,
+                            turnId: turnId,
+                            sessionId: sessionId,
+                            approvedSubQEndpoint: subQEndpoint,
+                            approvedApplyDestination: applyDestination,
+                            // A bypassed card is not a reviewed command: this call's
+                            // children get the allowlist, not the operator's credentials.
+                            unreviewed: turboBypasses,
+                            // The turn's counters go in and come back: the tool itself
+                            // moves them for a repeated search or a failed fetch.
+                            guardState: guardState,
+                            // The TURN's own surface: a `tools_load` here must not
+                            // move a neighbour's advertised tools, and the search
+                            // guard's unload must remove it for this turn only.
+                            toolSet: turns.toolSet(for: sessionId)
+                        )
+                    }
                 }
             }
             guardState = execResult.guardState
@@ -8842,6 +8954,11 @@ struct ContentView: View {
                 rec.output = execResult.record.output
                 rec.error = execResult.record.error
                 rec.executionDurationSeconds = execResult.record.executionDurationSeconds
+                // The pictures a `view_image` call produced. The local loop
+                // copies these; this one dropped them, so a cloud conversation
+                // persisted a record with no image and the next step had
+                // nothing to send.
+                rec.attachments = execResult.record.attachments
             }
         }
 
