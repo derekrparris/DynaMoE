@@ -4272,7 +4272,7 @@ public final class AgentHarness {
     /// 0, so each new picture is paid for again on every step after it. A new
     /// user message starts from zero, and the pictures an earlier turn viewed are
     /// already in its history.
-    public var viewImageBudgetPerTurn: Int = 4
+    public var viewImageBudgetPerTurn: Int = 8
     /// Issuing the same normalized query this many times triggers the repeat guard.
     public var searchRepeatLimit: Int = 2
     /// Consecutive failures before the guardrail appends guidance to the result.

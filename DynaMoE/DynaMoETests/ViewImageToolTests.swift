@@ -198,6 +198,12 @@ final class ViewImageToolTests: XCTestCase {
         XCTAssertEqual(second.viewImageCount, 1)
     }
 
+    /// The shipped cap: eight pictures per operator turn.
+    @MainActor
+    func testTheDefaultBudgetIsEightPicturesPerTurn() {
+        XCTAssertEqual(AgentHarness.shared.viewImageBudgetPerTurn, 8)
+    }
+
     func testPreviouslyViewedImageDigestsComeFromPersistedToolAttachments() {
         let ref = ImageAttachmentRef(
             fileName: "shot.png", pixelWidth: 10, pixelHeight: 10, byteCount: 100,
