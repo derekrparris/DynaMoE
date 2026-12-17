@@ -125,6 +125,7 @@ SESSION_CONCURRENCY_PLAN.md
 # code's own comments.
 SESSION_CONCURRENCY_PLAN.md
 VIEW_IMAGE_PLAN.md
+VIEW_IMAGE_CLOUD_PLAN.md
 
 # Compiled streaming benchmark binary (built from Benchmarks/dynamoe_stream_bench.swift)
 Benchmarks/dynamoe_stream_bench
