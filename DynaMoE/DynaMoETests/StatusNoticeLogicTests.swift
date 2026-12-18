@@ -180,6 +180,38 @@ final class StatusNoticePolicyTests: XCTestCase {
         XCTAssertTrue(StatusNoticePolicy.stacked(window: nil, composer: nil).isEmpty)
     }
 
+    /// The engine-busy refusal names the holder when one is known, and reads as
+    /// information rather than a fault. It must also survive `isTurnNarration`:
+    /// a refusal is the one thing the pill exists to say, and a phrase table
+    /// that swallowed it would make the send silent again.
+    func testTheEngineBusyNoticeNamesTheHolderAndIsNotNarration() {
+        XCTAssertEqual(
+            ContentView.engineBusyNotice(holderTitle: "Refactor the parser"),
+            "⏳ The local model is busy in Refactor the parser. Send again when that turn finishes."
+        )
+        // No holder (the record went away between the verdict and the read), or
+        // a blank title: the sentence still reads.
+        XCTAssertEqual(
+            ContentView.engineBusyNotice(holderTitle: nil),
+            "⏳ The local model is busy in another conversation. Send again when that turn finishes."
+        )
+        XCTAssertEqual(
+            ContentView.engineBusyNotice(holderTitle: "   "),
+            "⏳ The local model is busy in another conversation. Send again when that turn finishes."
+        )
+        let text = ContentView.engineBusyNotice(holderTitle: "Refactor the parser")
+        XCTAssertFalse(
+            StatusNoticePolicy.isTurnNarration(text),
+            "a refusal must not be swallowed as a turn's own progress"
+        )
+        // The glyph is not one of the fault glyphs, so the notice reads as
+        // information and clears itself.
+        XCTAssertEqual(StatusNoticePolicy.kind(for: text), .info)
+        XCTAssertFalse(
+            StatusNoticePolicy.statesContradictorySeverity(text: text, kind: .info)
+        )
+    }
+
     /// The two writers that describe work still running pass `.progress` with
     /// copy from this policy, so the copy and the rule that reads it are pinned
     /// together: neither message may lead with a severity glyph, because a glyph

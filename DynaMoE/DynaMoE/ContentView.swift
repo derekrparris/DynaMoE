@@ -1403,6 +1403,25 @@ struct ContentView: View {
         previousModelId == newModelId ? current : nil
     }
 
+    /// The notice for a send refused because another conversation holds the
+    /// single-flight engine.
+    ///
+    /// Named, not silent. The composer draws Send in this chat (it has no turn
+    /// of its own), so a click that does nothing reads as a dead button. The
+    /// verdict carries the holder, so the sentence can say WHICH chat has the
+    /// engine — the same shape the on-device branch's refusal uses.
+    ///
+    /// Pure so the wording is pinned without a window: the glyph is not one of
+    /// `StatusNoticePolicy.severityByGlyph`'s fault glyphs, so the notice reads
+    /// as information and clears itself, and it must not be swallowed as turn
+    /// narration — it is a refusal, which is the one thing the pill exists to
+    /// say.
+    nonisolated static func engineBusyNotice(holderTitle: String?) -> String {
+        let trimmed = holderTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let busyIn = trimmed.isEmpty ? "another conversation" : trimmed
+        return "⏳ The local model is busy in \(busyIn). Send again when that turn finishes."
+    }
+
     /// The non-suspending half of a model switch. Runs only once no cancelled
     /// generation is still using the shared engine and buffers, and returns the
     /// load task so a caller can wait for that specific model to be ready.
@@ -3535,7 +3554,11 @@ struct ContentView: View {
                     accepted = await self.handleSendMessage(
                         text,
                         attachmentRefs: attachmentsStillVisible ? queuedAttachments : [],
-                        sessionId: currentSessionId
+                        sessionId: currentSessionId,
+                        // This path retries on its own when the engine frees
+                        // (`queuedPromptsAwaitingEngine`), so a notice would be
+                        // noise about a wait the operator did not start.
+                        announcesEngineBusy: false
                     )
                     if !accepted, engineBlocked {
                         self.queuedPromptsAwaitingEngine.insert(currentSessionId)
@@ -4069,7 +4092,10 @@ struct ContentView: View {
         if withTurbo {
             TurboModeSettings.set(true, from: "approvePlanAndImplement")
         }
-        guard handleSendMessage("Implement the plan.", sessionId: sessionId) else {
+        // `announcesEngineBusy: false`: this path has its own refusal notice
+        // below (and undoes the mode change), so a second pill would only
+        // replace it with a less useful sentence.
+        guard handleSendMessage("Implement the plan.", sessionId: sessionId, announcesEngineBusy: false) else {
             if sessions[idx].messages.count > messageCountBeforeSend {
                 sessions[idx].messages.removeLast(sessions[idx].messages.count - messageCountBeforeSend)
             }
@@ -5034,10 +5060,11 @@ struct ContentView: View {
     private func handleSendMessage(
         _ text: String,
         preparedImages: [PreparedImage],
-        sessionId explicitSessionId: UUID? = nil
+        sessionId explicitSessionId: UUID? = nil,
+        announcesEngineBusy: Bool = true
     ) -> Bool {
         guard !preparedImages.isEmpty else {
-            return handleSendMessage(text, sessionId: explicitSessionId)
+            return handleSendMessage(text, sessionId: explicitSessionId, announcesEngineBusy: announcesEngineBusy)
         }
         guard preparedImages.count <= ImageAttachmentPreparer.maxImagesPerMessage else {
             let err = ImageAttachmentError.tooManyImages(limit: ImageAttachmentPreparer.maxImagesPerMessage)
@@ -5070,7 +5097,12 @@ struct ContentView: View {
             showStatus(err, kind: .warning)
             return false
         }
-        let accepted = handleSendMessage(text, attachmentRefs: refs, sessionId: explicitSessionId)
+        let accepted = handleSendMessage(
+            text,
+            attachmentRefs: refs,
+            sessionId: explicitSessionId,
+            announcesEngineBusy: announcesEngineBusy
+        )
         if !accepted {
             // A refused send (another turn running, model load in flight) wrote
             // bytes that no message references; drop them rather than leave them
@@ -5093,7 +5125,8 @@ struct ContentView: View {
     private func handleSendMessage(
         _ text: String,
         attachmentRefs: [ImageAttachmentRef] = [],
-        sessionId explicitSessionId: UUID? = nil
+        sessionId explicitSessionId: UUID? = nil,
+        announcesEngineBusy: Bool = true
     ) -> Bool {
         // Wait for the first load attempt before touching chat state, or the turn
         // could land in the launch placeholder the merge then replaces. The load
@@ -5174,10 +5207,24 @@ struct ContentView: View {
             break
         case .refusedConversationBusy:
             return false
-        case .refusedEngineBusy:
-            // Silent, as before: the drag-to-here send path and the dequeued
-            // prompt both rely on `false` meaning "keep what you have", and the
-            // composer already draws this chat's own turn as a Stop control.
+        case .refusedEngineBusy(let holder):
+            // A NAMED refusal, not silence. The composer draws Send in this chat
+            // (it has no turn of its own), so a click that did nothing read as a
+            // dead button. The verdict names the holder, so the sentence can say
+            // which chat has the engine.
+            //
+            // The dequeued-prompt path passes `announcesEngineBusy: false`: it
+            // retries on its own when the engine frees, so a notice there would
+            // be noise about a wait the operator did not start.
+            if announcesEngineBusy {
+                let holderTitle = holder.flatMap { id in
+                    sessions.first(where: { $0.id == id })?.title
+                }
+                showStatus(
+                    Self.engineBusyNotice(holderTitle: holderTitle),
+                    sessionId: currentSessionId
+                )
+            }
             return false
         case .refusedAppleFoundationModelBusy(let holder):
             let busyIn = holder
