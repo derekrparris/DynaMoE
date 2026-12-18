@@ -188,7 +188,10 @@ nonisolated public enum PlanModePolicy {
         // read-only network call like web_search/fetch, so a plan turn may use
         // both. A skill whose procedure needs shell or writes is still
         // constrained: its SCRIPT cannot run, because shell_run stays withheld.
-        "skill_load", "subq_decide"
+        "skill_load", "subq_decide",
+        // Reading a picture is a read: a plan turn may inspect a screenshot or a
+        // diagram it finds, and nothing about `view_image` writes anything.
+        "view_image"
     ]
 
     /// A coder tool plan mode takes away, and what it is for.

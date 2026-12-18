@@ -8,6 +8,7 @@
 //
 
 import Foundation
+import CryptoKit
 
 // MARK: - Tool Definitions & Schemas
 
@@ -4264,6 +4265,14 @@ public final class AgentHarness {
 
     /// Max distinct-ish web_search calls allowed per run before disabling further searches.
     public var searchBudgetPerRun: Int = 6
+    /// Max `view_image` calls that add a picture to one turn.
+    ///
+    /// Per TURN, not per session: an image that is in the prompt stays there for
+    /// every later step of the turn and an image turn re-prefills from position
+    /// 0, so each new picture is paid for again on every step after it. A new
+    /// user message starts from zero, and the pictures an earlier turn viewed are
+    /// already in its history.
+    public var viewImageBudgetPerTurn: Int = 8
     /// Issuing the same normalized query this many times triggers the repeat guard.
     public var searchRepeatLimit: Int = 2
     /// Consecutive failures before the guardrail appends guidance to the result.
@@ -4303,6 +4312,7 @@ public final class AgentHarness {
         "apply_subagent_changes": ["subagent_id", "run_id"],
         "shell_run": ["command"],
         "file_read": ["path"],
+        "view_image": ["path"],
         "file_write": ["path", "content"],
         "file_edit": ["path", "target_content", "replacement_content"],
         "find_files": ["pattern"],
@@ -4583,7 +4593,11 @@ public final class AgentHarness {
     /// without a card.
     public static let runScopedForbiddenToolNames: Set<String> = [
         "tools_discover", "tools_load", "tools_unload", "spawn_subagent", "apply_subagent_changes",
-        "get_subagent_status", "send_subagent_message", "list_subagents"
+        "get_subagent_status", "send_subagent_message", "list_subagents",
+        // `view_image` produces an image for the turn that called it, and a
+        // subagent's backend has no image channel to carry one, so a run-scoped
+        // harness refuses it rather than answering with a picture nobody sees.
+        "view_image"
     ]
 
     public private(set) var runId: UUID?
@@ -4632,7 +4646,10 @@ public final class AgentHarness {
         // `git_status` takes the same `path` and resolves it the same way, and
         // it discloses a repository's branch, tracking and file names — which
         // for a directory outside the workspace is a cardless read of it.
-        "git_status"
+        "git_status",
+        // `view_image` opens the file it names and shows its pixels to the
+        // model, so it is a read of that path by the same rule.
+        "view_image"
     ]
     /// Tools whose purpose is to send bytes off this Mac. `subq_decide` uploads
     /// its `state` (and any image bytes) to the decisions API.
@@ -4725,6 +4742,7 @@ public final class AgentHarness {
         registerTool(ToolUnloadTool())
         registerTool(SkillLoadTool())
         registerTool(SubQDecideTool())
+        registerTool(ViewImageTool())
 
         // Seed the fundamental core set into the active prompt/grammar.
         for name in Self.coreLoadedToolNames where tools[name] != nil {
@@ -4741,6 +4759,14 @@ public final class AgentHarness {
         // attribute-only, so it never raises a Keychain dialog at launch.
         if Self.toolUnavailableReason("subq_decide") == nil, let decision = tools["subq_decide"] {
             loadedTools["subq_decide"] = decision
+        }
+        // `view_image` is seeded the same way and for the same reason: it is
+        // only meaningful while a vision-capable checkpoint is loaded, and its
+        // schema is paid on every turn of every conversation, so it is armed
+        // only when it can actually do something. `syncViewImageAvailability`
+        // keeps it in step with a model load, switch or unload.
+        if Self.toolUnavailableReason("view_image") == nil, let viewImage = tools["view_image"] {
+            loadedTools["view_image"] = viewImage
         }
         syncGrammar()
     }
@@ -4878,6 +4904,30 @@ public final class AgentHarness {
         case "subq_decide":
             guard !SubQDecisionKeySource.hasAnyKey() else { return nil }
             return "no SubQ decisions key is configured (Settings → Agent & Tools → Skills, under SubQ Decisions)."
+        case "view_image":
+            // A CLOUD turn is answered by its provider, not by the loaded
+            // checkpoint: the local tower's capability says nothing about what
+            // THIS conversation's model can see. A text-only cloud model must
+            // not be offered `view_image` just because a vision checkpoint
+            // happens to be loaded in the app — the tool would run, store the
+            // asset, and the tool message would go out text-only, telling the
+            // model it can see a picture it never received. The cloud send path
+            // binds the turn flag and whether its model is marked
+            // vision-capable, because a static function has no way to know
+            // which conversation is asking.
+            if AgentHarness.executingCloudTurn {
+                if AgentHarness.executingCloudVisionCapable { return nil }
+                return "this cloud model is not marked vision-capable (view_image needs a cloud model marked vision-capable, or a local model with a vision tower)."
+            }
+            // A LOCAL turn needs a loaded checkpoint with a vision tower: a
+            // family with no tower, or a snapshot whose tower shards are not
+            // installed, cannot read a picture. `supportsVision` is stamped on
+            // the snapshot directory, so a download that finishes while the app
+            // is open turns this on without a restart.
+            if ModelConfig.supportsVision(modelPath: CompletionEngine.shared.loadedModelPath) {
+                return nil
+            }
+            return "no vision-capable model is loaded (view_image needs a local model with a vision tower, or a cloud model marked vision-capable)."
         default:
             guard Self.delegationToolNames.contains(name),
                   !SubagentFeatureSettings.isEnabled() else { return nil }
@@ -4983,6 +5033,11 @@ public final class AgentHarness {
         if Self.toolUnavailableReason("subq_decide") == nil, let decision = tools["subq_decide"] {
             set["subq_decide"] = decision
         }
+        // Mirrors `registerDefaultTools`: a loaded vision checkpoint keeps
+        // `view_image` armed across a reset to the core surface.
+        if Self.toolUnavailableReason("view_image") == nil, let viewImage = tools["view_image"] {
+            set["view_image"] = viewImage
+        }
         return set
     }
 
@@ -5052,6 +5107,29 @@ public final class AgentHarness {
                 return true
             }
             return set.removeValue(forKey: "subq_decide") != nil
+        }
+        guard changed else { return }
+        syncGrammar()
+    }
+
+    /// Loads or unloads `view_image` to match the loaded checkpoint's vision
+    /// capability. Called from the model load / switch / unload sites, so the
+    /// tool appears the moment a vision model is installed and disappears when a
+    /// text-only one replaces it.
+    ///
+    /// Same shape as `syncSubQDecideAvailability`: the tool is registered
+    /// unconditionally and only its membership in the loaded set moves, so
+    /// `tools_discover`, `toolUnavailableReason` and the grammar mask all agree.
+    public func syncViewImageAvailability() {
+        guard let tool = tools["view_image"] else { return }
+        let available = Self.toolUnavailableReason("view_image") == nil
+        let changed = mutateLoadedTools { set -> Bool in
+            if available {
+                guard set["view_image"] == nil else { return false }
+                set["view_image"] = tool
+                return true
+            }
+            return set.removeValue(forKey: "view_image") != nil
         }
         guard changed else { return }
         syncGrammar()
@@ -5602,6 +5680,33 @@ public final class AgentHarness {
     /// cannot read the operator's `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN` or
     /// `SSH_AUTH_SOCK` just because Turbo Mode is on.
     @TaskLocal static var executingUnreviewedToolCall = false
+
+    /// True while the code is acting for a CLOUD turn: its `tools` array, its
+    /// tool execution, its discovery list.
+    ///
+    /// `toolUnavailableReason` is a static function with no conversation
+    /// context, and `view_image` is available on two different grounds: a local
+    /// vision tower is loaded, or the cloud model answering this turn takes
+    /// images. A cloud turn has NO local ground — its provider reads the
+    /// picture, so the loaded checkpoint's capability says nothing about what
+    /// this turn can show. Without this flag the local-tower check won, and a
+    /// text-only cloud model was offered `view_image` whenever a vision
+    /// checkpoint happened to be loaded in the app.
+    ///
+    /// The cloud send path binds it around `availableToolDefinitions` (the
+    /// `tools` array and the prompt's tool block) and around the whole of
+    /// `executeCloudToolCalls` (the availability check that gates the approval
+    /// card, and `executeTool` itself). A local turn leaves it false and falls
+    /// back to the loaded-model check.
+    @TaskLocal static var executingCloudTurn = false
+
+    /// True while the tool being executed belongs to a CLOUD turn whose model is
+    /// marked vision-capable.
+    ///
+    /// Only meaningful together with `executingCloudTurn`: it answers "does
+    /// THIS cloud turn's model read images", and the gate consults it only on a
+    /// cloud turn. Bound alongside `executingCloudTurn` at the same sites.
+    @TaskLocal static var executingCloudVisionCapable = false
 
     /// True while some OTHER live turn is mid-generation and the grammar
     /// registry must not be rebuilt under it.
@@ -6729,20 +6834,31 @@ public final class AgentHarness {
     /// the same way a user turn is: a tool result is arbitrary file or web text.
     public func formatDeepSeekV41ToolResponseTurn(
         responses: [String],
+        imageCounts: [Int] = [],
         thinkingEnabled: Bool = true,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect()
     ) -> String {
         var turn = ""
         let dialect = promptDialect
-        for r in responses {
+        for (index, r) in responses.enumerated() {
             if let notice = Self.groundTruthNotice(for: r) {
                 turn += notice + "\n"
             }
             if let registration = Self.toolRegistrationNotice(for: r) {
                 turn += dialect.escaped(registration) + "\n"
             }
+            // A result that carries pictures gets one placeholder per image,
+            // FIRST inside the output pair — the order the composer's attachment
+            // path writes and the order the engine's `expand` consumes them in.
+            // The count comes from the images that actually decoded, never from
+            // the refs that were asked for.
+            let imageCount = index < imageCounts.count ? imageCounts[index] : 0
+            let placeholders = imageCount > 0
+                ? String(repeating: DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder,
+                                 count: imageCount)
+                : ""
             turn += DeepSeekV41ToolDialect.resultTurn(
-                payload: dialect.escaped(Self.renderToolResultForModel(r)),
+                payload: placeholders + dialect.escaped(Self.renderToolResultForModel(r)),
                 markers: dialect.markers
             )
         }
@@ -8040,8 +8156,77 @@ public final class AgentHarness {
             // two concurrent agent turns counted its searches against the first
             // one's budget.
             var guardStateOut = guardState
+            var producedAttachments: [ImageAttachmentRef] = []
+            let imageProducingTool = tool as? ImageProducingTool
             let baseResult: (resultJSON: String, stdout: String?, stderr: String?, isCompleted: Bool)
-            if call.name == "web_search" {
+            if call.name == "view_image" {
+                // The picture budget is decided BEFORE the tool runs: a call past
+                // the cap must not decode, prepare and store an image it will
+                // never be allowed to show. A repeat of a digest `view_image`
+                // already attached in this turn (or in an earlier turn of this
+                // conversation) is answered with a note and adds no span; a
+                // USER attachment carries no source digest, so it is not
+                // recognised here.
+                let rawPath = (call.arguments["path"] as? String) ?? ""
+                let resolved = Self.resolvePath(rawPath, workingDirectory: wd)
+                let digest = await Task.detached(priority: .utility) {
+                    AgentHarness.fileDigest(at: resolved)
+                }.value
+                switch guardStateOut.viewImageVerdict(
+                    digest: digest, budget: viewImageBudgetPerTurn
+                ) {
+                case .alreadyVisible:
+                    let note = "This image is already attached to the conversation above, so it is already visible to you. Refer to it there instead of viewing it again."
+                    let json = Self.toolSuccessJSON(tool: "view_image", data: [
+                        "path": resolved.path,
+                        "already_visible": true,
+                        "note": note
+                    ])
+                    baseResult = (json, note, nil, false)
+                case .budgetExhausted(let limit):
+                    // A POLICY refusal, not a tool failure: the tool did not
+                    // fail, the turn's picture budget is spent. Reported through
+                    // stdout (like `.alreadyVisible`) so the record's status is
+                    // `.success` and `recordToolCallOutcome` does not charge the
+                    // failure streak — a model that keeps calling `view_image`
+                    // past the cap would otherwise trip `failedToolCallTotalLimit`
+                    // and get forced synthesis for a refusal it was told about.
+                    let note = "view_image budget exhausted: this turn has already added \(limit) image(s) to the conversation. Work with the images already shown and the tools you have; do not call view_image again in this turn."
+                    let json = Self.toolSuccessJSON(tool: "view_image", data: [
+                        "path": resolved.path,
+                        "budget_exhausted": true,
+                        "limit": limit,
+                        "note": note
+                    ])
+                    baseResult = (json, note, nil, false)
+                case .allowed:
+                    // ONE call, not `execute` then a second producing pass: the
+                    // tool prepares and stores the image, and running it twice
+                    // would write two assets for one picture.
+                    if let producing = imageProducingTool {
+                        let full = try await producing.executeProducingImages(
+                            arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen
+                        )
+                        baseResult = (full.resultJSON, full.stdout, full.stderr, full.isCompleted)
+                        producedAttachments = full.attachments
+                    } else {
+                        let raw = try await tool.execute(arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen)
+                        baseResult = (raw.resultJSON, raw.stdout, raw.stderr, raw.isCompleted)
+                    }
+                    // Charged only when a picture actually came back: a refused
+                    // or undecodable file costs the turn nothing.
+                    if !producedAttachments.isEmpty {
+                        if !digest.isEmpty {
+                            producedAttachments = producedAttachments.map { ref in
+                                var ref = ref
+                                ref.sourceDigest = digest
+                                return ref
+                            }
+                        }
+                        guardStateOut.recordViewedImage(digest: digest)
+                    }
+                }
+            } else if call.name == "web_search" {
                 let raw = try await tool.execute(arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen)
                 let guarded = await applyWebSearchLoopGuard(
                     query: (call.arguments["query"] as? String) ?? "",
@@ -8058,6 +8243,16 @@ public final class AgentHarness {
                 // this is the one place that holds both the result and the turn
                 // it belongs to.
                 guardStateOut.noteSearchResultURLs(Self.searchResultURLs(in: raw.resultJSON))
+            } else if let producing = imageProducingTool {
+                // Any tool that declares it can produce pictures takes the
+                // producing path, not just `view_image` by name: a second image
+                // tool would otherwise run `execute` and silently lose its
+                // attachments.
+                let full = try await producing.executeProducingImages(
+                    arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen
+                )
+                baseResult = (full.resultJSON, full.stdout, full.stderr, full.isCompleted)
+                producedAttachments = full.attachments
             } else {
                 baseResult = try await tool.execute(arguments: call.arguments, workingDirectory: wd, maxOutputLength: effectiveMaxLen)
             }
@@ -8090,7 +8285,8 @@ public final class AgentHarness {
                 status: status,
                 output: rendered,
                 error: stderr,
-                executionDurationSeconds: duration
+                executionDurationSeconds: duration,
+                attachments: producedAttachments.isEmpty ? nil : producedAttachments
             )
             return (json, rec, isCompleted, guardStateOut)
         } catch {
@@ -8407,6 +8603,30 @@ public final class AgentHarness {
     }
 
     // MARK: - Helpers & Utilities
+
+    /// Content digest of a file, for the `view_image` repeat check.
+    ///
+    /// This is the SHA-256 of the SOURCE bytes on disk, and it is deliberately
+    /// NOT the digest the asset store records (`PreparedImage.sha256`, which is
+    /// over the re-encoded bytes): the prepared bytes do not exist yet at
+    /// decision time, and both sides of this check use the source digest, so
+    /// the two agree with each other. Two different files with the same content
+    /// therefore count as one picture, which is the right answer: the prompt
+    /// would carry the same span twice.
+    nonisolated public static func fileDigest(at url: URL) -> String {
+        // The size cap is checked BEFORE the read: a model-chosen path can name
+        // a multi-GB file with an image extension, and `ImageAttachmentPreparer`
+        // refuses anything over `maxSourceBytes` anyway. Hashing it first read
+        // the whole thing for an answer that was already "too large". An
+        // oversized file answers "" — the same value a missing one gives, which
+        // `viewImageVerdict` treats as "no digest to dedupe on".
+        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           size > ImageAttachmentPreparer.maxSourceBytes {
+            return ""
+        }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return "" }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
 
     public static func resolvePath(_ rawPath: String, workingDirectory: URL?) -> URL {
         let expanded = (rawPath as NSString).expandingTildeInPath

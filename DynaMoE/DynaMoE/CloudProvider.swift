@@ -823,6 +823,74 @@ public nonisolated enum CloudModelRegistry {
         setModelIdsWithVisionSupport(ids, for: provider, defaults: defaults)
     }
 
+    // MARK: - Tool-image delivery
+
+    /// Upstream model ids that REFUSE an image content part on a
+    /// `role: "tool"` message.
+    ///
+    /// A separate registration fact from `visionDefaultsKey`, because the two
+    /// are different questions: a model can take a picture on a user turn and
+    /// still refuse one on a tool result (several providers accept a parts
+    /// array on `user` messages only). The default is the shape OpenAI
+    /// documents — the parts array on the tool message — and this list records
+    /// the EXCEPTION: a model named here gets its tool pictures as a trailing
+    /// user message instead (`CloudToolImageDelivery.followUpUserMessage`),
+    /// which every vision model accepts.
+    ///
+    /// Written by the chat path when a provider refuses a tool-message parts
+    /// array, so a later turn does not fail the same way.
+    public static func toolImageFollowUpDefaultsKey(for providerId: String) -> String {
+        "dynamoe_cloud_\(providerId)_tool_image_followup"
+    }
+
+    /// Upstream model ids that need the follow-up-user-message shape.
+    public static func modelIdsNeedingToolImageFollowUp(
+        for provider: CloudProvider,
+        defaults: UserDefaults = .standard
+    ) -> Set<String> {
+        parsedModelIdList(toolImageFollowUpDefaultsKey(for: provider.id), defaults: defaults)
+    }
+
+    public static func setModelIdsNeedingToolImageFollowUp(
+        _ modelIds: Set<String>,
+        for provider: CloudProvider,
+        defaults: UserDefaults = .standard
+    ) {
+        let cleaned = modelIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .sorted()
+        defaults.set(cleaned.joined(separator: "; "), forKey: toolImageFollowUpDefaultsKey(for: provider.id))
+    }
+
+    /// Marks or unmarks one model as needing the follow-up shape.
+    public static func setToolImageFollowUp(
+        _ needed: Bool,
+        forModel providerModelId: String,
+        provider: CloudProvider,
+        defaults: UserDefaults = .standard
+    ) {
+        var ids = modelIdsNeedingToolImageFollowUp(for: provider, defaults: defaults)
+        if needed {
+            ids.insert(providerModelId)
+        } else {
+            ids.remove(providerModelId)
+        }
+        setModelIdsNeedingToolImageFollowUp(ids, for: provider, defaults: defaults)
+    }
+
+    /// The delivery shape for one model: the parts array on the tool message
+    /// unless the model is registered as refusing it.
+    public static func toolImageDelivery(
+        forModel providerModelId: String,
+        provider: CloudProvider,
+        defaults: UserDefaults = .standard
+    ) -> CloudToolImageDelivery {
+        modelIdsNeedingToolImageFollowUp(for: provider, defaults: defaults).contains(providerModelId)
+            ? .followUpUserMessage
+            : .toolMessageParts
+    }
+
     private static func parsedModelIdList(_ key: String, defaults: UserDefaults) -> Set<String> {
         let raw = defaults.string(forKey: key) ?? ""
         return Set(
@@ -854,6 +922,11 @@ public nonisolated enum CloudModelRegistry {
         defaults.removeObject(forKey: modelsDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: noToolsDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: visionDefaultsKey(for: provider.id))
+        // The tool-image delivery shape is a fact about the endpoint that
+        // refused a parts array, not about the model: re-pointing the provider
+        // at another base URL must not inherit a follow-up registration learned
+        // from the old one.
+        defaults.removeObject(forKey: toolImageFollowUpDefaultsKey(for: provider.id))
         defaults.removeObject(forKey: CloudContextPolicy.observedLimitsKey(for: provider.id))
         // Observed ladders and refusals describe the endpoint that answered;
         // an operator override describes the model and survives, exactly like
@@ -907,6 +980,10 @@ public nonisolated enum CloudModelRegistry {
         var withVision = modelIdsWithVisionSupport(for: provider, defaults: defaults)
         if withVision.remove(providerModelId) != nil {
             setModelIdsWithVisionSupport(withVision, for: provider, defaults: defaults)
+        }
+        var needingFollowUp = modelIdsNeedingToolImageFollowUp(for: provider, defaults: defaults)
+        if needingFollowUp.remove(providerModelId) != nil {
+            setModelIdsNeedingToolImageFollowUp(needingFollowUp, for: provider, defaults: defaults)
         }
         CloudContextPolicy.removeOverride(
             model: providerModelId,

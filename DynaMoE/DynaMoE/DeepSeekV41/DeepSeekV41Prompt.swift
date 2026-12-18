@@ -458,17 +458,24 @@ nonisolated public struct DeepSeekV41PromptDialect: Sendable, Equatable {
         /// end-of-sentence marker, with no role marker of its own, so it is
         /// rendered as a bare pair rather than as `<|User|>text`.
         public var isToolOutput: Bool
+        /// Pictures this turn carries, in content order. A tool result that
+        /// called `view_image` carries them; the placeholder goes FIRST inside
+        /// the output pair, the way the reference's prompts place an image
+        /// before the question about it. Zero for every text-only turn.
+        public var imageCount: Int
 
         public init(
             isUser: Bool,
             text: String,
             reasoning: String? = nil,
-            isToolOutput: Bool = false
+            isToolOutput: Bool = false,
+            imageCount: Int = 0
         ) {
             self.isUser = isUser
             self.text = text
             self.reasoning = reasoning
             self.isToolOutput = isToolOutput
+            self.imageCount = imageCount
         }
     }
 
@@ -517,7 +524,15 @@ nonisolated public struct DeepSeekV41PromptDialect: Sendable, Equatable {
                 // output pair: `<|end▁of▁sentence|>` then the payload. The role
                 // marker belongs to the NEXT assistant turn, which is what the
                 // agent loop appends after a result.
-                out += m.toolOutputBegin + escaped(turn.text) + m.toolOutputEnd
+                //
+                // A picture the result carries goes FIRST inside the pair, one
+                // placeholder per image, before the text — the same order the
+                // composer's attachment path writes.
+                let placeholders = turn.imageCount > 0
+                    ? String(repeating: DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder,
+                             count: turn.imageCount)
+                    : ""
+                out += m.toolOutputBegin + placeholders + escaped(turn.text) + m.toolOutputEnd
             } else if turn.isUser {
                 out += m.user + escaped(turn.text)
             } else {
@@ -587,6 +602,12 @@ nonisolated public struct DeepSeekV41PromptDialect: Sendable, Equatable {
             markers.toolOutputsBegin, markers.toolOutputsEnd,
             markers.reasoningOpen, markers.reasoningClose
         ]
+        // The image placeholder is deliberately NOT here. A user turn carries
+        // its attachment markers in `turn.text`, and escaping them would split
+        // the added token (this function inserts a BOM after `<`), leaving the
+        // engine with 0 placeholders for 1 image. Untrusted tool payloads are
+        // neutralized by `PromptMarkers` before they reach this renderer, and
+        // structural placeholders are written after escaping.
         .filter { !$0.isEmpty }
         .sorted { $0.count > $1.count }
         var out = text

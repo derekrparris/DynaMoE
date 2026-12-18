@@ -11991,7 +11991,33 @@ final class DynaMoETests: XCTestCase {
         // A whitelist naming no installed tool says so instead of listing nothing.
         let empty = executor(allowed: ["ghost_tool"])
         let emptyErr = await empty.runTool(named: "phantom_tool", arguments: [:])
-        XCTAssertTrue(emptyErr.json.contains("whitelist names no installed tool"), emptyErr.json)
+        XCTAssertTrue(emptyErr.json.contains("whitelist names no callable tool"), emptyErr.json)
+
+        // This legacy pipeline path runs on the SHARED harness, where
+        // `isRunScoped` is false and the forbidden set is never consulted by
+        // `executeTool`. A whitelist naming a forbidden tool must still be
+        // refused here — `view_image` would store an asset whose attachments
+        // this path discards, telling the model it can see a picture it never
+        // received.
+        let forbidden = executor(allowed: ["view_image"])
+        let forbiddenResult = await forbidden.runTool(named: "view_image", arguments: ["path": "/tmp/nope.png"])
+        XCTAssertTrue(
+            forbiddenResult.json.contains("not available inside a subagent run"),
+            forbiddenResult.json
+        )
+        // A forbidden tool is NOT callable: reporting it in the "Allowed tools:"
+        // list told the model the tool existed and was available, then refused
+        // the call.
+        let forbiddenCallable = await MainActor.run { forbidden.callableToolNames }
+        XCTAssertEqual(forbiddenCallable, [])
+        let forbiddenCanUse = await MainActor.run { forbidden.canUse("view_image") }
+        XCTAssertFalse(forbiddenCanUse)
+        let forbiddenUnknown = await forbidden.runTool(named: "phantom_tool", arguments: [:])
+        XCTAssertTrue(forbiddenUnknown.json.contains("whitelist names no callable tool"), forbiddenUnknown.json)
+        XCTAssertFalse(
+            forbiddenUnknown.json.contains("view_image"),
+            "a forbidden tool must not be advertised as callable: \(forbiddenUnknown.json)"
+        )
 
         harness.resetLoadedToolsToCore()
     }

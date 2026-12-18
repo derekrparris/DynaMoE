@@ -503,17 +503,26 @@ public enum ChatPromptFormatter {
         /// other family with a tower, carries one). A family that does not read
         /// pictures ignores this and keeps rendering `text` alone.
         public var imageGrids: [Inkling2ImageGrid]
+        /// Pictures a TOOL RESULT carries, in content order, for the family that
+        /// carries them as a placeholder token in the text (DeepSeek V4.1). The
+        /// renderer writes one placeholder per image before the payload.
+        ///
+        /// Inkling 2 does not read this: its pictures are `imageGrids`, which
+        /// the template renders as typed content blocks.
+        public var imageCount: Int
 
         public init(
             role: Role,
             text: String,
             kind: Kind = .text,
-            imageGrids: [Inkling2ImageGrid] = []
+            imageGrids: [Inkling2ImageGrid] = [],
+            imageCount: Int = 0
         ) {
             self.role = role
             self.text = text
             self.kind = kind
             self.imageGrids = imageGrids
+            self.imageCount = imageCount
         }
     }
 
@@ -664,7 +673,8 @@ public enum ChatPromptFormatter {
                         text: AgentHarness.sanitizeToolPayload(
                             turn.text, toolName: toolName
                         ),
-                        isToolOutput: true
+                        isToolOutput: true,
+                        imageCount: turn.imageCount
                     )
                 }
                 guard turn.role == .assistant else {
