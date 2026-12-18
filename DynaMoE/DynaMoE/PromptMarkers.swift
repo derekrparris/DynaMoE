@@ -111,6 +111,12 @@ public nonisolated enum PromptMarkers {
         (Inkling2PromptMarkers.familyDefault.contentModelEndSampling, "[content_model_end_sampling]"),
         (Inkling2PromptMarkers.familyDefault.endMessage, "[end_message]"),
         (Inkling2PromptMarkers.familyDefault.imagePlaceholder, "[image_placeholder]"),
+        // DeepSeek V4.1's image placeholder is an added token the engine EXPANDS
+        // into a span, exactly like Inkling's. A literal one inside a file the
+        // model reads would ask for a picture nobody attached and break the
+        // placeholder count both families refuse by name. Taken from the marker
+        // struct rather than retyped.
+        (DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder, "[image_placeholder]"),
         (Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON, "[content_invoke_tool_json]"),
         (Inkling2PromptMarkers.familyDefault.contentInvokeToolText, "[content_invoke_tool_text]"),
         (Inkling2PromptMarkers.familyDefault.contentXML, "[content_xml]"),
@@ -160,6 +166,14 @@ public nonisolated enum PromptMarkers {
         ("</tool_call>", "[/tool_call]"),
         ("<tool_response>", "[tool_response]"),
         ("</tool_response>", "[/tool_response]"),
+        // DeepSeek V4.1's image placeholder is an ADDED TOKEN the engine EXPANDS
+        // into a span, so a literal one inside a file the model reads would ask
+        // for a picture nobody attached — and break the placeholder count both
+        // families refuse by name. It is safe in this narrow pass: the literal
+        // appears in no tracked file in this repository, so neutralizing it
+        // cannot break a `file_edit` anchor the way a family's role markers
+        // would. Inkling's is already in the broad table for the same reason.
+        (DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder, "[image_placeholder]"),
     ]
 
     /// Replaces any chat-template control marker so interpolated text cannot

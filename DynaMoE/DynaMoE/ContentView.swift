@@ -1065,6 +1065,82 @@ struct ContentView: View {
         return payload
     }
 
+    /// Source digests of the pictures `view_image` already placed in this
+    /// conversation. Seeded into a fresh turn's guard state so a later turn
+    /// that views the same file answers "already visible" instead of writing a
+    /// second asset and a second image span.
+    nonisolated static func previouslyViewedImageDigests(in messages: [ChatMessage]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for message in messages {
+            for call in message.toolCalls ?? [] {
+                for ref in call.attachments ?? [] {
+                    guard let digest = ref.sourceDigest, !digest.isEmpty else { continue }
+                    if seen.insert(digest).inserted { out.append(digest) }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Reads each TOOL RESULT's pictures once and encodes them as `image_url`
+    /// data URLs, keyed by the `ToolCallRecord.id` that produced them.
+    ///
+    /// The same encoder and the same cost bound as `buildImageDataURLs`, and
+    /// off the main actor for the same reason: a 4 MB PNG becomes ~5.3 MB of
+    /// base64 and the cloud loop re-assembles its history on every step.
+    private nonisolated static func buildToolImageDataURLs(for messages: [ChatMessage]) -> [UUID: [String]] {
+        buildToolImageDataURLs(for: messages.flatMap { $0.toolCalls ?? [] })
+    }
+
+    /// The same encoder over a bare record list, so the cloud loop can encode
+    /// the records a step just produced without re-walking the whole history.
+    private nonisolated static func buildToolImageDataURLs(for records: [ToolCallRecord]) -> [UUID: [String]] {
+        var payload: [UUID: [String]] = [:]
+        let store = ImageAttachmentStore.shared
+        for call in records {
+            guard let refs = call.attachments, !refs.isEmpty else { continue }
+            let urls = refs.compactMap { ref -> String? in
+                guard let data = store.data(for: ref) else { return nil }
+                return PreparedImage.dataURL(mimeType: ref.mimeType, data: data)
+            }
+            if !urls.isEmpty {
+                payload[call.id] = urls
+            }
+        }
+        return payload
+    }
+
+    /// The records a step produced whose pictures are not yet encoded into the
+    /// turn's `toolImageDataURLs` map. The map is seeded from the pre-turn
+    /// history, so a `view_image` executed mid-turn is exactly a record with
+    /// attachments and no entry — the cloud loop encodes these and merges.
+    nonisolated static func toolRecordsNeedingImageEncoding(
+        _ records: [ToolCallRecord],
+        encoded: [UUID: [String]]
+    ) -> [ToolCallRecord] {
+        records.filter { $0.attachments?.isEmpty == false && encoded[$0.id] == nil }
+    }
+
+    /// Copies a finished call's outcome onto the record the transcript persists.
+    ///
+    /// ONE owner for this copy, because the two turn loops had drifted: the
+    /// cloud loop copied `attachments` and the local loop did not, so a local
+    /// `view_image` worked for the live continuation (which reads the result
+    /// directly) and then vanished from the persisted record — the history
+    /// rebuild emitted no placeholder, and the asset store's orphan pass
+    /// deleted the file.
+    nonisolated static func applyExecutionOutcome(
+        _ record: inout ToolCallRecord,
+        from result: ToolCallRecord
+    ) {
+        record.status = result.status
+        record.output = result.output
+        record.error = result.error
+        record.executionDurationSeconds = result.executionDurationSeconds
+        record.attachments = result.attachments
+    }
+
     /// Graded thinking level shown selected in the chat menu: the conversation's
     /// choice or the clamped app default. Only meaningful for level-capable models.
     var thinkingEffortForActiveSession: ThinkingEffort {
@@ -1689,6 +1765,7 @@ struct ContentView: View {
         ExpertIOThreadPool.shared.closeAllLayerFDs()
         WorkingSetManager.shared.releaseShardMappings()
         CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
+        AgentHarness.shared.syncViewImageAvailability()
         BackbonePinPool.shared.release()
         engine = nil
         tokenizer = nil
@@ -1879,6 +1956,7 @@ struct ContentView: View {
             ExpertIOThreadPool.shared.closeAllLayerFDs()
             WorkingSetManager.shared.releaseShardMappings()
             CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
+            AgentHarness.shared.syncViewImageAvailability()
             BackbonePinPool.shared.release()
             engine = nil
             tokenizer = nil
@@ -2258,12 +2336,22 @@ struct ContentView: View {
     /// Every asset path a live conversation still references, for the attachment
     /// store's orphan pass. Queued prompts count: their images are already on
     /// disk waiting for the turn that will send them.
-    private static func attachmentRelativePaths(in sessions: [ChatSession]) -> Set<String> {
+    static func attachmentRelativePaths(in sessions: [ChatSession]) -> Set<String> {
         var paths: Set<String> = []
         for session in sessions {
             for message in session.messages {
                 for ref in message.attachments ?? [] {
                     paths.insert(ref.relativePath)
+                }
+                // A picture a `view_image` call produced lives in the asset store
+                // too, referenced from the tool record rather than the message.
+                // Leaving it out of the live set made the orphan pass delete it,
+                // and the next history rebuild then had a placeholder with no
+                // image behind it.
+                for call in message.toolCalls ?? [] {
+                    for ref in call.attachments ?? [] {
+                        paths.insert(ref.relativePath)
+                    }
                 }
             }
             for prompt in session.queuedPrompts {
@@ -5520,14 +5608,26 @@ struct ContentView: View {
                 // this point, before the record existed, so the store refused it
                 // and the line read as load-bearing while doing nothing.
                 AgentHarness.shared.reloadWebSearchIfNeeded()
-                cloudSystemPrompt += "\n\n" + AgentHarness.shared.buildCloudToolGuidance(
-                    mode: sessionMode,
-                    // THIS conversation's directory, the same one
-                    // `executeCloudToolCalls` hands the tools: the cloud
-                    // prompt names it so a relative path cannot resolve
-                    // against a directory the model cannot see.
-                    workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
+                // The guidance counts installed-but-unloaded tools through the
+                // same gate the `tools` array reads, so it is bound to THIS
+                // cloud turn: without it a text-only cloud model was told
+                // `view_image` was installed and loadable whenever a local
+                // vision tower happened to be loaded.
+                let cloudVisionCapable = visionSupport(
+                    forProvider: cloud.provider, providerModelId: cloud.providerModelId
                 )
+                cloudSystemPrompt += "\n\n" + AgentHarness.$executingCloudTurn.withValue(true) {
+                    AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
+                        AgentHarness.shared.buildCloudToolGuidance(
+                            mode: sessionMode,
+                            // THIS conversation's directory, the same one
+                            // `executeCloudToolCalls` hands the tools: the cloud
+                            // prompt names it so a relative path cannot resolve
+                            // against a directory the model cannot see.
+                            workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
+                        )
+                    }
+                }
             }
             return unwindRelayIfRefused(startCloudGeneration(
                 sessionId: currentSessionId,
@@ -5764,10 +5864,27 @@ struct ContentView: View {
                     // as-is; the live loop applies the same rendering once.
                     for call in msg.toolCalls ?? [] {
                         guard let output = call.output ?? call.error, !output.isEmpty else { continue }
+                        // A tool result that carries pictures (`view_image`) puts
+                        // them back in the prompt exactly where the live
+                        // continuation put them: one placeholder per image, before
+                        // the payload, and the RGB buffers in the same order. A
+                        // rebuild that dropped them would lose the prefix AND
+                        // leave the model a result it cannot see.
+                        let refs = call.attachments ?? []
+                        let decoded = ToolResultImages.turnImages(
+                            for: refs,
+                            family: ToolResultImageFamily.resolve(
+                                isDeepSeekV41: true,
+                                isInkling2: false,
+                                supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
+                            )
+                        )
+                        turnImages.append(contentsOf: decoded)
                         turns.append(.init(
                             role: .user,
                             text: output,
-                            kind: .toolResult(name: call.name)
+                            kind: .toolResult(name: call.name),
+                            imageCount: decoded.count
                         ))
                     }
                 }
@@ -6023,8 +6140,25 @@ struct ContentView: View {
                     }
                     for call in msg.toolCalls ?? [] {
                         guard let output = call.output ?? call.error, !output.isEmpty else { continue }
+                        // A tool result that carries pictures (`view_image`): the
+                        // template gives a picture its own typed content block, so
+                        // the grid is a PART of the turn. The RGB buffers go into
+                        // `turnImages` in the same order the grids are rendered.
+                        let refs = call.attachments ?? []
+                        let decoded = ToolResultImages.turnImages(
+                            for: refs,
+                            family: ToolResultImageFamily.resolve(
+                                isDeepSeekV41: false,
+                                isInkling2: true,
+                                supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
+                            )
+                        )
+                        turnImages.append(contentsOf: decoded)
                         turns.append(.init(
-                            role: .user, text: output, kind: .toolResult(name: call.name)
+                            role: .user,
+                            text: output,
+                            kind: .toolResult(name: call.name),
+                            imageGrids: decoded.map { ToolResultImages.inklingGrid(for: $0) }
                         ))
                     }
                 }
@@ -7217,6 +7351,16 @@ struct ContentView: View {
         // whatever the conversation's stored fields say, and the row must name
         // the backend that is actually answering.
         publishSessionActivity(.preparing, sessionId: sessionId, provider: provider)
+        // Pictures earlier turns viewed are already in the history, so this
+        // turn's `view_image` dedupe starts knowing them: re-viewing the same
+        // file answers "already visible" rather than duplicating its asset and
+        // span.
+        if let sIdx = sessions.firstIndex(where: { $0.id == sessionId }) {
+            let prior = Self.previouslyViewedImageDigests(in: sessions[sIdx].messages)
+            if !prior.isEmpty {
+                turns.seedViewedImageDigests(prior, for: sessionId, generationId: myGenerationId)
+            }
+        }
         // A cloud turn mints the same turn identity a local send does: Stop
         // scopes delegated work by it, and the identity outlives the record.
         let cloudTurnId = UUID()
@@ -7270,6 +7414,16 @@ struct ContentView: View {
 
         let sessionMessagesForImages = sessions.first(where: { $0.id == sessionId })?.messages ?? []
         let visionCapable = visionSupport(forProvider: provider, providerModelId: providerModelId)
+        // A cloud model marked vision-capable can take a picture from a tool
+        // result, so `view_image` is armed into THIS turn's set. The process
+        // default only carries it while a LOCAL vision tower is loaded, which a
+        // cloud-only user never has — and the set is seeded from that default
+        // at `turns.begin`, before this answer exists.
+        if visionCapable, let tool = AgentHarness.shared.tools["view_image"] {
+            turns.toolSet(for: sessionId)?.mutate { set in
+                if set["view_image"] == nil { set["view_image"] = tool }
+            }
+        }
         // Resolved on the main actor before the task: an AppStorage read from
         // inside the loop would be a main-actor hop per step.
         let imageDeliveryPolicy: CloudImageDelivery = cloudResendImages ? .all : .newestUserTurnOnly
@@ -7299,7 +7453,11 @@ struct ContentView: View {
         // own earlier step loaded rather than the process default.
         let openingTools = toolsEnabled
             ? AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
-                AgentHarness.shared.availableToolDefinitions(mode: mode)
+                AgentHarness.$executingCloudTurn.withValue(true) {
+                    AgentHarness.$executingCloudVisionCapable.withValue(visionCapable) {
+                        AgentHarness.shared.availableToolDefinitions(mode: mode)
+                    }
+                }
             }
             : []
         let turnInputTokens = CloudMessageAssembler.approximatePromptTokens(
@@ -7431,17 +7589,45 @@ struct ContentView: View {
             // Skipped entirely for a text-only model: encoding megabytes of base64
             // only for the assembler to replace it with a notice is pure waste.
             let imageDataURLs: [UUID: [String]]
+            // The same for a tool result's pictures (`view_image`), keyed by the
+            // `ToolCallRecord.id` that produced them. Seeded from the pre-turn
+            // history and APPENDED after each step: a `view_image` executed
+            // mid-turn writes a record with a fresh id, and a dictionary frozen
+            // at send time would answer nil for it on the very next step.
+            var toolImageDataURLs: [UUID: [String]]
+            // Which shape this model's tool pictures ride: the parts array on
+            // the tool message (the default), or a trailing user message for a
+            // model registered as refusing the former.
+            var toolImageDelivery = CloudModelRegistry.toolImageDelivery(
+                forModel: providerModelId, provider: provider
+            )
             if visionCapable {
-                imageDataURLs = await Task.detached(priority: .userInitiated) {
-                    Self.buildImageDataURLs(for: sessionMessagesForImages)
+                let built = await Task.detached(priority: .userInitiated) {
+                    (
+                        Self.buildImageDataURLs(for: sessionMessagesForImages),
+                        Self.buildToolImageDataURLs(for: sessionMessagesForImages)
+                    )
                 }.value
+                imageDataURLs = built.0
+                toolImageDataURLs = built.1
             } else {
                 imageDataURLs = [:]
+                toolImageDataURLs = [:]
             }
             // Cleared for the rest of the run if the provider rejects an image:
             // every later step then carries the metadata-only notice instead.
             var imagesAllowed = visionCapable
             var didRetryWithoutImages = false
+            // Set once the provider has refused a tool-message parts array and
+            // the step has been retried with the follow-up shape. One retry per
+            // run: a second refusal means this model cannot take tool pictures
+            // at all, and the `imagesAllowed` path below handles that.
+            var didRetryToolImageShape = false
+            // Set when the follow-up retry is ISSUED, and persisted to the
+            // registry only once a step actually SUCCEEDS with that shape. A
+            // single 400 whose summary happened to match `indicatesImageRejection`
+            // would otherwise mis-register the model forever.
+            var pendingToolImageFollowUpRegistration = false
             // The reply budget the request carries can move DURING the run. A
             // provider may refuse a number derived from the model's window
             // without publishing its own output cap; the retry below lowers it
@@ -7464,7 +7650,26 @@ struct ContentView: View {
                 // The same per-step read the request itself makes, so the
                 // estimate describes the surface the step will send.
                 return AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
-                    AgentHarness.shared.availableToolDefinitions(mode: mode)
+                    // The gate `availableToolDefinitions` consults is a static
+                    // function with no conversation context, so the cloud
+                    // answer is bound here too: without it `view_image` is
+                    // filtered out of the `tools` array on a cloud turn even
+                    // though the set carries it. `executingCloudTurn` is bound
+                    // as well, so the LOCAL tower's capability cannot open the
+                    // gate for a text-only cloud model.
+                    //
+                    // `imagesAllowed`, not `visionCapable`: a mid-run image
+                    // rejection clears it, and the `tools` array must then stop
+                    // advertising a tool `executeTool` refuses. The array is
+                    // already rebuilt per step from the turn's set (a
+                    // `tools_load` changes it mid-run), so keeping `view_image`
+                    // in it for prefix stability would only make the offered
+                    // surface disagree with the accepted one.
+                    AgentHarness.$executingCloudTurn.withValue(true) {
+                        AgentHarness.$executingCloudVisionCapable.withValue(imagesAllowed) {
+                            AgentHarness.shared.availableToolDefinitions(mode: mode)
+                        }
+                    }
                 }
             }
             // What the rewritten history costs as a prompt. Used only right
@@ -7484,7 +7689,9 @@ struct ContentView: View {
                         excludingMessageIds: [currentMessageId],
                         imageDataURLs: imagesAllowed ? imageDataURLs : [:],
                         imagesSupported: imagesAllowed,
-                        imageDelivery: imageDeliveryPolicy
+                        imageDelivery: imageDeliveryPolicy,
+                        toolImageDataURLs: imagesAllowed ? toolImageDataURLs : [:],
+                        toolImageDelivery: toolImageDelivery
                     ),
                     tools: offeredToolDefinitions(isSynthesisTurn: isSynthesisTurn)
                 )
@@ -7580,7 +7787,9 @@ struct ContentView: View {
                             excludingMessageIds: [currentMessageId],
                             imageDataURLs: imagesAllowed ? imageDataURLs : [:],
                             imagesSupported: imagesAllowed,
-                            imageDelivery: imageDeliveryPolicy
+                            imageDelivery: imageDeliveryPolicy,
+                            toolImageDataURLs: imagesAllowed ? toolImageDataURLs : [:],
+                            toolImageDelivery: toolImageDelivery
                         ),
                         tools: stepTools
                     )
@@ -7695,7 +7904,9 @@ struct ContentView: View {
                         excludingMessageIds: [currentMessageId],
                         imageDataURLs: imagesAllowed ? imageDataURLs : [:],
                         imagesSupported: imagesAllowed,
-                        imageDelivery: imageDeliveryPolicy
+                        imageDelivery: imageDeliveryPolicy,
+                        toolImageDataURLs: imagesAllowed ? toolImageDataURLs : [:],
+                        toolImageDelivery: toolImageDelivery
                     ),
                     directive: stepDirective
                 )
@@ -7971,6 +8182,43 @@ struct ContentView: View {
                     return
                 }
 
+                // A provider can refuse an image part on a `role: "tool"`
+                // message while still accepting one on a user turn — several
+                // accept a parts array on `user` messages only. That is a
+                // SHAPE problem, not a vision problem: retry the same step with
+                // the follow-up shape and record it for this model, so a later
+                // turn does not fail the same way. Deliberately before the
+                // `imagesAllowed` block below, which would un-mark the model
+                // vision-capable for a refusal that says nothing about vision.
+                if imagesAllowed,
+                   toolImageDelivery == .toolMessageParts,
+                   !didRetryToolImageShape,
+                   CloudMessageAssembler.carriesToolImages(outbound),
+                   let failure = serviceFailure,
+                   case .httpStatus(let code, let summary) = failure,
+                   code == 400 || code == 422,
+                   CloudTurnFailure.indicatesImageRejection(summary) {
+                    didRetryToolImageShape = true
+                    toolImageDelivery = .followUpUserMessage
+                    // Persisted only after the retry SUCCEEDS (see the success
+                    // path below): one 400 with a matching summary is evidence
+                    // the shape was refused, not proof the follow-up shape works.
+                    pendingToolImageFollowUpRegistration = true
+                    self.showStatus("⚠️ \(provider.displayName) refused an image on a tool result — retrying with it as a follow-up message.")
+                    turnLog.recordChatTurn(
+                        status: 400,
+                        errorMessage: "Tool-result image part rejected by the provider; retrying with the follow-up shape.",
+                        outputTokens: 0,
+                        finishReason: nil,
+                        thinking: latestThinking,
+                        response: latestText,
+                        toolCalls: []
+                    )
+                    carriedStepDirective = stepDirective
+                    carriedStepReports = stepRelayReports
+                    continue
+                }
+
                 // A model registered as vision-capable can still refuse an image
                 // part: no provider catalog publishes modalities, so that
                 // registration is an editorial guess. Un-mark it, say so once, and
@@ -7985,6 +8233,10 @@ struct ContentView: View {
                    CloudTurnFailure.indicatesImageRejection(summary) {
                     didRetryWithoutImages = true
                     imagesAllowed = false
+                    // The follow-up shape is no longer being tested: this retry
+                    // drops images entirely, so a success here must not record a
+                    // shape that was never proven.
+                    pendingToolImageFollowUpRegistration = false
                     CloudModelRegistry.setVisionSupport(false, forModel: providerModelId, provider: provider)
                     self.applyVisionCapabilityChange(
                         provider: provider,
@@ -8200,6 +8452,16 @@ struct ContentView: View {
                     return
                 }
 
+                // The step came back without a failure: if it was the follow-up
+                // retry, the shape is now PROVEN for this model, so record it
+                // for later turns. A retry that failed again never reaches here.
+                if pendingToolImageFollowUpRegistration {
+                    pendingToolImageFollowUpRegistration = false
+                    CloudModelRegistry.setToolImageFollowUp(
+                        true, forModel: providerModelId, provider: provider
+                    )
+                }
+
                 let finalElapsed = max(CFAbsoluteTimeGetCurrent() - generationStartTime, 0.001)
                 let generatedTokens = generatedTokenCount()
                 // A stream cut mid-reply after sending chunks was still
@@ -8311,7 +8573,8 @@ struct ContentView: View {
                         messageId: stepMessageId,
                         myGenerationId: myGenerationId,
                         turnId: cloudTurnId,
-                        guardState: self.turns.guardState(for: sessionId, generationId: myGenerationId)
+                        guardState: self.turns.guardState(for: sessionId, generationId: myGenerationId),
+                        cloudVisionCapable: imagesAllowed
                     )
                     // The step's counters go straight back to the record, so the
                     // next step starts where this one stopped instead of from
@@ -8339,6 +8602,30 @@ struct ContentView: View {
                     }
                     ranComplete = outcome.ranComplete
                     failureLoop = outcome.failureLoop
+
+                    // A `view_image` executed in THIS step wrote a fresh record
+                    // with a fresh id into the live session. The dictionary was
+                    // built from the pre-turn snapshot, so the next step's
+                    // `assemble` would look up `toolImageDataURLs[record.id]`,
+                    // find nil, and send a text-only tool message — telling the
+                    // model the image is attached while never sending it, which
+                    // also made `carriesToolImages(outbound)` false and left the
+                    // two-stage refusal path dead for same-turn images. Encode
+                    // the step's new records now, off the main actor, and merge.
+                    if imagesAllowed,
+                       let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
+                       let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == stepMessageId }),
+                       let stepRecords = self.sessions[sIdx].messages[mIdx].toolCalls {
+                        let missing = Self.toolRecordsNeedingImageEncoding(
+                            stepRecords, encoded: toolImageDataURLs
+                        )
+                        if !missing.isEmpty {
+                            let encoded = await Task.detached(priority: .userInitiated) {
+                                Self.buildToolImageDataURLs(for: missing)
+                            }.value
+                            toolImageDataURLs.merge(encoded) { _, new in new }
+                        }
+                    }
 
                     if CloudAgentLoopPolicy.shouldContinue(
                         stepCallCount: stepToolCalls.count,
@@ -8554,7 +8841,12 @@ struct ContentView: View {
         messageId: UUID,
         myGenerationId: UInt64,
         turnId: UUID,
-        guardState: AgentRunGuardState
+        guardState: AgentRunGuardState,
+        // Whether THIS conversation's cloud model is marked vision-capable.
+        // `view_image` is available on a cloud turn only when it is, and the
+        // gate is a static function with no conversation context, so the answer
+        // travels in and is bound as a task-local around the call.
+        cloudVisionCapable: Bool
     ) async -> (cancelled: Bool, ranComplete: Bool, failureLoop: Bool, guardState: AgentRunGuardState) {
         let agent = AgentHarness.shared
         // This turn's OWN counters, carried by value for the whole step. Every
@@ -8663,7 +8955,17 @@ struct ContentView: View {
             // background subagents) is refused by `executeTool` without running,
             // so it must not raise a card for an action that cannot happen —
             // nor pay for the apply destination read below.
-            let isUnavailable = AgentHarness.toolUnavailableReason(call.name) != nil
+            // Bound to THIS cloud turn: the gate is a static function with no
+            // conversation context, and a cloud turn has no local ground. Read
+            // unbound, a cloud vision model with no local tower answered
+            // "unavailable" here while `executeTool` (bound below) allowed the
+            // call — harmless today because `view_image` is not approval-gated,
+            // but a card would be silently skipped if it ever became one.
+            let isUnavailable = AgentHarness.$executingCloudTurn.withValue(true) {
+                AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
+                    AgentHarness.toolUnavailableReason(call.name) != nil
+                }
+            }
             let applyDestination = call.name == "apply_subagent_changes" && !isUnavailable
                 ? await ApplySubagentChangesTool.approvalExpectation(arguments: parsedCall.arguments)
                 : nil
@@ -8742,26 +9044,30 @@ struct ContentView: View {
 
             let execResult = await self.withTurnGrammarGuard(sessionId: sessionId) {
                 await self.withToolActivity(sessionId: sessionId) {
-                    await agent.executeTool(
-                        call: parsedCall,
-                        workingDirectory: baseWorkingDirectory,
-                        maxOutputLength: maxToolOutputLength,
-                        mode: mode,
-                        turnId: turnId,
-                        sessionId: sessionId,
-                        approvedSubQEndpoint: subQEndpoint,
-                        approvedApplyDestination: applyDestination,
-                        // A bypassed card is not a reviewed command: this call's
-                        // children get the allowlist, not the operator's credentials.
-                        unreviewed: turboBypasses,
-                        // The turn's counters go in and come back: the tool itself
-                        // moves them for a repeated search or a failed fetch.
-                        guardState: guardState,
-                        // The TURN's own surface: a `tools_load` here must not
-                        // move a neighbour's advertised tools, and the search
-                        // guard's unload must remove it for this turn only.
-                        toolSet: turns.toolSet(for: sessionId)
-                    )
+                    await AgentHarness.$executingCloudTurn.withValue(true) {
+                        await AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
+                            await agent.executeTool(
+                                call: parsedCall,
+                                workingDirectory: baseWorkingDirectory,
+                                maxOutputLength: maxToolOutputLength,
+                                mode: mode,
+                                turnId: turnId,
+                                sessionId: sessionId,
+                                approvedSubQEndpoint: subQEndpoint,
+                                approvedApplyDestination: applyDestination,
+                                // A bypassed card is not a reviewed command: this call's
+                                // children get the allowlist, not the operator's credentials.
+                                unreviewed: turboBypasses,
+                                // The turn's counters go in and come back: the tool itself
+                                // moves them for a repeated search or a failed fetch.
+                                guardState: guardState,
+                                // The TURN's own surface: a `tools_load` here must not
+                                // move a neighbour's advertised tools, and the search
+                                // guard's unload must remove it for this turn only.
+                                toolSet: turns.toolSet(for: sessionId)
+                            )
+                        }
+                    }
                 }
             }
             guardState = execResult.guardState
@@ -8792,10 +9098,7 @@ struct ContentView: View {
             }
 
             updateRecord(record.id) { rec in
-                rec.status = execResult.record.status
-                rec.output = execResult.record.output
-                rec.error = execResult.record.error
-                rec.executionDurationSeconds = execResult.record.executionDurationSeconds
+                Self.applyExecutionOutcome(&rec, from: execResult.record)
             }
         }
 
@@ -9732,6 +10035,12 @@ struct ContentView: View {
             sampling: turnSampling
         )
         turns.setEngineTurnId(launch.handle.generationId, for: turnSessionId)
+        if !isContinuation, let sIdx = sessions.firstIndex(where: { $0.id == turnSessionId }) {
+            let prior = Self.previouslyViewedImageDigests(in: sessions[sIdx].messages)
+            if !prior.isEmpty {
+                turns.seedViewedImageDigests(prior, for: turnSessionId, generationId: myGenerationId)
+            }
+        }
         // The row goes live here, not at the first token: rendering and
         // tokenizing a long history is seconds a user waits through, and a
         // pane that stayed dark for it would read as a send that did not
@@ -10031,6 +10340,11 @@ struct ContentView: View {
             let actionableCallIndices = gestureSplit.actionableIndices
             let actionableCalls = actionableCallIndices.map { parsedResult.calls[$0] }
             var responseSlots = [String?](repeating: nil, count: parsedResult.calls.count)
+            // Pictures a call produced (`view_image`), keyed by the call's index
+            // in `parsedResult.calls`. A parallel map rather than a richer slot
+            // type because every other writer of `responseSlots` writes a plain
+            // string and has no images to give.
+            var responseImages: [Int: [ImageAttachmentRef]] = [:]
             for (idx, notice) in gestureSplit.skipNotices { responseSlots[idx] = notice }
             if !gestureSplit.skipNotices.isEmpty {
                 print("🧹 [AGENT] dropped \(gestureSplit.skipNotices.count) no-op gesture call(s) — treating turn as finished")
@@ -10541,6 +10855,9 @@ struct ContentView: View {
                         }
                         guardState = execResult.guardState
                         responseSlots[actionableCallIndices[idx]] = execResult.resultJSON
+                        if let refs = execResult.record.attachments, !refs.isEmpty {
+                            responseImages[actionableCallIndices[idx]] = refs
+                        }
                         guardState.recordToolCallOutcome(
                             toolName: call.name,
                             outcome: execResult.record.status.toolCallOutcome
@@ -10580,10 +10897,7 @@ struct ContentView: View {
                                let mIdx = self.sessions[sIdx].messages.firstIndex(where: { $0.id == mId }),
                                var currentCalls = self.sessions[sIdx].messages[mIdx].toolCalls,
                                let callIdx = currentCalls.firstIndex(where: { $0.id == recordId }) {
-                                currentCalls[callIdx].status = execResult.record.status
-                                currentCalls[callIdx].output = execResult.record.output
-                                currentCalls[callIdx].error = execResult.record.error
-                                currentCalls[callIdx].executionDurationSeconds = execResult.record.executionDurationSeconds
+                                Self.applyExecutionOutcome(&currentCalls[callIdx], from: execResult.record)
                                 self.sessions[sIdx].messages[mIdx].toolCalls = currentCalls
                             }
                         }
@@ -10601,6 +10915,14 @@ struct ContentView: View {
                     // Transcript order: one result per call the assistant emitted,
                     // gestures included.
                     let toolResponses = responseSlots.compactMap { $0 }
+                    // The pictures those results carry, in the SAME transcript
+                    // order: one entry per response, empty for a text-only one.
+                    // Derived from the same `responseSlots` walk so the two lists
+                    // cannot disagree about which result an image belongs to.
+                    let toolResponseImages: [[ImageAttachmentRef]] = responseSlots.enumerated().compactMap { index, slot in
+                        guard slot != nil else { return nil }
+                        return responseImages[index] ?? []
+                    }
 
                     // A same-tool failure streak, too many failed calls overall, or one
                     // identical call re-issued past its limit means the model is stuck;
@@ -10647,9 +10969,33 @@ struct ContentView: View {
                     // any message block on Inkling 2 and outside the `tool▁output`
                     // pair on DeepSeek V4.1 -- because it had its own (absent) copy
                     // of this decision.
+                    // Which family's image channel a tool result can use, resolved
+                    // from the same two facts the composer's attachment path uses.
+                    let toolImageFamily = ToolResultImageFamily.resolve(
+                        isDeepSeekV41: modelConfig?.isDeepSeekV41Model == true,
+                        isInkling2: modelConfig?.isInkling2Model == true,
+                        supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
+                    )
+                    // The RGB buffers for the images a step's results carry, in
+                    // transcript order. A ref that cannot be decoded is dropped,
+                    // and the placeholder count is taken from what came back — a
+                    // placeholder with no image behind it is the one mismatch both
+                    // families refuse by name.
+                    func decodedToolImages(
+                        _ images: [[ImageAttachmentRef]]
+                    ) -> [[TurnImage]] {
+                        images.map { ToolResultImages.turnImages(for: $0, family: toolImageFamily) }
+                    }
+                    // Takes the ALREADY-DECODED pictures: the same buffers the
+                    // continuation appends to `turnImages`, so a step decodes
+                    // each picture once and the placeholder count is the length
+                    // of the array the engine will bind.
                     func framedToolResponses(
-                        _ responses: [String]
-                    ) -> (turn: String, separator: String) {
+                        _ responses: [String],
+                        decodedImages: [[TurnImage]] = []
+                    ) throws -> (turn: String, separator: String) {
+                        let decoded = decodedImages
+                        let counts = decoded.map(\.count)
                         if modelConfig?.isGemma4Model == true {
                             return (AgentHarness.shared.formatGemmaToolResponseTurn(
                                 responses: responses, thinkingEnabled: thinkingEnabled
@@ -10673,6 +11019,7 @@ struct ContentView: View {
                             // downstream would add that marker.
                             return (AgentHarness.shared.formatDeepSeekV41ToolResponseTurn(
                                 responses: responses,
+                                imageCounts: counts,
                                 thinkingEnabled: thinkingEnabled,
                                 promptDialect: CompletionEngine.shared.promptDialect
                             ), "")
@@ -10682,7 +11029,7 @@ struct ContentView: View {
                             // block. No assistant prefix -- the template ends a
                             // prompt after the last message, so generation begins
                             // right after the result's end marker.
-                            let turn = responses.map { response in
+                            let turn = try responses.enumerated().map { index, response in
                                 // The result JSON names its tool; the name is also
                                 // what the model saw in the call block, so a
                                 // result that lost it is named "tool" rather
@@ -10690,9 +11037,22 @@ struct ContentView: View {
                                 let name = (try? JSONSerialization.jsonObject(
                                     with: Data(response.utf8)
                                 ) as? [String: Any])?["tool"] as? String ?? "tool"
-                                return Inkling2ToolDialect.resultTurn(
+                                // A result that carries pictures is built from
+                                // parts: the template gives a picture its own
+                                // typed content block, so the grid is a PART of
+                                // the turn rather than a marker spliced into the
+                                // text.
+                                let grids = (index < decoded.count ? decoded[index] : [])
+                                    .map { ToolResultImages.inklingGrid(for: $0) }
+                                // THROWS on a grid the renderer refuses: the
+                                // picture is in `decoded` and would stay in
+                                // `turnImages`, so a silent text-only fallback
+                                // would fail later as a placeholder-count
+                                // mismatch that names nothing about the cause.
+                                return try Inkling2ToolDialect.resultTurn(
                                     name: name,
-                                    payload: AgentHarness.renderToolResultForModel(response)
+                                    payload: AgentHarness.renderToolResultForModel(response),
+                                    grids: grids
                                 )
                             }.joined()
                             return (turn, "")
@@ -10716,8 +11076,42 @@ struct ContentView: View {
                         let allResponses = toolResponses + relayResponses
 
                         let isGemma4Continuation = (modelConfig?.isGemma4Model == true)
-                        let (toolResponseTurn, continuationSeparator) =
-                            framedToolResponses(allResponses)
+                        // The relay responses are text-only, so the image list is
+                        // padded to match: one entry per response, in the same
+                        // order `framedToolResponses` walks them.
+                        let allResponseImages = toolResponseImages
+                            + Array(repeating: [ImageAttachmentRef](), count: relayResponses.count)
+                        // Decoded ONCE: the same buffers feed the placeholder
+                        // count and the engine's image list.
+                        let allDecodedImages = decodedToolImages(allResponseImages)
+                        let framed: (turn: String, separator: String)
+                        do {
+                            framed = try framedToolResponses(
+                                allResponses, decodedImages: allDecodedImages
+                            )
+                        } catch {
+                            // A tool result the family's renderer refused (an
+                            // invalid image grid). The picture is already in
+                            // `allDecodedImages`, so continuing would hand the
+                            // engine a prompt whose placeholder count disagrees
+                            // with its image list — fail closed here and name
+                            // the real cause.
+                            await MainActor.run {
+                                guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                                self.endTurn(turnSessionId)
+                                self.showStatus(
+                                    "⚠️ Could not build the tool result turn: \(error)",
+                                    sessionId: turnSessionId
+                                )
+                            }
+                            return
+                        }
+                        let (toolResponseTurn, continuationSeparator) = framed
+                        // The pictures this step's results carry, in prompt order,
+                        // appended AFTER the images the prompt already had. The
+                        // engine expands the placeholders they left in the suffix
+                        // and binds their rows there.
+                        let nextTurnImages = images + allDecodedImages.flatMap { $0 }
                         let endTag = ChatPromptFormatter.assistantTurnSeal(forRawDecodedTurn: finalDecoded, modelConfig: modelConfig, promptDialect: CompletionEngine.shared.promptDialect)
                         // Gemma keeps the tool call and its response in one model turn (no
                         // <turn|> between them), so the assistant text is not closed here and
@@ -10765,7 +11159,7 @@ struct ContentView: View {
                             self.startAutoregressiveGeneration(
                                 customPrompt: nextPrompt,
                                 promptTokens: toolsSectionChanged ? nil : splicedTokens,
-                                images: images,
+                                images: nextTurnImages,
                                 carriedImageSpans: promptImageSpans,
                                 sessionId: turnSessionId,
                                 messageId: nextAssistantMsgId,
@@ -10807,11 +11201,32 @@ struct ContentView: View {
                             // that follows would then be read as part of the tool's
                             // own payload rather than as a new message.
                             let synthesisToolSuffix: String
+                            // The pictures those results carry travel with them
+                            // here too: the suffix is appended to the SAME prompt
+                            // the continuation above would have extended, so a
+                            // placeholder count that disagreed with the image list
+                            // would refuse the synthesis turn.
+                            let synthesisDecodedImages = decodedToolImages(toolResponseImages)
+                            let synthesisImages = images + synthesisDecodedImages.flatMap { $0 }
                             if toolResponses.isEmpty {
                                 synthesisToolSuffix = "\n"
                             } else {
-                                let (toolTurn, toolSeparator) = framedToolResponses(toolResponses)
-                                synthesisToolSuffix = toolSeparator + toolTurn
+                                do {
+                                    let (toolTurn, toolSeparator) = try framedToolResponses(
+                                        toolResponses, decodedImages: synthesisDecodedImages
+                                    )
+                                    synthesisToolSuffix = toolSeparator + toolTurn
+                                } catch {
+                                    await MainActor.run {
+                                        guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                                        self.endTurn(turnSessionId)
+                                        self.showStatus(
+                                            "⚠️ Could not build the tool result turn: \(error)",
+                                            sessionId: turnSessionId
+                                        )
+                                    }
+                                    return
+                                }
                             }
                             let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
                                 """
@@ -10858,7 +11273,7 @@ struct ContentView: View {
                                 self.startAutoregressiveGeneration(
                                     customPrompt: synthesisPrompt,
                                     promptTokens: synthesisToolsChanged ? nil : splicedTokens,
-                                    images: images,
+                                    images: synthesisImages,
                                     carriedImageSpans: promptImageSpans,
                                     sessionId: turnSessionId,
                                     messageId: synthesisMsgId,
@@ -11563,6 +11978,10 @@ struct ContentView: View {
                     // Publish the installed model to the headless engine (chat UI
                     // and API server share this one runtime snapshot).
                     CompletionEngine.shared.configure(summary: loadedSummary, modelConfig: cfg, tokenizer: tok, shardBuffers: buffers, activeLoadedModelPath: filePath, shardFileOrigins: shardFileOrigins)
+                    // `view_image` is only meaningful while a vision-capable
+                    // checkpoint is loaded, and its schema is paid on every turn,
+                    // so the loaded set follows the model.
+                    AgentHarness.shared.syncViewImageAvailability()
                     // The engine is actually installed now; this is what
                     // `ensureModelLoaded` verifies before an async send.
                     self.installedModelPath = filePath
@@ -11599,6 +12018,7 @@ struct ContentView: View {
                     // retained multi-GB pin would be pure waste until the next load.
                     BackbonePinPool.shared.release()
                     CompletionEngine.shared.configure(summary: nil, modelConfig: nil, tokenizer: nil, shardBuffers: [:], activeLoadedModelPath: nil)
+                    AgentHarness.shared.syncViewImageAvailability()
                     // The installed model is being torn down, so drop its shard registry
                     // as well: the residency cadence would otherwise keep probing these
                     // addresses every 2 s after their mmaps are gone — and if the next

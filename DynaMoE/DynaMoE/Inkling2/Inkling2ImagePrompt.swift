@@ -224,6 +224,123 @@ nonisolated public enum Inkling2ImagePrompt {
         return Plan(tokenIds: tokenIds, rows: rows, spans: ranges)
     }
 
+    /// Places the spans a previous turn already expanded AND expands the
+    /// placeholders that follow them — the mixed sibling of `place` / `expand`,
+    /// for a continuation whose previous step called `view_image`.
+    ///
+    /// `spans` is the FULL list in prompt order: the first `ranges.count` are the
+    /// carried ones (their rows go back at `ranges`), the rest are new and each
+    /// consumes the next placeholder after the last carried range. A placeholder
+    /// before or inside a carried range is refused: its span would have to be
+    /// inserted in the middle of an existing one.
+    ///
+    /// Returns the ids with the new spans expanded, the rows for every image
+    /// position, and the full span list (carried + new).
+    ///
+    /// `ranges` must be non-empty: with none, `previousEnd` stays 0 and every
+    /// marker in the prompt becomes eligible, which is `expand` by another
+    /// name. The engine only calls this when `carriedImageSpans` is non-empty,
+    /// so the empty case is refused here rather than silently degenerating.
+    public static func placeAndExpand(
+        tokenIds: [UInt32],
+        spans: [ImageSpan],
+        at ranges: [Range<Int>],
+        imageTokenID: Int,
+        rowWidth: Int
+    ) throws -> Plan {
+        guard imageTokenID >= 0, imageTokenID <= Int(UInt32.max) else {
+            throw Inkling2ImagePromptError.invalidImageTokenID(imageTokenID)
+        }
+        guard !ranges.isEmpty else {
+            throw Inkling2ImagePromptError.spanCountMismatch(spans: spans.count, ranges: 0)
+        }
+        guard spans.count >= ranges.count else {
+            throw Inkling2ImagePromptError.spanCountMismatch(spans: spans.count, ranges: ranges.count)
+        }
+        try validate(spans, rowWidth: rowWidth)
+        let marker = UInt32(imageTokenID)
+        let carriedSpans = Array(spans[..<ranges.count])
+        let newSpans = Array(spans[ranges.count...])
+
+        // The carried half: every range in bounds, on the marker, in order, and
+        // the right length for its span.
+        var rows: [Int: [Float]] = [:]
+        var previousEnd = 0
+        for (index, range) in ranges.enumerated() {
+            guard range.lowerBound >= 0, range.lowerBound < range.upperBound,
+                  range.upperBound <= tokenIds.count else {
+                throw Inkling2ImagePromptError.spanRangeInvalid(
+                    image: index, range: range, promptTokens: tokenIds.count
+                )
+            }
+            guard range.lowerBound >= previousEnd else {
+                throw Inkling2ImagePromptError.spanRangeOutOfOrder(image: index)
+            }
+            let span = carriedSpans[index]
+            guard range.count == span.tokenCount else {
+                throw Inkling2ImagePromptError.spanLengthMismatch(
+                    image: index, expected: span.tokenCount, actual: range.count
+                )
+            }
+            for (offset, position) in range.enumerated() {
+                guard tokenIds[position] == marker else {
+                    throw Inkling2ImagePromptError.spanTokenMismatch(
+                        image: index, position: position, expected: imageTokenID,
+                        actual: tokenIds[position]
+                    )
+                }
+                rows[position] = span.rows[offset]
+            }
+            previousEnd = range.upperBound
+        }
+
+        // The new half: walk the prompt once, copy carried ranges verbatim and
+        // expand each placeholder after them with the next new span.
+        var output: [UInt32] = []
+        output.reserveCapacity(tokenIds.count + newSpans.reduce(0) { $0 + max(0, $1.tokenCount - 1) })
+        var outSpans: [Range<Int>] = ranges
+        var next = 0
+        var position = 0
+        var carriedIndex = 0
+        while position < tokenIds.count {
+            if carriedIndex < ranges.count, position == ranges[carriedIndex].lowerBound {
+                let range = ranges[carriedIndex]
+                output.append(contentsOf: tokenIds[range])
+                position = range.upperBound
+                carriedIndex += 1
+                continue
+            }
+            let id = tokenIds[position]
+            if id == marker, position >= previousEnd, next < newSpans.count {
+                let span = newSpans[next]
+                next += 1
+                let start = output.count
+                output.append(contentsOf: repeatElement(marker, count: span.tokenCount))
+                for (offset, row) in span.rows.enumerated() {
+                    rows[start + offset] = row
+                }
+                outSpans.append(start..<output.count)
+                position += 1
+                continue
+            }
+            output.append(id)
+            position += 1
+        }
+        guard next == newSpans.count else {
+            throw Inkling2ImagePromptError.spanCountMismatch(spans: newSpans.count, ranges: next)
+        }
+        // Every marker in the result must be covered by a span: a marker outside
+        // one would run as ordinary text instead of refusing.
+        let covered = outSpans.reduce(0) { $0 + $1.count }
+        let markersInPrompt = output.reduce(0) { $0 + ($1 == marker ? 1 : 0) }
+        guard markersInPrompt == covered else {
+            throw Inkling2ImagePromptError.imageMarkerOutsideSpans(
+                markers: markersInPrompt, covered: covered
+            )
+        }
+        return Plan(tokenIds: output, rows: rows, spans: outSpans)
+    }
+
     /// The span invariants both entry points share: a real grid, one row per
     /// cell and every row in the text hidden size's width.
     private static func validate(_ spans: [ImageSpan], rowWidth: Int) throws {

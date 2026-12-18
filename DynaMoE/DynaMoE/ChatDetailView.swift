@@ -6276,6 +6276,7 @@ struct ToolCallCardView: View {
         case "lint_diagnostics": return "stethoscope"
         case "skill_load": return "book.closed.fill"
         case "subq_decide": return "arrow.triangle.branch"
+        case "view_image": return "photo"
         case "complete": return "checkmark.seal.fill"
         default: return "wrench.and.screwdriver.fill"
         }
@@ -6285,7 +6286,7 @@ struct ToolCallCardView: View {
         switch call.name {
         case "shell_run":
             return call.arguments["command"] ?? call.rawArguments
-        case "file_read", "file_write", "file_edit", "lint_diagnostics":
+        case "file_read", "file_write", "file_edit", "lint_diagnostics", "view_image":
             if let path = call.arguments["path"] {
                 return (path as NSString).lastPathComponent
             }
@@ -6456,6 +6457,13 @@ struct ToolCallCardView: View {
                 )
             }
             .buttonStyle(.plain)
+
+            // The operator sees what the model saw: a tool that carries a
+            // picture (view_image) shows its thumbnails in the transcript,
+            // clickable to open the asset, rather than only the file name.
+            if let attachments = call.attachments, !attachments.isEmpty {
+                TranscriptAttachmentStrip(attachments: attachments)
+            }
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 6) {

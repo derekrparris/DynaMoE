@@ -1513,6 +1513,24 @@ public nonisolated enum CloudImageDelivery: Equatable, Sendable {
     case newestUserTurnOnly
 }
 
+/// Where a tool result's pictures ride on the wire.
+///
+/// A picture reaches a cloud provider as an `image_url` content part, and a
+/// `role: "tool"` message is the one place providers disagree about accepting
+/// one. OpenAI documents a parts array on a tool message; several providers
+/// accept a parts array on `user` messages only. So the shape is a per-model
+/// registration fact (`CloudModelRegistry.toolImageFollowUpDefaultsKey`) with a
+/// refusal fallback, not a guess.
+public nonisolated enum CloudToolImageDelivery: Equatable, Sendable {
+    /// The parts array on the `tool` message itself. The default: it is the
+    /// shape OpenAI documents, and it keeps the call/result pair one exchange.
+    case toolMessageParts
+    /// The `tool` message stays text-only and the pictures ride a `user`
+    /// message immediately after it. For a provider that refuses a parts array
+    /// on a tool message.
+    case followUpUserMessage
+}
+
 /// Builds one agent step's request. The ordering is the whole point: the
 /// system message is the request's first token, so a mid-run coordinator
 /// directive is APPENDED as its own user turn rather than merged into the
@@ -1551,11 +1569,17 @@ public nonisolated enum CloudMessageAssembler {
         excludingMessageIds: Set<UUID> = [],
         imageDataURLs: [UUID: [String]] = [:],
         imagesSupported: Bool = true,
-        imageDelivery: CloudImageDelivery = .all
+        imageDelivery: CloudImageDelivery = .all,
+        toolImageDataURLs: [UUID: [String]] = [:],
+        toolImageDelivery: CloudToolImageDelivery = .toolMessageParts
     ) -> [CloudChatMessage] {
         // Resolved before the loop: "newest" must mean the newest in the
-        // conversation, not the newest seen so far.
-        var newestImageTurnId: UUID?
+        // conversation, not the newest seen so far. An INDEX rather than an id,
+        // because the policy also decides which TOOL results are old enough to
+        // stop re-sending: a tool result belongs to the operator turn whose
+        // assistant message holds it, so anything before the newest user turn
+        // is an earlier turn.
+        var newestUserTurnIndex: Int?
         if imageDelivery == .newestUserTurnOnly {
             // The NEWEST user turn, not the newest image-bearing one. Selecting
             // an older picture because a later question carried no file defeats
@@ -1566,10 +1590,10 @@ public nonisolated enum CloudMessageAssembler {
             // skips them: a relay directive left by an earlier LOCAL send is
             // not a turn the provider sees, so letting it be "newest" would
             // omit the real turn's images and price zero attachments.
-            newestImageTurnId = messages.last(where: { $0.role == .user && $0.isPromptOnly != true })?.id
+            newestUserTurnIndex = messages.lastIndex(where: { $0.role == .user && $0.isPromptOnly != true })
         }
         var assembled: [CloudChatMessage] = []
-        for message in messages {
+        for (index, message) in messages.enumerated() {
             if excludingMessageIds.contains(message.id) { continue }
             guard message.role != .system else { continue }
             // A prompt-only message is a LOCAL-render construct: the relay
@@ -1584,11 +1608,28 @@ public nonisolated enum CloudMessageAssembler {
             let content = AppleFoundationModelService.stripLeadingSpeakerLabel(message.content)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if message.role == .assistant, let records = message.toolCalls, !records.isEmpty {
-                assembled.append(contentsOf: toolExchange(content: content, records: records))
+                // A tool result's pictures ride the same way a user turn's do,
+                // and are gated by the same two rules: `imagesSupported` (a
+                // model that cannot take an image at all gets the notice
+                // instead) and the delivery policy (a result from an EARLIER
+                // operator turn is not re-sent under `.newestUserTurnOnly`).
+                // Both must reach `toolExchange` as a notice rather than a
+                // silent drop: the tool's own text says the picture is attached
+                // and visible, so a model handed that text with no pixels is
+                // told it can see something it never received.
+                let omittedByPolicy = newestUserTurnIndex.map { index < $0 } ?? false
+                assembled.append(contentsOf: toolExchange(
+                    content: content,
+                    records: records,
+                    toolImageDataURLs: toolImageDataURLs,
+                    imagesSupported: imagesSupported,
+                    omittedForPolicy: omittedByPolicy,
+                    toolImageDelivery: toolImageDelivery
+                ))
                 continue
             }
             let attachments = message.role == .user ? (message.attachments ?? []) : []
-            let omittedByPolicy = newestImageTurnId != nil && message.id != newestImageTurnId
+            let omittedByPolicy = newestUserTurnIndex.map { index != $0 } ?? false
             let resolvedURLs = (attachments.isEmpty || omittedByPolicy)
                 ? []
                 : (imageDataURLs[message.id] ?? [])
@@ -1613,28 +1654,41 @@ public nonisolated enum CloudMessageAssembler {
     }
 
     /// How many images the first request of a turn will actually carry, before
-    /// any bytes are encoded. Mirrors `assemble`'s rules: attachments travel
-    /// only on user turns, only when the model takes images, and under
-    /// `.newestUserTurnOnly` only from the newest user turn. A pre-turn estimate
-    /// then prices what will be sent instead of every attachment the transcript
-    /// happens to hold.
+    /// any bytes are encoded. Mirrors `assemble`'s rules: pictures travel on
+    /// user turns and on tool results, only when the model takes images, and
+    /// under `.newestUserTurnOnly` only from the newest operator turn (its own
+    /// attachments and the tool results its assistant messages hold). A
+    /// pre-turn estimate then prices what will be sent instead of every
+    /// attachment the transcript happens to hold.
     public static func carriedImageCount(
         from messages: [ChatMessage],
         delivery: CloudImageDelivery,
         imagesSupported: Bool
     ) -> Int {
         guard imagesSupported else { return 0 }
-        let carrying: [ChatMessage]
+        let newestUserTurnIndex: Int?
         switch delivery {
         case .all:
-            carrying = messages
+            newestUserTurnIndex = nil
         case .newestUserTurnOnly:
-            carrying = messages.last(where: { $0.role == .user && $0.isPromptOnly != true }).map { [$0] } ?? []
+            newestUserTurnIndex = messages.lastIndex(where: { $0.role == .user && $0.isPromptOnly != true })
         }
-        return carrying.reduce(0) { total, message in
-            guard message.role == .user else { return total }
-            return total + (message.attachments?.count ?? 0)
+        var total = 0
+        for (index, message) in messages.enumerated() {
+            // The same rows `assemble` skips: a system notice and a prompt-only
+            // relay directive never reach the wire, so they carry nothing.
+            guard message.role != .system, message.isPromptOnly != true else { continue }
+            let omittedByPolicy = newestUserTurnIndex.map { index < $0 } ?? false
+            if omittedByPolicy { continue }
+            if message.role == .user {
+                total += message.attachments?.count ?? 0
+            } else if message.role == .assistant {
+                for record in message.toolCalls ?? [] {
+                    total += record.attachments?.count ?? 0
+                }
+            }
         }
+        return total
     }
 
     /// Splits one user turn into the text the model reads and the image parts it
@@ -1686,6 +1740,19 @@ public nonisolated enum CloudMessageAssembler {
         return (content, resolvedURLs, descriptions)
     }
 
+    /// Whether any TOOL message in an assembled request carries pictures.
+    ///
+    /// The refusal path needs to tell a tool-image refusal from a user-image
+    /// one: they mean different things (a shape problem vs a vision problem)
+    /// and take different recoveries. A `role: "tool"` message with image parts
+    /// is the `.toolMessageParts` shape; the follow-up shape puts them on a
+    /// user message, which this deliberately does not count.
+    public static func carriesToolImages(_ messages: [CloudChatMessage]) -> Bool {
+        messages.contains { message in
+            message.role == "tool" && !(message.imageParts ?? []).isEmpty
+        }
+    }
+
     /// The text a turn carries in place of pixels it could not send.
     public static func omittedImagesNotice(count: Int, reason: String) -> String {
         let noun = count == 1 ? "image" : "images"
@@ -1700,7 +1767,14 @@ public nonisolated enum CloudMessageAssembler {
     /// call. Every call gets exactly one result — an unanswered `tool_calls`
     /// entry is a hard API error on the next request — so a record whose run
     /// never produced output (cancelled mid-flight) still reports its status.
-    private static func toolExchange(content: String, records: [ToolCallRecord]) -> [CloudChatMessage] {
+    private static func toolExchange(
+        content: String,
+        records: [ToolCallRecord],
+        toolImageDataURLs: [UUID: [String]] = [:],
+        imagesSupported: Bool = true,
+        omittedForPolicy: Bool = false,
+        toolImageDelivery: CloudToolImageDelivery = .toolMessageParts
+    ) -> [CloudChatMessage] {
         let calls = records.map { record in
             CloudChatToolCall(
                 id: wireCallId(for: record),
@@ -1715,13 +1789,82 @@ public nonisolated enum CloudMessageAssembler {
                 toolCalls: calls
             )
         ]
+        // The follow-up shape's user messages are collected here and appended
+        // AFTER the last tool message. OpenAI-compatible APIs require every
+        // `role: "tool"` message answering one assistant turn to be CONSECUTIVE
+        // immediately after its `tool_calls` message: interleaving a `user`
+        // message between two tool results leaves the second call unpaired,
+        // which is a hard 400 on most providers — and it would land on the very
+        // retry path meant to rescue the request.
+        var followUps: [CloudChatMessage] = []
         for record in records {
-            exchange.append(CloudChatMessage(
-                role: "tool",
-                content: toolResultContent(for: record),
-                toolCallId: wireCallId(for: record)
-            ))
+            // The pictures this result may carry. A model that cannot take an
+            // image, or a result from an earlier turn under
+            // `.newestUserTurnOnly`, carries none — and the text says so.
+            let attachmentCount = record.attachments?.count ?? 0
+            let urls = (imagesSupported && !omittedForPolicy)
+                ? (toolImageDataURLs[record.id] ?? [])
+                : []
+            var text = toolResultContent(for: record)
+            if attachmentCount > 0 {
+                if !imagesSupported {
+                    text = appendingNotice(
+                        omittedImagesNotice(count: attachmentCount, reason: "model has no vision support"),
+                        to: text
+                    )
+                } else if omittedForPolicy {
+                    text = appendingNotice(
+                        omittedImagesNotice(count: attachmentCount, reason: "older turn, not re-sent"),
+                        to: text
+                    )
+                } else if urls.count < attachmentCount {
+                    // A partially resolved result (one asset pruned while
+                    // another survives) must say which pictures are missing
+                    // rather than silently sending fewer than the transcript
+                    // shows — the same rule `attachmentCarryingContent` applies
+                    // to a user turn.
+                    text = appendingNotice(
+                        omittedImagesNotice(
+                            count: attachmentCount - urls.count,
+                            reason: "image data unavailable"
+                        ),
+                        to: text
+                    )
+                }
+            }
+            switch toolImageDelivery {
+            case .toolMessageParts:
+                // The parts array on the tool message itself. `encode` emits
+                // `[{"type":"text"},{"type":"image_url",…}]` when `imageParts`
+                // is non-empty and a bare string otherwise, so a text-only
+                // result is byte-identical to what it was before.
+                exchange.append(CloudChatMessage(
+                    role: "tool",
+                    content: text,
+                    toolCallId: wireCallId(for: record),
+                    imageParts: urls.isEmpty ? nil : urls
+                ))
+            case .followUpUserMessage:
+                // The tool message stays text-only and the pictures ride a
+                // user message after the whole tool block. The result still
+                // says what it is looking at, so a model that reads only the
+                // text is not told a picture it cannot see was attached.
+                exchange.append(CloudChatMessage(
+                    role: "tool",
+                    content: text,
+                    toolCallId: wireCallId(for: record)
+                ))
+                if !urls.isEmpty {
+                    let noun = urls.count == 1 ? "image" : "\(urls.count) images"
+                    followUps.append(CloudChatMessage(
+                        role: "user",
+                        content: "[\(noun) from the tool result above]",
+                        imageParts: urls
+                    ))
+                }
+            }
         }
+        exchange.append(contentsOf: followUps)
         return exchange
     }
 
