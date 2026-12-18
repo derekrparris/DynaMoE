@@ -1049,6 +1049,45 @@ final class TurnToolSetTests: XCTestCase {
         )
     }
 
+    /// A PLAN turn's set is self-contained: the read core is armed into the
+    /// turn's own set from the catalog, not inherited from a process default a
+    /// prior `setActiveMode(.plan)` happened to arm. `applyPlanMode` is a pure
+    /// conversation write now, so the default is not armed by a pill click and a
+    /// re-assertion skips the arming block — a plan turn that relied on the
+    /// default could start without its read tools.
+    func testAPlanTurnsSetCarriesItsReadCore() throws {
+        var store = TurnStore()
+        _ = store.begin(
+            sessionId: chatA,
+            isContinuation: false,
+            kind: .localWeights,
+            runsAgentLoop: true,
+            agentMode: .plan
+        )
+        let set = try XCTUnwrap(store.toolSet(for: chatA))
+        let catalog = AgentHarness.shared.tools
+        for name in PlanModePolicy.coreToolNames where catalog[name] != nil {
+            XCTAssertTrue(
+                set.isLoaded(name),
+                "\(name) must be armed into the plan turn's own set"
+            )
+        }
+        // A coder turn's set is NOT armed: the core is plan mode's, not the
+        // default's.
+        _ = store.begin(
+            sessionId: chatB,
+            isContinuation: false,
+            kind: .localWeights,
+            runsAgentLoop: true,
+            agentMode: .code
+        )
+        let coderSet = try XCTUnwrap(store.toolSet(for: chatB))
+        XCTAssertTrue(
+            coderSet.planModeArmedNames.isEmpty,
+            "a coder turn arms nothing for plan mode"
+        )
+    }
+
     /// A turn that runs no agent loop gets no set, and that is deliberate rather
     /// than an omission: a plain-chat cloud turn sends `tools: []` and executes
     /// nothing, so a copy per turn would be state nothing reads.

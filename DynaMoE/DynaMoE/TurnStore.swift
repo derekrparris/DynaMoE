@@ -778,7 +778,7 @@ struct TurnStore {
             // than the process's (the plan's third invariant).
             toolSet: isContinuation
                 ? existing?.toolSet
-                : Self.makeToolSet(runsAgentLoop: runsAgentLoop),
+                : Self.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: agentMode),
             // Not carried across a continuation the way the counters are: the
             // turn's mode is fixed at step 0 and a continuation re-reads the
             // value it started with (see `TurnIdentity.mode`), so whatever the
@@ -951,13 +951,31 @@ struct TurnStore {
     /// a plain-chat cloud turn sends `tools: []` and executes nothing, so giving
     /// it a set would be a copy per turn that nothing reads.
     ///
+    /// A PLAN turn's set is made self-contained here: the read core
+    /// (`PlanModePolicy.coreToolNames`) is armed into the turn's own set from
+    /// the catalog, rather than relying on the process default having been
+    /// armed by a prior `setActiveMode(.plan)`. That reliance was the fragile
+    /// part: `applyPlanMode` is a pure conversation write now (it does not call
+    /// `setActiveMode`), so the only thing arming the default is the send's own
+    /// assertion — and a re-assertion (`activeMode` already `.plan`) skips the
+    /// arming block entirely, so a plan turn could start from a default that
+    /// lacked the core whenever a neighbour had disarmed it in between.
+    ///
     /// The set carries no conversation id: its identity is the REFERENCE, not a
     /// key, and every decision about which turn owns a surface is made against
     /// the store's record. A stamped id would be a second answer to the same
     /// question, and the one nothing reads.
-    private static func makeToolSet(runsAgentLoop: Bool) -> AgentTurnToolSet? {
+    private static func makeToolSet(runsAgentLoop: Bool, agentMode: AgentMode) -> AgentTurnToolSet? {
         guard runsAgentLoop else { return nil }
-        return AgentTurnToolSet(tools: AgentHarness.shared.loadedTools)
+        let set = AgentTurnToolSet(tools: AgentHarness.shared.loadedTools)
+        if agentMode == .plan {
+            let catalog = AgentHarness.shared.tools
+            for name in PlanModePolicy.coreToolNames.sorted() {
+                guard let tool = catalog[name], !set.isLoaded(name) else { continue }
+                set.armForPlanMode(tool, named: name)
+            }
+        }
+        return set
     }
 
     /// This turn's set, for the loop that is about to execute a tool with it.
