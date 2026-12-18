@@ -55,7 +55,12 @@ nonisolated public enum DeepSeekV41TurnImages {
         public let promptTokens: Int
         /// Positions the spans add beyond the placeholders they replace.
         public let extraPositions: Int
-        /// Per-image pricing, in prompt order.
+        /// Per-image pricing for the images this call PRICED, in prompt order.
+        ///
+        /// `priceMixed` prices only the NEW images (the ones still bare
+        /// placeholders after the carried prefix), so its `estimates` holds
+        /// those and not the carried ones. `seconds` is the sum of this array,
+        /// and neither is read by the engine today.
         public let estimates: [DeepSeekV41VisionPricing.Estimate]
 
         public var seconds: Double {

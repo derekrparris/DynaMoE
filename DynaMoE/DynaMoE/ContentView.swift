@@ -7657,8 +7657,16 @@ struct ContentView: View {
                     // though the set carries it. `executingCloudTurn` is bound
                     // as well, so the LOCAL tower's capability cannot open the
                     // gate for a text-only cloud model.
+                    //
+                    // `imagesAllowed`, not `visionCapable`: a mid-run image
+                    // rejection clears it, and the `tools` array must then stop
+                    // advertising a tool `executeTool` refuses. The array is
+                    // already rebuilt per step from the turn's set (a
+                    // `tools_load` changes it mid-run), so keeping `view_image`
+                    // in it for prefix stability would only make the offered
+                    // surface disagree with the accepted one.
                     AgentHarness.$executingCloudTurn.withValue(true) {
-                        AgentHarness.$executingCloudVisionCapable.withValue(visionCapable) {
+                        AgentHarness.$executingCloudVisionCapable.withValue(imagesAllowed) {
                             AgentHarness.shared.availableToolDefinitions(mode: mode)
                         }
                     }
@@ -10985,7 +10993,7 @@ struct ContentView: View {
                     func framedToolResponses(
                         _ responses: [String],
                         decodedImages: [[TurnImage]] = []
-                    ) -> (turn: String, separator: String) {
+                    ) throws -> (turn: String, separator: String) {
                         let decoded = decodedImages
                         let counts = decoded.map(\.count)
                         if modelConfig?.isGemma4Model == true {
@@ -11021,7 +11029,7 @@ struct ContentView: View {
                             // block. No assistant prefix -- the template ends a
                             // prompt after the last message, so generation begins
                             // right after the result's end marker.
-                            let turn = responses.enumerated().map { index, response in
+                            let turn = try responses.enumerated().map { index, response in
                                 // The result JSON names its tool; the name is also
                                 // what the model saw in the call block, so a
                                 // result that lost it is named "tool" rather
@@ -11036,7 +11044,12 @@ struct ContentView: View {
                                 // text.
                                 let grids = (index < decoded.count ? decoded[index] : [])
                                     .map { ToolResultImages.inklingGrid(for: $0) }
-                                return Inkling2ToolDialect.resultTurn(
+                                // THROWS on a grid the renderer refuses: the
+                                // picture is in `decoded` and would stay in
+                                // `turnImages`, so a silent text-only fallback
+                                // would fail later as a placeholder-count
+                                // mismatch that names nothing about the cause.
+                                return try Inkling2ToolDialect.resultTurn(
                                     name: name,
                                     payload: AgentHarness.renderToolResultForModel(response),
                                     grids: grids
@@ -11071,8 +11084,29 @@ struct ContentView: View {
                         // Decoded ONCE: the same buffers feed the placeholder
                         // count and the engine's image list.
                         let allDecodedImages = decodedToolImages(allResponseImages)
-                        let (toolResponseTurn, continuationSeparator) =
-                            framedToolResponses(allResponses, decodedImages: allDecodedImages)
+                        let framed: (turn: String, separator: String)
+                        do {
+                            framed = try framedToolResponses(
+                                allResponses, decodedImages: allDecodedImages
+                            )
+                        } catch {
+                            // A tool result the family's renderer refused (an
+                            // invalid image grid). The picture is already in
+                            // `allDecodedImages`, so continuing would hand the
+                            // engine a prompt whose placeholder count disagrees
+                            // with its image list — fail closed here and name
+                            // the real cause.
+                            await MainActor.run {
+                                guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                                self.endTurn(turnSessionId)
+                                self.showStatus(
+                                    "⚠️ Could not build the tool result turn: \(error)",
+                                    sessionId: turnSessionId
+                                )
+                            }
+                            return
+                        }
+                        let (toolResponseTurn, continuationSeparator) = framed
                         // The pictures this step's results carry, in prompt order,
                         // appended AFTER the images the prompt already had. The
                         // engine expands the placeholders they left in the suffix
@@ -11177,10 +11211,22 @@ struct ContentView: View {
                             if toolResponses.isEmpty {
                                 synthesisToolSuffix = "\n"
                             } else {
-                                let (toolTurn, toolSeparator) = framedToolResponses(
-                                    toolResponses, decodedImages: synthesisDecodedImages
-                                )
-                                synthesisToolSuffix = toolSeparator + toolTurn
+                                do {
+                                    let (toolTurn, toolSeparator) = try framedToolResponses(
+                                        toolResponses, decodedImages: synthesisDecodedImages
+                                    )
+                                    synthesisToolSuffix = toolSeparator + toolTurn
+                                } catch {
+                                    await MainActor.run {
+                                        guard self.ownsTurn(sessionId: turnSessionId, generationId: myGenerationId) else { return }
+                                        self.endTurn(turnSessionId)
+                                        self.showStatus(
+                                            "⚠️ Could not build the tool result turn: \(error)",
+                                            sessionId: turnSessionId
+                                        )
+                                    }
+                                    return
+                                }
                             }
                             let synthesisDirective = ChatPromptFormatter.harnessInstructionSuffix(
                                 """

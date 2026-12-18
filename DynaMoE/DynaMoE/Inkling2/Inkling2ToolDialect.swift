@@ -389,19 +389,25 @@ nonisolated public enum Inkling2ToolDialect {
     /// payload: the pictures go first, then the text block. It goes through the
     /// same `render(parts:role:toolName:)` the history rebuild uses, which is
     /// what keeps a live continuation and a rebuilt history byte-identical.
+    ///
+    /// THROWS rather than falling back to a text-only result. A grid the
+    /// renderer refuses (zero cells) is a prompt that cannot be built: dropping
+    /// the picture here would leave the caller's `turnImages` still carrying it,
+    /// and the engine would then fail with a placeholder-count mismatch that
+    /// names nothing about the real cause. The caller fails closed on the error
+    /// instead.
     public static func resultTurn(
         name: String,
         payload: String,
         grids: [Inkling2ImageGrid],
         markers: Inkling2PromptMarkers = .familyDefault
-    ) -> String {
+    ) throws -> String {
         guard !grids.isEmpty else {
             return resultTurn(name: name, payload: payload, markers: markers)
         }
         var parts: [Inkling2ContentPart] = grids.map { .image($0) }
         if !payload.isEmpty { parts.append(.text(payload)) }
         let prompt = Inkling2Prompt(markers: markers)
-        return (try? prompt.render(parts: parts, role: "tool", toolName: name))
-            ?? resultTurn(name: name, payload: payload, markers: markers)
+        return try prompt.render(parts: parts, role: "tool", toolName: name)
     }
 }

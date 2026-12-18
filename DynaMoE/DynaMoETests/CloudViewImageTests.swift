@@ -79,6 +79,10 @@ final class CloudViewImageTests: XCTestCase {
         XCTAssertEqual(imageURL["url"] as? String, "data:image/png;base64,AAAA")
     }
 
+    /// A model that cannot take an image gets the metadata notice, not a
+    /// silent drop: the tool's own text says the picture is attached and
+    /// visible, so a text-only model handed that text with no pixels is told
+    /// it can see something it never received.
     func testAnUnsupportedModelGetsNoToolImageParts() throws {
         let record = record(attachments: [ref()])
         let assembled = CloudMessageAssembler.assemble(
@@ -88,6 +92,150 @@ final class CloudViewImageTests: XCTestCase {
         )
         let toolMessage = try XCTUnwrap(assembled.first(where: { $0.role == "tool" }))
         XCTAssertNil(toolMessage.imageParts)
+        XCTAssertTrue(
+            toolMessage.content?.contains("1 image omitted: model has no vision support") == true,
+            "a text-only model must be told the picture was not sent: \(toolMessage.content ?? "nil")"
+        )
+        XCTAssertTrue(toolMessage.content?.contains("Viewed shot.png") == true)
+    }
+
+    /// The same notice for a result whose asset is missing on disk: a partial
+    /// resolution must say which pictures are missing rather than silently
+    /// sending fewer than the transcript shows.
+    func testAToolResultWithNoEncodedURLsGetsTheUnavailableNotice() throws {
+        let record = record(attachments: [ref()])
+        let assembled = CloudMessageAssembler.assemble(
+            from: [assistantWith(record)],
+            toolImageDataURLs: [:]
+        )
+        let toolMessage = try XCTUnwrap(assembled.first(where: { $0.role == "tool" }))
+        XCTAssertNil(toolMessage.imageParts)
+        XCTAssertTrue(
+            toolMessage.content?.contains("1 image omitted: image data unavailable") == true,
+            toolMessage.content ?? "nil"
+        )
+    }
+
+    /// A result with NO attachments is byte-identical: no notice, no parts.
+    func testATextOnlyToolResultGetsNoOmittedNotice() throws {
+        let record = record(attachments: nil)
+        let assembled = CloudMessageAssembler.assemble(from: [assistantWith(record)])
+        let toolMessage = try XCTUnwrap(assembled.first(where: { $0.role == "tool" }))
+        XCTAssertEqual(toolMessage.content, "Viewed shot.png (1024x768).")
+    }
+
+    // MARK: - The delivery policy applies to tool images too
+
+    /// With "Re-send images" off, a tool result from an EARLIER operator turn
+    /// is not re-sent on every later step — the setting's stated purpose is
+    /// defeated for exactly the pictures this PR adds otherwise. The result
+    /// carries the notice instead of its pixels.
+    func testNewestUserTurnOnlyDropsOlderToolImagesWithANotice() throws {
+        let oldRecord = record(attachments: [ref(name: "old.png")])
+        let messages = [
+            ChatMessage(role: .user, content: "first question"),
+            ChatMessage(role: .assistant, content: "", toolCalls: [oldRecord]),
+            ChatMessage(role: .user, content: "second question")
+        ]
+        let assembled = CloudMessageAssembler.assemble(
+            from: messages,
+            imageDelivery: .newestUserTurnOnly,
+            toolImageDataURLs: [oldRecord.id: ["data:image/png;base64,AAAA"]]
+        )
+        let toolMessage = try XCTUnwrap(assembled.first(where: { $0.role == "tool" }))
+        XCTAssertNil(toolMessage.imageParts)
+        XCTAssertTrue(
+            toolMessage.content?.contains("1 image omitted: older turn, not re-sent") == true,
+            toolMessage.content ?? "nil"
+        )
+    }
+
+    /// A tool result in the NEWEST operator turn still rides its pixels under
+    /// the same policy: the setting is about older turns, not about tools.
+    func testNewestUserTurnOnlyKeepsTheCurrentTurnsToolImages() throws {
+        let record = record(attachments: [ref()])
+        let messages = [
+            ChatMessage(role: .user, content: "earlier"),
+            ChatMessage(role: .assistant, content: "ok"),
+            ChatMessage(role: .user, content: "look at this"),
+            ChatMessage(role: .assistant, content: "", toolCalls: [record])
+        ]
+        let assembled = CloudMessageAssembler.assemble(
+            from: messages,
+            imageDelivery: .newestUserTurnOnly,
+            toolImageDataURLs: [record.id: ["data:image/png;base64,AAAA"]]
+        )
+        let toolMessage = try XCTUnwrap(assembled.first(where: { $0.role == "tool" }))
+        XCTAssertEqual(toolMessage.imageParts, ["data:image/png;base64,AAAA"])
+        XCTAssertFalse(toolMessage.content?.contains("omitted") == true)
+    }
+
+    /// The drift check for tool images: the pre-turn count must equal the
+    /// image parts `assemble` actually produces, under both policies and both
+    /// vision answers. A policy added on one side but not the other fails here.
+    func testCarriedImageCountMatchesTheAssembledToolImageParts() {
+        let oldRecord = record(attachments: [ref(name: "old.png")])
+        let currentRecord = record(attachments: [ref(name: "new.png")])
+        let messages = [
+            ChatMessage(role: .user, content: "first"),
+            ChatMessage(role: .assistant, content: "", toolCalls: [oldRecord]),
+            ChatMessage(role: .user, content: "second"),
+            ChatMessage(role: .assistant, content: "", toolCalls: [currentRecord])
+        ]
+        let map: [UUID: [String]] = [
+            oldRecord.id: ["data:image/png;base64,AAAA"],
+            currentRecord.id: ["data:image/png;base64,BBBB"]
+        ]
+        for delivery in [CloudImageDelivery.all, .newestUserTurnOnly] {
+            for supported in [true, false] {
+                let assembled = CloudMessageAssembler.assemble(
+                    from: messages,
+                    imagesSupported: supported,
+                    imageDelivery: delivery,
+                    toolImageDataURLs: map
+                )
+                let carried = assembled.reduce(0) { $0 + ($1.imageParts?.count ?? 0) }
+                XCTAssertEqual(
+                    CloudMessageAssembler.carriedImageCount(
+                        from: messages, delivery: delivery, imagesSupported: supported
+                    ),
+                    carried,
+                    "delivery \(delivery), supported \(supported)"
+                )
+            }
+        }
+    }
+
+    /// The pre-turn estimate mirrors the policy: a tool result the first
+    /// request will not carry must not seed the odometer.
+    func testCarriedImageCountMirrorsTheToolImagePolicy() {
+        let oldRecord = record(attachments: [ref(name: "old.png")])
+        let currentRecord = record(attachments: [ref(name: "new.png")])
+        let messages = [
+            ChatMessage(role: .user, content: "first"),
+            ChatMessage(role: .assistant, content: "", toolCalls: [oldRecord]),
+            ChatMessage(role: .user, content: "second"),
+            ChatMessage(role: .assistant, content: "", toolCalls: [currentRecord])
+        ]
+        XCTAssertEqual(
+            CloudMessageAssembler.carriedImageCount(
+                from: messages, delivery: .all, imagesSupported: true
+            ),
+            2
+        )
+        XCTAssertEqual(
+            CloudMessageAssembler.carriedImageCount(
+                from: messages, delivery: .newestUserTurnOnly, imagesSupported: true
+            ),
+            1,
+            "only the newest operator turn's tool result is carried"
+        )
+        XCTAssertEqual(
+            CloudMessageAssembler.carriedImageCount(
+                from: messages, delivery: .all, imagesSupported: false
+            ),
+            0
+        )
     }
 
     // MARK: - The follow-up shape

@@ -2101,17 +2101,30 @@ final class SubagentToolExecutor {
         self.workingDirectory = workingDirectory ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     }
 
+    /// Whether this subagent can actually call `toolName`: in the whitelist,
+    /// installed, and not forbidden inside a subagent run.
+    ///
+    /// The forbidden set is part of the answer, not just `runTool`'s refusal:
+    /// a whitelist naming `view_image` reported it as callable in the "Allowed
+    /// tools:" error and then refused the call, which told the model the tool
+    /// existed and was available. A tool the run can never execute is not
+    /// callable.
     func canUse(_ toolName: String) -> Bool {
-        allowedTools.contains(toolName) && AgentHarness.shared.tools[toolName] != nil
+        allowedTools.contains(toolName)
+            && AgentHarness.shared.tools[toolName] != nil
+            && !AgentHarness.runScopedForbiddenToolNames.contains(toolName)
     }
 
     /// What this subagent can actually call: the declared whitelist intersected with
-    /// the tools the harness has installed. The whitelist on its own is NOT the
-    /// available set — it may name tools that were never registered, and it omits
-    /// installed tools outside the whitelist — so it must not be reported as
-    /// "Available tools".
+    /// the tools the harness has installed, minus the tools forbidden inside a
+    /// subagent run. The whitelist on its own is NOT the available set — it may
+    /// name tools that were never registered, and it omits installed tools outside
+    /// the whitelist — so it must not be reported as "Available tools".
     var callableToolNames: [String] {
-        allowedTools.filter { AgentHarness.shared.tools[$0] != nil }.sorted()
+        allowedTools.filter {
+            AgentHarness.shared.tools[$0] != nil
+                && !AgentHarness.runScopedForbiddenToolNames.contains($0)
+        }.sorted()
     }
 
     /// Runs a real tool and records it as a transcript step. Returns the tool's JSON
@@ -2119,7 +2132,7 @@ final class SubagentToolExecutor {
     func runTool(named name: String, arguments: [String: Any]) async -> (json: String, readable: String) {
         guard AgentHarness.shared.tools[name] != nil else {
             let callable = callableToolNames
-            let listed = callable.isEmpty ? "none — this subagent's whitelist names no installed tool" : callable.joined(separator: ", ")
+            let listed = callable.isEmpty ? "none — this subagent's whitelist names no callable tool" : callable.joined(separator: ", ")
             let err = "Unknown tool '\(name)'. Allowed tools: \(listed)."
             return (AgentHarness.toolErrorJSON(tool: name, error: err), err)
         }

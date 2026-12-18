@@ -8162,9 +8162,11 @@ public final class AgentHarness {
             if call.name == "view_image" {
                 // The picture budget is decided BEFORE the tool runs: a call past
                 // the cap must not decode, prepare and store an image it will
-                // never be allowed to show. A repeat of a digest already attached
-                // in this turn (or in an earlier turn of this conversation) is
-                // answered with a note and adds no span.
+                // never be allowed to show. A repeat of a digest `view_image`
+                // already attached in this turn (or in an earlier turn of this
+                // conversation) is answered with a note and adds no span; a
+                // USER attachment carries no source digest, so it is not
+                // recognised here.
                 let rawPath = (call.arguments["path"] as? String) ?? ""
                 let resolved = Self.resolvePath(rawPath, workingDirectory: wd)
                 let digest = await Task.detached(priority: .utility) {
@@ -8182,9 +8184,21 @@ public final class AgentHarness {
                     ])
                     baseResult = (json, note, nil, false)
                 case .budgetExhausted(let limit):
-                    let err = "view_image budget exhausted: this turn has already added \(limit) image(s) to the conversation. Work with the images already shown and the tools you have; do not call view_image again in this turn."
-                    let json = Self.toolErrorJSON(tool: "view_image", error: err)
-                    baseResult = (json, nil, err, false)
+                    // A POLICY refusal, not a tool failure: the tool did not
+                    // fail, the turn's picture budget is spent. Reported through
+                    // stdout (like `.alreadyVisible`) so the record's status is
+                    // `.success` and `recordToolCallOutcome` does not charge the
+                    // failure streak — a model that keeps calling `view_image`
+                    // past the cap would otherwise trip `failedToolCallTotalLimit`
+                    // and get forced synthesis for a refusal it was told about.
+                    let note = "view_image budget exhausted: this turn has already added \(limit) image(s) to the conversation. Work with the images already shown and the tools you have; do not call view_image again in this turn."
+                    let json = Self.toolSuccessJSON(tool: "view_image", data: [
+                        "path": resolved.path,
+                        "budget_exhausted": true,
+                        "limit": limit,
+                        "note": note
+                    ])
+                    baseResult = (json, note, nil, false)
                 case .allowed:
                     // ONE call, not `execute` then a second producing pass: the
                     // tool prepares and stores the image, and running it twice

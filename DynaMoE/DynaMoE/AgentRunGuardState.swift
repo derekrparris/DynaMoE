@@ -106,9 +106,14 @@ nonisolated public struct AgentRunGuardState: Equatable, Sendable {
     /// for again on every step after it. A new user message starts from zero,
     /// and the pictures an earlier turn viewed are already in its history.
     public var viewImageCount: Int = 0
-    /// Digests of the pictures already attached in this turn, so a second
-    /// `view_image` of the same file is answered with a note instead of a
-    /// second copy of the same span.
+    /// Source digests of the pictures `view_image` already attached in this
+    /// turn (or in an earlier turn of this conversation, seeded from the
+    /// persisted records), so a second `view_image` of the same file is
+    /// answered with a note instead of a second copy of the same span.
+    ///
+    /// `view_image` attachments only: a USER attachment carries no
+    /// `sourceDigest`, so a `view_image` of a file the user already attached
+    /// is not recognised here and adds its own span.
     public var viewedImageDigests: [String] = []
 
     // MARK: - Web fetch failure guard
@@ -139,8 +144,9 @@ nonisolated extension AgentRunGuardState {
 
     /// Whether this turn may add another picture to its prompt.
     ///
-    /// A repeat of a digest already attached is NOT charged: the encode is
-    /// cached, and the answer is a note rather than a new span.
+    /// A repeat of a digest `view_image` already attached is NOT charged: the
+    /// encode is cached, and the answer is a note rather than a new span. (A
+    /// user attachment has no source digest, so it is not part of this check.)
     public func viewImageVerdict(
         digest: String,
         budget: Int

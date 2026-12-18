@@ -219,14 +219,27 @@ final class ToolResultImagePromptTests: XCTestCase {
         XCTAssertTrue(rendered.contains(placeholder + placeholder + "viewed shot.png"))
     }
 
-    func testInklingToolResultWithGridsRendersATypedImageBlock() {
+    func testInklingToolResultWithGridsRendersATypedImageBlock() throws {
         let grid = Inkling2ImageGrid(cellRows: 1, cellColumns: 2)
-        let rendered = Inkling2ToolDialect.resultTurn(
+        let rendered = try Inkling2ToolDialect.resultTurn(
             name: "view_image", payload: "viewed shot.png", grids: [grid]
         )
         XCTAssertTrue(rendered.contains(Inkling2PromptMarkers.familyDefault.contentImage))
         XCTAssertTrue(rendered.contains(Inkling2PromptMarkers.familyDefault.imagePlaceholder))
         XCTAssertTrue(rendered.contains("viewed shot.png"))
+    }
+
+    /// A grid the renderer refuses must THROW rather than fall back to a
+    /// text-only result: the picture is still in the caller's `turnImages`, so
+    /// a silent drop fails later as a placeholder-count mismatch that names
+    /// nothing about the real cause.
+    func testInklingToolResultWithAnInvalidGridThrows() {
+        let invalid = Inkling2ImageGrid(cellRows: 0, cellColumns: 2)
+        XCTAssertThrowsError(try Inkling2ToolDialect.resultTurn(
+            name: "view_image", payload: "viewed shot.png", grids: [invalid]
+        )) { error in
+            XCTAssertEqual(error as? Inkling2PromptError, .invalidImageGrid(rows: 0, columns: 2))
+        }
     }
 
     func testAToolResultWithNoImagesRendersExactlyAsBefore() {

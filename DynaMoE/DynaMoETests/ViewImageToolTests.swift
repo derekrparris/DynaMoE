@@ -280,6 +280,39 @@ final class ViewImageToolTests: XCTestCase {
         XCTAssertEqual(AgentHarness.fileDigest(at: big), "", "an oversized file must answer empty, not be hashed")
     }
 
+    /// A budget refusal is a POLICY refusal, not a tool failure: the tool did
+    /// not fail, the turn's picture budget is spent. Charged as a failure, a
+    /// model that keeps calling `view_image` past the cap tripped
+    /// `failedToolCallTotalLimit` and got forced synthesis for a refusal it was
+    /// told about.
+    @MainActor
+    func testABudgetRefusalIsNotChargedAsAToolFailure() async {
+        let harness = AgentHarness.shared
+        var state = AgentRunGuardState()
+        state.viewImageCount = harness.viewImageBudgetPerTurn
+        let result = await AgentHarness.$executingCloudTurn.withValue(true) { () async -> (
+            resultJSON: String, record: ToolCallRecord, isCompleted: Bool, guardState: AgentRunGuardState
+        ) in
+            await AgentHarness.$executingCloudVisionCapable.withValue(true) { () async -> (
+                resultJSON: String, record: ToolCallRecord, isCompleted: Bool, guardState: AgentRunGuardState
+            ) in
+                await harness.executeTool(
+                    call: ParsedToolCall(
+                        name: "view_image",
+                        arguments: ["path": "/tmp/does-not-exist-\(UUID().uuidString).png"],
+                        rawArguments: "", rawText: "view_image"
+                    ),
+                    guardState: state
+                )
+            }
+        }
+        XCTAssertEqual(result.record.status, .success, "a budget refusal must not read as a tool error")
+        XCTAssertEqual(result.record.status.toolCallOutcome, .succeeded)
+        XCTAssertTrue(result.resultJSON.contains("budget_exhausted"))
+        XCTAssertEqual(result.guardState.viewImageCount, state.viewImageCount, "a refusal adds no picture")
+        XCTAssertEqual(result.guardState.totalFailedToolCalls, 0, "a refusal must not charge the failure streak")
+    }
+
     /// Any tool that conforms to `ImageProducingTool` keeps its attachments;
     /// the harness must not special-case the `view_image` name.
     func testTheHarnessKeepsAttachmentsFromAnyImageProducingTool() async {
