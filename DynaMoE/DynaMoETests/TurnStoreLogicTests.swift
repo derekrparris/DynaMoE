@@ -302,14 +302,14 @@ final class TurnStoreLogicTests: XCTestCase {
         XCTAssertFalse(store.hasLiveTask)
     }
 
-    // MARK: - The mode refusal names the mode the RECORDS hold
+    // MARK: - A differing mode is admitted beside a live agent turn
 
-    /// The refusal's `held` used to be `sendMode == .plan ? .code : .plan`, which
-    /// is correct only because `AgentMode` has exactly two cases. It now comes
-    /// from the records, so this pins that the answer is read rather than
-    /// negated — and that it stays right when the holders disagree with each
-    /// other, which the two-case arithmetic could not express at all.
-    func testTheModeRefusalReportsTheHeldModeFromTheRecords() {
+    /// The send gate has NO mode term any more. A differing agent mode used to
+    /// be refused because `activeMode`, plan mode's armed tools and the grammar
+    /// registry were one process-global surface; slice 5b made the loaded set
+    /// per turn and made the registry rebuild defer under a live neighbour, so
+    /// a plan send beside a code turn is admitted.
+    func testADifferingAgentModeIsAdmittedBesideALiveAgentTurn() {
         var store = TurnStore()
         let planTurn = UUID()
         _ = store.begin(sessionId: planTurn, isContinuation: false, kind: .localWeights,
@@ -317,44 +317,48 @@ final class TurnStoreLogicTests: XCTestCase {
         let cloud = TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: true)
 
         XCTAssertEqual(
-            store.sendGateVerdict(for: cloud, sessionId: UUID(), sendMode: .code),
-            .refusedAgentModeConflict(sessions: [planTurn], held: .plan)
+            store.sendGateVerdict(for: cloud, sessionId: UUID()),
+            .allowed,
+            "a code send is admitted beside a live plan agent turn"
         )
-        // And the mirror: a plan send beside a code turn names CODE.
+        // And the mirror: a plan send beside a code turn is admitted too.
         store.end(planTurn)
         let codeTurn = UUID()
         _ = store.begin(sessionId: codeTurn, isContinuation: false, kind: .localWeights,
                         runsAgentLoop: true, agentMode: .code)
         XCTAssertEqual(
-            store.sendGateVerdict(for: cloud, sessionId: UUID(), sendMode: .plan),
-            .refusedAgentModeConflict(sessions: [codeTurn], held: .code)
+            store.sendGateVerdict(for: cloud, sessionId: UUID()),
+            .allowed
         )
     }
 
-    /// The grouped query is the one the verdict reads, and it answers per held
-    /// mode rather than collapsing to a single boolean.
-    func testConflictsAreGroupedByTheModeEachTurnHolds() {
+    // MARK: - The mode-change lock is per conversation
+
+    /// The mode belongs to the CONVERSATION: a live turn in chat A locks A's
+    /// mode and nothing else. This is the defect the Plan pill's window-wide
+    /// predicate caused — an idle chat could not enter Plan Mode while any
+    /// other chat generated.
+    func testALiveTurnLocksOnlyItsOwnConversationsMode() {
         var store = TurnStore()
-        let planTurn = UUID()
-        let codeTurn = UUID()
-        _ = store.begin(sessionId: planTurn, isContinuation: false, kind: .localWeights,
-                        runsAgentLoop: true, agentMode: .plan)
-        _ = store.begin(sessionId: codeTurn, isContinuation: false,
-                        kind: .cloud(providerId: "openai"),
+        _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights,
                         runsAgentLoop: true, agentMode: .code)
 
-        // A plan send conflicts only with the code turn.
-        XCTAssertEqual(
-            store.agentModeConflictsByHeldMode(with: .plan),
-            [.code: [codeTurn]]
-        )
-        XCTAssertEqual(
-            store.agentModeConflictsByHeldMode(with: .code),
-            [.plan: [planTurn]]
-        )
-        // The flat query agrees with it.
-        XCTAssertEqual(store.agentModeConflicts(with: .plan), [codeTurn])
-        XCTAssertEqual(store.agentModeConflicts(with: .code), [planTurn])
+        XCTAssertTrue(store.modeChangeLocked(for: chatA), "its own turn locks it")
+        XCTAssertFalse(store.modeChangeLocked(for: chatB), "a neighbour's turn does not")
+        XCTAssertFalse(store.modeChangeLocked(for: nil), "no conversation, no lock")
+
+        store.end(chatA)
+        XCTAssertFalse(store.modeChangeLocked(for: chatA), "ending the turn releases it")
+    }
+
+    /// A parked send has already recorded its mode and will assert it the
+    /// moment it launches, so it locks its own conversation for the whole wait.
+    func testAParkedSendLocksItsOwnConversationsMode() {
+        var store = TurnStore()
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .plan)
+
+        XCTAssertTrue(store.modeChangeLocked(for: chatA))
+        XCTAssertFalse(store.modeChangeLocked(for: chatB))
     }
 
     // MARK: - The sampling snapshot

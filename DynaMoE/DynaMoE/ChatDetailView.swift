@@ -22,10 +22,9 @@ struct ChatDetailView: View {
     @ObservedObject var localModelManager: LocalModelManager = LocalModelManager.shared
     
     var isGenerating: Bool
-    /// True while any turn is live anywhere in the process, including a
-    /// local-API one. The mode pill is a promise to the turn already running, so
-    /// it is disabled for the duration instead of offering a change the app will
-    /// refuse.
+    /// True while THIS conversation's own turn is live. The mode is the
+    /// conversation's, so a neighbour's turn does not lock it — an idle chat can
+    /// enter Plan Mode while another chat generates.
     var isModeChangeLocked: Bool = false
     /// True while a turn is live in THIS conversation. The working directory is
     /// resolved per turn from the session, so its lock is per session too —
@@ -188,7 +187,7 @@ struct ChatDetailView: View {
     /// a broken toggle rather than a promise being kept.
     private var planPillHelp: String {
         if isModeChangeLocked {
-            return "The agent's mode cannot change while a turn is running (⇧⌘P)."
+            return "This chat's turn is still running — the mode can change once it finishes (⇧⌘P)."
         }
         return isPlanMode
             ? "Plan Mode is ON: DynaMoE reads and searches only, then writes an implementation plan for your approval. No file writes, shell commands, git commits or MCP tools (⇧⌘P)."
@@ -2437,7 +2436,7 @@ struct ChatDetailView: View {
                 .disabled(isModeChangeLocked)
                 .opacity(isModeChangeLocked ? 0.45 : 1)
                 .help(isModeChangeLocked
-                    ? "Wait for the running turn to finish before starting the implementation"
+                    ? "Wait for this chat's turn to finish before starting the implementation"
                     : "Switch to Code Mode and start implementing the plan")
 
                 Button(action: { onApprovePlan?(true) }) {
@@ -2457,7 +2456,7 @@ struct ChatDetailView: View {
                 .disabled(isModeChangeLocked)
                 .opacity(isModeChangeLocked ? 0.45 : 1)
                 .help(isModeChangeLocked
-                    ? "Wait for the running turn to finish before starting the implementation"
+                    ? "Wait for this chat's turn to finish before starting the implementation"
                     : "Enable Turbo Mode, switch to Code Mode, and start implementing without per-action approval")
 
                 Button(action: {

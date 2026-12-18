@@ -439,44 +439,62 @@ final class TurnStoreGuardStateTests: XCTestCase {
         XCTAssertNil(store.record(chatA), "the read created nothing")
     }
 
-    // MARK: - The mode claim
+    // MARK: - A differing mode no longer conflicts
 
-    /// The rule that replaced "one agent turn anywhere": two agent turns may run
-    /// together, but only while they agree about the shared tool surface's mode.
-    func testTwoAgentTurnsInTheSameModeDoNotConflict() {
+    /// Two agent turns in the same mode are admitted beside each other.
+    func testTwoAgentTurnsInTheSameModeAreAdmitted() {
         var store = TurnStore()
         _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI,
                         runsAgentLoop: true, agentMode: .plan)
-        XCTAssertTrue(store.agentModeConflicts(with: .plan).isEmpty, "the surface already holds plan mode")
+        XCTAssertEqual(
+            store.sendGateVerdict(
+                for: TurnAdmission(kind: .cloud(providerId: "anthropic"), runsAgentLoop: true),
+                sessionId: chatB
+            ),
+            .allowed
+        )
     }
 
-    /// A different mode would have to MOVE that surface — plan mode arms read
-    /// tools and re-registers the grammar — so it is the one refusal left.
-    func testAnAgentTurnInAnotherModeConflicts() {
+    /// A DIFFERENT mode is admitted too. The exclusion existed because
+    /// `activeMode`, plan mode's armed tools and the grammar registry were one
+    /// process-global surface; slice 5b made the loaded set per turn and made
+    /// the registry rebuild defer under a live neighbour, so the gate has no
+    /// mode term any more.
+    func testAnAgentTurnInAnotherModeIsAdmitted() {
         var store = TurnStore()
         _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI,
                         runsAgentLoop: true, agentMode: .plan)
-        XCTAssertEqual(store.agentModeConflicts(with: .code), [chatA], "it names the holder")
+        XCTAssertEqual(
+            store.sendGateVerdict(
+                for: TurnAdmission(kind: .cloud(providerId: "anthropic"), runsAgentLoop: true),
+                sessionId: chatB
+            ),
+            .allowed
+        )
     }
 
-    /// A plain-chat turn claims no mode, so it never conflicts however the agent
-    /// turn beside it is set up.
-    func testAPlainChatTurnConflictsWithNoMode() {
+    /// A plain-chat turn beside an agent turn is admitted, as it always was.
+    func testAPlainChatTurnBesideAnAgentTurnIsAdmitted() {
         var store = TurnStore()
         _ = store.begin(sessionId: chatA, isContinuation: false, kind: openAI,
                         runsAgentLoop: true, agentMode: .plan)
         _ = store.begin(sessionId: chatB, isContinuation: false, kind: anthropic,
                         runsAgentLoop: false, agentMode: .code)
-        XCTAssertEqual(store.agentModeConflicts(with: .code), [chatA],
-                       "only the AGENT turn holds the surface")
+        XCTAssertEqual(
+            store.sendGateVerdict(
+                for: TurnAdmission(kind: .cloud(providerId: "anthropic"), runsAgentLoop: false),
+                sessionId: UUID()
+            ),
+            .allowed
+        )
     }
 
-    /// A parked agent send claims its mode for the whole wait, so a second send
-    /// is gated on it before anything launches.
-    func testAParkedAgentSendClaimsItsMode() {
+    /// A parked agent send still locks its OWN conversation's mode for the
+    /// whole wait, even though it no longer blocks a neighbour's send.
+    func testAParkedAgentSendLocksItsOwnConversationsMode() {
         var store = TurnStore()
         _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .plan)
-        XCTAssertEqual(store.agentModeConflicts(with: .code), [chatA])
-        XCTAssertTrue(store.agentModeConflicts(with: .plan).isEmpty)
+        XCTAssertTrue(store.modeChangeLocked(for: chatA))
+        XCTAssertFalse(store.modeChangeLocked(for: chatB))
     }
 }

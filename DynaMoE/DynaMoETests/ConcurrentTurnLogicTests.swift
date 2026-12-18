@@ -1433,8 +1433,7 @@ final class CloudActivationEnginePathTests: XCTestCase {
         XCTAssertEqual(
             store.sendGateVerdict(
                 for: TurnAdmission(kind: .localWeights, runsAgentLoop: false),
-                sessionId: newcomer,
-                sendMode: .code
+                sessionId: newcomer
             ),
             .refusedEngineBusy(holder: holder)
         )
@@ -1455,12 +1454,12 @@ final class CloudActivationEnginePathTests: XCTestCase {
         let newcomer = UUID()
         let cloudSend = TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: false)
         XCTAssertEqual(
-            store.sendGateVerdict(for: cloudSend, sessionId: newcomer, sendMode: .code),
+            store.sendGateVerdict(for: cloudSend, sessionId: newcomer),
             .allowed,
             "a plain-chat cloud send contends for nothing"
         )
         XCTAssertEqual(
-            store.sendGateVerdict(for: cloudSend, sessionId: running, sendMode: .code),
+            store.sendGateVerdict(for: cloudSend, sessionId: running),
             .refusedConversationBusy,
             "but it may not double up on its own transcript"
         )
@@ -1482,8 +1481,7 @@ final class CloudActivationEnginePathTests: XCTestCase {
         XCTAssertEqual(
             store.sendGateVerdict(
                 for: TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: false),
-                sessionId: waitingChat,
-                sendMode: .code
+                sessionId: waitingChat
             ),
             .refusedConversationBusy
         )
@@ -1491,8 +1489,7 @@ final class CloudActivationEnginePathTests: XCTestCase {
         XCTAssertEqual(
             store.sendGateVerdict(
                 for: TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: false),
-                sessionId: UUID(),
-                sendMode: .code
+                sessionId: UUID()
             ),
             .allowed
         )
@@ -1516,8 +1513,7 @@ final class CloudActivationEnginePathTests: XCTestCase {
         XCTAssertEqual(
             store.sendGateVerdict(
                 for: TurnAdmission(kind: .localWeights, runsAgentLoop: false),
-                sessionId: UUID(),
-                sendMode: .code
+                sessionId: UUID()
             ),
             .allowed
         )
@@ -1534,16 +1530,18 @@ final class CloudActivationEnginePathTests: XCTestCase {
         XCTAssertEqual(
             store.sendGateVerdict(
                 for: TurnAdmission(kind: .appleFoundationModel, runsAgentLoop: false),
-                sessionId: UUID(),
-                sendMode: .code
+                sessionId: UUID()
             ),
             .refusedAppleFoundationModelBusy(holder: afm)
         )
     }
 
-    /// Two agent turns may share a mode; a second one in a DIFFERENT mode is
-    /// refused and told which mode the live one holds.
-    func testTheSendGateRefusesADifferentAgentModeAndNamesTheHeldMode() {
+    /// A differing agent mode is admitted beside a live agent turn. The mode
+    /// exclusion existed while `activeMode`, plan mode's armed tools and the
+    /// grammar registry were one process-global surface; slice 5b made the
+    /// loaded set per turn and made the registry rebuild defer under a live
+    /// neighbour, so the gate has no mode term any more.
+    func testTheSendGateAdmitsADifferentAgentMode() {
         var store = TurnStore()
         let planTurn = UUID()
         _ = store.begin(
@@ -1553,19 +1551,21 @@ final class CloudActivationEnginePathTests: XCTestCase {
             runsAgentLoop: true,
             agentMode: .plan
         )
-        // Same mode is agreement, so a plan send is admitted (on a cloud backend
-        // so the engine guard does not mask the mode answer).
-        let cloudPlan = TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: true)
+        // Same mode is admitted (on a cloud backend so the engine guard does
+        // not mask the answer).
+        let cloudAgent = TurnAdmission(kind: .cloud(providerId: "synthetic"), runsAgentLoop: true)
         XCTAssertEqual(
-            store.sendGateVerdict(for: cloudPlan, sessionId: UUID(), sendMode: .plan),
+            store.sendGateVerdict(for: cloudAgent, sessionId: UUID()),
             .allowed
         )
-        // A code send is refused, and the verdict says the live turn is a PLAN
-        // one — which is the mode the refusal notice has to name.
+        // A DIFFERENT mode is admitted too.
         XCTAssertEqual(
-            store.sendGateVerdict(for: cloudPlan, sessionId: UUID(), sendMode: .code),
-            .refusedAgentModeConflict(sessions: [planTurn], held: .plan)
+            store.sendGateVerdict(for: cloudAgent, sessionId: UUID()),
+            .allowed
         )
+        // And the live plan turn still locks its OWN conversation's mode.
+        XCTAssertTrue(store.modeChangeLocked(for: planTurn))
+        XCTAssertFalse(store.modeChangeLocked(for: UUID()))
     }
 }
 

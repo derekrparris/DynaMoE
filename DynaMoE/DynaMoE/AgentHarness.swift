@@ -4193,9 +4193,10 @@ public final class AgentHarness {
         // nothing to heal and the rebuild can wait: `grammarSyncDeferred` is armed
         // and the next idle assertion flushes it. When the mode DID move, the
         // rebuild is the mode change's whole point — a plan turn's grammar has to
-        // arrive before its first token — so it proceeds, and the send that moved
-        // it is responsible for not doing so under a live turn (which the send
-        // gate's `agentModeConflicts` already refuses).
+        // arrive before its first token — so it proceeds. The only reader that
+        // matters is the weights engine, and the `isActive` guard above already
+        // refuses the rebuild while it is generating, so a flip cannot land under
+        // a live local turn.
         //
         // A refusal still has to be RECORDED. Returning here without arming the
         // deferral left the mode flip with no pending rebuild at all, so the next

@@ -1771,15 +1771,19 @@ public final class SubagentInstance: Identifiable, ObservableObject {
         report += "### Output:\n```\n\(cleanOut.isEmpty ? stderr : cleanOut)\n```\n"
 
         // Fold in coordinator directive commands (e.g. "run `swift build --verbose`").
-        // Re-check Plan Mode on every directive: if the operator switched to
-        // Plan Mode while this Test Runner was already running, queued
-        // directives must not become an unaudited shell channel.
+        //
+        // The gate is this run's OWN parent mode (`canRunShellCommands`), not
+        // `AgentHarness.shared.activeMode`: that value is process-global and
+        // names the last SEND's mode, so a plan send in another chat would
+        // withhold a live code Test Runner's directives. A plan parent cannot
+        // spawn this pipeline with shell access in the first place, and
+        // `send_subagent_message` refuses to steer a shell-capable run from a
+        // plan turn — those are the two real gates.
         var directiveNotes: [String] = []
         for msg in drainUnconsumedMessages() {
             if let directiveCmd = SubagentToolExecutor.extractShellCommand(from: msg.content) {
-                let inPlanMode = await MainActor.run { AgentHarness.shared.activeMode == .plan }
-                guard canRunShellCommands && !inPlanMode else {
-                    let note = "Directive command `\(directiveCmd)` withheld: Plan Mode is active and cannot execute shell commands."
+                guard canRunShellCommands else {
+                    let note = "Directive command `\(directiveCmd)` withheld: this subagent was spawned from a Plan Mode turn, which cannot execute shell commands."
                     await recordStep(
                         actionName: "shell_run",
                         arguments: ["command": "<withheld in plan mode>"],
