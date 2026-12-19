@@ -579,6 +579,22 @@ struct TurnStore {
     /// but "this conversation has a turn" is one rule with no per-backend
     /// exception to reason about, and the pill is only disabled for the length
     /// of that turn.
+    ///
+    /// `generationTeardownTask` is deliberately NOT a term, and the old
+    /// predicate's comment said it had to be ("a stopped turn still unwinding
+    /// holds the surface with no record left"). What a teardown holds is the
+    /// ENGINE, not this conversation's mode, and the two things a mode change
+    /// writes are safe under it: the conversation's own mode field is what the
+    /// unwinding turn never re-reads (its mode is the identity's, fixed at step
+    /// 0), and the prefix invalidation can only be undone by that turn's late
+    /// `recordTurn`, whose pin is reused only for a token-identical prefix
+    /// (`PrefixCacheManager.findCommonPrefix` compares ids), so a re-pinned
+    /// prefix can never be spliced into a differently-rendered prompt. The
+    /// teardown also still gates the actions that would run a turn under it:
+    /// `handleSendMessage` refuses while it is non-nil, and `/compact` refuses
+    /// for the reason it always did (an unwinding turn can still append
+    /// messages). What it no longer does is disable a mode pill in an idle
+    /// chat, which was the window-wide reading this method exists to drop.
     func modeChangeLocked(for sessionId: UUID?) -> Bool {
         record(sessionId) != nil
     }

@@ -2283,7 +2283,9 @@ final class ServerController: ObservableObject {
     /// flip arms `grammarSyncDeferred` instead of rebuilding, and the restore
     /// puts the client's vocabulary back untouched. The next idle assertion
     /// (a tool dispatch, or a turn's start) re-derives the registry from the
-    /// harness's mode, so the two cannot disagree past that boundary.
+    /// FLUSHING TURN's own mode and set rather than from `activeMode`
+    /// (`flushDeferredGrammarSync(toolSet:mode:)`), so the two cannot disagree
+    /// past that boundary.
     nonisolated private static func withTurnToolMask<T>(
         _ schemas: [GrammarToolSchema],
         _ body: () async throws -> T

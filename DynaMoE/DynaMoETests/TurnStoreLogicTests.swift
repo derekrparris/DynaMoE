@@ -102,7 +102,7 @@ final class TurnStoreLogicTests: XCTestCase {
     func testAParkVouchesForNoGeneration() {
         var store = TurnStore()
         let previous = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
 
         XCTAssertTrue(store.isGenerating)
         XCTAssertNil(store.record(chatA)?.generationId)
@@ -121,7 +121,7 @@ final class TurnStoreLogicTests: XCTestCase {
         _ = store.begin(sessionId: chatA, isContinuation: true, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
         store.setTask(Task<Void, Never> {}, for: chatA)
 
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertNil(store.record(chatA)?.task)
         XCTAssertEqual(store.record(chatA)?.isQueued, true)
     }
@@ -134,8 +134,8 @@ final class TurnStoreLogicTests: XCTestCase {
     /// wait — and the second send it accepted raced the queued one.
     func testAnOuterParkCannotEndTheInnerWaitItPreceded() {
         var store = TurnStore()
-        let outerToken = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
-        let innerToken = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        let outerToken = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
+        let innerToken = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertNotEqual(outerToken, innerToken)
 
         XCTAssertFalse(store.endPark(sessionId: chatA, token: outerToken))
@@ -151,7 +151,7 @@ final class TurnStoreLogicTests: XCTestCase {
     /// retry republished the session and installed a real turn.
     func testAParkCannotEndALaunchedTurn() {
         var store = TurnStore()
-        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         let launched = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
 
         XCTAssertFalse(store.endPark(sessionId: chatA, token: token))
@@ -163,7 +163,7 @@ final class TurnStoreLogicTests: XCTestCase {
     /// store's half is that nothing is left claiming the session).
     func testASingleParkEndsOnItsOwnToken() {
         var store = TurnStore()
-        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertTrue(store.endPark(sessionId: chatA, token: token))
         XCTAssertNil(store.record(chatA))
         XCTAssertFalse(store.isGenerating)
@@ -277,7 +277,7 @@ final class TurnStoreLogicTests: XCTestCase {
     func testLiveSessionIdsIncludesParkedWaits() {
         var store = TurnStore()
         _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
-        _ = store.park(sessionId: chatB, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatB, kind: .localWeights, runsAgentLoop: true)
 
         XCTAssertEqual(store.liveSessionIds, [chatA, chatB])
         XCTAssertEqual(Set(store.parkedSessionIds), [chatB])
@@ -295,7 +295,7 @@ final class TurnStoreLogicTests: XCTestCase {
         store.setTask(Task<Void, Never> {}, for: chatA)
         XCTAssertTrue(store.hasLiveTask)
 
-        _ = store.park(sessionId: chatB, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatB, kind: .localWeights, runsAgentLoop: true)
         XCTAssertTrue(store.hasLiveTask, "chat A's task still counts")
 
         store.end(chatA)
@@ -357,7 +357,7 @@ final class TurnStoreLogicTests: XCTestCase {
     /// moment it launches, so it locks its own conversation for the whole wait.
     func testAParkedSendLocksItsOwnConversationsMode() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
 
         XCTAssertTrue(store.modeChangeLocked(for: chatA))
         XCTAssertFalse(store.modeChangeLocked(for: chatB))
@@ -456,7 +456,7 @@ final class TurnStoreLogicTests: XCTestCase {
     /// fallback is correct for a fresh send and only for one.
     func testAParkWithNoResolvedProfileReportsNone() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertNil(store.sampling(for: chatA))
         XCTAssertNil(store.sampling(for: chatB), "and an unknown conversation reports none")
         XCTAssertNil(store.sampling(for: nil))

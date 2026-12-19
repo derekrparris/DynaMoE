@@ -191,7 +191,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// claim the app produces this state today.
     func testAParkCarriesTheKindOfTheTurnItStandsFor() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .appleFoundationModel, runsAgentLoop: false,)
+        _ = store.park(sessionId: chatA, kind: .appleFoundationModel, runsAgentLoop: false)
 
         XCTAssertTrue(store.hasAppleFoundationModelTurn)
         XCTAssertFalse(store.hasEngineTurn)
@@ -206,7 +206,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// behaviour the old whole-window flag gave every queued send.
     func testAParkedSendStillHoldsTheEngine() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
 
         XCTAssertTrue(store.hasEngineTurn)
         XCTAssertEqual(store.engineSessionIds, [chatA])
@@ -217,7 +217,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// wait that has already given up.
     func testEndingAParkReleasesTheEngine() {
         var store = TurnStore()
-        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertTrue(store.endPark(sessionId: chatA, token: token))
 
         XCTAssertFalse(store.hasEngineTurn)
@@ -235,7 +235,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         var store = TurnStore()
         let running = chatA
         let parked = chatB
-        _ = store.park(sessionId: parked, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: parked, kind: .localWeights, runsAgentLoop: true)
         _ = store.begin(sessionId: running, isContinuation: false, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
         store.setTask(Task<Void, Never> {}, for: running)
 
@@ -247,7 +247,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// cancel the wait it would otherwise launch over.
     func testTheEngineHolderFallsBackToAPark() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
 
         XCTAssertEqual(store.engineSessionId, chatA)
     }
@@ -314,7 +314,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// by any writer until the conversation's next turn or its deletion.
     func testTelemetryLeavesWithItsPark() {
         var store = TurnStore()
-        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         store.setTelemetry(TurnTelemetry(tokensPerSecond: 33, totalTokens: 7), for: chatA)
 
         XCTAssertTrue(store.endPark(sessionId: chatA, token: token))
@@ -373,7 +373,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         var store = TurnStore()
         _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
         _ = store.begin(sessionId: chatB, isContinuation: false, kind: openAI, runsAgentLoop: false, agentMode: .code)
-        _ = store.park(sessionId: chatC, kind: openAI, runsAgentLoop: false,)
+        _ = store.park(sessionId: chatC, kind: openAI, runsAgentLoop: false)
 
         XCTAssertEqual(store.liveSessionIds, [chatA, chatB, chatC])
     }
@@ -1094,7 +1094,7 @@ final class TurnToolSetTests: XCTestCase {
         let built = try XCTUnwrap(store.toolSet(for: chatA))
         built.remove("web_search")
 
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertTrue(
             store.toolSet(for: chatA) === built,
             "the park holds the same set, not a copy and not nil"

@@ -306,7 +306,7 @@ final class TurnStoreGuardStateTests: XCTestCase {
         store.setGuardState(built, for: chatA, generationId: gen0)
 
         // The turn queues behind another conversation's engine turn...
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         // Read at the RECORD, not through `guardState(for:generationId:)`: a park
         // deliberately vouches for no generation (see
         // `testAParkCarriesTheKindOfTheTurnItStandsFor`), and the generation-keyed
@@ -326,7 +326,7 @@ final class TurnStoreGuardStateTests: XCTestCase {
     /// failing, because the fresh send that follows mints its own state anyway.
     func testAParkWithNoExistingRecordStartsClean() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertEqual(store.record(chatA)?.guardState, AgentRunGuardState())
     }
 
@@ -493,7 +493,7 @@ final class TurnStoreGuardStateTests: XCTestCase {
     /// whole wait, even though it no longer blocks a neighbour's send.
     func testAParkedAgentSendLocksItsOwnConversationsMode() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true)
         XCTAssertTrue(store.modeChangeLocked(for: chatA))
         XCTAssertFalse(store.modeChangeLocked(for: chatB))
     }
