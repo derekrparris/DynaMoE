@@ -1163,7 +1163,7 @@ struct ChatDetailView: View {
                         .buttonStyle(.plain)
                         .help("Rename Conversation")
                     }
-                    
+
                     Spacer()
                     
                     if let model = modelName {
@@ -1313,7 +1313,7 @@ struct ChatDetailView: View {
                 .onChange(of: session?.id) { _ in
                     isRenamingSession = false
                 }
-                
+
                 Divider()
 
             // Main Message Content or Empty State (Centered & Constrained to Max Width for Readability)
