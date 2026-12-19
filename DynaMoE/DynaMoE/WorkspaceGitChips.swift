@@ -12,9 +12,16 @@ import SwiftUI
 import AppKit
 
 /// Branch chip + optional PR chip, sized for the toolbar's leading
-/// (`.navigation`) slot — the space the DynaMoE logo used to sit in. Same 8 pt
-/// corner and 6% secondary fill as the ghost-button idiom, not the 12% status
-/// tint of a status chip: this is context, not state.
+/// (`.navigation`) slot. Same 8 pt corner and 6% secondary fill as the
+/// ghost-button idiom, not the 12% status tint of a status chip: this is
+/// context, not state.
+///
+/// The two chips sit inside a glass capsule with an equal 6 pt inset on every
+/// side. `ContentView` hides the system toolbar capsule
+/// (`.sharedBackgroundVisibility(.hidden)`) because it hugs the content
+/// horizontally while padding it vertically, leaving the chips nearly
+/// touching the pill's left and right edges. Drawing the capsule here keeps
+/// all four insets equal regardless of OS or zoom.
 ///
 /// The branch name shows in full up to the zoom-adjusted character budget
 /// (`WorkspaceBranchLabel.characterBudget`) and is middle-truncated beyond
@@ -32,6 +39,8 @@ struct WorkspaceGitChips: View {
             }
         }
         .fixedSize(horizontal: true, vertical: false)
+        .padding(6)
+        .glassEffect(.regular, in: Capsule())
     }
 
     private var branchChip: some View {

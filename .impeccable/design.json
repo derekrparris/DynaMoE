@@ -158,6 +158,14 @@
       "description": "Timeline step: 6 pt status dot, mono step label, tinted pill with matching stroke.",
       "html": "<span class=\"ds-step\"><span class=\"ds-step-dot\"></span>3. grep_search 0.42s</span>",
       "css": ".ds-step { display: inline-flex; align-items: center; gap: 4px; border-radius: 6px; padding: 4px 8px; color: #1D1D1F; font: 600 10.5px 'SF Mono', ui-monospace, monospace; background: rgba(52, 199, 89, 0.08); border: 1px solid rgba(52, 199, 89, 0.2); } .ds-step-dot { width: 6px; height: 6px; border-radius: 50%; background: #34C759; }"
+    },
+    {
+      "name": "Toolbar Git Context",
+      "kind": "chip",
+      "refersTo": "toolbar-git-context",
+      "description": "Branch and optional PR chip in the window toolbar's leading .navigation slot, on a glass capsule with an equal 6 pt inset on every side; neutral 6% secondary fill, 8 pt radius, 4 x 8 pt chip padding.",
+      "html": "<div class=\"ds-git-pill\"><span class=\"ds-git-chip\">129-display-git-status-in-sessions</span><span class=\"ds-git-chip\">#131</span></div>",
+      "css": ".ds-git-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.72); border: 1px solid rgba(0, 0, 0, 0.12); } .ds-git-chip { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 8px; background: rgba(0, 0, 0, 0.06); color: #6E6E73; font: 500 11px 'SF Mono', ui-monospace, monospace; }"
     }
   ],
   "narrative": {

@@ -1945,7 +1945,7 @@ struct SettingsSheetView: View {
 
                 SettingsRow(
                     title: "Show the Open Pull Request in the Toolbar",
-                    subtitle: "Runs `gh pr list` for the checked-out branch, using the GitHub credentials gh stores in ~/.config/gh. Turn off to keep the branch chip only and never spawn gh.",
+                    subtitle: "Runs gh pr list for the checked-out branch, using the GitHub credentials gh stores in ~/.config/gh. Turn off to keep the branch chip only and never spawn gh.",
                     icon: "arrow.triangle.pull",
                     iconTint: .purple
                 ) {

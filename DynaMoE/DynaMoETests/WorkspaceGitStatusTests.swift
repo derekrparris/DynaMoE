@@ -155,7 +155,16 @@ final class WorkspaceGitStatusTests: XCTestCase {
         pullRequestProbe: @escaping WorkspaceGitStatusStore.PullRequestProbe,
         now: @escaping () -> Date = { Date() }
     ) -> WorkspaceGitStatusStore {
-        WorkspaceGitStatusStore(probe: probe, pullRequestProbe: pullRequestProbe, now: now)
+        // Pin the lookup on: the store's production default reads
+        // `UserDefaults.standard`, which in this app-hosted test bundle is the
+        // operator's real domain. Without this the suite flips behaviour (and
+        // can hang on a probe that is never entered) if the toggle is off.
+        WorkspaceGitStatusStore(
+            probe: probe,
+            pullRequestProbe: pullRequestProbe,
+            now: now,
+            pullRequestLookupEnabled: { true }
+        )
     }
 
     func testStatusIsNilForUnknownAndNonRepositoryDirectories() async {
@@ -310,7 +319,8 @@ final class WorkspaceGitStatusTests: XCTestCase {
             }
         )
         let first = Task { await store.refresh(directory: "/tmp/repo") }
-        await gate.waitUntilEntered()
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered, "the PR probe must be entered before the forced refresh queues")
         // The in-flight probe holds the path; this forced call must queue.
         await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
         gate.open()
@@ -361,6 +371,84 @@ final class WorkspaceGitStatusTests: XCTestCase {
         store.prune(keeping: ["/tmp/b"])
         XCTAssertNil(store.status(forDirectory: "/tmp/a"))
         XCTAssertNotNil(store.status(forDirectory: "/tmp/b"))
+    }
+
+    /// A session deleted while its branch probe is running must not have its
+    /// entry resurrected when the probe returns.
+    func testPruneDuringAnInFlightProbeDoesNotResurrectTheEntry() async {
+        let gate = AsyncGate()
+        let store = makeStore(
+            probe: { _ in
+                await gate.wait()
+                return .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil))
+            },
+            pullRequestProbe: { _, _ in .none }
+        )
+        let task = Task { await store.refresh(directory: "/tmp/repo") }
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered, "the probe must be entered before pruning")
+
+        store.prune(keeping: ["/tmp/other"])
+        gate.open()
+        await task.value
+
+        XCTAssertNil(store.status(forDirectory: "/tmp/repo"))
+    }
+
+    /// The same race during the `gh` probe: the branch was already published
+    /// before `gh` ran, so the PR result must not re-insert the pruned entry.
+    func testPruneDuringAnInFlightPullRequestProbeDoesNotResurrectTheEntry() async {
+        let gate = AsyncGate()
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                await gate.wait()
+                return .found(WorkspacePullRequest(number: 1, url: nil))
+            }
+        )
+        let task = Task { await store.refresh(directory: "/tmp/repo") }
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered, "the PR probe must be entered before pruning")
+
+        store.prune(keeping: ["/tmp/other"])
+        gate.open()
+        await task.value
+
+        XCTAssertNil(store.status(forDirectory: "/tmp/repo"))
+    }
+
+    /// A cancelled or timed-out `gh` probe is not evidence about the remote:
+    /// the cached PR stays and the throttle is not stamped, so the next
+    /// refresh asks again instead of suppressing the chip for a minute.
+    func testPullRequestNoAnswerKeepsTheCacheAndDoesNotStampTheThrottle() async {
+        let clock = ValueBox(Date(timeIntervalSince1970: 1_000))
+        let prCalls = ValueBox(0)
+        let result = ValueBox<PullRequestProbeResult>(
+            .found(WorkspacePullRequest(number: 9, url: nil))
+        )
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                prCalls.value += 1
+                return result.value
+            },
+            now: { clock.value }
+        )
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 1)
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.pullRequest?.number, 9)
+
+        clock.value = clock.value.addingTimeInterval(WorkspaceGitStatusStore.pullRequestRefreshInterval + 1)
+        result.value = .noAnswer
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 2)
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.pullRequest?.number, 9,
+                       "a cancelled gh probe must not drop the cached PR")
+
+        // No stamp from the no-answer probe: the throttle still measures from
+        // the first probe, so the same clock asks again.
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 3, "a no-answer probe must not start a throttle window")
     }
 
     // MARK: - Integration against a throwaway repository
@@ -453,29 +541,62 @@ private final class AsyncGate {
     private var isOpen = false
     private var entered = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
-    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
+    private var entryWaiters: [EntryWaiter] = []
 
     func wait() async {
         entered = true
-        for waiter in entryWaiters { waiter.resume() }
+        let pending = entryWaiters
         entryWaiters.removeAll()
+        for waiter in pending { waiter.resume(true) }
         if isOpen { return }
         await withCheckedContinuation { continuation in
             waiters.append(continuation)
         }
     }
 
-    func waitUntilEntered() async {
-        if entered { return }
-        await withCheckedContinuation { continuation in
-            entryWaiters.append(continuation)
+    /// Waits until `wait()` has been entered, bounded by `timeout`. Returns
+    /// false on timeout so a regression fails the test instead of parking on a
+    /// continuation nothing will resume.
+    func waitUntilEntered(timeout: Duration = .seconds(5)) async -> Bool {
+        if entered { return true }
+        return await withCheckedContinuation { continuation in
+            let waiter = EntryWaiter(continuation: continuation)
+            entryWaiters.append(waiter)
+            waiter.timeout = Task { [weak self, weak waiter] in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled, let self, let waiter else { return }
+                self.timeout(waiter)
+            }
         }
+    }
+
+    private func timeout(_ waiter: EntryWaiter) {
+        entryWaiters.removeAll { $0 === waiter }
+        waiter.resume(false)
     }
 
     func open() {
         isOpen = true
         for waiter in waiters { waiter.resume() }
         waiters.removeAll()
+    }
+}
+
+@MainActor
+private final class EntryWaiter {
+    private let continuation: CheckedContinuation<Bool, Never>
+    private var finished = false
+    var timeout: Task<Void, Never>?
+
+    init(continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ value: Bool) {
+        guard !finished else { return }
+        finished = true
+        timeout?.cancel()
+        continuation.resume(returning: value)
     }
 }
 

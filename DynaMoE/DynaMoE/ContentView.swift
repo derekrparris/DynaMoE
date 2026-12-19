@@ -412,6 +412,15 @@ struct ContentView: View {
         guard let sessionId, let ended = turns.record(sessionId) else { return }
         turns.end(sessionId)
         activityRegistry.end(sessionId: sessionId)
+        // A turn can move the checkout (a branch switch, a commit, a PR the
+        // agent opened): re-derive the toolbar's git context and force the PR
+        // probe so a PR opened this turn shows at once. Only for the
+        // conversation on screen; a background turn ending says nothing
+        // about the visible checkout, and forcing there would spawn `gh` for
+        // no reason.
+        if sessionId == (selectedSessionId ?? sessions.first?.id) {
+            refreshVisibleGit(forcePullRequest: true)
+        }
         // The engine may now be idle while a CLOUD turn is still running in
         // another conversation, and the `.onChange(of: isGeneratingText)`
         // observer only fires when the LAST turn anywhere ends — so a stopped
@@ -824,12 +833,17 @@ struct ContentView: View {
         Task { await gitStatusStore.refresh(directory: directory, forcePullRequest: forcePullRequest) }
     }
 
-    /// The toolbar's git tick: an initial forced probe, then a slow re-probe
-    /// while the app is active. Kept out of the `.task` closure so the view
-    /// builder does not have to type-check the loop.
+    /// The toolbar's git tick: an initial probe, then a slow re-probe while the
+    /// app is active. Kept out of the `.task` closure so the view builder does
+    /// not have to type-check the loop.
+    ///
+    /// The initial probe is not forced: the store asks `gh` the first time a
+    /// directory is seen (no cached answer) or when its branch changed, and
+    /// throttles the rest, so switching between conversations that share a
+    /// repository does not spawn `gh` on every switch.
     private func runGitRefreshLoop(directory: String) async {
         guard !directory.isEmpty else { return }
-        await gitStatusStore.refresh(directory: directory, forcePullRequest: true)
+        await gitStatusStore.refresh(directory: directory)
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(15))
             guard !Task.isCancelled, NSApplication.shared.isActive else { continue }
@@ -3000,13 +3014,16 @@ struct ContentView: View {
                     }
             }
             // The window title is hidden (the chat header already names the
-            // session), and the toolbar's leading edge — the space the DynaMoE
-            // logo used to occupy — now carries the session's git context: the
-            // checked-out branch (up to 80 characters, middle-truncated beyond
-            // that) with the open pull request to its right. `.navigation`
-            // rather than `.principal`: the principal slot centers its item,
-            // and the operator wants the chips left-justified. Nothing renders
-            // for a session whose working directory is not a repository.
+            // session), and the toolbar's leading edge now carries the
+            // session's git context: the checked-out branch (up to 80
+            // characters, middle-truncated beyond that) with the open pull
+            // request to its right. `.navigation` rather than `.principal`:
+            // the principal slot centers its item, and the operator wants the
+            // chips left-justified. The pill is drawn inside
+            // `WorkspaceGitChips` so its 6 pt inset is ours and equal on every
+            // side; hiding the system shared background stops a second capsule
+            // from hugging the chips horizontally. Nothing renders for a
+            // session whose working directory is not a repository.
             .toolbar(removing: .title)
             .toolbar {
                 ToolbarItem(placement: .navigation) {
@@ -3014,6 +3031,7 @@ struct ContentView: View {
                         WorkspaceGitChips(status: git, zoomScale: zoomManager.zoomScale)
                     }
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
 
             if let hud = zoomManager.hudText {
@@ -3224,10 +3242,6 @@ struct ContentView: View {
                 if interruptSendTask == nil && generationTeardownTask == nil {
                     reconcileEngineWithSelection()
                 }
-                // A turn can move the checkout (a branch switch, a commit, a
-                // PR opened by the agent): re-derive the toolbar's git context,
-                // forcing the PR probe so a PR opened this turn shows at once.
-                refreshVisibleGit(forcePullRequest: true)
             }
         }
         .onChange(of: turboModeForNotice) { previous, current in
@@ -3283,10 +3297,10 @@ struct ContentView: View {
         }
         // Git context refresh: on appear / session switch / folder change (the
         // task id carries all three), then a slow tick while the app is active.
-        // Turn end forces the PR probe too (see the observer above); activation
-        // only re-asks git, and the store's 60 s throttle covers `gh`. The
-        // store's compare-before-publish keeps the tick from churning the
-        // window.
+        // A turn ending in the visible conversation forces the PR probe (see
+        // `endTurn`); activation only re-asks git, and the store's 60 s
+        // throttle covers `gh`. The store's compare-before-publish keeps the
+        // tick from churning the window.
         .task(id: gitRefreshTaskId) {
             gitStatusStore.prune(keeping: knownGitDirectories)
             await runGitRefreshLoop(directory: visibleGitDirectory)

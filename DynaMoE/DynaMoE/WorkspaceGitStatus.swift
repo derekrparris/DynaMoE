@@ -4,10 +4,9 @@
 //
 //  The checked-out branch (and the open pull request on it, when there is one)
 //  for a conversation's working directory. The window toolbar's leading
-//  (`.navigation`) slot draws it — the space the DynaMoE logo used to sit in —
-//  so the operator can see which checkout the agent's tools will touch before
-//  a turn runs. `.principal` was rejected: it centers its item, and the chips
-//  are wanted left-justified.
+//  (`.navigation`) slot draws it so the operator can see which checkout the
+//  agent's tools will touch before a turn runs. `.principal` was rejected: it
+//  centers its item, and the chips are wanted left-justified.
 //
 //  Nothing here is persisted: the value is a property of the directory on disk,
 //  not of the conversation, and it is re-derived whenever the directory could
@@ -63,6 +62,12 @@ nonisolated enum PullRequestProbeResult: Equatable, Sendable {
     /// failed. The store keeps the last known value rather than flickering the
     /// chip off on a transient error.
     case failed
+    /// The probe learned nothing about the remote: `gh` timed out (124), the
+    /// child was cancelled (130), or the task was cancelled before it spawned.
+    /// The store must not stamp the throttle window or drop the cached PR:
+    /// a session switch cancels the probe mid-flight, and the next refresh
+    /// should ask again rather than wait a minute.
+    case noAnswer
 }
 
 // MARK: - Pure parsing
@@ -113,10 +118,12 @@ nonisolated enum WorkspaceGitProbe {
     /// `git symbolic-ref --quiet --short HEAD` answers three things with its
     /// exit code: 0 with the branch name on stdout, 1 when HEAD is detached
     /// (`--quiet` turns the "not a symbolic ref" complaint into a silent
-    /// failure), and 128 when the directory is not in a work tree at all.
-    /// 124 (timeout) and 130 (cancelled) are "no answer" — the probe learned
-    /// nothing about the directory, so the caller must not overwrite what it
-    /// already knew.
+    /// failure), and 128 when the directory is not in a work tree at all,
+    /// including a `safe.directory` dubious-ownership refusal, which also
+    /// returns 128 and therefore degrades to "not a repository" (nothing
+    /// rendered rather than branch-only). 124 (timeout) and 130 (cancelled)
+    /// are "no answer": the probe learned nothing about the directory, so the
+    /// caller must not overwrite what it already knew.
     static func interpretSymbolicRef(exitCode: Int32, stdout: String) -> SymbolicRefOutcome {
         let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         switch exitCode {
@@ -194,7 +201,9 @@ enum WorkspaceGitProbeRunner {
             return nil
         } catch {
             // A missing directory throws at launch: that IS an answer about
-            // the directory — there is no repository there.
+            // the directory: there is no repository there. A `git` refusal
+            // (exit 128, including a `safe.directory` dubious-ownership
+            // check) is mapped to `.notARepository` below and hides the chip.
             return .notARepository
         }
         switch WorkspaceGitProbe.interpretSymbolicRef(exitCode: ref.exitCode, stdout: ref.stdout) {
@@ -231,30 +240,40 @@ enum WorkspaceGitProbeRunner {
     ///
     /// `gh` is optional: a machine without it, without an authenticated
     /// session, or on a non-GitHub remote gets `.failed`, which the store
-    /// treats as "keep what you had". Credentials stay stripped by
-    /// `toolEnvironment()`; `gh` reads its own stored auth from
-    /// `~/.config/gh/hosts.yml` via HOME, which is preserved.
+    /// treats as "keep what you had". A cancelled or timed-out child is
+    /// `.noAnswer` instead (see `PullRequestProbeResult.noAnswer`). Credentials
+    /// stay stripped by `toolEnvironment()`; `gh` reads its own stored auth
+    /// from `~/.config/gh/hosts.yml` via HOME, which is preserved.
     static func probePullRequest(directory: String, branch: String) async -> PullRequestProbeResult {
         let url = URL(fileURLWithPath: directory, isDirectory: true)
         var environment = ControlledProcessRunner.toolEnvironment()
         environment["GH_PROMPT_DISABLED"] = "1"
         environment["GH_NO_UPDATE_NOTIFIER"] = "1"
         environment["NO_COLOR"] = "1"
-        guard let result = try? await AgentHarness.runProcess(
-            executableURL: envURL,
-            arguments: [
-                "gh", "pr", "list",
-                "--head=\(branch)",
-                "--state", "open",
-                "--json", "number,url",
-                "--limit", "1"
-            ],
-            currentDirectory: url,
-            timeoutSeconds: 10,
-            environment: environment
-        ), result.exitCode == 0 else {
+        let result: (exitCode: Int32, stdout: String, stderr: String)
+        do {
+            result = try await AgentHarness.runProcess(
+                executableURL: envURL,
+                arguments: [
+                    "gh", "pr", "list",
+                    "--head=\(branch)",
+                    "--state", "open",
+                    "--json", "number,url",
+                    "--limit", "1"
+                ],
+                currentDirectory: url,
+                timeoutSeconds: 10,
+                environment: environment
+            )
+        } catch is CancellationError {
+            return .noAnswer
+        } catch {
             return .failed
         }
+        if result.exitCode == 124 || result.exitCode == 130 {
+            return .noAnswer
+        }
+        guard result.exitCode == 0 else { return .failed }
         if let pr = WorkspaceGitProbe.parsePullRequestList(result.stdout) {
             return .found(pr)
         }
@@ -295,6 +314,10 @@ final class WorkspaceGitStatusStore: ObservableObject {
     /// Settings toggle takes effect on the next probe without a restart.
     private let pullRequestLookupEnabled: () -> Bool
     private var inFlight: Set<String> = []
+    /// The directories the last `prune(keeping:)` retained. A refresh already
+    /// in flight when its directory was pruned checks this when the probe
+    /// returns and stays silent instead of re-inserting the entry.
+    private var retainedDirectories: Set<String>?
     /// Directories that asked for a forced PR probe while one was already
     /// running. The in-flight call re-runs once when it finishes: dropping the
     /// request would leave a PR the agent just opened invisible until the
@@ -332,6 +355,7 @@ final class WorkspaceGitStatusStore: ObservableObject {
     /// forever. Called when the visible conversation changes, with the folders
     /// the app still knows about.
     func prune(keeping directories: Set<String>) {
+        retainedDirectories = directories
         // Assign only when something is actually dropped: `states` is
         // `@Published`, and a no-op reassignment would re-render the window on
         // every session switch.
@@ -371,6 +395,9 @@ final class WorkspaceGitStatusStore: ObservableObject {
             // exactly as they were.
             return
         }
+        // A session deleted while the probe ran pruned this path; do not
+        // resurrect it when the probe returns.
+        guard isRetained(path) else { return }
 
         switch probed {
         case .notARepository:
@@ -414,8 +441,10 @@ final class WorkspaceGitStatusStore: ObservableObject {
 
             let result = await pullRequestProbe(path, git.branch)
             // The branch can move while `gh` runs; a result for the old branch
-            // must not land on the new one.
-            guard lastProbedBranch[path] == git.branch else { return }
+            // must not land on the new one. A path pruned while `gh` ran must
+            // not be resurrected either.
+            guard isRetained(path), lastProbedBranch[path] == git.branch else { return }
+            if result == .noAnswer { return }
             // Stamped on `.failed` too, on purpose: a missing `gh`, a logged-out
             // session or a non-GitHub remote fails every time, and retrying on
             // each tick would spawn a doomed child every 15 s. A transient
@@ -434,8 +463,15 @@ final class WorkspaceGitStatusStore: ObservableObject {
                 // Keep the last known value; a transient `gh` failure must not
                 // flicker the chip off.
                 break
+            case .noAnswer:
+                // Returned above without stamping the throttle.
+                break
             }
         }
+    }
+
+    private func isRetained(_ path: String) -> Bool {
+        retainedDirectories?.contains(path) ?? true
     }
 
     private func publish(_ state: WorkspaceGitState, for path: String) {
