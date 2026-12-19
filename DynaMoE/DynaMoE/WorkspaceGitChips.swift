@@ -11,6 +11,23 @@
 import SwiftUI
 import AppKit
 
+/// The toolbar's git context as a view: observes the store itself so
+/// `ContentView` does not have to. `ContentView` is a 10,000-line body that
+/// re-evaluates on every streaming token; observing the store there would
+/// invalidate all of it on every branch change. The observation lives here,
+/// where the only thing that redraws is the chip row.
+struct WorkspaceGitToolbarItem: View {
+    let directory: String
+    let zoomScale: CGFloat
+    @ObservedObject private var store = WorkspaceGitStatusStore.shared
+
+    var body: some View {
+        if let status = store.status(forDirectory: directory) {
+            WorkspaceGitChips(status: status, zoomScale: zoomScale)
+        }
+    }
+}
+
 /// Branch chip + optional PR chip, sized for the toolbar's leading
 /// (`.navigation`) slot. Same 8 pt corner and 6% secondary fill as the
 /// ghost-button idiom, not the 12% status tint of a status chip: this is

@@ -418,7 +418,12 @@ struct ContentView: View {
         // conversation on screen; a background turn ending says nothing
         // about the visible checkout, and forcing there would spawn `gh` for
         // no reason.
-        if sessionId == (selectedSessionId ?? sessions.first?.id) {
+        // Resolved through `activeSessionBinding`, the same way the toolbar
+        // and the composer resolve it: `selectedSessionId` can name a
+        // conversation that is no longer in `sessions`, and the binding falls
+        // back to the first one while a bare `selectedSessionId ?? first`
+        // would compare against the stale id and never match.
+        if sessionId == activeSessionBinding.wrappedValue?.id {
             refreshVisibleGit(forcePullRequest: true)
         }
         // The engine may now be idle while a CLOUD turn is still running in
@@ -631,11 +636,14 @@ struct ContentView: View {
     @ObservedObject private var zoomManager = AppZoomManager.shared
     @ObservedObject private var sessionStore = ChatSessionStore.shared
     /// The toolbar's git context (branch + open PR), keyed by the resolved
-    /// working directory of the conversation on screen. Observed here because
-    /// the toolbar is where the chips are drawn; the store publishes only on a
-    /// real change, so the 15 s tick never re-renders the window when nothing
-    /// moved.
-    @ObservedObject private var gitStatusStore = WorkspaceGitStatusStore.shared
+    /// working directory of the conversation on screen. A plain reference, not
+    /// `@ObservedObject`: `ContentView` is the WRITER only (refresh, prune) and
+    /// never reads the store from `body` — the chips are drawn by
+    /// `WorkspaceGitToolbarItem`, which observes it. Same discipline as
+    /// `activityRegistry`: observing here would invalidate this 10,000-line
+    /// body on every branch change, and `body` already re-evaluates per
+    /// streaming token.
+    private let gitStatusStore = WorkspaceGitStatusStore.shared
     @ObservedObject var localModelManager: LocalModelManager = LocalModelManager.shared
     @State private var activeLoadedModelPath: String? = nil
     /// The path whose engine, summary, and tokenizer are actually installed.
@@ -802,7 +810,15 @@ struct ContentView: View {
     /// conversation's resolved folder plus the default workspace. Handed to the
     /// store so entries for folders no conversation points at any more are
     /// dropped — the store is keyed by folder and lives for the whole process.
-    private var knownGitDirectories: Set<String> {
+    ///
+    /// Computed only inside the refresh closures, never as an `onChange` key:
+    /// `body` re-evaluates on every streaming token (`sessionPersistRevision`
+    /// bumps per token), and rebuilding this set there is O(sessions) work for
+    /// a value that only moves when a conversation is added, removed or
+    /// re-foldered. The 15 s tick prunes instead, so a deleted off-screen
+    /// conversation's entry lingers at most one tick — it is not drawn
+    /// anywhere in the meantime.
+    private func knownGitDirectories() -> Set<String> {
         var directories = Set<String>()
         for session in sessions {
             let directory = resolvedWorkingDirectory(for: session)
@@ -847,6 +863,11 @@ struct ContentView: View {
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(15))
             guard !Task.isCancelled, NSApplication.shared.isActive else { continue }
+            // Prune here rather than from an `onChange` key in `body`: the
+            // directory set is O(sessions) to build and `body` re-evaluates on
+            // every streaming token. Once a tick is enough — a deleted
+            // off-screen conversation's entry is not drawn anywhere.
+            gitStatusStore.prune(keeping: knownGitDirectories())
             await gitStatusStore.refresh(directory: directory)
         }
     }
@@ -3013,23 +3034,48 @@ struct ContentView: View {
                         refreshCloudReasoningCache()
                     }
             }
-            // The window title is hidden (the chat header already names the
-            // session), and the toolbar's leading edge now carries the
-            // session's git context: the checked-out branch (up to 80
-            // characters, middle-truncated beyond that) with the open pull
-            // request to its right. `.navigation` rather than `.principal`:
-            // the principal slot centers its item, and the operator wants the
-            // chips left-justified. The pill is drawn inside
-            // `WorkspaceGitChips` so its 6 pt inset is ours and equal on every
-            // side; hiding the system shared background stops a second capsule
-            // from hugging the chips horizontally. Nothing renders for a
-            // session whose working directory is not a repository.
+            // The window title is hidden (the chat header names the session,
+            // not the app), and the toolbar carries two things:
+            //
+            // - `.principal`: the app's identity mark, the logo + "DynaMoE"
+            //   that `2fb23bd` moved here when the sidebar dropped its
+            //   duplicate. It is the only place the main window names the app,
+            //   and the violet→indigo gradient is reserved for identity marks.
+            //   The git chips do NOT go here: `.principal` centers its item.
+            // - `.navigation`: the session's git context — the checked-out
+            //   branch (up to 80 characters, middle-truncated beyond that)
+            //   with the open pull request to its right, left-justified.
+            //
+            // The pill is drawn inside `WorkspaceGitChips` so its 6 pt inset is
+            // ours and equal on every side; hiding the system shared background
+            // stops a second capsule from hugging the chips horizontally.
+            // Nothing renders for a session whose working directory is not a
+            // repository.
             .toolbar(removing: .title)
             .toolbar {
-                ToolbarItem(placement: .navigation) {
-                    if let git = gitStatusStore.status(forDirectory: visibleGitDirectory) {
-                        WorkspaceGitChips(status: git, zoomScale: zoomManager.zoomScale)
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "circle.hexagongrid.circle.fill")
+                            .font(.system(size: max(11, 15 * zoomManager.zoomScale)))
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [.purple, .indigo, .blue],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        Text("DynaMoE")
+                            .font(.system(size: max(11, 14 * zoomManager.zoomScale), weight: .bold))
                     }
+                    .padding(.horizontal, 10)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("DynaMoE")
+                }
+                ToolbarItem(placement: .navigation) {
+                    WorkspaceGitToolbarItem(
+                        directory: visibleGitDirectory,
+                        zoomScale: zoomManager.zoomScale
+                    )
                 }
                 .sharedBackgroundVisibility(.hidden)
             }
@@ -3302,16 +3348,8 @@ struct ContentView: View {
         // throttle covers `gh`. The store's compare-before-publish keeps the
         // tick from churning the window.
         .task(id: gitRefreshTaskId) {
-            gitStatusStore.prune(keeping: knownGitDirectories)
+            gitStatusStore.prune(keeping: knownGitDirectories())
             await runGitRefreshLoop(directory: visibleGitDirectory)
-        }
-        // The task id above carries the visible conversation, so deleting a
-        // conversation that is NOT on screen would otherwise leave its
-        // directory's entry in the store until the next selection change.
-        // Pruning on the directory set itself keeps the store to the folders
-        // the app can still show.
-        .onChange(of: knownGitDirectories) { _, directories in
-            gitStatusStore.prune(keeping: directories)
         }
     }
 

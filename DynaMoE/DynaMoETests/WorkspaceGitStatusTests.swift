@@ -557,6 +557,54 @@ final class WorkspaceGitStatusTests: XCTestCase {
                        "the waiting refresh must publish after the cancelled holder exits")
     }
 
+    /// A cancelled waiter must not stay parked until the holder's probe
+    /// finishes: the session switch cancels the toolbar's `.task` while it is
+    /// parked on the in-flight pass, and a non-cancellation-aware continuation
+    /// would hold it for the holder's full timeout.
+    func testACancelledWaiterIsReleasedWithoutWaitingForTheHolder() async {
+        let gate = AsyncGate()
+        let store = makeStore(
+            probe: { _ in
+                await gate.wait()
+                return .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil))
+            },
+            pullRequestProbe: { _, _ in .none }
+        )
+        let holder = Task { await store.refresh(directory: "/tmp/repo") }
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered, "the probe must be entered before the waiter arrives")
+
+        let waiter = Task { await store.refresh(directory: "/tmp/repo") }
+        // Let the waiter park on the in-flight pass.
+        for _ in 0..<20 { await Task.yield() }
+        waiter.cancel()
+        // The holder is still held on the gate: if the waiter only woke when
+        // the holder finished, this would never return.
+        await waiter.value
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.branch, nil,
+                       "the cancelled waiter must not have published")
+
+        gate.open()
+        await holder.value
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.branch, "main")
+    }
+
+    /// A launch failure is an answer about the directory only when the folder
+    /// is gone. A missing `git` binary or a sandbox refusal says nothing about
+    /// the checkout, and treating it as `.notARepository` would clear the
+    /// store's cached branch and PR.
+    func testALaunchFailureIsNotARepositoryOnlyWhenTheFolderIsGone() async throws {
+        let missing = URL(fileURLWithPath: "/tmp/dynamoe-gitstatus-gone-\(UUID().uuidString)")
+        XCTAssertEqual(WorkspaceGitProbeRunner.launchFailure(for: missing), .notARepository)
+
+        let present = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dynamoe-gitstatus-present-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: present, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: present) }
+        XCTAssertNil(WorkspaceGitProbeRunner.launchFailure(for: present),
+                     "a launch failure in an existing folder is no answer, not 'not a repository'")
+    }
+
     /// With the `gh` lookup off, the PR probe is never spawned and a cached PR
     /// is dropped from the published state.
     func testPullRequestLookupDisabledSkipsGhAndClearsTheChip() async {

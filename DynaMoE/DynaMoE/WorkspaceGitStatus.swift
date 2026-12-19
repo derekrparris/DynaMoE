@@ -222,11 +222,14 @@ enum WorkspaceGitProbeRunner {
             // already cancelled, and a cancelled child comes back as 130.
             return nil
         } catch {
-            // A missing directory throws at launch: that IS an answer about
-            // the directory: there is no repository there. A `git` refusal
-            // (exit 128, including a `safe.directory` dubious-ownership
-            // check) is mapped to `.notARepository` below and hides the chip.
-            return .notARepository
+            // A launch failure is an answer about the directory only when the
+            // directory is gone: a missing folder has no repository in it. A
+            // `git` refusal (exit 128, including a `safe.directory`
+            // dubious-ownership check) is mapped to `.notARepository` below
+            // and hides the chip. Any other failure to launch `git` (the
+            // binary missing, a sandbox refusal) says nothing about the
+            // checkout, so it is "no answer" and the store keeps its cache.
+            return launchFailure(for: url)
         }
         switch WorkspaceGitProbe.interpretSymbolicRef(exitCode: ref.exitCode, stdout: ref.stdout) {
         case .branch(let name):
@@ -244,7 +247,7 @@ enum WorkspaceGitProbeRunner {
             } catch is CancellationError {
                 return nil
             } catch {
-                return .notARepository
+                return launchFailure(for: url)
             }
             if shaResult.exitCode == 124 || shaResult.exitCode == 130 { return nil }
             guard shaResult.exitCode == 0 else { return .notARepository }
@@ -256,6 +259,15 @@ enum WorkspaceGitProbeRunner {
         case .noAnswer:
             return nil
         }
+    }
+
+    /// What a failed launch says about the directory: `.notARepository` when
+    /// the folder is gone (there is no repository there), `nil` ("no answer")
+    /// otherwise. A missing `git` binary or a sandbox refusal is not evidence
+    /// about the checkout, and treating it as one would clear the store's
+    /// cached branch and PR.
+    static func launchFailure(for url: URL) -> WorkspaceGitState? {
+        FileManager.default.fileExists(atPath: url.path) ? nil : .notARepository
     }
 
     /// `gh pr list --head=<branch> --state open --json number,url,updatedAt
@@ -356,7 +368,7 @@ final class WorkspaceGitStatusStore: ObservableObject {
     /// directory was already running. They wait for the in-flight pass to
     /// finish and then run their own, so a session switch that cancels the
     /// previous `.task` mid-probe cannot leave a shared directory stale.
-    private var refreshWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var refreshWaiters: [String: [RefreshWaiter]] = [:]
     private var lastProbedBranch: [String: String] = [:]
     private var lastPullRequestProbe: [String: Date] = [:]
     /// Consecutive `.noAnswer` (timed out) results per directory, so a network
@@ -446,9 +458,27 @@ final class WorkspaceGitStatusStore: ObservableObject {
         }
     }
 
+    /// Parks until the in-flight pass for `path` finishes, or until this task
+    /// is cancelled. Cancellation-aware on purpose: a session switch cancels
+    /// the toolbar's `.task` while it is parked here, and a non-cancellation-
+    /// aware continuation would keep it parked until the holder's probe
+    /// finished (bounded by the probe timeouts, but needless).
     private func waitForInFlight(_ path: String) async {
-        await withCheckedContinuation { continuation in
-            refreshWaiters[path, default: []].append(continuation)
+        let waiter = RefreshWaiter()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                waiter.park(continuation)
+                if !waiter.isFinished {
+                    refreshWaiters[path, default: []].append(waiter)
+                }
+            }
+        } onCancel: {
+            // `onCancel` is nonisolated and may run on any thread, so it
+            // resumes the waiter directly rather than touching the main-actor
+            // list. `resume` is idempotent, so a `finishInFlight` that got
+            // there first is harmless; the stale array entry is dropped by
+            // the next `finishInFlight` for this path.
+            waiter.resume()
         }
     }
 
@@ -576,5 +606,48 @@ final class WorkspaceGitStatusStore: ObservableObject {
     private func publish(_ state: WorkspaceGitState, for path: String) {
         guard states[path] != state else { return }
         states[path] = state
+    }
+}
+
+/// One parked ordinary refresh. A lock-guarded box rather than a main-actor
+/// type: the cancellation handler runs on whatever thread cancelled the task
+/// and resumes it directly. `resume` is idempotent, so the cancellation
+/// handler and `finishInFlight` can race and the continuation is still resumed
+/// exactly once.
+private nonisolated final class RefreshWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var finished = false
+
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+
+    /// Stores the continuation, or resumes it at once when the waiter was
+    /// already finished (cancelled before it could park).
+    func park(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            continuation.resume()
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func resume() {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume()
     }
 }
