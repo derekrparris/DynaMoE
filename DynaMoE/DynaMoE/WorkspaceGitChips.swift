@@ -11,10 +11,15 @@
 import SwiftUI
 import AppKit
 
-/// Branch chip + optional PR chip, sized for the toolbar's principal slot
-/// (same 8 pt corner, same 6% secondary fill). The branch name shows in full
-/// up to 80 characters and is middle-truncated beyond that; the PR chip stays
-/// to its right.
+/// Branch chip + optional PR chip, sized for the toolbar's leading
+/// (`.navigation`) slot — the space the DynaMoE logo used to sit in. Same 8 pt
+/// corner and 6% secondary fill as the ghost-button idiom, not the 12% status
+/// tint of a status chip: this is context, not state.
+///
+/// The branch name shows in full up to the zoom-adjusted character budget
+/// (`WorkspaceBranchLabel.characterBudget`) and is middle-truncated beyond
+/// that, so the chip's rendered width stays bounded at every zoom level; the
+/// tooltip carries the full name. The PR chip stays to its right.
 struct WorkspaceGitChips: View {
     let status: WorkspaceGitStatus
     let zoomScale: CGFloat
@@ -34,7 +39,10 @@ struct WorkspaceGitChips: View {
             Image(systemName: "arrow.triangle.branch")
                 .font(.system(size: max(8, 10 * zoomScale), weight: .semibold))
                 .foregroundColor(.secondary)
-            Text(WorkspaceBranchLabel.display(status.branch))
+            Text(WorkspaceBranchLabel.display(
+                status.branch,
+                maxCharacters: WorkspaceBranchLabel.characterBudget(zoomScale: zoomScale)
+            ))
                 .font(.system(size: max(9, 11 * zoomScale), weight: .medium, design: .monospaced))
                 .foregroundColor(.secondary)
                 .lineLimit(1)

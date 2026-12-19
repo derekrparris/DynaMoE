@@ -199,6 +199,10 @@ struct SettingsSheetView: View {
     @AppStorage("dynamoe_agent_turbo_mode") private var isTurboModeEnabled: Bool = false
     @AppStorage("dynamoe_agent_grammar_masking") private var isGrammarMaskingEnabled: Bool = true
     @AppStorage(MCPManager.workspaceKey) private var agentWorkingDirectory: String = ""
+    /// Opt-out for the toolbar's `gh pr list` lookup. Absent (the default) is
+    /// on; the store reads the same key on every refresh, so a flip takes
+    /// effect on the next probe without a restart.
+    @AppStorage(WorkspaceGitSettings.pullRequestLookupKey) private var gitPullRequestLookup: Bool = true
     // Delegated runs (SUBAGENTS.md §11). The master switch is read by
     // `AgentHarness.toolUnavailableReason` at discover/load/call time, so it
     // takes effect on the next turn; `onChange` only withdraws a tool that was
@@ -1935,6 +1939,19 @@ struct SettingsSheetView: View {
                             .foregroundColor(.secondary)
                         }
                     }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    title: "Show the Open Pull Request in the Toolbar",
+                    subtitle: "Runs `gh pr list` for the checked-out branch, using the GitHub credentials gh stores in ~/.config/gh. Turn off to keep the branch chip only and never spawn gh.",
+                    icon: "arrow.triangle.pull",
+                    iconTint: .purple
+                ) {
+                    Toggle("Show the Open Pull Request in the Toolbar", isOn: $gitPullRequestLookup)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
                 }
             }
 

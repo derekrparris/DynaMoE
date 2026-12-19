@@ -789,6 +789,20 @@ struct ContentView: View {
         resolvedWorkingDirectory(for: activeSessionBinding.wrappedValue)
     }
 
+    /// Every directory the app can still show git context for: each
+    /// conversation's resolved folder plus the default workspace. Handed to the
+    /// store so entries for folders no conversation points at any more are
+    /// dropped — the store is keyed by folder and lives for the whole process.
+    private var knownGitDirectories: Set<String> {
+        var directories = Set<String>()
+        for session in sessions {
+            let directory = resolvedWorkingDirectory(for: session)
+            if !directory.isEmpty { directories.insert(directory) }
+        }
+        if !agentWorkingDirectory.isEmpty { directories.insert(agentWorkingDirectory) }
+        return directories
+    }
+
     /// The identity of the git refresh task: the conversation and its folder.
     /// A computed property rather than an inline interpolation in `.task(id:)`
     /// so the view builder does not have to type-check the expression.
@@ -797,7 +811,14 @@ struct ContentView: View {
     }
 
     /// Re-derives the toolbar's git context for the conversation on screen.
-    private func refreshVisibleGit(forcePullRequest: Bool = true) {
+    ///
+    /// The branch probe runs every time (one `git symbolic-ref`); the `gh` PR
+    /// probe is throttled to once a minute unless `forcePullRequest` is set.
+    /// Activation does NOT force it — the throttle already covers a minute-old
+    /// answer, and forcing on every activation would spawn `gh` (a network call
+    /// with the operator's stored credentials) each time the app comes forward.
+    /// Turn end does force it: that is when the agent may have opened a PR.
+    private func refreshVisibleGit(forcePullRequest: Bool = false) {
         let directory = visibleGitDirectory
         guard !directory.isEmpty else { return }
         Task { await gitStatusStore.refresh(directory: directory, forcePullRequest: forcePullRequest) }
@@ -2991,7 +3012,6 @@ struct ContentView: View {
                 ToolbarItem(placement: .navigation) {
                     if let git = gitStatusStore.status(forDirectory: visibleGitDirectory) {
                         WorkspaceGitChips(status: git, zoomScale: zoomManager.zoomScale)
-                            .transition(.opacity)
                     }
                 }
             }
@@ -3205,8 +3225,9 @@ struct ContentView: View {
                     reconcileEngineWithSelection()
                 }
                 // A turn can move the checkout (a branch switch, a commit, a
-                // PR opened by the agent): re-derive the toolbar's git context.
-                refreshVisibleGit()
+                // PR opened by the agent): re-derive the toolbar's git context,
+                // forcing the PR probe so a PR opened this turn shows at once.
+                refreshVisibleGit(forcePullRequest: true)
             }
         }
         .onChange(of: turboModeForNotice) { previous, current in
@@ -3221,8 +3242,8 @@ struct ContentView: View {
                 // Retry a history load that failed or never ran, so a transient
                 // read failure does not hide every conversation for the whole run.
                 Task { await loadPersistedSessionsIfNeeded() }
-                // The operator is about to look at the toolbar: re-ask git and
-                // gh rather than trust a minute-old answer.
+                // The operator is about to look at the toolbar: re-ask git,
+                // and `gh` when its minute is up (the store's throttle).
                 refreshVisibleGit()
             } else {
                 flushSessionPersist()
@@ -3262,10 +3283,12 @@ struct ContentView: View {
         }
         // Git context refresh: on appear / session switch / folder change (the
         // task id carries all three), then a slow tick while the app is active.
-        // Activation and turn end force the PR probe too (see the observers
-        // above); the store's compare-before-publish keeps the tick from
-        // churning the window.
+        // Turn end forces the PR probe too (see the observer above); activation
+        // only re-asks git, and the store's 60 s throttle covers `gh`. The
+        // store's compare-before-publish keeps the tick from churning the
+        // window.
         .task(id: gitRefreshTaskId) {
+            gitStatusStore.prune(keeping: knownGitDirectories)
             await runGitRefreshLoop(directory: visibleGitDirectory)
         }
     }

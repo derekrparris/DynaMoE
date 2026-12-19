@@ -51,8 +51,15 @@ final class WorkspaceGitStatusTests: XCTestCase {
 
     func testNotARepositoryExitCodes() {
         XCTAssertEqual(WorkspaceGitProbe.interpretSymbolicRef(exitCode: 128, stdout: ""), .notARepository)
-        XCTAssertEqual(WorkspaceGitProbe.interpretSymbolicRef(exitCode: 124, stdout: ""), .notARepository)
-        XCTAssertEqual(WorkspaceGitProbe.interpretSymbolicRef(exitCode: 130, stdout: ""), .notARepository)
+        XCTAssertEqual(WorkspaceGitProbe.interpretSymbolicRef(exitCode: 2, stdout: ""), .notARepository)
+    }
+
+    /// 124 (timeout) and 130 (cancelled) are "no answer", not evidence about
+    /// the directory: the store must keep what it had rather than publish
+    /// "not a repository".
+    func testTimeoutAndCancellationAreNoAnswer() {
+        XCTAssertEqual(WorkspaceGitProbe.interpretSymbolicRef(exitCode: 124, stdout: ""), .noAnswer)
+        XCTAssertEqual(WorkspaceGitProbe.interpretSymbolicRef(exitCode: 130, stdout: ""), .noAnswer)
     }
 
     func testExitZeroWithBlankOutputIsNotARepository() {
@@ -74,6 +81,20 @@ final class WorkspaceGitStatusTests: XCTestCase {
         XCTAssertTrue(shown.contains("…"))
         XCTAssertTrue(shown.hasPrefix("aaaa"))
         XCTAssertTrue(shown.hasSuffix("bbbb"))
+    }
+
+    /// The chip's font is monospaced and scales with zoom, so the character
+    /// budget has to shrink in inverse proportion: 80 characters at 1.0 is
+    /// ~544 pt, and the same 80 at 2.5 would be ~1360 pt and push the toolbar
+    /// into overflow.
+    func testBranchCharacterBudgetShrinksWithZoom() {
+        XCTAssertEqual(WorkspaceBranchLabel.characterBudget(zoomScale: 1.0), 80)
+        XCTAssertEqual(WorkspaceBranchLabel.characterBudget(zoomScale: 2.0), 40)
+        XCTAssertEqual(WorkspaceBranchLabel.characterBudget(zoomScale: 2.5), 32)
+        // The 0.6 zoom floor clamps the font at 9 pt, so the budget stays at
+        // the 80-character cap rather than growing past it.
+        XCTAssertEqual(WorkspaceBranchLabel.characterBudget(zoomScale: 0.6), 80)
+        XCTAssertGreaterThanOrEqual(WorkspaceBranchLabel.characterBudget(zoomScale: 3.0), 8)
     }
 
     func testBranchLabelKeepsBothEndsOfALongName() {
@@ -107,6 +128,24 @@ final class WorkspaceGitStatusTests: XCTestCase {
         let pr = WorkspaceGitProbe.parsePullRequestList(#"[{"number":7}]"#)
         XCTAssertEqual(pr?.number, 7)
         XCTAssertNil(pr?.url)
+    }
+
+    /// `URL(string:)` accepts scheme-less and non-http strings; the chip would
+    /// enable and `NSWorkspace.shared.open` would fail silently. Only https is
+    /// a usable link.
+    func testPullRequestListRejectsNonHTTPSURLs() {
+        XCTAssertNil(WorkspaceGitProbe.parsePullRequestList(
+            #"[{"number":1,"url":"github.com/o/r/pull/1"}]"#
+        )?.url)
+        XCTAssertNil(WorkspaceGitProbe.parsePullRequestList(
+            #"[{"number":1,"url":"javascript:alert(1)"}]"#
+        )?.url)
+        XCTAssertNil(WorkspaceGitProbe.parsePullRequestList(
+            #"[{"number":1,"url":"http://github.com/o/r/pull/1"}]"#
+        )?.url)
+        XCTAssertEqual(WorkspaceGitProbe.parsePullRequestList(
+            #"[{"number":1,"url":"HTTPS://github.com/o/r/pull/1"}]"#
+        )?.url?.scheme?.lowercased(), "https")
     }
 
     // MARK: - Store
@@ -153,9 +192,11 @@ final class WorkspaceGitStatusTests: XCTestCase {
     }
 
     func testBranchChangeClearsTheOldPullRequestBeforeReprobing() async {
-        var branch = "feature/a"
+        // A reference box rather than a captured `var`: the probe closure is
+        // sendable, and mutating a captured var after capture is a warning.
+        let branch = ValueBox("feature/a")
         let store = makeStore(
-            probe: { _ in .repository(WorkspaceGitStatus(branch: branch, isDetached: false, pullRequest: nil)) },
+            probe: { _ in .repository(WorkspaceGitStatus(branch: branch.value, isDetached: false, pullRequest: nil)) },
             pullRequestProbe: { _, b in
                 b == "feature/a"
                     ? .found(WorkspacePullRequest(number: 1, url: nil))
@@ -165,65 +206,161 @@ final class WorkspaceGitStatusTests: XCTestCase {
         await store.refresh(directory: "/tmp/repo")
         XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.pullRequest?.number, 1)
 
-        branch = "feature/b"
+        branch.value = "feature/b"
         await store.refresh(directory: "/tmp/repo")
         XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.branch, "feature/b")
         XCTAssertNil(store.status(forDirectory: "/tmp/repo")?.pullRequest)
     }
 
     func testFailedPullRequestProbeKeepsTheLastKnownValue() async {
-        var result: PullRequestProbeResult = .found(WorkspacePullRequest(number: 9, url: nil))
+        let result = ValueBox<PullRequestProbeResult>(.found(WorkspacePullRequest(number: 9, url: nil)))
         let store = makeStore(
             probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
-            pullRequestProbe: { _, _ in result }
+            pullRequestProbe: { _, _ in result.value }
         )
         await store.refresh(directory: "/tmp/repo")
         XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.pullRequest?.number, 9)
 
-        result = .failed
+        result.value = .failed
         await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
         XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.pullRequest?.number, 9,
                        "a transient gh failure must not flicker the chip off")
     }
 
     func testPullRequestProbeIsThrottledWithinTheInterval() async {
-        var clock = Date(timeIntervalSince1970: 1_000)
-        var prCalls = 0
+        let clock = ValueBox(Date(timeIntervalSince1970: 1_000))
+        let prCalls = ValueBox(0)
         let store = makeStore(
             probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
             pullRequestProbe: { _, _ in
-                prCalls += 1
+                prCalls.value += 1
                 return .none
             },
-            now: { clock }
+            now: { clock.value }
         )
         await store.refresh(directory: "/tmp/repo")
-        XCTAssertEqual(prCalls, 1)
+        XCTAssertEqual(prCalls.value, 1)
 
-        clock = clock.addingTimeInterval(10)
+        clock.value = clock.value.addingTimeInterval(10)
         await store.refresh(directory: "/tmp/repo")
-        XCTAssertEqual(prCalls, 1, "within the interval the PR probe is not re-asked")
+        XCTAssertEqual(prCalls.value, 1, "within the interval the PR probe is not re-asked")
 
-        clock = clock.addingTimeInterval(WorkspaceGitStatusStore.pullRequestRefreshInterval)
+        clock.value = clock.value.addingTimeInterval(WorkspaceGitStatusStore.pullRequestRefreshInterval)
         await store.refresh(directory: "/tmp/repo")
-        XCTAssertEqual(prCalls, 2, "past the interval the PR probe runs again")
+        XCTAssertEqual(prCalls.value, 2, "past the interval the PR probe runs again")
 
         await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
-        XCTAssertEqual(prCalls, 3, "force skips the throttle")
+        XCTAssertEqual(prCalls.value, 3, "force skips the throttle")
     }
 
     func testDetachedHeadSkipsThePullRequestProbe() async {
-        var prCalls = 0
+        let prCalls = ValueBox(0)
         let store = makeStore(
             probe: { _ in .repository(WorkspaceGitStatus(branch: "abc1234", isDetached: true, pullRequest: nil)) },
             pullRequestProbe: { _, _ in
-                prCalls += 1
+                prCalls.value += 1
                 return .none
             }
         )
         await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
-        XCTAssertEqual(prCalls, 0)
+        XCTAssertEqual(prCalls.value, 0)
         XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.isDetached, true)
+    }
+
+    // MARK: - Store: no answer, queued force, opt-out, pruning
+
+    /// A cancelled or timed-out probe must not wipe the published state: the
+    /// session-switch path cancels a probe mid-flight, and two sessions can
+    /// share a directory.
+    func testNoAnswerKeepsTheLastPublishedState() async {
+        let probeResult = ValueBox<WorkspaceGitState?>(
+            .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil))
+        )
+        let store = makeStore(
+            probe: { _ in probeResult.value },
+            pullRequestProbe: { _, _ in .none }
+        )
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.branch, "main")
+
+        probeResult.value = nil
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.branch, "main",
+                       "a cancelled probe is not evidence that the directory stopped being a repository")
+
+        // The branch is still known, so a later probe that returns the same
+        // branch is not treated as a branch change.
+        probeResult.value = .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil))
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.branch, "main")
+    }
+
+    /// A forced refresh that lands while a probe is in flight is queued, not
+    /// dropped: the running probe may have started before the branch moved and
+    /// its completion stamps the 60 s throttle.
+    func testForcedRefreshDuringAnInFlightProbeIsQueued() async {
+        let gate = AsyncGate()
+        let prCalls = ValueBox(0)
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                prCalls.value += 1
+                await gate.wait()
+                return .none
+            }
+        )
+        let first = Task { await store.refresh(directory: "/tmp/repo") }
+        await gate.waitUntilEntered()
+        // The in-flight probe holds the path; this forced call must queue.
+        await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
+        gate.open()
+        await first.value
+        // Let the queued re-run finish: the deferred re-run is a fresh Task on
+        // the main actor, so yield until it has run (bounded, never a hang).
+        var spins = 0
+        while prCalls.value < 2 && spins < 200 {
+            await Task.yield()
+            spins += 1
+        }
+        XCTAssertEqual(prCalls.value, 2, "the forced request must re-run after the in-flight probe finishes")
+    }
+
+    /// With the `gh` lookup off, the PR probe is never spawned and a cached PR
+    /// is dropped from the published state.
+    func testPullRequestLookupDisabledSkipsGhAndClearsTheChip() async {
+        let enabled = ValueBox(true)
+        let prCalls = ValueBox(0)
+        let store = WorkspaceGitStatusStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                prCalls.value += 1
+                return .found(WorkspacePullRequest(number: 5, url: nil))
+            },
+            pullRequestLookupEnabled: { enabled.value }
+        )
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.pullRequest?.number, 5)
+
+        enabled.value = false
+        await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
+        XCTAssertEqual(prCalls.value, 1, "gh must not be spawned with the lookup off")
+        XCTAssertNil(store.status(forDirectory: "/tmp/repo")?.pullRequest)
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.branch, "main",
+                       "the branch chip stays")
+    }
+
+    func testPruneDropsEntriesForUnknownDirectories() async {
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in .none }
+        )
+        await store.refresh(directory: "/tmp/a")
+        await store.refresh(directory: "/tmp/b")
+        XCTAssertNotNil(store.status(forDirectory: "/tmp/a"))
+
+        store.prune(keeping: ["/tmp/b"])
+        XCTAssertNil(store.status(forDirectory: "/tmp/a"))
+        XCTAssertNotNil(store.status(forDirectory: "/tmp/b"))
     }
 
     // MARK: - Integration against a throwaway repository
@@ -231,7 +368,7 @@ final class WorkspaceGitStatusTests: XCTestCase {
     func testProbeReportsTheCheckedOutBranch() async {
         let state = await WorkspaceGitProbeRunner.probe(directory: repository.path)
         guard case .repository(let status) = state else {
-            return XCTFail("expected a repository, got \(state)")
+            return XCTFail("expected a repository, got \(String(describing: state))")
         }
         XCTAssertEqual(status.branch, "main")
         XCTAssertFalse(status.isDetached)
@@ -241,7 +378,7 @@ final class WorkspaceGitStatusTests: XCTestCase {
         try await git(["checkout", "-b", "feature/x"], in: repository)
         let state = await WorkspaceGitProbeRunner.probe(directory: repository.path)
         guard case .repository(let status) = state else {
-            return XCTFail("expected a repository, got \(state)")
+            return XCTFail("expected a repository, got \(String(describing: state))")
         }
         XCTAssertEqual(status.branch, "feature/x")
     }
@@ -250,10 +387,12 @@ final class WorkspaceGitStatusTests: XCTestCase {
         try await git(["checkout", "--detach"], in: repository)
         let state = await WorkspaceGitProbeRunner.probe(directory: repository.path)
         guard case .repository(let status) = state else {
-            return XCTFail("expected a repository, got \(state)")
+            return XCTFail("expected a repository, got \(String(describing: state))")
         }
         XCTAssertTrue(status.isDetached)
-        XCTAssertEqual(status.branch.count, 7, "rev-parse --short gives a 7-char SHA here")
+        // `rev-parse --short` honours `core.abbrev` and auto-extends in large
+        // repositories, so the length is a floor, not a constant.
+        XCTAssertGreaterThanOrEqual(status.branch.count, 7)
         XCTAssertTrue(status.branch.allSatisfy { $0.isHexDigit })
     }
 
@@ -278,7 +417,13 @@ final class WorkspaceGitStatusTests: XCTestCase {
     private func git(_ arguments: [String], in directory: URL) async throws -> (Int32, String, String) {
         var args = arguments
         if args.first == "commit" {
-            args = ["-c", "user.name=DynaMoE Tests", "-c", "user.email=tests@dynamoe.invalid"] + args
+            args = [
+                "-c", "user.name=DynaMoE Tests",
+                "-c", "user.email=tests@dynamoe.invalid",
+                // A developer with global commit signing would otherwise fail
+                // the fixture on a missing key or a pinentry prompt.
+                "-c", "commit.gpgsign=false"
+            ] + args
         }
         return try await AgentHarness.runProcess(
             executableURL: URL(fileURLWithPath: "/usr/bin/git"),
@@ -286,6 +431,51 @@ final class WorkspaceGitStatusTests: XCTestCase {
             currentDirectory: directory,
             timeoutSeconds: 60
         )
+    }
+}
+
+/// A reference box for state the test mutates between calls and the store's
+/// sendable closures read. A captured `var` would warn ("mutated after capture
+/// by sendable closure") and is not a legal way to share state.
+@MainActor
+private final class ValueBox<Value> {
+    var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
+/// A one-shot gate for holding a probe in flight while the test issues a
+/// second refresh against the same directory.
+@MainActor
+private final class AsyncGate {
+    private var isOpen = false
+    private var entered = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        entered = true
+        for waiter in entryWaiters { waiter.resume() }
+        entryWaiters.removeAll()
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { continuation in
+            entryWaiters.append(continuation)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        for waiter in waiters { waiter.resume() }
+        waiters.removeAll()
     }
 }
 
