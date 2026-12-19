@@ -62,15 +62,18 @@ nonisolated enum PullRequestProbeResult: Equatable, Sendable {
     /// failed. The store keeps the last known value rather than flickering the
     /// chip off on a transient error.
     case failed
-    /// The probe learned nothing about the remote: `gh` timed out (124), the
-    /// child was cancelled (130), or the task was cancelled before it spawned.
-    /// The store does not stamp the throttle window or drop the cached PR on
-    /// the first no-answers: a session switch cancels the probe mid-flight,
-    /// and the next refresh should ask again rather than wait a minute. After
-    /// `WorkspaceGitStatusStore.noAnswerBackoffThreshold` consecutive
-    /// no-answers it backs off anyway, because a network hang times out every
-    /// attempt and would otherwise spawn a doomed `gh` on every 15 s tick.
+    /// `gh` timed out (124): the network may be hanging, so the answer is not
+    /// evidence about the remote. The store keeps the cache and does not stamp
+    /// the throttle on the first timeout. After
+    /// `WorkspaceGitStatusStore.noAnswerBackoffThreshold` consecutive timeouts
+    /// it backs off, because a hanging network times out every attempt and
+    /// would otherwise spawn a doomed `gh` on every 15 s tick.
     case noAnswer
+    /// The child was cancelled (130) or the task was cancelled before it
+    /// spawned. A session switch cancels the probe mid-flight, so this is not
+    /// evidence of a hanging network: the store keeps the cache, does not
+    /// stamp the throttle, and leaves the consecutive-timeout streak alone.
+    case cancelled
 }
 
 // MARK: - Pure parsing
@@ -260,8 +263,8 @@ enum WorkspaceGitProbeRunner {
     ///
     /// `gh` is optional: a machine without it, without an authenticated
     /// session, or on a non-GitHub remote gets `.failed`, which the store
-    /// treats as "keep what you had". A cancelled or timed-out child is
-    /// `.noAnswer` instead (see `PullRequestProbeResult.noAnswer`). Credentials
+    /// treats as "keep what you had". A timed-out child is `.noAnswer` and a
+    /// cancelled one is `.cancelled` (see `PullRequestProbeResult`). Credentials
     /// stay stripped by `toolEnvironment()`; `gh` reads its own stored auth
     /// from `~/.config/gh/hosts.yml` via HOME, which is preserved.
     static func probePullRequest(directory: String, branch: String) async -> PullRequestProbeResult {
@@ -286,13 +289,12 @@ enum WorkspaceGitProbeRunner {
                 environment: environment
             )
         } catch is CancellationError {
-            return .noAnswer
+            return .cancelled
         } catch {
             return .failed
         }
-        if result.exitCode == 124 || result.exitCode == 130 {
-            return .noAnswer
-        }
+        if result.exitCode == 124 { return .noAnswer }
+        if result.exitCode == 130 { return .cancelled }
         guard result.exitCode == 0 else { return .failed }
         if let pr = WorkspaceGitProbe.parsePullRequestList(result.stdout) {
             return .found(pr)
@@ -325,9 +327,10 @@ final class WorkspaceGitStatusStore: ObservableObject {
     /// minute unless something forces it (turn end, branch change).
     static let pullRequestRefreshInterval: TimeInterval = 60
 
-    /// How many consecutive `.noAnswer` PR probes start a throttle window.
-    /// One is not enough (a single cancellation is the session-switch path),
-    /// two is (a second timeout in a row is a hang, not a coincidence).
+    /// How many consecutive `.noAnswer` (timed out) PR probes start a throttle
+    /// window. One is not enough (a single transient timeout is not a hang),
+    /// two is. Cancellations do not count: they are the session-switch path,
+    /// not evidence about the remote.
     static let noAnswerBackoffThreshold = 2
 
     @Published private(set) var states: [String: WorkspaceGitState] = [:]
@@ -349,11 +352,17 @@ final class WorkspaceGitStatusStore: ObservableObject {
     /// throttle expires (up to a minute), which is exactly the case the
     /// turn-end observer exists for.
     private var pendingForced: Set<String> = []
+    /// Callers that asked for an ordinary refresh while a probe for the same
+    /// directory was already running. They wait for the in-flight pass to
+    /// finish and then run their own, so a session switch that cancels the
+    /// previous `.task` mid-probe cannot leave a shared directory stale.
+    private var refreshWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var lastProbedBranch: [String: String] = [:]
     private var lastPullRequestProbe: [String: Date] = [:]
-    /// Consecutive `.noAnswer` results per directory, so a network hang backs
-    /// off instead of spawning a doomed `gh` every 15 s. Any real answer
-    /// (found, none, failed) resets it.
+    /// Consecutive `.noAnswer` (timed out) results per directory, so a network
+    /// hang backs off instead of spawning a doomed `gh` every 15 s. Any real
+    /// answer (found, none, failed) resets it; a cancelled probe leaves it
+    /// alone.
     private var consecutiveNoAnswers: [String: Int] = [:]
     private var pullRequestCache: [String: WorkspacePullRequest] = [:]
 
@@ -403,28 +412,50 @@ final class WorkspaceGitStatusStore: ObservableObject {
     /// change, where the operator is about to look at the toolbar and a
     /// minute-old answer is not good enough.
     func refresh(directory path: String, forcePullRequest: Bool = false) async {
-        guard !path.isEmpty else { return }
+        guard !path.isEmpty, !Task.isCancelled, isRetained(path) else { return }
         guard !inFlight.contains(path) else {
             // A forced request that lands while a probe is running is queued,
             // not dropped: the running probe may have started before the
             // branch moved, and its completion stamps the throttle.
-            if forcePullRequest { pendingForced.insert(path) }
+            if forcePullRequest {
+                pendingForced.insert(path)
+            } else {
+                // An ordinary refresh must not be dropped either: a session
+                // switch cancels the previous `.task` while its probe for a
+                // shared directory is still unwinding, and the new task's
+                // initial refresh would otherwise be lost until the 15 s tick.
+                await waitForInFlight(path)
+                await refresh(directory: path, forcePullRequest: false)
+            }
             return
         }
         inFlight.insert(path)
-        defer { inFlight.remove(path) }
+        defer { finishInFlight(path) }
 
         // A queued forced request re-runs in THIS task rather than in a
         // detached `Task`, so it is cancelled with the caller (the toolbar's
-        // `.task(id:)` on a session switch) instead of outliving the view.
-        var force = forcePullRequest
+        // `.task(id:)` on a session switch) instead of outliving the view. A
+        // forced request left behind by a cancelled holder is picked up by
+        // the next caller, including a waiting ordinary refresh.
+        var force = forcePullRequest || pendingForced.remove(path) != nil
         while true {
             await refreshOnce(directory: path, forcePullRequest: force)
-            // Drain the queued request either way; do not start another pass
-            // when the caller's task was cancelled while the probe ran.
-            guard pendingForced.remove(path) != nil, !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return }
+            guard pendingForced.remove(path) != nil else { return }
             force = true
         }
+    }
+
+    private func waitForInFlight(_ path: String) async {
+        await withCheckedContinuation { continuation in
+            refreshWaiters[path, default: []].append(continuation)
+        }
+    }
+
+    private func finishInFlight(_ path: String) {
+        inFlight.remove(path)
+        let waiters = refreshWaiters.removeValue(forKey: path) ?? []
+        for waiter in waiters { waiter.resume() }
     }
 
     /// One probe pass: the branch always, the PR when due. Split out of
@@ -492,9 +523,16 @@ final class WorkspaceGitStatusStore: ObservableObject {
             // underneath this call today. The check stays for a caller that
             // ever splits the branch and PR probes.
             guard isRetained(path), lastProbedBranch[path] == git.branch else { return }
+            if result == .cancelled {
+                // A session switch cancels the child mid-flight; that is not
+                // evidence of a hanging network. Keep the cache, and leave
+                // the throttle and the timeout streak alone.
+                return
+            }
             if result == .noAnswer {
-                // Back off after a streak: a network hang times out every
-                // attempt, and the tick would otherwise spawn `gh` every 15 s.
+                // Back off after a streak of timeouts: a network hang times
+                // out every attempt, and the tick would otherwise spawn `gh`
+                // every 15 s.
                 let count = (consecutiveNoAnswers[path] ?? 0) + 1
                 consecutiveNoAnswers[path] = count
                 if count >= Self.noAnswerBackoffThreshold {
@@ -520,6 +558,9 @@ final class WorkspaceGitStatusStore: ObservableObject {
             case .failed:
                 // Keep the last known value; a transient `gh` failure must not
                 // flicker the chip off.
+                break
+            case .cancelled:
+                // Returned above without stamping the throttle or touching the streak.
                 break
             case .noAnswer:
                 // Returned above without stamping the throttle.

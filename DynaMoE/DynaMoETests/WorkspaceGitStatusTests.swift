@@ -364,6 +364,45 @@ final class WorkspaceGitStatusTests: XCTestCase {
         XCTAssertEqual(prCalls.value, 5, "the streak restarted at one after the real answer")
     }
 
+    /// A cancelled PR probe (a session switch) is not a timeout: it must not
+    /// advance the no-answer streak or start the throttle window.
+    func testCancelledPullRequestProbesDoNotCountTowardBackoff() async {
+        let clock = ValueBox(Date(timeIntervalSince1970: 1_000))
+        let prCalls = ValueBox(0)
+        let result = ValueBox<PullRequestProbeResult>(.cancelled)
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                prCalls.value += 1
+                return result.value
+            },
+            now: { clock.value }
+        )
+        // Three cancellations in a row must not trip the two-timeout backoff.
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 1)
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 2)
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 3, "cancellations must not start a throttle window")
+
+        // A timeout after cancellations is still streak one, not a backoff.
+        result.value = .noAnswer
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 4)
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 5)
+
+        // Two consecutive timeouts stamp the throttle.
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 5, "two consecutive timeouts must back off")
+    }
+
     func testPullRequestProbeIsThrottledWithinTheInterval() async {
         let clock = ValueBox(Date(timeIntervalSince1970: 1_000))
         let prCalls = ValueBox(0)
@@ -453,14 +492,69 @@ final class WorkspaceGitStatusTests: XCTestCase {
         await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
         gate.open()
         await first.value
-        // Let the queued re-run finish: the deferred re-run is a fresh Task on
-        // the main actor, so yield until it has run (bounded, never a hang).
+        // Let the queued re-run finish: it runs in the first refresh's loop,
+        // so yield until it has run (bounded, never a hang).
         var spins = 0
         while prCalls.value < 2 && spins < 200 {
             await Task.yield()
             spins += 1
         }
         XCTAssertEqual(prCalls.value, 2, "the forced request must re-run after the in-flight probe finishes")
+    }
+
+    /// An ordinary refresh that lands while a probe for the same directory is
+    /// in flight must run after it, not be dropped.
+    func testOrdinaryRefreshDuringAnInFlightProbeIsQueued() async {
+        let gate = AsyncGate()
+        let probeCalls = ValueBox(0)
+        let store = makeStore(
+            probe: { _ in
+                probeCalls.value += 1
+                return .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil))
+            },
+            pullRequestProbe: { _, _ in
+                await gate.wait()
+                return .none
+            }
+        )
+        let first = Task { await store.refresh(directory: "/tmp/repo") }
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered, "the PR probe must be entered before the second refresh arrives")
+        let second = Task { await store.refresh(directory: "/tmp/repo") }
+        // Let the second refresh register as a waiter on the in-flight pass.
+        for _ in 0..<20 { await Task.yield() }
+        gate.open()
+        await first.value
+        await second.value
+        XCTAssertEqual(probeCalls.value, 2,
+                       "an ordinary refresh arriving during an in-flight probe must run after it")
+    }
+
+    /// The shared-directory session-switch path: the previous `.task` is
+    /// cancelled mid-probe, and the new task's initial refresh must still run
+    /// and publish after the cancelled holder exits.
+    func testOrdinaryRefreshDuringACancelledInFlightProbeStillRuns() async {
+        let gate = AsyncGate()
+        let store = makeStore(
+            probe: { _ in
+                await gate.wait()
+                if Task.isCancelled { return nil }
+                return .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil))
+            },
+            pullRequestProbe: { _, _ in .none }
+        )
+        let first = Task { await store.refresh(directory: "/tmp/repo") }
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered, "the probe must be entered before the second refresh arrives")
+        let second = Task { await store.refresh(directory: "/tmp/repo") }
+        // Let the second refresh register as a waiter on the in-flight pass.
+        for _ in 0..<20 { await Task.yield() }
+        first.cancel()
+        gate.open()
+        await first.value
+        await second.value
+        XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.branch, "main",
+                       "the waiting refresh must publish after the cancelled holder exits")
     }
 
     /// With the `gh` lookup off, the PR probe is never spawned and a cached PR
