@@ -2,17 +2,19 @@
 //  WorkspaceGitChips.swift
 //  DynaMoE
 //
-//  The chat header's git context: the checked-out branch, and the open pull
+//  The window toolbar's git context: the checked-out branch, and the open pull
 //  request on it when there is one. Drawn only when the session's working
-//  directory is inside a git repository; `ChatDetailView` passes nothing
-//  otherwise, so a non-repo session's header is unchanged.
+//  directory is inside a git repository; `ContentView` passes nothing
+//  otherwise, so a non-repo session's toolbar is unchanged.
 //
 
 import SwiftUI
 import AppKit
 
-/// Branch chip + optional PR chip, sized for the header row beside the model
-/// pill (same 8 pt corner, same 6% secondary fill).
+/// Branch chip + optional PR chip, sized for the toolbar's principal slot
+/// (same 8 pt corner, same 6% secondary fill). The branch name shows in full
+/// up to 80 characters and is middle-truncated beyond that; the PR chip stays
+/// to its right.
 struct WorkspaceGitChips: View {
     let status: WorkspaceGitStatus
     let zoomScale: CGFloat
@@ -32,12 +34,11 @@ struct WorkspaceGitChips: View {
             Image(systemName: "arrow.triangle.branch")
                 .font(.system(size: max(8, 10 * zoomScale), weight: .semibold))
                 .foregroundColor(.secondary)
-            Text(status.branch)
+            Text(WorkspaceBranchLabel.display(status.branch))
                 .font(.system(size: max(9, 11 * zoomScale), weight: .medium, design: .monospaced))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(maxWidth: max(80, 150 * zoomScale), alignment: .leading)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)

@@ -2,9 +2,10 @@
 //  WorkspaceGitStatusTests.swift
 //  DynaMoETests
 //
-//  Pure-logic coverage for the chat header's git context: the probe's parsing,
-//  the store's publish discipline and PR bookkeeping, and an integration pass
-//  against a throwaway repository. No model, no Metal, no window.
+//  Pure-logic coverage for the toolbar's git context: the probe's parsing, the
+//  branch label's 80-character cap, the store's publish discipline and PR
+//  bookkeeping, and an integration pass against a throwaway repository. No
+//  model, no Metal, no window.
 //
 
 import XCTest
@@ -56,6 +57,31 @@ final class WorkspaceGitStatusTests: XCTestCase {
 
     func testExitZeroWithBlankOutputIsNotARepository() {
         XCTAssertEqual(WorkspaceGitProbe.interpretSymbolicRef(exitCode: 0, stdout: "  \n"), .notARepository)
+    }
+
+    // MARK: - Branch label
+
+    func testBranchUpTo80CharactersIsShownInFull() {
+        let eighty = String(repeating: "a", count: 80)
+        XCTAssertEqual(WorkspaceBranchLabel.display("main"), "main")
+        XCTAssertEqual(WorkspaceBranchLabel.display(eighty), eighty)
+    }
+
+    func testBranchLongerThan80IsMiddleTruncated() {
+        let branch = String(repeating: "a", count: 50) + String(repeating: "b", count: 50)
+        let shown = WorkspaceBranchLabel.display(branch)
+        XCTAssertEqual(shown.count, 80)
+        XCTAssertTrue(shown.contains("…"))
+        XCTAssertTrue(shown.hasPrefix("aaaa"))
+        XCTAssertTrue(shown.hasSuffix("bbbb"))
+    }
+
+    func testBranchLabelKeepsBothEndsOfALongName() {
+        let branch = "129-display-git-status-in-sessions-" + String(repeating: "x", count: 60) + "-tail"
+        let shown = WorkspaceBranchLabel.display(branch)
+        XCTAssertEqual(shown.count, 80)
+        XCTAssertTrue(shown.hasPrefix("129-display-git"))
+        XCTAssertTrue(shown.hasSuffix("-tail"))
     }
 
     // MARK: - Parsing: gh pr list

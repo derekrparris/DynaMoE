@@ -3,9 +3,9 @@
 //  DynaMoE
 //
 //  The checked-out branch (and the open pull request on it, when there is one)
-//  for a conversation's working directory. The chat header draws it beside the
-//  session title so the operator can see which checkout the agent's tools will
-//  touch before a turn runs.
+//  for a conversation's working directory. The window toolbar's principal slot
+//  draws it (where the DynaMoE logo used to sit) so the operator can see which
+//  checkout the agent's tools will touch before a turn runs.
 //
 //  Nothing here is persisted: the value is a property of the directory on disk,
 //  not of the conversation, and it is re-derived whenever the directory could
@@ -26,7 +26,7 @@ nonisolated struct WorkspacePullRequest: Equatable, Sendable {
     var url: URL?
 }
 
-/// What the header needs to know about a repository checkout.
+/// What the toolbar needs to know about a repository checkout.
 nonisolated struct WorkspaceGitStatus: Equatable, Sendable {
     /// The branch name, or the short commit SHA when HEAD is detached.
     var branch: String
@@ -36,7 +36,7 @@ nonisolated struct WorkspaceGitStatus: Equatable, Sendable {
 
 /// The probe's answer for one directory. `.notARepository` is a real answer
 /// (the directory is not inside a git work tree, or no longer exists), not a
-/// failure: the header draws nothing for it.
+/// failure: the toolbar draws nothing for it.
 nonisolated enum WorkspaceGitState: Equatable, Sendable {
     case notARepository
     case repository(WorkspaceGitStatus)
@@ -54,6 +54,21 @@ nonisolated enum PullRequestProbeResult: Equatable, Sendable {
 
 // MARK: - Pure parsing
 
+/// The branch text the toolbar shows: the full name up to 80 characters.
+/// Longer names are middle-truncated, matching the chip's `.middle` mode, so
+/// the head (the ticket number) and the tail (the slug) both survive.
+nonisolated enum WorkspaceBranchLabel {
+    static let maxCharacters = 80
+
+    static func display(_ branch: String, maxCharacters: Int = maxCharacters) -> String {
+        guard branch.count > maxCharacters, maxCharacters > 1 else { return branch }
+        let keep = maxCharacters - 1          // one character goes to the ellipsis
+        let head = keep / 2
+        let tail = keep - head
+        return String(branch.prefix(head)) + "…" + String(branch.suffix(tail))
+    }
+}
+
 nonisolated enum SymbolicRefOutcome: Equatable, Sendable {
     case branch(String)
     case detached
@@ -68,7 +83,7 @@ nonisolated enum WorkspaceGitProbe {
     /// (`--quiet` turns the "not a symbolic ref" complaint into a silent
     /// failure), and 128 when the directory is not in a work tree at all.
     /// Anything else (124 timeout, 130 cancelled) is treated as "no repository"
-    /// — the header shows nothing rather than guessing.
+    /// — the toolbar shows nothing rather than guessing.
     static func interpretSymbolicRef(exitCode: Int32, stdout: String) -> SymbolicRefOutcome {
         let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         switch exitCode {
@@ -102,7 +117,7 @@ nonisolated private struct PullRequestListRow: Decodable {
 
 // MARK: - Process probe
 
-/// Runs the two child processes the header needs. `@MainActor` because
+/// Runs the two child processes the toolbar needs. `@MainActor` because
 /// `AgentHarness.runProcess` is (the harness class takes the default actor);
 /// the child itself runs on a background queue inside `runProcess`, so the main
 /// actor is only parked across the `await`.
@@ -184,13 +199,13 @@ enum WorkspaceGitProbeRunner {
 
 // MARK: - Store
 
-/// The header's read model for git context, keyed by the resolved working
+/// The toolbar's read model for git context, keyed by the resolved working
 /// directory (a property of the directory, not the conversation: two sessions
 /// in one repo share an entry).
 ///
 /// Mirrors `SessionActivityRegistry`'s write discipline: every publish is
 /// compare-before-write, so the 15 s tick and repeated `refresh` calls never
-/// churn the header when nothing moved.
+/// churn the toolbar when nothing moved.
 @MainActor
 final class WorkspaceGitStatusStore: ObservableObject {
     static let shared = WorkspaceGitStatusStore()
@@ -224,7 +239,7 @@ final class WorkspaceGitStatusStore: ObservableObject {
         self.now = now
     }
 
-    /// What the header draws: nil for an unknown directory and for one that is
+    /// What the toolbar draws: nil for an unknown directory and for one that is
     /// not a repository (both mean "no git information").
     func status(forDirectory path: String) -> WorkspaceGitStatus? {
         guard case .repository(let status)? = states[path] else { return nil }
@@ -234,7 +249,7 @@ final class WorkspaceGitStatusStore: ObservableObject {
     /// Re-derives the branch (and, when due, the open PR) for one directory.
     ///
     /// `forcePullRequest` skips the PR throttle — used on activation, turn end
-    /// and a branch change, where the operator is about to look at the header
+    /// and a branch change, where the operator is about to look at the toolbar
     /// and a minute-old answer is not good enough.
     func refresh(directory path: String, forcePullRequest: Bool = false) async {
         guard !path.isEmpty, !inFlight.contains(path) else { return }

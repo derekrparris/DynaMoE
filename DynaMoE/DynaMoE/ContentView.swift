@@ -621,6 +621,12 @@ struct ContentView: View {
     // Multi-Session Chat UI State (Antigravity Style)
     @ObservedObject private var zoomManager = AppZoomManager.shared
     @ObservedObject private var sessionStore = ChatSessionStore.shared
+    /// The toolbar's git context (branch + open PR), keyed by the resolved
+    /// working directory of the conversation on screen. Observed here because
+    /// the toolbar is where the chips are drawn; the store publishes only on a
+    /// real change, so the 15 s tick never re-renders the window when nothing
+    /// moved.
+    @ObservedObject private var gitStatusStore = WorkspaceGitStatusStore.shared
     @ObservedObject var localModelManager: LocalModelManager = LocalModelManager.shared
     @State private var activeLoadedModelPath: String? = nil
     /// The path whose engine, summary, and tokenizer are actually installed.
@@ -775,6 +781,39 @@ struct ContentView: View {
     /// necessarily the one on screen when two sessions run at once.
     private func resolvedWorkingDirectory(for session: ChatSession?) -> String {
         session?.workingDirectory ?? agentWorkingDirectory
+    }
+
+    /// The directory the toolbar's git context describes: the same resolution
+    /// the chat's tools use, for the conversation currently on screen.
+    private var visibleGitDirectory: String {
+        resolvedWorkingDirectory(for: activeSessionBinding.wrappedValue)
+    }
+
+    /// The identity of the git refresh task: the conversation and its folder.
+    /// A computed property rather than an inline interpolation in `.task(id:)`
+    /// so the view builder does not have to type-check the expression.
+    private var gitRefreshTaskId: String {
+        "\(selectedSessionId?.uuidString ?? "-")|\(visibleGitDirectory)"
+    }
+
+    /// Re-derives the toolbar's git context for the conversation on screen.
+    private func refreshVisibleGit(forcePullRequest: Bool = true) {
+        let directory = visibleGitDirectory
+        guard !directory.isEmpty else { return }
+        Task { await gitStatusStore.refresh(directory: directory, forcePullRequest: forcePullRequest) }
+    }
+
+    /// The toolbar's git tick: an initial forced probe, then a slow re-probe
+    /// while the app is active. Kept out of the `.task` closure so the view
+    /// builder does not have to type-check the loop.
+    private func runGitRefreshLoop(directory: String) async {
+        guard !directory.isEmpty else { return }
+        await gitStatusStore.refresh(directory: directory, forcePullRequest: true)
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled, NSApplication.shared.isActive else { continue }
+            await gitStatusStore.refresh(directory: directory)
+        }
     }
 
     /// The same resolution as a URL, nil when there is no directory. The one
@@ -2940,10 +2979,22 @@ struct ContentView: View {
                     }
             }
             // The window title is hidden (the chat header already names the
-            // session), and the centered DynaMoE logo that used to sit in the
-            // toolbar's principal slot is gone: the top of the window is
-            // traffic lights + sidebar toggle, then the chat header.
+            // session), and the toolbar's leading edge — the space the DynaMoE
+            // logo used to occupy — now carries the session's git context: the
+            // checked-out branch (up to 80 characters, middle-truncated beyond
+            // that) with the open pull request to its right. `.navigation`
+            // rather than `.principal`: the principal slot centers its item,
+            // and the operator wants the chips left-justified. Nothing renders
+            // for a session whose working directory is not a repository.
             .toolbar(removing: .title)
+            .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    if let git = gitStatusStore.status(forDirectory: visibleGitDirectory) {
+                        WorkspaceGitChips(status: git, zoomScale: zoomManager.zoomScale)
+                            .transition(.opacity)
+                    }
+                }
+            }
 
             if let hud = zoomManager.hudText {
                 VStack {
@@ -3153,6 +3204,9 @@ struct ContentView: View {
                 if interruptSendTask == nil && generationTeardownTask == nil {
                     reconcileEngineWithSelection()
                 }
+                // A turn can move the checkout (a branch switch, a commit, a
+                // PR opened by the agent): re-derive the toolbar's git context.
+                refreshVisibleGit()
             }
         }
         .onChange(of: turboModeForNotice) { previous, current in
@@ -3167,6 +3221,9 @@ struct ContentView: View {
                 // Retry a history load that failed or never ran, so a transient
                 // read failure does not hide every conversation for the whole run.
                 Task { await loadPersistedSessionsIfNeeded() }
+                // The operator is about to look at the toolbar: re-ask git and
+                // gh rather than trust a minute-old answer.
+                refreshVisibleGit()
             } else {
                 flushSessionPersist()
             }
@@ -3202,6 +3259,14 @@ struct ContentView: View {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 updatePagingStats()
             }
+        }
+        // Git context refresh: on appear / session switch / folder change (the
+        // task id carries all three), then a slow tick while the app is active.
+        // Activation and turn end force the PR probe too (see the observers
+        // above); the store's compare-before-publish keeps the tick from
+        // churning the window.
+        .task(id: gitRefreshTaskId) {
+            await runGitRefreshLoop(directory: visibleGitDirectory)
         }
     }
 
