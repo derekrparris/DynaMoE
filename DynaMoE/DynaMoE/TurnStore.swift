@@ -114,7 +114,6 @@ nonisolated struct TurnRecord: Equatable, Sendable {
             && lhs.runsAgentLoop == rhs.runsAgentLoop
             && lhs.guardState == rhs.guardState
             && lhs.toolSet === rhs.toolSet
-            && lhs.agentMode == rhs.agentMode
             && lhs.sampling == rhs.sampling
     }
 
@@ -203,25 +202,21 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// boundary.
     var toolSet: AgentTurnToolSet?
 
-    /// The agent mode this turn runs in, recorded at admission.
-    ///
-    /// On the record because it describes a TURN: re-deriving it from the
-    /// conversation at read time would answer with what the chat is pointed at
-    /// NOW, which a mode flip mid-turn can change — and a turn whose mode moved
-    /// under it would stop describing the surface it is actually driving.
-    ///
-    /// It is no longer an admission gate. It used to be: two agent turns were
-    /// admitted together only while they agreed about this value, because
-    /// `activeMode`, plan mode's armed tools and the grammar registry were one
-    /// process-global surface. Slice 5b made the loaded set per turn and made
-    /// the registry rebuild defer under a live neighbour, and `setActiveMode`
-    /// already refuses the rebuild while the engine is active — so two agent
-    /// turns in different modes now run beside each other and the send gate has
-    /// no mode term (see `sendGateVerdict`).
-    ///
-    /// Meaningless for a turn that runs no agent loop; recorded anyway so the
-    /// value never has to be optional at the one site that reads it.
-    var agentMode: AgentMode = .code
+    // There is deliberately NO `agentMode` field here. It used to be one: the
+    // send gate read it to refuse a second agent turn in a different mode,
+    // because `activeMode`, plan mode's armed tools and the grammar registry
+    // were one process-global surface. Slice 5b made the loaded set per turn
+    // and made the registry rebuild defer under a live neighbour, so the gate
+    // has no mode term (see `sendGateVerdict`) and the field had no reader left
+    // but synthesized `Equatable`. Removed rather than kept as unused API, the
+    // same ruling that took `agentSessionIds` out of slice 4b.
+    //
+    // The turn's mode is still recorded, in the one place that reads it: the
+    // IDENTITY (`TurnIdentity.mode`, written by `setMode` and read by `mode(_:)`
+    // so a continuation reuses the mode its run started with after the
+    // conversation may have been deleted). `begin` still takes the mode as an
+    // argument because it is what arms a plan turn's read core into the turn's
+    // own set — see `makeToolSet`.
 
     /// What this turn samples with, resolved at admission.
     ///
@@ -252,11 +247,6 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         runsAgentLoop: Bool,
         guardState: AgentRunGuardState = AgentRunGuardState(),
         toolSet: AgentTurnToolSet? = nil,
-        // No default, for the reason `kind` and `runsAgentLoop` have none: a
-        // record that silently claims CODE mode is a record whose turn is
-        // described by the wrong surface. The two `begin`/`park` call sites are
-        // the only constructors and both know the turn's mode.
-        agentMode: AgentMode,
         // Defaulted, unlike the three above, and the difference is honest
         // rather than convenient: a PARK has resolved no sampling settings
         // because nothing is sampling yet, and `begin` is the only site that
@@ -272,7 +262,6 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         self.runsAgentLoop = runsAgentLoop
         self.guardState = guardState
         self.toolSet = toolSet
-        self.agentMode = agentMode
         self.sampling = sampling
     }
 }
@@ -558,10 +547,12 @@ struct TurnStore {
     /// agent turn no longer excludes another by mode either — see
     /// `sendGateVerdict`.
     ///
-    /// What it still answers is "is a tool surface live anywhere": the
-    /// retirement path (`retirePlanModeUnsupportedByActiveBackend`) consults it
-    /// before touching the harness's process-global mode, and the sidebar's
-    /// read model uses it as one term of "is anything working".
+    /// What it still answers is "is a tool surface live anywhere": its one
+    /// production reader is `retirePlanModeUnsupportedByActiveBackend`
+    /// (`ContentView`), which consults it before touching the harness's
+    /// process-global mode. The sidebar's read model does NOT use it — that
+    /// reads `liveSessionIds` / `activityRegistry` — and the send gate has no
+    /// term for it any more (see `sendGateVerdict`).
     ///
     /// A plain-chat turn binds none of it (it sends `tools: []` and executes
     /// nothing), so it does not count here.
@@ -579,6 +570,15 @@ struct TurnStore {
     ///
     /// A parked send counts: it has already claimed its mode and will assert it
     /// the moment it launches.
+    ///
+    /// A PLAIN-CHAT turn counts too, and that is a deliberate tightening rather
+    /// than an oversight. The predicate this replaced
+    /// (`hasAgentTurn || hasEngineTurn || teardown != nil`) was false for a
+    /// plain cloud turn, so the pill stayed enabled mid-turn. A plain turn has
+    /// no tool surface and no directive, so flipping under it was harmless —
+    /// but "this conversation has a turn" is one rule with no per-backend
+    /// exception to reason about, and the pill is only disabled for the length
+    /// of that turn.
     func modeChangeLocked(for sessionId: UUID?) -> Bool {
         record(sessionId) != nil
     }
@@ -734,6 +734,10 @@ struct TurnStore {
         isContinuation: Bool,
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
+        // The turn's mode, used for ONE thing: a plan turn's set is armed with
+        // its read core here (`makeToolSet`). It is not stored on the record —
+        // see the note beside `toolSet` — and the mode a continuation reuses is
+        // the identity's (`TurnIdentity.mode`), written by `setMode`.
         agentMode: AgentMode,
         // Every APP call site passes one, and that is the rule this field
         // exists to enforce: a record that does not say what its turn samples
@@ -779,11 +783,6 @@ struct TurnStore {
             toolSet: isContinuation
                 ? existing?.toolSet
                 : Self.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: agentMode),
-            // Not carried across a continuation the way the counters are: the
-            // turn's mode is fixed at step 0 and a continuation re-reads the
-            // value it started with (see `TurnIdentity.mode`), so whatever the
-            // caller passes here IS the turn's mode.
-            agentMode: agentMode,
             // Carried across a continuation for the same reason the counters
             // are, and it is the whole point of the field: a continuation that
             // re-read the window's `@State` would pick up whatever profile a
@@ -836,7 +835,6 @@ struct TurnStore {
         sessionId: UUID,
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
-        agentMode: AgentMode,
         // The profile the send resolved BEFORE it waited. A fresh send can park
         // behind a preemption or the engine slot, and re-resolving at the
         // relaunch would read the window's `@State` again — after a selection
@@ -858,7 +856,6 @@ struct TurnStore {
             // Carried for the same reason the counters are: a park is never a new
             // run, so a wait must not lose the surface the run had built up.
             toolSet: existing?.toolSet,
-            agentMode: agentMode,
             // The caller's when it has one, else whatever stands: a FRESH send
             // passes the profile it resolved before the wait, a continuation
             // inherits the one its run started with.
@@ -965,7 +962,12 @@ struct TurnStore {
     /// key, and every decision about which turn owns a surface is made against
     /// the store's record. A stamped id would be a second answer to the same
     /// question, and the one nothing reads.
-    private static func makeToolSet(runsAgentLoop: Bool, agentMode: AgentMode) -> AgentTurnToolSet? {
+    /// Internal rather than private because the send path's mode assertion
+    /// binds this same set (`ContentView.handleSendMessage`): the flip's arming
+    /// has to land in the set the turn will advertise, not in the process
+    /// default, and the registry the assertion rebuilds has to describe that
+    /// surface.
+    static func makeToolSet(runsAgentLoop: Bool, agentMode: AgentMode) -> AgentTurnToolSet? {
         guard runsAgentLoop else { return nil }
         let set = AgentTurnToolSet(tools: AgentHarness.shared.loadedTools)
         if agentMode == .plan {

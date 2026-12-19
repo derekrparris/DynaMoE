@@ -15,8 +15,9 @@
 //
 //   * `hasEngineTurn` is about the ENGINE, not about "something running" — the
 //     narrowing that stops a local model swap from cancelling a cloud turn.
-//   * `hasAgentTurn` is about the SHARED AGENT SURFACE, so a plain-chat cloud
-//     turn does not claim it and two of them can coexist.
+//   * `hasAgentTurn` is about a live TOOL SURFACE, so a plain-chat cloud turn
+//     does not claim it and two of them can coexist. It is no longer an
+//     admission term: the send gate has no mode term and no agent-turn term.
 //   * the on-device model's capacity is one, and it claims neither resource.
 //   * a parked send claims the engine, because it is waiting for the engine.
 //   * telemetry is per conversation and leaves with its record.
@@ -190,7 +191,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// claim the app produces this state today.
     func testAParkCarriesTheKindOfTheTurnItStandsFor() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .appleFoundationModel, runsAgentLoop: false, agentMode: .code)
+        _ = store.park(sessionId: chatA, kind: .appleFoundationModel, runsAgentLoop: false,)
 
         XCTAssertTrue(store.hasAppleFoundationModelTurn)
         XCTAssertFalse(store.hasEngineTurn)
@@ -205,7 +206,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// behaviour the old whole-window flag gave every queued send.
     func testAParkedSendStillHoldsTheEngine() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
 
         XCTAssertTrue(store.hasEngineTurn)
         XCTAssertEqual(store.engineSessionIds, [chatA])
@@ -216,7 +217,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// wait that has already given up.
     func testEndingAParkReleasesTheEngine() {
         var store = TurnStore()
-        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
         XCTAssertTrue(store.endPark(sessionId: chatA, token: token))
 
         XCTAssertFalse(store.hasEngineTurn)
@@ -234,7 +235,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         var store = TurnStore()
         let running = chatA
         let parked = chatB
-        _ = store.park(sessionId: parked, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        _ = store.park(sessionId: parked, kind: .localWeights, runsAgentLoop: true,)
         _ = store.begin(sessionId: running, isContinuation: false, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
         store.setTask(Task<Void, Never> {}, for: running)
 
@@ -246,7 +247,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// cancel the wait it would otherwise launch over.
     func testTheEngineHolderFallsBackToAPark() {
         var store = TurnStore()
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
 
         XCTAssertEqual(store.engineSessionId, chatA)
     }
@@ -313,7 +314,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
     /// by any writer until the conversation's next turn or its deletion.
     func testTelemetryLeavesWithItsPark() {
         var store = TurnStore()
-        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        let token = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
         store.setTelemetry(TurnTelemetry(tokensPerSecond: 33, totalTokens: 7), for: chatA)
 
         XCTAssertTrue(store.endPark(sessionId: chatA, token: token))
@@ -372,7 +373,7 @@ final class ConcurrentTurnLogicTests: XCTestCase {
         var store = TurnStore()
         _ = store.begin(sessionId: chatA, isContinuation: false, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
         _ = store.begin(sessionId: chatB, isContinuation: false, kind: openAI, runsAgentLoop: false, agentMode: .code)
-        _ = store.park(sessionId: chatC, kind: openAI, runsAgentLoop: false, agentMode: .code)
+        _ = store.park(sessionId: chatC, kind: openAI, runsAgentLoop: false,)
 
         XCTAssertEqual(store.liveSessionIds, [chatA, chatB, chatC])
     }
@@ -898,6 +899,57 @@ final class TurnGrammarWriterTests: XCTestCase {
             "a tools_load/unload rebuilds even beside a neighbour: it is not the re-assertion case"
         )
     }
+
+    /// A deferred flush derives the registry from the FLUSHING TURN's mode, not
+    /// from the process-global `activeMode` a neighbour's send can move.
+    ///
+    /// The hazard this pins: chat A runs a local code turn; chat B's plan send
+    /// flips `activeMode` to `.plan` and defers the rebuild (`isActive` is true
+    /// while A generates); A's next tool dispatch flushes the deferred rebuild
+    /// and, reading `activeMode`, registered a PLAN-filtered grammar (no
+    /// `shell_run`, no `complete`) while A's prompt advertised the coder tools.
+    /// The flush now takes the turn's mode, so the registry matches the prompt.
+    func testADeferredFlushUsesTheTurnsModeNotTheProcessGlobal() throws {
+        try XCTSkipIf(
+            CompletionEngine.shared.isActive,
+            "a live engine makes the deferral ambiguous"
+        )
+        let harness = AgentHarness.shared
+        harness.setActiveMode(.code)
+        AgentHarness.$anotherTurnIsGenerating.withValue(false) {
+            harness.flushDeferredGrammarSyncForTurn()
+        }
+        XCTAssertFalse(harness.grammarSyncIsDeferredForTesting, "precondition: nothing pending")
+
+        // A neighbour's plan send moves the process-global. The flip rebuilds
+        // here because the engine is idle; the DEFERRAL is what a live engine
+        // would have produced, and a re-assertion under a neighbour produces it
+        // without needing one.
+        harness.setActiveMode(.plan)
+        AgentHarness.$anotherTurnIsGenerating.withValue(true) {
+            harness.setActiveMode(.plan)
+        }
+        XCTAssertTrue(
+            harness.grammarSyncIsDeferredForTesting,
+            "precondition: a re-assertion under a neighbour defers the rebuild"
+        )
+        XCTAssertEqual(harness.activeMode, .plan, "the process-global says plan")
+
+        // Now the CODE turn flushes, passing its own mode and set.
+        let coderSet = AgentTurnToolSet(tools: harness.loadedTools)
+        harness.flushDeferredGrammarSyncForTurn(toolSet: coderSet, mode: .code)
+
+        let names = GrammarConstrainedSampler.shared.snapshotRegistry().names
+        XCTAssertTrue(
+            names.contains("shell_run"),
+            "a code turn's flush must register the coder grammar, not the neighbour's plan one"
+        )
+        XCTAssertTrue(names.contains("complete"))
+        XCTAssertFalse(
+            harness.grammarSyncIsDeferredForTesting,
+            "the flush applied the rebuild"
+        )
+    }
 }
 
 // MARK: - Slice 5b-ii: one loaded tool set per turn
@@ -1042,7 +1094,7 @@ final class TurnToolSetTests: XCTestCase {
         let built = try XCTUnwrap(store.toolSet(for: chatA))
         built.remove("web_search")
 
-        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true, agentMode: .code)
+        _ = store.park(sessionId: chatA, kind: .localWeights, runsAgentLoop: true,)
         XCTAssertTrue(
             store.toolSet(for: chatA) === built,
             "the park holds the same set, not a copy and not nil"
@@ -1066,7 +1118,16 @@ final class TurnToolSetTests: XCTestCase {
         )
         let set = try XCTUnwrap(store.toolSet(for: chatA))
         let catalog = AgentHarness.shared.tools
-        for name in PlanModePolicy.coreToolNames where catalog[name] != nil {
+        // The loop below skips names the catalog does not hold, so an empty
+        // catalog would make this case pass with zero assertions. Pin that the
+        // catalog carries the core and that every name was actually checked.
+        let expected = PlanModePolicy.coreToolNames.filter { catalog[$0] != nil }
+        XCTAssertFalse(expected.isEmpty, "the harness catalog must carry plan mode's read core")
+        XCTAssertEqual(
+            expected.count, PlanModePolicy.coreToolNames.count,
+            "every core tool must be installed, or this case is checking fewer names than it claims"
+        )
+        for name in expected {
             XCTAssertTrue(
                 set.isLoaded(name),
                 "\(name) must be armed into the plan turn's own set"
@@ -1514,7 +1575,6 @@ final class CloudActivationEnginePathTests: XCTestCase {
             sessionId: waitingChat,
             kind: .localWeights,
             runsAgentLoop: false,
-            agentMode: .code
         )
         // Its own conversation is busy while the send waits.
         XCTAssertEqual(
@@ -1575,12 +1635,15 @@ final class CloudActivationEnginePathTests: XCTestCase {
         )
     }
 
-    /// A differing agent mode is admitted beside a live agent turn. The mode
-    /// exclusion existed while `activeMode`, plan mode's armed tools and the
-    /// grammar registry were one process-global surface; slice 5b made the
-    /// loaded set per turn and made the registry rebuild defer under a live
-    /// neighbour, so the gate has no mode term any more.
-    func testTheSendGateAdmitsADifferentAgentMode() {
+    /// A cloud agent send is admitted beside a live plan agent turn, and the
+    /// live turn still locks its OWN conversation's mode.
+    ///
+    /// The name is deliberately about what the assertions can reach: the gate
+    /// carries no mode any more (`TurnAdmission` has none and `sendGateVerdict`
+    /// takes none), so "a different mode" is not a thing this test can express.
+    /// What it pins is the regression — the old gate refused this send — plus
+    /// the per-conversation lock that replaced the mode term.
+    func testTheSendGateAdmitsACloudAgentSendBesideALiveAgentTurn() {
         var store = TurnStore()
         let planTurn = UUID()
         _ = store.begin(

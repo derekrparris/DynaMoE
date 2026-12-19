@@ -1772,28 +1772,21 @@ public final class SubagentInstance: Identifiable, ObservableObject {
 
         // Fold in coordinator directive commands (e.g. "run `swift build --verbose`").
         //
-        // The gate is this run's OWN parent mode (`canRunShellCommands`), not
-        // `AgentHarness.shared.activeMode`: that value is process-global and
-        // names the last SEND's mode, so a plan send in another chat would
-        // withhold a live code Test Runner's directives. A plan parent cannot
-        // spawn this pipeline with shell access in the first place, and
-        // `send_subagent_message` refuses to steer a shell-capable run from a
-        // plan turn — those are the two real gates.
+        // No per-directive gate here, and that is deliberate rather than an
+        // omission. The pipeline's own guard above already refused a read-only
+        // parent, so by this line `canRunShellCommands` is necessarily true —
+        // a second `guard` on the same `let` could never fire. The two real
+        // gates are elsewhere: a plan parent cannot spawn this pipeline with
+        // shell access at all, and `send_subagent_message` refuses to steer a
+        // shell-capable run from a plan turn.
+        //
+        // What used to sit here was `AgentHarness.shared.activeMode == .plan`,
+        // which was wrong twice over: that value is process-global and names
+        // the last SEND's mode, so a plan send in another chat withheld a live
+        // code Test Runner's directives.
         var directiveNotes: [String] = []
         for msg in drainUnconsumedMessages() {
             if let directiveCmd = SubagentToolExecutor.extractShellCommand(from: msg.content) {
-                guard canRunShellCommands else {
-                    let note = "Directive command `\(directiveCmd)` withheld: this subagent was spawned from a Plan Mode turn, which cannot execute shell commands."
-                    await recordStep(
-                        actionName: "shell_run",
-                        arguments: ["command": "<withheld in plan mode>"],
-                        output: note,
-                        duration: 0,
-                        isError: true
-                    )
-                    directiveNotes.append(note)
-                    continue
-                }
                 let (dExit, dOut, dErr, _) = await runShell(directiveCmd)
                 directiveNotes.append("Directive command `\(directiveCmd)` → exit code \(dExit):")
                 directiveNotes.append("```\n\(String((dOut.isEmpty ? dErr : dOut).prefix(1500)))\n```")

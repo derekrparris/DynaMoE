@@ -510,6 +510,30 @@ struct ContentView: View {
         )
     }
 
+    /// The tool set a send's turn will advertise: the record's own when one
+    /// stands (a continuation, or a relaunch out of this send's own park), else
+    /// the set `turns.begin` is about to mint.
+    ///
+    /// The fallback is what makes a FRESH send's prompt right. `turns.begin`
+    /// runs at the launch, after the prompt is assembled, so
+    /// `turns.toolSet(for:)` is nil here — and an unbound read fell back to the
+    /// process-default `loadedTools`, which no longer carries plan mode's read
+    /// core (the send's mode assertion arms the turn's own set, not the
+    /// default). A plan turn's first prompt would then advertise no read tools
+    /// and its first move would be a wasted `tools_load`.
+    ///
+    /// `makeToolSet` is deterministic from the default and the catalog, so this
+    /// scratch set has the same contents as the one `begin` mints a moment
+    /// later; it is only ever read here.
+    private func sendToolSet(
+        for sessionId: UUID,
+        mode: AgentMode,
+        runsAgentLoop: Bool
+    ) -> AgentTurnToolSet? {
+        turns.toolSet(for: sessionId)
+            ?? TurnStore.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: mode)
+    }
+
     /// Whether a send in this conversation must settle the process-wide engine
     /// before it can run, i.e. whether it samples on the weights engine.
     ///
@@ -5394,11 +5418,30 @@ struct ContentView: View {
         // asserting turn needs its own grammar before its first token, and
         // `setActiveMode` refuses the rebuild outright while the engine is
         // active (a local turn's sampler is the one reader that matters).
+        //
+        // Bound to the set this turn WILL get, and that is the point rather
+        // than a detail. A fresh send has no record yet — `turns.begin` mints
+        // the set, from this same `makeToolSet` — so an UNBOUND assertion took
+        // `setActiveMode`'s `else` branch and wrote plan mode's read core into
+        // the process-default `loadedTools` (and `armedByPlanMode`). That is
+        // prompt-token pollution: every later fresh turn in ANY chat seeded
+        // from a default carrying `file_read`, `grep_search`, `find_files` and
+        // `codebase_search` until a `.code` flip disarmed it.
+        //
+        // Binding the set the turn will actually advertise also makes the
+        // registry this assertion rebuilds the one that turn's prompt implies,
+        // on a flip AND on a re-assertion — `makeToolSet` arms the read core
+        // either way, so a re-assertion no longer depends on the default having
+        // been armed by an earlier flip.
         if sendRunsAgentLoop {
-            AgentHarness.$anotherTurnIsGenerating.withValue(
-                !turns.liveSessionIds.isEmpty
+            AgentHarness.$activeTurnToolSet.withValue(
+                TurnStore.makeToolSet(runsAgentLoop: true, agentMode: sessionMode)
             ) {
-                AgentHarness.shared.setActiveMode(sessionMode)
+                AgentHarness.$anotherTurnIsGenerating.withValue(
+                    !turns.liveSessionIds.isEmpty
+                ) {
+                    AgentHarness.shared.setActiveMode(sessionMode)
+                }
             }
         }
         let sessionModelName = modelDisplayName(for: sendSession)
@@ -5600,16 +5643,24 @@ struct ContentView: View {
                 let cloudVisionCapable = visionSupport(
                     forProvider: cloud.provider, providerModelId: cloud.providerModelId
                 )
-                cloudSystemPrompt += "\n\n" + AgentHarness.$executingCloudTurn.withValue(true) {
-                    AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
-                        AgentHarness.shared.buildCloudToolGuidance(
-                            mode: sessionMode,
-                            // THIS conversation's directory, the same one
-                            // `executeCloudToolCalls` hands the tools: the cloud
-                            // prompt names it so a relative path cannot resolve
-                            // against a directory the model cannot see.
-                            workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
-                        )
+                cloudSystemPrompt += "\n\n" + AgentHarness.$activeTurnToolSet.withValue(
+                    sendToolSet(
+                        for: currentSessionId,
+                        mode: sessionMode,
+                        runsAgentLoop: cloudAgentMode
+                    )
+                ) {
+                    AgentHarness.$executingCloudTurn.withValue(true) {
+                        AgentHarness.$executingCloudVisionCapable.withValue(cloudVisionCapable) {
+                            AgentHarness.shared.buildCloudToolGuidance(
+                                mode: sessionMode,
+                                // THIS conversation's directory, the same one
+                                // `executeCloudToolCalls` hands the tools: the cloud
+                                // prompt names it so a relative path cannot resolve
+                                // against a directory the model cannot see.
+                                workingDirectory: resolvedWorkingDirectoryURL(for: currentSessionId)
+                            )
+                        }
                     }
                 }
             }
@@ -5669,10 +5720,16 @@ struct ContentView: View {
             // the record already carries the set step 0 built, so a `tools_load`
             // issued earlier in the run is advertised here — without this the
             // model was told its freshly loaded tool did not exist on every step
-            // after the one that loaded it. On step 0 there is no record yet and
-            // the process default is the correct seed, which is exactly what the
-            // task-local falls back to.
-            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: currentSessionId)) {
+            // after the one that loaded it. On step 0 there is no record yet, so
+            // `sendToolSet` hands back the set `turns.begin` is about to mint —
+            // which is what carries plan mode's read core.
+            AgentHarness.$activeTurnToolSet.withValue(
+                sendToolSet(
+                    for: currentSessionId,
+                    mode: sessionMode,
+                    runsAgentLoop: sendRunsAgentLoop
+                )
+            ) {
                 effectiveSystem = AgentHarness.shared.buildSystemPrompt(
                     baseSystem: effectiveSystem,
                     modelName: sessionModelName,
@@ -6173,7 +6230,14 @@ struct ContentView: View {
                     // `turns` here is the local CONVERSATION array, so the store
                     // is reached through `self`.
                     mode: sessionMode,
-                    toolSet: self.turns.toolSet(for: currentSessionId)
+                    // The send's set, not the record's: on step 0 there is no
+                    // record yet, and the default no longer carries plan mode's
+                    // read core.
+                    toolSet: self.sendToolSet(
+                        for: currentSessionId,
+                        mode: sessionMode,
+                        runsAgentLoop: sendRunsAgentLoop
+                    )
                 ).map { Inkling2ToolDeclaration($0) }
                 : []
             promptString = ChatPromptFormatter.formatConversation(
@@ -6936,10 +7000,11 @@ struct ContentView: View {
             isContinuation: false,
             kind: .appleFoundationModel,
             runsAgentLoop: false,
-            // The on-device model runs no tool loop, so it claims no mode.
-            // Passed as `.code` rather than resolved from the conversation,
-            // which is not in scope this early in the send -- and the parameter
-            // has no default precisely so that this is a stated choice.
+            // The on-device model runs no tool loop, so it gets no tool set and
+            // the mode is inert. Passed as `.code` rather than resolved from the
+            // conversation, which is not in scope this early in the send -- and
+            // the parameter has no default precisely so that this is a stated
+            // choice.
             agentMode: .code,
             // The on-device model takes its instructions as a parameter and
             // samples with the framework's own defaults, so it reads none of
@@ -7308,8 +7373,9 @@ struct ContentView: View {
             isContinuation: false,
             kind: .cloud(providerId: provider.id),
             runsAgentLoop: isAgentTurn,
-            // Recorded so the record says which surface this turn was admitted
-            // on. No longer an admission gate: see `TurnRecord.agentMode`.
+            // The turn's mode, for `makeToolSet`: a plan turn's set is armed
+            // with its read core there. Not stored on the record — see the note
+            // beside `TurnRecord.toolSet`.
             agentMode: mode,
             // Recorded even though this loop reads these once at entry and
             // never re-reads them: a record that does not say what its turn
@@ -9394,11 +9460,6 @@ struct ContentView: View {
                 sessionId: turnSessionId,
                 kind: .localWeights,
                 runsAgentLoop: runAgentTools,
-                // A park stands for a send that will claim the surface the
-                // moment it launches, so it claims the mode from the start: a
-                // second agent send must be gated on it for the whole wait, not
-                // just once it launches.
-                agentMode: turnMode,
                 // The profile resolved above, so the relaunch does not read the
                 // window's `@State` again after a selection may have moved it.
                 sampling: turnSampling
@@ -9578,8 +9639,14 @@ struct ContentView: View {
             // Bound to this turn's set too: `setActiveMode` arms plan mode's
             // read core into the surface it sees AND rebuilds the registry from
             // it, so unbound a continuation's plan arming landed on the process
-            // default while the turn advertised its own copy. A fresh turn has
-            // no record yet, so this is nil and the process default is right.
+            // default while the turn advertised its own copy.
+            //
+            // A FRESH turn has no record yet — `turns.begin` mints the set at
+            // the launch below — so `turns.toolSet(for:)` is nil there and the
+            // binding fell back to the process default, which is the hazard the
+            // send path's assertion had: the flip's arming landed on the
+            // default instead of on the set the turn will advertise.
+            // `sendToolSet` falls back to the set `begin` is about to mint.
             //
             // Keyed by `turnSessionId`, not the optional parameter: the two
             // differ whenever a caller omitted `sessionId:` and let the
@@ -9588,7 +9655,9 @@ struct ContentView: View {
             // neighbour question counted this turn as its own neighbour. The
             // header above is the rule; this is the one place it was not
             // followed.
-            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: turnSessionId)) {
+            AgentHarness.$activeTurnToolSet.withValue(
+                sendToolSet(for: turnSessionId, mode: turnMode, runsAgentLoop: runAgentTools)
+            ) {
                 AgentHarness.$anotherTurnIsGenerating.withValue(
                     anotherTurnIsGenerating(besides: turnSessionId)
                 ) {
@@ -9633,8 +9702,25 @@ struct ContentView: View {
             //
             // `turnSessionId` for the same reason as the mode assertion above:
             // the optional parameter is not the turn's identity.
-            AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: turnSessionId)) {
-                AgentHarness.shared.flushDeferredGrammarSyncForTurn()
+            //
+            // `mode: turnMode` for the same reason the set is passed: the
+            // registry has to be derived from the surface THIS turn's prompt
+            // will advertise, and `activeMode` is process-global — a plan send
+            // in another chat can flip it while this turn waits for the slot.
+            //
+            // The set is `sendToolSet`'s for the same reason as the assertion
+            // above: a fresh turn has no record yet, and the fallback is the
+            // set `turns.begin` is about to mint.
+            let turnSet = sendToolSet(
+                for: turnSessionId,
+                mode: turnMode,
+                runsAgentLoop: runAgentTools
+            )
+            AgentHarness.$activeTurnToolSet.withValue(turnSet) {
+                AgentHarness.shared.flushDeferredGrammarSyncForTurn(
+                    toolSet: turnSet,
+                    mode: turnMode
+                )
             }
         }
 
@@ -9672,11 +9758,6 @@ struct ContentView: View {
                 sessionId: turnSessionId,
                 kind: .localWeights,
                 runsAgentLoop: runAgentTools,
-                // A park stands for a send that will claim the surface the
-                // moment it launches, so it claims the mode from the start: a
-                // second agent send must be gated on it for the whole wait, not
-                // just once it launches.
-                agentMode: turnMode,
                 // The profile resolved above, so the relaunch does not read the
                 // window's `@State` again after a selection may have moved it.
                 sampling: turnSampling
@@ -10007,8 +10088,9 @@ struct ContentView: View {
             isContinuation: isContinuation,
             kind: .localWeights,
             runsAgentLoop: runAgentTools,
-            // A forced-synthesis step runs no agent loop, so its mode claim is
-            // inert; `runAgentTools` is what the gate reads, not this.
+            // The turn's mode, for `makeToolSet`: a plan turn's set is armed
+            // with its read core there. A forced-synthesis step runs no agent
+            // loop and so gets no set, which is what `runAgentTools` decides.
             agentMode: turnMode,
             // Recorded so this turn's NEXT step re-encodes with the settings it
             // started with rather than whatever the window holds by then.

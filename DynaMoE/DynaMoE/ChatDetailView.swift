@@ -27,10 +27,11 @@ struct ChatDetailView: View {
     /// enter Plan Mode while another chat generates.
     var isModeChangeLocked: Bool = false
     /// True while a turn is live in THIS conversation. The working directory is
-    /// resolved per turn from the session, so its lock is per session too —
-    /// unlike `isModeChangeLocked`, which guards the process-global agent mode
-    /// and has to stay process-wide. Two sessions can run at once, and the idle
-    /// one must still be able to pick its folder.
+    /// resolved per turn from the session, so its lock is per session — the
+    /// same rule `isModeChangeLocked` follows, for the same reason: the mode is
+    /// the conversation's too, and a neighbour's turn locks neither. Two
+    /// sessions can run at once, and the idle one must still be able to pick
+    /// its folder and its mode.
     var isWorkingDirectoryLocked: Bool = false
     /// The progress bubble /compact is streaming its summary into, or nil.
     /// Rendering flags are scoped to this message id, never a bare
