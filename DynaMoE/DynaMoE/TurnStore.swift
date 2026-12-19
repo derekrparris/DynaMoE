@@ -114,7 +114,6 @@ nonisolated struct TurnRecord: Equatable, Sendable {
             && lhs.runsAgentLoop == rhs.runsAgentLoop
             && lhs.guardState == rhs.guardState
             && lhs.toolSet === rhs.toolSet
-            && lhs.agentMode == rhs.agentMode
             && lhs.sampling == rhs.sampling
     }
 
@@ -203,30 +202,21 @@ nonisolated struct TurnRecord: Equatable, Sendable {
     /// boundary.
     var toolSet: AgentTurnToolSet?
 
-    /// The agent mode this turn runs in, recorded at admission.
-    ///
-    /// On the record because it is a claim about the SHARED surface, and the
-    /// surface belongs to the turn that is using it: two agent turns may run at
-    /// once only while they agree about this value (see `agentModeConflicts`).
-    /// Re-deriving it from the conversation at gate time would answer with what
-    /// the chat is pointed at NOW, which a mode flip mid-turn can change — and a
-    /// turn whose mode moved under it would stop agreeing about a surface it is
-    /// actually driving.
-    ///
-    /// Agreeing is necessary, not sufficient, and the difference is worth stating
-    /// where the claim is made. It keeps the MODE from moving under a live turn,
-    /// which is what `agentModeConflicts` refuses over. It does NOT stop the
-    /// grammar registry being rebuilt: `setActiveMode` early-returns only from the
-    /// mode FLIP and then calls `syncGrammar()` on every invocation, which defers
-    /// only while `CompletionEngine.isActive` — and a cloud turn never makes that
-    /// true. So a same-mode cloud agent send still re-syncs the shared registry
-    /// while the incumbent may be mid-generation. Known, accepted in 4b, and the
-    /// per-turn registry is slice 5's; do not read this field as a guarantee that
-    /// the surface is settled.
-    ///
-    /// Meaningless for a turn that runs no agent loop; recorded anyway so the
-    /// value never has to be optional at the one site that reads it.
-    var agentMode: AgentMode = .code
+    // There is deliberately NO `agentMode` field here. It used to be one: the
+    // send gate read it to refuse a second agent turn in a different mode,
+    // because `activeMode`, plan mode's armed tools and the grammar registry
+    // were one process-global surface. Slice 5b made the loaded set per turn
+    // and made the registry rebuild defer under a live neighbour, so the gate
+    // has no mode term (see `sendGateVerdict`) and the field had no reader left
+    // but synthesized `Equatable`. Removed rather than kept as unused API, the
+    // same ruling that took `agentSessionIds` out of slice 4b.
+    //
+    // The turn's mode is still recorded, in the one place that reads it: the
+    // IDENTITY (`TurnIdentity.mode`, written by `setMode` and read by `mode(_:)`
+    // so a continuation reuses the mode its run started with after the
+    // conversation may have been deleted). `begin` still takes the mode as an
+    // argument because it is what arms a plan turn's read core into the turn's
+    // own set — see `makeToolSet`.
 
     /// What this turn samples with, resolved at admission.
     ///
@@ -257,12 +247,6 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         runsAgentLoop: Bool,
         guardState: AgentRunGuardState = AgentRunGuardState(),
         toolSet: AgentTurnToolSet? = nil,
-        // No default, for the reason `kind` and `runsAgentLoop` have none: a
-        // record that silently claims CODE mode is a record a plan turn's
-        // `agentModeConflicts` will let a second plan turn through beside. The
-        // two `begin`/`park` call sites are the only constructors and both know
-        // the turn's mode.
-        agentMode: AgentMode,
         // Defaulted, unlike the three above, and the difference is honest
         // rather than convenient: a PARK has resolved no sampling settings
         // because nothing is sampling yet, and `begin` is the only site that
@@ -278,7 +262,6 @@ nonisolated struct TurnRecord: Equatable, Sendable {
         self.runsAgentLoop = runsAgentLoop
         self.guardState = guardState
         self.toolSet = toolSet
-        self.agentMode = agentMode
         self.sampling = sampling
     }
 }
@@ -342,9 +325,11 @@ nonisolated struct TurnAdmission: Equatable, Sendable {
     /// Whether this send runs the agent loop, i.e. roots a tool surface and owns
     /// an `AgentRunGuardState` of its own.
     ///
-    /// No longer a mutual-exclusion claim (slice 4b). What it still decides is
-    /// that the turn claims the shared surface's MODE — see
-    /// `TurnStore.agentModeConflicts` for the one exclusion left.
+    /// No longer a mutual-exclusion claim (slice 4b), and no longer a mode
+    /// claim either: the loaded set is per turn (`AgentTurnToolSet`), the
+    /// grammar registry's rebuild defers under a live neighbour, and the send
+    /// gate has no mode term. What it still decides is which dispatch branch
+    /// runs a tool loop and whether the turn carries a tool set at all.
     let runsAgentLoop: Bool
 
     /// Whether this send renders the start-of-turn subagent relay ITSELF, as a
@@ -443,7 +428,7 @@ nonisolated struct TurnAdmission: Equatable, Sendable {
 ///
 /// The gate's resource half as a value, so `handleSendMessage`'s conditions have
 /// a witness that does not go through the window. See
-/// `TurnStore.sendGateVerdict(for:sessionId:sendMode:)`.
+/// `TurnStore.sendGateVerdict(for:sessionId:)`.
 nonisolated enum SendGateVerdict: Equatable, Sendable {
     case allowed
     /// This conversation already has a turn, on any backend.
@@ -452,9 +437,6 @@ nonisolated enum SendGateVerdict: Equatable, Sendable {
     case refusedEngineBusy(holder: UUID?)
     /// The on-device model is answering in another conversation.
     case refusedAppleFoundationModelBusy(holder: UUID?)
-    /// The agent surface's mode is held by turns in a different mode. `held` is
-    /// the mode those turns ARE in, which is the one the refusal names.
-    case refusedAgentModeConflict(sessions: [UUID], held: AgentMode)
 }
 
 /// The live counters the header pill draws for ONE conversation.
@@ -559,70 +541,62 @@ struct TurnStore {
     /// As of slice 4b this is no longer a mutual-exclusion claim. Each agent
     /// turn owns its own `AgentRunGuardState` (see `TurnRecord.guardState`), so
     /// the loop guards that used to force one-at-a-time are per turn and two
-    /// runs can no longer zero each other's streaks.
+    /// runs can no longer zero each other's streaks. The loaded SET is per turn
+    /// too (`AgentTurnToolSet`), and the grammar registry's rebuild defers while
+    /// a neighbour generates (`AgentHarness.anotherTurnIsGenerating`), so an
+    /// agent turn no longer excludes another by mode either — see
+    /// `sendGateVerdict`.
     ///
-    /// What is still true is that an agent turn reads a process-global MODE.
-    /// That is why the mode-change lock and the grammar-sync rules consult this,
-    /// and why `agentModeConflicts(with:)` exists: the surface can hold ONE MODE
-    /// at a time, though any number of turns may share that mode. The loaded SET
-    /// is per turn now (`AgentTurnToolSet`), so it is NOT shared within a mode.
+    /// What it still answers is "is a tool surface live anywhere": its one
+    /// production reader is `retirePlanModeUnsupportedByActiveBackend`
+    /// (`ContentView`), which consults it before touching the harness's
+    /// process-global mode. The sidebar's read model does NOT use it — that
+    /// reads `liveSessionIds` / `activityRegistry` — and the send gate has no
+    /// term for it any more (see `sendGateVerdict`).
     ///
     /// A plain-chat turn binds none of it (it sends `tools: []` and executes
     /// nothing), so it does not count here.
     var hasAgentTurn: Bool { records.values.contains { $0.runsAgentLoop } }
 
-    // The agent-turn SET used to sit here (`agentSessionIds`), for the refusal
-    // that named the conversations holding the surface. Slice 4b's refusal names
-    // the conversations that *disagree about the mode* instead — see
-    // `agentModeConflicts`, which is a different set — leaving this one with no
-    // production reader. Removed rather than kept as unused API, the same ruling
-    // that took `resetGuardState` out of the same slice.
-
-    /// The live agent turn whose mode a new agent send would have to CHANGE, if
-    /// any — i.e. a live agent turn running in a different mode.
+    /// True while THIS conversation's own turn is live — the only thing that
+    /// locks its agent mode.
     ///
-    /// `AgentHarness.activeMode` is process-global, and `setActiveMode` is what
-    /// arms plan mode's read tools and drives the shared grammar registry. Two
-    /// agent turns in the SAME mode are safe to run at once: the second asserts
-    /// the value the first already holds, so neither can move the surface under
-    /// the other. Two in DIFFERENT modes are not — a plan turn starting while a
-    /// code turn streams would swap the registry's tool vocabulary mid-
-    /// generation, which is the one thing `syncGrammar`'s refusal exists to
-    /// prevent.
+    /// The mode belongs to the CONVERSATION (`ChatSession.agentMode`), and the
+    /// harness's `activeMode` is a claim a SEND asserts, not a window lock: an
+    /// idle chat's mode is its own business even while a neighbour generates.
+    /// Before concurrent turns the two questions had one answer, which is why
+    /// the mode-change lock used to be `hasAgentTurn || hasEngineTurn` and
+    /// disabled the Plan pill in every chat whenever anything ran anywhere.
     ///
-    /// So the rule the send gate applies is narrower than the old "one agent
-    /// turn anywhere": a second agent turn is admitted when it agrees about the
-    /// mode, and refused with a notice naming the conversation when it does not.
-    /// Returns nil when no live agent turn disagrees.
+    /// A parked send counts: it has already claimed its mode and will assert it
+    /// the moment it launches.
     ///
-    /// EVERY conflicting conversation is returned, not just one. `records.first`
-    /// picked whichever the dictionary happened to yield, and the refusal names
-    /// the conversation it is given — so the notice could name a different chat
-    /// on each attempt. Sorted for a stable answer, which is also the order the
-    /// notice should list them in.
-    func agentModeConflicts(with mode: AgentMode) -> [UUID] {
-        agentModeConflictsByHeldMode(with: mode)
-            .values
-            .flatMap { $0 }
-            .sorted { $0.uuidString < $1.uuidString }
-    }
-
-    /// The same answer, grouped by the mode each conflicting turn actually holds.
+    /// A PLAIN-CHAT turn counts too, and that is a deliberate tightening rather
+    /// than an oversight. The predicate this replaced
+    /// (`hasAgentTurn || hasEngineTurn || teardown != nil`) was false for a
+    /// plain cloud turn, so the pill stayed enabled mid-turn. A plain turn has
+    /// no tool surface and no directive, so flipping under it was harmless —
+    /// but "this conversation has a turn" is one rule with no per-backend
+    /// exception to reason about, and the pill is only disabled for the length
+    /// of that turn.
     ///
-    /// `sendGateVerdict` needs the HELD mode for its refusal notice, and it used
-    /// to derive it as `sendMode == .plan ? .code : .plan` — a correct inference
-    /// only because `AgentMode` happens to have exactly two cases. That is a
-    /// two-case assumption sitting in a place that reads like a lookup, and it
-    /// would silently start lying the day a third mode arrives. Grouping here
-    /// answers the question from the records instead of from arithmetic on the
-    /// question.
-    func agentModeConflictsByHeldMode(with mode: AgentMode) -> [AgentMode: [UUID]] {
-        var grouped: [AgentMode: [UUID]] = [:]
-        for (sessionId, record) in records
-        where record.runsAgentLoop && record.agentMode != mode {
-            grouped[record.agentMode, default: []].append(sessionId)
-        }
-        return grouped
+    /// `generationTeardownTask` is deliberately NOT a term, and the old
+    /// predicate's comment said it had to be ("a stopped turn still unwinding
+    /// holds the surface with no record left"). What a teardown holds is the
+    /// ENGINE, not this conversation's mode, and the two things a mode change
+    /// writes are safe under it: the conversation's own mode field is what the
+    /// unwinding turn never re-reads (its mode is the identity's, fixed at step
+    /// 0), and the prefix invalidation can only be undone by that turn's late
+    /// `recordTurn`, whose pin is reused only for a token-identical prefix
+    /// (`PrefixCacheManager.findCommonPrefix` compares ids), so a re-pinned
+    /// prefix can never be spliced into a differently-rendered prompt. The
+    /// teardown also still gates the actions that would run a turn under it:
+    /// `handleSendMessage` refuses while it is non-nil, and `/compact` refuses
+    /// for the reason it always did (an unwinding turn can still append
+    /// messages). What it no longer does is disable a mode pill in an idle
+    /// chat, which was the window-wide reading this method exists to drop.
+    func modeChangeLocked(for sessionId: UUID?) -> Bool {
+        record(sessionId) != nil
     }
 
     /// Whether a send may start, answered from what the store already holds.
@@ -634,10 +608,18 @@ struct TurnStore {
     /// function: the window keeps only the conditions that read WINDOW state
     /// (a teardown in flight, a model loading, attachments the model cannot
     /// see) and maps this verdict to its notices.
+    ///
+    /// There is deliberately NO mode term here. A differing agent mode used to
+    /// be refused because `activeMode`, plan mode's armed tools and the grammar
+    /// registry were all process-global; slice 5b made the loaded set per turn
+    /// and made the registry rebuild defer under a live neighbour, and
+    /// `setActiveMode` already refuses the rebuild while the engine is active.
+    /// A cloud turn never reads the registry at all, and a local turn
+    /// re-asserts its own mode at the start of every step. So two agent turns
+    /// in different modes are admitted beside each other.
     func sendGateVerdict(
         for turn: TurnAdmission,
-        sessionId: UUID,
-        sendMode: AgentMode
+        sessionId: UUID
     ) -> SendGateVerdict {
         // One live turn per CONVERSATION, whatever the backend: two turns
         // writing one transcript would interleave their streamed frames.
@@ -650,27 +632,6 @@ struct TurnStore {
         // The on-device model is held at capacity one.
         if turn.kind.isAppleFoundationModel, hasAppleFoundationModelTurn {
             return .refusedAppleFoundationModelBusy(holder: afmSessionIds.first)
-        }
-        // The agent surface holds one MODE at a time.
-        if turn.runsAgentLoop {
-            let conflicts = agentModeConflictsByHeldMode(with: sendMode)
-            if !conflicts.isEmpty {
-                // The HELD mode comes from the records, not from negating the
-                // send's. With more than one held mode the refusal names the
-                // one most holders agree on, then the lowest mode name, so the
-                // answer is stable across attempts rather than dictionary order.
-                let held = conflicts
-                    .sorted { lhs, rhs in
-                        lhs.value.count == rhs.value.count
-                            ? lhs.key.rawValue < rhs.key.rawValue
-                            : lhs.value.count > rhs.value.count
-                    }
-                    .first?.key ?? sendMode
-                return .refusedAgentModeConflict(
-                    sessions: conflicts.values.flatMap { $0 }.sorted { $0.uuidString < $1.uuidString },
-                    held: held
-                )
-            }
         }
         return .allowed
     }
@@ -789,6 +750,10 @@ struct TurnStore {
         isContinuation: Bool,
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
+        // The turn's mode, used for ONE thing: a plan turn's set is armed with
+        // its read core here (`makeToolSet`). It is not stored on the record —
+        // see the note beside `toolSet` — and the mode a continuation reuses is
+        // the identity's (`TurnIdentity.mode`), written by `setMode`.
         agentMode: AgentMode,
         // Every APP call site passes one, and that is the rule this field
         // exists to enforce: a record that does not say what its turn samples
@@ -833,12 +798,7 @@ struct TurnStore {
             // than the process's (the plan's third invariant).
             toolSet: isContinuation
                 ? existing?.toolSet
-                : Self.makeToolSet(runsAgentLoop: runsAgentLoop),
-            // Not carried across a continuation the way the counters are: the
-            // turn's mode is fixed at step 0 and a continuation re-reads the
-            // value it started with (see `TurnIdentity.mode`), so whatever the
-            // caller passes here IS the turn's mode.
-            agentMode: agentMode,
+                : Self.makeToolSet(runsAgentLoop: runsAgentLoop, agentMode: agentMode),
             // Carried across a continuation for the same reason the counters
             // are, and it is the whole point of the field: a continuation that
             // re-read the window's `@State` would pick up whatever profile a
@@ -891,7 +851,6 @@ struct TurnStore {
         sessionId: UUID,
         kind: SessionActivity.Kind,
         runsAgentLoop: Bool,
-        agentMode: AgentMode,
         // The profile the send resolved BEFORE it waited. A fresh send can park
         // behind a preemption or the engine slot, and re-resolving at the
         // relaunch would read the window's `@State` again — after a selection
@@ -913,7 +872,6 @@ struct TurnStore {
             // Carried for the same reason the counters are: a park is never a new
             // run, so a wait must not lose the surface the run had built up.
             toolSet: existing?.toolSet,
-            agentMode: agentMode,
             // The caller's when it has one, else whatever stands: a FRESH send
             // passes the profile it resolved before the wait, a continuation
             // inherits the one its run started with.
@@ -1006,13 +964,36 @@ struct TurnStore {
     /// a plain-chat cloud turn sends `tools: []` and executes nothing, so giving
     /// it a set would be a copy per turn that nothing reads.
     ///
+    /// A PLAN turn's set is made self-contained here: the read core
+    /// (`PlanModePolicy.coreToolNames`) is armed into the turn's own set from
+    /// the catalog, rather than relying on the process default having been
+    /// armed by a prior `setActiveMode(.plan)`. That reliance was the fragile
+    /// part: `applyPlanMode` is a pure conversation write now (it does not call
+    /// `setActiveMode`), so the only thing arming the default is the send's own
+    /// assertion — and a re-assertion (`activeMode` already `.plan`) skips the
+    /// arming block entirely, so a plan turn could start from a default that
+    /// lacked the core whenever a neighbour had disarmed it in between.
+    ///
     /// The set carries no conversation id: its identity is the REFERENCE, not a
     /// key, and every decision about which turn owns a surface is made against
     /// the store's record. A stamped id would be a second answer to the same
     /// question, and the one nothing reads.
-    private static func makeToolSet(runsAgentLoop: Bool) -> AgentTurnToolSet? {
+    /// Internal rather than private because the send path's mode assertion
+    /// binds this same set (`ContentView.handleSendMessage`): the flip's arming
+    /// has to land in the set the turn will advertise, not in the process
+    /// default, and the registry the assertion rebuilds has to describe that
+    /// surface.
+    static func makeToolSet(runsAgentLoop: Bool, agentMode: AgentMode) -> AgentTurnToolSet? {
         guard runsAgentLoop else { return nil }
-        return AgentTurnToolSet(tools: AgentHarness.shared.loadedTools)
+        let set = AgentTurnToolSet(tools: AgentHarness.shared.loadedTools)
+        if agentMode == .plan {
+            let catalog = AgentHarness.shared.tools
+            for name in PlanModePolicy.coreToolNames.sorted() {
+                guard let tool = catalog[name], !set.isLoaded(name) else { continue }
+                set.armForPlanMode(tool, named: name)
+            }
+        }
+        return set
     }
 
     /// This turn's set, for the loop that is about to execute a tool with it.

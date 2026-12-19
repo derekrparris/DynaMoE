@@ -7,9 +7,9 @@
 //  The window knows this as `TurnStore` (`TurnStore.swift`): the live turns,
 //  keyed by the conversation each writes into. Several of them can be in flight
 //  at once — the engine and the on-device model are each held at capacity one,
-//  the shared agent surface is held one MODE at a time (several turns may share
-//  it), and a plain-chat cloud turn contends for none of them — so the store
-//  answers "may this send start", and
+//  and a plain-chat cloud turn contends for none of them (the agent surface's
+//  mode is per conversation now, so it is not a contended resource) — so the
+//  store answers "may this send start", and
 //  each conversation's composer draws its own Stop from its own record. It is
 //  not enough to answer "which rows in the left pane are live, and are they
 //  local or remote", which is the question the sidebar asks once per row, per
@@ -30,9 +30,8 @@
 //    reader can compare two entries without touching either.
 //
 //  Nothing here decides anything. The turn machinery still owns the truth
-//  (`TurnStore.hasEngineTurn` / `hasAgentTurn` / `hasAppleFoundationModelTurn`
-//  gate a send, `TurnStore.ownsTurn` guards state); this mirrors it so the pane
-//  can draw it. `ContentView.endTurn` — the terminator every exit path calls —
+//  (`TurnStore.sendGateVerdict` gates a send, `TurnStore.ownsTurn` guards
+//  state); this mirrors it so the pane can draw it. `ContentView.endTurn` — the terminator every exit path calls —
 //  ends that session's entry synchronously, so no exit path can forget it, and
 //  `reconcileSessionActivity` clears any row `turns.liveSessionIds` does not
 //  name. A stuck indicator has no path to survive: it is impossible rather than

@@ -4193,9 +4193,17 @@ public final class AgentHarness {
         // nothing to heal and the rebuild can wait: `grammarSyncDeferred` is armed
         // and the next idle assertion flushes it. When the mode DID move, the
         // rebuild is the mode change's whole point — a plan turn's grammar has to
-        // arrive before its first token — so it proceeds, and the send that moved
-        // it is responsible for not doing so under a live turn (which the send
-        // gate's `agentModeConflicts` already refuses).
+        // arrive before its first token — so it proceeds.
+        //
+        // The FLIP is not guarded and cannot be: `activeMode` is assigned above,
+        // before any of this, so a send in another conversation moves it while a
+        // local turn is generating. What the `isActive` guard below refuses is
+        // the REBUILD — the only thing the weights engine reads — and a refusal
+        // leaves `grammarSyncDeferred` armed. The next flush derives the registry
+        // from the FLUSHING TURN's own mode and set
+        // (`flushDeferredGrammarSync(toolSet:mode:)`), not from whatever
+        // `activeMode` holds by then, so a flip under a live local turn cannot
+        // put another conversation's grammar under its prompt.
         //
         // A refusal still has to be RECORDED. Returning here without arming the
         // deferral left the mode flip with no pending rebuild at all, so the next
@@ -5201,10 +5209,19 @@ public final class AgentHarness {
     /// registry from the process default, so a turn's OWN `tools_load` was
     /// advertised in its prompt and absent from its grammar mask. See
     /// `executeTool`, which flushes inside the binding.
-    private func flushDeferredGrammarSync(toolSet: AgentTurnToolSet? = nil) {
+    ///
+    /// `mode` is the TURN's mode for the same reason, and it is not optional in
+    /// practice: a flip in another conversation moves `activeMode` while this
+    /// turn is live, so a flush that read the process-global would register the
+    /// NEIGHBOUR's grammar under this turn's prompt — a plan-filtered mask (no
+    /// `shell_run`, no `complete`) for a turn whose prompt advertises the coder
+    /// tools. Nil keeps the historical answer for a caller with no turn (a test,
+    /// the API server): the bound turn's mode when there is one, else
+    /// `activeMode`.
+    private func flushDeferredGrammarSync(toolSet: AgentTurnToolSet? = nil, mode: AgentMode? = nil) {
         guard grammarSyncDeferred, !isRunScoped else { return }
         guard !CompletionEngine.shared.isActive else { return }
-        rebuildGrammarRegistry(toolSet: toolSet)
+        rebuildGrammarRegistry(toolSet: toolSet, mode: mode)
     }
 
     /// Applies a deferred rebuild at a turn's start, where the caller HOLDS the
@@ -5217,23 +5234,33 @@ public final class AgentHarness {
     /// `toolSet` is that turn's own set for the same reason the engine-idle
     /// flush takes one: the registry has to be derived from the surface the
     /// turn's next prompt will advertise, not from whatever the process default
-    /// holds.
-    public func flushDeferredGrammarSyncForTurn(toolSet: AgentTurnToolSet? = nil) {
+    /// holds. `mode` is that turn's mode for the same reason: `activeMode` is
+    /// process-global and a neighbour's send can move it while this turn waits
+    /// for the slot.
+    public func flushDeferredGrammarSyncForTurn(toolSet: AgentTurnToolSet? = nil, mode: AgentMode? = nil) {
         guard grammarSyncDeferred, !isRunScoped else { return }
         // No neighbour test here, for the reason `syncGrammar` gives: the caller
         // HOLDS the engine slot and has not yet built its prompt, so its own
         // rebuild is the one moment this turn can heal a load the engine refused
         // to apply. A cloud neighbour reads `loadedTools`, not this registry.
-        rebuildGrammarRegistry(toolSet: toolSet)
+        rebuildGrammarRegistry(toolSet: toolSet, mode: mode)
     }
 
-    private func rebuildGrammarRegistry(toolSet: AgentTurnToolSet? = nil) {
+    private func rebuildGrammarRegistry(toolSet: AgentTurnToolSet? = nil, mode: AgentMode? = nil) {
         // The sampler refuses while a scoped mask owns the registry, and that
         // refusal is atomic with the check. A refused rebuild stays deferred:
         // the loaded set is already current, and the next idle assertion
         // re-derives the registry from it.
+        //
+        // The mode is the CALLER's turn's where one is known: `activeMode` is
+        // process-global, so a flip in another conversation moves it while this
+        // turn is live, and a rebuild derived from it would register the
+        // neighbour's grammar under this turn's prompt. Nil keeps the historical
+        // answer — the bound turn's mode when there is one (`loadTool` inside a
+        // turn), else `activeMode` (a mode flip's own tail, Settings, a test).
+        let effectiveMode = mode ?? AgentHarness.executingTurnMode ?? activeMode
         let installed = GrammarConstrainedSampler.registerAppTools(
-            availableToolDefinitions(mode: activeMode, toolSet: toolSet)
+            availableToolDefinitions(mode: effectiveMode, toolSet: toolSet)
         )
         grammarSyncDeferred = !installed
     }
@@ -7506,7 +7533,10 @@ public final class AgentHarness {
             // flush happens INSIDE the binding. Outside it, the rebuild read the
             // process default, so a tool this turn had just loaded was in its
             // prompt and absent from its grammar mask.
-            flushDeferredGrammarSync(toolSet: toolSet)
+            // The TURN's mode is passed explicitly: this flush runs BEFORE the
+            // `executingTurnMode` binding below, and `activeMode` is the
+            // process-global a neighbour's send can move.
+            flushDeferredGrammarSync(toolSet: toolSet, mode: effectiveMode)
             return await AgentHarness.$executingTurnMode.withValue(effectiveMode) {
             await AgentHarness.$executingTurnId.withValue(turnId ?? AgentHarness.executingTurnId) {
                 // ONE effective session for the whole call, inherited from the

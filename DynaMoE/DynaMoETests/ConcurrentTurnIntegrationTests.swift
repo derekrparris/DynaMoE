@@ -402,7 +402,7 @@ final class ConcurrentTurnIntegrationTests: XCTestCase {
         )
 
         XCTAssertEqual(
-            store.sendGateVerdict(for: local, sessionId: chatA, sendMode: .code), .allowed
+            store.sendGateVerdict(for: local, sessionId: chatA), .allowed
         )
         _ = store.begin(
             sessionId: chatA, isContinuation: false,
@@ -411,7 +411,7 @@ final class ConcurrentTurnIntegrationTests: XCTestCase {
 
         // The cloud turn is admitted beside it.
         XCTAssertEqual(
-            store.sendGateVerdict(for: cloud, sessionId: chatB, sendMode: .code), .allowed
+            store.sendGateVerdict(for: cloud, sessionId: chatB), .allowed
         )
         _ = store.begin(
             sessionId: chatB, isContinuation: false,
@@ -420,17 +420,15 @@ final class ConcurrentTurnIntegrationTests: XCTestCase {
 
         // A second local turn is refused, and the refusal names the holder.
         let chatC = UUID()
-        let verdict = store.sendGateVerdict(for: local, sessionId: chatC, sendMode: .code)
+        let verdict = store.sendGateVerdict(for: local, sessionId: chatC)
         guard case .refusedEngineBusy(let holder) = verdict else {
             return XCTFail("a second local send must be refused for the engine, got \(verdict)")
         }
         XCTAssertEqual(holder, chatA)
 
-        // A different agent MODE is refused, and names the held mode.
-        let planVerdict = store.sendGateVerdict(for: cloud, sessionId: chatC, sendMode: .plan)
-        guard case .refusedAgentModeConflict(_, let held) = planVerdict else {
-            return XCTFail("a different agent mode must be refused, got \(planVerdict)")
-        }
-        XCTAssertEqual(held, AgentMode.code)
+        // A different agent MODE is admitted beside the live turns: the loaded
+        // set is per turn and the grammar rebuild defers under a neighbour.
+        let planVerdict = store.sendGateVerdict(for: cloud, sessionId: chatC)
+        XCTAssertEqual(planVerdict, .allowed)
     }
 }

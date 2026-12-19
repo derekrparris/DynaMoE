@@ -2276,11 +2276,16 @@ final class ServerController: ObservableObject {
     /// turns, so the installed registry is never shared by two live turns.
     ///
     /// The snapshot/restore has a second writer on the other side: the app's
-    /// agent mode. It cannot move under this pass (the UI refuses a mode change
-    /// while the engine is busy, which is the whole of this call), and
-    /// `AgentHarness.setActiveMode` re-asserts its own registry at the start of
-    /// every turn, so a restore can never leave the harness's mode and the
-    /// grammar disagreeing past the next turn boundary.
+    /// agent mode. It CAN move under this pass — the mode is per conversation
+    /// now, so an idle chat's send may flip it while a server turn generates —
+    /// and what keeps the mask intact is `setActiveMode`'s own refusal:
+    /// `CompletionEngine.isActive` is true for the whole of this pass, so the
+    /// flip arms `grammarSyncDeferred` instead of rebuilding, and the restore
+    /// puts the client's vocabulary back untouched. The next idle assertion
+    /// (a tool dispatch, or a turn's start) re-derives the registry from the
+    /// FLUSHING TURN's own mode and set rather than from `activeMode`
+    /// (`flushDeferredGrammarSync(toolSet:mode:)`), so the two cannot disagree
+    /// past that boundary.
     nonisolated private static func withTurnToolMask<T>(
         _ schemas: [GrammarToolSchema],
         _ body: () async throws -> T

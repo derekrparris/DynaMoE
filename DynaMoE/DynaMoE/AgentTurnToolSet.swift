@@ -119,22 +119,23 @@ nonisolated public final class AgentTurnToolSet: @unchecked Sendable {
     /// Arms `name` and records that PLAN MODE put it there, so leaving the mode can
     /// take it away again without removing a tool the operator loaded.
     ///
-    /// REACHABILITY, stated because the invariant below is weaker than it reads.
-    /// `setActiveMode` is the only caller, and it only arms on a mode FLIP. The
-    /// one `setActiveMode` call made with a set bound is a continuation's
-    /// re-assertion (`ContentView` asserts the mode before `turns.begin` mints a
-    /// set, so a FRESH turn binds nil and arms the process default instead), and
-    /// a re-assertion skips the flip block. So in production this record is
-    /// never populated, and `disarmPlanMode` would remove nothing.
+    /// Two callers, and they are the two halves of the same rule:
     ///
-    /// That is not a defect today: a fresh plan turn's set is SEEDED from the
-    /// process default, which the unbound assertion already armed, so the turn
-    /// advertises the read core it needs; and a turn's set dies with the turn, so
-    /// there is nothing to disarm. What it means is that "one turn cannot disarm
-    /// a neighbour" holds because nobody disarms, not because this record stops
-    /// them. Making it real means asserting the mode after the set exists, which
-    /// is a different change: the assertion has to precede the slot claim (see
-    /// the comment at that call site) and `begin` follows it.
+    ///  * `TurnStore.makeToolSet` arms the read core into a FRESH plan turn's
+    ///    set, from the catalog. That is what makes a plan turn's surface
+    ///    self-contained: `applyPlanMode` is a pure conversation write now, so
+    ///    nothing arms the process default on a pill click, and a re-assertion
+    ///    (`activeMode` already `.plan`) skips `setActiveMode`'s arming block.
+    ///  * `setActiveMode` arms it into the set the send path bound
+    ///    (`ContentView.handleSendMessage` binds the set the turn will get, and
+    ///    `startAutoregressiveGeneration` binds the turn's own), so a flip's
+    ///    arming lands in the surface the turn advertises rather than in the
+    ///    process default.
+    ///
+    /// So in production this record IS populated for a plan turn, and
+    /// `disarmPlanMode` removes exactly what plan mode put there — a tool the
+    /// operator loaded is left alone, and a neighbour's set is untouched because
+    /// the record is per set.
     public func armForPlanMode(_ tool: AgentTool, named name: String) {
         lock.lock()
         defer { lock.unlock() }
