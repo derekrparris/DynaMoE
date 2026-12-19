@@ -3305,6 +3305,14 @@ struct ContentView: View {
             gitStatusStore.prune(keeping: knownGitDirectories)
             await runGitRefreshLoop(directory: visibleGitDirectory)
         }
+        // The task id above carries the visible conversation, so deleting a
+        // conversation that is NOT on screen would otherwise leave its
+        // directory's entry in the store until the next selection change.
+        // Pruning on the directory set itself keeps the store to the folders
+        // the app can still show.
+        .onChange(of: knownGitDirectories) { _, directories in
+            gitStatusStore.prune(keeping: directories)
+        }
     }
 
     // MARK: - Independent Settings Window Management

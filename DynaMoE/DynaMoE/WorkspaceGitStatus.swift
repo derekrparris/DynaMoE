@@ -64,9 +64,12 @@ nonisolated enum PullRequestProbeResult: Equatable, Sendable {
     case failed
     /// The probe learned nothing about the remote: `gh` timed out (124), the
     /// child was cancelled (130), or the task was cancelled before it spawned.
-    /// The store must not stamp the throttle window or drop the cached PR:
-    /// a session switch cancels the probe mid-flight, and the next refresh
-    /// should ask again rather than wait a minute.
+    /// The store does not stamp the throttle window or drop the cached PR on
+    /// the first no-answers: a session switch cancels the probe mid-flight,
+    /// and the next refresh should ask again rather than wait a minute. After
+    /// `WorkspaceGitStatusStore.noAnswerBackoffThreshold` consecutive
+    /// no-answers it backs off anyway, because a network hang times out every
+    /// attempt and would otherwise spawn a doomed `gh` on every 15 s tick.
     case noAnswer
 }
 
@@ -138,16 +141,29 @@ nonisolated enum WorkspaceGitProbe {
         }
     }
 
-    /// `gh pr list --json number,url --limit 1` prints a JSON array. The first
-    /// row is the open PR; an empty array (or anything unparseable) is "no PR".
+    /// `gh pr list --json number,url,updatedAt --limit 10` prints a JSON
+    /// array. Several open PRs can share a head branch (stacked or reopened
+    /// ones), and `gh`'s ordering is not part of its contract, so the most
+    /// recently updated row wins rather than the first. An empty array (or
+    /// anything unparseable) is "no PR".
     static func parsePullRequestList(_ json: String) -> WorkspacePullRequest? {
         guard let data = json.data(using: .utf8),
               let rows = try? JSONDecoder().decode([PullRequestListRow].self, from: data),
-              let first = rows.first else { return nil }
+              !rows.isEmpty else { return nil }
+        // `max(by:)` keeps the first row on a tie, so rows without a timestamp
+        // fall back to `gh`'s order.
+        let row = rows.max { updatedAt($0.updatedAt) < updatedAt($1.updatedAt) } ?? rows[0]
         return WorkspacePullRequest(
-            number: first.number,
-            url: first.url.flatMap(httpsURL)
+            number: row.number,
+            url: row.url.flatMap(httpsURL)
         )
+    }
+
+    /// A row's `updatedAt` as a date for ordering. A row without one (or with
+    /// an unparseable one) sorts as oldest rather than failing the whole list.
+    private static func updatedAt(_ raw: String?) -> Date {
+        guard let raw else { return .distantPast }
+        return (try? Date(raw, strategy: .iso8601)) ?? .distantPast
     }
 
     /// Only an `https` URL is worth handing to `NSWorkspace.shared.open`: the
@@ -160,10 +176,13 @@ nonisolated enum WorkspaceGitProbe {
     }
 }
 
-/// One row of `gh pr list --json number,url`.
+/// One row of `gh pr list --json number,url,updatedAt`.
 nonisolated private struct PullRequestListRow: Decodable {
     let number: Int
     let url: String?
+    /// ISO 8601, e.g. "2026-12-19T16:44:51Z". Optional so a row that omits it
+    /// still decodes.
+    let updatedAt: String?
 }
 
 // MARK: - Process probe
@@ -236,7 +255,8 @@ enum WorkspaceGitProbeRunner {
         }
     }
 
-    /// `gh pr list --head=<branch> --state open --json number,url --limit 1`.
+    /// `gh pr list --head=<branch> --state open --json number,url,updatedAt
+    /// --limit 10` (the parser keeps the most recently updated row).
     ///
     /// `gh` is optional: a machine without it, without an authenticated
     /// session, or on a non-GitHub remote gets `.failed`, which the store
@@ -258,8 +278,8 @@ enum WorkspaceGitProbeRunner {
                     "gh", "pr", "list",
                     "--head=\(branch)",
                     "--state", "open",
-                    "--json", "number,url",
-                    "--limit", "1"
+                    "--json", "number,url,updatedAt",
+                    "--limit", "10"
                 ],
                 currentDirectory: url,
                 timeoutSeconds: 10,
@@ -305,6 +325,11 @@ final class WorkspaceGitStatusStore: ObservableObject {
     /// minute unless something forces it (turn end, branch change).
     static let pullRequestRefreshInterval: TimeInterval = 60
 
+    /// How many consecutive `.noAnswer` PR probes start a throttle window.
+    /// One is not enough (a single cancellation is the session-switch path),
+    /// two is (a second timeout in a row is a hang, not a coincidence).
+    static let noAnswerBackoffThreshold = 2
+
     @Published private(set) var states: [String: WorkspaceGitState] = [:]
 
     private let probe: Probe
@@ -326,6 +351,10 @@ final class WorkspaceGitStatusStore: ObservableObject {
     private var pendingForced: Set<String> = []
     private var lastProbedBranch: [String: String] = [:]
     private var lastPullRequestProbe: [String: Date] = [:]
+    /// Consecutive `.noAnswer` results per directory, so a network hang backs
+    /// off instead of spawning a doomed `gh` every 15 s. Any real answer
+    /// (found, none, failed) resets it.
+    private var consecutiveNoAnswers: [String: Int] = [:]
     private var pullRequestCache: [String: WorkspacePullRequest] = [:]
 
     init(
@@ -363,6 +392,7 @@ final class WorkspaceGitStatusStore: ObservableObject {
         if keptStates.count != states.count { states = keptStates }
         lastProbedBranch = lastProbedBranch.filter { directories.contains($0.key) }
         lastPullRequestProbe = lastPullRequestProbe.filter { directories.contains($0.key) }
+        consecutiveNoAnswers = consecutiveNoAnswers.filter { directories.contains($0.key) }
         pullRequestCache = pullRequestCache.filter { directories.contains($0.key) }
         pendingForced = pendingForced.filter { directories.contains($0) }
     }
@@ -382,13 +412,24 @@ final class WorkspaceGitStatusStore: ObservableObject {
             return
         }
         inFlight.insert(path)
-        defer {
-            inFlight.remove(path)
-            if pendingForced.remove(path) != nil {
-                Task { await self.refresh(directory: path, forcePullRequest: true) }
-            }
-        }
+        defer { inFlight.remove(path) }
 
+        // A queued forced request re-runs in THIS task rather than in a
+        // detached `Task`, so it is cancelled with the caller (the toolbar's
+        // `.task(id:)` on a session switch) instead of outliving the view.
+        var force = forcePullRequest
+        while true {
+            await refreshOnce(directory: path, forcePullRequest: force)
+            // Drain the queued request either way; do not start another pass
+            // when the caller's task was cancelled while the probe ran.
+            guard pendingForced.remove(path) != nil, !Task.isCancelled else { return }
+            force = true
+        }
+    }
+
+    /// One probe pass: the branch always, the PR when due. Split out of
+    /// `refresh` so the queued forced re-run can loop inside the same task.
+    private func refreshOnce(directory path: String, forcePullRequest: Bool) async {
         guard let probed = await probe(path) else {
             // No answer (cancelled or timed out): not evidence about the
             // directory, so leave every cached value and the published state
@@ -403,6 +444,7 @@ final class WorkspaceGitStatusStore: ObservableObject {
         case .notARepository:
             lastProbedBranch.removeValue(forKey: path)
             lastPullRequestProbe.removeValue(forKey: path)
+            consecutiveNoAnswers.removeValue(forKey: path)
             pullRequestCache.removeValue(forKey: path)
             publish(.notARepository, for: path)
 
@@ -413,6 +455,7 @@ final class WorkspaceGitStatusStore: ObservableObject {
                 // produced so the chip goes away on the next probe.
                 pullRequestCache.removeValue(forKey: path)
                 lastPullRequestProbe.removeValue(forKey: path)
+                consecutiveNoAnswers.removeValue(forKey: path)
             }
             let branchChanged = lastProbedBranch[path] != git.branch
             if branchChanged {
@@ -420,6 +463,7 @@ final class WorkspaceGitStatusStore: ObservableObject {
                 // branch: clear it and publish before the PR probe runs.
                 pullRequestCache.removeValue(forKey: path)
                 lastPullRequestProbe.removeValue(forKey: path)
+                consecutiveNoAnswers.removeValue(forKey: path)
             }
             git.pullRequest = lookupEnabled ? pullRequestCache[path] : nil
             lastProbedBranch[path] = git.branch
@@ -443,8 +487,22 @@ final class WorkspaceGitStatusStore: ObservableObject {
             // The branch can move while `gh` runs; a result for the old branch
             // must not land on the new one. A path pruned while `gh` ran must
             // not be resurrected either.
+            // Defense in depth: the in-flight guard keeps a second refresh from
+            // probing this path while `gh` runs, so the branch cannot move
+            // underneath this call today. The check stays for a caller that
+            // ever splits the branch and PR probes.
             guard isRetained(path), lastProbedBranch[path] == git.branch else { return }
-            if result == .noAnswer { return }
+            if result == .noAnswer {
+                // Back off after a streak: a network hang times out every
+                // attempt, and the tick would otherwise spawn `gh` every 15 s.
+                let count = (consecutiveNoAnswers[path] ?? 0) + 1
+                consecutiveNoAnswers[path] = count
+                if count >= Self.noAnswerBackoffThreshold {
+                    lastPullRequestProbe[path] = now()
+                }
+                return
+            }
+            consecutiveNoAnswers.removeValue(forKey: path)
             // Stamped on `.failed` too, on purpose: a missing `gh`, a logged-out
             // session or a non-GitHub remote fails every time, and retrying on
             // each tick would spawn a doomed child every 15 s. A transient

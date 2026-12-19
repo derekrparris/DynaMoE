@@ -115,6 +115,33 @@ final class WorkspaceGitStatusTests: XCTestCase {
         XCTAssertEqual(pr?.url?.absoluteString, "https://github.com/o/r/pull/123")
     }
 
+    /// Several open PRs can share a head branch, and `gh`'s order is not a
+    /// contract: the most recently updated row must win, not the first.
+    func testPullRequestListKeepsTheMostRecentlyUpdatedRow() {
+        let json = #"""
+        [
+          {"number":1,"url":"https://example.com/pull/1","updatedAt":"2026-12-01T00:00:00Z"},
+          {"number":3,"url":"https://example.com/pull/3","updatedAt":"2026-12-19T00:00:00Z"},
+          {"number":2,"url":"https://example.com/pull/2","updatedAt":"2026-12-10T00:00:00Z"}
+        ]
+        """#
+        XCTAssertEqual(WorkspaceGitProbe.parsePullRequestList(json)?.number, 3)
+    }
+
+    /// A row without a timestamp sorts as oldest rather than failing the list.
+    func testPullRequestListMissingTimestampSortsLast() {
+        let json = #"""
+        [
+          {"number":1,"url":"https://example.com/pull/1"},
+          {"number":2,"url":"https://example.com/pull/2","updatedAt":"2026-12-19T00:00:00Z"}
+        ]
+        """#
+        XCTAssertEqual(WorkspaceGitProbe.parsePullRequestList(json)?.number, 2)
+        XCTAssertEqual(WorkspaceGitProbe.parsePullRequestList(
+            #"[{"number":7,"url":"https://example.com/pull/7"}]"#
+        )?.number, 7)
+    }
+
     func testPullRequestListEmptyIsNil() {
         XCTAssertNil(WorkspaceGitProbe.parsePullRequestList("[]"))
     }
@@ -234,6 +261,107 @@ final class WorkspaceGitStatusTests: XCTestCase {
         await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
         XCTAssertEqual(store.status(forDirectory: "/tmp/repo")?.pullRequest?.number, 9,
                        "a transient gh failure must not flicker the chip off")
+    }
+
+    /// `.failed` stamps the throttle on purpose: a missing `gh`, a logged-out
+    /// session or a non-GitHub remote fails every time, and retrying on each
+    /// 15 s tick would spawn a doomed child every time.
+    func testFailedPullRequestProbeStampsTheThrottle() async {
+        let clock = ValueBox(Date(timeIntervalSince1970: 1_000))
+        let prCalls = ValueBox(0)
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                prCalls.value += 1
+                return .failed
+            },
+            now: { clock.value }
+        )
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 1)
+
+        clock.value = clock.value.addingTimeInterval(10)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 1, "a failure must start a throttle window")
+
+        clock.value = clock.value.addingTimeInterval(WorkspaceGitStatusStore.pullRequestRefreshInterval)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 2, "past the interval the probe is retried")
+    }
+
+    /// A network hang times out every attempt. After a streak of no-answers the
+    /// store backs off for one throttle window instead of spawning `gh` on
+    /// every tick; the first no-answer still does not stamp.
+    func testConsecutiveNoAnswersBackOff() async {
+        let clock = ValueBox(Date(timeIntervalSince1970: 1_000))
+        let prCalls = ValueBox(0)
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                prCalls.value += 1
+                return .noAnswer
+            },
+            now: { clock.value }
+        )
+        // First no-answer: no stamp, the next tick asks again.
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 1)
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 2, "one no-answer must not start a throttle window")
+
+        // Second in a row: the streak threshold stamps, so the tick backs off.
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 2, "a no-answer streak must back off")
+
+        // Past the window it tries again.
+        clock.value = clock.value.addingTimeInterval(WorkspaceGitStatusStore.pullRequestRefreshInterval)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 3)
+
+        // A forced refresh still bypasses the backoff.
+        await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
+        XCTAssertEqual(prCalls.value, 4)
+    }
+
+    /// A real answer resets the streak, so an intermittent hang never accumulates
+    /// its way to a backoff.
+    func testARealAnswerResetsTheNoAnswerStreak() async {
+        let clock = ValueBox(Date(timeIntervalSince1970: 1_000))
+        let prCalls = ValueBox(0)
+        let result = ValueBox<PullRequestProbeResult>(.noAnswer)
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                prCalls.value += 1
+                return result.value
+            },
+            now: { clock.value }
+        )
+        // First no-answer: streak one, no stamp.
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 1)
+        // Second in a row: it runs, then stamps the throttle.
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 2)
+
+        // A real answer past the window resets the streak (and stamps).
+        result.value = .none
+        clock.value = clock.value.addingTimeInterval(WorkspaceGitStatusStore.pullRequestRefreshInterval)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 3)
+
+        // The next no-answer is streak one again: no stamp, so 15 s later the
+        // probe runs a fifth time instead of being throttled by the old streak.
+        result.value = .noAnswer
+        clock.value = clock.value.addingTimeInterval(WorkspaceGitStatusStore.pullRequestRefreshInterval)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 4)
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 5, "the streak restarted at one after the real answer")
     }
 
     func testPullRequestProbeIsThrottledWithinTheInterval() async {
@@ -371,6 +499,70 @@ final class WorkspaceGitStatusTests: XCTestCase {
         store.prune(keeping: ["/tmp/b"])
         XCTAssertNil(store.status(forDirectory: "/tmp/a"))
         XCTAssertNotNil(store.status(forDirectory: "/tmp/b"))
+    }
+
+    /// `prune` drops the bookkeeping for a directory too, not just the
+    /// published state: a stale queued force would otherwise re-run a probe for
+    /// a folder nothing points at.
+    func testPruneDropsAQueuedForcedRefresh() async {
+        let gate = AsyncGate()
+        let prCalls = ValueBox(0)
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                prCalls.value += 1
+                await gate.wait()
+                return .none
+            }
+        )
+        let first = Task { await store.refresh(directory: "/tmp/repo") }
+        let entered = await gate.waitUntilEntered()
+        XCTAssertTrue(entered)
+        // Queue a forced re-run, then prune the directory away.
+        await store.refresh(directory: "/tmp/repo", forcePullRequest: true)
+        store.prune(keeping: ["/tmp/other"])
+        gate.open()
+        await first.value
+
+        var spins = 0
+        while spins < 100 {
+            await Task.yield()
+            spins += 1
+        }
+        XCTAssertEqual(prCalls.value, 1, "a pruned directory's queued force must not re-run")
+        XCTAssertNil(store.status(forDirectory: "/tmp/repo"))
+    }
+
+    /// A stale no-answer streak must not survive `prune`: a folder that is
+    /// re-added later would otherwise back off on its first timeout as if the
+    /// old streak still counted.
+    func testPruneDropsTheNoAnswerStreak() async {
+        let clock = ValueBox(Date(timeIntervalSince1970: 1_000))
+        let prCalls = ValueBox(0)
+        let store = makeStore(
+            probe: { _ in .repository(WorkspaceGitStatus(branch: "main", isDetached: false, pullRequest: nil)) },
+            pullRequestProbe: { _, _ in
+                prCalls.value += 1
+                return .noAnswer
+            },
+            now: { clock.value }
+        )
+        // Two no-answers reach the streak threshold: the second runs and then
+        // stamps the throttle.
+        await store.refresh(directory: "/tmp/repo")
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 2)
+        clock.value = clock.value.addingTimeInterval(WorkspaceGitStatusStore.pullRequestRefreshInterval)
+
+        store.prune(keeping: ["/tmp/other"])
+        store.prune(keeping: ["/tmp/repo"])
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 3, "a pruned streak starts over, so the probe runs")
+        clock.value = clock.value.addingTimeInterval(15)
+        await store.refresh(directory: "/tmp/repo")
+        XCTAssertEqual(prCalls.value, 4,
+                       "the streak is back at one, not three, so the next probe is not throttled")
     }
 
     /// A session deleted while its branch probe is running must not have its
