@@ -421,6 +421,12 @@ struct ChatDetailView: View {
     @State private var isReaderScrolling: Bool = false
     @AppStorage("dynamoe_agent_turbo_mode") private var isTurboModeEnabled: Bool = false
     @ObservedObject private var subagentManager = SubagentManager.shared
+    /// The chat header's git context (branch + open PR), keyed by the
+    /// resolved working directory. Observed here, like the subagent
+    /// manager: the store publishes only on a real change, so the 15 s
+    /// tick never re-renders the header when nothing moved.
+    @ObservedObject private var gitStatusStore = WorkspaceGitStatusStore.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     /// Characters of streamed output that make up one follow bucket, roughly one
     /// line. The follow keys off this rather than the exact length so a turn
@@ -1163,7 +1169,16 @@ struct ChatDetailView: View {
                         .buttonStyle(.plain)
                         .help("Rename Conversation")
                     }
-                    
+
+                    // Git context: the checked-out branch and, when one is
+                    // open, the pull request on it. Nothing renders for a
+                    // session whose working directory is not a repository.
+                    if let git = gitStatusStore.status(forDirectory: resolvedWorkingDirectory) {
+                        WorkspaceGitChips(status: git, zoomScale: zoomManager.zoomScale)
+                            .layoutPriority(1)
+                            .transition(.opacity)
+                    }
+
                     Spacer()
                     
                     if let model = modelName {
@@ -1313,7 +1328,34 @@ struct ChatDetailView: View {
                 .onChange(of: session?.id) { _ in
                     isRenamingSession = false
                 }
-                
+                // Git context refresh: on appear / session switch / folder
+                // change (the task id carries both), on app activation, on
+                // turn end, and on a slow tick while the view is visible and
+                // the app is active. The store's compare-before-publish keeps
+                // the tick from churning the header.
+                .task(id: "\(session?.id.uuidString ?? "-")|\(resolvedWorkingDirectory)") {
+                    guard !resolvedWorkingDirectory.isEmpty else { return }
+                    await gitStatusStore.refresh(directory: resolvedWorkingDirectory, forcePullRequest: true)
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(15))
+                        // `NSApplication.shared.isActive` rather than the
+                        // `scenePhase` environment value: the task closure
+                        // captures the view struct it was created with, and
+                        // this task does not restart when the scene phase
+                        // changes, so a captured `scenePhase` would go stale.
+                        guard !Task.isCancelled, NSApplication.shared.isActive else { continue }
+                        await gitStatusStore.refresh(directory: resolvedWorkingDirectory)
+                    }
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    guard phase == .active, !resolvedWorkingDirectory.isEmpty else { return }
+                    Task { await gitStatusStore.refresh(directory: resolvedWorkingDirectory, forcePullRequest: true) }
+                }
+                .onChange(of: isGenerating) { _, generating in
+                    guard !generating, !resolvedWorkingDirectory.isEmpty else { return }
+                    Task { await gitStatusStore.refresh(directory: resolvedWorkingDirectory, forcePullRequest: true) }
+                }
+
                 Divider()
 
             // Main Message Content or Empty State (Centered & Constrained to Max Width for Readability)

@@ -2939,27 +2939,11 @@ struct ContentView: View {
                         refreshCloudReasoningCache()
                     }
             }
+            // The window title is hidden (the chat header already names the
+            // session), and the centered DynaMoE logo that used to sit in the
+            // toolbar's principal slot is gone: the top of the window is
+            // traffic lights + sidebar toggle, then the chat header.
             .toolbar(removing: .title)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "circle.hexagongrid.circle.fill")
-                            .font(.system(size: max(11, 15 * zoomManager.zoomScale)))
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [.purple, .indigo, .blue],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                        Text("DynaMoE")
-                            .font(.system(size: max(11, 14 * zoomManager.zoomScale), weight: .bold))
-                    }
-                    .padding(.horizontal, 10)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("DynaMoE")
-                }
-            }
 
             if let hud = zoomManager.hudText {
                 VStack {
