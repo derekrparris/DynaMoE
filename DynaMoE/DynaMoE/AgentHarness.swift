@@ -165,7 +165,7 @@ public extension AgentTool {
 public final class ShellRunTool: AgentTool {
     public let definition = ToolDefinition(
         name: "shell_run",
-        description: "Executes shell commands on the local macOS terminal via zsh. Use this for local work: scripts, compilers, git, build and system state. Output is captured and returned. To READ A WEB PAGE, use web_fetch with a url from web_search results; do NOT scrape pages with curl/wget piped into grep/sed, and do not hand-write shell regexes for page content. PATH includes /opt/homebrew/bin, /usr/local/bin, ~/.cargo/bin and ~/.local/bin, so brew/cargo/pip-user tools resolve directly. Homebrew is the usual installer on macOS: before calling a tool or package missing, check `brew --version`, `brew list --formula`, and `brew --prefix <formula>` — a bare `which` or the system interpreter will miss brew installs.",
+        description: "Executes shell commands on the local macOS terminal via zsh. Use this for local work: scripts, compilers, git, build and system state. Output is captured and returned. Large HTML documents are converted to plain text when they would otherwise be truncated; pass raw: true to inspect the original markup. To READ A WEB PAGE, use web_fetch with a url from web_search results; do NOT scrape pages with curl/wget piped into grep/sed, and do not hand-write shell regexes for page content. PATH includes /opt/homebrew/bin, /usr/local/bin, ~/.cargo/bin and ~/.local/bin, so brew/cargo/pip-user tools resolve directly. Homebrew is the usual installer on macOS: before calling a tool or package missing, check `brew --version`, `brew list --formula`, and `brew --prefix <formula>` — a bare `which` or the system interpreter will miss brew installs.",
         parameters: [
             "type": AnyCodable("object"),
             "properties": AnyCodable([
@@ -176,6 +176,10 @@ public final class ShellRunTool: AgentTool {
                 "cwd": [
                     "type": "string",
                     "description": "Optional directory path to execute the command in. Defaults to current workspace."
+                ],
+                "raw": [
+                    "type": "boolean",
+                    "description": "Optional. When true, return stdout exactly as produced and skip the automatic HTML-to-plain-text conversion. Use when inspecting HTML source, templates, or markup."
                 ]
             ]),
             "required": AnyCodable(["command"])
@@ -238,13 +242,10 @@ public final class ShellRunTool: AgentTool {
             return (AgentHarness.toolErrorJSON(tool: "shell_run", error: err), nil, err, false)
         }
 
-        var rawStdout = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if AgentHarness.looksLikeHTML(rawStdout), rawStdout.utf8.count > 2048 {
-            let converted = AgentHarness.htmlToPlainText(rawStdout)
-            print("🛠 [shell_run] HTML output converted: \(rawStdout.utf8.count) -> \(converted.utf8.count) chars")
-            rawStdout = "[HTML converted to plain text: \(rawStdout.utf8.count) -> \(converted.utf8.count) chars]\n\(converted)"
-        }
-        let cleanStdout = AgentHarness.truncateText(AgentHarness.sanitizeLocalFileText(rawStdout), limit: maxOutputLength)
+        let rawStdout = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawOutput = (arguments["raw"] as? Bool) ?? false
+        let preparedStdout = AgentHarness.shellStdoutForModel(rawStdout, maxOutputLength: maxOutputLength, raw: rawOutput)
+        let cleanStdout = AgentHarness.truncateText(AgentHarness.sanitizeLocalFileText(preparedStdout), limit: maxOutputLength)
         let cleanStderr = AgentHarness.truncateText(AgentHarness.sanitizeLocalFileText(stderr.trimmingCharacters(in: .whitespacesAndNewlines)), limit: maxOutputLength)
 
         if exitCode == 0 {
@@ -8908,25 +8909,30 @@ public final class AgentHarness {
         options: [.caseInsensitive]
     )
 
-    private static let htmlVocabRegex = try? NSRegularExpression(
-        pattern: "<(?i:div|span|p[\\s>]|a[\\s>]|li[\\s>]|ul|ol|meta|link|script|style|table|img|br|h[1-6][\\s>]|header|footer|nav|section|form|input|button)",
-        options: []
-    )
+    /// Prepares `shell_run` stdout for the model: converts a large HTML document
+    /// to plain text only when it would otherwise be truncated, unless the caller
+    /// asked for raw output. Output that fits the budget is returned untouched.
+    public static func shellStdoutForModel(_ rawStdout: String, maxOutputLength: Int, raw: Bool) -> String {
+        guard !raw else { return rawStdout }
+        let conversionThreshold = max(2048, maxOutputLength)
+        guard rawStdout.utf8.count > conversionThreshold, looksLikeHTML(rawStdout) else {
+            return rawStdout
+        }
+        let converted = htmlToPlainText(rawStdout)
+        print("🛠 [shell_run] HTML output converted: \(rawStdout.utf8.count) -> \(converted.utf8.count) chars")
+        return "[HTML converted to plain text: \(rawStdout.utf8.count) -> \(converted.utf8.count) chars. Raw markup was discarded; re-run with raw: true, or narrow the command (head/grep), to inspect the original.]\n\(converted)"
+    }
 
-    /// Heuristic HTML detection for tool output. A doctype/html/body marker is
-    /// definitive; an XML declaration opts out; otherwise output must show both
-    /// tag density and HTML-vocabulary tags, so JSON, XML data, and shell text
-    /// never reach the conversion path.
+    /// Heuristic HTML detection for tool output. Only a document-level marker
+    /// (`<!doctype html`, `<html>`, or `<body>`) counts; an XML declaration opts
+    /// out. Fragments and template files are left alone so inspecting markup
+    /// never rewrites it.
     public static func looksLikeHTML(_ text: String) -> Bool {
         if text.range(of: "<\\?xml", options: [.regularExpression, .caseInsensitive]) != nil { return false }
         if text.range(of: "<!doctype html", options: [.regularExpression, .caseInsensitive]) != nil { return true }
         if text.range(of: "<html[\\s>]", options: [.regularExpression, .caseInsensitive]) != nil { return true }
         if text.range(of: "<body[\\s>]", options: [.regularExpression, .caseInsensitive]) != nil { return true }
-        guard text.utf8.count > 512 else { return false }
-        guard let re = htmlTagRegex, let vocab = htmlVocabRegex else { return false }
-        let tagCount = re.numberOfMatches(in: text, options: [], range: NSRange(text.startIndex..., in: text))
-        guard tagCount >= 12 else { return false }
-        return vocab.firstMatch(in: text, options: [], range: NSRange(text.startIndex..., in: text)) != nil
+        return false
     }
 
     /// Converts HTML to compact plain text for the model context: drops
