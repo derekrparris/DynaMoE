@@ -6086,6 +6086,10 @@ public final class AgentHarness {
             - Never emit placeholder or no-op calls (`shell_run` with `echo`, `true`, `:`, or similar). The harness discards them and ends the turn.
             """
         } else {
+            // A cloud turn assembles its own prompt and never passes through
+            // `buildSystemPrompt`, so the follow-through rule has to be
+            // rendered HERE too — the same reason the delegation policy is.
+            prompt += Self.finishingTheTaskPolicy
             prompt += """
 
             # Ending Your Turn
@@ -6205,7 +6209,8 @@ public final class AgentHarness {
         isGemma4Model: Bool = false,
         isDeepSeekV41Model: Bool = false,
         isInkling2Model: Bool = false,
-        currentDate: Date = Date()
+        currentDate: Date = Date(),
+        budget: AgentBudget? = nil
     ) -> String {
         var prompt = AgentHarness.formattedDateTimeContext(date: currentDate) + "\n\n"
         let cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6241,7 +6246,7 @@ public final class AgentHarness {
 
         - Read real files and run real commands. Never describe code or output you have not actually inspected with a tool in this run.
         - Every finding you report must cite its evidence: a file and line, a URL, or the command whose output produced it.
-        - Prefer a small number of targeted tool calls over broad exploration. You have a bounded step and token budget.
+        - Prefer a small number of targeted tool calls over broad exploration.\(Self.workerBudgetLine(budget))
         - Do not attempt to spawn another subagent. Delegation is one level.
         - Do not call `tools_discover` or `tools_load`; your tool set is fixed for this run.
         \(Self.workerCompletionRule(mode: mode))
@@ -6249,6 +6254,29 @@ public final class AgentHarness {
 
         """
         return prompt
+    }
+
+    /// The budget sentence a worker prompt carries, or "" when the run has no
+    /// budget to state.
+    ///
+    /// A run-scoped worker ALWAYS has one — every `AgentSpawnPlan` carries an
+    /// `AgentBudget` (16-40 steps, 16k-32k completion tokens, 420-900 s) — so
+    /// the old unconditional "you have a bounded step and token budget" was
+    /// true but unactionable: a vague scarcity claim with no numbers reads as
+    /// "stop early to conserve", which is the behaviour the coordinator's
+    /// `finishingTheTaskPolicy` exists to remove. Naming the actual ceiling
+    /// turns it into a fact the worker can plan against, and the sentence says
+    /// outright that stopping early to conserve is wrong because the loop ends
+    /// the run itself when the cap is reached (`HeadlessAgentLoop` checks
+    /// `maxSteps`, `maxCompletionTokens` and `maxWallClockSeconds` at the top
+    /// of every step and after every turn).
+    ///
+    /// `nil` renders nothing: a caller with no budget must not be told it has
+    /// one. The default on both prompt builders is `nil` so every existing
+    /// call site keeps compiling and keeps its old, budget-free text.
+    private static func workerBudgetLine(_ budget: AgentBudget?) -> String {
+        guard let budget else { return "" }
+        return " Your run is capped at \(budget.maxSteps) steps, \(budget.maxCompletionTokens) completion tokens and \(budget.maxWallClockSeconds) seconds. Work until the task is done or that cap is spent — do not stop early to conserve it; the loop ends the run itself when the cap is reached."
     }
 
     /// The completion rule for a worker prompt, matched to the tool surface the
@@ -6332,7 +6360,8 @@ public final class AgentHarness {
         baseSystem: String,
         role: String,
         mode: AgentMode,
-        currentDate: Date = Date()
+        currentDate: Date = Date(),
+        budget: AgentBudget? = nil
     ) -> String {
         var prompt = AgentHarness.formattedDateTimeContext(date: currentDate) + "\n\n"
         let cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6375,7 +6404,7 @@ public final class AgentHarness {
         # Subagent Rules
 
         - Every finding must cite its evidence: a file and line, a URL, or the command whose output produced it.
-        - Keep the tool calls targeted; you have a bounded step and token budget.
+        - Keep the tool calls targeted.\(Self.workerBudgetLine(budget))
         - Do not attempt to spawn another subagent.
         \(Self.workerCompletionRule(mode: mode))
 
@@ -6465,6 +6494,42 @@ public final class AgentHarness {
     - A subagent run is NOT finished work. Your turn is only complete once you have relayed the substance of its report (findings, summary, answer) in a reply addressed to the user.
     - Use `get_subagent_status` with `wait: true` to block until a background subagent finishes, then present its results. Use `send_subagent_message` to redirect a subagent that has drifted from its goal.
     - When you relay a subagent's results, always end with a final answer to the user. Do not end your turn after spawning, checking, or acknowledging a subagent — the task is only done when the user has received the outcome.
+    """
+
+    /// The follow-through rule both coordinator prompts carry.
+    ///
+    /// The prompt used to be one-sided: `# Ending Your Turn` explained how to
+    /// stop and nothing said not to. A model that reads only the mechanics of
+    /// ending a turn treats ending it as the cheap default, and that is what
+    /// produced runs which stopped mid-task believing they were near a limit
+    /// that does not exist. This section states the opposite rule and
+    /// enumerates the ONLY things that may end a run.
+    ///
+    /// Deliberately does NOT name the step cap. The cap is a Settings value
+    /// (`AgentStepBudget.resolvedFromDefaults`), nil when "No limit" is on, so
+    /// a number here would be wrong in one of the two states — and a number
+    /// the model can see is a number it rations against, which is the exact
+    /// behaviour this section exists to remove. The harness reports exhaustion
+    /// truthfully through `AgentStepBudget.maxStepsReachedNotice` and the
+    /// forced-synthesis turn; the model learns the cap is spent from the
+    /// harness, never from a guess.
+    ///
+    /// Static text with no interpolation, so `refreshingLoadedToolsSection`
+    /// cannot invalidate it and the KV prefix cache stays byte-stable across
+    /// turns (`testSystemPromptTemporalStabilityForKVCachePrefix`).
+    ///
+    /// Rendered in BOTH coordinator prompts — `buildSystemPrompt` and
+    /// `buildCloudToolGuidance` — because a cloud turn assembles its own
+    /// prompt and never passes through the local builder. One spelling, so the
+    /// two backends cannot disagree about when a run may stop.
+    static let finishingTheTaskPolicy = """
+
+    # Finishing the Task
+
+    - Keep going until the task is done. Do not stop because the work is large, needs many tool calls, or has taken a while: break it into steps and complete every one of them.
+    - The only things that end your work are: the task being complete, a question or decision only the user can answer, a real blocker the user must know about (missing credentials, permissions, files, or network access you cannot change), or the step limit in Settings if one is set. Nothing else — not effort, not length, not an assumption about how much time or how many steps you have left.
+    - When you must stop for a question or a blocker, first finish every part that is not blocked, then report what you tried, exactly what is blocking, and the smallest action the user can take.
+    - Never end a turn with a promise to act ("I'll read the file next"). If you said you would do something, do it in this turn.
     """
 
     /// Rendered instead of the coordinator duties while the master switch is
@@ -6563,6 +6628,12 @@ public final class AgentHarness {
             - NEVER emit placeholder or no-op tool calls (`shell_run` with `echo`, `true`, `:`, or similar). The harness discards them and ends the turn.
             """
         } else {
+            // The follow-through rule lands immediately BEFORE the ending
+            // rule, so the model reads what may stop it before it reads the
+            // mechanics of stopping. Both sit well past the `# Subagent Result
+            // Delivery Policy` anchor, so `refreshingLoadedToolsSection` never
+            // rewrites them.
+            prompt += Self.finishingTheTaskPolicy
             prompt += """
 
             # Ending Your Turn
@@ -6589,7 +6660,7 @@ public final class AgentHarness {
 
         # Local Environment & Homebrew
 
-        This is macOS, and Homebrew is the usual way developer tools, languages, and libraries get installed. Installs that only look at the system Python, `/usr/local`, or a bare `which <tool>` routinely MISS brew-managed packages, leading to false "not installed" conclusions and wasted steps. Treat Homebrew as a first-class source and check it BEFORE concluding anything is missing:
+        This is macOS, and Homebrew is the usual way developer tools, languages, and libraries get installed. Installs that only look at the system Python, `/usr/local`, or a bare `which <tool>` routinely MISS brew-managed packages, leading to false "not installed" conclusions and wasted work. Treat Homebrew as a first-class source and check it BEFORE concluding anything is missing:
 
         - Is Homebrew present? `brew --version`. If it is, you can use it.
         - What is installed? `brew list --formula` and `brew list --cask` (you may filter, e.g. `brew list --formula | grep -i python`).

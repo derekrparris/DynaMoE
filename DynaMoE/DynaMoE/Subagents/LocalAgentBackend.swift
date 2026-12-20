@@ -860,7 +860,8 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
         baseSystem: String,
         mode: AgentMode,
         harness: AgentHarness,
-        config: ModelConfig?
+        config: ModelConfig?,
+        budget: AgentBudget? = nil
     ) -> String {
         harness.buildWorkerSystemPrompt(
             baseSystem: baseSystem,
@@ -869,7 +870,8 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             isLingModel: config?.isLingModel == true,
             isGemma4Model: config?.isGemma4Model == true,
             isDeepSeekV41Model: config?.isDeepSeekV41Model == true,
-            isInkling2Model: config?.isInkling2Model == true
+            isInkling2Model: config?.isInkling2Model == true,
+            budget: budget
         )
     }
 }
