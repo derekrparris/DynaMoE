@@ -179,7 +179,7 @@ public final class ShellRunTool: AgentTool {
                 ],
                 "raw": [
                     "type": "boolean",
-                    "description": "Optional. When true, return stdout exactly as produced and skip the automatic HTML-to-plain-text conversion. Use when inspecting HTML source, templates, or markup."
+                    "description": "Optional. When true, skip the automatic HTML-to-plain-text conversion and return stdout as it was captured (the output budget still applies). Use when inspecting HTML source, templates, or markup."
                 ]
             ]),
             "required": AnyCodable(["command"])
@@ -8909,12 +8909,14 @@ public final class AgentHarness {
         options: [.caseInsensitive]
     )
 
-    /// Prepares `shell_run` stdout for the model: converts a large HTML document
-    /// to plain text only when it would otherwise be truncated, unless the caller
+    /// Prepares `shell_run` stdout for the model: converts an HTML document to
+    /// plain text only when it would otherwise be truncated, unless the caller
     /// asked for raw output. Output that fits the budget is returned untouched.
     public static func shellStdoutForModel(_ rawStdout: String, maxOutputLength: Int, raw: Bool) -> String {
         guard !raw else { return rawStdout }
-        let conversionThreshold = max(2048, maxOutputLength)
+        // Mirrors `truncateText`'s own minimum, so conversion fires exactly when
+        // the output would be truncated rather than at an arbitrary floor.
+        let conversionThreshold = max(200, maxOutputLength)
         guard rawStdout.utf8.count > conversionThreshold, looksLikeHTML(rawStdout) else {
             return rawStdout
         }

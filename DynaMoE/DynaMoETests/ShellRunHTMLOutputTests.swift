@@ -63,6 +63,18 @@ final class ShellRunHTMLOutputTests: XCTestCase {
         XCTAssertFalse(converted.contains("<div>"))
     }
 
+    func testShellStdoutForModelConvertsBelowTheOldMinimumWhenTheBudgetIsSmaller() {
+        // A full document smaller than the old 2048-byte floor still converts
+        // when the output budget itself is what would truncate it.
+        let html = "<!doctype html><html><body>"
+            + String(repeating: "<p>alpha beta gamma</p>", count: 40)
+            + "</body></html>"
+        XCTAssertGreaterThan(html.utf8.count, 500)
+        XCTAssertLessThan(html.utf8.count, 2048)
+        let converted = AgentHarness.shellStdoutForModel(html, maxOutputLength: 500, raw: false)
+        XCTAssertTrue(converted.hasPrefix("[HTML converted to plain text:"))
+    }
+
     func testShellStdoutForModelRawBypassesConversion() {
         let html = largeHTMLDocument()
         let output = AgentHarness.shellStdoutForModel(html, maxOutputLength: 2000, raw: true)
@@ -87,7 +99,7 @@ final class ShellRunHTMLOutputTests: XCTestCase {
 
         let tool = ShellRunTool()
         let rawResult = try await tool.execute(
-            arguments: ["command": "cat \(path)", "raw": true],
+            arguments: ["command": "cat '\(path)'", "raw": true],
             workingDirectory: nil,
             maxOutputLength: 2000
         )
@@ -95,7 +107,7 @@ final class ShellRunHTMLOutputTests: XCTestCase {
         XCTAssertFalse(rawResult.resultJSON.contains("HTML converted to plain text"))
 
         let convertedResult = try await tool.execute(
-            arguments: ["command": "cat \(path)"],
+            arguments: ["command": "cat '\(path)'"],
             workingDirectory: nil,
             maxOutputLength: 2000
         )
