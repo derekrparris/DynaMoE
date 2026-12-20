@@ -5730,6 +5730,13 @@ private enum MarkdownRegexCache {
 /// not a doubled table pipe; `Array<String>` is a type, not an HTML tag. The
 /// regions are swapped for a placeholder character before the passes and put
 /// back afterwards, so code reaches the block parser verbatim.
+///
+/// "Verbatim" has one exception: `normalizeMarkdownText` folds `\r\n` and
+/// bare `\r` to `\n` before the mask is taken, so a carriage return inside a
+/// code span or fence is normalized too. That is deliberate — the block
+/// parser splits on `\n` and would otherwise carry a stray `\r` into the
+/// code — but it means the mask preserves the region as it was *after* line
+/// ending normalization, not as it arrived.
 struct MarkdownCodeMask {
     /// The text with every code region replaced by `placeholder`.
     let masked: String
@@ -5785,14 +5792,20 @@ struct MarkdownCodeMask {
                 maskInlineSpans(in: text[plainStart..<index], into: &masked, regions: &regions, placeholder: placeholder)
                 fenceStart = index
                 fenceLength = open
+                // The plain run is consumed. Leaving `plainStart` behind made
+                // the unclosed-fence tail below emit everything before the
+                // fence a second time, so a streaming answer that ends inside
+                // a fence duplicated its whole prefix on every UI update.
+                plainStart = index
             }
 
             index = nextLine
         }
 
         if let start = fenceStart {
-            // An unclosed fence runs to the end of the text.
-            maskInlineSpans(in: text[plainStart..<start], into: &masked, regions: &regions, placeholder: placeholder)
+            // An unclosed fence runs to the end of the text. `plainStart` is
+            // already at `start` — the opening fence masked the plain run
+            // before it — so there is no prose left to emit here.
             regions.append(String(text[start..<text.endIndex]))
             masked.append(placeholder)
         } else {
@@ -6029,6 +6042,10 @@ public func normalizeMarkdownText(_ raw: String, repairs: Bool = true) -> String
 func normalizeMarkdownText(_ raw: String, repairs: Bool, triggerGuards: Bool) -> String {
     let runAll = !triggerGuards
     var text = raw
+    // Line endings are folded before the mask, so a `\r` inside a code span or
+    // fence is rewritten along with the rest of the text. Deliberate: the
+    // block parser splits on `\n` and would otherwise keep a stray `\r` in the
+    // code. It is the one place code is not byte-for-byte verbatim.
     text = text.replacingOccurrences(of: "\r\n", with: "\n")
     text = text.replacingOccurrences(of: "\r", with: "\n")
     // Code is not markdown. Mask fenced blocks and inline spans before any

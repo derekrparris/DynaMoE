@@ -381,6 +381,42 @@ final class MarkdownCodeProtectionTests: XCTestCase {
         }
     }
 
+    func testProseBeforeAnUnclosedFenceIsNotDuplicated() {
+        // An opening fence masks the plain run before it and then, when the
+        // fence never closes, the tail of `masking` used to mask that same
+        // run again — emitting the whole prefix a second time. A streaming
+        // answer that ends inside a fence hits this on every UI update.
+        let samples = [
+            "hello world\n```\nf",
+            "`a`\n```\nf",
+            "prose with a `span` in it\n\n```swift\nlet x = 1",
+            "line one\nline two\n```",
+            "````\nunclosed\n```\n# H\n",
+        ]
+        for sample in samples {
+            let mask = MarkdownCodeMask.masking(sample)
+            XCTAssertEqual(
+                mask.restoring(mask.masked),
+                sample,
+                "round trip duplicated the prefix for \(sample.debugDescription)"
+            )
+            XCTAssertEqual(
+                normalizeMarkdownText(sample),
+                sample,
+                "normalizer duplicated the prefix for \(sample.debugDescription)"
+            )
+        }
+    }
+
+    func testUnclosedFenceKeepsItsProsePrefixExactlyOnce() {
+        // The masked form pins the shape directly: the prose before the fence
+        // appears once, then the placeholder stands in for the whole fence.
+        let raw = "hello world\n```\nf"
+        let mask = MarkdownCodeMask.masking(raw)
+        XCTAssertEqual(mask.regions, ["```\nf"])
+        XCTAssertEqual(mask.masked, "hello world\n\(mask.placeholder)")
+    }
+
     func testMaskPlaceholderAvoidsTextThatAlreadyUsesPrivateUseCharacters() {
         let raw = "text \u{E000} and `code`"
         let mask = MarkdownCodeMask.masking(raw)
@@ -468,6 +504,8 @@ final class MarkdownCodeProtectionTests: XCTestCase {
             "Use `a || b\n\nc || d` here",
             "```foo```",
             "````\nunclosed\n```\n# H\n",
+            "hello world\n```\nf",
+            "`a`\n```\nf",
             "`a`\n`b`",
             "text `a`\nmore",
             "| a | b |\n| --- | --- |\n| `x || y` | `z` |",
