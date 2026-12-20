@@ -2338,6 +2338,10 @@ struct ChatDetailView: View {
             if drafts.draft(for: newId).imagesReleased {
                 showNotice(Self.releasedImagesMessage, kind: .warning)
                 drafts.acknowledgeReleasedImages(newId)
+            } else if let queued = drafts.takePendingNotice(newId) {
+                // One notice slot: a queued notice is left for the next switch
+                // rather than dropped when the release warning takes this one.
+                showNotice(queued, kind: .warning)
             }
         }
         .onChange(of: promptText) { newText in
@@ -2843,9 +2847,15 @@ struct ChatDetailView: View {
     }
 
     /// View-local notices belong to the conversation on screen; work that
-    /// finishes for another draft must not paint over it.
+    /// finishes for another draft must not paint over it. The message is kept
+    /// with its draft instead of dropped, so the reader is told when they come
+    /// back to it (every caller today raises a warning, which is the kind the
+    /// queue replays).
     private func showNoticeIfVisible(_ text: String, kind: StatusNotice.Kind, owner: UUID?) {
-        guard owner == ownerId else { return }
+        guard owner == ownerId else {
+            drafts.setPendingNotice(text, for: owner)
+            return
+        }
         showNotice(text, kind: kind)
     }
 
@@ -2955,11 +2965,13 @@ struct ChatDetailView: View {
         // so a second activation must be ignored until this one finishes or the
         // prompt would be sent twice.
         guard !sendingQueuedIds.contains(item.id) else { return }
+        // The row belongs to the conversation on screen when it was pressed; the
+        // send can outlive the selection, so name that conversation now. Resolved
+        // before the in-flight marker is set, so an early return cannot leave the
+        // row disabled for good.
+        guard let owner = ownerId else { return }
         sendingQueuedIds.insert(item.id)
         let queuedRefs = item.attachments ?? []
-        // The row belongs to the conversation on screen when it was pressed; the
-        // send can outlive the selection, so name that conversation now.
-        guard let owner = ownerId else { return }
         if let immediate = onSendImmediate {
             // Only drop the queued prompt once the send actually lands, so a
             // rejected send (no model, still loading) does not lose it.
@@ -3534,6 +3546,14 @@ struct MacTextEditor: NSViewRepresentable {
         )
     }
 
+    /// Breaks the retain cycle the composer's own undo stack creates: the
+    /// manager retains the text view through its registered actions, and the
+    /// text view retains the manager. Removing the editor from the hierarchy is
+    /// the last moment both are still reachable to break it.
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        (nsView.documentView as? ComposerTextView)?.undoManager?.removeAllActions()
+    }
+
     /// Measures after the current update pass, because publishing a height is a
     /// SwiftUI state write and must not happen during `updateNSView`.
     private func scheduleRemeasure(
@@ -3621,8 +3641,10 @@ struct MacTextEditor: NSViewRepresentable {
             if actions.moveCaretToEnd {
                 textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
             }
-            publishedHeight = nil
-            lastMeasurement = nil
+            if actions.remeasure {
+                publishedHeight = nil
+                lastMeasurement = nil
+            }
         }
 
         /// The height the text needs at the editor's current width, clamped to

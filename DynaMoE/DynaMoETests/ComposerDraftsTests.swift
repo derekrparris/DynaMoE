@@ -195,4 +195,39 @@ final class ComposerDraftsTests: XCTestCase {
         XCTAssertFalse(drafts.draft(for: a).imagesReleased)
         XCTAssertEqual(drafts.draft(for: a).text, "")
     }
+
+    /// The revision is what a deferred send checks before clearing its draft, so
+    /// the budget reclaiming bytes must not move it: the send would then refuse
+    /// to clear the draft it just sent and leave the text in the composer.
+    func testEvictionKeepsTheRevisionAnInFlightSendHolds() {
+        let drafts = ComposerDrafts(imageBudgetBytes: 100)
+        let a = UUID()
+        let b = UUID()
+        drafts.mutate(a) { $0.images = [image(bytes: 100)] }
+        let submitted = drafts.draft(for: a).revision
+
+        drafts.mutate(b) { $0.images = [image(bytes: 100)] }
+        XCTAssertTrue(drafts.draft(for: a).images.isEmpty, "b is newer, so a is evicted")
+
+        XCTAssertEqual(drafts.draft(for: a).revision, submitted)
+        XCTAssertTrue(drafts.clear(a, ifRevisionMatches: submitted))
+    }
+
+    // MARK: - Queued notices
+
+    func testAHiddenDraftsNoticeWaitsForItToBeShown() {
+        let drafts = ComposerDrafts()
+        let a = UUID()
+        let b = UUID()
+        drafts.mutate(a) { $0.text = "look" }
+        drafts.mutate(b) { $0.text = "other" }
+        let revision = drafts.draft(for: a).revision
+
+        drafts.setPendingNotice("that image could not be attached", for: a)
+
+        XCTAssertEqual(drafts.draft(for: a).revision, revision, "a queued notice is not an edit")
+        XCTAssertNil(drafts.takePendingNotice(b), "a notice belongs to the draft that raised it")
+        XCTAssertEqual(drafts.takePendingNotice(a), "that image could not be attached")
+        XCTAssertNil(drafts.takePendingNotice(a), "shown once, then gone")
+    }
 }

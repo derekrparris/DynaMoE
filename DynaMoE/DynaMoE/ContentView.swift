@@ -2491,6 +2491,10 @@ struct ContentView: View {
             liveSessionIds: Set(sessions.map(\.id)),
             liveRelativePaths: Self.attachmentRelativePaths(in: sessions)
         )
+        // The list this sweep just changed is what the composer resolves
+        // through, so the draft store's idea of "visible" is refreshed here
+        // rather than at each caller.
+        composerDrafts.noteVisible(visibleSessionId)
     }
 
     /// Every asset path a live conversation still references, for the attachment
@@ -2543,6 +2547,12 @@ struct ContentView: View {
         ids.formUnion(turns.liveSessionIds)
         ids.formUnion(retentionProtectionCounts.keys)
         ids.formUnion(SubagentManager.shared.liveRunSessionIds)
+        // A conversation carrying unsent composer input is protected for the
+        // same reason a launch placeholder with a draft is kept: retention is
+        // disk hygiene, and pruning it would silently throw away text the user
+        // typed but never sent. Drafts live only in memory, so this protection
+        // ends with the process and retention resumes at the next launch.
+        ids.formUnion(composerDrafts.bySession.keys)
         return ids
     }
 
@@ -3168,11 +3178,9 @@ struct ContentView: View {
         }
         .onChange(of: selectedSessionId) { (newId: UUID?) in
             // The session that was protected from pruning may have just changed,
-            // so re-run retention before switching models.
+            // so re-run retention before switching models. It also refreshes the
+            // draft store's idea of which conversation is visible.
             applyChatRetention()
-            // Tell the draft store which conversation is on screen, so its
-            // image budget never evicts what the reader is looking at.
-            composerDrafts.noteVisible(visibleSessionId)
             guard let newId = newId, let session = sessions.first(where: { $0.id == newId }) else { return }
             // Selecting a conversation whose turns go to a provider must not
             // move the engine, for the same reason and with the same

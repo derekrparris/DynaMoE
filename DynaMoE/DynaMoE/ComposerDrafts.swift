@@ -20,14 +20,22 @@ import Foundation
 nonisolated struct ComposerDraft: Equatable {
     var text: String = ""
     var images: [PreparedImage] = []
-    /// Monotonic within its `ComposerDrafts`. Bumped by every mutation and
-    /// never by a conversation switch, so an immediate send that finishes
-    /// after the reader moved on can tell "still the draft I submitted" from
-    /// "edited since".
+    /// Monotonic within its `ComposerDrafts`. Bumped by every EDIT (a mutation
+    /// through `mutate`) and never by a conversation switch, so an immediate
+    /// send that finishes after the reader moved on can tell "still the draft I
+    /// submitted" from "edited since". Bookkeeping that is not an edit --
+    /// image eviction, acknowledging a notice, queueing one -- deliberately
+    /// leaves it alone: it never touches the text an in-flight send protects,
+    /// and advancing it would make that send refuse to clear the draft it just
+    /// sent.
     var revision: UInt64 = 0
     /// Set when the image budget evicted this draft's attachments; the
     /// composer says so once when the conversation is next shown.
     var imagesReleased: Bool = false
+    /// A notice that could not be shown when it happened because the draft was
+    /// hidden. The composer shows it once when the conversation is next
+    /// selected, then clears it.
+    var pendingNotice: String? = nil
 
     var isEmpty: Bool { text.isEmpty && images.isEmpty }
     var imageBytes: Int { images.reduce(0) { $0 + $1.byteCount } }
@@ -151,6 +159,28 @@ final class ComposerDrafts: ObservableObject {
         var updated = bySession
         updated[sessionId]?.imagesReleased = false
         bySession = updated
+    }
+
+    /// Queues a notice for a draft that is not on screen. Deliberately not a
+    /// `mutate`: it is not an edit, and must not advance the revision an
+    /// in-flight send holds (see `ComposerDraft.revision`). A draft with no
+    /// entry has nothing to come back to, so the message is dropped there.
+    func setPendingNotice(_ notice: String, for sessionId: UUID?) {
+        guard let sessionId, var draft = bySession[sessionId] else { return }
+        guard draft.pendingNotice != notice else { return }
+        draft.pendingNotice = notice
+        var updated = bySession
+        updated[sessionId] = draft
+        bySession = updated
+    }
+
+    /// Removes and returns the queued notice, if any, so it is shown once.
+    func takePendingNotice(_ sessionId: UUID?) -> String? {
+        guard let sessionId, let notice = bySession[sessionId]?.pendingNotice else { return nil }
+        var updated = bySession
+        updated[sessionId]?.pendingNotice = nil
+        bySession = updated
+        return notice
     }
 
     // MARK: - Image budget

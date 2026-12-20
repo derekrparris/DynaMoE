@@ -9,6 +9,7 @@
 //
 
 import AppKit
+import SwiftUI
 import XCTest
 @testable import DynaMoE
 
@@ -116,5 +117,73 @@ final class ComposerTextViewUndoTests: XCTestCase {
         )
         textView.undoManager?.removeAllActions()
         XCTAssertFalse(textView.undoManager?.canUndo ?? false)
+    }
+
+    private func makeCoordinator() -> MacTextEditor.Coordinator {
+        MacTextEditor.Coordinator(
+            MacTextEditor(text: .constant(""), placeholder: "", onCommit: {})
+        )
+    }
+
+    func testAHandoffReplacesTheTextAndForgetsTheUndoStack() {
+        let textView = makeTextView()
+        textView.insertText("typed in the other chat", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(textView.undoManager?.canUndo ?? false)
+
+        let incoming = "the incoming draft"
+        let actions = ComposerHandoffPolicy.actions(
+            previousOwner: UUID(),
+            newOwner: UUID(),
+            currentText: textView.string,
+            newText: incoming,
+            hasMarkedText: false
+        )
+        XCTAssertNotNil(actions)
+        guard let actions else { return }
+        makeCoordinator().handOff(to: textView, text: incoming, actions: actions)
+
+        XCTAssertEqual(textView.string, incoming)
+        XCTAssertFalse(
+            textView.undoManager?.canUndo ?? false,
+            "Cmd-Z in the new conversation must not restore the old one's text"
+        )
+        XCTAssertEqual(
+            textView.selectedRange(),
+            NSRange(location: (incoming as NSString).length, length: 0),
+            "the caret starts at the end of the incoming draft"
+        )
+    }
+
+    func testAHandoffOfIdenticalTextStillClearsUndo() {
+        let textView = makeTextView()
+        textView.insertText("same", replacementRange: NSRange(location: 0, length: 0))
+        let actions = ComposerHandoffPolicy.actions(
+            previousOwner: UUID(),
+            newOwner: UUID(),
+            currentText: "same",
+            newText: "same",
+            hasMarkedText: false
+        )
+        XCTAssertEqual(actions?.assignText, false)
+        guard let actions else { return }
+        makeCoordinator().handOff(to: textView, text: "same", actions: actions)
+
+        XCTAssertEqual(textView.string, "same")
+        XCTAssertFalse(textView.undoManager?.canUndo ?? false)
+    }
+
+    func testDismantlingTheEditorBreaksTheUndoRetainCycle() {
+        let textView = makeTextView()
+        textView.insertText("hello", replacementRange: NSRange(location: 0, length: 0))
+        let scrollView = NSScrollView()
+        scrollView.documentView = textView
+        XCTAssertTrue(textView.undoManager?.canUndo ?? false)
+
+        MacTextEditor.dismantleNSView(scrollView, coordinator: makeCoordinator())
+
+        XCTAssertFalse(
+            textView.undoManager?.canUndo ?? false,
+            "the undo manager retains the text view, so teardown must empty it"
+        )
     }
 }
