@@ -732,7 +732,10 @@ struct ContentView: View {
     /// empty chat, which may already carry a chosen model or settings.
     @State private var launchPlaceholderId: UUID? = nil
     @State private var isSettingsPresented: Bool = false
-    @State private var chatPromptText: String = ""
+    /// Unsent composer input, one draft per conversation. The composer used to
+    /// share ONE string across every chat, so selecting another conversation
+    /// carried the text (and the staged images) into the newly selected one.
+    @StateObject private var composerDrafts = ComposerDrafts()
     @State private var systemPrompt: String = ModelConfig.getUserDefaultSystemPrompt()
     @AppStorage("dynamoe_thinking_enabled") private var defaultThinkingEnabled: Bool = true
     @AppStorage("dynamoe_thinking_effort") private var defaultThinkingEffort: String = ThinkingEffort.high.rawValue
@@ -1360,6 +1363,15 @@ struct ContentView: View {
                 }
             }
         )
+    }
+
+    /// The conversation the window is actually showing, resolved the same way
+    /// `activeSessionBinding` resolves it: `selectedSessionId` can name a
+    /// conversation that is no longer in `sessions`, and a bare
+    /// `selectedSessionId ?? first` would then disagree with the chat rendered
+    /// beside it. Per-conversation composer state is keyed by THIS id.
+    private var visibleSessionId: UUID? {
+        activeSessionBinding.wrappedValue?.id
     }
 
     private func applyProfile(_ profile: ModelProfileType, for modelIdentifier: String? = nil) {
@@ -2390,11 +2402,18 @@ struct ContentView: View {
         let memoryIds = Set(sessions.map(\.id))
         let diskOnly = loaded.filter { !memoryIds.contains($0.id) }
         let keptFromMemory = sessions.filter { session in
-            if session.id == launchPlaceholderId, session.isUnusedPlaceholder { return false }
+            // An untouched placeholder is dropped in favour of the loaded
+            // history, but one carrying unsent composer input is kept: the
+            // draft belongs to that conversation, and dropping the row would
+            // silently throw the text away.
+            if session.id == launchPlaceholderId,
+               session.isUnusedPlaceholder,
+               composerDrafts.draft(for: session.id).isEmpty { return false }
             return true
         }
 
         sessions = keptFromMemory + diskOnly
+        composerDrafts.reconcile(liveSessionIds: Set(sessions.map(\.id)))
         // Preserve the user's current selection across a retry: they may have
         // used and selected an in-memory chat while the first load failed or was
         // pending, and jumping to `sessions.first` would yank them out of it.
@@ -2434,6 +2453,9 @@ struct ContentView: View {
             }
             ChatSessionStore.shared.delete(sessionIds: removedIds)
             ImageAttachmentStore.shared.delete(sessionIds: removedIds)
+            // The conversation is gone, so its unsent draft goes with it (and
+            // its staged image bytes are freed with it).
+            composerDrafts.discard(removedIds)
             // A deleted conversation's subagent runs are its work; §10 keeps
             // them only as long as the conversation that spawned them exists.
             // They are stopped BEFORE the records go — the protected set
@@ -2891,6 +2913,7 @@ struct ContentView: View {
                         )
                         AgentRunStore.shared.deleteSession(id)
                         sessions.removeAll(where: { $0.id == id })
+                        composerDrafts.discard([id])
                         // The conversation JSON is cleaned by the next save pass's
                         // orphan sweep, but its asset directory is a separate tree.
                         // Delete it here so a manual delete removes the image bytes
@@ -2923,10 +2946,10 @@ struct ContentView: View {
             } detail: {
                 // The conversation the composer is showing. Resolved once so
                 // every per-session fact below names the SAME session.
-                let visibleSessionId = selectedSessionId ?? sessions.first?.id
+                let visibleSessionId = self.visibleSessionId
                 let chatDetail: ChatDetailView = ChatDetailView(
                     session: activeSessionBinding,
-                    promptText: $chatPromptText,
+                    drafts: composerDrafts,
                     isGenerating: turns.record(visibleSessionId) != nil,
                     // Per CONVERSATION, like the working directory below: the
                     // mode is the chat's, and only its own live turn locks it.
@@ -2987,8 +3010,8 @@ struct ContentView: View {
                     onQueuePrompt: { text, images in
                         handleQueuePrompt(text, preparedImages: images)
                     },
-                    onSendImmediate: { text, images in
-                        await interruptAndSendMessage(text, preparedImages: images)
+                    onSendImmediate: { sessionId, text, images in
+                        await interruptAndSendMessage(text, preparedImages: images, sessionId: sessionId)
                     },
                     onRemoveQueuedPrompt: { id in
                         handleRemoveQueuedPrompt(id: id)
@@ -3115,6 +3138,7 @@ struct ContentView: View {
             syncSettingsWindowIfNeeded()
         }
         .onAppear {
+            composerDrafts.noteVisible(visibleSessionId)
             refreshCloudReasoningCache()
             if launchPlaceholderId == nil, sessions.count == 1, sessions[0].messages.isEmpty {
                 launchPlaceholderId = sessions[0].id
@@ -3146,6 +3170,9 @@ struct ContentView: View {
             // The session that was protected from pruning may have just changed,
             // so re-run retention before switching models.
             applyChatRetention()
+            // Tell the draft store which conversation is on screen, so its
+            // image budget never evicts what the reader is looking at.
+            composerDrafts.noteVisible(visibleSessionId)
             guard let newId = newId, let session = sessions.first(where: { $0.id == newId }) else { return }
             // Selecting a conversation whose turns go to a provider must not
             // move the engine, for the same reason and with the same
@@ -3471,14 +3498,20 @@ struct ContentView: View {
     /// first is still waiting for its cancelled task chains onto the in-flight
     /// operation instead of starting its own replacement, which would reset the
     /// shared KV buffers the cancelled task may still be using.
-    private func interruptAndSendMessage(_ text: String, preparedImages: [PreparedImage] = []) async -> Bool {
+    private func interruptAndSendMessage(
+        _ text: String,
+        preparedImages: [PreparedImage] = [],
+        sessionId: UUID? = nil
+    ) async -> Bool {
         guard hasAttemptedInitialLoad else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !preparedImages.isEmpty else { return false }
-        // Capture the conversation before any suspension, so a send that waits
-        // behind an earlier interrupt still lands in the chat that was active
-        // when the user pressed send, not whatever is selected once it runs.
-        let targetSessionId = selectedSessionId ?? sessions.first?.id
+        // The conversation is named by the caller when it knows it (the
+        // composer captured it before its own await), and resolved before any
+        // suspension otherwise: a send that waits behind an earlier interrupt
+        // still lands in the chat that was active when the user pressed send,
+        // not whatever is selected once it runs.
+        let targetSessionId = sessionId ?? selectedSessionId ?? sessions.first?.id
         // Refuse a command that was staged with images *before* dispatching it:
         // the command action has no message to carry them, so running it first
         // would start the action and then leave the images behind.
