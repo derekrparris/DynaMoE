@@ -5695,18 +5695,175 @@ private enum MarkdownRegexCache {
     static let sup = try? NSRegularExpression(pattern: #"<sup>(.*?)</sup>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
     static let sub = try? NSRegularExpression(pattern: #"<sub>(.*?)</sub>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
     static let strayHtml = try? NSRegularExpression(pattern: #"</?[a-zA-Z][^>]*>"#, options: [])
-    static let stuckHeading = try? NSRegularExpression(pattern: #"([^\n#])\s*(#{1,6}\s+)"#, options: [])
-    static let headingGlue = try? NSRegularExpression(pattern: #"(#{1,6}\s+[^\n]+?)([a-z])([A-Z]{2,}|\b(?:BF16|FP8|FP16|FP32|INT8|GPU|CPU|NPU|TPU)\b)"#, options: [])
-    static let inlineList = try? NSRegularExpression(pattern: #"([^\n])\s*(?:-\s+|•\s+|\*\s+)([A-Z0-9])"#, options: [])
-    static let inlineNumList = try? NSRegularExpression(pattern: #"([.:;?!])\s*(\d{1,2}\.\s+[A-Z])"#, options: [])
+    static let stuckHeading = try? NSRegularExpression(pattern: #"([^\n#])(?:[ \t]+|(?<=[.!?:;)"']))(#{1,6}[ \t]+)"#, options: [])
+    static let headingGlue = try? NSRegularExpression(pattern: #"(#{1,6}[ \t]+[^\n]+?)([a-z])([A-Z]{2,}|\b(?:BF16|FP8|FP16|FP32|INT8|GPU|CPU|NPU|TPU)\b)"#, options: [])
+    static let inlineList = try? NSRegularExpression(pattern: #"([^\n])[ \t]*(?:-[ \t]+|•[ \t]+|\*[ \t]+)([A-Z0-9])"#, options: [])
+    static let inlineNumList = try? NSRegularExpression(pattern: #"([.:;?!])[ \t]*(\d{1,2}\.[ \t]+[A-Z])"#, options: [])
     static let sentenceGlue = try? NSRegularExpression(pattern: #"([a-z0-9])\.([A-Z])"#, options: [])
-    static let titleTable = try? NSRegularExpression(pattern: #"(?:^|\n)([^|\n#]+?)\s*\|\s*([A-Za-z0-9].*\|[^\n]*)"#, options: [])
+    static let titleTable = try? NSRegularExpression(pattern: #"(?:^|\n)([^|\n#]+?)[ \t]*\|[ \t]*([A-Za-z0-9][^\n]*\|[^\n]*)"#, options: [])
     static let fixSepPipes = try? NSRegularExpression(pattern: #"(?:^|\n)(\|[|:\- ]+[-:])(?=\n|$)"#, options: [])
     static let multiSep = try? NSRegularExpression(pattern: #"(\|[|:\- ]+\|)\s*\n\s*(\|[|:\- ]+\|)"#, options: [])
     static let sectionHeader = try? NSRegularExpression(pattern: #"(?:^|\n)\s*--\s*([^-\n]+?)\s*--\s*\|?"#, options: [.anchorsMatchLines])
     static let hrHeader = try? NSRegularExpression(pattern: #"---+[\t ]*(#{1,6}\s*)"#, options: [])
-    static let stuckBullet = try? NSRegularExpression(pattern: #"([^\n])(•\s+[A-Za-z0-9])"#, options: [])
+    static let stuckBullet = try? NSRegularExpression(pattern: #"([^\n])(•[ \t]+[A-Za-z0-9])"#, options: [])
     static let multiNl = try? NSRegularExpression(pattern: #"\n{3,}"#, options: [])
+}
+
+/// The code regions of an answer, masked so the normalization passes cannot
+/// rewrite them.
+///
+/// The passes in `normalizeMarkdownText` are regex rewrites of model-emitted
+/// markdown — headings, lists, table pipes, HTML tags — and each matches
+/// characters that are ordinary code syntax. A backticked `` `# Tools` `` is a
+/// heading reference, not a heading; `a || b` in a code span is an operator,
+/// not a doubled table pipe; `Array<String>` is a type, not an HTML tag. The
+/// regions are swapped for a placeholder character before the passes and put
+/// back afterwards, so code reaches the block parser verbatim.
+struct MarkdownCodeMask {
+    /// The text with every code region replaced by `placeholder`.
+    let masked: String
+    /// The original code regions, in the order their placeholders appear.
+    let regions: [String]
+    let placeholder: Character
+
+    /// Masks fenced code blocks (a line whose first non-space run is three
+    /// backticks, through its closing fence or the end of the text) and inline
+    /// code spans (a backtick run closed by a run of the same length on the
+    /// same line).
+    static func masking(_ text: String) -> MarkdownCodeMask {
+        // No backtick means no code region: the common case pays one scan
+        // and no allocation.
+        guard text.contains("`") else {
+            return MarkdownCodeMask(masked: text, regions: [], placeholder: "\u{E000}")
+        }
+        let placeholder = unusedPlaceholder(in: text)
+        var regions: [String] = []
+        var masked = ""
+        masked.reserveCapacity(text.count)
+
+        var index = text.startIndex
+        var fenceStart: String.Index?
+
+        while index < text.endIndex {
+            let lineEnd = text[index...].firstIndex(of: "\n") ?? text.endIndex
+            let line = text[index..<lineEnd]
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            let hasNewline = lineEnd < text.endIndex
+
+            if let start = fenceStart {
+                if trimmed.hasPrefix("```") {
+                    // Closing fence: the region runs through this line.
+                    regions.append(String(text[start..<lineEnd]))
+                    masked.append(placeholder)
+                    fenceStart = nil
+                    if hasNewline { masked.append("\n") }
+                }
+                // Inside a fence: the line and its newline belong to the region.
+            } else if trimmed.hasPrefix("```") {
+                // Opening fence: the region starts here and runs through its
+                // closing fence, or the end of the text.
+                fenceStart = index
+            } else {
+                maskInlineSpans(in: line, into: &masked, regions: &regions, placeholder: placeholder)
+                if hasNewline { masked.append("\n") }
+            }
+
+            index = hasNewline ? text.index(after: lineEnd) : lineEnd
+        }
+
+        if let start = fenceStart {
+            // An unclosed fence runs to the end of the text.
+            regions.append(String(text[start..<text.endIndex]))
+            masked.append(placeholder)
+        }
+
+        return MarkdownCodeMask(masked: masked, regions: regions, placeholder: placeholder)
+    }
+
+    /// Replaces the inline code spans on one line with placeholders.
+    ///
+    /// A backtick run is closed by a run of the same length on the same line;
+    /// a run with no such closer is literal text, not code.
+    private static func maskInlineSpans(
+        in line: Substring,
+        into masked: inout String,
+        regions: inout [String],
+        placeholder: Character
+    ) {
+        var cursor = line.startIndex
+        while cursor < line.endIndex {
+            guard line[cursor] == "`" else {
+                masked.append(line[cursor])
+                cursor = line.index(after: cursor)
+                continue
+            }
+            var runEnd = cursor
+            while runEnd < line.endIndex, line[runEnd] == "`" {
+                runEnd = line.index(after: runEnd)
+            }
+            let runLength = line.distance(from: cursor, to: runEnd)
+            if let closeEnd = closingBacktickRun(in: line, from: runEnd, length: runLength, limit: line.endIndex) {
+                regions.append(String(line[cursor..<closeEnd]))
+                masked.append(placeholder)
+                cursor = closeEnd
+            } else {
+                masked.append(contentsOf: line[cursor..<runEnd])
+                cursor = runEnd
+            }
+        }
+    }
+
+    /// The end of the backtick run that closes a span opened by a run of
+    /// `length` backticks, or nil when the line has no such run.
+    private static func closingBacktickRun(
+        in text: Substring,
+        from start: String.Index,
+        length: Int,
+        limit: String.Index
+    ) -> String.Index? {
+        var index = start
+        while index < limit {
+            guard text[index] == "`" else {
+                index = text.index(after: index)
+                continue
+            }
+            var runEnd = index
+            while runEnd < limit, text[runEnd] == "`" {
+                runEnd = text.index(after: runEnd)
+            }
+            if text.distance(from: index, to: runEnd) == length { return runEnd }
+            index = runEnd
+        }
+        return nil
+    }
+
+    /// A private-use character the text does not already contain, so a
+    /// placeholder cannot be confused with content.
+    private static func unusedPlaceholder(in text: String) -> Character {
+        for value in 0xE000...0xF8FF {
+            guard let scalar = UnicodeScalar(UInt32(value)) else { continue }
+            let candidate = Character(scalar)
+            if !text.contains(candidate) { return candidate }
+        }
+        return "\u{E000}"
+    }
+
+    /// Puts the code regions back, in the order their placeholders appear.
+    func restoring(_ text: String) -> String {
+        guard !regions.isEmpty else { return text }
+        var result = ""
+        result.reserveCapacity(text.count)
+        var next = 0
+        for character in text {
+            if character == placeholder, next < regions.count {
+                result.append(regions[next])
+                next += 1
+            } else {
+                result.append(character)
+            }
+        }
+        return result
+    }
 }
 
 /// Normalizes model-emitted markdown for block parsing.
@@ -5733,6 +5890,13 @@ func normalizeMarkdownText(_ raw: String, repairs: Bool, triggerGuards: Bool) ->
     text = text.replacingOccurrences(of: "\r\n", with: "\n")
     text = text.replacingOccurrences(of: "\r", with: "\n")
     text = text.replacingOccurrences(of: "\\n", with: "\n")
+
+    // Code is not markdown. Mask fenced blocks and inline spans before any
+    // pass runs and restore them at the end, so a `#` inside a code span is
+    // never read as a heading and `||` inside code is never collapsed as a
+    // doubled table pipe.
+    let codeMask = MarkdownCodeMask.masking(text)
+    text = codeMask.masked
 
     // Every repair below is a whole-text regex pass, and a streaming turn
     // re-normalizes the growing answer on every UI update, so a long answer
@@ -5855,7 +6019,7 @@ func normalizeMarkdownText(_ raw: String, repairs: Bool, triggerGuards: Bool) ->
         text = regexMultiNl.stringByReplacingMatches(in: text, options: [], range: NSRange(location: 0, length: text.utf16.count), withTemplate: "\n\n")
     }
 
-    return text
+    return codeMask.restoring(text)
 }
 
 // MARK: - Table Line Parser

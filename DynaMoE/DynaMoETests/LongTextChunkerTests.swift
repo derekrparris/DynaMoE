@@ -225,6 +225,14 @@ final class MarkdownNormalizerGuardTests: XCTestCase {
         "<ul><li>one</li><li>two</li></ul>",
         "<span>span</span><sup>2</sup><sub>2</sub>",
         "<script>alert(1)</script>",
+        "The `# Tools` heading and `# Subagent Result Delivery Policy` anchor",
+        "Use `Array<String>` and `a || b` and `x -> y`.",
+        "```swift\nlet x = a || b\n// # Tools\n```",
+        "Inline `baz.Quux` and `foo. Bar` and `a - B`.",
+        "I write C# code daily.",
+        "Stray ` backtick and then `code` here",
+        "``code with ` inside`` and `plain`",
+        "**bold**\n\n6. **AGENTS.md is gitignored.**",
     ]
 
     func testTriggerGuardsDoNotChangeNormalization() {
@@ -237,5 +245,132 @@ final class MarkdownNormalizerGuardTests: XCTestCase {
                 )
             }
         }
+    }
+}
+
+
+/// Code is not markdown. The normalizer's repair passes match characters that
+/// are ordinary code syntax (`#`, `-`, `*`, `.`, `||`, `<...>`), so without
+/// masking they rewrote code spans and fenced blocks: a backticked `` `# Tools` ``
+/// became a heading, `a || b` lost a pipe, and `Array<String>` lost its type
+/// arguments. These pin the masking and the cross-line repair fixes.
+final class MarkdownCodeProtectionTests: XCTestCase {
+
+    func testBacktickedHeadingIsNotSplitIntoAHeading() {
+        let raw = "The `# Tools` heading and `# Subagent Result Delivery Policy` anchor"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+        let blocks = parseMarkdownBlocks(raw)
+        XCTAssertEqual(blocks.count, 1)
+        guard case .paragraph(let text) = blocks.first else {
+            return XCTFail("expected one paragraph, got \(blocks)")
+        }
+        XCTAssertEqual(text, raw)
+    }
+
+    func testCodeSpanKeepsItsAngleBracketsAndPipes() {
+        let raw = "Use `Array<String>` and `a || b` and `x -> y`."
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+    }
+
+    func testFencedCodeBlockIsVerbatim() {
+        let raw = "```swift\nlet x = a || b\n// # Tools\nlet y = Array<String>()\n```"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+        let blocks = parseMarkdownBlocks(raw)
+        XCTAssertEqual(blocks.count, 1)
+        guard case .codeBlock(let language, let code) = blocks.first else {
+            return XCTFail("expected one code block, got \(blocks)")
+        }
+        XCTAssertEqual(language, "swift")
+        XCTAssertEqual(code, "let x = a || b\n// # Tools\nlet y = Array<String>()")
+    }
+
+    func testCodeSpanKeepsSentenceGlueAndListMarkers() {
+        let raw = "Inline `baz.Quux` and `foo. Bar` and `a - B`."
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+    }
+
+    func testHashInsideAWordIsNotAHeading() {
+        XCTAssertEqual(normalizeMarkdownText("I write C# code daily."), "I write C# code daily.")
+        XCTAssertEqual(normalizeMarkdownText("F# is fun"), "F# is fun")
+    }
+
+    func testGluedHeadingRepairStillWorks() {
+        XCTAssertEqual(
+            normalizeMarkdownText("intro text. #### 1. Heading\nbody"),
+            "intro text.\n\n#### 1. Heading\nbody"
+        )
+        XCTAssertEqual(
+            normalizeMarkdownText("text #### Heading"),
+            "text\n\n#### Heading"
+        )
+    }
+
+    func testInlineListRepairDoesNotCrossALineBreak() {
+        // The old pattern's `\s*` matched the blank line between the bold
+        // paragraph and the numbered item, eating a `*` and turning the item
+        // into a bullet.
+        let raw = "**bold**\n\n6. **AGENTS.md is gitignored.**"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+    }
+
+    func testTitleTableRepairDoesNotCrossALineBreak() {
+        // A prose line followed by a table is not a title stuck to a header:
+        // the old pattern's `\s*` matched the blank line between them and
+        // turned the prose into a `###` heading.
+        let raw = "Some prose\n\n| a | b |\n| --- | --- |"
+        let blocks = parseMarkdownBlocks(raw)
+        XCTAssertFalse(blocks.contains {
+            if case .heading = $0 { return true }
+            return false
+        }, "prose before a table must not become a heading: \(blocks)")
+    }
+
+    func testTitleTableRepairStillWorksOnOneLine() {
+        let blocks = parseMarkdownBlocks("Title | a | b\n| --- | --- |")
+        XCTAssertTrue(blocks.contains {
+            if case .heading(let level, let text) = $0 { return level == 3 && text == "Title" }
+            return false
+        }, "expected the stuck title to become a heading: \(blocks)")
+    }
+
+    func testInlineListRepairStillWorksOnOneLine() {
+        XCTAssertEqual(
+            normalizeMarkdownText("formats: - Total 16 bits"),
+            "formats:\n\n- Total 16 bits"
+        )
+    }
+
+    func testUnclosedBacktickIsLiteralText() {
+        let raw = "Stray ` backtick and then `code` here"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+    }
+
+    func testDoubleBacktickSpanIsProtected() {
+        let raw = "``code with ` inside`` and `plain`"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+    }
+
+    func testMaskRoundTripsEveryShape() {
+        let samples = [
+            "",
+            "plain text",
+            "`inline`",
+            "```\nfenced\n```",
+            "```\nunclosed fence\n# Tools\n",
+            "text before\n```\ncode\n```\ntext after",
+            "a `b` c `d` e",
+            "``a ` b``",
+        ]
+        for sample in samples {
+            let mask = MarkdownCodeMask.masking(sample)
+            XCTAssertEqual(mask.restoring(mask.masked), sample, "round trip failed for \(sample.debugDescription)")
+        }
+    }
+
+    func testMaskPlaceholderAvoidsTextThatAlreadyUsesPrivateUseCharacters() {
+        let raw = "text \u{E000} and `code`"
+        let mask = MarkdownCodeMask.masking(raw)
+        XCTAssertNotEqual(mask.placeholder, "\u{E000}")
+        XCTAssertEqual(mask.restoring(mask.masked), raw)
     }
 }
