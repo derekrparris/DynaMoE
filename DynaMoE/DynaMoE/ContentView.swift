@@ -7642,52 +7642,53 @@ struct ContentView: View {
         // Resolved on the main actor before the task: an AppStorage read from
         // inside the loop would be a main-actor hop per step.
         let imageDeliveryPolicy: CloudImageDelivery = cloudResendImages ? .all : .newestUserTurnOnly
-        let openingMessages = CloudMessageAssembler.assemble(
-            from: sessionMessagesForImages,
-            excludingMessageIds: [messageId],
-            imagesSupported: visionCapable,
-            imageDelivery: imageDeliveryPolicy
-        )
-        // Images are priced flat in the pre-turn estimate: the assembler is not
-        // given their bytes here (that happens off the main actor inside the
-        // turn), so count the refs directly. The count mirrors the delivery
-        // policy and vision support, because an attachment the first request
-        // will not carry must not seed the odometer: a turn that fails before
-        // its first step would otherwise persist that inflated figure.
-        let attachmentImageCount = CloudMessageAssembler.carriedImageCount(
-            from: sessionMessagesForImages,
-            delivery: imageDeliveryPolicy,
-            imagesSupported: visionCapable
-        )
-        // Loaded tools for the first step, resolved before anything is priced:
-        // the provider serialises every schema into the prompt, so an estimate
-        // that leaves them out measures a tool-heavy agent run one to three
-        // thousand tokens light on every request. Inside the loop the list is
-        // re-read per step, because `tools_load` can grow it mid-run.
-        // Against the TURN's surface, so a resumed cloud step advertises what its
-        // own earlier step loaded rather than the process default.
-        let openingTools = toolsEnabled
-            ? AgentHarness.$activeTurnToolSet.withValue(turns.toolSet(for: sessionId)) {
-                AgentHarness.$executingCloudTurn.withValue(true) {
-                    AgentHarness.$executingCloudVisionCapable.withValue(visionCapable) {
-                        AgentHarness.shared.availableToolDefinitions(mode: mode)
-                    }
-                }
-            }
-            : []
-        let turnInputTokens = CloudMessageAssembler.approximatePromptTokens(
-            system: currentPersona(),
-            messages: openingMessages,
-            tools: openingTools
-        ) + attachmentImageCount * ImageAttachmentPreparer.estimatedTokensPerImage
         // The odometer measures the context in flight, not the invoice: a cloud
         // request re-sends the whole conversation, so the figure is the last
-        // request's prompt plus the tokens generated after it. Seeding it with
-        // the assembled prompt's size keeps the header right before the first
-        // provider usage report arrives.
-        var turnContextTokens = turnInputTokens
-        if let sIdx = sessions.firstIndex(where: { $0.id == sessionId }) {
-            sessions[sIdx].cumulativeTokenCount = turnInputTokens
+        // request's prompt plus the tokens generated after it. The provider's
+        // tokenizer is content-dependent (prose and code differ by >2x), so a
+        // full-context `characters / 4` estimate cannot be swapped for the
+        // provider's measured prompt without moving the header by thousands.
+        // Keep the last measured context as the anchor and estimate only what
+        // was appended since then; `CloudContextCalibration` learns the
+        // provider's scale per model. With no anchor (first turn, or after a
+        // compaction reset) the header stays unmetered until the provider
+        // reports, rather than showing a guess that later jumps.
+        var contextCalibration = CloudContextCalibrationStore.calibration(
+            providerId: provider.id,
+            modelId: providerModelId
+        )
+        func trailingUserRawEstimate() -> Int {
+            let prior = sessionMessagesForImages.filter { $0.id != messageId }
+            guard let lastAssistant = prior.lastIndex(where: { $0.role == .assistant }) else {
+                return 0
+            }
+            var characters = 0
+            var imageCount = 0
+            for message in prior[(lastAssistant + 1)...] {
+                guard message.role == .user, message.isPromptOnly != true else { continue }
+                let content = AppleFoundationModelService.stripLeadingSpeakerLabel(message.content)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                characters += content.count
+                if visionCapable { imageCount += message.attachments?.count ?? 0 }
+            }
+            guard characters > 0 || imageCount > 0 else { return 0 }
+            return max(1, characters / 4) + imageCount * ImageAttachmentPreparer.estimatedTokensPerImage
+        }
+        var contextAnchorTotal: Int? = sessions.first(where: { $0.id == sessionId })?
+            .cumulativeTokenCount.flatMap { $0 > 0 ? $0 : nil }
+        let initialTrailingRaw = contextAnchorTotal == nil ? 0 : trailingUserRawEstimate()
+        var contextLiveBase: Int? = contextAnchorTotal.map {
+            $0 + contextCalibration.scaledPromptEstimate(initialTrailingRaw)
+        }
+        // The estimate of the assistant message generated by the most recently
+        // measured step. E_cur (the next step's full prompt estimate) includes
+        // that message, while the anchored total already counts the provider's
+        // replayable completion for it, so the delta calculation subtracts this
+        // to avoid counting the response twice.
+        var measuredPromptEstimate: Int? = nil
+        var measuredAssistantEstimateRaw: Int = 0
+        if let sIdx = sessions.firstIndex(where: { $0.id == sessionId }), let live = contextLiveBase {
+            sessions[sIdx].cumulativeTokenCount = live
         }
 
         // nil when nobody recorded a window for this model: an unknown window
@@ -7768,11 +7769,62 @@ struct ContentView: View {
                     estimated: outcome.wasEstimated
                 )
             }
-            func odometerTotal(including generated: Int) -> Int {
-                CloudContextOdometer.total(
-                    promptTokens: turnContextTokens,
-                    generatedTokens: generated
-                )
+            /// Reconciles the header odometer with one step's provider usage
+            /// and returns the final total for this step.
+            ///
+            /// The prompt is the provider's measured prompt (full prompt,
+            /// cache reads included). The completion part is only what the next
+            /// request will actually carry back: `contextCompletionTokens`
+            /// removes hidden reasoning the cloud assembler never replays, so
+            /// the figure is monotonic across turns instead of dropping the
+            /// prior turn's reasoning at the next boundary. When the provider
+            /// omitted a column the calibrated estimate fills it. The learned
+            /// scales are persisted per provider/model so the next session
+            /// starts close to this provider's tokenizer.
+            @MainActor func reconcileContextAfterStep(
+                usage: CloudUsage?,
+                stepEstimatedPrompt: Int,
+                visibleRawEstimate: Int,
+                toolCallCount: Int
+            ) -> Int {
+                let actualCompletion = usage?.contextCompletionTokens
+                let generated = actualCompletion
+                    ?? contextCalibration.scaledCompletionEstimate(visibleRawEstimate)
+                let base: Int
+                if let prompt = usage?.promptTokens {
+                    base = prompt
+                    contextCalibration.recordPrompt(estimated: stepEstimatedPrompt, actual: prompt)
+                    if toolCallCount == 0, let actualCompletion {
+                        contextCalibration.recordCompletion(
+                            estimated: visibleRawEstimate,
+                            actual: actualCompletion
+                        )
+                    }
+                    CloudContextCalibrationStore.setCalibration(
+                        contextCalibration,
+                        providerId: provider.id,
+                        modelId: providerModelId
+                    )
+                } else {
+                    base = contextLiveBase ?? stepEstimatedPrompt
+                    if toolCallCount == 0, let actualCompletion {
+                        contextCalibration.recordCompletion(
+                            estimated: visibleRawEstimate,
+                            actual: actualCompletion
+                        )
+                        CloudContextCalibrationStore.setCalibration(
+                            contextCalibration,
+                            providerId: provider.id,
+                            modelId: providerModelId
+                        )
+                    }
+                }
+                let final = CloudContextOdometer.total(promptTokens: base, generatedTokens: generated)
+                contextAnchorTotal = final
+                contextLiveBase = base
+                measuredPromptEstimate = stepEstimatedPrompt
+                measuredAssistantEstimateRaw = visibleRawEstimate
+                return final
             }
             // A long await can outlive the conversation: deleting a chat does
             // not stop a turn, so the next lookup finds nothing. Returning is
@@ -7921,8 +7973,13 @@ struct ContentView: View {
             // from an isolated nested function.
             @MainActor func odometerAfterCompaction(isSynthesisTurn: Bool) -> Int {
                 let rewritten = rewrittenPromptEstimate(isSynthesisTurn: isSynthesisTurn)
+                let anchored = contextCalibration.scaledPromptEstimate(rewritten)
+                contextAnchorTotal = anchored
+                contextLiveBase = anchored
+                measuredPromptEstimate = rewritten
+                measuredAssistantEstimateRaw = 0
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
-                    self.sessions[sIdx].cumulativeTokenCount = rewritten
+                    self.sessions[sIdx].cumulativeTokenCount = anchored
                 }
                 return rewritten
             }
@@ -8048,7 +8105,6 @@ struct ContentView: View {
                             )
                             compactionAttempts.recordRewrite(promptTokens: rewritten)
                             contextCompactionFailure = nil
-                            turnContextTokens = rewritten
                             self.showStatus(
                                 "🗂 Context was near this model's limit — compacted older history before continuing.",
                                 sessionId: sessionId
@@ -8135,7 +8191,27 @@ struct ContentView: View {
                     messages: outbound,
                     tools: stepTools
                 )
-                turnContextTokens = stepEstimatedPrompt
+                // Estimate only what was appended since the last measured
+                // context. E_cur includes the previous assistant message (which
+                // the anchored total already counts through its provider
+                // completion), so subtract that estimate from the delta. The
+                // first step of a fresh turn has no previous step estimate in
+                // this run: its delta is the trailing user message only.
+                if let anchor = contextAnchorTotal {
+                    let addedRaw: Int
+                    if let previousEstimate = measuredPromptEstimate {
+                        addedRaw = max(0, stepEstimatedPrompt - previousEstimate - measuredAssistantEstimateRaw)
+                    } else {
+                        addedRaw = initialTrailingRaw
+                    }
+                    let live = anchor + contextCalibration.scaledPromptEstimate(addedRaw)
+                    contextLiveBase = live
+                    if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
+                        self.sessions[sIdx].cumulativeTokenCount = live
+                    }
+                } else {
+                    contextLiveBase = nil
+                }
                 // The relay/synthesis turn is a final-answer pass: the model must
                 // present the reports, not start another tool round. Resolved
                 // above so the pre-flight prices the same request this sends.
@@ -8175,10 +8251,37 @@ struct ContentView: View {
                     )
                 }
 
+                /// Raw character estimate of the tokens that will actually be
+                /// replayed as this assistant turn's message. Thinking is
+                /// excluded: the cloud message assembler never sends prior
+                /// `thinkingContent` back, so it is not part of the context
+                /// the next request carries.
+                func visibleOutputRawEstimate(includeToolCalls: Bool) -> Int {
+                    var characters = latestText.count
+                    if includeToolCalls {
+                        for call in stepToolCalls {
+                            characters += call.name.count + call.argumentsJSON.count
+                        }
+                    }
+                    guard characters > 0 else { return 0 }
+                    return max(1, characters / 4)
+                }
+
+                func contextCompletionForDisplay() -> Int {
+                    if let reported = reportedUsage?.contextCompletionTokens { return reported }
+                    return contextCalibration.scaledCompletionEstimate(
+                        visibleOutputRawEstimate(includeToolCalls: true)
+                    )
+                }
+
                 @MainActor func commitOdometerTail() {
                     guard self.ownsTurn(sessionId: sessionId, generationId: myGenerationId),
-                          let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) else { return }
-                    self.sessions[sIdx].cumulativeTokenCount = odometerTotal(including: generatedTokenCount())
+                          let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
+                          let base = contextLiveBase else { return }
+                    self.sessions[sIdx].cumulativeTokenCount = CloudContextOdometer.total(
+                        promptTokens: base,
+                        generatedTokens: contextCompletionForDisplay()
+                    )
                 }
 
                 /// Prices a request that was sent and never came back.
@@ -8280,7 +8383,16 @@ struct ContentView: View {
                         self.sessions[sIdx].messages[mIdx].tokenCount = generatedSoFar
                         self.sessions[sIdx].messages[mIdx].tokensPerSec = tokPerSec
                         self.sessions[sIdx].messages[mIdx].timeToFirstTokenSeconds = max(firstDeltaAt - generationStartTime, 0.0)
-                        self.sessions[sIdx].cumulativeTokenCount = odometerTotal(including: generatedSoFar)
+                        if let base = contextLiveBase {
+                            let liveGenerated = reportedUsage?.contextCompletionTokens
+                                ?? contextCalibration.scaledCompletionEstimate(
+                                    visibleOutputRawEstimate(includeToolCalls: false)
+                                )
+                            self.sessions[sIdx].cumulativeTokenCount = CloudContextOdometer.total(
+                                promptTokens: base,
+                                generatedTokens: liveGenerated
+                            )
+                        }
                     }
                 }
 
@@ -8577,7 +8689,6 @@ struct ContentView: View {
                         )
                         compactionAttempts.recordRewrite(promptTokens: rewritten)
                         contextCompactionFailure = nil
-                        turnContextTokens = rewritten
                         turnLog.recordChatTurn(
                             status: 400,
                             errorMessage: "Context overflow; compacted older history and retrying this step.",
@@ -8685,9 +8796,6 @@ struct ContentView: View {
                 // charge the prompt and generated prefix from the estimate
                 // rather than leaving `cumulativeCost` unchanged.
                 if endedWithoutTerminal, reportedUsage?.completionTokens == nil {
-                    if let promptTokens = reportedUsage?.promptTokens {
-                        turnContextTokens = promptTokens
-                    }
                     chargeUnreturnedStep()
                 } else {
                     // The provider's own prompt count replaces the step's estimate.
@@ -8701,9 +8809,6 @@ struct ContentView: View {
                             cachedTokens: usage.cachedTokens,
                             cacheWriteTokens: usage.cacheWriteTokens
                         )
-                        if let promptTokens = usage.promptTokens {
-                            turnContextTokens = promptTokens
-                        }
                         // Spend accumulates per step: every step is its own billed
                         // request, and a run that never reaches its final status
                         // line still cost what it cost. The same number feeds the
@@ -8729,6 +8834,12 @@ struct ContentView: View {
                         cost: stepCost
                     )
                 }
+                let contextFinalTotal = reconcileContextAfterStep(
+                    usage: reportedUsage,
+                    stepEstimatedPrompt: stepEstimatedPrompt,
+                    visibleRawEstimate: visibleOutputRawEstimate(includeToolCalls: true),
+                    toolCallCount: stepToolCalls.count
+                )
                 let finalTokPerSec = Double(generatedTokens) / finalElapsed
 
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }),
@@ -8744,7 +8855,7 @@ struct ContentView: View {
                     if sawFirstDelta {
                         self.sessions[sIdx].messages[mIdx].timeToFirstTokenSeconds = max(firstDeltaAt - generationStartTime, 0.0)
                     }
-                    self.sessions[sIdx].cumulativeTokenCount = odometerTotal(including: generatedTokens)
+                    self.sessions[sIdx].cumulativeTokenCount = contextFinalTotal
                 }
                 turnLog.recordChatTurn(
                     status: 200,

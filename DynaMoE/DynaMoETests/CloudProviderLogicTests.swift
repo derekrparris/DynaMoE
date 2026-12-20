@@ -2392,6 +2392,49 @@ final class CloudUsageSplitTests: XCTestCase {
         XCTAssertEqual(overflow.promptTokens, Int.max)
     }
 
+    func testReasoningTokensAreDecodedFromCompletionDetails() throws {
+        let usage = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":80,"completion_tokens_details":{"reasoning_tokens":55}}"#
+        )
+        XCTAssertEqual(usage.completionTokens, 80, "billing keeps the provider's full completion count")
+        XCTAssertEqual(usage.reasoningTokens, 55)
+        XCTAssertEqual(usage.contextCompletionTokens, 25, "reasoning is not replayed to the provider")
+    }
+
+    func testReasoningTokensAcceptBothResponseDetailSpellingsAndStringifiedCounts() throws {
+        let responses = try decode(
+            #"{"input_tokens":100,"output_tokens":80,"output_tokens_details":{"reasoning_tokens":"50"}}"#
+        )
+        XCTAssertEqual(responses.reasoningTokens, 50)
+        XCTAssertEqual(responses.contextCompletionTokens, 30)
+
+        let thinking = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":80,"thinking_tokens":20}"#
+        )
+        XCTAssertEqual(thinking.reasoningTokens, 20)
+        XCTAssertEqual(thinking.contextCompletionTokens, 60)
+    }
+
+    func testReasoningTokensCannotMakeContextCompletionNegative() throws {
+        let usage = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":99}}"#
+        )
+        XCTAssertEqual(usage.contextCompletionTokens, 0)
+        let absent = try decode(#"{"prompt_tokens":100}"#)
+        XCTAssertNil(absent.contextCompletionTokens)
+    }
+
+    func testMergingKeepsReasoningDetailsAcrossChunks() throws {
+        let full = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":80,"completion_tokens_details":{"reasoning_tokens":55}}"#
+        )
+        let trailing = try decode(#"{"completion_tokens":90}"#)
+        let merged = full.merging(trailing)
+        XCTAssertEqual(merged.completionTokens, 90)
+        XCTAssertEqual(merged.reasoningTokens, 55)
+        XCTAssertEqual(merged.contextCompletionTokens, 35)
+    }
+
     func testTheUsageBlockRoundTrips() throws {
         let original = CloudUsage(
             promptTokens: 100,
@@ -4746,6 +4789,125 @@ final class CloudContextOdometerTests: XCTestCase {
     func testNegativeCountsAreClampedRatherThanDisplayed() {
         XCTAssertEqual(CloudContextOdometer.total(promptTokens: -5, generatedTokens: 0), 0)
         XCTAssertEqual(CloudContextOdometer.total(promptTokens: 10, generatedTokens: -7), 10)
+    }
+}
+
+// MARK: - Context calibration
+
+final class CloudContextCalibrationTests: XCTestCase {
+    func testNeutralCalibrationLeavesTheRestrictedEstimateAlone() {
+        let calibration = CloudContextCalibration()
+        XCTAssertTrue(calibration.isNeutral)
+        XCTAssertEqual(calibration.scaledPromptEstimate(1_000), 1_000)
+        XCTAssertEqual(calibration.scaledCompletionEstimate(200), 200)
+        XCTAssertEqual(calibration.scaledPromptEstimate(-5), 0)
+    }
+
+    func testFirstMeasurementsLearnTheProvidersScale() {
+        var calibration = CloudContextCalibration()
+        // Real SubQ prose: chars/4 estimates 3573 where the provider counts 2663.
+        calibration.recordPrompt(estimated: 3_573, actual: 2_663)
+        XCTAssertEqual(calibration.promptScale ?? 0, 2_663.0 / 3_573.0, accuracy: 1e-12)
+        XCTAssertEqual(calibration.scaledPromptEstimate(3_573), 2_663)
+        XCTAssertNil(calibration.completionScale)
+
+        calibration.recordCompletion(estimated: 100, actual: 70)
+        XCTAssertEqual(calibration.completionScale ?? 0, 0.7, accuracy: 1e-12)
+        XCTAssertEqual(calibration.scaledCompletionEstimate(100), 70)
+        XCTAssertEqual(calibration.samples, 1)
+    }
+
+    func testATinyOrInvalidSampleDoesNotPoisonTheScale() {
+        var calibration = CloudContextCalibration()
+        calibration.recordPrompt(estimated: 1_000, actual: 1_500)
+        calibration.recordPrompt(estimated: 2, actual: 1) // below the sample floor
+        calibration.recordPrompt(estimated: 0, actual: 100)
+        calibration.recordPrompt(estimated: 1_000, actual: 0)
+        // A large estimate with a tiny measured count is the same noise from
+        // the other side: a 19-token completion once swung the scale to 1.6.
+        calibration.recordCompletion(estimated: 1_000, actual: 19)
+        XCTAssertEqual(calibration.promptScale ?? 0, 1.5, accuracy: 1e-12)
+        XCTAssertNil(calibration.completionScale)
+        XCTAssertEqual(calibration.samples, 1)
+    }
+
+    func testRepeatedSamplesMoveToTheNewContentType() {
+        var calibration = CloudContextCalibration()
+        calibration.recordPrompt(estimated: 1_000, actual: 600) // prose
+        XCTAssertEqual(calibration.promptScale ?? 0, 0.6, accuracy: 1e-12)
+        calibration.recordPrompt(estimated: 1_000, actual: 1_400) // code
+        // Half old, half new: 0.6 * 0.5 + 1.4 * 0.5 = 1.0.
+        XCTAssertEqual(calibration.promptScale ?? 0, 1.0, accuracy: 1e-12)
+    }
+
+    func testTheStoreIsScopedByProviderAndModelAndSurvivesCorruption() {
+        let suite = "CloudContextCalibrationTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var calibration = CloudContextCalibration()
+        calibration.recordPrompt(estimated: 1_000, actual: 750)
+        CloudContextCalibrationStore.setCalibration(
+            calibration, providerId: "p1", modelId: "m1", defaults: defaults
+        )
+        XCTAssertEqual(
+            CloudContextCalibrationStore.calibration(providerId: "p1", modelId: "m1", defaults: defaults),
+            calibration
+        )
+        XCTAssertEqual(
+            CloudContextCalibrationStore.calibration(providerId: "p1", modelId: "m2", defaults: defaults),
+            CloudContextCalibration()
+        )
+        XCTAssertEqual(
+            CloudContextCalibrationStore.calibration(providerId: "p2", modelId: "m1", defaults: defaults),
+            CloudContextCalibration()
+        )
+
+        defaults.set(Data("not json".utf8), forKey: CloudContextCalibrationStore.defaultsKey(for: "p1"))
+        XCTAssertEqual(
+            CloudContextCalibrationStore.calibration(providerId: "p1", modelId: "m1", defaults: defaults),
+            CloudContextCalibration()
+        )
+    }
+
+    func testAnchoredLiveTotalAddsOnlyTheScaledDeltaToTheLastMeasurement() {
+        // A provider whose prose tokenizer is ~0.65 of the chars/4 estimate.
+        var calibration = CloudContextCalibration()
+        calibration.recordPrompt(estimated: 1_000, actual: 650)
+        calibration.recordCompletion(estimated: 1_000, actual: 700)
+
+        let total = CloudContextAnchorMath.liveTotal(
+            anchorTotal: 50_000,
+            addedPromptEstimate: 200,
+            calibration: calibration,
+            generatedEstimate: 300
+        )
+        XCTAssertEqual(total, 50_000 + 130 + 210)
+        // No prior measurement: the caller must leave the header unmetered
+        // rather than show a raw full-context guess that later jumps.
+        XCTAssertNil(CloudContextAnchorMath.liveTotal(
+            anchorTotal: nil,
+            addedPromptEstimate: 200,
+            calibration: calibration,
+            generatedEstimate: 300
+        ))
+    }
+
+    func testReconciledContextDropsReasoningTheProviderDoesNotReplay() {
+        let usage = CloudUsage(
+            promptTokens: 40_000,
+            completionTokens: 5_000,
+            reasoningTokens: 4_000
+        )
+        // The header counts the prompt plus the visible completion only; the
+        // next request will not carry the hidden reasoning tokens back.
+        let header = CloudContextOdometer.total(
+            promptTokens: usage.promptTokens ?? 0,
+            generatedTokens: usage.contextCompletionTokens ?? 0
+        )
+        XCTAssertEqual(header, 41_000)
+        XCTAssertNotEqual(header, 45_000)
     }
 }
 

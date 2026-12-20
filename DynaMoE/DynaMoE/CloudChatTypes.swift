@@ -299,6 +299,18 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
     /// (Anthropic-style providers bill this separately from a cache read,
     /// and at a premium the price list can record as `cache_write_input`).
     public let cacheWriteTokens: Int?
+    /// Completion tokens the provider spent on hidden reasoning.
+    ///
+    /// The wire spellings are OpenAI's
+    /// `completion_tokens_details.reasoning_tokens`, the Responses shape's
+    /// `output_tokens_details.reasoning_tokens`, and a top-level
+    /// `reasoning_tokens` / `thinking_tokens` some compatible gateways publish.
+    /// These tokens are part of the reply's BILLED completion, but the cloud
+    /// assembler never replays prior `thinkingContent` to the provider, so they
+    /// are not part of the context the next request carries. `contextCompletionTokens`
+    /// subtracts them for the header odometer while pricing keeps the full
+    /// completion count.
+    public let reasoningTokens: Int?
 
     /// Whether `promptTokens` was rebuilt from Anthropic's three-way split,
     /// i.e. whether the wire `input_tokens` column was the UNCACHED share
@@ -321,15 +333,26 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
         completionTokens: Int? = nil,
         totalTokens: Int? = nil,
         cachedTokens: Int? = nil,
-        cacheWriteTokens: Int? = nil
+        cacheWriteTokens: Int? = nil,
+        reasoningTokens: Int? = nil
     ) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.totalTokens = totalTokens
         self.cachedTokens = cachedTokens
         self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
         self.inputTokensExcludeCache = false
         self.inputTokensFromInputColumn = false
+    }
+
+    /// The completion tokens that remain in the conversation for the next
+    /// request: everything except reasoning the provider did not retain in its
+    /// own history. Nil when the completion count itself is absent.
+    public var contextCompletionTokens: Int? {
+        guard let completionTokens else { return nil }
+        let hidden = max(0, reasoningTokens ?? 0)
+        return max(0, completionTokens - hidden)
     }
 
     /// Fraction of the prompt served from cache, 0...1, or nil when the
@@ -353,6 +376,7 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
             && lhs.totalTokens == rhs.totalTokens
             && lhs.cachedTokens == rhs.cachedTokens
             && lhs.cacheWriteTokens == rhs.cacheWriteTokens
+            && lhs.reasoningTokens == rhs.reasoningTokens
     }
 
     /// This block with `newer`'s columns laid over it, field by field.
@@ -390,7 +414,8 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
             completionTokens: newer.completionTokens ?? completionTokens,
             totalTokens: newer.totalTokens ?? totalTokens,
             cachedTokens: keepsEarlierSplit ? (cachedTokens ?? newer.cachedTokens) : (newer.cachedTokens ?? cachedTokens),
-            cacheWriteTokens: keepsEarlierSplit ? (cacheWriteTokens ?? newer.cacheWriteTokens) : (newer.cacheWriteTokens ?? cacheWriteTokens)
+            cacheWriteTokens: keepsEarlierSplit ? (cacheWriteTokens ?? newer.cacheWriteTokens) : (newer.cacheWriteTokens ?? cacheWriteTokens),
+            reasoningTokens: newer.reasoningTokens ?? reasoningTokens
         )
         merged.inputTokensExcludeCache = keepsEarlierPrompt
             ? inputTokensExcludeCache
@@ -414,28 +439,47 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
         case cacheWriteTokens = "cache_write_tokens"
         case inputTokens = "input_tokens"
         case outputTokens = "output_tokens"
+        case completionTokensDetails = "completion_tokens_details"
+        case outputTokensDetails = "output_tokens_details"
+        case reasoningTokens = "reasoning_tokens"
+        case thinkingTokens = "thinking_tokens"
     }
 
     private struct TokenDetails: Decodable {
         let cachedTokens: Int?
+        let reasoningTokens: Int?
 
-        enum CodingKeys: String, CodingKey { case cachedTokens = "cached_tokens" }
+        enum CodingKeys: String, CodingKey {
+            case cachedTokens = "cached_tokens"
+            case reasoningTokens = "reasoning_tokens"
+            case thinkingTokens = "thinking_tokens"
+        }
 
         /// The same tolerance as `firstInt`: one stringified number inside a
         /// detail object must not cost the whole nested block.
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            if let value = try? container.decodeIfPresent(Int.self, forKey: .cachedTokens) {
-                cachedTokens = value
-            } else if let text = try? container.decodeIfPresent(String.self, forKey: .cachedTokens) {
-                cachedTokens = Int(text.trimmingCharacters(in: .whitespaces))
-            } else if let number = try? container.decodeIfPresent(Double.self, forKey: .cachedTokens),
-                      number.isFinite,
-                      number.magnitude < 9e15 {
-                cachedTokens = Int(number.rounded())
-            } else {
-                cachedTokens = nil
+            cachedTokens = Self.flexibleInt(container, .cachedTokens)
+            reasoningTokens = Self.flexibleInt(container, .reasoningTokens)
+                ?? Self.flexibleInt(container, .thinkingTokens)
+        }
+
+        private static func flexibleInt(
+            _ container: KeyedDecodingContainer<CodingKeys>,
+            _ key: CodingKeys
+        ) -> Int? {
+            if let value = try? container.decodeIfPresent(Int.self, forKey: key) {
+                return value
             }
+            if let text = try? container.decodeIfPresent(String.self, forKey: key) {
+                return Int(text.trimmingCharacters(in: .whitespaces))
+            }
+            if let number = try? container.decodeIfPresent(Double.self, forKey: key),
+               number.isFinite,
+               number.magnitude < 9e15 {
+                return Int(number.rounded())
+            }
+            return nil
         }
     }
 
@@ -478,6 +522,8 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let details = try? container.decodeIfPresent(TokenDetails.self, forKey: .promptTokensDetails)
         let inputDetails = try? container.decodeIfPresent(TokenDetails.self, forKey: .inputTokensDetails)
+        let completionDetails = try? container.decodeIfPresent(TokenDetails.self, forKey: .completionTokensDetails)
+        let outputDetails = try? container.decodeIfPresent(TokenDetails.self, forKey: .outputTokensDetails)
         let openAIPrompt = Self.firstInt(container, [.promptTokens])
         let inputTokens = Self.firstInt(container, [.inputTokens])
         // The nested detail is the documented OpenAI spelling and wins over a
@@ -542,6 +588,16 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
         self.totalTokens = Self.firstInt(container, [.totalTokens]).map { max(0, $0) }
         self.cachedTokens = cachedTokens.map { max(0, $0) }
         self.cacheWriteTokens = cacheWriteTokens.map { max(0, $0) }
+        let reasoningCandidates = [
+            completionDetails?.reasoningTokens,
+            outputDetails?.reasoningTokens,
+            Self.firstInt(container, [.reasoningTokens]),
+            Self.firstInt(container, [.thinkingTokens])
+        ].compactMap { $0 }
+        self.reasoningTokens = reasoningCandidates.first(where: { $0 > 0 })
+            ?? reasoningCandidates.first(where: { $0 >= 0 })
+            ?? reasoningCandidates.first
+            .map { max(0, $0) }
     }
 
     /// Encodes the canonical OpenAI shape. Nothing in the app persists a usage
@@ -554,6 +610,10 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
         if let cachedTokens {
             var details = container.nestedContainer(keyedBy: TokenDetails.CodingKeys.self, forKey: .promptTokensDetails)
             try details.encode(cachedTokens, forKey: .cachedTokens)
+        }
+        if let reasoningTokens {
+            var details = container.nestedContainer(keyedBy: TokenDetails.CodingKeys.self, forKey: .completionTokensDetails)
+            try details.encode(reasoningTokens, forKey: .reasoningTokens)
         }
         try container.encodeIfPresent(cacheWriteTokens, forKey: .cacheCreationInputTokens)
     }

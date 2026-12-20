@@ -2005,6 +2005,159 @@ public nonisolated enum CloudContextOdometer {
     }
 }
 
+/// Per-provider/model correction from the app's character estimate to the
+/// provider's own tokenizer.
+///
+/// The odometer is live while a cloud turn streams, but the provider only
+/// reports its real prompt/completion counts at the end of a step. A raw
+/// `characters / 4` estimate can be 50% high on prose and 40% low on code for
+/// the same provider, so showing it unchanged and then swapping in the
+/// provider's figure made the header jump by thousands of tokens at every
+/// turn boundary. The scale learned here turns those live characters into the
+/// provider's units; the next provider report replaces the estimate exactly.
+public nonisolated struct CloudContextCalibration: Codable, Equatable, Sendable {
+    public private(set) var promptScale: Double?
+    public private(set) var completionScale: Double?
+    public private(set) var samples: Int
+
+    public init(promptScale: Double? = nil, completionScale: Double? = nil, samples: Int = 0) {
+        self.promptScale = promptScale
+        self.completionScale = completionScale
+        self.samples = samples
+    }
+
+    public static let minimumScale = 0.05
+    public static let maximumScale = 20.0
+    /// Tiny samples (a few dozen tokens on either side of the ratio) carry
+    /// template and rounding noise that says nothing about the tokenizer;
+    /// leave the learned scale alone until both the estimate and the measured
+    /// count are big enough to mean something. A 19-token completion once
+    /// swung the learned completion scale to 1.6.
+    public static let minimumSampleEstimate = 32
+    /// Weight for a new observation once a scale exists. Half is enough to
+    /// follow a change from prose to tool output while still smoothing one
+    /// odd measurement.
+    static let smoothing = 0.5
+
+    public var isNeutral: Bool {
+        promptScale == nil && completionScale == nil && samples == 0
+    }
+
+    public func scaledPromptEstimate(_ rawEstimate: Int) -> Int {
+        Self.scaled(rawEstimate, by: promptScale)
+    }
+
+    public func scaledCompletionEstimate(_ rawEstimate: Int) -> Int {
+        Self.scaled(rawEstimate, by: completionScale)
+    }
+
+    public mutating func recordPrompt(estimated: Int?, actual: Int?) {
+        guard let ratio = Self.ratio(estimated: estimated, actual: actual) else { return }
+        promptScale = Self.blended(previous: promptScale, new: ratio)
+        samples += 1
+    }
+
+    public mutating func recordCompletion(estimated: Int?, actual: Int?) {
+        guard let ratio = Self.ratio(estimated: estimated, actual: actual) else { return }
+        completionScale = Self.blended(previous: completionScale, new: ratio)
+    }
+
+    private static func scaled(_ rawEstimate: Int, by scale: Double?) -> Int {
+        let clamped = max(0, rawEstimate)
+        guard let scale, scale.isFinite, scale > 0 else { return clamped }
+        let value = (Double(clamped) * scale).rounded()
+        guard value.isFinite else { return clamped }
+        if value <= 0 { return 0 }
+        if value >= Double(Int.max) { return Int.max }
+        return Int(value)
+    }
+
+    private static func ratio(estimated: Int?, actual: Int?) -> Double? {
+        guard let estimated, let actual,
+              estimated >= minimumSampleEstimate,
+              actual >= minimumSampleEstimate else { return nil }
+        let raw = Double(actual) / Double(estimated)
+        guard raw.isFinite else { return nil }
+        return min(max(raw, minimumScale), maximumScale)
+    }
+
+    private static func blended(previous: Double?, new: Double) -> Double {
+        guard let previous, previous.isFinite, previous > 0 else { return new }
+        let value = previous * (1 - smoothing) + new * smoothing
+        return min(max(value, minimumScale), maximumScale)
+    }
+}
+
+/// Persists the per-model token calibration the cloud odometer learns from
+/// provider usage. One UserDefaults key per provider, JSON keyed by model id,
+/// so a corrupt or older entry costs the calibration and never the turn.
+public nonisolated enum CloudContextCalibrationStore {
+    public static func defaultsKey(for providerId: String) -> String {
+        "dynamoe_cloud_\(providerId)_context_calibration"
+    }
+
+    public static func calibration(
+        providerId: String,
+        modelId: String,
+        defaults: UserDefaults = .standard
+    ) -> CloudContextCalibration {
+        all(providerId: providerId, defaults: defaults)[modelId] ?? CloudContextCalibration()
+    }
+
+    public static func setCalibration(
+        _ calibration: CloudContextCalibration,
+        providerId: String,
+        modelId: String,
+        defaults: UserDefaults = .standard
+    ) {
+        guard !providerId.isEmpty, !modelId.isEmpty else { return }
+        var map = all(providerId: providerId, defaults: defaults)
+        if calibration.isNeutral {
+            map.removeValue(forKey: modelId)
+        } else {
+            map[modelId] = calibration
+        }
+        if map.isEmpty {
+            defaults.removeObject(forKey: defaultsKey(for: providerId))
+        } else if let data = try? JSONEncoder().encode(map) {
+            defaults.set(data, forKey: defaultsKey(for: providerId))
+        }
+    }
+
+    private static func all(
+        providerId: String,
+        defaults: UserDefaults
+    ) -> [String: CloudContextCalibration] {
+        guard let data = defaults.data(forKey: defaultsKey(for: providerId)),
+              let map = try? JSONDecoder().decode([String: CloudContextCalibration].self, from: data)
+        else { return [:] }
+        return map
+    }
+}
+
+/// The cloud odometer's live fallback: start from the last measurement and add
+/// only the estimate of what was appended since then, rather than re-estimating
+/// the whole conversation. A full-context character estimate is wrong by a
+/// content-dependent factor (prose and code differ by more than 2x on a real
+/// provider), so swapping it for the provider's figure at turn end moved the
+/// header by thousands; a delta estimate bounds that error to the new text.
+public nonisolated enum CloudContextAnchorMath {
+    public static func liveTotal(
+        anchorTotal: Int?,
+        addedPromptEstimate: Int,
+        calibration: CloudContextCalibration,
+        generatedEstimate: Int
+    ) -> Int? {
+        guard let anchorTotal, anchorTotal >= 0 else { return nil }
+        let added = calibration.scaledPromptEstimate(addedPromptEstimate)
+        let generated = calibration.scaledCompletionEstimate(generatedEstimate)
+        return CloudContextOdometer.total(
+            promptTokens: CloudContextOdometer.total(promptTokens: anchorTotal, generatedTokens: added),
+            generatedTokens: generated
+        )
+    }
+}
+
 // MARK: - Turn report
 
 /// The numbers one cloud turn actually produced, formatted for the status
