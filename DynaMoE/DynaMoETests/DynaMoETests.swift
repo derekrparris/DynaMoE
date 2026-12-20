@@ -12921,6 +12921,76 @@ final class DynaMoETests: XCTestCase {
         XCTAssertTrue(lintRes.resultJSON.contains("has_errors"))
         XCTAssertTrue(lintRes.resultJSON.contains("expected initial value"))
     }
+
+    // MARK: - The follow-through rule
+
+    /// The coordinator prompt used to be one-sided: `# Ending Your Turn`
+    /// explained how to stop and nothing said not to. A model that reads only
+    /// the mechanics of ending a turn treats ending it as the cheap default,
+    /// which is what produced runs that stopped mid-task believing they were
+    /// near a limit that does not exist.
+    func testTheCoordinatorPromptCarriesTheFinishingRule() {
+        let code = AgentHarness.shared.buildSystemPrompt(baseSystem: "persona", mode: .code)
+        XCTAssertTrue(code.contains("# Finishing the Task"), code)
+        XCTAssertTrue(
+            code.contains("The only things that end your work are"),
+            "the rule must enumerate what may end a run: \(code)"
+        )
+        XCTAssertTrue(code.contains("Keep going until the task is done"), code)
+        XCTAssertTrue(
+            code.contains("Never end a turn with a promise to act"),
+            "the rule must align with `detectUncalledActionIntent`: \(code)"
+        )
+        // The rule must land BEFORE the ending mechanics, so the model reads
+        // what may stop it before it reads how to stop.
+        let finishing = code.range(of: "# Finishing the Task")
+        let ending = code.range(of: "# Ending Your Turn")
+        XCTAssertNotNil(finishing)
+        XCTAssertNotNil(ending)
+        if let finishing, let ending {
+            XCTAssertLessThan(finishing.lowerBound, ending.lowerBound)
+        }
+
+        // Plan mode keeps its own directive and must not gain the coder rule.
+        let plan = AgentHarness.shared.buildSystemPrompt(baseSystem: "persona", mode: .plan)
+        XCTAssertFalse(plan.contains("# Finishing the Task"), plan)
+    }
+
+    /// A cloud turn assembles its own prompt and never passes through
+    /// `buildSystemPrompt`, so the follow-through rule has to be rendered there
+    /// too — the same reason the delegation policy is.
+    func testTheCloudGuidanceCarriesTheFinishingRule() {
+        let code = AgentHarness.shared.buildCloudToolGuidance(mode: .code)
+        XCTAssertTrue(code.contains("# Finishing the Task"), code)
+        XCTAssertTrue(code.contains("The only things that end your work are"), code)
+        XCTAssertTrue(code.contains("Keep going until the task is done"), code)
+
+        let plan = AgentHarness.shared.buildCloudToolGuidance(mode: .plan)
+        XCTAssertFalse(plan.contains("# Finishing the Task"), plan)
+    }
+
+    /// `refreshingLoadedToolsSection` rewrites everything between the `# Tools`
+    /// marker and the `# Subagent Result Delivery Policy` heading. The
+    /// follow-through rule must sit outside that span or a mid-run `tools_load`
+    /// would silently delete it.
+    func testTheFinishingRuleSurvivesAToolBlockRefresh() throws {
+        let harness = AgentHarness.shared
+        harness.resetLoadedToolsToCore()
+        defer { harness.resetLoadedToolsToCore() }
+
+        let before = harness.buildSystemPrompt(baseSystem: "persona", mode: .code)
+        XCTAssertTrue(before.contains("# Finishing the Task"), before)
+
+        XCTAssertNoThrow(try harness.loadTool(named: "grep_search"))
+        let refreshed = harness.refreshingLoadedToolsSection(inPrompt: before, mode: .code)
+        XCTAssertNotEqual(refreshed, before, "the tool block must have changed, or this proves nothing")
+        XCTAssertTrue(
+            refreshed.contains("# Finishing the Task"),
+            "a mid-run tool load must not delete the follow-through rule: \(refreshed)"
+        )
+        XCTAssertTrue(refreshed.contains("The only things that end your work are"), refreshed)
+    }
+
 }
 
 // MARK: - Option 4: Model Dogfooding & KV Prefix Pinning Tests

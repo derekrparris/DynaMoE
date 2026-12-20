@@ -90,7 +90,11 @@ nonisolated enum AgentRolePreset: String, Codable, Equatable, Sendable, CaseIter
     }
 }
 
-nonisolated struct AgentBudget: Codable, Equatable, Sendable {
+/// Public because `AgentHarness.buildWorkerSystemPrompt` and
+/// `buildCloudWorkerSystemPrompt` are public and take one: a worker prompt
+/// names the run's real ceiling (`workerBudgetLine`), so the type has to cross
+/// that signature. `AgentApprovalPolicy` is public for the same reason.
+nonisolated public struct AgentBudget: Codable, Equatable, Sendable {
     var maxSteps: Int
     var maxCompletionTokens: Int
     var maxWallClockSeconds: Int

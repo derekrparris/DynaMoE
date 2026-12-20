@@ -1136,7 +1136,8 @@ public final class SubagentInstance: Identifiable, ObservableObject {
             systemPrompt = context.harness.buildCloudWorkerSystemPrompt(
                 baseSystem: "",
                 role: plan.role,
-                mode: parentMode
+                mode: parentMode,
+                budget: plan.budget
             )
         } else {
             systemPrompt = LocalAgentBackend.workerSystemPrompt(
@@ -1144,7 +1145,8 @@ public final class SubagentInstance: Identifiable, ObservableObject {
                 baseSystem: "",
                 mode: parentMode,
                 harness: context.harness,
-                config: CompletionEngine.shared.promptModelConfig
+                config: CompletionEngine.shared.promptModelConfig,
+                budget: plan.budget
             )
         }
         let input = AgentLoopInput(

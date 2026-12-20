@@ -1409,6 +1409,56 @@ final class SubagentLoopTests: XCTestCase {
         XCTAssertTrue(cloudCode.contains("call `complete` with a summary"), cloudCode)
     }
 
+    // MARK: - The worker budget line
+
+    /// The worker prompt used to say "you have a bounded step and token budget"
+    /// unconditionally — true for a run-scoped worker, but a vague scarcity
+    /// claim with no numbers, which reads as "stop early to conserve". The
+    /// budget sentence is now rendered only when a budget is actually supplied,
+    /// and it names the real ceiling so the worker can plan against it.
+    func testTheWorkerPromptNamesItsBudgetOnlyWhenItHasOne() throws {
+        let harness = AgentHarness.makeRunScoped()
+        let budget = AgentBudget(
+            maxSteps: 24,
+            maxCompletionTokens: 24_000,
+            maxWallClockSeconds: 600,
+            maxCostUSD: nil
+        )
+
+        let withBudget = harness.buildWorkerSystemPrompt(
+            baseSystem: "", role: "Researcher", mode: .code, budget: budget
+        )
+        XCTAssertTrue(withBudget.contains("24 steps"), withBudget)
+        XCTAssertTrue(withBudget.contains("24000 completion tokens"), withBudget)
+        XCTAssertTrue(withBudget.contains("600 seconds"), withBudget)
+        XCTAssertTrue(
+            withBudget.contains("do not stop early to conserve it"),
+            "the budget sentence must say the cap is not a reason to stop early: \(withBudget)"
+        )
+        XCTAssertFalse(
+            withBudget.contains("bounded step and token budget"),
+            "the vague scarcity claim must be gone: \(withBudget)"
+        )
+
+        let withoutBudget = harness.buildWorkerSystemPrompt(baseSystem: "", role: "Researcher", mode: .code)
+        XCTAssertFalse(
+            withoutBudget.contains("capped at"),
+            "a run with no budget must not be told it has one: \(withoutBudget)"
+        )
+        XCTAssertFalse(withoutBudget.contains("bounded step and token budget"), withoutBudget)
+
+        // The cloud worker carries the same rule.
+        let cloudWithBudget = harness.buildCloudWorkerSystemPrompt(
+            baseSystem: "", role: "Researcher", mode: .code, budget: budget
+        )
+        XCTAssertTrue(cloudWithBudget.contains("24 steps"), cloudWithBudget)
+        XCTAssertTrue(cloudWithBudget.contains("do not stop early to conserve it"), cloudWithBudget)
+        let cloudWithoutBudget = harness.buildCloudWorkerSystemPrompt(
+            baseSystem: "", role: "Researcher", mode: .code
+        )
+        XCTAssertFalse(cloudWithoutBudget.contains("capped at"), cloudWithoutBudget)
+    }
+
     // MARK: - In-loop context compaction
 
     private func assistantBlock(text: String, thinking: String = "", toolResults: [String] = []) -> [AgentBackendMessage] {
