@@ -233,6 +233,13 @@ final class MarkdownNormalizerGuardTests: XCTestCase {
         "Stray ` backtick and then `code` here",
         "``code with ` inside`` and `plain`",
         "**bold**\n\n6. **AGENTS.md is gitignored.**",
+        "Use `printf(\"a\\nb\")` now",
+        "```c\nprintf(\"a\\nb\");\n```",
+        "````\nlet x = a || b\n```\nlet y = c || d\n````",
+        "Use `a || b\nc || d` here",
+        "Use `a || b\n\nc || d` here",
+        "```foo```",
+        "| a | b |\n| --- | --- |\n| `x || y` | `z` |",
     ]
 
     func testTriggerGuardsDoNotChangeNormalization() {
@@ -372,5 +379,95 @@ final class MarkdownCodeProtectionTests: XCTestCase {
         let mask = MarkdownCodeMask.masking(raw)
         XCTAssertNotEqual(mask.placeholder, "\u{E000}")
         XCTAssertEqual(mask.restoring(mask.masked), raw)
+    }
+
+    func testEscapedNewlineInsideACodeSpanIsNotExpanded() {
+        // The literal `\n` unescape runs after the mask, so a code span that
+        // quotes an escape sequence keeps the two characters. Expanding it
+        // split the span across three lines, and the orphaned `#]` at the
+        // start of one of them became a heading.
+        let raw = "Use `printf(\"a\\nb\")` now"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+        let blocks = parseMarkdownBlocks(raw)
+        XCTAssertEqual(blocks.count, 1)
+        guard case .paragraph(let text) = blocks.first else {
+            return XCTFail("expected one paragraph, got \(blocks)")
+        }
+        XCTAssertEqual(text, raw)
+    }
+
+    func testEscapedNewlineInsideAFenceIsNotExpanded() {
+        let raw = "```c\nprintf(\"a\\nb\");\n```"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+        guard case .codeBlock(_, let code) = parseMarkdownBlocks(raw).first else {
+            return XCTFail("expected one code block")
+        }
+        XCTAssertEqual(code, "printf(\"a\\nb\");")
+    }
+
+    func testEscapedNewlineInProseStillExpands() {
+        XCTAssertEqual(normalizeMarkdownText("line1\\nline2"), "line1\nline2")
+    }
+
+    func testFenceLongerThanThreeBackticksClosesOnItsOwnLength() {
+        // A four-backtick fence wrapping a three-backtick line: the inner
+        // fence is content, not the closer.
+        let raw = "````\nlet x = a || b\n```\nlet y = c || d\n````"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+        guard case .codeBlock(_, let code) = parseMarkdownBlocks(raw).first else {
+            return XCTFail("expected one code block")
+        }
+        XCTAssertEqual(code, "let x = a || b\n```\nlet y = c || d")
+    }
+
+    func testLineOfBackticksIsNotAnUnclosedFence() {
+        // An info string may not contain a backtick, so this is a paragraph
+        // rather than a fence that swallows the rest of the answer.
+        XCTAssertEqual(normalizeMarkdownText("```foo```"), "```foo```")
+        let blocks = parseMarkdownBlocks("```foo```\n# Heading")
+        guard case .paragraph = blocks.first else {
+            return XCTFail("expected a paragraph, got \(blocks)")
+        }
+        XCTAssertEqual(blocks.count, 2, "the heading after it must survive: \(blocks)")
+    }
+
+    func testInlineSpanMayCrossALineBreak() {
+        let raw = "Use `a || b\nc || d` here"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+        guard case .paragraph(let text) = parseMarkdownBlocks(raw).first else {
+            return XCTFail("expected one paragraph")
+        }
+        XCTAssertEqual(text, raw)
+    }
+
+    func testInlineSpanDoesNotCrossABlankLine() {
+        // A backtick with no closer before the blank line is literal text, so
+        // the two halves are ordinary prose and are repaired as such.
+        XCTAssertEqual(
+            normalizeMarkdownText("Use `a || b\n\nc || d` here"),
+            "Use `a | b\n\nc | d` here"
+        )
+    }
+
+    func testCodeSpanInsideATableRowKeepsItsPipes() {
+        let raw = "| a | b |\n| --- | --- |\n| `x || y` | `z` |"
+        XCTAssertEqual(normalizeMarkdownText(raw), raw)
+    }
+
+    func testMaskRoundTripsAcrossLineBreaksAndFenceLengths() {
+        let samples = [
+            "````\nlet x = a || b\n```\nlet y = c || d\n````",
+            "Use `a || b\nc || d` here",
+            "Use `a || b\n\nc || d` here",
+            "```foo```",
+            "````\nunclosed\n```\n# H\n",
+            "`a`\n`b`",
+            "text `a`\nmore",
+            "| a | b |\n| --- | --- |\n| `x || y` | `z` |",
+        ]
+        for sample in samples {
+            let mask = MarkdownCodeMask.masking(sample)
+            XCTAssertEqual(mask.restoring(mask.masked), sample, "round trip failed for \(sample.debugDescription)")
+        }
     }
 }

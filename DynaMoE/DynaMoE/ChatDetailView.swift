@@ -5728,8 +5728,8 @@ struct MarkdownCodeMask {
 
     /// Masks fenced code blocks (a line whose first non-space run is three
     /// backticks, through its closing fence or the end of the text) and inline
-    /// code spans (a backtick run closed by a run of the same length on the
-    /// same line).
+    /// code spans (a backtick run closed by a run of the same length, on the
+    /// same line or a later one, but never across a blank line).
     static func masking(_ text: String) -> MarkdownCodeMask {
         // No backtick means no code region: the common case pays one scan
         // and no allocation.
@@ -5743,78 +5743,163 @@ struct MarkdownCodeMask {
 
         var index = text.startIndex
         var fenceStart: String.Index?
+        var fenceLength = 0
+        // Start of the run of non-fence text not yet handed to the inline
+        // scanner. A span may cross a line break, so the scanner runs over a
+        // whole plain region rather than one line at a time.
+        var plainStart = text.startIndex
 
         while index < text.endIndex {
             let lineEnd = text[index...].firstIndex(of: "\n") ?? text.endIndex
             let line = text[index..<lineEnd]
             let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
             let hasNewline = lineEnd < text.endIndex
+            let nextLine = hasNewline ? text.index(after: lineEnd) : lineEnd
 
             if let start = fenceStart {
-                if trimmed.hasPrefix("```") {
-                    // Closing fence: the region runs through this line.
+                // A closing fence is a run of at least as many backticks as
+                // opened the block, with nothing but whitespace after it.
+                if let close = closingFenceLength(trimmed), close >= fenceLength {
                     regions.append(String(text[start..<lineEnd]))
                     masked.append(placeholder)
                     fenceStart = nil
+                    fenceLength = 0
                     if hasNewline { masked.append("\n") }
+                    plainStart = nextLine
                 }
                 // Inside a fence: the line and its newline belong to the region.
-            } else if trimmed.hasPrefix("```") {
+            } else if let open = openingFenceLength(trimmed) {
                 // Opening fence: the region starts here and runs through its
                 // closing fence, or the end of the text.
+                maskInlineSpans(in: text[plainStart..<index], into: &masked, regions: &regions, placeholder: placeholder)
                 fenceStart = index
-            } else {
-                maskInlineSpans(in: line, into: &masked, regions: &regions, placeholder: placeholder)
-                if hasNewline { masked.append("\n") }
+                fenceLength = open
             }
 
-            index = hasNewline ? text.index(after: lineEnd) : lineEnd
+            index = nextLine
         }
 
         if let start = fenceStart {
             // An unclosed fence runs to the end of the text.
+            maskInlineSpans(in: text[plainStart..<start], into: &masked, regions: &regions, placeholder: placeholder)
             regions.append(String(text[start..<text.endIndex]))
             masked.append(placeholder)
+        } else {
+            maskInlineSpans(in: text[plainStart..<text.endIndex], into: &masked, regions: &regions, placeholder: placeholder)
         }
 
         return MarkdownCodeMask(masked: masked, regions: regions, placeholder: placeholder)
     }
 
-    /// Replaces the inline code spans on one line with placeholders.
+    /// The length of the backtick run that opens a fence on this line, or nil
+    /// when the line is not a fence opener.
     ///
-    /// A backtick run is closed by a run of the same length on the same line;
-    /// a run with no such closer is literal text, not code.
+    /// An info string may follow the run, but it may not contain a backtick —
+    /// so a line like ```` ```foo``` ```` is a paragraph, not a fence that
+    /// never closes.
+    private static func openingFenceLength(_ trimmed: Substring) -> Int? {
+        fenceRun(trimmed, closing: false, minimum: 0)
+    }
+
+    /// The length of the backtick run that closes a fence on this line, or nil
+    /// when the line is not a fence closer.
+    private static func closingFenceLength(_ trimmed: Substring) -> Int? {
+        fenceRun(trimmed, closing: true, minimum: 3)
+    }
+
+    /// The length of the backtick run on a fence line, or nil when the line is
+    /// not a fence.
+    ///
+    /// A closing fence is a run of at least `minimum` backticks with nothing
+    /// but whitespace after it. An opening fence is a run of at least three
+    /// backticks whose info string contains no backtick. Shared with
+    /// `parseMarkdownBlocks` so the mask and the block parser agree on where a
+    /// fence starts and ends.
+    static func fenceRun(_ trimmed: Substring, closing: Bool, minimum: Int) -> Int? {
+        // The hasPrefix is the common-case test: most lines are not fences,
+        // and it costs three characters rather than a scan of the line.
+        guard trimmed.hasPrefix("```") else { return nil }
+        let run = trimmed.prefix(while: { $0 == "`" })
+        let rest = trimmed.dropFirst(run.count)
+        if closing {
+            guard run.count >= minimum else { return nil }
+            guard rest.allSatisfy({ $0 == " " || $0 == "\t" }) else { return nil }
+        } else {
+            guard !rest.contains("`") else { return nil }
+        }
+        return run.count
+    }
+
+    /// Replaces the inline code spans in a plain (non-fence) region with
+    /// placeholders.
+    ///
+    /// A backtick run is closed by a run of the same length; the closer may
+    /// sit on a later line, but not past a blank line. A run with no such
+    /// closer is literal text, not code.
     private static func maskInlineSpans(
-        in line: Substring,
+        in text: Substring,
         into masked: inout String,
         regions: inout [String],
         placeholder: Character
     ) {
-        var cursor = line.startIndex
-        while cursor < line.endIndex {
-            guard line[cursor] == "`" else {
-                masked.append(line[cursor])
-                cursor = line.index(after: cursor)
+        var cursor = text.startIndex
+        // The end of the line `cursor` sits on, found once and reused until
+        // the cursor moves past it: a line with several spans must not rescan
+        // to its newline for each one.
+        var lineEnd = text.firstIndex(of: "\n") ?? text.endIndex
+        while cursor < text.endIndex {
+            while cursor >= lineEnd, lineEnd < text.endIndex {
+                lineEnd = text[lineEnd...].dropFirst().firstIndex(of: "\n") ?? text.endIndex
+            }
+            guard text[cursor] == "`" else {
+                // Copy the run of ordinary text in one append.
+                let next = text[cursor...].firstIndex(of: "`") ?? text.endIndex
+                masked.append(contentsOf: text[cursor..<next])
+                cursor = next
                 continue
             }
             var runEnd = cursor
-            while runEnd < line.endIndex, line[runEnd] == "`" {
-                runEnd = line.index(after: runEnd)
+            while runEnd < text.endIndex, text[runEnd] == "`" {
+                runEnd = text.index(after: runEnd)
             }
-            let runLength = line.distance(from: cursor, to: runEnd)
-            if let closeEnd = closingBacktickRun(in: line, from: runEnd, length: runLength, limit: line.endIndex) {
-                regions.append(String(line[cursor..<closeEnd]))
+            let runLength = text.distance(from: cursor, to: runEnd)
+            // Look for the closer on this line first: a span that closes where
+            // it opens is the common case and must not pay for the wider scan.
+            var closeEnd = closingBacktickRun(in: text, from: runEnd, length: runLength, limit: lineEnd)
+            if closeEnd == nil, lineEnd < text.endIndex {
+                // The closer may sit on a later line, but not past a blank
+                // line. The scan restarts at `runEnd`, not at the line end: a
+                // multi-line span leaves the cursor past `lineEnd`, and
+                // starting there would find the opening run again.
+                let limit = spanLimit(in: text, from: lineEnd)
+                closeEnd = closingBacktickRun(in: text, from: runEnd, length: runLength, limit: limit)
+            }
+            if let closeEnd {
+                regions.append(String(text[cursor..<closeEnd]))
                 masked.append(placeholder)
                 cursor = closeEnd
             } else {
-                masked.append(contentsOf: line[cursor..<runEnd])
+                masked.append(contentsOf: text[cursor..<runEnd])
                 cursor = runEnd
             }
         }
     }
 
+    /// The end of the region a code span opened before `lineEnd` may reach:
+    /// the end of the text, or the start of the first blank line after it.
+    private static func spanLimit(in text: Substring, from lineEnd: String.Index) -> String.Index {
+        var index = text.index(after: lineEnd)
+        while index < text.endIndex {
+            let end = text[index...].firstIndex(of: "\n") ?? text.endIndex
+            if text[index..<end].allSatisfy({ $0 == " " || $0 == "\t" }) { return index }
+            guard end < text.endIndex else { return text.endIndex }
+            index = text.index(after: end)
+        }
+        return text.endIndex
+    }
+
     /// The end of the backtick run that closes a span opened by a run of
-    /// `length` backticks, or nil when the line has no such run.
+    /// `length` backticks, or nil when no such run occurs before `limit`.
     private static func closingBacktickRun(
         in text: Substring,
         from start: String.Index,
@@ -5849,6 +5934,13 @@ struct MarkdownCodeMask {
     }
 
     /// Puts the code regions back, in the order their placeholders appear.
+    ///
+    /// The substitution is positional: the nth placeholder takes the nth
+    /// region. That holds only because every pass either leaves a placeholder
+    /// in a capture group or does not touch it — a pass that dropped or
+    /// duplicated one would shift the rest, and the leftover placeholders
+    /// would surface as literal U+E000. A pass added to the normalizer has to
+    /// preserve placeholders one-for-one.
     func restoring(_ text: String) -> String {
         guard !regions.isEmpty else { return text }
         var result = ""
@@ -5889,14 +5981,17 @@ func normalizeMarkdownText(_ raw: String, repairs: Bool, triggerGuards: Bool) ->
     var text = raw
     text = text.replacingOccurrences(of: "\r\n", with: "\n")
     text = text.replacingOccurrences(of: "\r", with: "\n")
-    text = text.replacingOccurrences(of: "\\n", with: "\n")
-
     // Code is not markdown. Mask fenced blocks and inline spans before any
     // pass runs and restore them at the end, so a `#` inside a code span is
     // never read as a heading and `||` inside code is never collapsed as a
     // doubled table pipe.
+    //
+    // The mask goes on before the literal `\n` unescape below: a code span
+    // that quotes an escape sequence (`` `**bold**\n\n6. **...**` ``) must
+    // keep the two characters, not gain a line break that splits the span.
     let codeMask = MarkdownCodeMask.masking(text)
     text = codeMask.masked
+    text = text.replacingOccurrences(of: "\\n", with: "\n")
 
     // Every repair below is a whole-text regex pass, and a streaming turn
     // re-normalizes the growing answer on every UI update, so a long answer
@@ -6262,6 +6357,10 @@ public func parseMarkdownBlocks(_ raw: String, repairs: Bool = true) -> [Markdow
     var inCodeBlock = false
     var codeLang = ""
     var codeLines: [String] = []
+    // The backtick run length that opened the current fence. A closer is a
+    // run of at least this many backticks, so a three-backtick line inside a
+    // four-backtick fence is content, not the end of the block.
+    var codeFenceLength = 0
 
     var paragraphLines: [String] = []
 
@@ -6281,16 +6380,18 @@ public func parseMarkdownBlocks(_ raw: String, repairs: Bool = true) -> [Markdow
         let trimmed = line.trimmingCharacters(in: .whitespaces)
 
         // 1. Code Block Fence
-        if trimmed.hasPrefix("```") {
+        if let fence = MarkdownCodeMask.fenceRun(trimmed[...], closing: inCodeBlock, minimum: codeFenceLength) {
             if inCodeBlock {
                 blocks.append(.codeBlock(language: codeLang, code: codeLines.joined(separator: "\n")))
                 inCodeBlock = false
                 codeLang = ""
                 codeLines.removeAll()
+                codeFenceLength = 0
             } else {
                 flushParagraph()
                 inCodeBlock = true
-                codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                codeFenceLength = fence
+                codeLang = String(trimmed.dropFirst(fence)).trimmingCharacters(in: .whitespacesAndNewlines)
                 codeLines.removeAll()
             }
             i += 1
