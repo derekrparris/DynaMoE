@@ -2534,10 +2534,11 @@ struct ContentView: View {
     /// the run's record underneath a run that is still executing.
     private var chatRetentionProtectedIds: Set<UUID> {
         var ids: Set<UUID> = []
-        if let selected = selectedSessionId {
-            ids.insert(selected)
-        } else if let first = sessions.first?.id {
-            ids.insert(first)
+        // The resolver the composer uses too: a stale `selectedSessionId`
+        // would protect a conversation that no longer exists while leaving the
+        // actually visible one unprotected.
+        if let visible = visibleSessionId {
+            ids.insert(visible)
         }
         // Every conversation with a live turn, not just one: the store is the
         // authority on what is running, so a turn cannot be evicted out from

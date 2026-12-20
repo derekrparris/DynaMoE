@@ -69,6 +69,21 @@ final class ComposerHandoffLogicTests: XCTestCase {
         XCTAssertEqual(actions?.assignText, true)
     }
 
+    /// Discarding a composition can change the text view's string even when it
+    /// happened to equal the incoming draft, so matching text must still be
+    /// reassigned after the discard.
+    func testAMarkedCompositionWithMatchingTextStillAssigns() {
+        let actions = ComposerHandoffPolicy.actions(
+            previousOwner: UUID(),
+            newOwner: UUID(),
+            currentText: "same",
+            newText: "same",
+            hasMarkedText: true
+        )
+        XCTAssertEqual(actions?.discardMarkedText, true)
+        XCTAssertEqual(actions?.assignText, true)
+    }
+
     func testTheFirstOwnerIsAHandoffFromNothing() {
         // Uniform rule: the editor is created with its owner already recorded,
         // so this transition does not occur in practice, but the policy should

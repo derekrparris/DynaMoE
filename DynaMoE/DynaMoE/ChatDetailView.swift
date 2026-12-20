@@ -3284,7 +3284,7 @@ nonisolated enum ComposerHandoffPolicy {
         guard previousOwner != newOwner else { return nil }
         return Actions(
             discardMarkedText: hasMarkedText,
-            assignText: currentText != newText,
+            assignText: hasMarkedText || currentText != newText,
             clearUndo: true,
             moveCaretToEnd: true,
             remeasure: true
