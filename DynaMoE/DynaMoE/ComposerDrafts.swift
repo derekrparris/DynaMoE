@@ -35,10 +35,27 @@ nonisolated struct ComposerDraft: Equatable {
     /// A notice that could not be shown when it happened because the draft was
     /// hidden. The composer shows it once when the conversation is next
     /// selected, then clears it.
-    var pendingNotice: String? = nil
+    var pendingNotice: PendingNotice? = nil
 
     var isEmpty: Bool { text.isEmpty && images.isEmpty }
+    /// True when the entry is indistinguishable from no entry: no text, no
+    /// images, and nothing still waiting to be reported. `ComposerDrafts` never
+    /// keeps an entry in this state -- an image-only draft the budget emptied
+    /// is still worth an entry while its `imagesReleased` flag or a queued
+    /// notice has something to say, and is vacant the moment both are gone.
+    var isVacant: Bool { isEmpty && !imagesReleased && pendingNotice == nil }
     var imageBytes: Int { images.reduce(0) { $0 + $1.byteCount } }
+}
+
+/// A notice raised for a draft that was not on screen at the time.
+///
+/// The KIND travels with the text: the replay on the next switch has to raise
+/// the severity the caller asked for, not a hardcoded one. Every caller today
+/// raises a warning, which is exactly the trap this avoids -- the next caller
+/// with an `.info` or a `.success` would have had it silently rewritten.
+nonisolated struct PendingNotice: Equatable {
+    var text: String
+    var kind: StatusNotice.Kind
 }
 
 /// The unsent drafts of every conversation in this window.
@@ -50,8 +67,9 @@ nonisolated struct ComposerDraft: Equatable {
 /// this store exists to prevent.
 @MainActor
 final class ComposerDrafts: ObservableObject {
-    /// Six 4 MB images are the most one draft can stage, so this holds a few
-    /// fully staged drafts while keeping text for every conversation.
+    /// Six 4 MB images are the most one draft can stage (24 MB), so this holds
+    /// a couple of fully staged drafts while keeping text for every
+    /// conversation.
     nonisolated static let defaultImageBudgetBytes = 64 * 1024 * 1024
 
     @Published private(set) var bySession: [UUID: ComposerDraft] = [:]
@@ -101,15 +119,38 @@ final class ComposerDrafts: ObservableObject {
         draft.revision = nextRevision
 
         var updated = bySession
-        if draft.isEmpty {
+        commit(draft, for: sessionId, into: &updated)
+        if !draft.isEmpty { touchRecency(sessionId) }
+        evictImages(from: &updated)
+        bySession = updated
+    }
+
+    /// The one place a draft is written back, so the rule "an empty draft
+    /// leaves no entry" has a single owner.
+    ///
+    /// `mutate` is not the only writer that can empty a draft: an image-only
+    /// draft whose attachments the budget released is empty the moment its
+    /// `imagesReleased` flag is acknowledged, or its queued notice taken, and a
+    /// bookkeeping write that skipped this rule left an orphan entry behind.
+    /// That is not cosmetic. `ContentView` pins drafts against chat retention,
+    /// and a pinned conversation is never in `plan.removed`, so nothing ever
+    /// discards the orphan either -- it pins itself for the life of the process.
+    ///
+    /// It also keeps `recency` in step with `bySession` (same keys, order owned
+    /// by `touchRecency`), which is what lets `retentionProtectedSessionIds`
+    /// read the newest drafts off the end of the list.
+    private func commit(
+        _ draft: ComposerDraft,
+        for sessionId: UUID,
+        into updated: inout [UUID: ComposerDraft]
+    ) {
+        if draft.isVacant {
             updated.removeValue(forKey: sessionId)
             recency.removeAll { $0 == sessionId }
         } else {
             updated[sessionId] = draft
-            touchRecency(sessionId)
+            if !recency.contains(sessionId) { recency.append(sessionId) }
         }
-        evictImages(from: &updated)
-        bySession = updated
     }
 
     func clear(_ sessionId: UUID?) {
@@ -154,10 +195,14 @@ final class ComposerDrafts: ObservableObject {
         touchRecency(sessionId)
     }
 
+    /// Clears the "attachments were released" flag. Bookkeeping, not an edit:
+    /// the revision an in-flight send holds must not move. An image-only draft
+    /// is vacant once the flag is gone, so the entry goes with it.
     func acknowledgeReleasedImages(_ sessionId: UUID?) {
-        guard let sessionId, bySession[sessionId]?.imagesReleased == true else { return }
+        guard let sessionId, var draft = bySession[sessionId], draft.imagesReleased else { return }
+        draft.imagesReleased = false
         var updated = bySession
-        updated[sessionId]?.imagesReleased = false
+        commit(draft, for: sessionId, into: &updated)
         bySession = updated
     }
 
@@ -165,22 +210,49 @@ final class ComposerDrafts: ObservableObject {
     /// `mutate`: it is not an edit, and must not advance the revision an
     /// in-flight send holds (see `ComposerDraft.revision`). A draft with no
     /// entry has nothing to come back to, so the message is dropped there.
-    func setPendingNotice(_ notice: String, for sessionId: UUID?) {
+    func setPendingNotice(_ notice: PendingNotice, for sessionId: UUID?) {
         guard let sessionId, var draft = bySession[sessionId] else { return }
         guard draft.pendingNotice != notice else { return }
         draft.pendingNotice = notice
         var updated = bySession
-        updated[sessionId] = draft
+        commit(draft, for: sessionId, into: &updated)
         bySession = updated
     }
 
     /// Removes and returns the queued notice, if any, so it is shown once.
-    func takePendingNotice(_ sessionId: UUID?) -> String? {
-        guard let sessionId, let notice = bySession[sessionId]?.pendingNotice else { return nil }
+    func takePendingNotice(_ sessionId: UUID?) -> PendingNotice? {
+        guard let sessionId, var draft = bySession[sessionId], let notice = draft.pendingNotice else { return nil }
+        draft.pendingNotice = nil
         var updated = bySession
-        updated[sessionId]?.pendingNotice = nil
+        commit(draft, for: sessionId, into: &updated)
         bySession = updated
         return notice
+    }
+
+    /// The conversations whose unsent input retention must not delete, most
+    /// recently used first and capped at `limit`.
+    ///
+    /// A draft is work the user has not sent, so pruning its conversation would
+    /// throw that work away silently -- but the protection has to be BOUNDED.
+    /// `bySession` grows with every conversation the user has ever typed in,
+    /// and protecting all of it turns chat auto-delete off for the life of the
+    /// process: with a retention limit of 10 and drafts in 30 chats, nothing is
+    /// ever deleted. Capping at the retention window keeps the drafts the user
+    /// is plausibly still working on and lets retention do its job on the rest.
+    ///
+    /// Only drafts with CONTENT count. An entry that is empty -- an image-only
+    /// draft whose attachments the budget released, waiting for its flag to be
+    /// acknowledged -- has nothing left to lose, and pinning it would keep a
+    /// conversation alive for a notice that may never be shown.
+    func retentionProtectedSessionIds(limit: Int) -> Set<UUID> {
+        guard limit > 0 else { return [] }
+        // `commit` keeps `recency` holding exactly the entries in `bySession`,
+        // least recently used first, so the newest drafts are at the end.
+        let withContent = recency.filter { sessionId in
+            guard let draft = bySession[sessionId] else { return false }
+            return !draft.isEmpty
+        }
+        return Set(withContent.suffix(limit))
     }
 
     // MARK: - Image budget
@@ -201,6 +273,9 @@ final class ComposerDrafts: ObservableObject {
                   !draft.images.isEmpty else { continue }
             total -= draft.imageBytes
             draft.images.removeAll()
+            // The flag is what keeps an image-only draft's entry alive after
+            // this: it is the one thing left to tell the reader, so the draft
+            // is not vacant and `commit` would keep it.
             draft.imagesReleased = true
             updated[sessionId] = draft
         }

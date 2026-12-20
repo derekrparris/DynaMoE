@@ -295,9 +295,13 @@ struct ChatDetailView: View {
             return dismissedPlanMessageId == message.id ? nil : message
         }
     }
-    var onSendMessage: (String, [PreparedImage]) -> Bool
+    /// Send and queue both carry the conversation the composer is showing, for
+    /// the same reason `onSendImmediate` does: the composer keys its draft by
+    /// `ownerId`, and a send that resolved `selectedSessionId` on its own could
+    /// name a different conversation than the one the draft belongs to.
+    var onSendMessage: (UUID, String, [PreparedImage]) -> Bool
     var onStopGeneration: () -> Void
-    var onQueuePrompt: ((String, [PreparedImage]) -> Bool)? = nil
+    var onQueuePrompt: ((UUID, String, [PreparedImage]) -> Bool)? = nil
     /// Immediate send for ONE conversation: the id travels with the text so a
     /// send that outlives the selection still runs where it was pressed.
     var onSendImmediate: ((UUID, String, [PreparedImage]) async -> Bool)? = nil
@@ -1662,7 +1666,6 @@ struct ChatDetailView: View {
                         maxHeight: composerMaxHeight,
                         onContentHeightChange: { composerEditorHeight = $0 },
                         onCommit: {
-                            let owner = ownerId
                             let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !trimmed.isEmpty || !pendingImages.isEmpty else {
                                 // Return in an empty composer brings a dismissed
@@ -1670,11 +1673,13 @@ struct ChatDetailView: View {
                                 dismissedPlanMessageId = nil
                                 return
                             }
+                            guard let owner = ownerId else { return }
                             let accepted: Bool
                             if isGenerating {
-                                accepted = onQueuePrompt?(trimmed, pendingImages) ?? onSendMessage(trimmed, pendingImages)
+                                accepted = onQueuePrompt?(owner, trimmed, pendingImages)
+                                    ?? onSendMessage(owner, trimmed, pendingImages)
                             } else {
-                                accepted = onSendMessage(trimmed, pendingImages)
+                                accepted = onSendMessage(owner, trimmed, pendingImages)
                             }
                             if accepted {
                                 drafts.clear(owner)
@@ -2205,14 +2210,14 @@ struct ChatDetailView: View {
                                     if isGenerating,
                                        !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty {
                                         Button(action: {
-                                            let owner = ownerId
+                                            guard let owner = ownerId else { return }
                                             let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
                                             guard !trimmed.isEmpty || !pendingImages.isEmpty else { return }
                                             let accepted: Bool
                                             if let queueAction = onQueuePrompt {
-                                                accepted = queueAction(trimmed, pendingImages)
+                                                accepted = queueAction(owner, trimmed, pendingImages)
                                             } else {
-                                                accepted = onSendMessage(trimmed, pendingImages)
+                                                accepted = onSendMessage(owner, trimmed, pendingImages)
                                             }
                                             if accepted {
                                                 drafts.clear(owner)
@@ -2256,10 +2261,10 @@ struct ChatDetailView: View {
                                 // loaded instead of dying silently like a chat send.
                                 let draftIsCommand = ChatCommand.parse(promptText) != nil
                                 Button(action: {
-                                    let owner = ownerId
+                                    guard let owner = ownerId else { return }
                                     let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
                                     if (!trimmed.isEmpty || !pendingImages.isEmpty) && (isModelLoaded || ChatCommand.parse(trimmed) != nil) {
-                                        if onSendMessage(trimmed, pendingImages) {
+                                        if onSendMessage(owner, trimmed, pendingImages) {
                                             drafts.clear(owner)
                                             clearNotice()
                                         }
@@ -2341,7 +2346,7 @@ struct ChatDetailView: View {
             } else if let queued = drafts.takePendingNotice(newId) {
                 // One notice slot: a queued notice is left for the next switch
                 // rather than dropped when the release warning takes this one.
-                showNotice(queued, kind: .warning)
+                showNotice(queued.text, kind: queued.kind)
             }
         }
         .onChange(of: promptText) { newText in
@@ -2387,7 +2392,7 @@ struct ChatDetailView: View {
         guard (!trimmed.isEmpty || !draft.images.isEmpty), pendingImmediateSends[owner] == nil else { return }
         let imagesToSend = draft.images
         guard let immediate = onSendImmediate else {
-            if onSendMessage(trimmed, imagesToSend) {
+            if onSendMessage(owner, trimmed, imagesToSend) {
                 drafts.clear(owner)
                 if owner == ownerId { clearNotice() }
             }
@@ -2849,11 +2854,11 @@ struct ChatDetailView: View {
     /// View-local notices belong to the conversation on screen; work that
     /// finishes for another draft must not paint over it. The message is kept
     /// with its draft instead of dropped, so the reader is told when they come
-    /// back to it (every caller today raises a warning, which is the kind the
-    /// queue replays).
+    /// back to it -- and the KIND is kept with it, so the replay raises the
+    /// severity the caller asked for rather than a hardcoded one.
     private func showNoticeIfVisible(_ text: String, kind: StatusNotice.Kind, owner: UUID?) {
         guard owner == ownerId else {
-            drafts.setPendingNotice(text, for: owner)
+            drafts.setPendingNotice(PendingNotice(text: text, kind: kind), for: owner)
             return
         }
         showNotice(text, kind: kind)
@@ -2985,11 +2990,15 @@ struct ChatDetailView: View {
                 sendingQueuedIds.remove(item.id)
             }
         } else {
+            // The fallback names the same conversation the immediate path does:
+            // resolving the selection again after the image decode would send
+            // into whichever chat is selected THEN, which is the class of bug
+            // this whole change exists to kill.
             Task {
                 let queuedImages = await Task.detached(priority: .userInitiated) {
                     ImageAttachmentStore.shared.preparedImages(for: queuedRefs)
                 }.value
-                if onSendMessage(item.text, queuedImages) {
+                if onSendMessage(owner, item.text, queuedImages) {
                     onRemoveQueuedPrompt?(item.id)
                 }
                 sendingQueuedIds.remove(item.id)
@@ -3627,6 +3636,17 @@ struct MacTextEditor: NSViewRepresentable {
             text: String,
             actions: ComposerHandoffPolicy.Actions
         ) {
+            handOff(to: textView, text: text, actions: actions, duringHandOff: nil)
+        }
+
+        /// `duringHandOff` runs while the delegate is muted, so a test can
+        /// deliver a change at the one moment the mute exists for.
+        func handOff(
+            to textView: ComposerTextView,
+            text: String,
+            actions: ComposerHandoffPolicy.Actions,
+            duringHandOff: (() -> Void)?
+        ) {
             isHandingOff = true
             defer { isHandingOff = false }
             if actions.discardMarkedText {
@@ -3645,6 +3665,7 @@ struct MacTextEditor: NSViewRepresentable {
                 publishedHeight = nil
                 lastMeasurement = nil
             }
+            duringHandOff?()
         }
 
         /// The height the text needs at the editor's current width, clamped to
@@ -3718,7 +3739,16 @@ struct MacTextEditor: NSViewRepresentable {
         }
 
         func textDidChange(_ notification: Notification) {
-            guard !isHandingOff, let textView = notification.object as? NSTextView else { return }
+            guard let textView = notification.object as? NSTextView else { return }
+            handleTextDidChange(from: textView)
+        }
+
+        /// The body of `textDidChange`, split out so the mute can be tested
+        /// without an AppKit notification: a change delivered while the editor
+        /// is being handed to another conversation must write nothing, or the
+        /// outgoing chat's contents land in the incoming binding.
+        func handleTextDidChange(from textView: NSTextView) {
+            guard !isHandingOff else { return }
             self.parent.text = textView.string
             parent.onUserEdit?(textView.string)
             if let scrollView = textView.enclosingScrollView {

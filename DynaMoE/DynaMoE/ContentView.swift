@@ -2550,9 +2550,16 @@ struct ContentView: View {
         // A conversation carrying unsent composer input is protected for the
         // same reason a launch placeholder with a draft is kept: retention is
         // disk hygiene, and pruning it would silently throw away text the user
-        // typed but never sent. Drafts live only in memory, so this protection
-        // ends with the process and retention resumes at the next launch.
-        ids.formUnion(composerDrafts.bySession.keys)
+        // typed but never sent. The protection is BOUNDED by the retention
+        // window itself: pinning every key in `bySession` would mean a user who
+        // typed one character in 30 chats never has a conversation auto-deleted
+        // again for the life of the process, which is a bigger change to
+        // retention than keeping a draft is worth. Drafts live only in memory,
+        // so this protection ends with the process and retention resumes at the
+        // next launch.
+        if let limit = chatRetentionLimitOrNil {
+            ids.formUnion(composerDrafts.retentionProtectedSessionIds(limit: limit))
+        }
         return ids
     }
 
@@ -3011,14 +3018,14 @@ struct ContentView: View {
                     isModelLoaded: isModelLoadedForComposer,
                     isAppleFoundationModelActive: isAppleFoundationModelActive,
                     isCloudModelActive: isCloudModelActive,
-                    onSendMessage: { prompt, images in
-                        handleSendMessage(prompt, preparedImages: images)
+                    onSendMessage: { sessionId, prompt, images in
+                        handleSendMessage(prompt, preparedImages: images, sessionId: sessionId)
                     },
                     onStopGeneration: {
                         stopVisibleWork()
                     },
-                    onQueuePrompt: { text, images in
-                        handleQueuePrompt(text, preparedImages: images)
+                    onQueuePrompt: { sessionId, text, images in
+                        handleQueuePrompt(text, preparedImages: images, sessionId: sessionId)
                     },
                     onSendImmediate: { sessionId, text, images in
                         await interruptAndSendMessage(text, preparedImages: images, sessionId: sessionId)
@@ -3435,9 +3442,17 @@ struct ContentView: View {
         }
     }
 
-    private func handleQueuePrompt(_ text: String, preparedImages: [PreparedImage] = []) -> Bool {
+    private func handleQueuePrompt(
+        _ text: String,
+        preparedImages: [PreparedImage] = [],
+        sessionId explicitSessionId: UUID? = nil
+    ) -> Bool {
         guard hasAttemptedInitialLoad else { return false }
-        guard let currentSessionId = selectedSessionId ?? sessions.first?.id else { return false }
+        // The composer names the conversation it is showing; only a caller that
+        // does not know it falls back to the selection. The two used to be
+        // resolved separately, so a stale `selectedSessionId` could make the
+        // composer show chat X, key the draft to X, and queue into nothing.
+        guard let currentSessionId = explicitSessionId ?? selectedSessionId ?? sessions.first?.id else { return false }
         guard let sessionIdx = sessions.firstIndex(where: { $0.id == currentSessionId }) else { return false }
         // Images are persisted with the queue entry so it stays self-contained
         // across a model switch, and are refused when the current model cannot

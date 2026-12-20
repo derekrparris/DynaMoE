@@ -182,7 +182,30 @@ final class ComposerDraftsTests: XCTestCase {
         XCTAssertFalse(drafts.draft(for: a).imagesReleased)
     }
 
-    func testAcknowledgingReleasedImagesClearsTheFlagOnly() {
+    func testAcknowledgingReleasedImagesClearsTheFlagAndKeepsTheText() {
+        let drafts = ComposerDrafts(imageBudgetBytes: 200)
+        let a = UUID()
+        let b = UUID()
+        drafts.mutate(a) {
+            $0.text = "still here"
+            $0.images = [image(bytes: 100)]
+        }
+        drafts.mutate(b) { $0.images = [image(bytes: 200)] }
+        drafts.noteVisible(b)
+
+        XCTAssertTrue(drafts.draft(for: a).imagesReleased)
+        drafts.acknowledgeReleasedImages(a)
+        XCTAssertFalse(drafts.draft(for: a).imagesReleased)
+        XCTAssertEqual(drafts.draft(for: a).text, "still here", "the text is the draft, and it survived")
+        XCTAssertNotNil(drafts.bySession[a], "a draft with text is still a draft")
+    }
+
+    /// The bookkeeping writes must apply the same `isEmpty -> removeValue` rule
+    /// `mutate` does. An image-only draft the budget emptied is empty once its
+    /// flag is acknowledged, and an entry left behind is not cosmetic: drafts
+    /// are pinned against chat retention, and a pinned conversation is never in
+    /// `plan.removed`, so nothing would ever discard the orphan either.
+    func testAcknowledgingAnImageOnlyDraftLeavesNoEntry() {
         let drafts = ComposerDrafts(imageBudgetBytes: 100)
         let a = UUID()
         let b = UUID()
@@ -191,9 +214,32 @@ final class ComposerDraftsTests: XCTestCase {
         drafts.noteVisible(b)
 
         XCTAssertTrue(drafts.draft(for: a).imagesReleased)
+        XCTAssertTrue(drafts.draft(for: a).isEmpty)
+        XCTAssertNotNil(drafts.bySession[a], "the flag is still something to tell the reader")
+
         drafts.acknowledgeReleasedImages(a)
-        XCTAssertFalse(drafts.draft(for: a).imagesReleased)
-        XCTAssertEqual(drafts.draft(for: a).text, "")
+        XCTAssertNil(drafts.bySession[a], "an emptied draft must not leave an entry behind")
+        XCTAssertEqual(drafts.bySession.count, 1)
+    }
+
+    /// The same rule on the other bookkeeping write: taking the last thing an
+    /// emptied draft was holding must leave no entry either.
+    func testTakingTheLastNoticeFromAnEmptiedDraftLeavesNoEntry() {
+        let drafts = ComposerDrafts(imageBudgetBytes: 100)
+        let a = UUID()
+        let b = UUID()
+        drafts.mutate(a) { $0.images = [image(bytes: 100)] }
+        drafts.mutate(b) { $0.images = [image(bytes: 100)] }
+        drafts.noteVisible(b)
+
+        // `a` is image-only and the budget took its attachments. Its release
+        // flag and a queued notice are the only things keeping the entry.
+        drafts.setPendingNotice(PendingNotice(text: "that image could not be attached", kind: .warning), for: a)
+        drafts.acknowledgeReleasedImages(a)
+        XCTAssertNotNil(drafts.bySession[a], "the queued notice still has something to say")
+
+        XCTAssertEqual(drafts.takePendingNotice(a)?.text, "that image could not be attached")
+        XCTAssertNil(drafts.bySession[a], "with nothing left to report, the entry goes")
     }
 
     /// The revision is what a deferred send checks before clearing its draft, so
@@ -223,11 +269,63 @@ final class ComposerDraftsTests: XCTestCase {
         drafts.mutate(b) { $0.text = "other" }
         let revision = drafts.draft(for: a).revision
 
-        drafts.setPendingNotice("that image could not be attached", for: a)
+        drafts.setPendingNotice(PendingNotice(text: "that image could not be attached", kind: .warning), for: a)
 
         XCTAssertEqual(drafts.draft(for: a).revision, revision, "a queued notice is not an edit")
         XCTAssertNil(drafts.takePendingNotice(b), "a notice belongs to the draft that raised it")
-        XCTAssertEqual(drafts.takePendingNotice(a), "that image could not be attached")
+        XCTAssertEqual(
+            drafts.takePendingNotice(a),
+            PendingNotice(text: "that image could not be attached", kind: .warning)
+        )
         XCTAssertNil(drafts.takePendingNotice(a), "shown once, then gone")
+    }
+
+    /// The replay on the next switch has to raise the severity the caller asked
+    /// for. A queue that stored only the text replayed every notice as a
+    /// warning, which is a silent rewrite for the first caller that raises
+    /// something else.
+    func testAQueuedNoticeKeepsItsKind() {
+        let drafts = ComposerDrafts()
+        let a = UUID()
+        drafts.mutate(a) { $0.text = "look" }
+
+        drafts.setPendingNotice(PendingNotice(text: "saved", kind: .success), for: a)
+
+        XCTAssertEqual(drafts.takePendingNotice(a)?.kind, .success)
+    }
+
+    // MARK: - Retention protection
+
+    /// Retention must not delete a conversation whose draft holds unsent work,
+    /// but the protection has to be bounded: `bySession` grows with every chat
+    /// the user has ever typed in, and pinning all of it turns chat auto-delete
+    /// off for the life of the process.
+    func testRetentionProtectionIsBoundedByTheLimit() {
+        let drafts = ComposerDrafts()
+        let ids = (0..<5).map { _ in UUID() }
+        for id in ids {
+            drafts.mutate(id) { $0.text = "draft" }
+        }
+
+        XCTAssertEqual(drafts.retentionProtectedSessionIds(limit: 2), Set(ids.suffix(2)),
+                       "the most recent drafts are the ones worth keeping")
+        XCTAssertEqual(drafts.retentionProtectedSessionIds(limit: 10), Set(ids))
+        XCTAssertTrue(drafts.retentionProtectedSessionIds(limit: 0).isEmpty)
+    }
+
+    /// A draft with nothing left in it has nothing to lose, so it must not pin
+    /// its conversation against retention.
+    func testAnEmptyDraftDoesNotPinItsConversation() {
+        let drafts = ComposerDrafts(imageBudgetBytes: 100)
+        let a = UUID()
+        let b = UUID()
+        drafts.mutate(a) { $0.images = [image(bytes: 100)] }
+        drafts.mutate(b) { $0.images = [image(bytes: 100)] }
+        drafts.noteVisible(b)
+
+        // `a` is image-only and its attachments are gone: the only thing left
+        // is a notice, which is not worth a conversation.
+        XCTAssertTrue(drafts.draft(for: a).isEmpty)
+        XCTAssertEqual(drafts.retentionProtectedSessionIds(limit: 10), [b])
     }
 }

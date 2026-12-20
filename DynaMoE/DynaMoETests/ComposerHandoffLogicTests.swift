@@ -172,6 +172,48 @@ final class ComposerTextViewUndoTests: XCTestCase {
         XCTAssertFalse(textView.undoManager?.canUndo ?? false)
     }
 
+    /// The mute is the one thing the handoff's `isHandingOff` flag exists for:
+    /// a text change delivered while the editor is being handed to another
+    /// conversation must not write the outgoing chat's contents into the
+    /// incoming binding.
+    func testATextChangeDuringAHandoffWritesNothing() {
+        let textView = makeTextView()
+        textView.insertText("typed in the other chat", replacementRange: NSRange(location: 0, length: 0))
+
+        var written: [String] = []
+        var edits: [String] = []
+        let editor = MacTextEditor(
+            text: Binding(get: { "" }, set: { written.append($0) }),
+            placeholder: "",
+            onCommit: {},
+            onUserEdit: { edits.append($0) }
+        )
+        let coordinator = MacTextEditor.Coordinator(editor)
+        let actions = ComposerHandoffPolicy.actions(
+            previousOwner: UUID(),
+            newOwner: UUID(),
+            currentText: textView.string,
+            newText: "the incoming draft",
+            hasMarkedText: false
+        )
+        guard let actions else { return XCTFail("a switch is a handoff") }
+
+        coordinator.handOff(to: textView, text: "the incoming draft", actions: actions) {
+            // A notification arriving mid-handoff: the delegate must ignore it.
+            coordinator.handleTextDidChange(from: textView)
+        }
+
+        XCTAssertEqual(textView.string, "the incoming draft")
+        XCTAssertTrue(written.isEmpty, "the outgoing chat's text must not reach the incoming binding")
+        XCTAssertTrue(edits.isEmpty, "and it is not a user edit either")
+
+        // Outside the handoff the same call writes, so the test is not passing
+        // because the path is dead.
+        coordinator.handleTextDidChange(from: textView)
+        XCTAssertEqual(written, ["the incoming draft"])
+        XCTAssertEqual(edits, ["the incoming draft"])
+    }
+
     func testDismantlingTheEditorBreaksTheUndoRetainCycle() {
         let textView = makeTextView()
         textView.insertText("hello", replacementRange: NSRange(location: 0, length: 0))
