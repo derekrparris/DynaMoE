@@ -240,6 +240,13 @@ final class MarkdownNormalizerGuardTests: XCTestCase {
         "Use `a || b\n\nc || d` here",
         "```foo```",
         "| a | b |\n| --- | --- |\n| `x || y` | `z` |",
+        "a<b and `x` > c and `y`",
+        "If a<b, call `foo()` when x>0.",
+        "<span title=\"`x`\">hi</span> and `y`",
+        "text#### Heading",
+        "word### Sub",
+        "C# code",
+        "x# H",
     ]
 
     func testTriggerGuardsDoNotChangeNormalization() {
@@ -469,5 +476,111 @@ final class MarkdownCodeProtectionTests: XCTestCase {
             let mask = MarkdownCodeMask.masking(sample)
             XCTAssertEqual(mask.restoring(mask.masked), sample, "round trip failed for \(sample.debugDescription)")
         }
+    }
+
+    // MARK: - Placeholder survival
+
+    /// Every code region the mask recorded must still appear in the output, in
+    /// order. The round-trip tests above only exercise `restoring` on the mask
+    /// itself; they never run the normalization passes, so they cannot catch a
+    /// pass that swallows a placeholder.
+    private func assertRegionsSurvive(_ raw: String, file: StaticString = #filePath, line: UInt = #line) {
+        let mask = MarkdownCodeMask.masking(raw)
+        let out = normalizeMarkdownText(raw)
+        XCTAssertFalse(out.contains(mask.placeholder), "placeholder leaked for \(raw.debugDescription)", file: file, line: line)
+        var searchFrom = out.startIndex
+        for region in mask.regions {
+            guard let found = out.range(of: region, range: searchFrom..<out.endIndex) else {
+                XCTFail("code region \(region.debugDescription) lost or reordered for \(raw.debugDescription) -> \(out.debugDescription)", file: file, line: line)
+                return
+            }
+            searchFrom = found.upperBound
+        }
+    }
+
+    func testHTMLPassesDoNotSwallowThePlaceholder() {
+        // `[^>]*` in the HTML tag patterns used to match the placeholder, so a
+        // `<` + letter before a code span and any `>` after it read as one tag
+        // and ate the placeholder. `restoring` is positional, so every later
+        // region then took the wrong code.
+        let samples = [
+            "a<b and `x` > c and `y`",
+            "If a<b, call `foo()` when x>0.",
+            "if n<m then `k` > 0",
+            "Use `x` when a<b, and `y` when c>d, then `z`.",
+            "<span title=\"`x`\">hi</span> and `y`",
+            "<a href=\"`url`\">link</a> and `y`",
+            "<b class=\"`c`\">bold</b> and `y`",
+            "Use <T> here\n\n```swift\nlet x = 1\n```\n\nand `bar()`",
+        ]
+        for sample in samples {
+            assertRegionsSurvive(sample)
+        }
+    }
+
+    func testCodeSpanIsNotRewrittenByAStrayAngleBracket() {
+        // The prose around the span is ordinary text; the span itself must
+        // come back byte-identical.
+        XCTAssertEqual(
+            normalizeMarkdownText("a<b and `x` > c and `y`"),
+            "a<b and `x` > c and `y`"
+        )
+        XCTAssertEqual(
+            normalizeMarkdownText("If a<b, call `foo()` when x>0."),
+            "If a<b, call `foo()` when x>0."
+        )
+    }
+
+    func testNoRegionIsLostOrReorderedAcrossAShapeCorpus() {
+        // A small cross-product of the shapes that interact with the mask:
+        // angle brackets, HTML tags, code spans, and bare backtick runs.
+        let pieces = [
+            "a<b", "c>d", "<T>", "<span title=\"`x`\">hi</span>", "`x`", "`y`",
+            "plain", "n<m", "k>0", "<b>bold</b>", "`foo()`", "> 0", "<div>", "`",
+        ]
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    assertRegionsSurvive("\(a) \(b) \(c)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Glued heading repair
+
+    func testGluedHeadingWithoutASpaceIsRepaired() {
+        // The repair's own comment is "embedded in paragraph or missing
+        // space". A run of two or more hashes glued to a word is a heading.
+        XCTAssertEqual(normalizeMarkdownText("text#### Heading"), "text\n\n#### Heading")
+        XCTAssertEqual(normalizeMarkdownText("word### Sub"), "word\n\n### Sub")
+        XCTAssertEqual(normalizeMarkdownText("foo## Bar"), "foo\n\n## Bar")
+        XCTAssertEqual(normalizeMarkdownText("a## H"), "a\n\n## H")
+        XCTAssertEqual(normalizeMarkdownText("text,#### H"), "text,\n\n#### H")
+    }
+
+    func testSingleHashGluedToAWordIsNotAHeading() {
+        // `C#` and `F#` are language names, not headings; a single hash glued
+        // to a word is left alone.
+        XCTAssertEqual(normalizeMarkdownText("C# code"), "C# code")
+        XCTAssertEqual(normalizeMarkdownText("I write C# code daily."), "I write C# code daily.")
+        XCTAssertEqual(normalizeMarkdownText("F# is fun"), "F# is fun")
+        XCTAssertEqual(normalizeMarkdownText("x# H"), "x# H")
+    }
+
+    // MARK: - Mask cost
+
+    func testLongTableOfBacktickRunsRoundTrips() {
+        // A table of backtick runs of every length, each row a new line with
+        // no blank line between them. This is the shape that made the closer
+        // lookup quadratic (a rescan to the end of the text per unclosed run);
+        // the mask now indexes the runs by length. This asserts the round trip
+        // on that shape — the cost itself was measured out of band.
+        var table = "| count | run |\n| --- | --- |\n"
+        for i in 1...200 {
+            table += "| \(i) | \(String(repeating: "`", count: i)) |\n"
+        }
+        let mask = MarkdownCodeMask.masking(table)
+        XCTAssertEqual(mask.restoring(mask.masked), table)
     }
 }

@@ -5683,19 +5683,30 @@ struct AgentWorkingIndicatorView: View {
 // MARK: - Markdown Pre-processing Normalizer (Pre-compiled Regex Cache)
 
 private enum MarkdownRegexCache {
+    // The HTML tag patterns exclude the private-use range `MarkdownCodeMask`
+    // uses for its placeholder. A tag class like `[^>]*` would otherwise match
+    // a placeholder — `a<b and `x` > c` reads as one tag from `<b` to `>`,
+    // swallowing the placeholder and shifting every later region in
+    // `restoring`. The range is written `\x{E000}` because ICU rejects the
+    // Swift-style `\u{E000}` and the pattern would compile to nil.
     static let br = try? NSRegularExpression(pattern: #"<br\s*/?>"# , options: [.caseInsensitive])
-    static let p = try? NSRegularExpression(pattern: #"</?p\b[^>]*>"#, options: [.caseInsensitive])
-    static let div = try? NSRegularExpression(pattern: #"</?div\b[^>]*>"#, options: [.caseInsensitive])
-    static let b = try? NSRegularExpression(pattern: #"<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let i = try? NSRegularExpression(pattern: #"<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let code = try? NSRegularExpression(pattern: #"<code\b[^>]*>(.*?)</code>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let li = try? NSRegularExpression(pattern: #"<li\b[^>]*>(.*?)(?:</li>|$)"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let ul = try? NSRegularExpression(pattern: #"</?(?:ul|ol)\b[^>]*>"#, options: [.caseInsensitive])
-    static let span = try? NSRegularExpression(pattern: #"<span\b[^>]*>(.*?)</span>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let p = try? NSRegularExpression(pattern: #"</?p\b[^>\x{E000}-\x{F8FF}]*>"#, options: [.caseInsensitive])
+    static let div = try? NSRegularExpression(pattern: #"</?div\b[^>\x{E000}-\x{F8FF}]*>"#, options: [.caseInsensitive])
+    static let b = try? NSRegularExpression(pattern: #"<(?:b|strong)\b[^>\x{E000}-\x{F8FF}]*>(.*?)</(?:b|strong)>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let i = try? NSRegularExpression(pattern: #"<(?:i|em)\b[^>\x{E000}-\x{F8FF}]*>(.*?)</(?:i|em)>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let code = try? NSRegularExpression(pattern: #"<code\b[^>\x{E000}-\x{F8FF}]*>(.*?)</code>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let li = try? NSRegularExpression(pattern: #"<li\b[^>\x{E000}-\x{F8FF}]*>(.*?)(?:</li>|$)"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let ul = try? NSRegularExpression(pattern: #"</?(?:ul|ol)\b[^>\x{E000}-\x{F8FF}]*>"#, options: [.caseInsensitive])
+    static let span = try? NSRegularExpression(pattern: #"<span\b[^>\x{E000}-\x{F8FF}]*>(.*?)</span>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
     static let sup = try? NSRegularExpression(pattern: #"<sup>(.*?)</sup>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
     static let sub = try? NSRegularExpression(pattern: #"<sub>(.*?)</sub>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let strayHtml = try? NSRegularExpression(pattern: #"</?[a-zA-Z][^>]*>"#, options: [])
-    static let stuckHeading = try? NSRegularExpression(pattern: #"([^\n#])(?:[ \t]+|(?<=[.!?:;)"']))(#{1,6}[ \t]+)"#, options: [])
+    static let strayHtml = try? NSRegularExpression(pattern: #"</?[a-zA-Z][^>\x{E000}-\x{F8FF}]*>"#, options: [])
+    // A heading glued to prose is repaired when whitespace or closing
+    // punctuation precedes it, or when a run of two or more hashes follows a
+    // non-space character directly (`text#### Heading`). A single hash glued to
+    // a word is left alone: `C# code` and `F# is fun` are not headings, and no
+    // pattern can tell them from `text# H`.
+    static let stuckHeading = try? NSRegularExpression(pattern: #"([^\n#])(?:[ \t]+|(?<=[.!?:;)"'])|(?<![ \t])(?=#{2,6}[ \t]))(#{1,6}[ \t]+)"#, options: [])
     static let headingGlue = try? NSRegularExpression(pattern: #"(#{1,6}[ \t]+[^\n]+?)([a-z])([A-Z]{2,}|\b(?:BF16|FP8|FP16|FP32|INT8|GPU|CPU|NPU|TPU)\b)"#, options: [])
     static let inlineList = try? NSRegularExpression(pattern: #"([^\n])[ \t]*(?:-[ \t]+|•[ \t]+|\*[ \t]+)([A-Z0-9])"#, options: [])
     static let inlineNumList = try? NSRegularExpression(pattern: #"([.:;?!])[ \t]*(\d{1,2}\.[ \t]+[A-Z])"#, options: [])
@@ -5842,11 +5853,37 @@ struct MarkdownCodeMask {
         regions: inout [String],
         placeholder: Character
     ) {
+        guard text.contains("`") else {
+            masked.append(contentsOf: text)
+            return
+        }
+        // Every backtick run in the region, indexed by length, so a closer
+        // lookup is a binary search rather than a rescan. Rescanning the rest
+        // of the region for each unclosed run made a long table of runs
+        // quadratic.
+        var runsByLength: [Int: [String.Index]] = [:]
+        var scan = text.startIndex
+        while scan < text.endIndex {
+            guard text[scan] == "`" else {
+                scan = text.index(after: scan)
+                continue
+            }
+            var end = scan
+            while end < text.endIndex, text[end] == "`" { end = text.index(after: end) }
+            runsByLength[text.distance(from: scan, to: end), default: []].append(scan)
+            scan = end
+        }
+
         var cursor = text.startIndex
         // The end of the line `cursor` sits on, found once and reused until
         // the cursor moves past it: a line with several spans must not rescan
         // to its newline for each one.
         var lineEnd = text.firstIndex(of: "\n") ?? text.endIndex
+        // The end of the region a span opened on the current line may reach:
+        // the start of the first blank line after it. The limit only moves
+        // forward as the cursor advances, so it is reused until the cursor
+        // passes it. `nil` means "not computed yet".
+        var spanLimitCache: String.Index?
         while cursor < text.endIndex {
             while cursor >= lineEnd, lineEnd < text.endIndex {
                 lineEnd = text[lineEnd...].dropFirst().firstIndex(of: "\n") ?? text.endIndex
@@ -5865,14 +5902,24 @@ struct MarkdownCodeMask {
             let runLength = text.distance(from: cursor, to: runEnd)
             // Look for the closer on this line first: a span that closes where
             // it opens is the common case and must not pay for the wider scan.
-            var closeEnd = closingBacktickRun(in: text, from: runEnd, length: runLength, limit: lineEnd)
+            var closeEnd = closingBacktickRun(
+                in: text, from: runEnd, length: runLength, limit: lineEnd, runsByLength: runsByLength
+            )
             if closeEnd == nil, lineEnd < text.endIndex {
                 // The closer may sit on a later line, but not past a blank
-                // line. The scan restarts at `runEnd`, not at the line end: a
+                // line. The lookup starts at `runEnd`, not at the line end: a
                 // multi-line span leaves the cursor past `lineEnd`, and
                 // starting there would find the opening run again.
-                let limit = spanLimit(in: text, from: lineEnd)
-                closeEnd = closingBacktickRun(in: text, from: runEnd, length: runLength, limit: limit)
+                let limit: String.Index
+                if let cached = spanLimitCache, cached > lineEnd {
+                    limit = cached
+                } else {
+                    limit = spanLimit(in: text, from: lineEnd)
+                    spanLimitCache = limit
+                }
+                closeEnd = closingBacktickRun(
+                    in: text, from: runEnd, length: runLength, limit: limit, runsByLength: runsByLength
+                )
             }
             if let closeEnd {
                 regions.append(String(text[cursor..<closeEnd]))
@@ -5900,26 +5947,29 @@ struct MarkdownCodeMask {
 
     /// The end of the backtick run that closes a span opened by a run of
     /// `length` backticks, or nil when no such run occurs before `limit`.
+    ///
+    /// `runsByLength` holds the start of every backtick run in the region,
+    /// keyed by run length and in order, so the lookup is a binary search
+    /// rather than a rescan of the region.
     private static func closingBacktickRun(
         in text: Substring,
         from start: String.Index,
         length: Int,
-        limit: String.Index
+        limit: String.Index,
+        runsByLength: [Int: [String.Index]]
     ) -> String.Index? {
-        var index = start
-        while index < limit {
-            guard text[index] == "`" else {
-                index = text.index(after: index)
-                continue
-            }
-            var runEnd = index
-            while runEnd < limit, text[runEnd] == "`" {
-                runEnd = text.index(after: runEnd)
-            }
-            if text.distance(from: index, to: runEnd) == length { return runEnd }
-            index = runEnd
+        guard let starts = runsByLength[length] else { return nil }
+        // First run of this length that starts at or after `start`.
+        var low = 0
+        var high = starts.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if starts[mid] < start { low = mid + 1 } else { high = mid }
         }
-        return nil
+        guard low < starts.count else { return nil }
+        var runEnd = starts[low]
+        while runEnd < text.endIndex, text[runEnd] == "`" { runEnd = text.index(after: runEnd) }
+        return runEnd <= limit ? runEnd : nil
     }
 
     /// A private-use character the text does not already contain, so a
