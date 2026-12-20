@@ -3034,17 +3034,14 @@ struct ContentView: View {
                         refreshCloudReasoningCache()
                     }
             }
-            // The window title is hidden (the chat header names the session,
-            // not the app), and the toolbar carries two things:
-            //
-            // - `.principal`: the app's identity mark, the logo + "DynaMoE"
-            //   that `2fb23bd` moved here when the sidebar dropped its
-            //   duplicate. It is the only place the main window names the app,
-            //   and the violet→indigo gradient is reserved for identity marks.
-            //   The git chips do NOT go here: `.principal` centers its item.
-            // - `.navigation`: the session's git context — the checked-out
-            //   branch (up to 80 characters, middle-truncated beyond that)
-            //   with the open pull request to its right, left-justified.
+            // The window title is hidden (the chat header names the session)
+            // and the toolbar carries only the session's git context in its
+            // leading `.navigation` slot: the checked-out branch (up to 80
+            // characters, middle-truncated beyond that) with the open pull
+            // request to its right, left-justified. There is deliberately NO
+            // `.principal` item — the centered logo + "DynaMoE" wordmark was
+            // removed on purpose; the top of the window is traffic lights +
+            // sidebar toggle, then the chat header.
             //
             // The pill is drawn inside `WorkspaceGitChips` so its 6 pt inset is
             // ours and equal on every side; hiding the system shared background
@@ -3053,24 +3050,6 @@ struct ContentView: View {
             // repository.
             .toolbar(removing: .title)
             .toolbar {
-                ToolbarItem(placement: .principal) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "circle.hexagongrid.circle.fill")
-                            .font(.system(size: max(11, 15 * zoomManager.zoomScale)))
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [.purple, .indigo, .blue],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                        Text("DynaMoE")
-                            .font(.system(size: max(11, 14 * zoomManager.zoomScale), weight: .bold))
-                    }
-                    .padding(.horizontal, 10)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("DynaMoE")
-                }
                 ToolbarItem(placement: .navigation) {
                     WorkspaceGitToolbarItem(
                         directory: visibleGitDirectory,
