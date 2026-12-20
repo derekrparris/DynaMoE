@@ -18,7 +18,11 @@ import UniformTypeIdentifiers
 struct ChatDetailView: View {
     @ObservedObject private var zoomManager = AppZoomManager.shared
     @Binding var session: ChatSession?
-    @Binding var promptText: String
+    /// Unsent input for every conversation. Reads and writes are always made
+    /// for an EXPLICIT conversation id (see `ownerId`), never for "whatever is
+    /// visible now": a deferred send or an image prepared off the main actor
+    /// can resume after the reader has selected another chat.
+    @ObservedObject var drafts: ComposerDrafts
     @ObservedObject var localModelManager: LocalModelManager = LocalModelManager.shared
     
     var isGenerating: Bool
@@ -291,10 +295,16 @@ struct ChatDetailView: View {
             return dismissedPlanMessageId == message.id ? nil : message
         }
     }
-    var onSendMessage: (String, [PreparedImage]) -> Bool
+    /// Send and queue both carry the conversation the composer is showing, for
+    /// the same reason `onSendImmediate` does: the composer keys its draft by
+    /// `ownerId`, and a send that resolved `selectedSessionId` on its own could
+    /// name a different conversation than the one the draft belongs to.
+    var onSendMessage: (UUID, String, [PreparedImage]) -> Bool
     var onStopGeneration: () -> Void
-    var onQueuePrompt: ((String, [PreparedImage]) -> Bool)? = nil
-    var onSendImmediate: ((String, [PreparedImage]) async -> Bool)? = nil
+    var onQueuePrompt: ((UUID, String, [PreparedImage]) -> Bool)? = nil
+    /// Immediate send for ONE conversation: the id travels with the text so a
+    /// send that outlives the selection still runs where it was pressed.
+    var onSendImmediate: ((UUID, String, [PreparedImage]) async -> Bool)? = nil
     var onRemoveQueuedPrompt: ((UUID) -> Void)? = nil
     var onSelectDiscoveredModel: ((DiscoveredModel) -> Void)? = nil
     var onOpenSettings: (() -> Void)? = nil
@@ -329,6 +339,11 @@ struct ChatDetailView: View {
     @FocusState private var isSessionTitleFocused: Bool
     @State private var isRenamingSession = false
     @State private var sessionTitleDraft = ""
+    /// The conversation the rename field was opened on. The field is view
+    /// state shared by every conversation, so without this a rename begun in
+    /// one chat could be applied to whichever chat is selected when Return is
+    /// pressed.
+    @State private var renamingSessionId: UUID? = nil
     @AppStorage("dynamoe_reasoning_expanded_by_default") private var reasoningExpandedByDefault: Bool = false
     @State private var isReasoningExpanded: [UUID: Bool] = [:]
     /// Expansion state of a `/compact` digest card, keyed by message id. The
@@ -376,23 +391,14 @@ struct ChatDetailView: View {
     /// manual scroll realizes its rows again.
     private static let scrollBottomAnchorID = "chat-scroll-bottom-anchor"
 
-    /// The draft currently in flight through the async immediate-send path.
-    /// The send suspends while it waits out a generation teardown, so without
-    /// this a second Cmd-Return/bolt press would submit the same text again.
-    /// `nil` when no immediate send is pending.
-    @State private var pendingImmediateSend: String? = nil
-    /// Bumped on every edit to the draft. The immediate-send completion clears the
-    /// composer only when this still equals the revision it submitted, so a newer
-    /// draft is never clobbered even if the user edited away and back to the same
-    /// text.
-    @State private var draftRevision: UInt64 = 0
+    /// In-flight immediate sends, keyed by the conversation they were
+    /// submitted for. One per conversation: switching chats must neither block
+    /// a send in the newly selected chat nor let the old send clear the new
+    /// draft when it finishes.
+    @State private var pendingImmediateSends: [UUID: String] = [:]
     /// Queued prompts with an in-flight "Send Now", so re-activating the same
     /// row cannot launch two tasks for it.
     @State private var sendingQueuedIds: Set<UUID> = []
-    /// Images staged in the composer, not yet persisted. They become
-    /// `ImageAttachmentRef`s only when a send is accepted, so a draft the user
-    /// abandons leaves nothing on disk.
-    @State private var pendingImages: [PreparedImage] = []
     /// What the composer is momentarily saying — a refused attachment, a decode
     /// in flight. It is drawn above the composer rather than added to its rows,
     /// because the composer's height is what sizes the transcript above it.
@@ -902,15 +908,29 @@ struct ChatDetailView: View {
 
     private func beginSessionRename() {
         sessionTitleDraft = session?.title ?? ""
+        renamingSessionId = session?.id
         isRenamingSession = true
     }
 
+    private func cancelSessionRename() {
+        isRenamingSession = false
+        sessionTitleDraft = ""
+        renamingSessionId = nil
+    }
+
     private func commitSessionRename() {
+        // The field belongs to the conversation it was opened on. The switch
+        // handler already cancels it, and this is the same rule at the write:
+        // a title typed for one chat is never applied to another.
+        guard renamingSessionId == session?.id else {
+            cancelSessionRename()
+            return
+        }
         let trimmed = sessionTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             onRenameSession?(trimmed)
         }
-        isRenamingSession = false
+        cancelSessionRename()
     }
 
     /// One row of the model selector menu. Shared by the system-models and
@@ -1131,6 +1151,35 @@ struct ChatDetailView: View {
         onSetWorkingDirectory?(value, sid)
     }
 
+    // MARK: - Composer Draft Ownership
+
+    /// The conversation the composer belongs to. `session` is resolved through
+    /// `ContentView.activeSessionBinding`, so this is the id the rendered chat
+    /// actually has.
+    private var ownerId: UUID? { session?.id }
+
+    private var promptText: String { drafts.draft(for: ownerId).text }
+
+    private var promptTextBinding: Binding<String> {
+        Binding(
+            get: { drafts.draft(for: ownerId).text },
+            set: { newValue in drafts.mutate(ownerId) { $0.text = newValue } }
+        )
+    }
+
+    private var pendingImages: [PreparedImage] { drafts.draft(for: ownerId).images }
+
+    private var isImmediateSendPending: Bool {
+        guard let ownerId else { return false }
+        return pendingImmediateSends[ownerId] != nil
+    }
+
+    /// Said once when the image budget has reclaimed a hidden draft's staged
+    /// bytes: the text survived, so the draft is not lost, but the attachments
+    /// are.
+    private static let releasedImagesMessage =
+        "Attachments from this draft were released to save memory; its text is unchanged."
+
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
@@ -1144,7 +1193,7 @@ struct ChatDetailView: View {
                             .frame(minWidth: max(120, 180 * zoomManager.zoomScale), maxWidth: max(200, 360 * zoomManager.zoomScale))
                             .focused($isSessionTitleFocused)
                             .onSubmit { commitSessionRename() }
-                            .onExitCommand { isRenamingSession = false }
+                            .onExitCommand { cancelSessionRename() }
                             .onAppear { isSessionTitleFocused = true }
                     } else {
                         Text(session?.displayTitle ?? "App")
@@ -1605,7 +1654,8 @@ struct ChatDetailView: View {
                     }
                     // Multi-line Expanding Input
                     MacTextEditor(
-                        text: $promptText,
+                        text: promptTextBinding,
+                        ownerId: ownerId,
                         placeholder: isGenerating
                             ? "Ask a follow-up to queue (↵) or send now (⌘↵)..."
                             : (isPlanMode
@@ -1623,19 +1673,24 @@ struct ChatDetailView: View {
                                 dismissedPlanMessageId = nil
                                 return
                             }
+                            guard let owner = ownerId else { return }
                             let accepted: Bool
                             if isGenerating {
-                                accepted = onQueuePrompt?(trimmed, pendingImages) ?? onSendMessage(trimmed, pendingImages)
+                                accepted = onQueuePrompt?(owner, trimmed, pendingImages)
+                                    ?? onSendMessage(owner, trimmed, pendingImages)
                             } else {
-                                accepted = onSendMessage(trimmed, pendingImages)
+                                accepted = onSendMessage(owner, trimmed, pendingImages)
                             }
                             if accepted {
-                                promptText = ""
-                                clearAttachments()
+                                drafts.clear(owner)
+                                clearNotice()
                             }
                         },
                         onCommitImmediate: {
                             submitImmediateDraft()
+                        },
+                        onUserEdit: { text in
+                            detectTypedImagePaths(in: text)
                         },
                         onPasteImage: { handlePasteboardImage() }
                     )
@@ -2155,17 +2210,18 @@ struct ChatDetailView: View {
                                     if isGenerating,
                                        !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty {
                                         Button(action: {
+                                            guard let owner = ownerId else { return }
                                             let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
                                             guard !trimmed.isEmpty || !pendingImages.isEmpty else { return }
                                             let accepted: Bool
                                             if let queueAction = onQueuePrompt {
-                                                accepted = queueAction(trimmed, pendingImages)
+                                                accepted = queueAction(owner, trimmed, pendingImages)
                                             } else {
-                                                accepted = onSendMessage(trimmed, pendingImages)
+                                                accepted = onSendMessage(owner, trimmed, pendingImages)
                                             }
                                             if accepted {
-                                                promptText = ""
-                                                clearAttachments()
+                                                drafts.clear(owner)
+                                                clearNotice()
                                             }
                                         }) {
                                             Image(systemName: "tray.and.arrow.down.fill")
@@ -2186,7 +2242,7 @@ struct ChatDetailView: View {
                                                 .foregroundColor(.orange)
                                         }
                                         .buttonStyle(.plain)
-                                        .disabled(pendingImmediateSend != nil)
+                                        .disabled(isImmediateSendPending)
                                         .help("Interrupt and send immediately (⌘↵)")
                                     }
 
@@ -2205,11 +2261,12 @@ struct ChatDetailView: View {
                                 // loaded instead of dying silently like a chat send.
                                 let draftIsCommand = ChatCommand.parse(promptText) != nil
                                 Button(action: {
+                                    guard let owner = ownerId else { return }
                                     let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
                                     if (!trimmed.isEmpty || !pendingImages.isEmpty) && (isModelLoaded || ChatCommand.parse(trimmed) != nil) {
-                                        if onSendMessage(trimmed, pendingImages) {
-                                            promptText = ""
-                                            clearAttachments()
+                                        if onSendMessage(owner, trimmed, pendingImages) {
+                                            drafts.clear(owner)
+                                            clearNotice()
                                         }
                                     }
                                 }) {
@@ -2270,10 +2327,30 @@ struct ChatDetailView: View {
         .onAppear {
             updateTokenCount(for: promptText)
         }
+        // A conversation switch swaps the whole composer's contents. Everything
+        // view-local that described the previous chat is dropped here; the text
+        // and the staged images are not view-local any more (they live in the
+        // draft store, keyed by conversation), and the edit revision is the
+        // draft's own, so a switch is not an edit.
+        .onChange(of: session?.id) { newId in
+            composerNotice = nil
+            noticeDismissTask?.cancel()
+            noticeDismissTask = nil
+            composerEditorHeight = 0
+            isAttachmentDropTargeted = false
+            cancelSessionRename()
+            updateTokenCount(for: drafts.text(for: newId))
+            if drafts.draft(for: newId).imagesReleased {
+                showNotice(Self.releasedImagesMessage, kind: .warning)
+                drafts.acknowledgeReleasedImages(newId)
+            } else if let queued = drafts.takePendingNotice(newId) {
+                // One notice slot: a queued notice is left for the next switch
+                // rather than dropped when the release warning takes this one.
+                showNotice(queued.text, kind: queued.kind)
+            }
+        }
         .onChange(of: promptText) { newText in
-            draftRevision &+= 1
             updateTokenCount(for: newText)
-            detectTypedImagePaths(in: newText)
         }
         .onChange(of: tokenizer != nil) { _ in
             updateTokenCount(for: promptText)
@@ -2303,34 +2380,40 @@ struct ChatDetailView: View {
     }
 
     /// Submits the current draft through the async immediate-send path
-    /// (Cmd-Return / bolt button). Rejects a second submission while one is in
-    /// flight: the send suspends until any generation teardown finishes, so
-    /// without this guard the same draft would be queued twice.
+    /// (Cmd-Return / bolt button). Rejects a second submission for the SAME
+    /// conversation while one is in flight: the send suspends until any
+    /// generation teardown finishes, so without this guard the same draft
+    /// would be queued twice. Another conversation is not blocked, because the
+    /// send belongs to the one it was submitted from.
     private func submitImmediateDraft() {
-        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!trimmed.isEmpty || !pendingImages.isEmpty), pendingImmediateSend == nil else { return }
-        let imagesToSend = pendingImages
+        guard let owner = ownerId else { return }
+        let draft = drafts.draft(for: owner)
+        let trimmed = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (!trimmed.isEmpty || !draft.images.isEmpty), pendingImmediateSends[owner] == nil else { return }
+        let imagesToSend = draft.images
         guard let immediate = onSendImmediate else {
-            if onSendMessage(trimmed, imagesToSend) {
-                promptText = ""
-                clearAttachments()
+            if onSendMessage(owner, trimmed, imagesToSend) {
+                drafts.clear(owner)
+                if owner == ownerId { clearNotice() }
             }
             return
         }
-        // Capture the submitted draft so a newer edit made while the send is in
-        // flight survives. Compare the revision, not just the text: the user could
-        // edit away and back to the same string, and a text match would then clear
-        // a draft they intentionally re-typed.
-        let submitted = promptText
-        let submittedRevision = draftRevision
-        pendingImmediateSend = submitted
+        // Capture the submitted draft so a newer edit made while the send is
+        // in flight survives. Compare the revision, not just the text: the user
+        // could edit away and back to the same string, and a text match would
+        // then clear a draft they intentionally re-typed. The revision belongs
+        // to the conversation, so switching chats cannot move it.
+        let submitted = draft.text
+        let submittedRevision = draft.revision
+        pendingImmediateSends[owner] = submitted
         Task {
-            if await immediate(trimmed, imagesToSend), draftRevision == submittedRevision {
-                promptText = ""
-                clearAttachments()
+            if await immediate(owner, trimmed, imagesToSend),
+               drafts.clear(owner, ifRevisionMatches: submittedRevision),
+               owner == ownerId {
+                clearNotice()
             }
-            if pendingImmediateSend == submitted {
-                pendingImmediateSend = nil
+            if pendingImmediateSends[owner] == submitted {
+                pendingImmediateSends[owner] = nil
             }
         }
     }
@@ -2462,8 +2545,10 @@ struct ChatDetailView: View {
 
                 Button(action: {
                     dismissedPlanMessageId = plan.id
-                    if !promptText.isEmpty { promptText += "\n" }
-                    promptText += "Revise the plan: "
+                    drafts.mutate(ownerId) {
+                        if !$0.text.isEmpty { $0.text += "\n" }
+                        $0.text += "Revise the plan: "
+                    }
                     isInputFocused = true
                 }) {
                     Text("Revise plan")
@@ -2599,39 +2684,7 @@ struct ChatDetailView: View {
 
                             HStack(spacing: 6) {
                                 Button(action: {
-                                    let textToSend = item.text
-                                    // The row stays visible while the send waits
-                                    // out a generation teardown, so a second
-                                    // activation must be ignored until this one
-                                    // finishes or the prompt would be sent twice.
-                                    guard !sendingQueuedIds.contains(item.id) else { return }
-                                    sendingQueuedIds.insert(item.id)
-                                    let queuedRefs = item.attachments ?? []
-                                    if let immediate = onSendImmediate {
-                                        // Only drop the queued prompt once the
-                                        // send actually lands, so a rejected
-                                        // send (no model, still loading) does
-                                        // not lose it.
-                                        Task {
-                                            let queuedImages = await Task.detached(priority: .userInitiated) {
-                                                ImageAttachmentStore.shared.preparedImages(for: queuedRefs)
-                                            }.value
-                                            if await immediate(textToSend, queuedImages) {
-                                                onRemoveQueuedPrompt?(item.id)
-                                            }
-                                            sendingQueuedIds.remove(item.id)
-                                        }
-                                    } else {
-                                        Task {
-                                            let queuedImages = await Task.detached(priority: .userInitiated) {
-                                                ImageAttachmentStore.shared.preparedImages(for: queuedRefs)
-                                            }.value
-                                            if onSendMessage(textToSend, queuedImages) {
-                                                onRemoveQueuedPrompt?(item.id)
-                                            }
-                                            sendingQueuedIds.remove(item.id)
-                                        }
-                                    }
+                                    sendQueuedPromptNow(item)
                                 }) {
                                     HStack(spacing: 3) {
                                         Image(systemName: "bolt.fill")
@@ -2650,7 +2703,8 @@ struct ChatDetailView: View {
                                 .help("Send this message now (interrupts current turn)")
 
                                 Button(action: {
-                                    promptText = item.text
+                                    let owner = ownerId
+                                    drafts.mutate(owner) { $0.text = item.text }
                                     clearNotice()
                                     // Read the bytes before dropping the queue
                                     // entry: removal now deletes the assets, so
@@ -2660,7 +2714,7 @@ struct ChatDetailView: View {
                                         let images = await Task.detached(priority: .userInitiated) {
                                             ImageAttachmentStore.shared.preparedImages(for: queuedRefs)
                                         }.value
-                                        pendingImages = images
+                                        drafts.mutate(owner) { $0.images = images }
                                         onRemoveQueuedPrompt?(item.id)
                                     }
                                 }) {
@@ -2716,83 +2770,127 @@ struct ChatDetailView: View {
 
     // MARK: - Image Attachments
 
-    /// Stages an image in the composer. Only a send persists it, so an abandoned
-    /// draft leaves nothing on disk.
-    private func stageAttachment(_ image: PreparedImage) {
-        guard supportsVision else {
-            showNotice(ImageAttachmentMessages.cannotSeeImagesAttach(modelName: modelName), kind: .warning)
+    /// Stages an image in the draft it was requested for. Only a send persists
+    /// it, so an abandoned draft leaves nothing on disk.
+    ///
+    /// `owner` is captured BEFORE the preparation suspension: an image can
+    /// finish preparing after the reader has selected another conversation, and
+    /// it belongs to the draft it was dropped on, never to the visible one.
+    private func stageAttachment(
+        _ image: PreparedImage,
+        owner: UUID?,
+        canSeeImages: Bool
+    ) {
+        guard let owner else { return }
+        guard canSeeImages else {
+            showNoticeIfVisible(
+                ImageAttachmentMessages.cannotSeeImagesAttach(modelName: modelName),
+                kind: .warning,
+                owner: owner
+            )
             return
         }
-        guard pendingImages.count < ImageAttachmentPreparer.maxImagesPerMessage else {
-            showNotice(
+        let current = drafts.draft(for: owner)
+        guard current.images.count < ImageAttachmentPreparer.maxImagesPerMessage else {
+            showNoticeIfVisible(
                 ImageAttachmentError.tooManyImages(
                     limit: ImageAttachmentPreparer.maxImagesPerMessage
                 ).errorDescription ?? "Too many images.",
-                kind: .warning
+                kind: .warning,
+                owner: owner
             )
             return
         }
         // The same picture dropped twice is one attachment, not two billed ones.
-        guard !pendingImages.contains(where: { $0.sha256 == image.sha256 }) else { return }
-        pendingImages.append(image)
-        clearNotice()
+        guard !current.images.contains(where: { $0.sha256 == image.sha256 }) else { return }
+        drafts.mutate(owner) { $0.images.append(image) }
+        if owner == ownerId { clearNotice() }
     }
 
-    private func attachFile(at url: URL) async {
-        guard supportsVision else {
-            showNotice(ImageAttachmentMessages.cannotSeeImagesAttach(modelName: modelName), kind: .warning)
+    private func attachFile(at url: URL, owner: UUID?, canSeeImages: Bool) async {
+        guard let owner else { return }
+        guard canSeeImages else {
+            showNoticeIfVisible(
+                ImageAttachmentMessages.cannotSeeImagesAttach(modelName: modelName),
+                kind: .warning,
+                owner: owner
+            )
             return
         }
-        showNotice(StatusNoticePolicy.preparingText, kind: .progress)
-        defer { clearProgressNotice() }
+        if owner == ownerId { showNotice(StatusNoticePolicy.preparingText, kind: .progress) }
+        defer { if owner == ownerId { clearProgressNotice() } }
         do {
             let prepared = try await Task.detached(priority: .userInitiated) {
                 try ImageAttachmentPreparer.prepare(fileURL: url)
             }.value
-            stageAttachment(prepared)
+            stageAttachment(prepared, owner: owner, canSeeImages: canSeeImages)
         } catch {
-            showNotice(error.localizedDescription, kind: .warning)
+            showNoticeIfVisible(error.localizedDescription, kind: .warning, owner: owner)
         }
     }
 
-    private func attachImageData(_ data: Data, fileName: String) async {
-        guard supportsVision else {
-            showNotice(ImageAttachmentMessages.cannotSeeImagesAttach(modelName: modelName), kind: .warning)
+    private func attachImageData(_ data: Data, fileName: String, owner: UUID?, canSeeImages: Bool) async {
+        guard let owner else { return }
+        guard canSeeImages else {
+            showNoticeIfVisible(
+                ImageAttachmentMessages.cannotSeeImagesAttach(modelName: modelName),
+                kind: .warning,
+                owner: owner
+            )
             return
         }
-        showNotice(StatusNoticePolicy.preparingText, kind: .progress)
-        defer { clearProgressNotice() }
+        if owner == ownerId { showNotice(StatusNoticePolicy.preparingText, kind: .progress) }
+        defer { if owner == ownerId { clearProgressNotice() } }
         do {
             let prepared = try await Task.detached(priority: .userInitiated) {
                 try ImageAttachmentPreparer.prepare(data: data, fileName: fileName)
             }.value
-            stageAttachment(prepared)
+            stageAttachment(prepared, owner: owner, canSeeImages: canSeeImages)
         } catch {
-            showNotice(error.localizedDescription, kind: .warning)
+            showNoticeIfVisible(error.localizedDescription, kind: .warning, owner: owner)
         }
+    }
+
+    /// View-local notices belong to the conversation on screen; work that
+    /// finishes for another draft must not paint over it. The message is kept
+    /// with its draft instead of dropped, so the reader is told when they come
+    /// back to it -- and the KIND is kept with it, so the replay raises the
+    /// severity the caller asked for rather than a hardcoded one.
+    private func showNoticeIfVisible(_ text: String, kind: StatusNotice.Kind, owner: UUID?) {
+        guard owner == ownerId else {
+            drafts.setPendingNotice(PendingNotice(text: text, kind: kind), for: owner)
+            return
+        }
+        showNotice(text, kind: kind)
     }
 
     /// Intercepts an image paste so raw TIFF/PNG bytes never land in the text
     /// view. Returns true when the pasteboard held an image and was consumed.
     private func handlePasteboardImage() -> Bool {
+        let owner = ownerId
+        let canSeeImages = supportsVision
         let pasteboard = NSPasteboard.general
         if let data = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff) {
-            Task { await attachImageData(data, fileName: "Pasted image") }
+            Task { await attachImageData(data, fileName: "Pasted image", owner: owner, canSeeImages: canSeeImages) }
             return true
         }
         let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] ?? []
         if let url = urls.first(where: { ImageAttachmentPreparer.isAttachableImageFile(atPath: $0.path) }) {
-            Task { await attachFile(at: url) }
+            Task { await attachFile(at: url, owner: owner, canSeeImages: canSeeImages) }
             return true
         }
         return false
     }
 
     private func handleAttachmentDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard supportsVision else {
+        let canSeeImages = supportsVision
+        guard canSeeImages else {
             showNotice(ImageAttachmentMessages.cannotSeeImagesAttach(modelName: modelName), kind: .warning)
             return true
         }
+        // A drop is delivered through provider callbacks that can run after the
+        // reader has moved on; the draft it lands in is the one on screen now.
+        let owner = ownerId
         var claimed = false
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -2806,7 +2904,7 @@ struct ChatDetailView: View {
                     }
                     guard let url else { return }
                     Task { @MainActor in
-                        await attachFile(at: url)
+                        await attachFile(at: url, owner: owner, canSeeImages: canSeeImages)
                     }
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
@@ -2814,7 +2912,7 @@ struct ChatDetailView: View {
                 provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                     guard let data else { return }
                     Task { @MainActor in
-                        await attachImageData(data, fileName: "Dropped image")
+                        await attachImageData(data, fileName: "Dropped image", owner: owner, canSeeImages: canSeeImages)
                     }
                 }
             }
@@ -2829,31 +2927,83 @@ struct ChatDetailView: View {
         panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff, .gif, .webP, .bmp]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
+        let owner = ownerId
+        let canSeeImages = supportsVision
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
-            Task { await attachFile(at: url) }
+            Task { await attachFile(at: url, owner: owner, canSeeImages: canSeeImages) }
         }
     }
 
     /// Converts a typed absolute path into an attachment. Typing the path is the
     /// "provide a filepath" affordance: the app reads the file itself because the
     /// model can never open one (the agent's file tool refuses binary).
+    ///
+    /// Called from the editor's USER-edit callback, never from
+    /// `onChange(of: promptText)`: a conversation switch also changes that value,
+    /// and it is not an edit.
     private func detectTypedImagePaths(in text: String) {
-        guard supportsVision else { return }
+        guard supportsVision, let owner = ownerId else { return }
         let candidates = ImageAttachmentPreparer.imageFilePathCandidates(in: text)
         guard let path = candidates.first(where: { ImageAttachmentPreparer.isAttachableImageFile(atPath: $0) }) else {
             return
         }
         if let range = text.range(of: path) {
-            promptText = text.replacingCharacters(in: range, with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            drafts.mutate(owner) {
+                $0.text = text.replacingCharacters(in: range, with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
-        Task { await attachFile(at: URL(fileURLWithPath: path)) }
+        Task { await attachFile(at: URL(fileURLWithPath: path), owner: owner, canSeeImages: true) }
     }
 
     private func clearAttachments() {
-        pendingImages.removeAll()
+        drafts.mutate(ownerId) { $0.images.removeAll() }
         clearNotice()
+    }
+
+    /// Sends one queued prompt immediately. Extracted from the row's button so
+    /// the view builder stays one short expression: inlined, the surrounding
+    /// `Button` exceeded the compiler's type-check budget.
+    private func sendQueuedPromptNow(_ item: QueuedPrompt) {
+        // The row stays visible while the send waits out a generation teardown,
+        // so a second activation must be ignored until this one finishes or the
+        // prompt would be sent twice.
+        guard !sendingQueuedIds.contains(item.id) else { return }
+        // The row belongs to the conversation on screen when it was pressed; the
+        // send can outlive the selection, so name that conversation now. Resolved
+        // before the in-flight marker is set, so an early return cannot leave the
+        // row disabled for good.
+        guard let owner = ownerId else { return }
+        sendingQueuedIds.insert(item.id)
+        let queuedRefs = item.attachments ?? []
+        if let immediate = onSendImmediate {
+            // Only drop the queued prompt once the send actually lands, so a
+            // rejected send (no model, still loading) does not lose it.
+            Task {
+                let queuedImages = await Task.detached(priority: .userInitiated) {
+                    ImageAttachmentStore.shared.preparedImages(for: queuedRefs)
+                }.value
+                if await immediate(owner, item.text, queuedImages) {
+                    onRemoveQueuedPrompt?(item.id)
+                }
+                sendingQueuedIds.remove(item.id)
+            }
+        } else {
+            // The fallback names the same conversation the immediate path does:
+            // resolving the selection again after the image decode would send
+            // into whichever chat is selected THEN, which is the class of bug
+            // this whole change exists to kill.
+            Task {
+                let queuedImages = await Task.detached(priority: .userInitiated) {
+                    ImageAttachmentStore.shared.preparedImages(for: queuedRefs)
+                }.value
+                if onSendMessage(owner, item.text, queuedImages) {
+                    onRemoveQueuedPrompt?(item.id)
+                }
+                sendingQueuedIds.remove(item.id)
+            }
+        }
     }
 
     // MARK: - Composer Notices
@@ -2966,8 +3116,10 @@ struct ChatDetailView: View {
                                     .lineLimit(1)
                             }
                             Button {
-                                guard pendingImages.indices.contains(index) else { return }
-                                pendingImages.remove(at: index)
+                                drafts.mutate(ownerId) {
+                                    guard $0.images.indices.contains(index) else { return }
+                                    $0.images.remove(at: index)
+                                }
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: max(9, 11 * zoomManager.zoomScale)))
@@ -3095,6 +3247,51 @@ nonisolated enum ComposerLayoutPolicy {
     }
 }
 
+/// What the composer editor must do when the draft it shows changes
+/// conversation.
+///
+/// A switch is not an ordinary text update: what is on screen no longer belongs
+/// to the conversation being typed into, so the editor has to forget what it
+/// was carrying. The undo stack matters most -- Cmd-Z would otherwise restore
+/// text that was typed in another chat -- and an in-progress IME composition
+/// must be discarded rather than committed into the incoming draft. Kept as a
+/// pure decision so the rules are testable without AppKit.
+nonisolated enum ComposerHandoffPolicy {
+    struct Actions: Equatable {
+        /// Discard an in-progress IME composition instead of committing it.
+        var discardMarkedText: Bool
+        /// Replace the text view's contents with the incoming draft's.
+        var assignText: Bool
+        /// Forget the previous conversation's undoable edits.
+        var clearUndo: Bool
+        /// Put the insertion point at the end of the incoming draft.
+        var moveCaretToEnd: Bool
+        /// Force one measurement: the contents, the undo stack and the
+        /// measurement memo all reset, even when the two drafts hold the same
+        /// string.
+        var remeasure: Bool
+    }
+
+    /// nil when the owner did not change: an ordinary text update is handled by
+    /// the editor's normal assignment path.
+    static func actions(
+        previousOwner: UUID?,
+        newOwner: UUID?,
+        currentText: String,
+        newText: String,
+        hasMarkedText: Bool
+    ) -> Actions? {
+        guard previousOwner != newOwner else { return nil }
+        return Actions(
+            discardMarkedText: hasMarkedText,
+            assignText: hasMarkedText || currentText != newText,
+            clearUndo: true,
+            moveCaretToEnd: true,
+            remeasure: true
+        )
+    }
+}
+
 // MARK: - Custom Mac NSTextView Subclass
 final class ComposerTextView: NSTextView {
     var onCommit: (() -> Void)?
@@ -3107,6 +3304,17 @@ final class ComposerTextView: NSTextView {
     /// text system's own growth and are deliberately not reported: publishing a
     /// height because the height changed is a feedback loop.
     var onLayoutWidthChange: ((CGFloat) -> Void)?
+
+    /// The composer's own undo stack.
+    ///
+    /// NSTextView registers its edits on the window's undo manager by default,
+    /// and a conversation switch must forget the edits of the chat that was
+    /// left. Clearing the window's manager would also throw away unrelated
+    /// actions (say, a session rename being edited beside it), so the composer
+    /// keeps its own and clears only that.
+    private let composerUndoManager = UndoManager()
+
+    override var undoManager: UndoManager? { composerUndoManager }
 
     override func paste(_ sender: Any?) {
         if let onPasteImage, onPasteImage() { return }
@@ -3170,6 +3378,11 @@ struct MacTextEditor: NSViewRepresentable {
     static let scrollerGutter: CGFloat = 12
 
     @Binding var text: String
+    /// The draft this editor is showing. When it changes, the text view is
+    /// handed over to the new conversation: marked text is discarded (never
+    /// committed into the new draft), the undo stack is cleared and the height
+    /// is remeasured.
+    var ownerId: UUID? = nil
     var placeholder: String
     var zoomScale: CGFloat = 1.0
     /// One-line floor and growth cap for the editor's height. Past the cap the
@@ -3182,6 +3395,10 @@ struct MacTextEditor: NSViewRepresentable {
     var onContentHeightChange: (CGFloat) -> Void = { _ in }
     var onCommit: () -> Void
     var onCommitImmediate: (() -> Void)? = nil
+    /// Fires only for a USER edit (the text view's delegate), never for a
+    /// programmatic assignment: a conversation switch also changes the text, and
+    /// it is not an edit.
+    var onUserEdit: ((String) -> Void)? = nil
     var onPasteImage: (() -> Bool)? = nil
 
     func makeCoordinator() -> Coordinator {
@@ -3227,6 +3444,7 @@ struct MacTextEditor: NSViewRepresentable {
             height: CGFloat.greatestFiniteMagnitude
         )
         textView.delegate = context.coordinator
+        context.coordinator.lastOwnerId = ownerId
         textView.onCommit = onCommit
         textView.onCommitImmediate = onCommitImmediate
         textView.onPasteImage = onPasteImage
@@ -3273,7 +3491,9 @@ struct MacTextEditor: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         guard let textView = nsView.documentView as? ComposerTextView else { return }
+        let previousOwnerId = context.coordinator.lastOwnerId
         context.coordinator.parent = self
+        context.coordinator.lastOwnerId = ownerId
         textView.onCommit = onCommit
         textView.onCommitImmediate = onCommitImmediate
         textView.onPasteImage = onPasteImage
@@ -3296,7 +3516,19 @@ struct MacTextEditor: NSViewRepresentable {
         context.coordinator.applyGutter(to: textView, in: nsView)
 
         var textWasAssigned = false
-        if textView.string != text {
+        if let actions = ComposerHandoffPolicy.actions(
+            previousOwner: previousOwnerId,
+            newOwner: ownerId,
+            currentText: textView.string,
+            newText: text,
+            hasMarkedText: textView.hasMarkedText()
+        ) {
+            context.coordinator.handOff(to: textView, text: text, actions: actions)
+            // A handoff always remeasures: the contents, the undo stack and the
+            // measurement memo all reset, even when both drafts hold the same
+            // string.
+            textWasAssigned = true
+        } else if textView.string != text {
             // Assigning `.string` does not fire `textDidChange`, and it drops
             // the insertion point. Keep the caret where it was (clamped to the
             // new length) and remeasure once the update pass has finished.
@@ -3323,6 +3555,14 @@ struct MacTextEditor: NSViewRepresentable {
         )
     }
 
+    /// Breaks the retain cycle the composer's own undo stack creates: the
+    /// manager retains the text view through its registered actions, and the
+    /// text view retains the manager. Removing the editor from the hierarchy is
+    /// the last moment both are still reachable to break it.
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        (nsView.documentView as? ComposerTextView)?.undoManager?.removeAllActions()
+    }
+
     /// Measures after the current update pass, because publishing a height is a
     /// SwiftUI state write and must not happen during `updateNSView`.
     private func scheduleRemeasure(
@@ -3343,6 +3583,13 @@ struct MacTextEditor: NSViewRepresentable {
 
     class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MacTextEditor
+        /// The conversation this editor last showed, so a switch is told apart
+        /// from an ordinary text update.
+        var lastOwnerId: UUID?
+        /// True while the editor is being handed to another conversation: the
+        /// text view's callbacks must not write the outgoing chat's contents
+        /// into the incoming binding.
+        private var isHandingOff = false
         /// Last height handed to SwiftUI, so the layout pass cannot publish the
         /// same value twice and bounce the composer's frame.
         private var publishedHeight: CGFloat?
@@ -3376,6 +3623,49 @@ struct MacTextEditor: NSViewRepresentable {
             textView.setFrameSize(
                 NSSize(width: targetWidth, height: max(textView.frame.height, parent.minHeight))
             )
+        }
+
+        /// Moves the text view from one conversation's draft to another's,
+        /// following `ComposerHandoffPolicy`.
+        ///
+        /// The delegate is muted for the duration: discarding marked text can
+        /// notify, and a notification handled now would write the outgoing
+        /// chat's contents into the incoming binding.
+        func handOff(
+            to textView: ComposerTextView,
+            text: String,
+            actions: ComposerHandoffPolicy.Actions
+        ) {
+            handOff(to: textView, text: text, actions: actions, duringHandOff: nil)
+        }
+
+        /// `duringHandOff` runs while the delegate is muted, so a test can
+        /// deliver a change at the one moment the mute exists for.
+        func handOff(
+            to textView: ComposerTextView,
+            text: String,
+            actions: ComposerHandoffPolicy.Actions,
+            duringHandOff: (() -> Void)?
+        ) {
+            isHandingOff = true
+            defer { isHandingOff = false }
+            if actions.discardMarkedText {
+                textView.inputContext?.discardMarkedText()
+            }
+            if actions.assignText {
+                textView.string = text
+            }
+            if actions.clearUndo {
+                textView.undoManager?.removeAllActions()
+            }
+            if actions.moveCaretToEnd {
+                textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            }
+            if actions.remeasure {
+                publishedHeight = nil
+                lastMeasurement = nil
+            }
+            duringHandOff?()
         }
 
         /// The height the text needs at the editor's current width, clamped to
@@ -3450,7 +3740,17 @@ struct MacTextEditor: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
+            handleTextDidChange(from: textView)
+        }
+
+        /// The body of `textDidChange`, split out so the mute can be tested
+        /// without an AppKit notification: a change delivered while the editor
+        /// is being handed to another conversation must write nothing, or the
+        /// outgoing chat's contents land in the incoming binding.
+        func handleTextDidChange(from textView: NSTextView) {
+            guard !isHandingOff else { return }
             self.parent.text = textView.string
+            parent.onUserEdit?(textView.string)
             if let scrollView = textView.enclosingScrollView {
                 // An edit is the one change the measurement inputs can miss (a
                 // replacement of the same length), so it always measures.

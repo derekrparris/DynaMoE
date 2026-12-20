@@ -732,7 +732,10 @@ struct ContentView: View {
     /// empty chat, which may already carry a chosen model or settings.
     @State private var launchPlaceholderId: UUID? = nil
     @State private var isSettingsPresented: Bool = false
-    @State private var chatPromptText: String = ""
+    /// Unsent composer input, one draft per conversation. The composer used to
+    /// share ONE string across every chat, so selecting another conversation
+    /// carried the text (and the staged images) into the newly selected one.
+    @StateObject private var composerDrafts = ComposerDrafts()
     @State private var systemPrompt: String = ModelConfig.getUserDefaultSystemPrompt()
     @AppStorage("dynamoe_thinking_enabled") private var defaultThinkingEnabled: Bool = true
     @AppStorage("dynamoe_thinking_effort") private var defaultThinkingEffort: String = ThinkingEffort.high.rawValue
@@ -1360,6 +1363,15 @@ struct ContentView: View {
                 }
             }
         )
+    }
+
+    /// The conversation the window is actually showing, resolved the same way
+    /// `activeSessionBinding` resolves it: `selectedSessionId` can name a
+    /// conversation that is no longer in `sessions`, and a bare
+    /// `selectedSessionId ?? first` would then disagree with the chat rendered
+    /// beside it. Per-conversation composer state is keyed by THIS id.
+    private var visibleSessionId: UUID? {
+        activeSessionBinding.wrappedValue?.id
     }
 
     private func applyProfile(_ profile: ModelProfileType, for modelIdentifier: String? = nil) {
@@ -2390,11 +2402,18 @@ struct ContentView: View {
         let memoryIds = Set(sessions.map(\.id))
         let diskOnly = loaded.filter { !memoryIds.contains($0.id) }
         let keptFromMemory = sessions.filter { session in
-            if session.id == launchPlaceholderId, session.isUnusedPlaceholder { return false }
+            // An untouched placeholder is dropped in favour of the loaded
+            // history, but one carrying unsent composer input is kept: the
+            // draft belongs to that conversation, and dropping the row would
+            // silently throw the text away.
+            if session.id == launchPlaceholderId,
+               session.isUnusedPlaceholder,
+               composerDrafts.draft(for: session.id).isEmpty { return false }
             return true
         }
 
         sessions = keptFromMemory + diskOnly
+        composerDrafts.reconcile(liveSessionIds: Set(sessions.map(\.id)))
         // Preserve the user's current selection across a retry: they may have
         // used and selected an in-memory chat while the first load failed or was
         // pending, and jumping to `sessions.first` would yank them out of it.
@@ -2434,6 +2453,9 @@ struct ContentView: View {
             }
             ChatSessionStore.shared.delete(sessionIds: removedIds)
             ImageAttachmentStore.shared.delete(sessionIds: removedIds)
+            // The conversation is gone, so its unsent draft goes with it (and
+            // its staged image bytes are freed with it).
+            composerDrafts.discard(removedIds)
             // A deleted conversation's subagent runs are its work; §10 keeps
             // them only as long as the conversation that spawned them exists.
             // They are stopped BEFORE the records go — the protected set
@@ -2469,6 +2491,10 @@ struct ContentView: View {
             liveSessionIds: Set(sessions.map(\.id)),
             liveRelativePaths: Self.attachmentRelativePaths(in: sessions)
         )
+        // The list this sweep just changed is what the composer resolves
+        // through, so the draft store's idea of "visible" is refreshed here
+        // rather than at each caller.
+        composerDrafts.noteVisible(visibleSessionId)
     }
 
     /// Every asset path a live conversation still references, for the attachment
@@ -2508,10 +2534,11 @@ struct ContentView: View {
     /// the run's record underneath a run that is still executing.
     private var chatRetentionProtectedIds: Set<UUID> {
         var ids: Set<UUID> = []
-        if let selected = selectedSessionId {
-            ids.insert(selected)
-        } else if let first = sessions.first?.id {
-            ids.insert(first)
+        // The resolver the composer uses too: a stale `selectedSessionId`
+        // would protect a conversation that no longer exists while leaving the
+        // actually visible one unprotected.
+        if let visible = visibleSessionId {
+            ids.insert(visible)
         }
         // Every conversation with a live turn, not just one: the store is the
         // authority on what is running, so a turn cannot be evicted out from
@@ -2521,6 +2548,19 @@ struct ContentView: View {
         ids.formUnion(turns.liveSessionIds)
         ids.formUnion(retentionProtectionCounts.keys)
         ids.formUnion(SubagentManager.shared.liveRunSessionIds)
+        // A conversation carrying unsent composer input is protected for the
+        // same reason a launch placeholder with a draft is kept: retention is
+        // disk hygiene, and pruning it would silently throw away text the user
+        // typed but never sent. The protection is BOUNDED by the retention
+        // window itself: pinning every key in `bySession` would mean a user who
+        // typed one character in 30 chats never has a conversation auto-deleted
+        // again for the life of the process, which is a bigger change to
+        // retention than keeping a draft is worth. Drafts live only in memory,
+        // so this protection ends with the process and retention resumes at the
+        // next launch.
+        if let limit = chatRetentionLimitOrNil {
+            ids.formUnion(composerDrafts.retentionProtectedSessionIds(limit: limit))
+        }
         return ids
     }
 
@@ -2891,6 +2931,7 @@ struct ContentView: View {
                         )
                         AgentRunStore.shared.deleteSession(id)
                         sessions.removeAll(where: { $0.id == id })
+                        composerDrafts.discard([id])
                         // The conversation JSON is cleaned by the next save pass's
                         // orphan sweep, but its asset directory is a separate tree.
                         // Delete it here so a manual delete removes the image bytes
@@ -2923,10 +2964,10 @@ struct ContentView: View {
             } detail: {
                 // The conversation the composer is showing. Resolved once so
                 // every per-session fact below names the SAME session.
-                let visibleSessionId = selectedSessionId ?? sessions.first?.id
+                let visibleSessionId = self.visibleSessionId
                 let chatDetail: ChatDetailView = ChatDetailView(
                     session: activeSessionBinding,
-                    promptText: $chatPromptText,
+                    drafts: composerDrafts,
                     isGenerating: turns.record(visibleSessionId) != nil,
                     // Per CONVERSATION, like the working directory below: the
                     // mode is the chat's, and only its own live turn locks it.
@@ -2978,17 +3019,17 @@ struct ContentView: View {
                     isModelLoaded: isModelLoadedForComposer,
                     isAppleFoundationModelActive: isAppleFoundationModelActive,
                     isCloudModelActive: isCloudModelActive,
-                    onSendMessage: { prompt, images in
-                        handleSendMessage(prompt, preparedImages: images)
+                    onSendMessage: { sessionId, prompt, images in
+                        handleSendMessage(prompt, preparedImages: images, sessionId: sessionId)
                     },
                     onStopGeneration: {
                         stopVisibleWork()
                     },
-                    onQueuePrompt: { text, images in
-                        handleQueuePrompt(text, preparedImages: images)
+                    onQueuePrompt: { sessionId, text, images in
+                        handleQueuePrompt(text, preparedImages: images, sessionId: sessionId)
                     },
-                    onSendImmediate: { text, images in
-                        await interruptAndSendMessage(text, preparedImages: images)
+                    onSendImmediate: { sessionId, text, images in
+                        await interruptAndSendMessage(text, preparedImages: images, sessionId: sessionId)
                     },
                     onRemoveQueuedPrompt: { id in
                         handleRemoveQueuedPrompt(id: id)
@@ -3115,6 +3156,7 @@ struct ContentView: View {
             syncSettingsWindowIfNeeded()
         }
         .onAppear {
+            composerDrafts.noteVisible(visibleSessionId)
             refreshCloudReasoningCache()
             if launchPlaceholderId == nil, sessions.count == 1, sessions[0].messages.isEmpty {
                 launchPlaceholderId = sessions[0].id
@@ -3144,7 +3186,8 @@ struct ContentView: View {
         }
         .onChange(of: selectedSessionId) { (newId: UUID?) in
             // The session that was protected from pruning may have just changed,
-            // so re-run retention before switching models.
+            // so re-run retention before switching models. It also refreshes the
+            // draft store's idea of which conversation is visible.
             applyChatRetention()
             guard let newId = newId, let session = sessions.first(where: { $0.id == newId }) else { return }
             // Selecting a conversation whose turns go to a provider must not
@@ -3400,9 +3443,17 @@ struct ContentView: View {
         }
     }
 
-    private func handleQueuePrompt(_ text: String, preparedImages: [PreparedImage] = []) -> Bool {
+    private func handleQueuePrompt(
+        _ text: String,
+        preparedImages: [PreparedImage] = [],
+        sessionId explicitSessionId: UUID? = nil
+    ) -> Bool {
         guard hasAttemptedInitialLoad else { return false }
-        guard let currentSessionId = selectedSessionId ?? sessions.first?.id else { return false }
+        // The composer names the conversation it is showing; only a caller that
+        // does not know it falls back to the selection. The two used to be
+        // resolved separately, so a stale `selectedSessionId` could make the
+        // composer show chat X, key the draft to X, and queue into nothing.
+        guard let currentSessionId = explicitSessionId ?? selectedSessionId ?? sessions.first?.id else { return false }
         guard let sessionIdx = sessions.firstIndex(where: { $0.id == currentSessionId }) else { return false }
         // Images are persisted with the queue entry so it stays self-contained
         // across a model switch, and are refused when the current model cannot
@@ -3471,14 +3522,20 @@ struct ContentView: View {
     /// first is still waiting for its cancelled task chains onto the in-flight
     /// operation instead of starting its own replacement, which would reset the
     /// shared KV buffers the cancelled task may still be using.
-    private func interruptAndSendMessage(_ text: String, preparedImages: [PreparedImage] = []) async -> Bool {
+    private func interruptAndSendMessage(
+        _ text: String,
+        preparedImages: [PreparedImage] = [],
+        sessionId: UUID? = nil
+    ) async -> Bool {
         guard hasAttemptedInitialLoad else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !preparedImages.isEmpty else { return false }
-        // Capture the conversation before any suspension, so a send that waits
-        // behind an earlier interrupt still lands in the chat that was active
-        // when the user pressed send, not whatever is selected once it runs.
-        let targetSessionId = selectedSessionId ?? sessions.first?.id
+        // The conversation is named by the caller when it knows it (the
+        // composer captured it before its own await), and resolved before any
+        // suspension otherwise: a send that waits behind an earlier interrupt
+        // still lands in the chat that was active when the user pressed send,
+        // not whatever is selected once it runs.
+        let targetSessionId = sessionId ?? selectedSessionId ?? sessions.first?.id
         // Refuse a command that was staged with images *before* dispatching it:
         // the command action has no message to carry them, so running it first
         // would start the action and then leave the images behind.
