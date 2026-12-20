@@ -5683,30 +5683,342 @@ struct AgentWorkingIndicatorView: View {
 // MARK: - Markdown Pre-processing Normalizer (Pre-compiled Regex Cache)
 
 private enum MarkdownRegexCache {
+    // The HTML tag patterns exclude the private-use range `MarkdownCodeMask`
+    // uses for its placeholder. A tag class like `[^>]*` would otherwise match
+    // a placeholder — `a<b and `x` > c` reads as one tag from `<b` to `>`,
+    // swallowing the placeholder and shifting every later region in
+    // `restoring`. The range is written `\x{E000}` because ICU rejects the
+    // Swift-style `\u{E000}` and the pattern would compile to nil.
     static let br = try? NSRegularExpression(pattern: #"<br\s*/?>"# , options: [.caseInsensitive])
-    static let p = try? NSRegularExpression(pattern: #"</?p\b[^>]*>"#, options: [.caseInsensitive])
-    static let div = try? NSRegularExpression(pattern: #"</?div\b[^>]*>"#, options: [.caseInsensitive])
-    static let b = try? NSRegularExpression(pattern: #"<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let i = try? NSRegularExpression(pattern: #"<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let code = try? NSRegularExpression(pattern: #"<code\b[^>]*>(.*?)</code>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let li = try? NSRegularExpression(pattern: #"<li\b[^>]*>(.*?)(?:</li>|$)"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let ul = try? NSRegularExpression(pattern: #"</?(?:ul|ol)\b[^>]*>"#, options: [.caseInsensitive])
-    static let span = try? NSRegularExpression(pattern: #"<span\b[^>]*>(.*?)</span>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let p = try? NSRegularExpression(pattern: #"</?p\b[^>\x{E000}-\x{F8FF}]*>"#, options: [.caseInsensitive])
+    static let div = try? NSRegularExpression(pattern: #"</?div\b[^>\x{E000}-\x{F8FF}]*>"#, options: [.caseInsensitive])
+    static let b = try? NSRegularExpression(pattern: #"<(?:b|strong)\b[^>\x{E000}-\x{F8FF}]*>(.*?)</(?:b|strong)>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let i = try? NSRegularExpression(pattern: #"<(?:i|em)\b[^>\x{E000}-\x{F8FF}]*>(.*?)</(?:i|em)>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let code = try? NSRegularExpression(pattern: #"<code\b[^>\x{E000}-\x{F8FF}]*>(.*?)</code>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let li = try? NSRegularExpression(pattern: #"<li\b[^>\x{E000}-\x{F8FF}]*>(.*?)(?:</li>|$)"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    static let ul = try? NSRegularExpression(pattern: #"</?(?:ul|ol)\b[^>\x{E000}-\x{F8FF}]*>"#, options: [.caseInsensitive])
+    static let span = try? NSRegularExpression(pattern: #"<span\b[^>\x{E000}-\x{F8FF}]*>(.*?)</span>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
     static let sup = try? NSRegularExpression(pattern: #"<sup>(.*?)</sup>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
     static let sub = try? NSRegularExpression(pattern: #"<sub>(.*?)</sub>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    static let strayHtml = try? NSRegularExpression(pattern: #"</?[a-zA-Z][^>]*>"#, options: [])
-    static let stuckHeading = try? NSRegularExpression(pattern: #"([^\n#])\s*(#{1,6}\s+)"#, options: [])
-    static let headingGlue = try? NSRegularExpression(pattern: #"(#{1,6}\s+[^\n]+?)([a-z])([A-Z]{2,}|\b(?:BF16|FP8|FP16|FP32|INT8|GPU|CPU|NPU|TPU)\b)"#, options: [])
-    static let inlineList = try? NSRegularExpression(pattern: #"([^\n])\s*(?:-\s+|•\s+|\*\s+)([A-Z0-9])"#, options: [])
-    static let inlineNumList = try? NSRegularExpression(pattern: #"([.:;?!])\s*(\d{1,2}\.\s+[A-Z])"#, options: [])
+    static let strayHtml = try? NSRegularExpression(pattern: #"</?[a-zA-Z][^>\x{E000}-\x{F8FF}]*>"#, options: [])
+    // A heading glued to prose is repaired when whitespace or closing
+    // punctuation precedes it, or when a run of two or more hashes follows a
+    // non-space character directly (`text#### Heading`). A single hash glued to
+    // a word is left alone: `C# code` and `F# is fun` are not headings, and no
+    // pattern can tell them from `text# H`.
+    static let stuckHeading = try? NSRegularExpression(pattern: #"([^\n#])(?:[ \t]+|(?<=[.!?:;)"'])|(?<![ \t])(?=#{2,6}[ \t]))(#{1,6}[ \t]+)"#, options: [])
+    static let headingGlue = try? NSRegularExpression(pattern: #"(#{1,6}[ \t]+[^\n]+?)([a-z])([A-Z]{2,}|\b(?:BF16|FP8|FP16|FP32|INT8|GPU|CPU|NPU|TPU)\b)"#, options: [])
+    static let inlineList = try? NSRegularExpression(pattern: #"([^\n])[ \t]*(?:-[ \t]+|•[ \t]+|\*[ \t]+)([A-Z0-9])"#, options: [])
+    static let inlineNumList = try? NSRegularExpression(pattern: #"([.:;?!])[ \t]*(\d{1,2}\.[ \t]+[A-Z])"#, options: [])
     static let sentenceGlue = try? NSRegularExpression(pattern: #"([a-z0-9])\.([A-Z])"#, options: [])
-    static let titleTable = try? NSRegularExpression(pattern: #"(?:^|\n)([^|\n#]+?)\s*\|\s*([A-Za-z0-9].*\|[^\n]*)"#, options: [])
+    static let titleTable = try? NSRegularExpression(pattern: #"(?:^|\n)([^|\n#]+?)[ \t]*\|[ \t]*([A-Za-z0-9][^\n]*\|[^\n]*)"#, options: [])
     static let fixSepPipes = try? NSRegularExpression(pattern: #"(?:^|\n)(\|[|:\- ]+[-:])(?=\n|$)"#, options: [])
     static let multiSep = try? NSRegularExpression(pattern: #"(\|[|:\- ]+\|)\s*\n\s*(\|[|:\- ]+\|)"#, options: [])
     static let sectionHeader = try? NSRegularExpression(pattern: #"(?:^|\n)\s*--\s*([^-\n]+?)\s*--\s*\|?"#, options: [.anchorsMatchLines])
     static let hrHeader = try? NSRegularExpression(pattern: #"---+[\t ]*(#{1,6}\s*)"#, options: [])
-    static let stuckBullet = try? NSRegularExpression(pattern: #"([^\n])(•\s+[A-Za-z0-9])"#, options: [])
+    static let stuckBullet = try? NSRegularExpression(pattern: #"([^\n])(•[ \t]+[A-Za-z0-9])"#, options: [])
     static let multiNl = try? NSRegularExpression(pattern: #"\n{3,}"#, options: [])
+}
+
+/// The code regions of an answer, masked so the normalization passes cannot
+/// rewrite them.
+///
+/// The passes in `normalizeMarkdownText` are regex rewrites of model-emitted
+/// markdown — headings, lists, table pipes, HTML tags — and each matches
+/// characters that are ordinary code syntax. A backticked `` `# Tools` `` is a
+/// heading reference, not a heading; `a || b` in a code span is an operator,
+/// not a doubled table pipe; `Array<String>` is a type, not an HTML tag. The
+/// regions are swapped for a placeholder character before the passes and put
+/// back afterwards, so code reaches the block parser verbatim.
+///
+/// "Verbatim" has one exception: `normalizeMarkdownText` folds `\r\n` and
+/// bare `\r` to `\n` before the mask is taken, so a carriage return inside a
+/// code span or fence is normalized too. That is deliberate — the block
+/// parser splits on `\n` and would otherwise carry a stray `\r` into the
+/// code — but it means the mask preserves the region as it was *after* line
+/// ending normalization, not as it arrived.
+struct MarkdownCodeMask {
+    /// The text with every code region replaced by `placeholder`.
+    let masked: String
+    /// The original code regions, in the order their placeholders appear.
+    let regions: [String]
+    let placeholder: Character
+
+    /// Masks fenced code blocks (a line whose first non-space run is three
+    /// backticks, through its closing fence or the end of the text) and inline
+    /// code spans (a backtick run closed by a run of the same length, on the
+    /// same line or a later one, but never across a blank line).
+    static func masking(_ text: String) -> MarkdownCodeMask {
+        // No backtick means no code region: the common case pays one scan
+        // and no allocation.
+        guard text.contains("`") else {
+            return MarkdownCodeMask(masked: text, regions: [], placeholder: "\u{E000}")
+        }
+        let placeholder = unusedPlaceholder(in: text)
+        var regions: [String] = []
+        var masked = ""
+        masked.reserveCapacity(text.count)
+
+        var index = text.startIndex
+        var fenceStart: String.Index?
+        var fenceLength = 0
+        // Start of the run of non-fence text not yet handed to the inline
+        // scanner. A span may cross a line break, so the scanner runs over a
+        // whole plain region rather than one line at a time.
+        var plainStart = text.startIndex
+
+        while index < text.endIndex {
+            let lineEnd = text[index...].firstIndex(of: "\n") ?? text.endIndex
+            let line = text[index..<lineEnd]
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            let hasNewline = lineEnd < text.endIndex
+            let nextLine = hasNewline ? text.index(after: lineEnd) : lineEnd
+
+            if let start = fenceStart {
+                // A closing fence is a run of at least as many backticks as
+                // opened the block, with nothing but whitespace after it.
+                if let close = closingFenceLength(trimmed), close >= fenceLength {
+                    regions.append(String(text[start..<lineEnd]))
+                    masked.append(placeholder)
+                    fenceStart = nil
+                    fenceLength = 0
+                    if hasNewline { masked.append("\n") }
+                    plainStart = nextLine
+                }
+                // Inside a fence: the line and its newline belong to the region.
+            } else if let open = openingFenceLength(trimmed) {
+                // Opening fence: the region starts here and runs through its
+                // closing fence, or the end of the text.
+                maskInlineSpans(in: text[plainStart..<index], into: &masked, regions: &regions, placeholder: placeholder)
+                fenceStart = index
+                fenceLength = open
+                // The plain run is consumed. Leaving `plainStart` behind made
+                // the unclosed-fence tail below emit everything before the
+                // fence a second time, so a streaming answer that ends inside
+                // a fence duplicated its whole prefix on every UI update.
+                plainStart = index
+            }
+
+            index = nextLine
+        }
+
+        if let start = fenceStart {
+            // An unclosed fence runs to the end of the text. `plainStart` is
+            // already at `start` — the opening fence masked the plain run
+            // before it — so there is no prose left to emit here.
+            regions.append(String(text[start..<text.endIndex]))
+            masked.append(placeholder)
+        } else {
+            maskInlineSpans(in: text[plainStart..<text.endIndex], into: &masked, regions: &regions, placeholder: placeholder)
+        }
+
+        return MarkdownCodeMask(masked: masked, regions: regions, placeholder: placeholder)
+    }
+
+    /// The length of the backtick run that opens a fence on this line, or nil
+    /// when the line is not a fence opener.
+    ///
+    /// An info string may follow the run, but it may not contain a backtick —
+    /// so a line like ```` ```foo``` ```` is a paragraph, not a fence that
+    /// never closes.
+    private static func openingFenceLength(_ trimmed: Substring) -> Int? {
+        fenceRun(trimmed, closing: false, minimum: 0)
+    }
+
+    /// The length of the backtick run that closes a fence on this line, or nil
+    /// when the line is not a fence closer.
+    private static func closingFenceLength(_ trimmed: Substring) -> Int? {
+        fenceRun(trimmed, closing: true, minimum: 3)
+    }
+
+    /// The length of the backtick run on a fence line, or nil when the line is
+    /// not a fence.
+    ///
+    /// A closing fence is a run of at least `minimum` backticks with nothing
+    /// but whitespace after it. An opening fence is a run of at least three
+    /// backticks whose info string contains no backtick. Shared with
+    /// `parseMarkdownBlocks` so the mask and the block parser agree on where a
+    /// fence starts and ends.
+    static func fenceRun(_ trimmed: Substring, closing: Bool, minimum: Int) -> Int? {
+        // The hasPrefix is the common-case test: most lines are not fences,
+        // and it costs three characters rather than a scan of the line.
+        guard trimmed.hasPrefix("```") else { return nil }
+        let run = trimmed.prefix(while: { $0 == "`" })
+        let rest = trimmed.dropFirst(run.count)
+        if closing {
+            guard run.count >= minimum else { return nil }
+            guard rest.allSatisfy({ $0 == " " || $0 == "\t" }) else { return nil }
+        } else {
+            guard !rest.contains("`") else { return nil }
+        }
+        return run.count
+    }
+
+    /// Replaces the inline code spans in a plain (non-fence) region with
+    /// placeholders.
+    ///
+    /// A backtick run is closed by a run of the same length; the closer may
+    /// sit on a later line, but not past a blank line. A run with no such
+    /// closer is literal text, not code.
+    private static func maskInlineSpans(
+        in text: Substring,
+        into masked: inout String,
+        regions: inout [String],
+        placeholder: Character
+    ) {
+        guard text.contains("`") else {
+            masked.append(contentsOf: text)
+            return
+        }
+        // Every backtick run in the region, indexed by length, so a closer
+        // lookup is a binary search rather than a rescan. Rescanning the rest
+        // of the region for each unclosed run made a long table of runs
+        // quadratic.
+        var runsByLength: [Int: [String.Index]] = [:]
+        var scan = text.startIndex
+        while scan < text.endIndex {
+            guard text[scan] == "`" else {
+                scan = text.index(after: scan)
+                continue
+            }
+            var end = scan
+            while end < text.endIndex, text[end] == "`" { end = text.index(after: end) }
+            runsByLength[text.distance(from: scan, to: end), default: []].append(scan)
+            scan = end
+        }
+
+        var cursor = text.startIndex
+        // The end of the line `cursor` sits on, found once and reused until
+        // the cursor moves past it: a line with several spans must not rescan
+        // to its newline for each one.
+        var lineEnd = text.firstIndex(of: "\n") ?? text.endIndex
+        // The end of the region a span opened on the current line may reach:
+        // the start of the first blank line after it. The limit only moves
+        // forward as the cursor advances, so it is reused until the cursor
+        // passes it. `nil` means "not computed yet".
+        var spanLimitCache: String.Index?
+        while cursor < text.endIndex {
+            while cursor >= lineEnd, lineEnd < text.endIndex {
+                lineEnd = text[lineEnd...].dropFirst().firstIndex(of: "\n") ?? text.endIndex
+            }
+            guard text[cursor] == "`" else {
+                // Copy the run of ordinary text in one append.
+                let next = text[cursor...].firstIndex(of: "`") ?? text.endIndex
+                masked.append(contentsOf: text[cursor..<next])
+                cursor = next
+                continue
+            }
+            var runEnd = cursor
+            while runEnd < text.endIndex, text[runEnd] == "`" {
+                runEnd = text.index(after: runEnd)
+            }
+            let runLength = text.distance(from: cursor, to: runEnd)
+            // Look for the closer on this line first: a span that closes where
+            // it opens is the common case and must not pay for the wider scan.
+            var closeEnd = closingBacktickRun(
+                in: text, from: runEnd, length: runLength, limit: lineEnd, runsByLength: runsByLength
+            )
+            if closeEnd == nil, lineEnd < text.endIndex {
+                // The closer may sit on a later line, but not past a blank
+                // line. The lookup starts at `runEnd`, not at the line end: a
+                // multi-line span leaves the cursor past `lineEnd`, and
+                // starting there would find the opening run again.
+                let limit: String.Index
+                if let cached = spanLimitCache, cached > lineEnd {
+                    limit = cached
+                } else {
+                    limit = spanLimit(in: text, from: lineEnd)
+                    spanLimitCache = limit
+                }
+                closeEnd = closingBacktickRun(
+                    in: text, from: runEnd, length: runLength, limit: limit, runsByLength: runsByLength
+                )
+            }
+            if let closeEnd {
+                regions.append(String(text[cursor..<closeEnd]))
+                masked.append(placeholder)
+                cursor = closeEnd
+            } else {
+                masked.append(contentsOf: text[cursor..<runEnd])
+                cursor = runEnd
+            }
+        }
+    }
+
+    /// The end of the region a code span opened before `lineEnd` may reach:
+    /// the end of the text, or the start of the first blank line after it.
+    private static func spanLimit(in text: Substring, from lineEnd: String.Index) -> String.Index {
+        var index = text.index(after: lineEnd)
+        while index < text.endIndex {
+            let end = text[index...].firstIndex(of: "\n") ?? text.endIndex
+            if text[index..<end].allSatisfy({ $0 == " " || $0 == "\t" }) { return index }
+            guard end < text.endIndex else { return text.endIndex }
+            index = text.index(after: end)
+        }
+        return text.endIndex
+    }
+
+    /// The end of the backtick run that closes a span opened by a run of
+    /// `length` backticks, or nil when no such run occurs before `limit`.
+    ///
+    /// `runsByLength` holds the start of every backtick run in the region,
+    /// keyed by run length and in order, so the lookup is a binary search
+    /// rather than a rescan of the region.
+    private static func closingBacktickRun(
+        in text: Substring,
+        from start: String.Index,
+        length: Int,
+        limit: String.Index,
+        runsByLength: [Int: [String.Index]]
+    ) -> String.Index? {
+        guard let starts = runsByLength[length] else { return nil }
+        // First run of this length that starts at or after `start`.
+        var low = 0
+        var high = starts.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if starts[mid] < start { low = mid + 1 } else { high = mid }
+        }
+        guard low < starts.count else { return nil }
+        var runEnd = starts[low]
+        while runEnd < text.endIndex, text[runEnd] == "`" { runEnd = text.index(after: runEnd) }
+        return runEnd <= limit ? runEnd : nil
+    }
+
+    /// A private-use character the text does not already contain, so a
+    /// placeholder cannot be confused with content.
+    private static func unusedPlaceholder(in text: String) -> Character {
+        for value in 0xE000...0xF8FF {
+            guard let scalar = UnicodeScalar(UInt32(value)) else { continue }
+            let candidate = Character(scalar)
+            if !text.contains(candidate) { return candidate }
+        }
+        return "\u{E000}"
+    }
+
+    /// Puts the code regions back, in the order their placeholders appear.
+    ///
+    /// The substitution is positional: the nth placeholder takes the nth
+    /// region. That holds only because every pass either leaves a placeholder
+    /// in a capture group or does not touch it — a pass that dropped or
+    /// duplicated one would shift the rest, and the leftover placeholders
+    /// would surface as literal U+E000. A pass added to the normalizer has to
+    /// preserve placeholders one-for-one.
+    func restoring(_ text: String) -> String {
+        guard !regions.isEmpty else { return text }
+        var result = ""
+        result.reserveCapacity(text.count)
+        var next = 0
+        for character in text {
+            if character == placeholder, next < regions.count {
+                result.append(regions[next])
+                next += 1
+            } else {
+                result.append(character)
+            }
+        }
+        return result
+    }
 }
 
 /// Normalizes model-emitted markdown for block parsing.
@@ -5730,8 +6042,22 @@ public func normalizeMarkdownText(_ raw: String, repairs: Bool = true) -> String
 func normalizeMarkdownText(_ raw: String, repairs: Bool, triggerGuards: Bool) -> String {
     let runAll = !triggerGuards
     var text = raw
+    // Line endings are folded before the mask, so a `\r` inside a code span or
+    // fence is rewritten along with the rest of the text. Deliberate: the
+    // block parser splits on `\n` and would otherwise keep a stray `\r` in the
+    // code. It is the one place code is not byte-for-byte verbatim.
     text = text.replacingOccurrences(of: "\r\n", with: "\n")
     text = text.replacingOccurrences(of: "\r", with: "\n")
+    // Code is not markdown. Mask fenced blocks and inline spans before any
+    // pass runs and restore them at the end, so a `#` inside a code span is
+    // never read as a heading and `||` inside code is never collapsed as a
+    // doubled table pipe.
+    //
+    // The mask goes on before the literal `\n` unescape below: a code span
+    // that quotes an escape sequence (`` `**bold**\n\n6. **...**` ``) must
+    // keep the two characters, not gain a line break that splits the span.
+    let codeMask = MarkdownCodeMask.masking(text)
+    text = codeMask.masked
     text = text.replacingOccurrences(of: "\\n", with: "\n")
 
     // Every repair below is a whole-text regex pass, and a streaming turn
@@ -5855,7 +6181,7 @@ func normalizeMarkdownText(_ raw: String, repairs: Bool, triggerGuards: Bool) ->
         text = regexMultiNl.stringByReplacingMatches(in: text, options: [], range: NSRange(location: 0, length: text.utf16.count), withTemplate: "\n\n")
     }
 
-    return text
+    return codeMask.restoring(text)
 }
 
 // MARK: - Table Line Parser
@@ -6098,6 +6424,10 @@ public func parseMarkdownBlocks(_ raw: String, repairs: Bool = true) -> [Markdow
     var inCodeBlock = false
     var codeLang = ""
     var codeLines: [String] = []
+    // The backtick run length that opened the current fence. A closer is a
+    // run of at least this many backticks, so a three-backtick line inside a
+    // four-backtick fence is content, not the end of the block.
+    var codeFenceLength = 0
 
     var paragraphLines: [String] = []
 
@@ -6117,16 +6447,18 @@ public func parseMarkdownBlocks(_ raw: String, repairs: Bool = true) -> [Markdow
         let trimmed = line.trimmingCharacters(in: .whitespaces)
 
         // 1. Code Block Fence
-        if trimmed.hasPrefix("```") {
+        if let fence = MarkdownCodeMask.fenceRun(trimmed[...], closing: inCodeBlock, minimum: codeFenceLength) {
             if inCodeBlock {
                 blocks.append(.codeBlock(language: codeLang, code: codeLines.joined(separator: "\n")))
                 inCodeBlock = false
                 codeLang = ""
                 codeLines.removeAll()
+                codeFenceLength = 0
             } else {
                 flushParagraph()
                 inCodeBlock = true
-                codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                codeFenceLength = fence
+                codeLang = String(trimmed.dropFirst(fence)).trimmingCharacters(in: .whitespacesAndNewlines)
                 codeLines.removeAll()
             }
             i += 1
