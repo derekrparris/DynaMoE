@@ -2392,6 +2392,102 @@ final class CloudUsageSplitTests: XCTestCase {
         XCTAssertEqual(overflow.promptTokens, Int.max)
     }
 
+    func testReasoningTokensAreDecodedFromCompletionDetails() throws {
+        let usage = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":80,"completion_tokens_details":{"reasoning_tokens":55}}"#
+        )
+        XCTAssertEqual(usage.completionTokens, 80, "billing keeps the provider's full completion count")
+        XCTAssertEqual(usage.reasoningTokens, 55)
+        XCTAssertEqual(usage.contextCompletionTokens, 25, "reasoning is not replayed to the provider")
+    }
+
+    func testReasoningTokensAcceptBothResponseDetailSpellingsAndStringifiedCounts() throws {
+        let responses = try decode(
+            #"{"input_tokens":100,"output_tokens":80,"output_tokens_details":{"reasoning_tokens":"50"}}"#
+        )
+        XCTAssertEqual(responses.reasoningTokens, 50)
+        XCTAssertEqual(responses.contextCompletionTokens, 30)
+
+        let thinking = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":80,"thinking_tokens":20}"#
+        )
+        XCTAssertEqual(thinking.reasoningTokens, 20)
+        XCTAssertEqual(thinking.contextCompletionTokens, 60)
+    }
+
+    func testReasoningTokensCannotMakeContextCompletionNegative() throws {
+        let usage = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":99}}"#
+        )
+        XCTAssertEqual(usage.contextCompletionTokens, 0)
+        let absent = try decode(#"{"prompt_tokens":100}"#)
+        XCTAssertNil(absent.contextCompletionTokens)
+    }
+
+    func testMergingKeepsReasoningDetailsAcrossChunks() throws {
+        let full = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":80,"completion_tokens_details":{"reasoning_tokens":55}}"#
+        )
+        let trailing = try decode(#"{"completion_tokens":90}"#)
+        let merged = full.merging(trailing)
+        XCTAssertEqual(merged.completionTokens, 90)
+        XCTAssertEqual(merged.reasoningTokens, 55)
+        XCTAssertEqual(merged.contextCompletionTokens, 35)
+    }
+
+    func testCarriedCompletionUsesAnEstimatedReasoningDeductionWhenTheProviderOmitsTheCount() throws {
+        let omitted = try decode(#"{"prompt_tokens":100,"completion_tokens":80}"#)
+        XCTAssertNil(omitted.reasoningTokens)
+        XCTAssertEqual(omitted.contextCompletionTokens, 80)
+        XCTAssertEqual(omitted.carriedCompletionTokens(estimatedHiddenReasoningTokens: 30), 50)
+        XCTAssertEqual(omitted.carriedCompletionTokens(estimatedHiddenReasoningTokens: 200), 0)
+
+        let reported = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":80,"completion_tokens_details":{"reasoning_tokens":55}}"#
+        )
+        XCTAssertEqual(
+            reported.carriedCompletionTokens(estimatedHiddenReasoningTokens: 30),
+            25,
+            "a reported reasoning count wins over an estimate"
+        )
+        let explicitZero = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":80,"completion_tokens_details":{"reasoning_tokens":0}}"#
+        )
+        XCTAssertEqual(
+            explicitZero.carriedCompletionTokens(estimatedHiddenReasoningTokens: 30),
+            80,
+            "an explicitly reported zero is trusted as zero"
+        )
+    }
+
+    func testMergingDoesNotLetAnExplicitZeroErasePositiveReasoningTokens() throws {
+        let full = try decode(
+            #"{"prompt_tokens":100,"completion_tokens":80,"completion_tokens_details":{"reasoning_tokens":55}}"#
+        )
+        let trailingZero = try decode(
+            #"{"completion_tokens":90,"completion_tokens_details":{"reasoning_tokens":0}}"#
+        )
+        let merged = full.merging(trailingZero)
+        XCTAssertEqual(merged.completionTokens, 90)
+        XCTAssertEqual(merged.reasoningTokens, 55)
+        XCTAssertEqual(merged.contextCompletionTokens, 35)
+
+        XCTAssertEqual(
+            trailingZero.merging(full).reasoningTokens,
+            55,
+            "a later positive count replaces an earlier zero"
+        )
+        let laterPositive = try decode(
+            #"{"completion_tokens":90,"completion_tokens_details":{"reasoning_tokens":20}}"#
+        )
+        XCTAssertEqual(merged.merging(laterPositive).reasoningTokens, 20)
+        XCTAssertEqual(
+            trailingZero.merging(trailingZero).reasoningTokens,
+            0,
+            "two explicit zeros still merge to zero"
+        )
+    }
+
     func testTheUsageBlockRoundTrips() throws {
         let original = CloudUsage(
             promptTokens: 100,
@@ -4746,6 +4842,509 @@ final class CloudContextOdometerTests: XCTestCase {
     func testNegativeCountsAreClampedRatherThanDisplayed() {
         XCTAssertEqual(CloudContextOdometer.total(promptTokens: -5, generatedTokens: 0), 0)
         XCTAssertEqual(CloudContextOdometer.total(promptTokens: 10, generatedTokens: -7), 10)
+    }
+}
+
+// MARK: - Context calibration
+
+final class CloudContextCalibrationTests: XCTestCase {
+    func testNeutralCalibrationLeavesTheRestrictedEstimateAlone() {
+        let calibration = CloudContextCalibration()
+        XCTAssertTrue(calibration.isNeutral)
+        XCTAssertEqual(calibration.scaledPromptEstimate(1_000), 1_000)
+        XCTAssertEqual(calibration.scaledCompletionEstimate(200), 200)
+        XCTAssertEqual(calibration.scaledPromptEstimate(-5), 0)
+    }
+
+    func testFirstMeasurementsLearnTheProvidersScale() {
+        var calibration = CloudContextCalibration()
+        // Real SubQ prose: chars/4 estimates 3573 where the provider counts 2663.
+        calibration.recordPrompt(estimated: 3_573, actual: 2_663)
+        XCTAssertEqual(calibration.promptScale ?? 0, 2_663.0 / 3_573.0, accuracy: 1e-12)
+        XCTAssertEqual(calibration.scaledPromptEstimate(3_573), 2_663)
+        XCTAssertNil(calibration.completionScale)
+
+        calibration.recordCompletion(estimated: 100, actual: 70)
+        XCTAssertEqual(calibration.completionScale ?? 0, 0.7, accuracy: 1e-12)
+        XCTAssertEqual(calibration.scaledCompletionEstimate(100), 70)
+        XCTAssertEqual(calibration.samples, 1)
+    }
+
+    func testATinyOrInvalidSampleDoesNotPoisonTheScale() {
+        var calibration = CloudContextCalibration()
+        calibration.recordPrompt(estimated: 1_000, actual: 1_500)
+        calibration.recordPrompt(estimated: 2, actual: 1) // below the sample floor
+        calibration.recordPrompt(estimated: 0, actual: 100)
+        calibration.recordPrompt(estimated: 1_000, actual: 0)
+        // A large estimate with a tiny measured count is the same noise from
+        // the other side: a 19-token completion once swung the scale to 1.6.
+        calibration.recordCompletion(estimated: 1_000, actual: 19)
+        XCTAssertEqual(calibration.promptScale ?? 0, 1.5, accuracy: 1e-12)
+        XCTAssertNil(calibration.completionScale)
+        XCTAssertEqual(calibration.samples, 1)
+    }
+
+    func testRepeatedSamplesMoveToTheNewContentType() {
+        var calibration = CloudContextCalibration()
+        calibration.recordPrompt(estimated: 1_000, actual: 600) // prose
+        XCTAssertEqual(calibration.promptScale ?? 0, 0.6, accuracy: 1e-12)
+        calibration.recordPrompt(estimated: 1_000, actual: 1_400) // code
+        // Half old, half new: 0.6 * 0.5 + 1.4 * 0.5 = 1.0.
+        XCTAssertEqual(calibration.promptScale ?? 0, 1.0, accuracy: 1e-12)
+    }
+
+    func testTheStoreIsScopedByProviderAndModelAndSurvivesCorruption() {
+        let suite = "CloudContextCalibrationTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var calibration = CloudContextCalibration()
+        calibration.recordPrompt(estimated: 1_000, actual: 750)
+        CloudContextCalibrationStore.setCalibration(
+            calibration, providerId: "p1", modelId: "m1", defaults: defaults
+        )
+        XCTAssertEqual(
+            CloudContextCalibrationStore.calibration(providerId: "p1", modelId: "m1", defaults: defaults),
+            calibration
+        )
+        XCTAssertEqual(
+            CloudContextCalibrationStore.calibration(providerId: "p1", modelId: "m2", defaults: defaults),
+            CloudContextCalibration()
+        )
+        XCTAssertEqual(
+            CloudContextCalibrationStore.calibration(providerId: "p2", modelId: "m1", defaults: defaults),
+            CloudContextCalibration()
+        )
+
+        defaults.set(Data("not json".utf8), forKey: CloudContextCalibrationStore.defaultsKey(for: "p1"))
+        XCTAssertEqual(
+            CloudContextCalibrationStore.calibration(providerId: "p1", modelId: "m1", defaults: defaults),
+            CloudContextCalibration()
+        )
+    }
+
+    func testReconciledContextDropsReasoningTheProviderDoesNotReplay() {
+        let usage = CloudUsage(
+            promptTokens: 40_000,
+            completionTokens: 5_000,
+            reasoningTokens: 4_000
+        )
+        // The header counts the prompt plus the visible completion only; the
+        // next request will not carry the hidden reasoning tokens back.
+        let header = CloudContextOdometer.total(
+            promptTokens: usage.promptTokens ?? 0,
+            generatedTokens: usage.contextCompletionTokens ?? 0
+        )
+        XCTAssertEqual(header, 41_000)
+        XCTAssertNotEqual(header, 45_000)
+    }
+}
+
+final class CloudContextTrackerTests: XCTestCase {
+    private func fixedCalibration(
+        promptScale: Double = 1,
+        completionScale: Double = 1
+    ) -> CloudContextCalibration {
+        CloudContextCalibration(
+            promptScale: promptScale,
+            completionScale: completionScale,
+            samples: 1
+        )
+    }
+
+    func testBeginStepAddsOnlyTheScaledTrailingDeltaToThePersistedAnchor() {
+        // A provider whose prose tokenizer is ~0.65 of the chars/4 estimate.
+        var calibration = CloudContextCalibration()
+        calibration.recordPrompt(estimated: 1_000, actual: 650)
+        calibration.recordCompletion(estimated: 1_000, actual: 700)
+
+        var tracker = CloudContextTracker(
+            persistedTotal: 50_000,
+            trailingUserRawEstimate: 200,
+            calibration: calibration
+        )
+        XCTAssertEqual(tracker.liveBase, 50_000 + 130)
+        XCTAssertEqual(tracker.anchorTotal, 50_000)
+        XCTAssertNil(tracker.measuredPromptEstimate)
+        XCTAssertEqual(tracker.measuredAssistantEstimateRaw, 0)
+
+        XCTAssertEqual(
+            tracker.liveTotal(
+                reportedUsage: nil,
+                visibleRawEstimate: 300,
+                hiddenReasoningRawEstimate: 0
+            ),
+            50_000 + 130 + 210
+        )
+        XCTAssertEqual(
+            tracker.beginStep(estimatedPromptTokens: 54_000),
+            50_130,
+            "the first step's delta is the trailing user message, not the whole prompt"
+        )
+        XCTAssertEqual(tracker.liveBase, 50_130)
+    }
+
+    func testAnUnmeteredFirstTurnSeedsOnlyWhenACalibratedEstimateIsAvailable() {
+        var neutral = CloudContextTracker(
+            persistedTotal: nil,
+            trailingUserRawEstimate: 500,
+            calibration: CloudContextCalibration()
+        )
+        XCTAssertNil(neutral.liveBase)
+        XCTAssertNil(neutral.beginStep(estimatedPromptTokens: 4_000))
+        XCTAssertNil(neutral.liveTotal(
+            reportedUsage: nil,
+            visibleRawEstimate: 100,
+            hiddenReasoningRawEstimate: 0
+        ))
+
+        var calibration = CloudContextCalibration()
+        calibration.recordPrompt(estimated: 1_000, actual: 650)
+        var seeded = CloudContextTracker(
+            persistedTotal: nil,
+            trailingUserRawEstimate: 500,
+            calibration: calibration
+        )
+        XCTAssertNil(seeded.liveBase)
+        XCTAssertEqual(seeded.beginStep(estimatedPromptTokens: 4_000), 2_600)
+        XCTAssertEqual(seeded.liveBase, 2_600)
+        XCTAssertEqual(
+            seeded.liveTotal(
+                reportedUsage: nil,
+                visibleRawEstimate: 100,
+                hiddenReasoningRawEstimate: 0
+            ),
+            2_600 + 100,
+            "with no completion calibration yet the visible estimate stays raw"
+        )
+    }
+
+    func testMultiStepToolRunSubtractsThePriorPromptAndAssistantEstimate() {
+        var tracker = CloudContextTracker(
+            persistedTotal: 10_000,
+            trailingUserRawEstimate: 100,
+            calibration: fixedCalibration()
+        )
+        XCTAssertEqual(tracker.beginStep(estimatedPromptTokens: 10_100), 10_100)
+
+        // Step 1 is a tool call: the response is not carried as ordinary
+        // completion calibration data, but it is still part of the anchor.
+        let afterToolCall = tracker.reconcile(
+            usage: CloudUsage(
+                promptTokens: 10_100,
+                completionTokens: 500,
+                reasoningTokens: 0
+            ),
+            stepEstimatedPrompt: 10_100,
+            visibleRawEstimate: 500,
+            hiddenReasoningRawEstimate: 0,
+            toolCallCount: 1
+        )
+        XCTAssertEqual(afterToolCall, 10_600)
+        XCTAssertEqual(tracker.anchorTotal, 10_600)
+        XCTAssertEqual(tracker.liveBase, 10_100)
+        XCTAssertEqual(tracker.measuredPromptEstimate, 10_100)
+        XCTAssertEqual(tracker.measuredAssistantEstimateRaw, 500)
+
+        // Step 2's prompt estimate includes the prior prompt (10,100), the
+        // assistant message (500) and 1,800 of tool result. Only the 1,800 is
+        // a new delta on top of the anchored 10,600.
+        XCTAssertEqual(tracker.beginStep(estimatedPromptTokens: 12_400), 12_400)
+        let final = tracker.reconcile(
+            usage: CloudUsage(
+                promptTokens: 12_400,
+                completionTokens: 300,
+                reasoningTokens: 0
+            ),
+            stepEstimatedPrompt: 12_400,
+            visibleRawEstimate: 300,
+            hiddenReasoningRawEstimate: 0,
+            toolCallCount: 0
+        )
+        XCTAssertEqual(final, 12_700)
+        XCTAssertEqual(tracker.anchorTotal, 12_700)
+        XCTAssertEqual(tracker.liveBase, 12_400)
+        XCTAssertEqual(tracker.measuredAssistantEstimateRaw, 300)
+    }
+
+    func testOmittedReasoningCountIsEstimatedFromStreamedThinkingAndDoesNotTrainCompletionScale() {
+        var tracker = CloudContextTracker(
+            persistedTotal: 1_000,
+            trailingUserRawEstimate: 0,
+            calibration: fixedCalibration(completionScale: 0.5)
+        )
+        XCTAssertEqual(tracker.beginStep(estimatedPromptTokens: 1_000), 1_000)
+        XCTAssertEqual(
+            tracker.liveTotal(
+                reportedUsage: nil,
+                visibleRawEstimate: 200,
+                hiddenReasoningRawEstimate: 300
+            ),
+            1_100,
+            "streaming fallback counts only visible output text"
+        )
+
+        let final = tracker.reconcile(
+            usage: CloudUsage(promptTokens: 1_000, completionTokens: 500),
+            stepEstimatedPrompt: 1_000,
+            visibleRawEstimate: 200,
+            hiddenReasoningRawEstimate: 300,
+            toolCallCount: 0
+        )
+        // Hidden reasoning is estimated as 300 * 0.5 = 150 and removed from the
+        // carried completion: 500 - 150 = 350.
+        XCTAssertEqual(final, 1_350)
+        XCTAssertEqual(
+            tracker.calibration.completionScale ?? 0,
+            0.5,
+            accuracy: 1e-12,
+            "an estimated reasoning deduction must not train the completion scale"
+        )
+    }
+
+    func testReportedReasoningCountIsRemovedAndTrainsTheCompletionScale() {
+        var tracker = CloudContextTracker(
+            persistedTotal: 1_000,
+            trailingUserRawEstimate: 0,
+            calibration: fixedCalibration(completionScale: 0.5)
+        )
+        XCTAssertEqual(tracker.beginStep(estimatedPromptTokens: 1_000), 1_000)
+        let final = tracker.reconcile(
+            usage: CloudUsage(
+                promptTokens: 1_000,
+                completionTokens: 500,
+                reasoningTokens: 300
+            ),
+            stepEstimatedPrompt: 1_000,
+            visibleRawEstimate: 200,
+            hiddenReasoningRawEstimate: 300,
+            toolCallCount: 0
+        )
+        // Reported reasoning wins over the estimate: 500 - 300 = 200.
+        XCTAssertEqual(final, 1_200)
+        // Completion scale blends 0.5 with actual/estimated = 200/200 = 1.0.
+        XCTAssertEqual(
+            tracker.calibration.completionScale ?? 0,
+            0.75,
+            accuracy: 1e-12
+        )
+    }
+
+    func testProviderOmittingThePromptUsesTheCalibratedFallback() {
+        let calibration = fixedCalibration(promptScale: 2)
+        var tracker = CloudContextTracker(
+            persistedTotal: nil,
+            trailingUserRawEstimate: 0,
+            calibration: calibration
+        )
+        let final = tracker.reconcile(
+            usage: CloudUsage(promptTokens: nil, completionTokens: 40, reasoningTokens: 0),
+            stepEstimatedPrompt: 100,
+            visibleRawEstimate: 40,
+            hiddenReasoningRawEstimate: 0,
+            toolCallCount: 0
+        )
+        XCTAssertEqual(
+            final,
+            240,
+            "the fallback base is the calibrated estimate (100 * 2), not the raw step estimate"
+        )
+        XCTAssertEqual(tracker.liveBase, 200)
+        XCTAssertEqual(tracker.anchorTotal, 240)
+
+        var anchored = CloudContextTracker(
+            persistedTotal: 1_000,
+            trailingUserRawEstimate: 0,
+            calibration: calibration
+        )
+        XCTAssertEqual(anchored.beginStep(estimatedPromptTokens: 100), 1_000)
+        XCTAssertEqual(
+            anchored.reconcile(
+                usage: CloudUsage(promptTokens: nil, completionTokens: 40, reasoningTokens: 0),
+                stepEstimatedPrompt: 100,
+                visibleRawEstimate: 40,
+                hiddenReasoningRawEstimate: 0,
+                toolCallCount: 0
+            ),
+            1_040,
+            "with a live base the measured-free reconcile keeps that base"
+        )
+    }
+
+    func testCompactionReanchorsAndResetsTheStepDelta() {
+        var tracker = CloudContextTracker(
+            persistedTotal: 20_000,
+            trailingUserRawEstimate: 100,
+            calibration: fixedCalibration(promptScale: 0.5)
+        )
+        XCTAssertEqual(tracker.beginStep(estimatedPromptTokens: 20_100), 20_050)
+        let reconciled = tracker.reconcile(
+            usage: CloudUsage(
+                promptTokens: 10_050,
+                completionTokens: 100,
+                reasoningTokens: 0
+            ),
+            stepEstimatedPrompt: 20_100,
+            visibleRawEstimate: 100,
+            hiddenReasoningRawEstimate: 0,
+            toolCallCount: 0
+        )
+        XCTAssertEqual(reconciled, 10_150)
+        XCTAssertEqual(tracker.measuredPromptEstimate, 20_100)
+        XCTAssertEqual(tracker.measuredAssistantEstimateRaw, 100)
+
+        let anchored = tracker.reanchorAfterCompaction(rewrittenPromptEstimate: 4_000)
+        XCTAssertEqual(anchored, 2_000)
+        XCTAssertEqual(tracker.anchorTotal, 2_000)
+        XCTAssertEqual(tracker.liveBase, 2_000)
+        XCTAssertEqual(tracker.measuredPromptEstimate, 4_000)
+        XCTAssertEqual(tracker.measuredAssistantEstimateRaw, 0)
+
+        XCTAssertEqual(
+            tracker.beginStep(estimatedPromptTokens: 4_200),
+            2_100,
+            "after compaction only the 200-token rewrite delta is scaled and added"
+        )
+    }
+
+    func testCarriedCompletionAndLiveTotalUseTheSameReasoningFallback() {
+        var tracker = CloudContextTracker(
+            persistedTotal: 10_000,
+            trailingUserRawEstimate: 0,
+            calibration: fixedCalibration(completionScale: 0.5)
+        )
+        XCTAssertEqual(
+            tracker.carriedCompletionTokens(
+                usage: CloudUsage(promptTokens: 10_000, completionTokens: 500),
+                hiddenReasoningRawEstimate: 200
+            ),
+            400
+        )
+        XCTAssertEqual(
+            tracker.carriedCompletionTokens(
+                usage: CloudUsage(
+                    promptTokens: 10_000,
+                    completionTokens: 500,
+                    reasoningTokens: 100
+                ),
+                hiddenReasoningRawEstimate: 200
+            ),
+            400
+        )
+        XCTAssertEqual(
+            tracker.liveTotal(
+                reportedUsage: CloudUsage(promptTokens: 10_000, completionTokens: 500),
+                visibleRawEstimate: 300,
+                hiddenReasoningRawEstimate: 200
+            ),
+            10_400
+        )
+    }
+
+    func testRawEstimateMatchesTheAssemblerConvention() {
+        XCTAssertEqual(CloudContextTracker.rawEstimate(characters: 0), 0)
+        XCTAssertEqual(CloudContextTracker.rawEstimate(characters: 1), 1)
+        XCTAssertEqual(CloudContextTracker.rawEstimate(characters: 4), 1)
+        XCTAssertEqual(CloudContextTracker.rawEstimate(characters: 8), 2)
+    }
+
+    /// The header answers "how much of the window is used, so how much is
+    /// left". The next request does NOT replay prior thinking, so a step's
+    /// reasoning must not survive into the anchor the next step reconciles
+    /// against — otherwise the figure climbs by the reasoning at step end and
+    /// falls by it again at the next measured prompt, which is the jump this
+    /// PR exists to remove.
+    func testReasoningCountedAtStepEndDoesNotDropAtTheNextMeasuredPrompt() {
+        var tracker = CloudContextTracker(
+            persistedTotal: nil,
+            trailingUserRawEstimate: 0,
+            calibration: fixedCalibration()
+        )
+        XCTAssertEqual(
+            tracker.beginStep(estimatedPromptTokens: 20_000),
+            20_000,
+            "the fixed calibration seeds the first turn from the prompt estimate"
+        )
+
+        // Step 1: prompt 20,000 measured; completion 5,000 of which 4,000 is
+        // reasoning. Only the 1,000 visible tokens are carried forward.
+        let step1 = tracker.reconcile(
+            usage: CloudUsage(
+                promptTokens: 20_000,
+                completionTokens: 5_000,
+                reasoningTokens: 4_000
+            ),
+            stepEstimatedPrompt: 20_000,
+            visibleRawEstimate: 1_000,
+            hiddenReasoningRawEstimate: 4_000,
+            toolCallCount: 1
+        )
+        XCTAssertEqual(step1, 21_000, "the anchor carries the visible completion only")
+
+        // Step 2: the provider measures 22,800 — the 20,000 prompt, the 1,000
+        // visible answer, and 1,800 of tool result. The reasoning is gone from
+        // the prompt, and it was never in the anchor.
+        XCTAssertEqual(tracker.beginStep(estimatedPromptTokens: 22_800), 22_800)
+        let step2 = tracker.reconcile(
+            usage: CloudUsage(promptTokens: 22_800, completionTokens: 300, reasoningTokens: 0),
+            stepEstimatedPrompt: 22_800,
+            visibleRawEstimate: 300,
+            hiddenReasoningRawEstimate: 0,
+            toolCallCount: 0
+        )
+        XCTAssertEqual(step2, 23_100)
+        XCTAssertEqual(
+            step2 - step1,
+            2_100,
+            "the header grows by the new content, not by a reasoning-sized jump"
+        )
+    }
+
+    /// A provider that publishes `reasoning_tokens` but streams no thinking
+    /// text leaves `hiddenReasoningRawEstimate` at zero. The completion scale
+    /// must be trained on the CARRIED completion against the visible estimate,
+    /// not on the full completion: dividing 5,000 by a 250-token visible
+    /// estimate is a 20x ratio that saturates the scale at its clamp and then
+    /// multiplies every later live estimate by it.
+    func testReportedReasoningWithoutStreamedThinkingDoesNotSaturateTheCompletionScale() {
+        var tracker = CloudContextTracker(
+            persistedTotal: 10_000,
+            trailingUserRawEstimate: 0,
+            calibration: fixedCalibration(completionScale: 1.0)
+        )
+        XCTAssertEqual(tracker.beginStep(estimatedPromptTokens: 10_000), 10_000)
+        let final = tracker.reconcile(
+            usage: CloudUsage(
+                promptTokens: 10_000,
+                completionTokens: 5_000,
+                reasoningTokens: 4_000
+            ),
+            stepEstimatedPrompt: 10_000,
+            visibleRawEstimate: 250,
+            hiddenReasoningRawEstimate: 0,
+            toolCallCount: 0
+        )
+        XCTAssertEqual(final, 11_000, "the carried completion is 5,000 - 4,000")
+        // Trained on carried (1,000) against visible (250): ratio 4.0, blended
+        // half-and-half with the previous 1.0. The full completion would have
+        // given 20.0, the clamp.
+        XCTAssertEqual(
+            tracker.calibration.completionScale ?? 0,
+            2.5,
+            accuracy: 1e-12,
+            "the scale is trained on the carried completion, not the full one"
+        )
+        XCTAssertLessThan(
+            tracker.calibration.completionScale ?? 0,
+            CloudContextCalibration.maximumScale,
+            "the scale must not saturate at its clamp"
+        )
+        XCTAssertEqual(
+            tracker.calibration.scaledCompletionEstimate(300),
+            750,
+            "a later live estimate is scaled by 2.5, not by a saturated 20x"
+        )
     }
 }
 

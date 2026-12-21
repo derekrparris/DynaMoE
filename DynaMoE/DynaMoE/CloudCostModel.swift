@@ -2005,6 +2005,335 @@ public nonisolated enum CloudContextOdometer {
     }
 }
 
+/// Per-provider/model correction from the app's character estimate to the
+/// provider's own tokenizer.
+///
+/// The odometer is live while a cloud turn streams, but the provider only
+/// reports its real prompt/completion counts at the end of a step. A raw
+/// `characters / 4` estimate can be 50% high on prose and 40% low on code for
+/// the same provider, so showing it unchanged and then swapping in the
+/// provider's figure made the header jump by thousands of tokens at every
+/// turn boundary. The scale learned here turns those live characters into the
+/// provider's units; the next provider report replaces the estimate exactly.
+public nonisolated struct CloudContextCalibration: Codable, Equatable, Sendable {
+    public private(set) var promptScale: Double?
+    public private(set) var completionScale: Double?
+    public private(set) var samples: Int
+
+    public init(promptScale: Double? = nil, completionScale: Double? = nil, samples: Int = 0) {
+        self.promptScale = promptScale
+        self.completionScale = completionScale
+        self.samples = samples
+    }
+
+    public static let minimumScale = 0.05
+    public static let maximumScale = 20.0
+    /// Tiny samples (a few dozen tokens on either side of the ratio) carry
+    /// template and rounding noise that says nothing about the tokenizer;
+    /// leave the learned scale alone until both the estimate and the measured
+    /// count are big enough to mean something. A 19-token completion once
+    /// swung the learned completion scale to 1.6.
+    public static let minimumSampleEstimate = 32
+    /// Weight for a new observation once a scale exists. Half is enough to
+    /// follow a change from prose to tool output while still smoothing one
+    /// odd measurement.
+    static let smoothing = 0.5
+
+    public var isNeutral: Bool {
+        promptScale == nil && completionScale == nil && samples == 0
+    }
+
+    public func scaledPromptEstimate(_ rawEstimate: Int) -> Int {
+        Self.scaled(rawEstimate, by: promptScale)
+    }
+
+    public func scaledCompletionEstimate(_ rawEstimate: Int) -> Int {
+        Self.scaled(rawEstimate, by: completionScale)
+    }
+
+    public mutating func recordPrompt(estimated: Int?, actual: Int?) {
+        guard let ratio = Self.ratio(estimated: estimated, actual: actual) else { return }
+        promptScale = Self.blended(previous: promptScale, new: ratio)
+        samples += 1
+    }
+
+    public mutating func recordCompletion(estimated: Int?, actual: Int?) {
+        guard let ratio = Self.ratio(estimated: estimated, actual: actual) else { return }
+        completionScale = Self.blended(previous: completionScale, new: ratio)
+    }
+
+    private static func scaled(_ rawEstimate: Int, by scale: Double?) -> Int {
+        let clamped = max(0, rawEstimate)
+        guard let scale, scale.isFinite, scale > 0 else { return clamped }
+        let value = (Double(clamped) * scale).rounded()
+        guard value.isFinite else { return clamped }
+        if value <= 0 { return 0 }
+        if value >= Double(Int.max) { return Int.max }
+        return Int(value)
+    }
+
+    private static func ratio(estimated: Int?, actual: Int?) -> Double? {
+        guard let estimated, let actual,
+              estimated >= minimumSampleEstimate,
+              actual >= minimumSampleEstimate else { return nil }
+        let raw = Double(actual) / Double(estimated)
+        guard raw.isFinite else { return nil }
+        return min(max(raw, minimumScale), maximumScale)
+    }
+
+    private static func blended(previous: Double?, new: Double) -> Double {
+        guard let previous, previous.isFinite, previous > 0 else { return new }
+        let value = previous * (1 - smoothing) + new * smoothing
+        return min(max(value, minimumScale), maximumScale)
+    }
+}
+
+/// Persists the per-model token calibration the cloud odometer learns from
+/// provider usage. One UserDefaults key per provider, JSON keyed by model id,
+/// so a corrupt or older entry costs the calibration and never the turn.
+public nonisolated enum CloudContextCalibrationStore {
+    public static func defaultsKey(for providerId: String) -> String {
+        "dynamoe_cloud_\(providerId)_context_calibration"
+    }
+
+    public static func calibration(
+        providerId: String,
+        modelId: String,
+        defaults: UserDefaults = .standard
+    ) -> CloudContextCalibration {
+        all(providerId: providerId, defaults: defaults)[modelId] ?? CloudContextCalibration()
+    }
+
+    public static func setCalibration(
+        _ calibration: CloudContextCalibration,
+        providerId: String,
+        modelId: String,
+        defaults: UserDefaults = .standard
+    ) {
+        guard !providerId.isEmpty, !modelId.isEmpty else { return }
+        var map = all(providerId: providerId, defaults: defaults)
+        if calibration.isNeutral {
+            map.removeValue(forKey: modelId)
+        } else {
+            map[modelId] = calibration
+        }
+        if map.isEmpty {
+            defaults.removeObject(forKey: defaultsKey(for: providerId))
+        } else if let data = try? JSONEncoder().encode(map) {
+            defaults.set(data, forKey: defaultsKey(for: providerId))
+        }
+    }
+
+    private static func all(
+        providerId: String,
+        defaults: UserDefaults
+    ) -> [String: CloudContextCalibration] {
+        guard let data = defaults.data(forKey: defaultsKey(for: providerId)),
+              let map = try? JSONDecoder().decode([String: CloudContextCalibration].self, from: data)
+        else { return [:] }
+        return map
+    }
+}
+
+/// The cloud odometer's anchor and delta state across one turn's steps.
+///
+/// Earlier this was five mutable locals scattered through `ContentView`'s turn
+/// loop, where the cross-step arithmetic (subtracting the previous prompt and
+/// assistant estimate, re-anchoring after compaction, a provider that omits a
+/// prompt column, the persisted anchor on turn two) could not be exercised
+/// without the whole view. Keeping the state machine as a value lets a
+/// multi-step tool run or a compaction sequence be tested directly.
+///
+/// The tracker never re-estimates the whole conversation from characters: a
+/// full-context `characters / 4` estimate is wrong by a content-dependent
+/// factor (prose and code differ by more than 2x on a real provider). It starts
+/// from the last measured context and adds only the calibrated estimate of
+/// what was appended. With no prior measurement it stays unmetered unless an
+/// earlier session taught the provider's prompt scale, in which case the first
+/// turn may be seeded from that calibrated estimate.
+public nonisolated struct CloudContextTracker: Equatable, Sendable {
+    public private(set) var calibration: CloudContextCalibration
+    /// The last provider-measured (or compaction-seeded) context size,
+    /// including the carried completion of that step.
+    public private(set) var anchorTotal: Int?
+    /// The prompt size the current/next request carries, before generated
+    /// tokens are added. Live displays and mid-stream stops anchor on this.
+    public private(set) var liveBase: Int?
+    /// Raw full-prompt estimate of the most recently reconciled step.
+    public private(set) var measuredPromptEstimate: Int?
+    /// Raw visible-output estimate of the assistant message produced by the
+    /// most recently reconciled step. Included in the next step's full prompt
+    /// estimate but already counted by the anchored total, so the delta
+    /// calculation subtracts it to avoid counting the response twice.
+    public private(set) var measuredAssistantEstimateRaw: Int
+    /// Raw estimate of a user message appended after the last measured step
+    /// before this turn's first request (a trailing user turn).
+    private let trailingUserRawEstimate: Int
+
+    public init(
+        persistedTotal: Int?,
+        trailingUserRawEstimate: Int,
+        calibration: CloudContextCalibration = CloudContextCalibration()
+    ) {
+        self.calibration = calibration
+        let anchor = persistedTotal.flatMap { $0 > 0 ? $0 : nil }
+        self.anchorTotal = anchor
+        let trailing = anchor == nil ? 0 : max(0, trailingUserRawEstimate)
+        self.trailingUserRawEstimate = trailing
+        self.liveBase = anchor.map {
+            Self.anchoredBase(
+                anchorTotal: $0,
+                addedPromptEstimate: trailing,
+                calibration: calibration
+            )
+        }
+        self.measuredPromptEstimate = nil
+        self.measuredAssistantEstimateRaw = 0
+    }
+
+    /// Updates the live prompt base before sending a step and returns the
+    /// figure to publish, or nil while the header stays unmetered.
+    public mutating func beginStep(estimatedPromptTokens: Int) -> Int? {
+        if let anchor = anchorTotal {
+            let addedRaw: Int
+            if let previousEstimate = measuredPromptEstimate {
+                addedRaw = max(
+                    0,
+                    estimatedPromptTokens - previousEstimate - measuredAssistantEstimateRaw
+                )
+            } else {
+                addedRaw = trailingUserRawEstimate
+            }
+            let live = Self.anchoredBase(
+                anchorTotal: anchor,
+                addedPromptEstimate: addedRaw,
+                calibration: calibration
+            )
+            liveBase = live
+            return live
+        }
+        if calibration.promptScale != nil {
+            let seeded = calibration.scaledPromptEstimate(estimatedPromptTokens)
+            liveBase = seeded
+            return seeded
+        }
+        liveBase = nil
+        return nil
+    }
+
+    /// Reconciles one completed step with the provider's usage and returns the
+    /// final carried context total for the step.
+    ///
+    /// The prompt is the provider's measured prompt when reported. The
+    /// completion part is only what the next request will carry back:
+    /// reported reasoning is removed, and when the provider omitted a reasoning
+    /// column while the turn streamed thinking, a scaled estimate of that
+    /// thinking is removed instead. When the provider omitted the completion
+    /// count entirely, the calibrated estimate of the visible output fills it.
+    public mutating func reconcile(
+        usage: CloudUsage?,
+        stepEstimatedPrompt: Int,
+        visibleRawEstimate: Int,
+        hiddenReasoningRawEstimate: Int,
+        toolCallCount: Int
+    ) -> Int {
+        let actualCompletion = carriedCompletionTokens(
+            usage: usage,
+            hiddenReasoningRawEstimate: hiddenReasoningRawEstimate
+        )
+        let generated = actualCompletion
+            ?? calibration.scaledCompletionEstimate(visibleRawEstimate)
+        let base: Int
+        if let prompt = usage?.promptTokens {
+            base = prompt
+            calibration.recordPrompt(estimated: stepEstimatedPrompt, actual: prompt)
+        } else {
+            base = liveBase ?? calibration.scaledPromptEstimate(stepEstimatedPrompt)
+        }
+        // A completion scale learned against an estimated reasoning deduction
+        // would feed back into itself; only learn from a provider-reported
+        // reasoning count (or from a turn with no hidden thinking at all).
+        let reasoningReported = usage?.reasoningTokens != nil
+        if toolCallCount == 0,
+           let actualCompletion,
+           reasoningReported || hiddenReasoningRawEstimate == 0 {
+            calibration.recordCompletion(
+                estimated: visibleRawEstimate,
+                actual: actualCompletion
+            )
+        }
+        let final = CloudContextOdometer.total(promptTokens: base, generatedTokens: generated)
+        anchorTotal = final
+        liveBase = base
+        measuredPromptEstimate = stepEstimatedPrompt
+        measuredAssistantEstimateRaw = visibleRawEstimate
+        return final
+    }
+
+    /// A compaction rewrites the conversation the odometer was counting, so
+    /// its figure describes a prompt that no longer exists. Reseed from the
+    /// rewritten prompt's calibrated estimate and forget the prior step's
+    /// delta. Returns the context total now in effect.
+    public mutating func reanchorAfterCompaction(rewrittenPromptEstimate: Int) -> Int {
+        let anchored = calibration.scaledPromptEstimate(rewrittenPromptEstimate)
+        anchorTotal = anchored
+        liveBase = anchored
+        measuredPromptEstimate = rewrittenPromptEstimate
+        measuredAssistantEstimateRaw = 0
+        return anchored
+    }
+
+    /// The completion tokens the next request will carry for one step:
+    /// reported reasoning is removed when present, otherwise
+    /// `hiddenReasoningRawEstimate` (the streamed thinking text's raw token
+    /// estimate) is scaled and removed.
+    public func carriedCompletionTokens(
+        usage: CloudUsage?,
+        hiddenReasoningRawEstimate: Int
+    ) -> Int? {
+        guard let usage else { return nil }
+        let estimatedHidden = hiddenReasoningRawEstimate > 0
+            ? calibration.scaledCompletionEstimate(hiddenReasoningRawEstimate)
+            : 0
+        return usage.carriedCompletionTokens(
+            estimatedHiddenReasoningTokens: estimatedHidden
+        )
+    }
+
+    /// The live total while a step streams, or when one ends without a provider
+    /// report. Returns nil while the header is unmetered.
+    public func liveTotal(
+        reportedUsage: CloudUsage?,
+        visibleRawEstimate: Int,
+        hiddenReasoningRawEstimate: Int
+    ) -> Int? {
+        guard let base = liveBase else { return nil }
+        let generated = carriedCompletionTokens(
+            usage: reportedUsage,
+            hiddenReasoningRawEstimate: hiddenReasoningRawEstimate
+        ) ?? calibration.scaledCompletionEstimate(visibleRawEstimate)
+        return CloudContextOdometer.total(promptTokens: base, generatedTokens: generated)
+    }
+
+    /// The app's chars/4 estimate for a character count, never zero for
+    /// non-empty text so a short message still counts.
+    public static func rawEstimate(characters: Int) -> Int {
+        guard characters > 0 else { return 0 }
+        return max(1, characters / 4)
+    }
+
+    private static func anchoredBase(
+        anchorTotal: Int,
+        addedPromptEstimate: Int,
+        calibration: CloudContextCalibration
+    ) -> Int {
+        CloudContextOdometer.total(
+            promptTokens: anchorTotal,
+            generatedTokens: calibration.scaledPromptEstimate(addedPromptEstimate)
+        )
+    }
+}
+
 // MARK: - Turn report
 
 /// The numbers one cloud turn actually produced, formatted for the status

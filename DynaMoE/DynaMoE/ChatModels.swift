@@ -417,10 +417,13 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
     /// so none of those subtract. Each turn RESEEDS it from its own prompt
     /// (see `contextTokenBase`); it is never a running sum, which counted the
     /// same conversation once per turn and inflated by a whole history when a
-    /// chat switched backends. `nil` when unmetered — a history from before
-    /// the counter existed, or a conversation freshly compacted by /compact,
-    /// which resets it — and the next send then initializes it from that
-    /// turn's prompt.
+    /// chat switched backends. Cloud turns anchor to the provider's last
+    /// measured prompt and add only a calibrated delta while streaming, and
+    /// exclude reasoning the next request does not replay. `nil` when unmetered
+    /// — a history from before the counter existed, a conversation freshly
+    /// compacted by /compact (which resets it), or a fresh cloud conversation
+    /// with no learned tokenizer calibration until the provider reports — and
+    /// the next measured send then initializes it.
     public var cumulativeTokenCount: Int?
     /// Running spend for this conversation, in whatever currency the recorded
     /// price list uses (USD by convention). Only a cloud turn contributes: a
