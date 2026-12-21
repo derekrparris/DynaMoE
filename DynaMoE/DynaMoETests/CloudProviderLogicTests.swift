@@ -3306,6 +3306,43 @@ final class CloudCompactionAttemptsTests: XCTestCase {
         XCTAssertFalse(attempts.allowsPreflightCheck)
     }
 
+    func testTheRewriteFloorAndTheProjectionShareOneUnit() {
+        // The floor a rewrite records is the RAW rewritten estimate, and the
+        // projection a later pre-flight compares against it is raw too. The
+        // learned `promptScale` is re-fitted on every reconciled step, so a
+        // floor stored in provider units and a projection measured a step later
+        // are in different scales whenever the content mix moves: at a scale
+        // that drifts from 1.0 to 1.1, a calibrated floor reopens the gate 10%
+        // early with no real growth. Raw-to-raw is scale-invariant.
+        var attempts = CloudCompactionAttempts()
+        attempts.beginPreflight()
+        attempts.recordRewrite(promptTokens: 80_000)
+        XCTAssertEqual(attempts.promptTokensAtLastRewrite, 80_000)
+        XCTAssertFalse(attempts.shouldAttemptPreflight(projectedTokens: 80_000))
+        XCTAssertTrue(attempts.shouldAttemptPreflight(projectedTokens: 80_001))
+
+        // The drift the raw floor removes: the same rewrite, the same
+        // projection, but the scale re-learned between them. A calibrated
+        // floor would have reopened the gate at 80,000 raw because 88,000
+        // provider tokens exceeds 83,760 — with no growth at all.
+        let before = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        let after = CloudContextCalibration(promptScale: 1.1, samples: 2)
+        let rawRewritten = 80_000
+        XCTAssertGreaterThan(
+            after.scaledPromptEstimate(rawRewritten),
+            before.scaledPromptEstimate(rawRewritten),
+            "the scale moved, which is the whole point of the case"
+        )
+        var drifted = CloudCompactionAttempts()
+        drifted.beginPreflight()
+        drifted.recordRewrite(promptTokens: rawRewritten)
+        XCTAssertFalse(
+            drifted.shouldAttemptPreflight(projectedTokens: rawRewritten),
+            "a re-learned scale must not reopen the gate with no growth"
+        )
+        XCTAssertTrue(drifted.shouldAttemptPreflight(projectedTokens: rawRewritten + 1))
+    }
+
     func testTheCheapGateAgreesWithTheFullOne() {
         // `allowsPreflightCheck` exists so an exhausted run does not assemble
         // and tokenise its history every step just to decline. It must never
@@ -3420,6 +3457,83 @@ final class CloudContextPolicyTests: XCTestCase {
         ))
         XCTAssertFalse(CloudContextPolicy.shouldCompact(
             promptTokens: 1_000, window: 512, reservedTokens: 0
+        ))
+    }
+
+    func testThePreflightComparesTheCalibratedProjectionNotTheRawEstimate() {
+        // The header reports the prompt in the provider's units, through the
+        // learned `promptScale`. The pre-flight used the raw `characters / 4`
+        // estimate, so the 80% the header painted and the 80% that fired the
+        // pass disagreed by the scale. A raw projection of 76,400 against a
+        // 100k window is 79,991 provider tokens at scale 1.047 (below the
+        // threshold) and 72,351 at 0.947 (well below it); 76,409 is the first
+        // raw figure that reaches 80,000 at 1.047. The same raw figure must NOT
+        // compact either way, while a raw figure whose calibrated value reaches
+        // 80,000 must.
+        let late = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        let early = CloudContextCalibration(promptScale: 0.947, samples: 1)
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 76_400,
+            calibration: late,
+            window: 100_000,
+            reservedTokens: 0
+        ))
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 76_409,
+            calibration: late,
+            window: 100_000,
+            reservedTokens: 0
+        ), "76,409 raw is 80,000 provider tokens at 1.047")
+        // A scale below 1 moves the trigger the other way: the same raw figure
+        // that fires at 1.047 is nowhere near the threshold at 0.947, and the
+        // raw estimate that would have fired the old check (80,000) is only
+        // 75,760 provider tokens.
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 80_000,
+            calibration: early,
+            window: 100_000,
+            reservedTokens: 0
+        ))
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 84_478,
+            calibration: early,
+            window: 100_000,
+            reservedTokens: 0
+        ), "84,478 raw is 80,001 provider tokens at 0.947")
+        // A neutral calibration is the old behaviour exactly: the raw estimate
+        // is the provider's estimate.
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 79_999,
+            calibration: CloudContextCalibration(),
+            window: 100_000,
+            reservedTokens: 0
+        ))
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 80_000,
+            calibration: CloudContextCalibration(),
+            window: 100_000,
+            reservedTokens: 0
+        ))
+        // The reply reserve is compared in the same units: a calibrated prompt
+        // plus the reply budget is what has to fit, not the raw one.
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 70_000,
+            calibration: late,
+            window: 100_000,
+            reservedTokens: 30_000
+        ), "73,290 calibrated + 30,000 reserve does not fit 100k")
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 70_000,
+            calibration: early,
+            window: 100_000,
+            reservedTokens: 30_000
+        ), "66,290 calibrated + 30,000 reserve fits 100k")
+        // No window is still no answer, whatever the scale.
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 1_000_000,
+            calibration: late,
+            window: nil,
+            reservedTokens: 0
         ))
     }
 
@@ -3725,6 +3839,110 @@ final class CloudContextPolicyTests: XCTestCase {
         XCTAssertEqual(
             CloudContextPolicy.summaryResponseTokens(window: 1_048_576),
             CloudContextPolicy.maximumSummaryResponseTokens
+        )
+    }
+
+    func testTheChunkBudgetIsSizedInProviderTokensNotRawCharacters() {
+        // The window is in provider tokens; `characters / 4` is not. At a
+        // learned scale of 1.047 a raw `window * 0.33 * 4` chunk is 34.5% of
+        // the window in the provider's units, and the reply reserve was
+        // under-counted by the same factor. Both are divided by the scale.
+        let late = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        let early = CloudContextCalibration(promptScale: 0.947, samples: 1)
+        // 128,000 * 0.33 * 4 = 168,960 raw; / 1.047 = 161,375.
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(window: 128_000, calibration: late),
+            161_375
+        )
+        // / 0.947 = 178,416 — the other direction, and larger than the raw one.
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(window: 128_000, calibration: early),
+            178_416
+        )
+        // A neutral calibration is the old arithmetic exactly.
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(window: 128_000),
+            168_960
+        )
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(
+                window: 128_000,
+                calibration: CloudContextCalibration()
+            ),
+            168_960
+        )
+        // The reply reserve is converted too. On a window small enough that the
+        // reserve binds, the calibrated room is smaller than the raw one:
+        // 1,024 * 4 / 1.047 = 3,912 characters of room, minus 256 * 4 / 1.047 =
+        // 978 for the reply, 1,100 for the instructions and 256 framing =
+        // 1,578. The raw arithmetic left 1,716 — 138 characters more than the
+        // request can carry, which is the under-count this closes.
+        let instructions = String(repeating: "x", count: 1_100)
+        let small = CloudContextPolicy.chunkCharacterBudget(
+            window: 1_024,
+            previousSummary: nil,
+            previousRecap: nil,
+            instructions: instructions,
+            responseTokens: CloudContextPolicy.summaryResponseTokens(
+                window: 1_024,
+                calibration: late
+            ),
+            calibration: late
+        )
+        XCTAssertEqual(small, 1_578)
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(
+                window: 1_024,
+                previousSummary: nil,
+                previousRecap: nil,
+                instructions: instructions,
+                responseTokens: CloudContextPolicy.summaryResponseTokens(window: 1_024)
+            ),
+            1_716
+        )
+        // On a large window the third-of-window base binds before the reserve
+        // does, so the calibrated base is the answer either way.
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(
+                window: 128_000,
+                previousSummary: nil,
+                previousRecap: nil,
+                instructions: "",
+                responseTokens: 8_000,
+                calibration: late
+            ),
+            161_375
+        )
+    }
+
+    func testTheSummarizerReplyCapIsInProviderTokens() {
+        // `max_tokens` is in provider tokens, so a tenth of the chunk is a
+        // tenth of the PROVIDER chunk: 161,375 characters = 40,343 raw tokens
+        // = 42,239 provider tokens, a tenth of which is 4,223.
+        let late = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        XCTAssertEqual(
+            CloudContextPolicy.summaryResponseTokens(window: 128_000, calibration: late),
+            4_223
+        )
+        // Neutral is the old answer: 168,960 / 4 = 42,240 raw, a tenth = 4,224.
+        XCTAssertEqual(
+            CloudContextPolicy.summaryResponseTokens(window: 128_000),
+            4_224
+        )
+        // The 2,000-token floor still applies on a small window.
+        XCTAssertEqual(
+            CloudContextPolicy.summaryResponseTokens(window: 32_000, calibration: late),
+            2_000
+        )
+        // The budget type carries the calibration through, so a caller cannot
+        // build one from the window alone and get the raw answer.
+        XCTAssertEqual(
+            CloudSummarizerBudget(window: 128_000, calibration: late).maxTokens,
+            4_223
+        )
+        XCTAssertEqual(
+            CloudSummarizerBudget(window: 128_000).maxTokens,
+            4_224
         )
     }
 
