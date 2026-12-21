@@ -1286,7 +1286,7 @@ struct ChatDetailView: View {
                                             .foregroundColor(.secondary)
                                     }
                                 }
-                                .help("Context this conversation is carrying: the prompt the model last ingested plus the tokens generated after it, including reasoning tokens (estimated from the streamed text when the provider omits a completion count). Every backend counts the full prompt the request carried (a cached or pinned prefix is still context the model was given), and cloud turns stay anchored to the provider's last measured count, so this is the latest request's size, not a running total of what each step billed.")
+                                .help("Context this conversation is carrying: the prompt the model last ingested plus the response tokens the next request will carry (reasoning a cloud provider does not resend is excluded, or estimated from the streamed thinking when the provider omits a reasoning token count). Every backend counts the full prompt the request carried (a cached or pinned prefix is still context the model was given), and cloud turns stay anchored to the provider's last measured count, so this is the latest request's size, not a running total of what each step billed.")
                             }
                             if let spend = session?.cumulativeCost, spend > 0 {
                                 Text("•")
