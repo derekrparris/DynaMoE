@@ -529,6 +529,30 @@ fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterBool : FfiConverter {
+    typealias FfiType = Int8
+    typealias SwiftType = Bool
+
+    public static func lift(_ value: Int8) throws -> Bool {
+        return value != 0
+    }
+
+    public static func lower(_ value: Bool) -> Int8 {
+        return value ? 1 : 0
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Bool {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Bool, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterString: FfiConverter {
     typealias SwiftType = String
     typealias FfiType = RustBuffer
@@ -744,6 +768,12 @@ public func FfiConverterTypeDynaMoeEngine_lower(_ value: DynaMoeEngine) -> UInt6
 public protocol DynaMoeTokenizerProtocol: AnyObject, Sendable {
     
     /**
+     * The checkpoint's beginning-of-sequence id, or nil when the tokenizer
+     * does not publish one. Tekken's is `<s>` (1 on the published file).
+     */
+    func bosTokenId()  -> UInt32?
+    
+    /**
      * Builds DeepSeek-V4.1's Engram compressed token map: every token id mapped
      * onto a smaller id space where tokens that normalize alike collapse, so
      * " The", "the" and "THE" hash the same n-gram.
@@ -765,6 +795,33 @@ public protocol DynaMoeTokenizerProtocol: AnyObject, Sendable {
     func decode(ids: [UInt32]) throws  -> String
     
     func encode(text: String) throws  -> [UInt32]
+    
+    /**
+     * Encodes text with NO special-token recognition. A user's message
+     * content goes through this, so a message that literally contains
+     * `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
+     */
+    func encodeOrdinary(text: String) throws  -> [UInt32]
+    
+    /**
+     * The checkpoint's end-of-sequence id, or nil when it publishes none.
+     * Tekken's is `</s>` (2 on the published file).
+     */
+    func eosTokenId()  -> UInt32?
+    
+    /**
+     * Whether this object is a tekken tokenizer. The app asks so a model row
+     * and a loaded turn agree about which file the tokenizer came from.
+     */
+    func isTekken()  -> Bool
+    
+    /**
+     * The id of a named special token, or nil when the vocabulary has no such
+     * token. The turn loop asks for `[THINK]`, `[/THINK]` and `[TOOL_CALLS]`
+     * by name rather than hardcoding ids, so a tokenizer file that renumbers
+     * them is a refusal instead of a wrong marker.
+     */
+    func specialTokenId(name: String)  -> UInt32?
     
 }
 open class DynaMoeTokenizer: DynaMoeTokenizerProtocol, @unchecked Sendable {
@@ -827,7 +884,37 @@ public convenience init(tokenizerPath: String)throws  {
     }
 
     
+    /**
+     * Builds the tokenizer from a Mistral `tekken.json`.
+     *
+     * A separate constructor rather than a sniff inside `new`: `tokenizer.json`
+     * and `tekken.json` are different formats with different id spaces, and a
+     * caller that hands this constructor a `tokenizer.json` should get a
+     * refusal naming the file rather than a half-loaded tokenizer.
+     */
+public static func newTekken(tekkenPath: String)throws  -> DynaMoeTokenizer  {
+    return try  FfiConverterTypeDynaMoeTokenizer_lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
+        uniffiCallStatus in
+    uniffi_dynamoe_core_fn_constructor_dynamoetokenizer_new_tekken(
+        FfiConverterString.lower(tekkenPath),uniffiCallStatus
+    )
+})
+}
+    
 
+    
+    /**
+     * The checkpoint's beginning-of-sequence id, or nil when the tokenizer
+     * does not publish one. Tekken's is `<s>` (1 on the published file).
+     */
+open func bosTokenId() -> UInt32?  {
+    return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dynamoe_core_fn_method_dynamoetokenizer_bos_token_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
     
     /**
      * Builds DeepSeek-V4.1's Engram compressed token map: every token id mapped
@@ -873,6 +960,63 @@ open func encode(text: String)throws  -> [UInt32]  {
     uniffi_dynamoe_core_fn_method_dynamoetokenizer_encode(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Encodes text with NO special-token recognition. A user's message
+     * content goes through this, so a message that literally contains
+     * `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
+     */
+open func encodeOrdinary(text: String)throws  -> [UInt32]  {
+    return try  FfiConverterSequenceUInt32.lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
+        uniffiCallStatus in
+    uniffi_dynamoe_core_fn_method_dynamoetokenizer_encode_ordinary(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The checkpoint's end-of-sequence id, or nil when it publishes none.
+     * Tekken's is `</s>` (2 on the published file).
+     */
+open func eosTokenId() -> UInt32?  {
+    return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dynamoe_core_fn_method_dynamoetokenizer_eos_token_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether this object is a tekken tokenizer. The app asks so a model row
+     * and a loaded turn agree about which file the tokenizer came from.
+     */
+open func isTekken() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dynamoe_core_fn_method_dynamoetokenizer_is_tekken(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The id of a named special token, or nil when the vocabulary has no such
+     * token. The turn loop asks for `[THINK]`, `[/THINK]` and `[TOOL_CALLS]`
+     * by name rather than hardcoding ids, so a tokenizer file that renumbers
+     * them is a refusal instead of a wrong marker.
+     */
+open func specialTokenId(name: String) -> UInt32?  {
+    return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dynamoe_core_fn_method_dynamoetokenizer_special_token_id(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),uniffiCallStatus
     )
 })
 }
@@ -1960,6 +2104,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dynamoe_core_checksum_method_dynamoeengine_get_summary() != 27679) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_bos_token_id() != 27598) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_build_engram_token_map() != 36555) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1969,10 +2116,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_encode() != 8644) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_encode_ordinary() != 48571) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_eos_token_id() != 49950) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_is_tekken() != 46868) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_special_token_id() != 41567) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dynamoe_core_checksum_constructor_dynamoeengine_new() != 42666) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dynamoe_core_checksum_constructor_dynamoetokenizer_new() != 41080) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dynamoe_core_checksum_constructor_dynamoetokenizer_new_tekken() != 8386) {
         return InitializationResult.apiChecksumMismatch
     }
 

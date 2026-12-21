@@ -2,6 +2,8 @@ uniffi::setup_scaffolding!();
 
 pub mod jetspec;
 pub use jetspec::*;
+pub mod tekken;
+use tekken::TekkenBackend;
 
 use memmap2::{Mmap, MmapOptions};
 use safetensors::SafeTensors;
@@ -37,9 +39,21 @@ impl fmt::Display for EngineError {
 
 // MARK: - Tokenizer Engine
 
+/// Which tokenizer file the object was built from.
+///
+/// Two backends, one object: the Hugging Face `tokenizer.json` path every
+/// existing family uses, and Mistral's `tekken.json` (a tiktoken-style byte
+/// BPE whose regular ids are offset by the special-token count). The engine
+/// only ever calls `encode`/`decode`, so the dispatch lives here rather than
+/// in a second UniFFI object the Swift side would have to branch on.
+enum TokenizerBackend {
+    HuggingFace(Tokenizer),
+    Tekken(TekkenBackend),
+}
+
 #[derive(uniffi::Object)]
 pub struct DynaMoeTokenizer {
-    tokenizer: Tokenizer,
+    backend: TokenizerBackend,
 }
 
 #[uniffi::export]
@@ -48,19 +62,94 @@ impl DynaMoeTokenizer {
     pub fn new(tokenizer_path: String) -> Result<Arc<Self>, EngineError> {
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
-        Ok(Arc::new(Self { tokenizer }))
+        Ok(Arc::new(Self { backend: TokenizerBackend::HuggingFace(tokenizer) }))
+    }
+
+    /// Builds the tokenizer from a Mistral `tekken.json`.
+    ///
+    /// A separate constructor rather than a sniff inside `new`: `tokenizer.json`
+    /// and `tekken.json` are different formats with different id spaces, and a
+    /// caller that hands this constructor a `tokenizer.json` should get a
+    /// refusal naming the file rather than a half-loaded tokenizer.
+    #[uniffi::constructor]
+    pub fn new_tekken(tekken_path: String) -> Result<Arc<Self>, EngineError> {
+        let backend = TekkenBackend::from_file(&tekken_path)?;
+        Ok(Arc::new(Self { backend: TokenizerBackend::Tekken(backend) }))
+    }
+
+    /// Whether this object is a tekken tokenizer. The app asks so a model row
+    /// and a loaded turn agree about which file the tokenizer came from.
+    pub fn is_tekken(&self) -> bool {
+        matches!(self.backend, TokenizerBackend::Tekken(_))
+    }
+
+    /// The checkpoint's beginning-of-sequence id, or nil when the tokenizer
+    /// does not publish one. Tekken's is `<s>` (1 on the published file).
+    pub fn bos_token_id(&self) -> Option<u32> {
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer) => tokenizer.get_vocab(true).get("<s>").copied(),
+            TokenizerBackend::Tekken(tekken) => Some(tekken.bos_id()),
+        }
+    }
+
+    /// The checkpoint's end-of-sequence id, or nil when it publishes none.
+    /// Tekken's is `</s>` (2 on the published file).
+    pub fn eos_token_id(&self) -> Option<u32> {
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer) => tokenizer.get_vocab(true).get("</s>").copied(),
+            TokenizerBackend::Tekken(tekken) => Some(tekken.eos_id()),
+        }
+    }
+
+    /// The id of a named special token, or nil when the vocabulary has no such
+    /// token. The turn loop asks for `[THINK]`, `[/THINK]` and `[TOOL_CALLS]`
+    /// by name rather than hardcoding ids, so a tokenizer file that renumbers
+    /// them is a refusal instead of a wrong marker.
+    pub fn special_token_id(&self, name: String) -> Option<u32> {
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer) => tokenizer.get_vocab(true).get(&name).copied(),
+            TokenizerBackend::Tekken(tekken) => tekken.special_id(&name),
+        }
     }
 
     pub fn encode(&self, text: String) -> Result<Vec<u32>, EngineError> {
-        let encoding = self.tokenizer.encode(text, false)
-            .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
-        Ok(encoding.get_ids().to_vec())
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer) => {
+                let encoding = tokenizer.encode(text, false)
+                    .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
+                Ok(encoding.get_ids().to_vec())
+            }
+            TokenizerBackend::Tekken(tekken) => tekken.encode(&text),
+        }
+    }
+
+    /// Encodes text with NO special-token recognition. A user's message
+    /// content goes through this, so a message that literally contains
+    /// `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
+    pub fn encode_ordinary(&self, text: String) -> Result<Vec<u32>, EngineError> {
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer) => {
+                let encoding = tokenizer.encode(text, false)
+                    .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
+                Ok(encoding.get_ids().to_vec())
+            }
+            TokenizerBackend::Tekken(tekken) => {
+                let mut out = Vec::new();
+                tekken.encode_ordinary(&text, &mut out)?;
+                Ok(out)
+            }
+        }
     }
 
     pub fn decode(&self, ids: Vec<u32>) -> Result<String, EngineError> {
-        let text = self.tokenizer.decode(&ids, false)
-            .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
-        Ok(text)
+        match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer) => {
+                let text = tokenizer.decode(&ids, false)
+                    .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
+                Ok(text)
+            }
+            TokenizerBackend::Tekken(tekken) => tekken.decode(&ids),
+        }
     }
 
     /// Builds DeepSeek-V4.1's Engram compressed token map: every token id mapped
@@ -83,19 +172,31 @@ impl DynaMoeTokenizer {
         expected_compressed_vocab_size: u32,
         pad_token_id: u32,
     ) -> Result<EngramTokenMap, EngineError> {
+        // Engram is a DeepSeek-V4.1 feature and that checkpoint ships a
+        // `tokenizer.json`; a tekken tokenizer has no `id_to_token` table to
+        // walk, and answering with a map built from the wrong id space would
+        // silently rehash every n-gram.
+        let tokenizer = match &self.backend {
+            TokenizerBackend::HuggingFace(tokenizer) => tokenizer,
+            TokenizerBackend::Tekken(_) => {
+                return Err(EngineError::TokenizerError {
+                    details: "build_engram_token_map needs a Hugging Face tokenizer.json; this tokenizer is tekken".to_string(),
+                })
+            }
+        };
         let normalizer = engram_normalizer();
-        let vocab_size = self.tokenizer.get_vocab_size(true);
+        let vocab_size = tokenizer.get_vocab_size(true);
         // A new compressed id is handed out in first-seen order as the vocabulary is
         // walked, which is what makes the map reproducible.
         let mut key_to_new: HashMap<String, u32> = HashMap::new();
         let mut lookup = vec![0u32; vocab_size];
         for token_id in 0..vocab_size as u32 {
-            let text = self.tokenizer.decode(&[token_id], false)
+            let text = tokenizer.decode(&[token_id], false)
                 .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
             let key = if text.contains('\u{fffd}') {
                 // A partial UTF-8 byte token: nothing to normalize, so key it by its
                 // raw form.
-                self.tokenizer.id_to_token(token_id).unwrap_or(text)
+                tokenizer.id_to_token(token_id).unwrap_or(text)
             } else {
                 let normalized = normalize_str(&normalizer, &text);
                 if normalized.is_empty() { text } else { normalized }
@@ -298,10 +399,17 @@ fn resolve_model_index(target_path: &Path) -> Option<(WeightIndex, PathBuf)> {
         target_path.parent().unwrap_or(Path::new(""))
     };
 
-    // 2. Direct model.safetensors.index.json
-    let direct_index = search_dir.join("model.safetensors.index.json");
-    if let Some(res) = try_read_index_from_file(&direct_index) {
-        return Some(res);
+    // 2. Direct model.safetensors.index.json, then Mistral's consolidated
+    //    spelling. The consolidated name is checked BY NAME rather than left to
+    //    the *.json scan below: that scan reads every JSON file in the directory
+    //    and parses each one, and `tekken.json` is 1.3M lines -- a 60 MB parse
+    //    that fails serde after reading the whole file. Naming the file keeps a
+    //    Mistral snapshot to one index read.
+    for candidate in ["model.safetensors.index.json", "consolidated.safetensors.index.json"] {
+        let direct_index = search_dir.join(candidate);
+        if let Some(res) = try_read_index_from_file(&direct_index) {
+            return Some(res);
+        }
     }
 
     // 3. Hugging Face hub root containing snapshots/
@@ -340,6 +448,24 @@ fn parse_layer_and_expert(name: &str) -> (String, Option<u32>, Option<u32>) {
     if name.starts_with("mtp.") || name.starts_with("visual.") {
         let cat = if name.starts_with("mtp.") { "Multi-Token Prediction" } else { "Vision" };
         return (cat.to_string(), None, None);
+    }
+
+    // Mistral 5's consolidated checkpoints spell the same two sidecars
+    // differently: `mtp_layers.N.*` / `mtp_linear.*` / `mtp_norm*` for the MTP
+    // head, and `vision_encoder.*` / `vision_language_adapter.*` /
+    // `patch_merger.*` / `pre_mm_projector_norm.*` for the Pixtral tower. None
+    // of them is a backbone layer, and counting them as one inflated the
+    // layer count by 30 (the tower's own 30 blocks) and put the MTP head's
+    // experts into the backbone's expert map.
+    if name.starts_with("mtp_") {
+        return ("Multi-Token Prediction".to_string(), None, None);
+    }
+    if name.starts_with("vision_encoder.")
+        || name.starts_with("vision_language_adapter.")
+        || name.starts_with("patch_merger.")
+        || name.starts_with("pre_mm_projector_norm.")
+    {
+        return ("Vision".to_string(), None, None);
     }
 
     // Gemma 4 multimodal wrapper: vision/audio towers and the embedding projector
@@ -2744,7 +2870,7 @@ mod tests {
           }
         }"#;
         let tokenizer = Tokenizer::from_bytes(json.as_bytes()).unwrap();
-        let engine = DynaMoeTokenizer { tokenizer };
+        let engine = DynaMoeTokenizer { backend: TokenizerBackend::HuggingFace(tokenizer) };
 
         let map = engine.build_engram_token_map(0, 0).unwrap();
         // Hello / hello / HELLO / héllo all normalize to "hello"; the / the collapse
@@ -2774,7 +2900,7 @@ mod tests {
           "model": {"type": "WordLevel", "vocab": {" a": 0, "b": 1}, "unk_token": "<unk>"}
         }"#;
         let engine = DynaMoeTokenizer {
-            tokenizer: Tokenizer::from_bytes(json.as_bytes()).unwrap(),
+            backend: TokenizerBackend::HuggingFace(Tokenizer::from_bytes(json.as_bytes()).unwrap()),
         };
         let error = engine.build_engram_token_map(99_092, 0).unwrap_err();
         assert!(format!("{error}").contains("engram_compressed_vocab_size"));
