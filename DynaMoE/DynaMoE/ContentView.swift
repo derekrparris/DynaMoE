@@ -8059,8 +8059,9 @@ struct ContentView: View {
                     )
                     // The header reports this prompt in the provider's own
                     // units, through the learned `promptScale`; the pre-flight
-                    // decides on the same figure, so the 80% the header paints
-                    // is the 80% that fires the pass. A raw `characters / 4`
+                    // decides on the same figure, so the header's percentage
+                    // and the compaction threshold are measured in the same
+                    // units. A raw `characters / 4`
                     // estimate is 50% high on prose and 40% low on code for the
                     // same provider, so comparing it to the window made the
                     // trigger depend on the content mix rather than the window.

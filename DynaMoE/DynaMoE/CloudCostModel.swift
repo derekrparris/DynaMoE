@@ -405,10 +405,11 @@ public nonisolated enum CloudContextPolicy {
     /// per-model value. 0 disables auto-compaction.
     public static let globalWindowKey = "dynamoe_cloud_context_window_tokens"
 
-    /// Compact when the assembled prompt would use this much of the window.
-    /// This is the share left after the default reply reserve
-    /// (`replyBudgetResolution` caps the default budget at the other 20%);
-    /// a lowered reply budget moves the compaction threshold later.
+    /// The safety share used when no reply budget is sent (`reservedTokens == 0`)
+    /// and the share the default reply reserve leaves below the compaction
+    /// threshold. `replyBudgetResolution` caps the default budget at the other
+    /// 20%, so a request carrying it still compacts just past this fraction; a
+    /// lowered reply budget moves the threshold later.
     public static let autoCompactFraction = 0.8
 
     /// Below this a "window" is a units mistake, not a context size.
@@ -1090,12 +1091,17 @@ public nonisolated enum CloudContextPolicy {
     /// estimate against the window instead, so the percentage the reader saw
     /// and the moment the app compacted disagreed by the scale — a raw estimate
     /// 50% high on prose compacted at ~53% of the window in provider units, and
-    /// one 40% low on code compacted at ~112%. Scaling here is what makes the
-    /// 80% the header paints the same 80% that fires the pass.
+    /// one 40% low on code compacted at ~112%. Scaling here is what keeps the
+    /// header's percentage and the compaction threshold in the same units, so
+    /// a header reading near the threshold means the same thing in both.
     ///
     /// This is the THRESHOLD decision, and it is the one that has to be in
-    /// provider units: the header paints the prompt in those units, so the 80%
-    /// the reader sees is the 80% that fires the pass. The rewrite FLOOR is a
+    /// provider units: the header paints the prompt in those units, so the
+    /// percentage the reader sees is compared in the units the reply reserve
+    /// is measured in. The threshold moves with that reserve: the default 20%
+    /// reserve fires just past 80%, a lowered Max Output Tokens setting fires
+    /// later at `window - reserve`, and a zero reserve keeps the 80% fraction.
+    /// The rewrite FLOOR is a
     /// different comparison and stays raw — see
     /// `CloudCompactionAttempts.shouldAttemptPreflight(projectedTokens:)` for
     /// why a floor in provider units drifts when the scale is re-learned
