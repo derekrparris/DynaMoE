@@ -64,27 +64,37 @@ nonisolated public enum NemoChonkElement {
     /// E4M3 is 1 sign, 4 exponent (bias 7), 3 mantissa. Normal values are
     /// `(1 + m/8) * 2^(e-7)` for e in 1...14, plus the e=15 range up to 448
     /// (m=6); subnormals are `m * 2^-9` for e=0.
+    ///
+    /// Bit manipulation, not `log2`/`exp2f`: the MXFP8 load-time conversion
+    /// calls this once per weight element (1.2 G of them), and a transcendental
+    /// pair per element is the whole cost of opening the checkpoint.
     public static func roundToE4M3(_ value: Float) -> Float {
-        let sign: Float = value.sign == .minus ? -1 : 1
-        let a = abs(value)
-        if a == 0 || a.isNaN { return a.isNaN ? value : 0 }
-        if a >= e4m3Max { return sign * e4m3Max }
-        // Subnormal range: below 2^-6.
-        if a < 0.015625 {
-            let m = (a / 0.001953125).rounded(.toNearestOrEven) // 2^-9
-            if m == 0 { return sign * 0 }
-            if m >= 8 { return sign * 0.015625 } // rounded up to the smallest normal
-            return sign * m * 0.001953125
+        let bits = value.bitPattern
+        let sign = bits & 0x8000_0000
+        let magnitude = bits & 0x7FFF_FFFF
+        if magnitude > 0x7F80_0000 { return value } // NaN stays NaN
+        if magnitude >= 0x43E0_0000 { return Float(bitPattern: sign | 0x43E0_0000) } // >= 448
+        if magnitude < 0x3C80_0000 {
+            // Subnormal range: below 2^-6. `value * 512` is exact, so the
+            // nearest-even integer is the E4M3 subnormal code.
+            let m = (value * 512).rounded(.toNearestOrEven)
+            if m == 0 { return Float(bitPattern: sign) }
+            if m >= 8 { return Float(bitPattern: sign | 0x3C80_0000) } // 2^-6
+            let magnitude = m * 0.001953125 // m * 2^-9
+            return sign != 0 ? -magnitude : magnitude
         }
-        // Normal range: find e with 2^e <= a < 2^(e+1).
-        var e = Int(floor(log2(a)))
-        var m = ((a / exp2f(Float(e))) - 1) * 8
-        m = m.rounded(.toNearestOrEven)
-        if m >= 8 { m = 0; e += 1 }
-        // The largest finite value is 1.75 * 2^8 = 448; anything above
-        // saturates rather than becoming the NaN encoding.
-        if e > 8 || (e == 8 && m > 6) { return sign * e4m3Max }
-        return sign * (1 + m / 8) * exp2f(Float(e))
+        // Normal range: round the mantissa to 3 bits (round-to-nearest-even).
+        var e = Int((magnitude >> 23) & 0xFF) - 127
+        let mantissa = magnitude & 0x7F_FFFF
+        let top3 = mantissa >> 20
+        let rest = mantissa & 0xF_FFFF
+        var m = top3
+        if rest > 0x8_0000 || (rest == 0x8_0000 && (top3 & 1) == 1) { m += 1 }
+        if m == 8 { m = 0; e += 1 }
+        if e > 8 || (e == 8 && m > 6) { return Float(bitPattern: sign | 0x43E0_0000) }
+        // (1 + m/8) * 2^e is exactly the float32 with exponent e and mantissa
+        // m in its top three bits.
+        return Float(bitPattern: sign | UInt32(e + 127) << 23 | UInt32(m) << 20)
     }
 
     /// The 256 E4M3 values, indexed by their 8-bit code. Code 0x7F / 0xFF are

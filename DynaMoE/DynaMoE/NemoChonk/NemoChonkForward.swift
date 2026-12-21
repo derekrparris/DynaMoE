@@ -508,7 +508,7 @@ nonisolated public struct NemoChonkSparseMQA {
     public static func forward(
         hidden: [Float], state: NemoChonkSparseState, block: NemoChonkBlock,
         config: NemoChonkConfig, weights: NemoChonkWeightSource, position: Int
-    ) throws -> [Float] {
+    ) throws -> (output: [Float], selected: [Int]) {
         let s = block.mixerSublayer
         let dim = config.dim
         let headDim = config.headDim
@@ -610,7 +610,7 @@ nonisolated public struct NemoChonkSparseMQA {
 
         // 6. wo
         let wo = try weights.matrix("layers.\(s).attention.wo.weight")
-        return NemoChonkMath.matvec(wo, attention, rows: dim, columns: nHeads * headDim)
+        return (NemoChonkMath.matvec(wo, attention, rows: dim, columns: nHeads * headDim), selected)
     }
 }
 
@@ -628,7 +628,7 @@ nonisolated public struct NemoChonkFFN {
     public static func moe(
         ffnInput: [Float], shortcut: [Float], block: NemoChonkBlock,
         config: NemoChonkConfig, weights: NemoChonkWeightSource
-    ) throws -> [Float] {
+    ) throws -> (output: [Float], experts: [Int], weights: [Float]) {
         let s = block.mixerSublayer
         let dim = config.dim
         let moe = config.moe
@@ -685,7 +685,7 @@ nonisolated public struct NemoChonkFFN {
 
         var out = [Float](repeating: 0, count: dim)
         for i in 0..<dim { out[i] = routedOut[i] + sharedOut[i] }
-        return out
+        return (out, selected.map { Int($0) }, expertWeights)
     }
 
     /// Runs one position through a dense clamped-ReLU² MLP.
@@ -714,6 +714,19 @@ nonisolated public final class NemoChonkCPUForward {
     /// Called after each block completes, for the golden comparison. Off in
     /// production: it is a diagnostic seam, like Inkling's `onVisitComplete`.
     public var onBlockComplete: ((_ blockIndex: Int, _ output: [Float]) -> Void)?
+    /// Called when a MoE block's router has selected its experts, with the
+    /// ids and their renormalized weights. A diagnostic seam.
+    public var onRouterSelected: ((_ blockIndex: Int, _ experts: [Int], _ weights: [Float]) -> Void)?
+    /// Called when a sparse block's indexer has selected its causal top-k rows.
+    public var onIndexerSelected: ((_ blockIndex: Int, _ selected: [Int]) -> Void)?
+    /// The last selection each MoE block's router made, for the golden
+    /// comparison. Cleared by `reset()`.
+    public private(set) var routerSelections: [Int: (experts: [Int], weights: [Float])] = [:]
+    /// The last selection each sparse block's indexer made.
+    public private(set) var indexerSelections: [Int: [Int]] = [:]
+    /// The final hidden row (after the readout and the final norm) the last
+    /// `forwardToken` produced. A diagnostic seam.
+    public private(set) var lastHidden: [Float] = []
 
     public init(
         config: NemoChonkConfig,
@@ -738,6 +751,8 @@ nonisolated public final class NemoChonkCPUForward {
     /// Drops the sequence so the next forward starts at position 0.
     public func reset() {
         sequence.reset()
+        routerSelections.removeAll()
+        indexerSelections.removeAll()
     }
 
     /// Runs one position and returns its logits.
@@ -769,6 +784,7 @@ nonisolated public final class NemoChonkCPUForward {
         }
         let hidden = try forwardHidden(position: position)
         sequence.positions = position + 1
+        lastHidden = hidden
         return try weights.logits(hidden)
     }
 
@@ -809,10 +825,13 @@ nonisolated public final class NemoChonkCPUForward {
                     config: config, weights: weights
                 )
             case .sparse:
-                mixerOutput = try NemoChonkSparseMQA.forward(
+                let sparse = try NemoChonkSparseMQA.forward(
                     hidden: mixerInput, state: sequence.sparse[block.index], block: block,
                     config: config, weights: weights, position: position
                 )
+                mixerOutput = sparse.output
+                indexerSelections[block.index] = sparse.selected
+                onIndexerSelected?(block.index, sparse.selected)
             }
             // Write the mixer update.
             let attnWriteLogit = try weights.vector("layers.\(s).attention_connection.writer.write_logit")
@@ -838,10 +857,13 @@ nonisolated public final class NemoChonkCPUForward {
                 if block.ffn == .moe {
                     // The router and routed experts read the SHORTCUT stream
                     // (read at the block input), not the FFN-normed input.
-                    ffnOutput = try NemoChonkFFN.moe(
+                    let moe = try NemoChonkFFN.moe(
                         ffnInput: ffnInput, shortcut: shortcut, block: block,
                         config: config, weights: weights
                     )
+                    ffnOutput = moe.output
+                    routerSelections[block.index] = (moe.experts, moe.weights)
+                    onRouterSelected?(block.index, moe.experts, moe.weights)
                 } else {
                     ffnOutput = try NemoChonkFFN.dense(
                         input: ffnInput, block: block, config: config, weights: weights

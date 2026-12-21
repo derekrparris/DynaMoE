@@ -269,6 +269,9 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
     }
 
     public func expertMatrix(_ name: String) throws -> [Float] {
+        // Deliberately NOT cached: a token touches 280 routed experts (7 GB of
+        // Float) and the dense trunk already fills most of the cache budget,
+        // so an expert LRU would evict the dense matrices every token re-reads.
         let ref = try tensor(name)
         guard ref.shape.count == 2 else {
             throw NemoChonkForwardError.shapeMismatch("\(name) is \(ref.shape), not 2-D")
