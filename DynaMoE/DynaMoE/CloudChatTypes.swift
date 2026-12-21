@@ -309,7 +309,9 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
     /// assembler never replays prior `thinkingContent` to the provider, so they
     /// are not part of the context the next request carries. `contextCompletionTokens`
     /// subtracts them for the header odometer while pricing keeps the full
-    /// completion count.
+    /// completion count. A gateway that streams thinking but omits the column
+    /// relies on the caller's scaled thinking estimate through
+    /// `carriedCompletionTokens(estimatedHiddenReasoningTokens:)`.
     public let reasoningTokens: Int?
 
     /// Whether `promptTokens` was rebuilt from Anthropic's three-way split,
@@ -349,9 +351,31 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
     /// The completion tokens that remain in the conversation for the next
     /// request: everything except reasoning the provider did not retain in its
     /// own history. Nil when the completion count itself is absent.
+    ///
+    /// When the provider publishes a reasoning column, that count is used.
+    /// Gateways that stream `reasoning_content` but report only
+    /// `completion_tokens` leave the reasoning column absent; callers that
+    /// know how much hidden reasoning the turn produced pass a scaled
+    /// estimate through `carriedCompletionTokens(estimatedHiddenReasoningTokens:)`
+    /// instead. An explicitly reported zero is trusted as zero.
     public var contextCompletionTokens: Int? {
+        carriedCompletionTokens()
+    }
+
+    /// The carried completion with a fallback hidden-reasoning deduction for
+    /// providers that omit a reasoning token count.
+    public func carriedCompletionTokens(
+        estimatedHiddenReasoningTokens: Int? = nil
+    ) -> Int? {
         guard let completionTokens else { return nil }
-        let hidden = max(0, reasoningTokens ?? 0)
+        let hidden: Int
+        if let reasoningTokens {
+            hidden = max(0, reasoningTokens)
+        } else if let estimatedHiddenReasoningTokens {
+            hidden = max(0, estimatedHiddenReasoningTokens)
+        } else {
+            hidden = 0
+        }
         return max(0, completionTokens - hidden)
     }
 
@@ -397,6 +421,10 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
     /// the prompt by exactly the cache split, so the billed total and the
     /// `cached` figure beside it stop adding up. A later block that names no
     /// cache columns therefore leaves an earlier three-way split's total alone.
+    ///
+    /// The reasoning column follows the decoder's preference for a positive
+    /// reading: a later chunk that sends an explicit zero (or omits the
+    /// column) cannot erase an earlier positive count.
     public func merging(_ newer: CloudUsage) -> CloudUsage {
         // A later block that repeats `input_tokens` without a non-zero cache
         // split (either omitting the cache keys or emitting them as zero)
@@ -415,7 +443,7 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
             totalTokens: newer.totalTokens ?? totalTokens,
             cachedTokens: keepsEarlierSplit ? (cachedTokens ?? newer.cachedTokens) : (newer.cachedTokens ?? cachedTokens),
             cacheWriteTokens: keepsEarlierSplit ? (cacheWriteTokens ?? newer.cacheWriteTokens) : (newer.cacheWriteTokens ?? cacheWriteTokens),
-            reasoningTokens: newer.reasoningTokens ?? reasoningTokens
+            reasoningTokens: Self.mergedReasoningTokens(earlier: reasoningTokens, newer: newer.reasoningTokens)
         )
         merged.inputTokensExcludeCache = keepsEarlierPrompt
             ? inputTokensExcludeCache
@@ -424,6 +452,12 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
             ? inputTokensFromInputColumn
             : newer.inputTokensFromInputColumn
         return merged
+    }
+
+    private static func mergedReasoningTokens(earlier: Int?, newer: Int?) -> Int? {
+        if let newer, newer > 0 { return newer }
+        if let earlier, earlier > 0 { return earlier }
+        return newer ?? earlier
     }
 
     enum CodingKeys: String, CodingKey {
