@@ -3307,45 +3307,40 @@ final class CloudCompactionAttemptsTests: XCTestCase {
     }
 
     func testTheRewriteFloorAndTheProjectionShareOneUnit() {
-        // The floor a rewrite records is the calibrated anchor the odometer was
-        // reseeded with, and the projection a later pre-flight compares against
-        // it is calibrated the same way. A raw floor against a calibrated
-        // projection (or the reverse) moves the reopen point by the learned
-        // scale: at 1.047 the gate would reopen ~4.5% early, at 0.947 it would
-        // need ~5.6% more raw growth than the rewrite actually left.
-        let calibration = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        // The floor a rewrite records is the RAW rewritten estimate, and the
+        // projection a later pre-flight compares against it is raw too. The
+        // learned `promptScale` is re-fitted on every reconciled step, so a
+        // floor stored in provider units and a projection measured a step later
+        // are in different scales whenever the content mix moves: at a scale
+        // that drifts from 1.0 to 1.1, a calibrated floor reopens the gate 10%
+        // early with no real growth. Raw-to-raw is scale-invariant.
         var attempts = CloudCompactionAttempts()
         attempts.beginPreflight()
+        attempts.recordRewrite(promptTokens: 80_000)
+        XCTAssertEqual(attempts.promptTokensAtLastRewrite, 80_000)
+        XCTAssertFalse(attempts.shouldAttemptPreflight(projectedTokens: 80_000))
+        XCTAssertTrue(attempts.shouldAttemptPreflight(projectedTokens: 80_001))
+
+        // The drift the raw floor removes: the same rewrite, the same
+        // projection, but the scale re-learned between them. A calibrated
+        // floor would have reopened the gate at 80,000 raw because 88,000
+        // provider tokens exceeds 83,760 — with no growth at all.
+        let before = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        let after = CloudContextCalibration(promptScale: 1.1, samples: 2)
         let rawRewritten = 80_000
-        attempts.recordRewrite(
-            promptTokens: calibration.scaledPromptEstimate(rawRewritten)
+        XCTAssertGreaterThan(
+            after.scaledPromptEstimate(rawRewritten),
+            before.scaledPromptEstimate(rawRewritten),
+            "the scale moved, which is the whole point of the case"
         )
-        XCTAssertEqual(attempts.promptTokensAtLastRewrite, 83_760)
-        // The raw figure the rewrite left is BELOW the floor in provider units,
-        // so it must not reopen the gate; the calibrated figure one token
-        // above it must.
-        XCTAssertFalse(attempts.shouldAttemptPreflight(
-            projectedTokens: calibration.scaledPromptEstimate(rawRewritten)
-        ))
-        XCTAssertTrue(attempts.shouldAttemptPreflight(
-            projectedTokens: calibration.scaledPromptEstimate(rawRewritten) + 1
-        ))
-        // The same raw numbers with a sub-1 scale: the floor is 75,760, and
-        // the raw 80,000 that used to reopen the gate is now 75,760 in provider
-        // units — equal, not greater.
-        let low = CloudContextCalibration(promptScale: 0.947, samples: 1)
-        var lowAttempts = CloudCompactionAttempts()
-        lowAttempts.beginPreflight()
-        lowAttempts.recordRewrite(
-            promptTokens: low.scaledPromptEstimate(rawRewritten)
+        var drifted = CloudCompactionAttempts()
+        drifted.beginPreflight()
+        drifted.recordRewrite(promptTokens: rawRewritten)
+        XCTAssertFalse(
+            drifted.shouldAttemptPreflight(projectedTokens: rawRewritten),
+            "a re-learned scale must not reopen the gate with no growth"
         )
-        XCTAssertEqual(lowAttempts.promptTokensAtLastRewrite, 75_760)
-        XCTAssertFalse(lowAttempts.shouldAttemptPreflight(
-            projectedTokens: low.scaledPromptEstimate(rawRewritten)
-        ))
-        XCTAssertTrue(lowAttempts.shouldAttemptPreflight(
-            projectedTokens: low.scaledPromptEstimate(rawRewritten) + 1
-        ))
+        XCTAssertTrue(drifted.shouldAttemptPreflight(projectedTokens: rawRewritten + 1))
     }
 
     func testTheCheapGateAgreesWithTheFullOne() {
@@ -3469,11 +3464,12 @@ final class CloudContextPolicyTests: XCTestCase {
         // The header reports the prompt in the provider's units, through the
         // learned `promptScale`. The pre-flight used the raw `characters / 4`
         // estimate, so the 80% the header painted and the 80% that fired the
-        // pass disagreed by the scale. A raw projection of 76,409 against a
+        // pass disagreed by the scale. A raw projection of 76,400 against a
         // 100k window is 79,991 provider tokens at scale 1.047 (below the
-        // threshold) and 72,359 at 0.947 (well below it); the same raw figure
-        // must NOT compact either way, while a raw figure whose calibrated
-        // value reaches 80,000 must.
+        // threshold) and 72,351 at 0.947 (well below it); 76,409 is the first
+        // raw figure that reaches 80,000 at 1.047. The same raw figure must NOT
+        // compact either way, while a raw figure whose calibrated value reaches
+        // 80,000 must.
         let late = CloudContextCalibration(promptScale: 1.047, samples: 1)
         let early = CloudContextCalibration(promptScale: 0.947, samples: 1)
         XCTAssertFalse(CloudContextPolicy.shouldCompact(
@@ -3843,6 +3839,110 @@ final class CloudContextPolicyTests: XCTestCase {
         XCTAssertEqual(
             CloudContextPolicy.summaryResponseTokens(window: 1_048_576),
             CloudContextPolicy.maximumSummaryResponseTokens
+        )
+    }
+
+    func testTheChunkBudgetIsSizedInProviderTokensNotRawCharacters() {
+        // The window is in provider tokens; `characters / 4` is not. At a
+        // learned scale of 1.047 a raw `window * 0.33 * 4` chunk is 34.5% of
+        // the window in the provider's units, and the reply reserve was
+        // under-counted by the same factor. Both are divided by the scale.
+        let late = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        let early = CloudContextCalibration(promptScale: 0.947, samples: 1)
+        // 128,000 * 0.33 * 4 = 168,960 raw; / 1.047 = 161,375.
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(window: 128_000, calibration: late),
+            161_375
+        )
+        // / 0.947 = 178,416 — the other direction, and larger than the raw one.
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(window: 128_000, calibration: early),
+            178_416
+        )
+        // A neutral calibration is the old arithmetic exactly.
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(window: 128_000),
+            168_960
+        )
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(
+                window: 128_000,
+                calibration: CloudContextCalibration()
+            ),
+            168_960
+        )
+        // The reply reserve is converted too. On a window small enough that the
+        // reserve binds, the calibrated room is smaller than the raw one:
+        // 1,024 * 4 / 1.047 = 3,912 characters of room, minus 256 * 4 / 1.047 =
+        // 978 for the reply, 1,100 for the instructions and 256 framing =
+        // 1,578. The raw arithmetic left 1,716 — 138 characters more than the
+        // request can carry, which is the under-count this closes.
+        let instructions = String(repeating: "x", count: 1_100)
+        let small = CloudContextPolicy.chunkCharacterBudget(
+            window: 1_024,
+            previousSummary: nil,
+            previousRecap: nil,
+            instructions: instructions,
+            responseTokens: CloudContextPolicy.summaryResponseTokens(
+                window: 1_024,
+                calibration: late
+            ),
+            calibration: late
+        )
+        XCTAssertEqual(small, 1_578)
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(
+                window: 1_024,
+                previousSummary: nil,
+                previousRecap: nil,
+                instructions: instructions,
+                responseTokens: CloudContextPolicy.summaryResponseTokens(window: 1_024)
+            ),
+            1_716
+        )
+        // On a large window the third-of-window base binds before the reserve
+        // does, so the calibrated base is the answer either way.
+        XCTAssertEqual(
+            CloudContextPolicy.chunkCharacterBudget(
+                window: 128_000,
+                previousSummary: nil,
+                previousRecap: nil,
+                instructions: "",
+                responseTokens: 8_000,
+                calibration: late
+            ),
+            161_375
+        )
+    }
+
+    func testTheSummarizerReplyCapIsInProviderTokens() {
+        // `max_tokens` is in provider tokens, so a tenth of the chunk is a
+        // tenth of the PROVIDER chunk: 161,375 characters = 40,343 raw tokens
+        // = 42,239 provider tokens, a tenth of which is 4,223.
+        let late = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        XCTAssertEqual(
+            CloudContextPolicy.summaryResponseTokens(window: 128_000, calibration: late),
+            4_223
+        )
+        // Neutral is the old answer: 168,960 / 4 = 42,240 raw, a tenth = 4,224.
+        XCTAssertEqual(
+            CloudContextPolicy.summaryResponseTokens(window: 128_000),
+            4_224
+        )
+        // The 2,000-token floor still applies on a small window.
+        XCTAssertEqual(
+            CloudContextPolicy.summaryResponseTokens(window: 32_000, calibration: late),
+            2_000
+        )
+        // The budget type carries the calibration through, so a caller cannot
+        // build one from the window alone and get the raw answer.
+        XCTAssertEqual(
+            CloudSummarizerBudget(window: 128_000, calibration: late).maxTokens,
+            4_223
+        )
+        XCTAssertEqual(
+            CloudSummarizerBudget(window: 128_000).maxTokens,
+            4_224
         )
     }
 

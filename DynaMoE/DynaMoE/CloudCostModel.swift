@@ -320,10 +320,15 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
     /// left behind: below that there is nothing the last summary did not
     /// already cover, and above it the conversation has genuinely refilled.
     ///
-    /// Both figures must be in the same units — the provider-calibrated prompt
-    /// size the threshold is decided on, not the raw `characters / 4` estimate.
-    /// A raw projection against a calibrated floor (or the reverse) moves the
-    /// reopen point by the learned scale.
+    /// Both figures are RAW `characters / 4` estimates, not provider-calibrated
+    /// tokens. The learned `promptScale` is re-fitted on every reconciled step
+    /// (`CloudContextCalibration.recordPrompt`), so a floor stored in provider
+    /// units and a projection measured a step later are in different scales
+    /// whenever the content mix moves — the same drift this gate exists to
+    /// avoid, just smaller. Comparing raw to raw is scale-invariant by
+    /// construction: `scaledPromptEstimate` is monotonic in the raw value, so
+    /// the order of two raw sizes does not depend on the scale in force when
+    /// either was measured.
     public func shouldAttemptPreflight(projectedTokens: Int) -> Bool {
         guard !preflightAttempted else { return false }
         guard historyWasRewritten else { return true }
@@ -361,12 +366,17 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
         overflowAttempted = true
     }
 
-    /// Records a pass that replaced the history. `promptTokens` is the size the
-    /// rewritten prompt LEFT behind, not the size the pass was deciding about:
-    /// it becomes the floor a later pre-flight has to exceed, and the surviving
-    /// prompt is what following steps actually send. It is the calibrated
-    /// figure the odometer was reseeded with, so the floor and the projection
-    /// it is compared against share one unit.
+    /// Records a pass that replaced the history. `promptTokens` is the RAW
+    /// `characters / 4` estimate of the size the rewritten prompt LEFT behind,
+    /// not the size the pass was deciding about: it becomes the floor a later
+    /// pre-flight has to exceed, and the surviving prompt is what following
+    /// steps actually send.
+    ///
+    /// Raw, not calibrated — see `shouldAttemptPreflight(projectedTokens:)`.
+    /// The odometer is reseeded with the calibrated figure separately
+    /// (`CloudContextTracker.reanchorAfterCompaction`), and that figure is for
+    /// display; the floor is for a comparison whose two sides must share a
+    /// scale even when the scale is re-learned between them.
     ///
     /// The in-flight attempt is released here rather than left spent: a pass
     /// that SUCCEEDED is not a pending question, and a later pre-flight is a new
@@ -1076,11 +1086,13 @@ public nonisolated enum CloudContextPolicy {
     /// one 40% low on code compacted at ~112%. Scaling here is what makes the
     /// 80% the header paints the same 80% that fires the pass.
     ///
-    /// The caller must use the same calibrated figure for
-    /// `CloudCompactionAttempts.shouldAttemptPreflight(projectedTokens:)` and
-    /// `recordRewrite(promptTokens:)`: the floor a later pre-flight has to grow
-    /// past is only comparable to the projection when both are in the same
-    /// units.
+    /// This is the THRESHOLD decision, and it is the one that has to be in
+    /// provider units: the header paints the prompt in those units, so the 80%
+    /// the reader sees is the 80% that fires the pass. The rewrite FLOOR is a
+    /// different comparison and stays raw — see
+    /// `CloudCompactionAttempts.shouldAttemptPreflight(projectedTokens:)` for
+    /// why a floor in provider units drifts when the scale is re-learned
+    /// between the rewrite and the next pre-flight.
     public static func shouldCompact(
         projectedPromptTokens: Int,
         calibration: CloudContextCalibration,
@@ -1415,13 +1427,25 @@ public nonisolated enum CloudContextPolicy {
     /// path uses. A third of the window leaves room for the digest being folded
     /// in, the pass instructions, and the summary itself.
     ///
+    /// The window is in PROVIDER tokens, and `characters / 4` is not: the
+    /// learned `promptScale` is the factor between them. Dividing by it is what
+    /// keeps "a third of the window" a third of the window — at a scale of
+    /// 1.047 a raw `window * 0.33 * 4` chunk is 34.5% of the window in the
+    /// provider's units, and a pass sized that way can be refused for a prompt
+    /// the caller believed fitted. A neutral calibration (no scale learned yet)
+    /// is the old arithmetic exactly.
+    ///
     /// The window is a hand-typed value, so the arithmetic is done in `Double`
     /// and clamped before the conversion: `Int(Double(window) * 0.33) * 4`
     /// traps on a window near `Int.max`, and a budget that large is a units
     /// mistake rather than a chunk anybody can send.
-    public static func chunkCharacterBudget(window: Int?) -> Int {
+    public static func chunkCharacterBudget(
+        window: Int?,
+        calibration: CloudContextCalibration = CloudContextCalibration()
+    ) -> Int {
         guard let window, window >= minimumPlausibleWindow else { return 24_000 }
-        let scaled = (Double(window) * 0.33 * 4).rounded(.down)
+        let scale = calibration.effectivePromptScale
+        let scaled = (Double(window) * 0.33 * 4 / scale).rounded(.down)
         let ceiling = Double(maximumChunkCharacters)
         return max(4_000, Int(min(scaled, ceiling)))
     }
@@ -1433,23 +1457,33 @@ public nonisolated enum CloudContextPolicy {
     ///
     /// Returns `0` when those fixed occupants already fill the window so the
     /// caller refuses before sending a guaranteed 400.
+    ///
+    /// The window and the reply budget are in PROVIDER tokens; the summary,
+    /// recap, instructions and framing are already characters. `promptScale`
+    /// converts the first pair into the second, so the reservation is the room
+    /// the request really has rather than the room it would have at four
+    /// characters per provider token. Reserving `responseTokens * 4` characters
+    /// under-counted the reply by the scale and left the chunk that much too
+    /// large.
     public static func chunkCharacterBudget(
         window: Int?,
         previousSummary: String?,
         previousRecap: String?,
         instructions: String,
-        responseTokens: Int
+        responseTokens: Int,
+        calibration: CloudContextCalibration = CloudContextCalibration()
     ) -> Int {
-        let base = chunkCharacterBudget(window: window)
+        let base = chunkCharacterBudget(window: window, calibration: calibration)
         guard let window, window >= minimumPlausibleWindow else { return base }
+        let scale = calibration.effectivePromptScale
         let summaryChars = (previousSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).count
         let recapChars = (previousRecap ?? "").trimmingCharacters(in: .whitespacesAndNewlines).count
-        let reserved = Double(max(0, responseTokens)) * 4.0
+        let reserved = Double(max(0, responseTokens)) * 4.0 / scale
             + Double(summaryChars)
             + Double(recapChars)
             + Double(instructions.count)
             + 256.0
-        let remaining = (Double(window) * 4.0 - reserved).rounded(.down)
+        let remaining = (Double(window) * 4.0 / scale - reserved).rounded(.down)
         guard remaining.isFinite, remaining > 0 else { return 0 }
         let cappedRemaining = remaining < Double(Int.max) ? Int(remaining) : Int.max
         return min(base, cappedRemaining)
@@ -1466,9 +1500,18 @@ public nonisolated enum CloudContextPolicy {
     /// Scales from 2,000 up to `maximumSummaryResponseTokens` (10% of the
     /// chunk's estimated tokens, bounded by a quarter of the window for small
     /// models and by the output ceiling for large ones).
-    public static func summaryResponseTokens(window: Int?) -> Int {
-        let chunkTokens = chunkCharacterBudget(window: window) / 4
-        let proportion = min(maximumSummaryResponseTokens, max(2_000, chunkTokens / 10))
+    ///
+    /// `max_tokens` is in provider tokens, so the chunk's size is converted
+    /// through the same `promptScale` the chunk budget was sized with: a tenth
+    /// of the raw estimate is a tenth of the provider's chunk only at a neutral
+    /// calibration.
+    public static func summaryResponseTokens(
+        window: Int?,
+        calibration: CloudContextCalibration = CloudContextCalibration()
+    ) -> Int {
+        let chunkTokens = chunkCharacterBudget(window: window, calibration: calibration) / 4
+        let providerChunkTokens = calibration.scaledPromptEstimate(chunkTokens)
+        let proportion = min(maximumSummaryResponseTokens, max(2_000, providerChunkTokens / 10))
         guard let window, window >= minimumPlausibleWindow else { return proportion }
         // The window is hand-typed, so the conversion is guarded the way
         // `usagePercent`'s is: a value at or above `Int.max` is a units mistake,
@@ -1739,11 +1782,22 @@ func maxOutputOverCeilingExplanation(
 /// the only way to build a summarizer request's budget is from the window the
 /// compaction was priced against (`CloudContextPolicy.summaryResponseTokens`),
 /// and a caller cannot silently pass a fixed number instead.
+///
+/// `calibration` is the provider's learned `promptScale`, the factor between
+/// the app's `characters / 4` estimate and the provider's tokens. `max_tokens`
+/// is in the provider's units, so a budget built without it is a tenth of the
+/// raw chunk rather than a tenth of the chunk the provider will see.
 public nonisolated struct CloudSummarizerBudget: Equatable, Sendable {
     public let maxTokens: Int
 
-    public init(window: Int?) {
-        self.maxTokens = CloudContextPolicy.summaryResponseTokens(window: window)
+    public init(
+        window: Int?,
+        calibration: CloudContextCalibration = CloudContextCalibration()
+    ) {
+        self.maxTokens = CloudContextPolicy.summaryResponseTokens(
+            window: window,
+            calibration: calibration
+        )
     }
 }
 
@@ -2081,6 +2135,19 @@ public nonisolated struct CloudContextCalibration: Codable, Equatable, Sendable 
 
     public func scaledPromptEstimate(_ rawEstimate: Int) -> Int {
         Self.scaled(rawEstimate, by: promptScale)
+    }
+
+    /// The factor `scaledPromptEstimate` applies, as a positive finite number.
+    ///
+    /// `1` when no scale has been learned yet, or when the stored one is not
+    /// usable — the exact guard `scaled` takes, so a budget derived from this
+    /// and an estimate scaled by it can never disagree about whether a scale is
+    /// in force. Callers that DIVIDE by the scale (the chunk budget converts a
+    /// provider-token window into characters) need the fallback spelled out
+    /// rather than a `nil` to unwrap.
+    public var effectivePromptScale: Double {
+        guard let promptScale, promptScale.isFinite, promptScale > 0 else { return 1 }
+        return promptScale
     }
 
     public func scaledCompletionEstimate(_ rawEstimate: Int) -> Int {

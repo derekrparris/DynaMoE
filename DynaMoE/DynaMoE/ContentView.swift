@@ -4771,7 +4771,18 @@ struct ContentView: View {
         // chunk, and a summary cut off at the limit is billed and then refused.
         // Built through the budget type so the cap can only come from the same
         // window this pass was priced against.
-        let summarizerBudget = CloudSummarizerBudget(window: window)
+        //
+        // The window and the reply cap are in PROVIDER tokens; the chunk budget
+        // is in characters. The learned `promptScale` is the factor between
+        // them, so the pass is sized with the same calibration the header and
+        // the pre-flight use — without it a third of the window was 34.5% of it
+        // at a scale of 1.047, and the reply reserve was under-counted by the
+        // same factor.
+        let calibration = CloudContextCalibrationStore.calibration(
+            providerId: provider.id,
+            modelId: providerModelId
+        )
+        let summarizerBudget = CloudSummarizerBudget(window: window, calibration: calibration)
         var mergedSummary = sessions[startIdx].rollingSummary
         var mergedRecap = sessions[startIdx].recentWorkDigest
         let reservingInstructions = summaryInstructions.count >= recapInstructions.count
@@ -4782,7 +4793,8 @@ struct ContentView: View {
             previousSummary: mergedSummary,
             previousRecap: mergedRecap,
             instructions: reservingInstructions,
-            responseTokens: summarizerBudget.maxTokens
+            responseTokens: summarizerBudget.maxTokens,
+            calibration: calibration
         )
         guard chunkBudget > 0 else {
             return .failed(.digestExceedsWindow)
@@ -7942,12 +7954,17 @@ struct ContentView: View {
             // from the rewritten prompt (which now includes the digest the
             // compaction just installed): the next step's reported prompt
             // replaces this exactly, and a provider that reports none still
-            // leaves a number describing what was sent. Returns the CALIBRATED
-            // anchor, not the raw estimate: the caller records it as the floor
-            // a later pre-flight has to grow past, and the pre-flight compares
-            // its own projection in the same provider units. A raw floor here
-            // would move the reopen point by the learned scale.
-            @MainActor func odometerAfterCompaction(isSynthesisTurn: Bool) -> Int {
+            // leaves a number describing what was sent.
+            //
+            // Returns the RAW rewritten estimate, not the calibrated anchor the
+            // odometer was reseeded with. The caller records it as the floor a
+            // later pre-flight has to grow past, and the pre-flight compares
+            // raw projections: `promptScale` is re-learned on every reconciled
+            // step, so a floor stored in provider units and a projection
+            // measured a step later would be in different scales whenever the
+            // content mix moved. Raw-to-raw is scale-invariant — the scale is
+            // monotonic, so the order of two raw sizes does not depend on it.
+            @MainActor func rewriteFloorAfterCompaction(isSynthesisTurn: Bool) -> Int {
                 let rewritten = rewrittenPromptEstimate(isSynthesisTurn: isSynthesisTurn)
                 let anchored = contextTracker.reanchorAfterCompaction(
                     rewrittenPromptEstimate: rewritten
@@ -7955,7 +7972,7 @@ struct ContentView: View {
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
                     self.sessions[sIdx].cumulativeTokenCount = anchored
                 }
-                return anchored
+                return rewritten
             }
             // Prompt-only coordinator directive carrying subagent reports that
             // landed mid-run. Cloud history is re-assembled from the session on
@@ -8046,12 +8063,14 @@ struct ContentView: View {
                     // estimate is 50% high on prose and 40% low on code for the
                     // same provider, so comparing it to the window made the
                     // trigger depend on the content mix rather than the window.
-                    // The calibrated overload applies the scale; the gate below
-                    // gets the same figure, and the floor recorded after a
-                    // rewrite is calibrated the same way, so both comparisons
-                    // stay in one unit.
+                    //
+                    // The THRESHOLD is the calibrated comparison. The rewrite
+                    // FLOOR below is not: `promptScale` is re-learned on every
+                    // reconciled step, so a floor in provider units drifts
+                    // against a projection measured a step later. Both sides of
+                    // the floor comparison stay raw — `projected` against the
+                    // raw rewritten estimate `rewriteFloorAfterCompaction` returns.
                     let calibration = contextTracker.calibration
-                    let calibrated = calibration.scaledPromptEstimate(projected)
                     // The reply budget is reserved too: this step sends the
                     // same clamped budget `params` carries, and past ~0.8 of a
                     // small window the prompt alone clears the fraction while
@@ -8068,7 +8087,7 @@ struct ContentView: View {
                         // for room no reply needs.
                         reservedTokens: activeBudget.effective
                     ),
-                       compactionAttempts.shouldAttemptPreflight(projectedTokens: calibrated) {
+                       compactionAttempts.shouldAttemptPreflight(projectedTokens: projected) {
                         compactionAttempts.beginPreflight()
                         let outcome = await self.compactCloudHistoryWithProgress(
                             sessionId: sessionId,
@@ -8088,7 +8107,12 @@ struct ContentView: View {
                             // past a prompt the pass had already removed — a
                             // window that a small model's reply budget can
                             // never reopen.
-                            let floor = odometerAfterCompaction(
+                            //
+                            // RAW, like `projected` above: the threshold is
+                            // calibrated, the floor comparison is not, because
+                            // `promptScale` is re-learned between the rewrite
+                            // and the next pre-flight.
+                            let floor = rewriteFloorAfterCompaction(
                                 isSynthesisTurn: ranSynthesisTurn
                             )
                             compactionAttempts.recordRewrite(promptTokens: floor)
@@ -8659,8 +8683,10 @@ struct ContentView: View {
                         // refused it, not a floor for the next pass. The
                         // rewritten prompt is what the following steps
                         // actually send, and it is measured the same way the
-                        // pre-flight measures its own.
-                        let floor = odometerAfterCompaction(
+                        // pre-flight measures its own — raw, so the floor and
+                        // the projection it is compared against share a scale
+                        // even when `promptScale` is re-learned in between.
+                        let floor = rewriteFloorAfterCompaction(
                             isSynthesisTurn: ranSynthesisTurn
                         )
                         compactionAttempts.recordRewrite(promptTokens: floor)
