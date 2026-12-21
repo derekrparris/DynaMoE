@@ -87,6 +87,47 @@ nonisolated public enum NemoChonkElement {
         return sign * (1 + m / 8) * exp2f(Float(e))
     }
 
+    /// The 256 E4M3 values, indexed by their 8-bit code. Code 0x7F / 0xFF are
+    /// NaN and decode to 0 here: this engine never produces them (it saturates
+    /// at 448), and a table entry that is a NaN would poison a dot product
+    /// silently.
+    public static let e4m3Table: [Float] = {
+        var table = [Float](repeating: 0, count: 256)
+        for code in 0..<256 {
+            let sign: Float = (code & 0x80) != 0 ? -1 : 1
+            let e = (code >> 3) & 0x0F
+            let m = code & 0x07
+            if e == 0 {
+                table[code] = sign * Float(m) * 0.001953125 // m * 2^-9
+            } else if e == 15 && m == 7 {
+                table[code] = 0 // NaN encoding; never produced
+            } else {
+                table[code] = sign * (1 + Float(m) / 8) * exp2f(Float(e - 7))
+            }
+        }
+        return table
+    }()
+
+    /// Encodes a Float32 to its E4M3 code (round-to-nearest-even, saturating at
+    /// ±448). The inverse of `e4m3Table`.
+    public static func encodeE4M3(_ value: Float) -> UInt8 {
+        let sign: UInt8 = value.sign == .minus ? 0x80 : 0
+        let a = abs(value)
+        if a == 0 || a.isNaN { return sign }
+        if a >= e4m3Max { return sign | 0x7E }
+        if a < 0.015625 {
+            let m = Int((a / 0.001953125).rounded(.toNearestOrEven))
+            if m == 0 { return sign }
+            if m >= 8 { return sign | 0x08 } // smallest normal
+            return sign | UInt8(m)
+        }
+        var e = Int(floor(log2(a)))
+        var m = Int((((a / exp2f(Float(e))) - 1) * 8).rounded(.toNearestOrEven))
+        if m >= 8 { m = 0; e += 1 }
+        if e > 8 || (e == 8 && m > 6) { return sign | 0x7E }
+        return sign | UInt8((e + 7) << 3) | UInt8(m)
+    }
+
     // MARK: UE8M0 block scale
 
     /// The UE8M0 scale for a block whose absolute maximum is `amax`: the
