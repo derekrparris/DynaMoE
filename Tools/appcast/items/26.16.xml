@@ -1,0 +1,342 @@
+        <item>
+            <title>Version 26.16</title>
+            <sparkle:version>26.16</sparkle:version>
+            <sparkle:shortVersionString>26.16</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <link>https://github.com/derekrparris/DynaMoE/releases/tag/v26.16</link>
+            <description><![CDATA[
+                <style>
+                  :root {
+                    color-scheme: light dark;
+                    --bg: #f2f2f4;
+                    --card: #ffffff;
+                    --card-2: #f7f7f9;
+                    --hairline: rgba(0, 0, 0, 0.08);
+                    --hairline-soft: rgba(0, 0, 0, 0.06);
+                    --text: #1d1d1f;
+                    --text-2: rgba(60, 60, 67, 0.62);
+                    --text-3: rgba(60, 60, 67, 0.44);
+                    --accent: #af52de;
+                    --accent-strong: #8e3cc4;
+                    --accent-soft: rgba(175, 82, 222, 0.12);
+                    --chip-ink: #8e3cc4;
+                    --hero-1: #bf5af2;
+                    --hero-2: #5e5ce6;
+                    --hero-3: #0a84ff;
+                    --glow: rgba(175, 82, 222, 0.35);
+                    --mono: "SF Mono", ui-monospace, Menlo, monospace;
+                    --sans: -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
+                    --rounded: "SF Pro Rounded", -apple-system, sans-serif;
+                  }
+                  @media (prefers-color-scheme: dark) {
+                    :root {
+                      --bg: #1e1e20;
+                      --card: rgba(255, 255, 255, 0.05);
+                      --card-2: rgba(255, 255, 255, 0.035);
+                      --hairline: rgba(255, 255, 255, 0.09);
+                      --hairline-soft: rgba(255, 255, 255, 0.06);
+                      --text: #f5f5f7;
+                      --text-2: rgba(235, 235, 245, 0.62);
+                      --text-3: rgba(235, 235, 245, 0.42);
+                      --accent: #bf5af2;
+                      --accent-strong: #d9a8f7;
+                      --accent-soft: rgba(191, 90, 242, 0.16);
+                      --chip-ink: #d9a8f7;
+                      --hero-1: #c95bf8;
+                      --hero-2: #6b6af0;
+                      --hero-3: #2f95ff;
+                      --glow: rgba(191, 90, 242, 0.4);
+                    }
+                  }
+                  * { box-sizing: border-box; margin: 0; padding: 0; }
+                  ::selection { background: var(--accent-soft); }
+                  body {
+                    font-family: var(--sans);
+                    font-size: 13px;
+                    line-height: 1.55;
+                    color: var(--text);
+                    background: var(--bg);
+                    -webkit-font-smoothing: antialiased;
+                    padding: 28px 30px 34px;
+                    max-width: 640px;
+                    margin: 0 auto;
+                  }
+                  a { color: var(--accent-strong); text-decoration: none; }
+                  a:hover { text-decoration: underline; text-underline-offset: 2px; }
+
+                  /* ── Hero header ─────────────────────────────────────────── */
+                  header {
+                    display: flex;
+                    align-items: center;
+                    gap: 16px;
+                    padding-bottom: 18px;
+                    margin-bottom: 22px;
+                    border-bottom: 1px solid var(--hairline-soft);
+                    position: relative;
+                  }
+                  header::after {
+                    content: "";
+                    position: absolute;
+                    top: -10px;
+                    right: -14px;
+                    width: 120px;
+                    height: 120px;
+                    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 56 56'%3E%3Cg fill='none' stroke='%23af52de' stroke-width='1.4' stroke-linejoin='round' opacity='0.10'%3E%3Cpolygon points='0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4'/%3E%3Cpolygon points='0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4' transform='translate(13.86,0)'/%3E%3Cpolygon points='0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4' transform='translate(-13.86,0)'/%3E%3Cpolygon points='0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4' transform='translate(6.93,12)'/%3E%3Cpolygon points='0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4' transform='translate(-6.93,12)'/%3E%3Cpolygon points='0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4' transform='translate(6.93,-12)'/%3E%3Cpolygon points='0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4' transform='translate(-6.93,-12)'/%3E%3C/g%3E%3C/svg%3E") no-repeat center / contain;
+                    pointer-events: none;
+                  }
+                  .app-badge {
+                    width: 64px;
+                    height: 64px;
+                    flex: none;
+                    border-radius: 15px;
+                    background: linear-gradient(135deg, var(--hero-1), var(--hero-2) 52%, var(--hero-3));
+                    box-shadow: 0 4px 14px var(--glow), inset 0 0 0 0.5px rgba(255, 255, 255, 0.25);
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                  }
+                  .app-badge svg { width: 40px; height: 40px; }
+                  h1 {
+                    font-family: var(--rounded);
+                    font-size: 26px;
+                    font-weight: 700;
+                    letter-spacing: -0.4px;
+                    line-height: 1.15;
+                  }
+                  .meta-line {
+                    display: flex;
+                    align-items: baseline;
+                    gap: 8px;
+                    margin-top: 2px;
+                    font-family: var(--mono);
+                  }
+                  .ver-chip {
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    color: var(--chip-ink);
+                    background: var(--accent-soft);
+                    border: 1px solid var(--hairline-soft);
+                    border-radius: 5px;
+                    padding: 1px 7px;
+                  }
+                  .build { font-size: 11px; color: var(--text-3); }
+                  .tagline {
+                    margin-top: 5px;
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: var(--text-2);
+                  }
+
+                  /* ── Sections ────────────────────────────────────────────── */
+                  section { margin-bottom: 24px; }
+                  h2 {
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                    font-size: 14px;
+                    font-weight: 700;
+                    letter-spacing: -0.1px;
+                    margin-bottom: 10px;
+                  }
+                  h2 .icon {
+                    width: 26px;
+                    height: 26px;
+                    flex: none;
+                    border-radius: 7px;
+                    background: var(--accent-soft);
+                    color: var(--chip-ink);
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                  }
+                  h2 .icon svg { width: 14px; height: 14px; }
+
+                  /* Feature cards */
+                  .card {
+                    background: var(--card);
+                    border: 1px solid var(--hairline);
+                    border-radius: 10px;
+                    padding: 13px 15px;
+                    margin-bottom: 8px;
+                  }
+                  .card h3 { font-size: 13px; font-weight: 600; margin-bottom: 2px; }
+                  .card p { color: var(--text-2); font-size: 12.5px; }
+                  .card code, p code, li code {
+                    font-family: var(--mono);
+                    font-size: 11px;
+                    background: var(--accent-soft);
+                    color: var(--chip-ink);
+                    border-radius: 4px;
+                    padding: 1px 5px;
+                  }
+
+                  /* Fixed / changed lists */
+                  ul.changes { list-style: none; }
+                  ul.changes li {
+                    position: relative;
+                    padding-left: 22px;
+                    margin-bottom: 6px;
+                    color: var(--text-2);
+                  }
+                  ul.changes li::before {
+                    content: "";
+                    position: absolute;
+                    left: 4px;
+                    top: 6px;
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 50%;
+                    background: var(--accent);
+                    opacity: 0.75;
+                  }
+                  ul.changes li strong { color: var(--text); font-weight: 600; }
+
+                  /* Spec rows (About-window style) */
+                  .spec {
+                    background: var(--card-2);
+                    border: 1px solid var(--hairline-soft);
+                    border-radius: 10px;
+                    padding: 3px 15px;
+                  }
+                  .spec .row {
+                    display: flex;
+                    align-items: baseline;
+                    justify-content: space-between;
+                    gap: 16px;
+                    padding: 9px 0;
+                  }
+                  .spec .row + .row { border-top: 1px solid var(--hairline-soft); }
+                  .spec .row .k { color: var(--text-2); font-size: 12px; }
+                  .spec .row .v {
+                    font-family: var(--mono);
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    text-align: right;
+                  }
+
+                  /* Footer action buttons */
+                  footer {
+                    display: flex;
+                    gap: 9px;
+                    flex-wrap: wrap;
+                    margin-top: 4px;
+                  }
+                  footer a.btn {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 6px;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    color: var(--text);
+                    background: var(--card);
+                    border: 1px solid var(--hairline);
+                    border-radius: 6px;
+                    padding: 6px 12px;
+                  }
+                  footer a.btn:hover { background: var(--accent-soft); text-decoration: none; }
+                  footer a.btn svg { width: 12px; height: 12px; opacity: 0.55; }
+                  .fineprint {
+                    margin-top: 16px;
+                    font-size: 10.5px;
+                    color: var(--text-3);
+                  }
+                </style>
+                </head>
+                <body>
+
+                <header>
+                  <div class="app-badge" aria-hidden="true">
+                    <svg viewBox="0 0 56 56">
+                      <defs>
+                        <linearGradient id="dg" x1="0" y1="0" x2="1" y2="1">
+                          <stop offset="0" stop-color="#bf5af2"/>
+                          <stop offset="0.5" stop-color="#5e5ce6"/>
+                          <stop offset="1" stop-color="#0a84ff"/>
+                        </linearGradient>
+                      </defs>
+                      <circle cx="28" cy="28" r="25" fill="#fff"/>
+                      <g fill="none" stroke="url(#dg)" stroke-width="1.7" stroke-linejoin="round">
+                        <polygon points="0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4" transform="translate(28,28)"/>
+                        <polygon points="0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4" transform="translate(41.86,28)"/>
+                        <polygon points="0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4" transform="translate(14.14,28)"/>
+                        <polygon points="0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4" transform="translate(34.93,40)"/>
+                        <polygon points="0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4" transform="translate(21.07,40)"/>
+                        <polygon points="0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4" transform="translate(34.93,16)"/>
+                        <polygon points="0,-8 6.93,-4 6.93,4 0,8 -6.93,4 -6.93,-4" transform="translate(21.07,16)"/>
+                      </g>
+                    </svg>
+                  </div>
+                  <div>
+                    <h1>DynaMoE</h1>
+                    <div class="meta-line">
+                      <span class="ver-chip">v26.16</span>            <!-- EDIT: version -->
+                    </div>
+                    <div class="tagline">High-Performance MoE Inference Engine for Apple Silicon</div>
+                  </div>
+                </header>
+
+                <!-- EDIT: Highlights — one card per user-facing feature -->
+                <section>
+                  <h2>
+                    <span class="icon"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.5 14 5v6l-6 3.5L2 11V5l6-3.5Zm0 1.73L3.5 5.87v4.26L8 12.77l4.5-2.64V5.87L8 3.23Zm0 1.6 3.2 1.88v2.58L8 11.17 4.8 9.29V6.71L8 4.83Z"/></svg></span>
+                    What's New in 26.16
+                  </h2>
+                  <div class="card">
+                    <h3>An agent can see an image it reads itself — the <code>view_image</code> tool:</h3> images reached a turn through one channel only, a user attachment, and a tool result was text. <code>view_image(path)</code> opens that channel to the agent: it prepares the file with the composer's own policy (≤1024 px on the long edge, PNG for screenshots, EXIF orientation baked in, metadata stripped, ≤4 MB), stores it in the asset store, and attaches it to the conversation, so the model can read text in a screenshot, inspect a diagram or chart, or check a rendered UI instead of guessing. It works on a local model with a vision tower and on a cloud model marked vision-capable, is armed into the turn's own tool set, and is allowed in plan mode because reading a picture is a read. The budget is 8 pictures per operator turn; a repeat view of a digest already attached is answered with a note and charged nothing, and a budget refusal is a policy note rather than a tool failure, so it cannot trip the failure streak. The picture renders in the tool card as thumbnails, clickable to open the asset. On a cloud turn the pictures ride the wire as image content parts on the <code>role: "tool"</code> message — the shape OpenAI documents — with a two-stage refusal path: first the same step is retried with the follow-up shape (a text-only tool message plus a trailing user message) and the model is recorded in <code>dynamoe_cloud_&lt;provider&gt;_tool_image_followup</code>; only if that also fails is the model un-marked vision-capable. A text-only model is told the picture is not attached instead of being told it is visible, and a subagent run refuses the tool outright because its backend has no image channel to carry one.
+                  </br></br>
+                    <h3>Each conversation has its own working directory:</h3> the agent's working directory was one app-wide setting, so two concurrent sessions could not work in two different projects — the last thing standing between the concurrency work and genuinely independent parallel sessions. A conversation now carries its own <code>workingDirectory</code> in three states matching the system setting's own representation: inherit the system default, an explicit “no directory”, or a pinned path. The composer gains a workspace pill as the row's leading control, ahead of Tools, so Tools / Turbo / Plan shift right and mic + send stay pinned right; it is disabled while a turn is live in that chat, because the prompt names the directory and was built once for that turn. New chats snapshot the system default at creation, so a later Settings change does not move a chat already in use, and the Settings value stays as the default new chats inherit. Both tool loops now resolve from the TURN's conversation rather than the window's selection, and both the local and the cloud prompt builder render a <code># Workspace</code> block naming the directory (placed after the skills section so a <code>tools_load</code> refresh cannot delete it), with the file-path rule pointing at that section only when one was actually rendered. Changing the directory invalidates that conversation's prefix pin. A pinned folder that no longer exists gets an orange tint, a question-mark folder icon and a help line, instead of failing every <code>shell_run</code> at spawn.
+                  </br></br>
+                    <h3>The window toolbar shows the checked-out branch and the open pull request:</h3> each conversation already carries its own working directory, so the toolbar now answers “which checkout will the agent's tools touch?” at a glance. The leading slot carries the checked-out branch, and beside it the open pull request on that branch when <code>gh</code> reports one — a link when <code>gh</code> gave an https URL, a plain chip otherwise. The branch name shows in full up to 80 characters and is middle-truncated beyond that (with a zoom-scaled character budget, so the chip's rendered width stays bounded at every zoom), and the tooltip carries the full name. A detached HEAD shows the short commit SHA. Nothing renders for a session whose working directory is not a git repository, so its toolbar is unchanged. The probe refreshes on session switch, folder change, app activation and turn end, plus a slow 15 s tick while the app is active; a cancelled or timed-out probe is treated as “no answer” and keeps the last known value rather than flickering the chip off, and consecutive timeouts back off instead of spawning a doomed <code>gh</code> every tick. The <code>gh pr list</code> lookup sits behind a new Settings toggle (<strong>Show the Open Pull Request in the Toolbar</strong>, <code>dynamoe_git_pull_request_lookup</code>, default on) that skips the probe entirely and drops a cached PR when turned off. The centered DynaMoE label is gone from the title bar — the chat header names the session, and the toolbar now carries the git context instead.
+                  </br></br>
+                    <h3>Plan Mode is per conversation, not per window:</h3> the Plan pill was disabled in an idle chat whenever any other chat had a turn, because the lock was a window-wide “is anything running” predicate that only equalled “this chat's turn is running” while at most one turn could be live. <code>/plan</code>, the tools-off path and the plan handoff bar read the same lock, so they were refused too. The mode now belongs to the conversation: a live (or parked) turn locks its own conversation's mode and nothing else, and the pill, <code>setPlanMode</code>, <code>setAgentTools</code> and <code>approvePlanAndImplement</code> all ask that per-conversation question. <code>applyPlanMode</code> is a pure conversation write — a pill click in chat B can no longer arm another chat's tool set, rebuild the registry under a live neighbour, or flip the mode a Test Runner in chat A reads — and plan mode's read core is armed into the turn's own tool set from the catalog, so a plan turn advertises its read tools whatever the process default holds. The send gate has no mode term at all, so a plan turn and a code turn now run beside each other, and a deferred grammar rebuild is derived from the flushing turn's own mode and set rather than from whatever the process global holds by then.
+                  </br></br>
+                    <h3>The agent prompts say to finish the task:</h3> the coordinator prompt was one-sided — <code># Ending Your Turn</code> explained how to stop and nothing said not to, so a model read ending the turn as the cheap default and runs stopped mid-task believing they were near a limit that does not exist. A new <code># Finishing the Task</code> section, rendered in both the local and the cloud coordinator prompts immediately before <code># Ending Your Turn</code>, states the opposite rule and enumerates the only things that may end a run; it deliberately does not name the step cap, because a number the model can see is a number it rations against. Worker prompts now name the run's real ceiling (steps, completion tokens and wall-clock seconds) instead of the vague “bounded step and token budget” that read as a scarcity claim, and say outright that stopping early to conserve is wrong because the loop ends the run itself when the cap is reached.
+                  </div>
+                </section>
+
+                <!-- EDIT: Fixes — plain bullet list -->
+                <section>
+                  <h2>
+                    <span class="icon"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M13.78 3.97a.75.75 0 0 1 0 1.06l-6.5 6.5a.75.75 0 0 1-1.06 0l-3-3a.75.75 0 1 1 1.06-1.06l2.47 2.47 5.97-5.97a.75.75 0 0 1 1.06 0Z"/></svg></span>
+                    Fixes
+                  </h2>
+                  <ul class="changes">
+                    <li><strong>The saved User Default System Prompt now persists:</strong> “Save as Default” in Settings ▸ Generation wrote the prompt to <code>dynamoe_user_default_system_prompt</code> correctly, but nothing ever read it back — <code>applyProfile</code> set the live prompt from the active profile's stored prompt on every model switch, profile switch, session selection and launch, and every seeded profile stores the shipped prompt, so the saved default was written and immediately overwritten. The precedence rule is now explicit: a profile prompt that differs from its shipped default is a deliberate per-profile customization and wins; a profile still holding its shipped prompt defers to the saved user default when one has been explicitly saved; with no saved default the shipped Coder/Assistant prompts are used unchanged. “Is this the shipped prompt?” is a stored flag rather than string equality against the current shipped text, so a shipped prompt edited in a later release cannot turn every existing profile into a “deliberate customization” and shadow the saved default again; the text comparison is asked once, on save and on migration of a pre-flag profile. The two profile-save paths store the shipped prompt when the live prompt is just the saved default, so the next “Save as Default” does not look like it failed again, and the Generation tab's “Reset to Default” now resets to the prompt the app actually applies instead of the generic fallback. The in-app help gains a “Which System Prompt Is Used” box mirroring the guide.</li>
+                    <li><strong>Unsent composer drafts stay with their conversation:</strong> the composer kept ONE draft for the whole window, so selecting another conversation carried the text and staged images typed in the previous one into it. Drafts are now stored per conversation, in memory only — a draft is deliberately ephemeral, and staged image bytes never touch disk until a send accepts them. Every deferred send or image preparation clears or stages only the conversation it started in, so a send that outlives the selection can no longer disagree with the draft about which chat it means. Deleting or pruning a conversation discards its draft, and draft-bearing conversations are protected from retention pruning (bounded to the retention window, so typing one character in thirty chats cannot pin every conversation for the life of the process). Switching hands the editor over: an in-progress IME composition is discarded, the undo stack is cleared so ⌘Z cannot restore another chat's text, and a rename draft is cancelled. A notice raised for a draft that was not on screen is kept with its severity and replayed when the conversation is next opened.</li>
+                    <li><strong>The markdown normalizer no longer rewrites code spans and fenced blocks:</strong> the repair passes matched characters that are ordinary code syntax, so a backticked <code># Tools</code> became a heading, <code>a || b</code> lost a pipe, <code>Array&lt;String&gt;</code> lost its type arguments, and <code>baz.Quux</code> grew a space. A new code mask swaps fenced blocks and inline backtick spans for a private-use placeholder before any pass runs and restores them at the end (with a fast path: no backtick, no scan). The mask also runs before the literal <code>\n</code> unescape, so a code span that quotes an escape sequence keeps the two characters instead of gaining a real line break; a closing fence must be at least as many backticks as opened the block; an info string may not contain a backtick; an inline span may close on a later line but not past a blank line; and the mask's placeholder is excluded from the HTML tag patterns, which used <code>[^&gt;]*</code> and could swallow it. An unclosed fence no longer duplicates the prose before it — the normalizer runs on every UI update of a growing streaming answer, so any answer that currently ended inside a fence duplicated its whole prefix until the fence closed. Backtick runs are indexed by length so a table of them is no longer quadratic (84 KB: 330 ms), and <code>stuckHeading</code> no longer reads <code>C#</code> or <code>F#</code> as a glued heading.</li>
+                    <li><strong><code>shell_run</code> no longer silently rewrites HTML tool output:</strong> a full HTML document was converted to plain text whenever it looked like HTML, so inspecting a template or markup returned something that was not the file. Conversion now fires only when the output would otherwise be truncated, and only for a document-level marker (<code>&lt;!doctype html</code>, <code>&lt;html&gt;</code> or <code>&lt;body&gt;</code>; an XML declaration opts out, and fragments are left alone). A new <code>raw: true</code> argument skips the conversion and returns stdout as it was captured, and the conversion notice names the conversion and says to re-run with <code>raw: true</code>. The threshold is the truncation limit itself, so a small document under a small budget is still converted.</li>
+                    <li><strong>A cloud conversation's context count no longer jumps at turn end:</strong> the header was showing a running sum of what each step billed, so a long cached re-send read as several conversations' worth and the number climbed by the reasoning at step end and fell again at the next measured prompt. It is now anchored to the last provider-measured context plus a calibrated estimate of appended tokens, and reasoning the next request never replays is excluded from the carried total — or estimated from the streamed thinking when the provider omits a reasoning token count. The completion scale is trained only from a provider-reported reasoning count, so a gateway that reports <code>reasoning_tokens</code> without streaming <code>reasoning_content</code> cannot saturate the scale at its 20x clamp and multiply every later estimate.</li>
+                    <li><strong>Cloud compaction no longer fires at a different percentage than the header shows:</strong> the pre-flight compared the raw <code>characters / 4</code> estimate against the window while the header reported the prompt in the provider's own units, so a raw estimate 50% high on prose compacted at ~53% of the window in provider units and one 40% low on code at ~112% — the trigger depended on the content mix, not on the window. The scale is now applied before the threshold and the reply reserve, and the same calibrated figure is passed to the pre-flight attempt gate. The rewrite floor stays raw on purpose: comparing raw to raw is scale-invariant, so the order of two raw sizes does not depend on the scale in force when either was measured. The summarizer's chunk budget had the same unit mismatch and is calibrated too.</li>
+                    <li><strong>Lowering Max Output Tokens now actually buys more context:</strong> the reply reserve was clamped to 20% of the window, so its check could never fire before the 80% fraction and lowering the setting changed nothing. Compaction now triggers on prompt plus reserve, keeping the 80% floor only when no reply budget is sent at all.</li>
+                    <li><strong>A local send in an idle chat now names the busy holder:</strong> a local send in an idle chat while another chat's local turn was streaming was refused silently — the composer drew Send in that chat, so the click read as a dead button. The verdict now carries the holder, so the notice says which chat has the engine: <code>⏳ The local model is busy in &lt;chat&gt;. Send again when that turn finishes.</code> The dequeued-prompt path and the plan handoff opt out because they answer for themselves.</li>
+                    <li><strong>A plan turn's read core is armed into its own tool set:</strong> <code>applyPlanMode</code> is a pure conversation write now, so the process default is no longer armed by a pill click, and a mode re-assertion skips the arming block — a plan turn could start from a default a neighbour had disarmed in between. <code>TurnStore.makeToolSet</code> now arms plan mode's read core into the turn's own set from the catalog, so the set is self-contained and a coder turn arms nothing.</li>
+                    <li><strong>A deferred grammar rebuild uses the turn's own mode:</strong> a plan send in chat B moved the process-global <code>activeMode</code> while chat A's local code turn was generating, and A's next tool dispatch then flushed the deferred rebuild from <code>.plan</code> and registered a plan-filtered grammar (no <code>shell_run</code>, no <code>complete</code>) under a prompt that advertised the coder tools. The flush now takes the turn's mode, and the send path binds the set the turn will actually get instead of arming the process default.</li>
+                    <li><strong>The profile editor no longer promotes a stale shipped prompt to a customization:</strong> the editor loads the stored profile, so an untouched draft of a profile saved before a shipped prompt was edited holds the old text with the flag clear — and an unrelated save (tweak temperature, hit Save) flipped it to “customized” and shadowed the saved user default. The stored flag is now preserved while the draft prompt is unchanged, and the text comparison is asked only when the prompt was actually edited. <code>saveProfile</code> also compares against the profile the editor actually loaded (including the family scan), so a checkpoint that is not one of the seeded keys no longer has its old shipped text promoted on an unrelated save.</li>
+                    <li><strong>A subagent whitelist no longer reports <code>view_image</code> as callable:</strong> a whitelist naming a run-scoped forbidden tool reported it as callable in the “Allowed tools:” error and then refused the call, telling the model the tool existed and was available. The forbidden set is now part of the callability answer.</li>
+                    <li><strong>A Test Runner directive is no longer withheld by another chat's plan send:</strong> the per-directive gate read the process-global <code>activeMode</code>, which names the last SEND's mode, so a plan send in another chat withheld a live code Test Runner's directives. The pipeline's own guard already refuses a read-only parent, so the redundant gate is gone.</li>
+                  </ul>
+                </section>
+
+                <footer>
+                  <a class="btn" href="https://github.com/derekrparris/DynaMoE/releases/tag/v26.16">   <!-- EDIT: release URL -->
+                    <svg viewBox="0 0 16 16" fill="currentColor"><path d="M6.22 8.72a.75.75 0 0 0 1.06 1.06l1.66-1.66a2 2 0 0 0 0-2.83l-.94-.94a2 2 0 0 0-2.83 0L3.51 6.01a2 2 0 0 0 0 2.83l.94.94a.75.75 0 0 0 1.06-1.06l-.94-.94a.5.5 0 0 1 0-.71l2.35-2.35a.5.5 0 0 1 .71 0l.94.94a.5.5 0 0 1 0 .71L6.22 8.72Zm3.56-1.44a.75.75 0 0 0-1.06-1.06L7.06 7.88a2 2 0 0 0 0 2.83l.94.94a2 2 0 0 0 2.83 0l2.35-2.35a2 2 0 0 0 0-2.83l-.94-.94a.75.75 0 0 0-1.06 1.06l.94.94a.5.5 0 0 1 0 .71L9.77 9.59a.5.5 0 0 1-.71 0l-.94-.94a.5.5 0 0 1 0-.71l1.66-1.66Z"/></svg>
+                    GitHub Release
+                  </a>
+                  <a class="btn" href="https://github.com/derekrparris/DynaMoE">
+                    <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.5a6.5 6.5 0 0 0-2.06 12.67c.33.06.45-.14.45-.32v-1.12c-1.8.39-2.18-.87-2.18-.87-.3-.75-.73-.95-.73-.95-.59-.4.05-.4.05-.4.65.05 1 .67 1 .67.58 1 1.53.71 1.9.54.06-.42.23-.71.41-.87-1.44-.16-2.95-.72-2.95-3.2 0-.71.25-1.29.67-1.74-.07-.17-.29-.83.06-1.73 0 0 .54-.17 1.77.66a6.15 6.15 0 0 1 3.22 0c1.23-.83 1.77-.66 1.77-.66.35.9.13 1.56.06 1.73.42.45.67 1.03.67 1.74 0 2.49-1.51 3.04-2.96 3.2.23.2.44.59.44 1.19v1.76c0 .18.12.39.45.32A6.5 6.5 0 0 0 8 1.5Z"/></svg>
+                    Repository
+                  </a>
+                </footer>
+
+                <p class="fineprint">DynaMoE is an independent open-source inference engine. macOS, Metal, and Apple Silicon are trademarks of Apple Inc. Apache 2.0 licensed.</p>
+
+                </body>
+            ]]></description>
+            <pubDate>Mon, 21 Dec 2026 18:29:37 +0000</pubDate>
+            <enclosure
+                url="https://github.com/derekrparris/DynaMoE/releases/download/v26.16/DynaMoE-26.16.app.tar.xz"
+                sparkle:edSignature="8wmUxz1w9XPigy9jlLJP/Knmr6vPnGSOIH2ws9240z4lG3qpbxW+4rxMkOaII1pGw//CedAeRYIV9fZSlTQUCg=="
+                length="10736888"
+                type="application/octet-stream"
+            />
+        </item>
