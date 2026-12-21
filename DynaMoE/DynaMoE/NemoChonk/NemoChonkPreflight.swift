@@ -1,0 +1,165 @@
+//
+//  NemoChonkPreflight.swift
+//  DynaMoE
+//
+//  What a Mistral 5 Nano snapshot must contain before a turn may start.
+//
+//  Three questions, all answered from the snapshot directory alone (no weights
+//  are read, no mmap is opened):
+//
+//    * Is the checkpoint complete? A half-written download is PRESENT and has a
+//      plausible size; only the offsets a shard's own header declares can tell
+//      it from a finished file.
+//    * Does the vision tower's weight set exist? `supportsVision` asks this so
+//      the composer's attachment button never advertises a picture the load
+//      refuses.
+//    * Does this prompt fit, and how much reply is left? A prompt past the
+//      provisioned cache is a REQUEST-SHAPE problem, not engine state: it must
+//      reach the caller as `promptTooLong` (400 + context_length_exceeded), not
+//      as `engineNotReady` (503, which tells an SDK to retry).
+//
+
+import Foundation
+
+nonisolated public enum NemoChonkPreflightError: Error, Equatable, CustomStringConvertible {
+    case promptTooLong(promptTokens: Int, available: Int)
+    case emptyPrompt
+
+    public var description: String {
+        switch self {
+        case .promptTooLong(let prompt, let available):
+            return "⚠️ Mistral 5 Nano needs \(prompt) positions for this prompt but its cache was provisioned for \(available); shorten the prompt or the attachments."
+        case .emptyPrompt:
+            return "⚠️ Mistral 5 Nano received a prompt that tokenized to 0 tokens."
+        }
+    }
+}
+
+nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
+
+    /// The reply budget a prompt leaves, or a refusal naming the prompt.
+    ///
+    /// `contextLength` is what the KV cache was provisioned for (the memory
+    /// plan's answer, not the checkpoint's 1M declaration). One position is
+    /// always reserved for the first sampled token: a prompt that exactly fills
+    /// the cache has nowhere to put its first draw.
+    public static func check(
+        promptTokens: Int,
+        contextLength: Int,
+        requestedReplyTokens: Int
+    ) throws -> Int {
+        guard promptTokens > 0 else { throw NemoChonkPreflightError.emptyPrompt }
+        let available = contextLength - promptTokens - 1
+        guard available > 0 else {
+            throw NemoChonkPreflightError.promptTooLong(
+                promptTokens: promptTokens, available: contextLength
+            )
+        }
+        return min(max(1, requestedReplyTokens), available)
+    }
+
+    /// The vision tower's required tensor names, keyed by the block count the
+    /// config declares. A tower is present only when EVERY block's four
+    /// projections and two norms are in the snapshot, plus the patch
+    /// convolution, the pre-norm and the adapter.
+    public static func visionTowerIsPresent(snapshotDir: URL, blockCount: Int) -> Bool {
+        guard blockCount > 0 else { return false }
+        let indexUrl = snapshotDir.appendingPathComponent("consolidated.safetensors.index.json")
+        guard let data = try? Data(contentsOf: indexUrl),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let weightMap = json["weight_map"] as? [String: Any] else {
+            return false
+        }
+        let names = Set(weightMap.keys)
+        let required = [
+            "vision_encoder.patch_conv.weight",
+            "vision_encoder.ln_pre.weight",
+            "vision_language_adapter.w_in.weight",
+            "vision_language_adapter.w_out.weight",
+            "pre_mm_projector_norm.weight",
+            "patch_merger.merging_layer.weight",
+        ]
+        for name in required where !names.contains(name) { return false }
+        for block in 0..<blockCount {
+            let prefix = "vision_encoder.transformer.layers.\(block)."
+            for leaf in [
+                "attention.wq.weight", "attention.wk.weight",
+                "attention.wv.weight", "attention.wo.weight",
+                "attention_norm.weight", "ffn_norm.weight",
+                "feed_forward.w1.weight", "feed_forward.w2.weight",
+                "feed_forward.w3.weight",
+            ] where !names.contains(prefix + leaf) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Shard-level problems a truncated download leaves behind: a shard whose
+    /// file is shorter than its own header's data offsets declare.
+    ///
+    /// Returns one sentence per problem, empty when every shard is complete.
+    /// `nil` (no index, no shards) is reported as a problem rather than an
+    /// empty list, because "nothing to check" is not "everything is fine".
+    public static func shardIssues(snapshotDir: URL) -> [String]? {
+        let indexUrl = snapshotDir.appendingPathComponent("consolidated.safetensors.index.json")
+        guard let data = try? Data(contentsOf: indexUrl),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let weightMap = json["weight_map"] as? [String: Any] else {
+            return ["consolidated.safetensors.index.json is missing or unreadable"]
+        }
+        let shards = Set(weightMap.values.compactMap { $0 as? String }).sorted()
+        guard !shards.isEmpty else { return ["the index names no shards"] }
+        var issues: [String] = []
+        for shard in shards {
+            let url = snapshotDir.appendingPathComponent(shard)
+            // A hub snapshot's shard is a SYMLINK into `../../blobs/<hash>`.
+            // `attributesOfItem` reports the LINK's own size (76 bytes: the
+            // target path), not the blob's, so the size has to come from the
+            // resolved file or every complete snapshot reads as truncated.
+            let resolved = url.resolvingSymlinksInPath()
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+                  let size = attributes[.size] as? NSNumber else {
+                issues.append("\(shard) is missing")
+                continue
+            }
+            let fileSize = size.int64Value
+            guard let handle = try? FileHandle(forReadingFrom: resolved) else {
+                issues.append("\(shard) cannot be opened")
+                continue
+            }
+            defer { try? handle.close() }
+            guard let headerLengthData = try? handle.read(upToCount: 8),
+                  headerLengthData.count == 8 else {
+                issues.append("\(shard) is too short to hold a safetensors header")
+                continue
+            }
+            let headerLength = headerLengthData.withUnsafeBytes { $0.load(as: UInt64.self) }
+            guard headerLength > 0, headerLength < 1 << 30 else {
+                issues.append("\(shard) declares an implausible header length \(headerLength)")
+                continue
+            }
+            guard let headerData = try? handle.read(upToCount: Int(headerLength)),
+                  headerData.count == Int(headerLength) else {
+                issues.append("\(shard) header is truncated")
+                continue
+            }
+            guard let header = try? JSONSerialization.jsonObject(with: headerData) as? [String: Any] else {
+                issues.append("\(shard) header is not JSON")
+                continue
+            }
+            var maxEnd: Int64 = 0
+            for (name, value) in header where name != "__metadata__" {
+                guard let info = value as? [String: Any],
+                      let offsets = info["data_offsets"] as? [NSNumber],
+                      offsets.count == 2 else { continue }
+                maxEnd = max(maxEnd, offsets[1].int64Value)
+            }
+            let declared = 8 + Int64(headerLength) + maxEnd
+            if fileSize < declared {
+                issues.append("\(shard) is \(fileSize) bytes but its header declares \(declared)")
+            }
+        }
+        return issues
+    }
+}

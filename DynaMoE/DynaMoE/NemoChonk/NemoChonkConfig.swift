@@ -1,0 +1,850 @@
+//
+//  NemoChonkConfig.swift
+//  DynaMoE
+//
+//  Mistral 5 Nano (NemoChonk) hyperparameters, decoded from `params.json`.
+//
+//  This family is unlike every other one in the repo in one structural way:
+//  it ships NO `config.json`. Mistral's consolidated checkpoint carries a
+//  `params.json` whose field names are the training config's own (`dim`,
+//  `n_layers`, `head_dim`, `hidden_dim`, ...), a `hybrid_layer_pattern` string
+//  that decides the whole block schedule, and a `tekken.json` tokenizer. So
+//  `ModelConfig.load` returns nil for this snapshot, and every `modelConfig?.isX`
+//  gate in the app is false until something bridges `params.json` into a
+//  minimal `ModelConfig` (see `ModelConfig.nemoChonkBridge`).
+//
+//  The pattern is the other thing that must be read exactly:
+//
+//      M-M-M*EMEMEM*EMEMEMEM*...*EMEM-M-
+//
+//  Each CHARACTER is a SUBLAYER, not a layer. `M` is a Gated DeltaProduct
+//  linear-attention mixer, `*` a sparse full-attention (DSA) mixer, `-` a dense
+//  FFN and `E` a MoE FFN. A feed-forward belongs to the mixer immediately
+//  before it; a mixer followed by another mixer has no FFN. The checkpoint's
+//  `layers.N.*` tensor names use SUBLAYER indices, so the 72 characters map to
+//  40 decoder blocks through `blocks_of_sublayers` -- the same function the
+//  reference's `layer_pattern.py` implements.
+//
+//  Strictness: an unknown key anywhere this decoder READS is refused rather
+//  than ignored. `params.json` is the only description of what the checkpoint
+//  contains, and a silently-ignored key is how a new architecture feature turns
+//  into a graph that runs at full speed and computes something else.
+//
+
+import Foundation
+
+// MARK: - Errors
+
+nonisolated public enum NemoChonkConfigError: Error, Equatable, CustomStringConvertible {
+    case notNemoChonk
+    case missingField(String)
+    case invalidField(String, String)
+    case unknownField(String, String)
+    case inconsistentLayout(String)
+
+    public var description: String {
+        switch self {
+        case .notNemoChonk:
+            return "params.json does not describe a Mistral 5 NemoChonk model"
+        case .missingField(let field):
+            return "NemoChonk params.json is missing '\(field)'"
+        case .invalidField(let field, let detail):
+            return "NemoChonk params.json field '\(field)' is invalid: \(detail)"
+        case .unknownField(let field, let where_):
+            return "NemoChonk params.json has an unknown field '\(field)' in \(where_)"
+        case .inconsistentLayout(let detail):
+            return "NemoChonk params.json is inconsistent: \(detail)"
+        }
+    }
+}
+
+// MARK: - JSON access
+
+/// Tolerant reader for `params.json` values, which mix ints, floats, nulls and
+/// strings freely. Mirrors `Inkling2JSON` so the two ports read a checkpoint
+/// the same way.
+nonisolated struct NemoChonkJSON {
+    let raw: [String: Any]
+
+    init(_ raw: [String: Any]) { self.raw = raw }
+
+    func has(_ key: String) -> Bool { raw[key] != nil }
+
+    /// A JSON `null` is how a checkpoint spells an ABSENT optional field, so it
+    /// is not a value of the wrong kind.
+    func isNull(_ key: String) -> Bool { raw[key] is NSNull }
+
+    var keys: Set<String> { Set(raw.keys) }
+
+    func int(_ key: String) -> Int? {
+        guard let value = raw[key] else { return nil }
+        // A JSON `true` arrives as `__NSCFBoolean`, which bridges to the integer
+        // 1 (`as? Int` includes it), so a boolean field in an integer's place is
+        // refused before any numeric conversion rather than read as 1.
+        if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+        if let i = value as? Int { return i }
+        if let d = value as? Double { return Int(exactly: d) }
+        if let n = value as? NSNumber {
+            let wide = n.int64Value
+            guard wide >= Int64(Int.min), wide <= Int64(Int.max) else { return nil }
+            return Int(wide)
+        }
+        if let s = value as? String { return Int(s) }
+        return nil
+    }
+
+    func float(_ key: String) -> Float? {
+        guard let value = raw[key] else { return nil }
+        if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+        if let f = value as? Float { return f }
+        if let d = value as? Double { return Float(d) }
+        if let n = value as? NSNumber { return n.floatValue }
+        if let s = value as? String, let f = Float(s) { return f }
+        return nil
+    }
+
+    func bool(_ key: String) -> Bool? {
+        guard let value = raw[key] else { return nil }
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            if n.int64Value == 0, n.doubleValue == 0 { return false }
+            if n.int64Value == 1, n.doubleValue == 1 { return true }
+        }
+        return nil
+    }
+
+    func string(_ key: String) -> String? { raw[key] as? String }
+
+    func object(_ key: String) -> NemoChonkJSON? {
+        guard let nested = raw[key] as? [String: Any] else { return nil }
+        return NemoChonkJSON(nested)
+    }
+
+    func unknownKeys(allowing allowed: Set<String>) -> [String] {
+        keys.subtracting(allowed).sorted()
+    }
+}
+
+// MARK: - Block schedule
+
+/// What one decoder block's mixer is.
+nonisolated public enum NemoChonkMixerKind: String, Sendable, Equatable {
+    /// `M`: Gated DeltaProduct linear attention (recurrent state, no KV cache).
+    case gdp
+    /// `*`: sparse full attention (DSA) with its own lightning indexer.
+    case sparse
+}
+
+/// What one decoder block's feed-forward is.
+nonisolated public enum NemoChonkFFNKind: String, Sendable, Equatable {
+    /// No feed-forward at all (a mixer followed by another mixer).
+    case none
+    /// `-`: one dense clamped-ReLU² MLP.
+    case dense
+    /// `E`: latent shortcut MoE (512 routed + 1 shared).
+    case moe
+}
+
+/// One decoder block: a mixer plus at most one feed-forward.
+///
+/// `mixerSublayer` and `ffnSublayer` are the checkpoint's own `layers.N.*`
+/// indices. They are what every tensor lookup uses; `index` is the block's
+/// position in the 40-block stack and is what the forward loop iterates.
+nonisolated public struct NemoChonkBlock: Sendable, Equatable {
+    public let index: Int
+    public let mixer: NemoChonkMixerKind
+    public let ffn: NemoChonkFFNKind
+    public let mixerSublayer: Int
+    public let ffnSublayer: Int?
+
+    public init(
+        index: Int,
+        mixer: NemoChonkMixerKind,
+        ffn: NemoChonkFFNKind,
+        mixerSublayer: Int,
+        ffnSublayer: Int?
+    ) {
+        self.index = index
+        self.mixer = mixer
+        self.ffn = ffn
+        self.mixerSublayer = mixerSublayer
+        self.ffnSublayer = ffnSublayer
+    }
+
+    public var hasFFN: Bool { ffn != .none }
+    public var isSparse: Bool { mixer == .sparse }
+    public var isMoE: Bool { ffn == .moe }
+}
+
+// MARK: - Sub-configs
+
+nonisolated public struct NemoChonkDSAConfig: Sendable, Equatable {
+    public let topk: Int
+    public let nHeads: Int
+    public let headDim: Int
+    public let ropeHeadDim: Int
+    public let matchNope: Bool
+    public let ssmaxScaling: Bool
+    public let normEps: Float
+    /// Per-sublayer `"off"` / `"full"` sharing string, or nil when the
+    /// checkpoint publishes none. The published file marks the 8 sparse
+    /// sublayers `full` and every other sublayer `off`, which is the same
+    /// answer the pattern gives; it is decoded so a checkpoint that shares
+    /// indexers across layers is REFUSED rather than run as if each owned one.
+    public let sharing: String?
+    public let fp8Indexer: Bool
+    public let fp8KVCache: Bool
+
+    public init(
+        topk: Int, nHeads: Int, headDim: Int, ropeHeadDim: Int, matchNope: Bool,
+        ssmaxScaling: Bool, normEps: Float, sharing: String?, fp8Indexer: Bool,
+        fp8KVCache: Bool
+    ) {
+        self.topk = topk
+        self.nHeads = nHeads
+        self.headDim = headDim
+        self.ropeHeadDim = ropeHeadDim
+        self.matchNope = matchNope
+        self.ssmaxScaling = ssmaxScaling
+        self.normEps = normEps
+        self.sharing = sharing
+        self.fp8Indexer = fp8Indexer
+        self.fp8KVCache = fp8KVCache
+    }
+}
+
+nonisolated public struct NemoChonkMoEConfig: Sendable, Equatable {
+    public let numExperts: Int
+    public let numExpertsPerTok: Int
+    public let routedScale: Float
+    public let expertHiddenDim: Int
+    public let numSharedExperts: Int
+    public let expertLatentDim: Int
+    public let expertLatentRMSNorm: Bool
+    public let shortcutMoEPos1: Bool
+    public let expertsFakeQuant: String
+    public let renormStrategy: String
+    public let useLoadBalancingBias: Bool
+    public let routerBiasSpace: String
+    public let firstKDenseReplace: Int
+    public let routeEveryN: Int
+
+    public init(
+        numExperts: Int, numExpertsPerTok: Int, routedScale: Float,
+        expertHiddenDim: Int, numSharedExperts: Int, expertLatentDim: Int,
+        expertLatentRMSNorm: Bool, shortcutMoEPos1: Bool, expertsFakeQuant: String,
+        renormStrategy: String, useLoadBalancingBias: Bool, routerBiasSpace: String,
+        firstKDenseReplace: Int, routeEveryN: Int
+    ) {
+        self.numExperts = numExperts
+        self.numExpertsPerTok = numExpertsPerTok
+        self.routedScale = routedScale
+        self.expertHiddenDim = expertHiddenDim
+        self.numSharedExperts = numSharedExperts
+        self.expertLatentDim = expertLatentDim
+        self.expertLatentRMSNorm = expertLatentRMSNorm
+        self.shortcutMoEPos1 = shortcutMoEPos1
+        self.expertsFakeQuant = expertsFakeQuant
+        self.renormStrategy = renormStrategy
+        self.useLoadBalancingBias = useLoadBalancingBias
+        self.routerBiasSpace = routerBiasSpace
+        self.firstKDenseReplace = firstKDenseReplace
+        self.routeEveryN = routeEveryN
+    }
+}
+
+nonisolated public struct NemoChonkGDPConfig: Sendable, Equatable {
+    public let nQKHeads: Int
+    public let nVHeads: Int
+    public let qkHeadDim: Int
+    public let vHeadDim: Int
+    public let convKernelSize: Int
+    public let outputGate: String
+    public let decayActivation: String
+    public let decayLowerBound: Float?
+    public let numHouseholder: Int
+
+    public init(
+        nQKHeads: Int, nVHeads: Int, qkHeadDim: Int, vHeadDim: Int,
+        convKernelSize: Int, outputGate: String, decayActivation: String,
+        decayLowerBound: Float?, numHouseholder: Int
+    ) {
+        self.nQKHeads = nQKHeads
+        self.nVHeads = nVHeads
+        self.qkHeadDim = qkHeadDim
+        self.vHeadDim = vHeadDim
+        self.convKernelSize = convKernelSize
+        self.outputGate = outputGate
+        self.decayActivation = decayActivation
+        self.decayLowerBound = decayLowerBound
+        self.numHouseholder = numHouseholder
+    }
+}
+
+nonisolated public struct NemoChonkWideResidualConfig: Sendable, Equatable {
+    public let numResiduals: Int
+    public let wideEmbedding: Bool
+    public let writeInitScale: Float
+    public let retentionInit: Float
+    public let maxForget: Float
+
+    public init(
+        numResiduals: Int, wideEmbedding: Bool, writeInitScale: Float,
+        retentionInit: Float, maxForget: Float
+    ) {
+        self.numResiduals = numResiduals
+        self.wideEmbedding = wideEmbedding
+        self.writeInitScale = writeInitScale
+        self.retentionInit = retentionInit
+        self.maxForget = maxForget
+    }
+}
+
+nonisolated public struct NemoChonkQuantizationConfig: Sendable, Equatable {
+    public let qschemeAct: String
+    public let qformatWeight: String
+    public let qdynamicAct: Bool
+    public let qschemeWeight: String
+    public let useUE8M0ForQScales: Bool
+    public let blockSizeOut: Int
+    public let blockSizeIn: Int
+    public let quantizeKVA: Bool
+    public let qformatAct: String
+    public let quantizeAttnProjections: Bool
+    public let quantizeIndexerQProjection: Bool
+
+    public init(
+        qschemeAct: String, qformatWeight: String, qdynamicAct: Bool,
+        qschemeWeight: String, useUE8M0ForQScales: Bool, blockSizeOut: Int,
+        blockSizeIn: Int, quantizeKVA: Bool, qformatAct: String,
+        quantizeAttnProjections: Bool, quantizeIndexerQProjection: Bool
+    ) {
+        self.qschemeAct = qschemeAct
+        self.qformatWeight = qformatWeight
+        self.qdynamicAct = qdynamicAct
+        self.qschemeWeight = qschemeWeight
+        self.useUE8M0ForQScales = useUE8M0ForQScales
+        self.blockSizeOut = blockSizeOut
+        self.blockSizeIn = blockSizeIn
+        self.quantizeKVA = quantizeKVA
+        self.qformatAct = qformatAct
+        self.quantizeAttnProjections = quantizeAttnProjections
+        self.quantizeIndexerQProjection = quantizeIndexerQProjection
+    }
+}
+
+nonisolated public struct NemoChonkVisionConfig: Sendable, Equatable {
+    public let imageTokenID: Int
+    public let imageBreakTokenID: Int
+    public let imageEndTokenID: Int
+    public let intermediateSize: Int
+    public let numHiddenLayers: Int
+    public let numAttentionHeads: Int
+    public let mmProjectorID: String
+    public let spatialMergeSize: Int
+    public let hiddenSize: Int
+    public let numChannels: Int
+    public let imageSize: Int
+    public let maxImageSize: Int
+    public let patchSize: Int
+    public let ropeTheta: Float
+    public let addPreMMProjectorLayerNorm: Bool
+    public let adapterBias: Bool
+    public let projectorGeluTanhApproximate: Bool
+
+    public init(
+        imageTokenID: Int, imageBreakTokenID: Int, imageEndTokenID: Int,
+        intermediateSize: Int, numHiddenLayers: Int, numAttentionHeads: Int,
+        mmProjectorID: String, spatialMergeSize: Int, hiddenSize: Int,
+        numChannels: Int, imageSize: Int, maxImageSize: Int, patchSize: Int,
+        ropeTheta: Float, addPreMMProjectorLayerNorm: Bool, adapterBias: Bool,
+        projectorGeluTanhApproximate: Bool
+    ) {
+        self.imageTokenID = imageTokenID
+        self.imageBreakTokenID = imageBreakTokenID
+        self.imageEndTokenID = imageEndTokenID
+        self.intermediateSize = intermediateSize
+        self.numHiddenLayers = numHiddenLayers
+        self.numAttentionHeads = numAttentionHeads
+        self.mmProjectorID = mmProjectorID
+        self.spatialMergeSize = spatialMergeSize
+        self.hiddenSize = hiddenSize
+        self.numChannels = numChannels
+        self.imageSize = imageSize
+        self.maxImageSize = maxImageSize
+        self.patchSize = patchSize
+        self.ropeTheta = ropeTheta
+        self.addPreMMProjectorLayerNorm = addPreMMProjectorLayerNorm
+        self.adapterBias = adapterBias
+        self.projectorGeluTanhApproximate = projectorGeluTanhApproximate
+    }
+}
+
+nonisolated public struct NemoChonkMTPConfig: Sendable, Equatable {
+    public let nLayers: Int
+    public let depth: Int
+    public let isMoE: Bool
+    public let shortcutMoE: Bool
+    public let normStrategy: String
+
+    public init(nLayers: Int, depth: Int, isMoE: Bool, shortcutMoE: Bool, normStrategy: String) {
+        self.nLayers = nLayers
+        self.depth = depth
+        self.isMoE = isMoE
+        self.shortcutMoE = shortcutMoE
+        self.normStrategy = normStrategy
+    }
+}
+
+// MARK: - Config
+
+nonisolated public struct NemoChonkConfig: Sendable, Equatable {
+    // Root geometry
+    public let dim: Int
+    public let nLayers: Int
+    public let headDim: Int
+    public let hiddenDim: Int
+    public let nHeads: Int
+    public let nKVHeads: Int
+    public let ropeTheta: Float
+    public let normEps: Float
+    public let vocabSize: Int
+    public let tiedEmbeddings: Bool
+    public let maxPositionEmbeddings: Int
+    public let nope: String
+    public let ffnType: String
+    public let squaredReluTanhClampScale: Float
+    public let unembLogitsInFP32: Bool
+    public let hybridLayerPattern: String
+
+    // Sub-configs
+    public let dsa: NemoChonkDSAConfig
+    public let moe: NemoChonkMoEConfig
+    public let gdp: NemoChonkGDPConfig
+    public let wideResidual: NemoChonkWideResidualConfig
+    public let quantization: NemoChonkQuantizationConfig
+    public let vision: NemoChonkVisionConfig?
+    public let mtp: NemoChonkMTPConfig?
+
+    // Derived schedule
+    public let blocks: [NemoChonkBlock]
+    /// Sublayer index -> block index, one entry per pattern character.
+    public let blocksOfSublayers: [Int]
+
+    // MARK: Derived counts
+
+    public var numBlocks: Int { blocks.count }
+    public var sparseBlockIndices: [Int] { blocks.filter(\.isSparse).map(\.index) }
+    public var moeBlockIndices: [Int] { blocks.filter(\.isMoE).map(\.index) }
+    public var denseBlockIndices: [Int] { blocks.filter { $0.ffn == .dense }.map(\.index) }
+    public var gdpBlockIndices: [Int] { blocks.filter { $0.mixer == .gdp }.map(\.index) }
+
+    /// K+V bytes one token costs across every sparse block: 1 KV head, 256-wide
+    /// K and V, BF16. The growing part of the cache, which is what a context
+    /// budget is spent on.
+    public var kvBytesPerPosition: Int {
+        sparseBlockIndices.count * 2 * nKVHeads * headDim * 2
+    }
+
+    /// The GDP recurrent state per block: `[nVHeads, vHeadDim, qkHeadDim]` fp32.
+    public var gdpStateBytesPerBlock: Int {
+        gdp.nVHeads * gdp.vHeadDim * gdp.qkHeadDim * 4
+    }
+
+    /// The GDP convolution state per block: `(qDim + kDim + vDim) * (conv-1)` fp32.
+    public var gdpConvStateBytesPerBlock: Int {
+        let qDim = gdp.nQKHeads * gdp.qkHeadDim
+        let kDim = gdp.nQKHeads * gdp.numHouseholder * gdp.qkHeadDim
+        let vDim = gdp.nVHeads * gdp.numHouseholder * gdp.vHeadDim
+        return (qDim + kDim + vDim) * (gdp.convKernelSize - 1) * 4
+    }
+
+    // MARK: Loading
+
+    /// Cheap identity probe used by discovery before the full decode runs.
+    ///
+    /// A NemoChonk snapshot is recognised by its `params.json` shape: the
+    /// `hybrid_layer_pattern` string plus `gdp` / `dsa` / `moe` sub-objects.
+    /// No `model_type` exists in this format, so the shape IS the identity.
+    public static func identifies(_ object: [String: Any]) -> Bool {
+        let root = NemoChonkJSON(object)
+        guard root.string("hybrid_layer_pattern") != nil else { return false }
+        return root.object("gdp") != nil && root.object("dsa") != nil && root.object("moe") != nil
+    }
+
+    public static func decode(jsonData: Data) throws -> NemoChonkConfig {
+        guard let object = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            throw NemoChonkConfigError.invalidField("params.json", "not a JSON object")
+        }
+        return try decode(object: object)
+    }
+
+    public static func decode(contentsOf url: URL) throws -> NemoChonkConfig {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw NemoChonkConfigError.missingField("params.json (\(error.localizedDescription))")
+        }
+        return try decode(jsonData: data)
+    }
+
+    public static func decode(object: [String: Any]) throws -> NemoChonkConfig {
+        guard identifies(object) else { throw NemoChonkConfigError.notNemoChonk }
+        let root = NemoChonkJSON(object)
+        try refuseUnknownKeys(in: root, allowing: Self.rootKeys, where: "params.json")
+
+        func requireInt(_ json: NemoChonkJSON, _ key: String, where where_: String) throws -> Int {
+            guard let value = json.int(key) else {
+                throw NemoChonkConfigError.missingField("\(where_).\(key)")
+            }
+            return value
+        }
+        func requireFloat(_ json: NemoChonkJSON, _ key: String, where where_: String) throws -> Float {
+            guard let value = json.float(key) else {
+                throw NemoChonkConfigError.missingField("\(where_).\(key)")
+            }
+            return value
+        }
+
+        let dim = try requireInt(root, "dim", where: "params.json")
+        let nLayers = try requireInt(root, "n_layers", where: "params.json")
+        let headDim = try requireInt(root, "head_dim", where: "params.json")
+        let hiddenDim = try requireInt(root, "hidden_dim", where: "params.json")
+        let nHeads = try requireInt(root, "n_heads", where: "params.json")
+        let nKVHeads = try requireInt(root, "n_kv_heads", where: "params.json")
+        let vocabSize = try requireInt(root, "vocab_size", where: "params.json")
+        let maxPositionEmbeddings = try requireInt(root, "max_position_embeddings", where: "params.json")
+        let ropeTheta = try requireFloat(root, "rope_theta", where: "params.json")
+        let normEps = try requireFloat(root, "norm_eps", where: "params.json")
+        let tiedEmbeddings = root.bool("tied_embeddings") ?? false
+        if tiedEmbeddings {
+            throw NemoChonkConfigError.invalidField(
+                "tied_embeddings",
+                "true: this checkpoint's embed and unembed tensors are separate"
+            )
+        }
+        // NoPE: the checkpoint declares `"nope": "nope"`. Anything else is a
+        // different model whose attention this graph does not implement.
+        let nope = root.string("nope") ?? ""
+        guard nope == "nope" else {
+            throw NemoChonkConfigError.invalidField("nope", "'\(nope)' is not the NoPE this decoder implements")
+        }
+        let ffnType = root.string("ffn_type") ?? "squared_relu"
+        guard ffnType == "squared_relu" else {
+            throw NemoChonkConfigError.invalidField("ffn_type", "'\(ffnType)' is not the clamped squared-ReLU this decoder implements")
+        }
+        let clampScale = root.float("squared_relu_tanh_clamp_scale") ?? 16.0
+        let unembLogitsInFP32 = root.bool("unemb_logits_in_fp32") ?? true
+        guard let pattern = root.string("hybrid_layer_pattern") else {
+            throw NemoChonkConfigError.missingField("params.json.hybrid_layer_pattern")
+        }
+
+        // --- dsa ---
+        guard let dsaJSON = root.object("dsa") else {
+            throw NemoChonkConfigError.missingField("params.json.dsa")
+        }
+        try refuseUnknownKeys(in: dsaJSON, allowing: Self.dsaKeys, where: "params.json.dsa")
+        let dsa = NemoChonkDSAConfig(
+            topk: try requireInt(dsaJSON, "topk", where: "dsa"),
+            nHeads: try requireInt(dsaJSON, "n_heads", where: "dsa"),
+            headDim: try requireInt(dsaJSON, "head_dim", where: "dsa"),
+            ropeHeadDim: dsaJSON.int("rope_head_dim") ?? 0,
+            matchNope: dsaJSON.bool("match_nope") ?? true,
+            ssmaxScaling: dsaJSON.bool("ssmax_scaling") ?? false,
+            normEps: dsaJSON.float("norm_eps") ?? 1e-6,
+            sharing: dsaJSON.string("sharing"),
+            fp8Indexer: dsaJSON.bool("fp8_indexer") ?? true,
+            fp8KVCache: dsaJSON.bool("fp8_kv_cache") ?? false
+        )
+        if dsa.ropeHeadDim != 0 {
+            throw NemoChonkConfigError.invalidField("dsa.rope_head_dim", "\(dsa.ropeHeadDim): this decoder implements the NoPE indexer (rope_head_dim 0)")
+        }
+        if dsa.ssmaxScaling {
+            throw NemoChonkConfigError.invalidField("dsa.ssmax_scaling", "true: this decoder implements the unscaled indexer")
+        }
+
+        // --- moe ---
+        guard let moeJSON = root.object("moe") else {
+            throw NemoChonkConfigError.missingField("params.json.moe")
+        }
+        try refuseUnknownKeys(in: moeJSON, allowing: Self.moeKeys, where: "params.json.moe")
+        let moe = NemoChonkMoEConfig(
+            numExperts: try requireInt(moeJSON, "num_experts", where: "moe"),
+            numExpertsPerTok: try requireInt(moeJSON, "num_experts_per_tok", where: "moe"),
+            routedScale: moeJSON.float("routed_scale") ?? 1.0,
+            expertHiddenDim: try requireInt(moeJSON, "expert_hidden_dim", where: "moe"),
+            numSharedExperts: moeJSON.int("num_shared_experts") ?? 0,
+            expertLatentDim: try requireInt(moeJSON, "expert_latent_dim", where: "moe"),
+            expertLatentRMSNorm: moeJSON.bool("expert_latent_rms_norm") ?? true,
+            shortcutMoEPos1: moeJSON.bool("shortcut_moe_pos1") ?? true,
+            expertsFakeQuant: moeJSON.string("experts_fake_quant") ?? "mxfp4",
+            renormStrategy: moeJSON.string("renorm_strategy") ?? "NORMALIZED_SIGMOID",
+            useLoadBalancingBias: moeJSON.bool("use_load_balancing_bias") ?? true,
+            routerBiasSpace: moeJSON.string("router_bias_space") ?? "score",
+            firstKDenseReplace: moeJSON.int("first_k_dense_replace") ?? 0,
+            routeEveryN: moeJSON.int("route_every_n") ?? 1
+        )
+        guard moe.renormStrategy == "NORMALIZED_SIGMOID" else {
+            throw NemoChonkConfigError.invalidField("moe.renorm_strategy", "'\(moe.renormStrategy)' is not the sigmoid renormalization this decoder implements")
+        }
+        guard moe.routerBiasSpace == "score" else {
+            throw NemoChonkConfigError.invalidField("moe.router_bias_space", "'\(moe.routerBiasSpace)' is not the score-space bias this decoder implements")
+        }
+        guard moe.expertsFakeQuant == "mxfp4" else {
+            throw NemoChonkConfigError.invalidField("moe.experts_fake_quant", "'\(moe.expertsFakeQuant)' is not the packed MXFP4 layout this decoder reads")
+        }
+
+        // --- gdp ---
+        guard let gdpJSON = root.object("gdp") else {
+            throw NemoChonkConfigError.missingField("params.json.gdp")
+        }
+        try refuseUnknownKeys(in: gdpJSON, allowing: Self.gdpKeys, where: "params.json.gdp")
+        let decayJSON = gdpJSON.object("decay")
+        let gdp = NemoChonkGDPConfig(
+            nQKHeads: try requireInt(gdpJSON, "n_qk_heads", where: "gdp"),
+            nVHeads: try requireInt(gdpJSON, "n_v_heads", where: "gdp"),
+            qkHeadDim: try requireInt(gdpJSON, "qk_head_dim", where: "gdp"),
+            vHeadDim: try requireInt(gdpJSON, "v_head_dim", where: "gdp"),
+            convKernelSize: try requireInt(gdpJSON, "conv_kernel_size", where: "gdp"),
+            outputGate: gdpJSON.string("output_gate") ?? "mamba2",
+            decayActivation: decayJSON?.string("activation") ?? "softplus",
+            decayLowerBound: decayJSON?.float("lower_bound"),
+            numHouseholder: try requireInt(gdpJSON, "num_householder", where: "gdp")
+        )
+        guard gdp.outputGate == "mamba2" else {
+            throw NemoChonkConfigError.invalidField("gdp.output_gate", "'\(gdp.outputGate)' is not the mamba2 output gate this decoder implements")
+        }
+        guard gdp.decayActivation == "softplus" else {
+            throw NemoChonkConfigError.invalidField("gdp.decay.activation", "'\(gdp.decayActivation)' is not the softplus decay this decoder implements")
+        }
+
+        // --- residual.wide_residual ---
+        guard let residualJSON = root.object("residual"),
+              let wideJSON = residualJSON.object("wide_residual") else {
+            throw NemoChonkConfigError.missingField("params.json.residual.wide_residual")
+        }
+        try refuseUnknownKeys(in: residualJSON, allowing: ["wide_residual", "residual_discount"], where: "params.json.residual")
+        try refuseUnknownKeys(in: wideJSON, allowing: ["num_residuals", "wide_embedding", "write_init_scale", "retention"], where: "params.json.residual.wide_residual")
+        let retentionJSON = wideJSON.object("retention")
+        let wideResidual = NemoChonkWideResidualConfig(
+            numResiduals: try requireInt(wideJSON, "num_residuals", where: "residual.wide_residual"),
+            wideEmbedding: wideJSON.bool("wide_embedding") ?? false,
+            writeInitScale: wideJSON.float("write_init_scale") ?? 0.01,
+            retentionInit: retentionJSON?.float("init") ?? 0.999,
+            maxForget: retentionJSON?.float("max_forget") ?? 0.1
+        )
+        if wideResidual.wideEmbedding {
+            throw NemoChonkConfigError.invalidField("residual.wide_residual.wide_embedding", "true: this decoder implements the shared-embedding stream layout")
+        }
+
+        // --- quantization ---
+        guard let quantJSON = root.object("quantization") else {
+            throw NemoChonkConfigError.missingField("params.json.quantization")
+        }
+        try refuseUnknownKeys(in: quantJSON, allowing: Self.quantKeys, where: "params.json.quantization")
+        let quantization = NemoChonkQuantizationConfig(
+            qschemeAct: quantJSON.string("qscheme_act") ?? "BLOCK",
+            qformatWeight: quantJSON.string("qformat_weight") ?? "fp8_e4m3",
+            qdynamicAct: quantJSON.bool("qdynamic_act") ?? true,
+            qschemeWeight: quantJSON.string("qscheme_weight") ?? "BLOCK",
+            useUE8M0ForQScales: quantJSON.bool("use_ue8m0_for_qscales") ?? true,
+            blockSizeOut: quantJSON.int("block_size_out") ?? 1,
+            blockSizeIn: quantJSON.int("block_size_in") ?? 32,
+            quantizeKVA: quantJSON.bool("quantize_kv_a") ?? false,
+            qformatAct: quantJSON.string("qformat_act") ?? "fp8_e4m3",
+            quantizeAttnProjections: quantJSON.bool("quantize_attn_projections") ?? true,
+            quantizeIndexerQProjection: quantJSON.bool("quantize_indexer_q_projection") ?? true
+        )
+
+        // --- vision_encoder (optional) ---
+        var vision: NemoChonkVisionConfig?
+        if let v = root.object("vision_encoder") {
+            try refuseUnknownKeys(in: v, allowing: Self.visionKeys, where: "params.json.vision_encoder")
+            vision = NemoChonkVisionConfig(
+                imageTokenID: try requireInt(v, "image_token_id", where: "vision_encoder"),
+                imageBreakTokenID: try requireInt(v, "image_break_token_id", where: "vision_encoder"),
+                imageEndTokenID: try requireInt(v, "image_end_token_id", where: "vision_encoder"),
+                intermediateSize: try requireInt(v, "intermediate_size", where: "vision_encoder"),
+                numHiddenLayers: try requireInt(v, "num_hidden_layers", where: "vision_encoder"),
+                numAttentionHeads: try requireInt(v, "num_attention_heads", where: "vision_encoder"),
+                mmProjectorID: v.string("mm_projector_id") ?? "patch_merge",
+                spatialMergeSize: try requireInt(v, "spatial_merge_size", where: "vision_encoder"),
+                hiddenSize: try requireInt(v, "hidden_size", where: "vision_encoder"),
+                numChannels: v.int("num_channels") ?? 3,
+                imageSize: v.int("image_size") ?? 1540,
+                maxImageSize: v.int("max_image_size") ?? 1540,
+                patchSize: try requireInt(v, "patch_size", where: "vision_encoder"),
+                ropeTheta: v.float("rope_theta") ?? 10000.0,
+                addPreMMProjectorLayerNorm: v.bool("add_pre_mm_projector_layer_norm") ?? true,
+                adapterBias: v.bool("adapter_bias") ?? false,
+                projectorGeluTanhApproximate: v.bool("projector_gelu_tanh_approximate") ?? true
+            )
+        }
+
+        // --- mtp (optional) ---
+        var mtp: NemoChonkMTPConfig?
+        if let m = root.object("mtp") {
+            mtp = NemoChonkMTPConfig(
+                nLayers: m.int("n_layers") ?? 1,
+                depth: m.int("depth") ?? 3,
+                isMoE: m.bool("is_moe") ?? true,
+                shortcutMoE: m.bool("shortcut_moe") ?? true,
+                normStrategy: m.string("norm_strategy") ?? "megatron"
+            )
+        }
+
+        // --- schedule ---
+        let (blocks, blocksOfSublayers) = try parsePattern(pattern, sublayerCount: nLayers)
+        if nLayers == 72 && blocks.count != 40 {
+            throw NemoChonkConfigError.inconsistentLayout(
+                "the published 72-sublayer pattern must yield 40 blocks, got \(blocks.count)"
+            )
+        }
+        // The sparse sublayers must be exactly the ones the pattern marks `*`,
+        // and the checkpoint's own `dsa.sharing` string (when present) must
+        // agree: a `full` entry on a non-sparse sublayer or an `off` entry on a
+        // sparse one is a checkpoint this decoder would run with the wrong
+        // indexer wiring.
+        if let sharing = dsa.sharing {
+            let entries = sharing.split(separator: ",").map(String.init)
+            if entries.count != nLayers {
+                throw NemoChonkConfigError.inconsistentLayout(
+                    "dsa.sharing has \(entries.count) entries for \(nLayers) sublayers"
+                )
+            }
+            for (sublayer, entry) in entries.enumerated() {
+                let blockIndex = blocksOfSublayers[sublayer]
+                let isSparse = blocks[blockIndex].isSparse && blocks[blockIndex].mixerSublayer == sublayer
+                if isSparse && entry != "full" {
+                    throw NemoChonkConfigError.inconsistentLayout(
+                        "sublayer \(sublayer) is a sparse mixer but dsa.sharing says '\(entry)'"
+                    )
+                }
+                if !isSparse && entry != "off" {
+                    throw NemoChonkConfigError.inconsistentLayout(
+                        "sublayer \(sublayer) is not a sparse mixer but dsa.sharing says '\(entry)'"
+                    )
+                }
+            }
+        }
+
+        return NemoChonkConfig(
+            dim: dim, nLayers: nLayers, headDim: headDim, hiddenDim: hiddenDim,
+            nHeads: nHeads, nKVHeads: nKVHeads, ropeTheta: ropeTheta, normEps: normEps,
+            vocabSize: vocabSize, tiedEmbeddings: tiedEmbeddings,
+            maxPositionEmbeddings: maxPositionEmbeddings, nope: nope, ffnType: ffnType,
+            squaredReluTanhClampScale: clampScale, unembLogitsInFP32: unembLogitsInFP32,
+            hybridLayerPattern: pattern, dsa: dsa, moe: moe, gdp: gdp,
+            wideResidual: wideResidual, quantization: quantization, vision: vision,
+            mtp: mtp, blocks: blocks, blocksOfSublayers: blocksOfSublayers
+        )
+    }
+
+    // MARK: Pattern
+
+    /// Splits `hybrid_layer_pattern` into blocks, the way the reference's
+    /// `parse_hybrid_layer_pattern` + `blocks_of_sublayers` do.
+    ///
+    /// Returns the 40 blocks and a per-sublayer map: the block index for a
+    /// mixer sublayer or the FFN that belongs to it, and `-1` for a sublayer
+    /// that is a feed-forward (it belongs to the block before it).
+    static func parsePattern(
+        _ pattern: String,
+        sublayerCount: Int
+    ) throws -> ([NemoChonkBlock], [Int]) {
+        guard pattern.count == sublayerCount else {
+            throw NemoChonkConfigError.inconsistentLayout(
+                "hybrid_layer_pattern has \(pattern.count) characters for n_layers=\(sublayerCount)"
+            )
+        }
+        var blocks: [NemoChonkBlock] = []
+        var blocksOfSublayers: [Int] = []
+        for (sublayer, symbol) in pattern.enumerated() {
+            switch symbol {
+            case "M", "*":
+                let mixer: NemoChonkMixerKind = symbol == "M" ? .gdp : .sparse
+                blocks.append(NemoChonkBlock(
+                    index: blocks.count, mixer: mixer, ffn: .none,
+                    mixerSublayer: sublayer, ffnSublayer: nil
+                ))
+                blocksOfSublayers.append(blocks.count - 1)
+            case "-", "E":
+                guard let last = blocks.last, last.ffn == .none else {
+                    throw NemoChonkConfigError.inconsistentLayout(
+                        "unexpected '\(symbol)' at sublayer \(sublayer): blocks are a mixer (M or *) and at most one feed-forward (- or E)"
+                    )
+                }
+                let ffn: NemoChonkFFNKind = symbol == "-" ? .dense : .moe
+                blocks[blocks.count - 1] = NemoChonkBlock(
+                    index: last.index, mixer: last.mixer, ffn: ffn,
+                    mixerSublayer: last.mixerSublayer, ffnSublayer: sublayer
+                )
+                blocksOfSublayers.append(blocks.count - 1)
+            default:
+                throw NemoChonkConfigError.inconsistentLayout(
+                    "unexpected '\(symbol)' at sublayer \(sublayer) of hybrid_layer_pattern"
+                )
+            }
+        }
+        return (blocks, blocksOfSublayers)
+    }
+
+    // MARK: Key allow-lists
+
+    static let rootKeys: Set<String> = [
+        "dim", "n_layers", "head_dim", "hidden_dim", "n_heads", "n_kv_heads",
+        "rope_theta", "norm_eps", "vocab_size", "tied_embeddings",
+        "max_position_embeddings", "ragged_attention", "nope", "softmax_tanh_gating",
+        "llama_4_scaling", "q_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim",
+        "kv_lora_rank", "v_head_dim", "ssmax_scaling", "lerope", "dsa", "yarn",
+        "kv_sharing", "moe", "vision_encoder", "mtp", "hybrid_layer_pattern",
+        "layer_naming_convention", "ffn_type", "squared_relu_tanh_clamp_scale",
+        "unemb_logits_in_fp32", "gdp", "residual", "quantization", "converted",
+    ]
+
+    static let dsaKeys: Set<String> = [
+        "topk", "n_heads", "head_dim", "rope_head_dim", "match_nope",
+        "ssmax_scaling", "norm_eps", "sharing", "fp8_indexer", "fp8_kv_cache",
+    ]
+
+    static let moeKeys: Set<String> = [
+        "expert_parallel", "expert_model_parallel", "route_every_n",
+        "first_k_dense_replace", "num_experts", "num_experts_per_tok",
+        "num_expert_groups", "num_expert_groups_per_tok", "routed_scale",
+        "expert_hidden_dim", "num_shared_experts", "expert_latent_dim",
+        "expert_latent_rms_norm", "shortcut_moe_pos1", "experts_fake_quant",
+        "renorm_strategy", "use_load_balancing_bias", "router_bias_space",
+    ]
+
+    static let gdpKeys: Set<String> = [
+        "n_qk_heads", "n_v_heads", "qk_head_dim", "v_head_dim", "conv_kernel_size",
+        "output_gate", "decay", "num_householder",
+    ]
+
+    static let quantKeys: Set<String> = [
+        "qscheme_act", "qformat_weight", "qdynamic_act", "qscheme_weight",
+        "use_ue8m0_for_qscales", "block_size_out", "block_size_in", "quantize_kv_a",
+        "qformat_act", "quantize_attn_projections", "quantize_indexer_q_projection",
+    ]
+
+    static let visionKeys: Set<String> = [
+        "image_token_id", "image_break_token_id", "image_end_token_id",
+        "intermediate_size", "num_hidden_layers", "num_attention_heads",
+        "mm_projector_id", "spatial_merge_size", "hidden_size", "num_channels",
+        "image_size", "max_image_size", "patch_size", "rope_theta",
+        "add_pre_mm_projector_layer_norm", "adapter_bias",
+        "projector_gelu_tanh_approximate",
+    ]
+
+    /// Refuses a key this decoder does not know, so a new architecture knob
+    /// cannot load clean and be answered by whatever the graph happens to do.
+    static func refuseUnknownKeys(
+        in json: NemoChonkJSON, allowing allowed: Set<String>, where where_: String
+    ) throws {
+        let unknown = json.unknownKeys(allowing: allowed)
+        guard unknown.isEmpty else {
+            throw NemoChonkConfigError.unknownField(unknown[0], where_)
+        }
+    }
+}

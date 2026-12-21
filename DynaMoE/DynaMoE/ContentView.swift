@@ -12128,11 +12128,18 @@ struct ContentView: View {
                 let cfg = ModelConfig.load(from: dirUrl)
                 let arch = cfg?.resolveArchitectureType(summary: loadedSummary) ?? (loadedSummary.maxExpertId > 0 ? .hybridSsmMoe : .denseTransformer)
 
-                // Auto-load tokenizer.json from model directory if present
+                // Auto-load the model directory's tokenizer. Hugging Face
+                // checkpoints ship `tokenizer.json`; Mistral's consolidated
+                // snapshots ship `tekken.json` instead, which is a different
+                // format with its own id space and needs the tekken
+                // constructor rather than the Hugging Face one.
                 let tokUrl = dirUrl.appendingPathComponent("tokenizer.json")
+                let tekkenUrl = dirUrl.appendingPathComponent("tekken.json")
                 let tok: DynaMoeTokenizer?
                 if FileManager.default.fileExists(atPath: tokUrl.path) {
                     tok = try? DynaMoeTokenizer(tokenizerPath: tokUrl.path)
+                } else if FileManager.default.fileExists(atPath: tekkenUrl.path) {
+                    tok = try? DynaMoeTokenizer.newTekken(tekkenPath: tekkenUrl.path)
                 } else {
                     tok = nil
                 }

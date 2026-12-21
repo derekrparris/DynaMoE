@@ -1,0 +1,288 @@
+//
+//  NemoChonkWeights.swift
+//  DynaMoE
+//
+//  The Mistral 5 Nano tensor catalog: which names a checkpoint must contain,
+//  what each one is for, and the shape it must have.
+//
+//  Unlike the other families the checkpoint's names are already fully
+//  qualified (`layers.5.attention.wq.weight`), and the `layers.N` index is a
+//  SUBLAYER index from `hybrid_layer_pattern`, not a block index. So the
+//  catalog is name-based: `NemoChonkWeightCatalog.tensor(_:)` answers a ref for
+//  a name, and the block schedule decides which names a block asks for.
+//
+//  Fail-closed: `validate` reports every tensor the checkpoint has that the
+//  catalog does not know, and every tensor the catalog requires that the
+//  checkpoint does not have. A renamed projection or a missing shard is a load
+//  error naming the tensor, never a graph that runs with a zero matrix.
+//
+
+import Foundation
+
+// MARK: - Errors
+
+nonisolated public enum NemoChonkWeightError: Error, Equatable, CustomStringConvertible {
+    case missingTensor(String)
+    case shapeMismatch(String)
+    case unknownTensor(String)
+    case missingShard(String)
+
+    public var description: String {
+        switch self {
+        case .missingTensor(let name):
+            return "NemoChonk checkpoint is missing tensor '\(name)'"
+        case .shapeMismatch(let detail):
+            return "NemoChonk tensor shape mismatch: \(detail)"
+        case .unknownTensor(let name):
+            return "NemoChonk checkpoint has a tensor this engine does not know: '\(name)'"
+        case .missingShard(let name):
+            return "NemoChonk tensor '\(name)' names a shard that is not mapped"
+        }
+    }
+}
+
+// MARK: - Tensor reference
+
+/// One tensor's location in the mapped shards.
+nonisolated public struct NemoChonkTensorRef: Sendable, Equatable {
+    public let name: String
+    public let shardIndex: UInt32
+    public let byteOffset: UInt64
+    public let byteLength: UInt64
+    public let dtype: String
+    public let shape: [Int]
+
+    public init(
+        name: String, shardIndex: UInt32, byteOffset: UInt64, byteLength: UInt64,
+        dtype: String, shape: [Int]
+    ) {
+        self.name = name
+        self.shardIndex = shardIndex
+        self.byteOffset = byteOffset
+        self.byteLength = byteLength
+        self.dtype = dtype
+        self.shape = shape
+    }
+
+    /// Builds a ref from the Rust `TensorMetadata` the engine already returns.
+    public init?(metadata: TensorMetadata) {
+        guard let shape = NemoChonkTensorRef.parseShape(metadata.shapeDisplay) else { return nil }
+        self.name = metadata.name
+        self.shardIndex = metadata.shardIndex
+        self.byteOffset = metadata.offsetStart
+        self.byteLength = metadata.offsetEnd >= metadata.offsetStart
+            ? metadata.offsetEnd - metadata.offsetStart : 0
+        self.dtype = metadata.dtype
+        self.shape = shape
+    }
+
+    /// `shape_display` is Rust's `format!("{:?}", shape)`, e.g. `[3072, 3072]`.
+    static func parseShape(_ display: String) -> [Int]? {
+        let trimmed = display.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        guard !trimmed.isEmpty else { return [] }
+        var result: [Int] = []
+        for part in trimmed.split(separator: ",") {
+            let text = part.trimmingCharacters(in: .whitespaces)
+            guard let value = Int(text) else { return nil }
+            result.append(value)
+        }
+        return result
+    }
+
+    /// Bytes per element for the stored dtype.
+    public var elementWidth: Int {
+        let upper = dtype.uppercased()
+        if upper == "U8" || upper.contains("F8") { return 1 }
+        if upper.contains("BF16") || upper.contains("F16") { return 2 }
+        if upper.contains("F32") { return 4 }
+        return 2
+    }
+
+    public var elementCount: Int {
+        var total = 1
+        for factor in shape { total *= factor }
+        return total
+    }
+}
+
+// MARK: - Catalog
+
+nonisolated public struct NemoChonkWeightCatalog: Sendable {
+    /// Every tensor the checkpoint has, by name.
+    public let tensors: [String: NemoChonkTensorRef]
+
+    public init(mainFile: [NemoChonkTensorRef]) {
+        var map: [String: NemoChonkTensorRef] = [:]
+        map.reserveCapacity(mainFile.count)
+        for ref in mainFile { map[ref.name] = ref }
+        self.tensors = map
+    }
+
+    public init(metadata: [TensorMetadata]) {
+        self.init(mainFile: metadata.compactMap { NemoChonkTensorRef(metadata: $0) })
+    }
+
+    public func tensor(_ name: String) -> NemoChonkTensorRef? {
+        tensors[name]
+    }
+
+    public func has(_ name: String) -> Bool {
+        tensors[name] != nil
+    }
+}
+
+extension NemoChonkWeightCatalog {
+
+    /// Every tensor a checkpoint for `config` must contain, with the shape it
+    /// must have.
+    ///
+    /// The list is built from the block schedule: a GDP block asks for its
+    /// mixer tensors, a sparse block for its attention + indexer tensors, a
+    /// dense block for its MLP, a MoE block for its router + latent
+    /// projections + shared experts + every routed expert's packed bank.
+    public static func requiredTensors(
+        config: NemoChonkConfig
+    ) -> [(name: String, shape: [Int])] {
+        var required: [(String, [Int])] = []
+        let dim = config.dim
+        let gdp = config.gdp
+        let dsa = config.dsa
+        let moe = config.moe
+        let qDim = gdp.nQKHeads * gdp.qkHeadDim
+        let kDim = gdp.nQKHeads * gdp.numHouseholder * gdp.qkHeadDim
+        let vDim = gdp.nVHeads * gdp.numHouseholder * gdp.vHeadDim
+        let outDim = gdp.nVHeads * gdp.vHeadDim
+        let qHeads = config.nHeads
+        let kvHeads = config.nKVHeads
+
+        required.append(("tok_embeddings.weight", [config.vocabSize, dim]))
+        required.append(("norm.weight", [dim]))
+        required.append(("output.weight", [config.vocabSize, dim]))
+        required.append(("wide_residual_readout.read_logit", [config.wideResidual.numResiduals]))
+
+        for block in config.blocks {
+            let s = block.mixerSublayer
+            required.append(("layers.\(s).attention_norm.weight", [dim]))
+            required.append(("layers.\(s).attention_connection.reader.read_logit", [config.wideResidual.numResiduals]))
+            required.append(("layers.\(s).attention_connection.writer.write_logit", [config.wideResidual.numResiduals]))
+            required.append(("layers.\(s).attention_connection.writer.discount.retention_logit", [config.wideResidual.numResiduals]))
+
+            switch block.mixer {
+            case .gdp:
+                required.append(("layers.\(s).attention.wq.weight", [qDim, dim]))
+                required.append(("layers.\(s).attention.wk.weight", [kDim, dim]))
+                required.append(("layers.\(s).attention.wv.weight", [vDim, dim]))
+                required.append(("layers.\(s).attention.wo.weight", [dim, outDim]))
+                required.append(("layers.\(s).attention.wo_gate.weight", [outDim, dim]))
+                required.append(("layers.\(s).attention.w_beta.weight", [gdp.nVHeads * gdp.numHouseholder, dim]))
+                required.append(("layers.\(s).attention.w_decay.weight", [gdp.nVHeads, dim]))
+                required.append(("layers.\(s).attention.decay.A_log", [gdp.nVHeads]))
+                required.append(("layers.\(s).attention.decay.dt_bias", [gdp.nVHeads]))
+                required.append(("layers.\(s).attention.q_conv1d.weight", [qDim, gdp.convKernelSize]))
+                required.append(("layers.\(s).attention.k_conv1d.weight", [kDim, gdp.convKernelSize]))
+                required.append(("layers.\(s).attention.v_conv1d.weight", [vDim, gdp.convKernelSize]))
+                required.append(("layers.\(s).attention.o_norm.weight", [outDim]))
+            case .sparse:
+                required.append(("layers.\(s).attention.wq.weight", [qHeads * config.headDim, dim]))
+                required.append(("layers.\(s).attention.wk.weight", [kvHeads * config.headDim, dim]))
+                required.append(("layers.\(s).attention.wv.weight", [kvHeads * config.headDim, dim]))
+                required.append(("layers.\(s).attention.wo.weight", [dim, qHeads * config.headDim]))
+                // MXFP8: these four projections (and the indexer's wq_b) carry
+                // a UE8M0 block-32 weight scale, which is what makes them
+                // quantized at load. The GDP mixers carry none and stay BF16.
+                required.append(("layers.\(s).attention.wq.qscale_weight", [qHeads * config.headDim, dim / 32]))
+                required.append(("layers.\(s).attention.wk.qscale_weight", [kvHeads * config.headDim, dim / 32]))
+                required.append(("layers.\(s).attention.wv.qscale_weight", [kvHeads * config.headDim, dim / 32]))
+                required.append(("layers.\(s).attention.wo.qscale_weight", [dim, (qHeads * config.headDim) / 32]))
+                required.append(("layers.\(s).attention.indexer.wq_b.weight", [dsa.nHeads * dsa.headDim, dim]))
+                required.append(("layers.\(s).attention.indexer.wq_b.qscale_weight", [dsa.nHeads * dsa.headDim, dim / 32]))
+                required.append(("layers.\(s).attention.indexer.wk.weight", [dsa.headDim, dim]))
+                required.append(("layers.\(s).attention.indexer.weights_proj.weight", [dsa.nHeads, dim]))
+                required.append(("layers.\(s).attention.indexer.k_norm.weight", [dsa.headDim]))
+                required.append(("layers.\(s).attention.indexer.k_norm.bias", [dsa.headDim]))
+                required.append(("layers.\(s).attention.indexer.q_input_norm.weight", [dim]))
+                required.append(("layers.\(s).attention.indexer.q_input_norm.bias", [dim]))
+            }
+
+            guard let f = block.ffnSublayer else { continue }
+            // Megatron naming: a MoE block's feed-forward is stored under the
+            // MIXER's sublayer index (one `layers.N` per transformer layer),
+            // while a dense block's FFN gets its own index -- the `-`
+            // character's position. The reference's `blocks_of_sublayers` maps
+            // both to the same block, so the checkpoint is free to choose; the
+            // published file chooses this, and a catalog that assumed the `E`
+            // position would report 57,000 missing tensors.
+            let ffnIndex = block.ffn == .moe ? s : f
+            required.append(("layers.\(ffnIndex).ffn_norm.weight", [dim]))
+            required.append(("layers.\(ffnIndex).ffn_connection.reader.read_logit", [config.wideResidual.numResiduals]))
+            required.append(("layers.\(ffnIndex).ffn_connection.writer.write_logit", [config.wideResidual.numResiduals]))
+            required.append(("layers.\(ffnIndex).ffn_connection.writer.discount.retention_logit", [config.wideResidual.numResiduals]))
+            switch block.ffn {
+            case .dense:
+                required.append(("layers.\(ffnIndex).ffn.ffn.w1.weight", [config.hiddenDim, dim]))
+                required.append(("layers.\(ffnIndex).ffn.ffn.w2.weight", [dim, config.hiddenDim]))
+                required.append(("layers.\(ffnIndex).ffn.ffn.w1.qscale_weight", [config.hiddenDim, dim / 32]))
+                required.append(("layers.\(ffnIndex).ffn.ffn.w2.qscale_weight", [dim, config.hiddenDim / 32]))
+            case .moe:
+                required.append(("layers.\(ffnIndex).gate.weight", [moe.numExperts, dim]))
+                required.append(("layers.\(ffnIndex).router_biases", [moe.numExperts]))
+                required.append(("layers.\(ffnIndex).routed_expert_down_proj.weight", [moe.expertLatentDim, dim]))
+                required.append(("layers.\(ffnIndex).routed_expert_norm.weight", [moe.expertLatentDim]))
+                required.append(("layers.\(ffnIndex).routed_expert_up_proj.weight", [dim, moe.expertLatentDim]))
+                required.append(("layers.\(ffnIndex).shortcut_moe_pre_norm.weight", [dim]))
+                required.append(("layers.\(ffnIndex).shortcut_moe_reader.read_logit", [config.wideResidual.numResiduals]))
+                required.append(("layers.\(ffnIndex).shared_experts.w1.weight", [moe.expertHiddenDim, dim]))
+                required.append(("layers.\(ffnIndex).shared_experts.w2.weight", [dim, moe.expertHiddenDim]))
+                required.append(("layers.\(ffnIndex).shared_experts.w1.qscale_weight", [moe.expertHiddenDim, dim / 32]))
+                required.append(("layers.\(ffnIndex).shared_experts.w2.qscale_weight", [dim, moe.expertHiddenDim / 32]))
+                for expert in 0..<moe.numExperts {
+                    // Packed MXFP4: 2 nibbles per byte, so the stored column
+                    // count is half the logical one; the scale bank is one
+                    // e8m0 byte per 32 logical elements.
+                    required.append(("layers.\(ffnIndex).experts.\(expert).w1.weight", [moe.expertHiddenDim, moe.expertLatentDim / 2]))
+                    required.append(("layers.\(ffnIndex).experts.\(expert).w1.weight_scale", [moe.expertHiddenDim, moe.expertLatentDim / 32]))
+                    required.append(("layers.\(ffnIndex).experts.\(expert).w2.weight", [moe.expertLatentDim, moe.expertHiddenDim / 2]))
+                    required.append(("layers.\(ffnIndex).experts.\(expert).w2.weight_scale", [moe.expertLatentDim, moe.expertHiddenDim / 32]))
+                }
+            case .none:
+                break
+            }
+        }
+        return required
+    }
+
+    /// Every problem this catalog has against `config`: a required tensor that
+    /// is missing, a required tensor whose shape disagrees, or a tensor in the
+    /// checkpoint that the catalog does not know.
+    ///
+    /// The unknown-tensor arm is what catches a renamed projection: a
+    /// checkpoint that renames `attention.wq` to `attention.q_proj` would
+    /// otherwise load clean and run with a zero matrix.
+    public func validate(config: NemoChonkConfig) -> [String] {
+        var problems: [String] = []
+        let required = Self.requiredTensors(config: config)
+        var known = Set<String>()
+        for (name, shape) in required {
+            known.insert(name)
+            guard let ref = tensors[name] else {
+                problems.append("missing \(name)")
+                continue
+            }
+            if ref.shape != shape {
+                problems.append("\(name) is \(ref.shape), expected \(shape)")
+            }
+        }
+        // The vision tower and the MTP head are optional sidecars: they are
+        // allowed to be present without being required, and are validated by
+        // their own preflight.
+        for name in tensors.keys.sorted() where !known.contains(name) {
+            if name.hasPrefix("vision_encoder.") || name.hasPrefix("vision_language_adapter.")
+                || name.hasPrefix("patch_merger.") || name.hasPrefix("pre_mm_projector_norm.")
+                || name.hasPrefix("mtp_") {
+                continue
+            }
+            problems.append("unknown \(name)")
+        }
+        return problems
+    }
+}

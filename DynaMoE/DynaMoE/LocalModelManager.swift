@@ -277,6 +277,11 @@ public class LocalModelManager: ObservableObject {
 
         // Check if directory contains valid model weights
         let indexPath = dirUrl.appendingPathComponent("model.safetensors.index.json").path
+        // Mistral's consolidated checkpoints spell the index differently. The
+        // generic "any .safetensors" arm below would otherwise return the FIRST
+        // SHARD as the weights entry, which loads one shard of a 63 GB model
+        // and reports a quarter of the tensors.
+        let consolidatedIndexPath = dirUrl.appendingPathComponent("consolidated.safetensors.index.json").path
         let singleSafetensors = dirUrl.appendingPathComponent("model.safetensors").path
         let flashMoeJson = dirUrl.appendingPathComponent("model_weights.json").path
         let flashMoeBin = dirUrl.appendingPathComponent("model_weights.bin").path
@@ -300,6 +305,8 @@ public class LocalModelManager: ObservableObject {
             weightsEntryPath = flashMoeBin
         } else if fileManager.fileExists(atPath: indexPath) {
             weightsEntryPath = indexPath
+        } else if fileManager.fileExists(atPath: consolidatedIndexPath) {
+            weightsEntryPath = consolidatedIndexPath
         } else if fileManager.fileExists(atPath: singleSafetensors) {
             weightsEntryPath = singleSafetensors
         } else {
@@ -446,6 +453,27 @@ public class LocalModelManager: ObservableObject {
             }
         }
 
+        // Mistral 5 Nano (NemoChonk) ships NO config.json: its snapshot carries
+        // `params.json` and `tekken.json`. Without this arm the row would read
+        // "Dense Transformer" with no precision label and no tokenizer, and the
+        // send path would refuse every turn.
+        let isNemoChonk = ModelConfig.isNemoChonkDirectory(dirUrl)
+        if isNemoChonk, let nemoConfig = try? NemoChonkConfig.decode(
+            contentsOf: dirUrl.appendingPathComponent("params.json")
+        ) {
+            architectureName = NemoChonkAvailability.isRuntimeAvailable
+                ? "Mistral 5 Nano (Wide-Residual GDP + DSA MoE)"
+                : "Mistral 5 Nano (Wide-Residual GDP + DSA MoE, runtime not available)"
+            isMoE = true
+            expertCount = nemoConfig.moe.numExperts
+            rawModelType = "mistral_large5"
+            // The checkpoint's own recipe: BF16 dense weights with UE8M0 block
+            // scales converted to MXFP8 at load, and packed MXFP4 routed
+            // experts. Naming only the dense half would mislead anyone reading
+            // the row.
+            quantization = "MXFP8 + MXFP4 experts"
+        }
+
         // A dense repack replaces the precision the row would otherwise report
         // from `torch_dtype`, which describes the checkpoint on disk and not what
         // the engine actually reads.
@@ -454,7 +482,12 @@ public class LocalModelManager: ObservableObject {
         }
 
         let tokPath = dirUrl.appendingPathComponent("tokenizer.json").path
+        // A Mistral snapshot's tokenizer is `tekken.json`, not `tokenizer.json`.
+        // The row's `hasTokenizer` gates the send path, so a NemoChonk snapshot
+        // must answer true for its own tokenizer file.
+        let tekkenPath = dirUrl.appendingPathComponent("tekken.json").path
         let hasTokenizer = fileManager.fileExists(atPath: tokPath)
+            || (isNemoChonk && fileManager.fileExists(atPath: tekkenPath))
 
         // Compute total size of snapshot files
         // Compute total size of snapshot files
