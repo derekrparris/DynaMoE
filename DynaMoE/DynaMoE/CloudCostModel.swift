@@ -406,7 +406,9 @@ public nonisolated enum CloudContextPolicy {
     public static let globalWindowKey = "dynamoe_cloud_context_window_tokens"
 
     /// Compact when the assembled prompt would use this much of the window.
-    /// 0.8 leaves room for the reply and for the estimate's own error.
+    /// This is the share left after the default reply reserve
+    /// (`replyBudgetResolution` caps the default budget at the other 20%);
+    /// a lowered reply budget moves the compaction threshold later.
     public static let autoCompactFraction = 0.8
 
     /// Below this a "window" is a units mistake, not a context size.
@@ -1043,15 +1045,20 @@ public nonisolated enum CloudContextPolicy {
 
     /// Whether a send of `promptTokens` should compact first.
     ///
-    /// Two things can make a request not fit, and only one of them used to be
-    /// checked. The fraction is the "large context" trigger. `reservedTokens` is
-    /// the reply budget the same request carries, and a prompt under the
-    /// fraction can still overflow the window beside it: 0.8 x a 16k window is
-    /// 12.8k tokens, and an 8,192-token reply makes that request 21k against
-    /// 16k. Compacting at the fraction alone therefore spent a pre-flight
-    /// attempt on a wall it could not clear and left the overflow path to
-    /// recover — which is the path that refuses when its own attempt is already
-    /// spent.
+    /// The reply reserve is the trigger, not a separate 80% fraction. A prompt
+    /// under 80% of the window can still overflow once the reply is added, and
+    /// `replyBudgetResolution` caps the default reply at the other 20%, so a
+    /// request carrying the default budget still compacts just past 80%. A
+    /// lowered Max Output Tokens setting leaves more room: the threshold moves
+    /// to `window - reservedTokens`, so the conversation runs longer before
+    /// compacting instead of losing usable context to a fraction that always
+    /// fired first. The two checks used to coexist and cancel out: the reserve
+    /// was clamped to at most 20% of the window, so `prompt + reserve > window`
+    /// could never fire before `prompt >= 80%`.
+    ///
+    /// A zero reserve means the caller sends no `max_tokens` at all; keep the
+    /// 80% safety margin there so a provider's default reply and the
+    /// estimate's own error still have room.
     ///
     /// A reply budget that is itself as large as the window makes every send
     /// pre-flight and still overflow, however much history is summarized: no
@@ -1071,7 +1078,7 @@ public nonisolated enum CloudContextPolicy {
         let reserve = Double(max(0, reservedTokens))
         // Compaction cannot make room for a reply larger than the window.
         guard reserve < Double(window) else { return false }
-        if prompt >= Double(window) * autoCompactFraction { return true }
+        if reserve == 0 { return prompt >= Double(window) * autoCompactFraction }
         return prompt + reserve > Double(window)
     }
 
@@ -1147,10 +1154,10 @@ public nonisolated enum CloudContextPolicy {
     /// `max_tokens` is a ceiling, so lowering it never breaks a turn that would
     /// otherwise have fitted; leaving it above the window guarantees the
     /// request is refused (or truncated) no matter how short the prompt is.
-    /// The cap is the room the auto-compaction threshold leaves, 20% of the
-    /// window, so the two rules agree: once the prompt is under 80%, the
-    /// prompt plus this reply fits, and the pre-flight is only triggered by a
-    /// prompt compaction can actually shrink.
+    /// The cap is one fifth of the window, the same 20% the default reply
+    /// reserve leaves below `autoCompactFraction`, so the two rules agree: a
+    /// prompt plus the default budget compacts just past 80%, while a lowered
+    /// Max Output Tokens setting moves the compaction threshold later.
     ///
     /// A model with NO recorded or published window is capped at
     /// `unknownWindowReplyCeiling` rather than passed through. The pass-through

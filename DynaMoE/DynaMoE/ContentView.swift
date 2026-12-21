@@ -7712,9 +7712,10 @@ struct ContentView: View {
         // setting it can be larger than a small model's whole window, which
         // makes the request impossible no matter how short the prompt is and,
         // before the pre-flight knew better, paid for a summarizer pass on every
-        // send without ever clearing the wall. Clamped to the room the
-        // compaction threshold leaves, so a prompt under 80% of the window plus
-        // this reply always fits, and to the model's own published output limit
+        // send without ever clearing the wall. Clamped to the default 20% room
+        // (so the default reserve puts the compaction threshold at 80%; a
+        // lowered Max Output Tokens setting lets the conversation run longer
+        // before compacting), and to the model's own published output limit
         // when its catalog declares one. The resolution also carries WHY the
         // number is what it is, so a truncated turn's notice can name the control
         // that can actually raise it.
@@ -8072,12 +8073,13 @@ struct ContentView: View {
                     // raw rewritten estimate `rewriteFloorAfterCompaction` returns.
                     let calibration = contextTracker.calibration
                     // The reply budget is reserved too: this step sends the
-                    // same clamped budget `params` carries, and past ~0.8 of a
-                    // small window the prompt alone clears the fraction while
-                    // the prompt PLUS its reply is already over the ceiling.
-                    // The clamped figure is the one on the wire: reserving the
-                    // raw setting here made an oversized reply look like a
-                    // reason to compact that no compaction could answer.
+                    // same clamped budget `params` carries, and the reserve is
+                    // what triggers compaction (the default 20% reserve puts
+                    // the threshold at 80% of the window; a lowered budget
+                    // moves it later). The clamped figure is the one on the
+                    // wire: reserving the raw setting here made an oversized
+                    // reply look like a reason to compact that no compaction
+                    // could answer.
                     if CloudContextPolicy.shouldCompact(
                         projectedPromptTokens: projected,
                         calibration: calibration,

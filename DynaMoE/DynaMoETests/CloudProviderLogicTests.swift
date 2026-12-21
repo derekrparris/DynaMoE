@@ -3445,7 +3445,9 @@ final class CloudContextPolicyTests: XCTestCase {
     func testTheThresholdIsEightyPercentOfAKnownWindow() {
         // The reserve is a REQUIRED argument: the call site cannot drop the
         // reply budget and still compile, which is the only pin a pure test
-        // cannot give.
+        // cannot give. A zero reserve (no max_tokens sent) keeps the 80%
+        // safety margin; with the default 20% reserve the reserve-only rule
+        // lands at the same threshold.
         XCTAssertFalse(CloudContextPolicy.shouldCompact(
             promptTokens: 79_999, window: 100_000, reservedTokens: 0
         ))
@@ -3515,19 +3517,35 @@ final class CloudContextPolicyTests: XCTestCase {
             reservedTokens: 0
         ))
         // The reply reserve is compared in the same units: a calibrated prompt
-        // plus the reply budget is what has to fit, not the raw one.
-        XCTAssertTrue(CloudContextPolicy.shouldCompact(
-            projectedPromptTokens: 70_000,
+        // plus the reply budget is what has to fit, not the raw one. The
+        // reserve here is one `replyBudgetResolution` can actually produce for
+        // a 100k window (16,000 requested, below the 20,000 room).
+        let reserve = CloudContextPolicy.replyBudget(requested: 16_000, window: 100_000)
+        XCTAssertEqual(reserve, 16_000)
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 80_229,
             calibration: late,
             window: 100_000,
-            reservedTokens: 30_000
-        ), "73,290 calibrated + 30,000 reserve does not fit 100k")
+            reservedTokens: reserve
+        ), "84,000 calibrated + 16,000 reserve fits 100k exactly")
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 80_230,
+            calibration: late,
+            window: 100_000,
+            reservedTokens: reserve
+        ), "84,001 calibrated + 16,000 reserve does not fit 100k")
         XCTAssertFalse(CloudContextPolicy.shouldCompact(
-            projectedPromptTokens: 70_000,
+            projectedPromptTokens: 88_701,
             calibration: early,
             window: 100_000,
-            reservedTokens: 30_000
-        ), "66,290 calibrated + 30,000 reserve fits 100k")
+            reservedTokens: reserve
+        ), "84,000 calibrated + 16,000 reserve fits 100k exactly")
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 88_702,
+            calibration: early,
+            window: 100_000,
+            reservedTokens: reserve
+        ), "84,001 calibrated + 16,000 reserve does not fit 100k")
         // No window is still no answer, whatever the scale.
         XCTAssertFalse(CloudContextPolicy.shouldCompact(
             projectedPromptTokens: 1_000_000,
@@ -3538,27 +3556,33 @@ final class CloudContextPolicyTests: XCTestCase {
     }
 
     func testThePreflightReservesRoomForTheReply() {
-        // A 16k window with the app's default 8,192-token reply: a prompt of
-        // 12,800 is exactly the fraction, but the request that carries it is
-        // 20,992 tokens and cannot fit. The old check ignored the reply budget,
-        // so it compacted too late to help and spent the run's one pre-flight
-        // attempt on a wall it could not clear.
-        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+        // Use reserves `replyBudgetResolution` can actually produce: the old
+        // test passed 8,192 for a 16k window, which the resolver clamps to
+        // 3,200, so it proved a branch the wiring could never reach.
+        //
+        // A 16k window with the app's default 8,192 request resolves to 3,200
+        // of room, so 12,800 + 3,200 fills the window and 12,801 overflows.
+        let clipped = CloudContextPolicy.replyBudgetResolution(
+            requested: 8_192,
+            window: 16_000
+        )
+        XCTAssertEqual(clipped.effective, 3_200)
+        XCTAssertEqual(clipped.binding, .windowFraction)
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
             promptTokens: 12_000,
             window: 16_000,
-            reservedTokens: 8_192
-        ), "12,000 + 8,192 does not fit a 16k window")
+            reservedTokens: clipped.effective
+        ), "12,000 + 3,200 fits a 16k window")
         XCTAssertFalse(CloudContextPolicy.shouldCompact(
-            promptTokens: 6_000,
+            promptTokens: 12_800,
             window: 16_000,
-            reservedTokens: 8_192
-        ), "6,000 + 8,192 does fit a 16k window")
-        // The fraction still applies on its own, whatever the reply budget.
+            reservedTokens: clipped.effective
+        ), "12,800 + 3,200 fits a 16k window exactly")
         XCTAssertTrue(CloudContextPolicy.shouldCompact(
-            promptTokens: 80_000,
-            window: 100_000,
-            reservedTokens: 100
-        ))
+            promptTokens: 12_801,
+            window: 16_000,
+            reservedTokens: clipped.effective
+        ), "12,801 + 3,200 does not fit a 16k window")
         // A big window keeps the old answer: the reply budget is nowhere near
         // the remaining room, so nothing here compacts a healthy conversation.
         XCTAssertFalse(CloudContextPolicy.shouldCompact(
@@ -3576,6 +3600,69 @@ final class CloudContextPolicyTests: XCTestCase {
             promptTokens: 1_000,
             window: 16_000,
             reservedTokens: -50_000
+        ))
+    }
+
+    func testALoweredReplyBudgetLetsAConversationRunLongerBeforeCompacting() {
+        // The reserve is the trigger now. Lowering Max Output Tokens shrinks
+        // the reserve, so the threshold moves from window - defaultReserve to
+        // window - requested instead of always firing at 80%.
+        let window = 128_000
+        let defaulted = CloudContextPolicy.replyBudgetResolution(
+            requested: Int.max,
+            window: window
+        )
+        XCTAssertEqual(defaulted.effective, 25_600, "20% of the window")
+        XCTAssertEqual(defaulted.binding, .windowFraction)
+        // Default reserve puts the threshold just past 80% of the window.
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            promptTokens: 102_400,
+            window: window,
+            reservedTokens: defaulted.effective
+        ), "default 25,600 reserve means 102,400 still fits")
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            promptTokens: 102_401,
+            window: window,
+            reservedTokens: defaulted.effective
+        ))
+        // A lowered setting of 8,192 buys the conversation another 17,408
+        // tokens before compaction.
+        let lowered = CloudContextPolicy.replyBudgetResolution(
+            requested: 8_192,
+            window: window
+        )
+        XCTAssertEqual(lowered.effective, 8_192)
+        XCTAssertEqual(lowered.binding, .setting)
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            promptTokens: 102_409,
+            window: window,
+            reservedTokens: lowered.effective
+        ), "the old 80% fraction no longer fires with a smaller reply reserve")
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            promptTokens: 119_808,
+            window: window,
+            reservedTokens: lowered.effective
+        ), "119,808 + 8,192 fills the 128k window")
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            promptTokens: 119_809,
+            window: window,
+            reservedTokens: lowered.effective
+        ))
+        // Lowering it further moves the threshold further out again.
+        let tiny = CloudContextPolicy.replyBudgetResolution(
+            requested: 1_000,
+            window: window
+        )
+        XCTAssertEqual(tiny.effective, 1_000)
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            promptTokens: 127_000,
+            window: window,
+            reservedTokens: tiny.effective
+        ))
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            promptTokens: 127_001,
+            window: window,
+            reservedTokens: tiny.effective
         ))
     }
 
