@@ -3306,6 +3306,48 @@ final class CloudCompactionAttemptsTests: XCTestCase {
         XCTAssertFalse(attempts.allowsPreflightCheck)
     }
 
+    func testTheRewriteFloorAndTheProjectionShareOneUnit() {
+        // The floor a rewrite records is the calibrated anchor the odometer was
+        // reseeded with, and the projection a later pre-flight compares against
+        // it is calibrated the same way. A raw floor against a calibrated
+        // projection (or the reverse) moves the reopen point by the learned
+        // scale: at 1.047 the gate would reopen ~4.5% early, at 0.947 it would
+        // need ~5.6% more raw growth than the rewrite actually left.
+        let calibration = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        var attempts = CloudCompactionAttempts()
+        attempts.beginPreflight()
+        let rawRewritten = 80_000
+        attempts.recordRewrite(
+            promptTokens: calibration.scaledPromptEstimate(rawRewritten)
+        )
+        XCTAssertEqual(attempts.promptTokensAtLastRewrite, 83_760)
+        // The raw figure the rewrite left is BELOW the floor in provider units,
+        // so it must not reopen the gate; the calibrated figure one token
+        // above it must.
+        XCTAssertFalse(attempts.shouldAttemptPreflight(
+            projectedTokens: calibration.scaledPromptEstimate(rawRewritten)
+        ))
+        XCTAssertTrue(attempts.shouldAttemptPreflight(
+            projectedTokens: calibration.scaledPromptEstimate(rawRewritten) + 1
+        ))
+        // The same raw numbers with a sub-1 scale: the floor is 75,760, and
+        // the raw 80,000 that used to reopen the gate is now 75,760 in provider
+        // units — equal, not greater.
+        let low = CloudContextCalibration(promptScale: 0.947, samples: 1)
+        var lowAttempts = CloudCompactionAttempts()
+        lowAttempts.beginPreflight()
+        lowAttempts.recordRewrite(
+            promptTokens: low.scaledPromptEstimate(rawRewritten)
+        )
+        XCTAssertEqual(lowAttempts.promptTokensAtLastRewrite, 75_760)
+        XCTAssertFalse(lowAttempts.shouldAttemptPreflight(
+            projectedTokens: low.scaledPromptEstimate(rawRewritten)
+        ))
+        XCTAssertTrue(lowAttempts.shouldAttemptPreflight(
+            projectedTokens: low.scaledPromptEstimate(rawRewritten) + 1
+        ))
+    }
+
     func testTheCheapGateAgreesWithTheFullOne() {
         // `allowsPreflightCheck` exists so an exhausted run does not assemble
         // and tokenise its history every step just to decline. It must never
@@ -3420,6 +3462,82 @@ final class CloudContextPolicyTests: XCTestCase {
         ))
         XCTAssertFalse(CloudContextPolicy.shouldCompact(
             promptTokens: 1_000, window: 512, reservedTokens: 0
+        ))
+    }
+
+    func testThePreflightComparesTheCalibratedProjectionNotTheRawEstimate() {
+        // The header reports the prompt in the provider's units, through the
+        // learned `promptScale`. The pre-flight used the raw `characters / 4`
+        // estimate, so the 80% the header painted and the 80% that fired the
+        // pass disagreed by the scale. A raw projection of 76,409 against a
+        // 100k window is 79,991 provider tokens at scale 1.047 (below the
+        // threshold) and 72,359 at 0.947 (well below it); the same raw figure
+        // must NOT compact either way, while a raw figure whose calibrated
+        // value reaches 80,000 must.
+        let late = CloudContextCalibration(promptScale: 1.047, samples: 1)
+        let early = CloudContextCalibration(promptScale: 0.947, samples: 1)
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 76_400,
+            calibration: late,
+            window: 100_000,
+            reservedTokens: 0
+        ))
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 76_409,
+            calibration: late,
+            window: 100_000,
+            reservedTokens: 0
+        ), "76,409 raw is 80,000 provider tokens at 1.047")
+        // A scale below 1 moves the trigger the other way: the same raw figure
+        // that fires at 1.047 is nowhere near the threshold at 0.947, and the
+        // raw estimate that would have fired the old check (80,000) is only
+        // 75,760 provider tokens.
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 80_000,
+            calibration: early,
+            window: 100_000,
+            reservedTokens: 0
+        ))
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 84_478,
+            calibration: early,
+            window: 100_000,
+            reservedTokens: 0
+        ), "84,478 raw is 80,001 provider tokens at 0.947")
+        // A neutral calibration is the old behaviour exactly: the raw estimate
+        // is the provider's estimate.
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 79_999,
+            calibration: CloudContextCalibration(),
+            window: 100_000,
+            reservedTokens: 0
+        ))
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 80_000,
+            calibration: CloudContextCalibration(),
+            window: 100_000,
+            reservedTokens: 0
+        ))
+        // The reply reserve is compared in the same units: a calibrated prompt
+        // plus the reply budget is what has to fit, not the raw one.
+        XCTAssertTrue(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 70_000,
+            calibration: late,
+            window: 100_000,
+            reservedTokens: 30_000
+        ), "73,290 calibrated + 30,000 reserve does not fit 100k")
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 70_000,
+            calibration: early,
+            window: 100_000,
+            reservedTokens: 30_000
+        ), "66,290 calibrated + 30,000 reserve fits 100k")
+        // No window is still no answer, whatever the scale.
+        XCTAssertFalse(CloudContextPolicy.shouldCompact(
+            projectedPromptTokens: 1_000_000,
+            calibration: late,
+            window: nil,
+            reservedTokens: 0
         ))
     }
 

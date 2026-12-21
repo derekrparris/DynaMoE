@@ -319,6 +319,11 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
     /// reopens only when the new projection exceeds the size the last rewrite
     /// left behind: below that there is nothing the last summary did not
     /// already cover, and above it the conversation has genuinely refilled.
+    ///
+    /// Both figures must be in the same units — the provider-calibrated prompt
+    /// size the threshold is decided on, not the raw `characters / 4` estimate.
+    /// A raw projection against a calibrated floor (or the reverse) moves the
+    /// reopen point by the learned scale.
     public func shouldAttemptPreflight(projectedTokens: Int) -> Bool {
         guard !preflightAttempted else { return false }
         guard historyWasRewritten else { return true }
@@ -359,7 +364,9 @@ public nonisolated struct CloudCompactionAttempts: Equatable, Sendable {
     /// Records a pass that replaced the history. `promptTokens` is the size the
     /// rewritten prompt LEFT behind, not the size the pass was deciding about:
     /// it becomes the floor a later pre-flight has to exceed, and the surviving
-    /// prompt is what following steps actually send.
+    /// prompt is what following steps actually send. It is the calibrated
+    /// figure the odometer was reseeded with, so the floor and the projection
+    /// it is compared against share one unit.
     ///
     /// The in-flight attempt is released here rather than left spent: a pass
     /// that SUCCEEDED is not a pending question, and a later pre-flight is a new
@@ -1056,6 +1063,35 @@ public nonisolated enum CloudContextPolicy {
         guard reserve < Double(window) else { return false }
         if prompt >= Double(window) * autoCompactFraction { return true }
         return prompt + reserve > Double(window)
+    }
+
+    /// The pre-flight's answer for a RAW `characters / 4` projection.
+    ///
+    /// The header odometer reports the prompt in the provider's own units: the
+    /// learned `CloudContextCalibration.promptScale` turns the app's character
+    /// estimate into the provider's tokenizer. The pre-flight compared the raw
+    /// estimate against the window instead, so the percentage the reader saw
+    /// and the moment the app compacted disagreed by the scale — a raw estimate
+    /// 50% high on prose compacted at ~53% of the window in provider units, and
+    /// one 40% low on code compacted at ~112%. Scaling here is what makes the
+    /// 80% the header paints the same 80% that fires the pass.
+    ///
+    /// The caller must use the same calibrated figure for
+    /// `CloudCompactionAttempts.shouldAttemptPreflight(projectedTokens:)` and
+    /// `recordRewrite(promptTokens:)`: the floor a later pre-flight has to grow
+    /// past is only comparable to the projection when both are in the same
+    /// units.
+    public static func shouldCompact(
+        projectedPromptTokens: Int,
+        calibration: CloudContextCalibration,
+        window: Int?,
+        reservedTokens: Int
+    ) -> Bool {
+        shouldCompact(
+            promptTokens: calibration.scaledPromptEstimate(projectedPromptTokens),
+            window: window,
+            reservedTokens: reservedTokens
+        )
     }
 
     /// Why a reply budget is the number it is.

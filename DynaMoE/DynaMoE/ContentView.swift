@@ -7942,9 +7942,11 @@ struct ContentView: View {
             // from the rewritten prompt (which now includes the digest the
             // compaction just installed): the next step's reported prompt
             // replaces this exactly, and a provider that reports none still
-            // leaves a number describing what was sent. Returns the figure so
-            // the caller's own copy is written in one hop rather than mutated
-            // from an isolated nested function.
+            // leaves a number describing what was sent. Returns the CALIBRATED
+            // anchor, not the raw estimate: the caller records it as the floor
+            // a later pre-flight has to grow past, and the pre-flight compares
+            // its own projection in the same provider units. A raw floor here
+            // would move the reopen point by the learned scale.
             @MainActor func odometerAfterCompaction(isSynthesisTurn: Bool) -> Int {
                 let rewritten = rewrittenPromptEstimate(isSynthesisTurn: isSynthesisTurn)
                 let anchored = contextTracker.reanchorAfterCompaction(
@@ -7953,7 +7955,7 @@ struct ContentView: View {
                 if let sIdx = self.sessions.firstIndex(where: { $0.id == sessionId }) {
                     self.sessions[sIdx].cumulativeTokenCount = anchored
                 }
-                return rewritten
+                return anchored
             }
             // Prompt-only coordinator directive carrying subagent reports that
             // landed mid-run. Cloud history is re-assembled from the session on
@@ -8037,6 +8039,19 @@ struct ContentView: View {
                         ),
                         tools: stepTools
                     )
+                    // The header reports this prompt in the provider's own
+                    // units, through the learned `promptScale`; the pre-flight
+                    // decides on the same figure, so the 80% the header paints
+                    // is the 80% that fires the pass. A raw `characters / 4`
+                    // estimate is 50% high on prose and 40% low on code for the
+                    // same provider, so comparing it to the window made the
+                    // trigger depend on the content mix rather than the window.
+                    // The calibrated overload applies the scale; the gate below
+                    // gets the same figure, and the floor recorded after a
+                    // rewrite is calibrated the same way, so both comparisons
+                    // stay in one unit.
+                    let calibration = contextTracker.calibration
+                    let calibrated = calibration.scaledPromptEstimate(projected)
                     // The reply budget is reserved too: this step sends the
                     // same clamped budget `params` carries, and past ~0.8 of a
                     // small window the prompt alone clears the fraction while
@@ -8045,14 +8060,15 @@ struct ContentView: View {
                     // raw setting here made an oversized reply look like a
                     // reason to compact that no compaction could answer.
                     if CloudContextPolicy.shouldCompact(
-                        promptTokens: projected,
+                        projectedPromptTokens: projected,
+                        calibration: calibration,
                         window: window,
                         // The budget a retry already lowered is the one this
                         // step will send; reserving the original would compact
                         // for room no reply needs.
                         reservedTokens: activeBudget.effective
                     ),
-                       compactionAttempts.shouldAttemptPreflight(projectedTokens: projected) {
+                       compactionAttempts.shouldAttemptPreflight(projectedTokens: calibrated) {
                         compactionAttempts.beginPreflight()
                         let outcome = await self.compactCloudHistoryWithProgress(
                             sessionId: sessionId,
@@ -8072,10 +8088,10 @@ struct ContentView: View {
                             // past a prompt the pass had already removed — a
                             // window that a small model's reply budget can
                             // never reopen.
-                            let rewritten = odometerAfterCompaction(
+                            let floor = odometerAfterCompaction(
                                 isSynthesisTurn: ranSynthesisTurn
                             )
-                            compactionAttempts.recordRewrite(promptTokens: rewritten)
+                            compactionAttempts.recordRewrite(promptTokens: floor)
                             contextCompactionFailure = nil
                             self.showStatus(
                                 "🗂 Context was near this model's limit — compacted older history before continuing.",
@@ -8644,10 +8660,10 @@ struct ContentView: View {
                         // rewritten prompt is what the following steps
                         // actually send, and it is measured the same way the
                         // pre-flight measures its own.
-                        let rewritten = odometerAfterCompaction(
+                        let floor = odometerAfterCompaction(
                             isSynthesisTurn: ranSynthesisTurn
                         )
-                        compactionAttempts.recordRewrite(promptTokens: rewritten)
+                        compactionAttempts.recordRewrite(promptTokens: floor)
                         contextCompactionFailure = nil
                         turnLog.recordChatTurn(
                             status: 400,
