@@ -2154,7 +2154,7 @@ public nonisolated enum CloudContextCalibrationStore {
 public nonisolated struct CloudContextTracker: Equatable, Sendable {
     public private(set) var calibration: CloudContextCalibration
     /// The last provider-measured (or compaction-seeded) context size,
-    /// including the carried completion of that step.
+    /// including the full completion of that step.
     public private(set) var anchorTotal: Int?
     /// The prompt size the current/next request carries, before generated
     /// tokens are added. Live displays and mid-stream stops anchor on this.
@@ -2222,13 +2222,12 @@ public nonisolated struct CloudContextTracker: Equatable, Sendable {
     }
 
     /// Reconciles one completed step with the provider's usage and returns the
-    /// final carried context total for the step.
+    /// final context total for the step.
     ///
     /// The prompt is the provider's measured prompt when reported. The
-    /// completion part is only what the next request will carry back:
-    /// reported reasoning is removed, and when the provider omitted a reasoning
-    /// column while the turn streamed thinking, a scaled estimate of that
-    /// thinking is removed instead.
+    /// completion part is the provider's full completion count, reasoning
+    /// tokens included; when the provider omitted it, the calibrated estimate
+    /// of the streamed output (visible text plus hidden reasoning) fills it.
     public mutating func reconcile(
         usage: CloudUsage?,
         stepEstimatedPrompt: Int,
@@ -2236,12 +2235,10 @@ public nonisolated struct CloudContextTracker: Equatable, Sendable {
         hiddenReasoningRawEstimate: Int,
         toolCallCount: Int
     ) -> Int {
-        let actualCompletion = carriedCompletionTokens(
-            usage: usage,
-            hiddenReasoningRawEstimate: hiddenReasoningRawEstimate
-        )
+        let actualCompletion = usage?.contextCompletionTokens
+        let estimatedOutputRaw = visibleRawEstimate + max(0, hiddenReasoningRawEstimate)
         let generated = actualCompletion
-            ?? calibration.scaledCompletionEstimate(visibleRawEstimate)
+            ?? calibration.scaledCompletionEstimate(estimatedOutputRaw)
         let base: Int
         if let prompt = usage?.promptTokens {
             base = prompt
@@ -2249,15 +2246,9 @@ public nonisolated struct CloudContextTracker: Equatable, Sendable {
         } else {
             base = liveBase ?? calibration.scaledPromptEstimate(stepEstimatedPrompt)
         }
-        // A completion scale learned against an estimated reasoning deduction
-        // would feed back into itself; only learn from a provider-reported
-        // reasoning count (or from a turn with no hidden thinking at all).
-        let reasoningReported = usage?.reasoningTokens != nil
-        if toolCallCount == 0,
-           let actualCompletion,
-           reasoningReported || hiddenReasoningRawEstimate == 0 {
+        if toolCallCount == 0, let actualCompletion {
             calibration.recordCompletion(
-                estimated: visibleRawEstimate,
+                estimated: estimatedOutputRaw,
                 actual: actualCompletion
             )
         }
@@ -2282,22 +2273,6 @@ public nonisolated struct CloudContextTracker: Equatable, Sendable {
         return anchored
     }
 
-    /// The completion tokens the next request will carry for one step:
-    /// reported reasoning is removed when present, otherwise `hiddenReasoningRawEstimate`
-    /// (the streamed thinking text's raw token estimate) is scaled and removed.
-    public func carriedCompletionTokens(
-        usage: CloudUsage?,
-        hiddenReasoningRawEstimate: Int
-    ) -> Int? {
-        guard let usage else { return nil }
-        let estimatedHidden = hiddenReasoningRawEstimate > 0
-            ? calibration.scaledCompletionEstimate(hiddenReasoningRawEstimate)
-            : 0
-        return usage.carriedCompletionTokens(
-            estimatedHiddenReasoningTokens: estimatedHidden
-        )
-    }
-
     /// The live total while a step streams, or when one ends without a provider
     /// report. Returns nil while the header is unmetered.
     public func liveTotal(
@@ -2306,10 +2281,9 @@ public nonisolated struct CloudContextTracker: Equatable, Sendable {
         hiddenReasoningRawEstimate: Int
     ) -> Int? {
         guard let base = liveBase else { return nil }
-        let generated = carriedCompletionTokens(
-            usage: reportedUsage,
-            hiddenReasoningRawEstimate: hiddenReasoningRawEstimate
-        ) ?? calibration.scaledCompletionEstimate(visibleRawEstimate)
+        let estimatedOutputRaw = visibleRawEstimate + max(0, hiddenReasoningRawEstimate)
+        let generated = reportedUsage?.contextCompletionTokens
+            ?? calibration.scaledCompletionEstimate(estimatedOutputRaw)
         return CloudContextOdometer.total(promptTokens: base, generatedTokens: generated)
     }
 

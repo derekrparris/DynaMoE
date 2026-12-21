@@ -419,7 +419,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
     /// same conversation once per turn and inflated by a whole history when a
     /// chat switched backends. Cloud turns anchor to the provider's last
     /// measured prompt and add only a calibrated delta while streaming, and
-    /// exclude reasoning the next request does not replay. `nil` when unmetered
+    /// count reasoning tokens like any other output. `nil` when unmetered
     /// — a history from before the counter existed, a conversation freshly
     /// compacted by /compact (which resets it), or a fresh cloud conversation
     /// with no learned tokenizer calibration until the provider reports — and

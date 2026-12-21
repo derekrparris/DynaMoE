@@ -7768,14 +7768,12 @@ struct ContentView: View {
             /// and returns the final total for this step.
             ///
             /// The prompt is the provider's measured prompt (full prompt,
-            /// cache reads included). The completion part is only what the next
-            /// request will actually carry back: reported reasoning is removed,
-            /// and if the provider omitted a reasoning token count while the
-            /// step streamed thinking, a scaled estimate of that thinking is
-            /// removed instead, since the cloud assembler never replays it.
-            /// When the provider omitted a column the calibrated estimate fills
-            /// it. The learned scales are persisted per provider/model so the
-            /// next session starts close to this provider's tokenizer.
+            /// cache reads included). The completion part is the provider's
+            /// full completion count, reasoning tokens included; when the
+            /// provider omitted a completion count, the calibrated estimate of
+            /// the visible output plus streamed thinking fills it. The learned
+            /// scales are persisted per provider/model so the next session
+            /// starts close to this provider's tokenizer.
             @MainActor func reconcileContextAfterStep(
                 usage: CloudUsage?,
                 stepEstimatedPrompt: Int,
@@ -8229,9 +8227,9 @@ struct ContentView: View {
                     return CloudContextTracker.rawEstimate(characters: characters)
                 }
 
-                /// Raw estimate of hidden reasoning streamed by this step. Used
-                /// only when a provider omits a reasoning token column, so its
-                /// hidden thinking is still excluded from carried context.
+                /// Raw estimate of hidden reasoning streamed by this step.
+                /// Counted toward the total when the provider omits a
+                /// completion count, alongside the visible output estimate.
                 func hiddenReasoningRawEstimate() -> Int {
                     CloudContextTracker.rawEstimate(characters: latestThinking.count)
                 }

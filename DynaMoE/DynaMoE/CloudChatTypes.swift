@@ -305,13 +305,9 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
     /// `completion_tokens_details.reasoning_tokens`, the Responses shape's
     /// `output_tokens_details.reasoning_tokens`, and a top-level
     /// `reasoning_tokens` / `thinking_tokens` some compatible gateways publish.
-    /// These tokens are part of the reply's BILLED completion, but the cloud
-    /// assembler never replays prior `thinkingContent` to the provider, so they
-    /// are not part of the context the next request carries. `contextCompletionTokens`
-    /// subtracts them for the header odometer while pricing keeps the full
-    /// completion count. A gateway that streams thinking but omits the column
-    /// relies on the caller's scaled thinking estimate through
-    /// `carriedCompletionTokens(estimatedHiddenReasoningTokens:)`.
+    /// These tokens are part of the reply's BILLED completion and are counted
+    /// toward the conversation's context total like any other output token;
+    /// pricing and the header odometer both see the full completion count.
     public let reasoningTokens: Int?
 
     /// Whether `promptTokens` was rebuilt from Anthropic's three-way split,
@@ -348,35 +344,11 @@ public nonisolated struct CloudUsage: Codable, Equatable, Sendable {
         self.inputTokensFromInputColumn = false
     }
 
-    /// The completion tokens that remain in the conversation for the next
-    /// request: everything except reasoning the provider did not retain in its
-    /// own history. Nil when the completion count itself is absent.
-    ///
-    /// When the provider publishes a reasoning column, that count is used.
-    /// Gateways that stream `reasoning_content` but report only
-    /// `completion_tokens` leave the reasoning column absent; callers that
-    /// know how much hidden reasoning the turn produced pass a scaled
-    /// estimate through `carriedCompletionTokens(estimatedHiddenReasoningTokens:)`
-    /// instead. An explicitly reported zero is trusted as zero.
+    /// The completion tokens counted toward the conversation's context total:
+    /// the provider's full completion count, reasoning tokens included. Nil
+    /// when the completion count itself is absent.
     public var contextCompletionTokens: Int? {
-        carriedCompletionTokens()
-    }
-
-    /// The carried completion with a fallback hidden-reasoning deduction for
-    /// providers that omit a reasoning token count.
-    public func carriedCompletionTokens(
-        estimatedHiddenReasoningTokens: Int? = nil
-    ) -> Int? {
-        guard let completionTokens else { return nil }
-        let hidden: Int
-        if let reasoningTokens {
-            hidden = max(0, reasoningTokens)
-        } else if let estimatedHiddenReasoningTokens {
-            hidden = max(0, estimatedHiddenReasoningTokens)
-        } else {
-            hidden = 0
-        }
-        return max(0, completionTokens - hidden)
+        completionTokens.map { max(0, $0) }
     }
 
     /// Fraction of the prompt served from cache, 0...1, or nil when the
