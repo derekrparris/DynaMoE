@@ -1,0 +1,324 @@
+//
+//  NemoChonkReply.swift
+//  DynaMoE
+//
+//  What a client is shown of a turn Mistral 5 Nano generated.
+//
+//  The v15 template has NO assistant prefix: after the last `[/INST]` the model
+//  writes its own blocks, so a raw generation looks like
+//
+//      [THINK]REASONING[/THINK]ANSWER</s>
+//
+//  or, for a tool turn,
+//
+//      [THINK]REASONING[/THINK][TOOL_CALLS]name[ARGS]{"city": "Paris"}</s>
+//
+//  and a tool result is the next turn's `[TOOL_RESULTS]...[/TOOL_RESULTS]`.
+//
+//  `TurnTextSplitter` cannot split that: it looks for `<think>`/`<|channel>`
+//  and the other families' tags, so on this checkpoint it would answer "no
+//  reasoning" and hand the whole raw text -- `[THINK]` included -- to
+//  `content`. So the visible answer is divided here, the way `Inkling2Reply`
+//  divides Inkling 2's marker blocks.
+//
+//  Two properties this reduction has to hold, and they are the reason it is a
+//  walker rather than a pass of `replacingOccurrences`:
+//
+//  1. **It appends only.** `ServerController.safeStreamDelta` delivers the
+//     suffix of the engine's snapshot a streaming client has not seen yet, so a
+//     reduction that ever SHRANK its output would stall the stream. Every step
+//     here therefore either appends or holds a suffix back until it is settled
+//     -- an unterminated block's text is emitted minus any trailing partial
+//     closer, and a block whose opener is still ambiguous emits nothing.
+//  2. **A call block is not deleted.** A complete, parseable call becomes the
+//     canonical `[tool_call]<function=NAME>{...}</function>[/tool_call]` block
+//     every other family puts in `content`; anything else is left as the text
+//     the model wrote.
+//
+//  Pure logic: no weights, no state. The raw turn is untouched -- the prefix
+//  pin splices `TurnResult.rawDecodedText`, so reducing the visible answer
+//  cannot move a pinned sequence.
+//
+
+import Foundation
+
+/// A turn's visible parts, as the family's own markers divide them.
+nonisolated public struct NemoChonkReplyParts: Sendable, Equatable {
+    /// The reasoning blocks' text, joined in the order they were written.
+    public let reasoning: String
+    /// The answer: text blocks verbatim, call blocks in the canonical form.
+    public let content: String
+    /// Whether the text is this family's rendering at all. False means the
+    /// caller got its text back unchanged and must split it its own way.
+    public let recognized: Bool
+    /// Whether the turn is still reasoning, i.e. it has said something it calls
+    /// reasoning and has not yet written an answer.
+    public let isThinking: Bool
+
+    public init(reasoning: String, content: String, recognized: Bool, isThinking: Bool) {
+        self.reasoning = reasoning
+        self.content = content
+        self.recognized = recognized
+        self.isThinking = isThinking
+    }
+}
+
+nonisolated public enum NemoChonkReply {
+
+    /// Splits a raw generation into the reasoning it wrote and the answer a
+    /// client should read.
+    ///
+    /// Tolerates a half-written turn, which is what every streaming frame is:
+    /// an unterminated block contributes its settled text, a trailing partial
+    /// closer is withheld, and a trailing block whose kind is not yet decidable
+    /// (a call's name without its `[ARGS]` marker) contributes nothing yet.
+    ///
+    /// `isFinal` says whether `text` is everything the turn will ever say. A
+    /// STREAMING frame (`isFinal: false`) settles nothing inside a call whose
+    /// payload is still arriving: the marker that looks like its end may be
+    /// inside a JSON string. The FINAL render (`isFinal: true`, the default)
+    /// shows the fragment as prose.
+    public static func split(
+        _ text: String, markers: NemoChonkPromptMarkers = .familyDefault, isFinal: Bool = true
+    ) -> NemoChonkReplyParts {
+        // The family writes its own markers, so a COMPLETE turn opens with
+        // `[THINK]` or with the answer directly. A streaming frame whose first
+        // marker is still partial ("[THI") is recognized with no settled text
+        // at all, so no half marker reaches the wire.
+        let framing = framingLength(text, markers: markers)
+        let head = text.index(text.startIndex, offsetBy: framing)
+        let rest = text[head...]
+        if rest.isEmpty {
+            return NemoChonkReplyParts(
+                reasoning: "", content: "", recognized: true, isThinking: false
+            )
+        }
+        // A turn that ended before it wrote anything: the EOS is the first
+        // token. It is not an unrecognized frame -- the marker CLOSES the turn.
+        if rest.hasPrefix(markers.endOfText) {
+            return NemoChonkReplyParts(
+                reasoning: "", content: "", recognized: true, isThinking: false
+            )
+        }
+        // A partial opener at the very start ("[THI", "[TOOL_") is this family's
+        // rendering still arriving, not prose.
+        if isPartialOpener(rest, markers: markers) {
+            return NemoChonkReplyParts(
+                reasoning: "", content: "", recognized: true, isThinking: false
+            )
+        }
+        // Recognized when the text carries one of the family's own markers, or
+        // is plain prose with no other family's reasoning tag (a bare answer
+        // after `[/INST]` is legal: the model may skip `[THINK]`).
+        let hasMarker = rest.hasPrefix(markers.beginThink) || rest.hasPrefix(markers.toolCalls)
+            || rest.contains(markers.beginThink) || rest.contains(markers.toolCalls)
+            || rest.contains(markers.endThink)
+        if !hasMarker {
+            return NemoChonkReplyParts(
+                reasoning: "", content: text, recognized: false, isThinking: false
+            )
+        }
+
+        var reasoning = ""
+        var content = ""
+        var cursor = head
+        walk: while cursor < text.endIndex {
+            let rest = text[cursor...]
+            // The end-of-text marker closes the turn: nothing after it is this
+            // turn's text.
+            if rest.hasPrefix(markers.endOfText) { break }
+            // A thinking block.
+            if rest.hasPrefix(markers.beginThink) {
+                let bodyStart = text.index(cursor, offsetBy: markers.beginThink.count)
+                if let close = text.range(of: markers.endThink, range: bodyStart..<text.endIndex) {
+                    reasoning += text[bodyStart..<close.lowerBound]
+                    cursor = close.upperBound
+                    continue
+                }
+                // Unterminated: everything except a suffix that could still
+                // become the closer is settled text.
+                let body = String(text[bodyStart...])
+                let held = trailingMarkerPrefixLength(body, marker: markers.endThink)
+                reasoning += String(body.dropLast(held))
+                break walk
+            }
+            // A tool call: `[TOOL_CALLS]name[ARGS]{json}`.
+            if rest.hasPrefix(markers.toolCalls) {
+                let bodyStart = text.index(cursor, offsetBy: markers.toolCalls.count)
+                // Where the call ends: the end of its JSON object (a marker
+                // inside a quoted value is data), or the next `[TOOL_CALLS]`,
+                // `[THINK]`, or `</s>`.
+                let callEnd = callBoundary(in: text, from: bodyStart, markers: markers)
+                let body = text[bodyStart..<callEnd]
+                if let call = parseCall(body, markers: markers) {
+                    content += NemoChonkReply.canonicalBlock(
+                        name: call.name, argumentsJSON: call.argumentsJSON
+                    )
+                    cursor = callEnd
+                    continue
+                }
+                // Not a parseable call yet: while streaming, hold it; at the
+                // final render, keep the bytes as prose with the marker dropped.
+                guard isFinal else { break walk }
+                content += body.replacingOccurrences(of: markers.args, with: " ")
+                cursor = callEnd
+                continue
+            }
+            // Plain answer text: up to the next marker, or the end. A trailing
+            // PARTIAL marker ("[TOOL_", "</s") is held back: settling it now
+            // would put it on the wire as text and the next frame would take it
+            // back, which is a snapshot that shrinks.
+            let next = nextMarker(in: text, from: cursor, markers: markers)
+            var chunk = String(text[cursor..<next])
+            if next == text.endIndex, !isFinal {
+                let held = [markers.beginThink, markers.toolCalls, markers.endOfText]
+                    .map { trailingMarkerPrefixLength(chunk, marker: $0) }
+                    .max() ?? 0
+                chunk = String(chunk.dropLast(held))
+            }
+            content += chunk
+            cursor = next
+        }
+        return NemoChonkReplyParts(
+            reasoning: reasoning,
+            content: content,
+            recognized: true,
+            isThinking: !reasoning.isEmpty && content.isEmpty
+        )
+    }
+
+    // MARK: - Marker scanning
+
+    /// How many leading characters are framing (whitespace, a BOS the tokenizer
+    /// emitted as text).
+    static func framingLength(_ text: String, markers: NemoChonkPromptMarkers) -> Int {
+        var count = 0
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch.isWhitespace {
+                index = text.index(after: index)
+                count += 1
+                continue
+            }
+            if text[index...].hasPrefix(markers.beginOfText) {
+                index = text.index(index, offsetBy: markers.beginOfText.count)
+                count += markers.beginOfText.count
+                continue
+            }
+            break
+        }
+        return count
+    }
+
+    /// Whether `text` is a prefix of one of the family's openers (a streaming
+    /// frame whose first marker is still arriving).
+    static func isPartialOpener(_ text: Substring, markers: NemoChonkPromptMarkers) -> Bool {
+        let openers = [markers.beginThink, markers.toolCalls, markers.endOfText]
+        for opener in openers where text.count < opener.count {
+            if opener.hasPrefix(text) { return true }
+        }
+        return false
+    }
+
+    /// The index of the next structural marker at or after `start`, or the end.
+    static func nextMarker(
+        in text: String, from start: String.Index, markers: NemoChonkPromptMarkers
+    ) -> String.Index {
+        let candidates = [markers.beginThink, markers.toolCalls, markers.endOfText]
+        var best = text.endIndex
+        for marker in candidates {
+            if let range = text.range(of: marker, range: start..<text.endIndex),
+               range.lowerBound < best {
+                best = range.lowerBound
+            }
+        }
+        return best
+    }
+
+    /// Where a call's body ends: the end of its JSON object when the payload
+    /// parses, otherwise the next structural marker.
+    static func callBoundary(
+        in text: String, from start: String.Index, markers: NemoChonkPromptMarkers
+    ) -> String.Index {
+        // Find the `[ARGS]` marker, then the JSON object that follows it.
+        guard let args = text.range(of: markers.args, range: start..<text.endIndex) else {
+            return nextMarker(in: text, from: start, markers: markers)
+        }
+        let jsonStart = args.upperBound
+        if let end = jsonObjectEnd(in: text, from: jsonStart) {
+            // The call ends after the object; a following marker is the next
+            // block's.
+            return end
+        }
+        return nextMarker(in: text, from: start, markers: markers)
+    }
+
+    /// The index just past a balanced JSON object starting at `start` (after
+    /// whitespace), or nil when the object is unterminated or malformed.
+    static func jsonObjectEnd(in text: String, from start: String.Index) -> String.Index? {
+        var index = start
+        while index < text.endIndex, text[index].isWhitespace {
+            index = text.index(after: index)
+        }
+        guard index < text.endIndex, text[index] == "{" else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var cursor = index
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if inString {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inString = false }
+            } else {
+                if ch == "\"" { inString = true }
+                else if ch == "{" { depth += 1 }
+                else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 { return text.index(after: cursor) }
+                }
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
+    }
+
+    /// One call's body (`name[ARGS]{json}`) as a name and its argument JSON.
+    static func parseCall(
+        _ body: Substring, markers: NemoChonkPromptMarkers
+    ) -> (name: String, argumentsJSON: String)? {
+        guard let args = body.range(of: markers.args) else { return nil }
+        let name = body[body.startIndex..<args.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let json = body[args.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        _ = object
+        return (name, json)
+    }
+
+    /// The canonical block every other family puts in `content`:
+    /// `[tool_call]<function=NAME>{...}</function>[/tool_call]`.
+    static func canonicalBlock(name: String, argumentsJSON: String) -> String {
+        let json = argumentsJSON.replacingOccurrences(of: "</", with: "<\\/")
+        let safeName = name
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+        return "[tool_call]<function=" + safeName + ">" + json + "</function>[/tool_call]"
+    }
+
+    /// How many trailing characters of `text` could still become `marker`.
+    static func trailingMarkerPrefixLength(_ text: String, marker: String) -> Int {
+        var length = min(text.count, marker.count - 1)
+        while length > 0 {
+            if text.hasSuffix(String(marker.prefix(length))) { return length }
+            length -= 1
+        }
+        return 0
+    }
+}
