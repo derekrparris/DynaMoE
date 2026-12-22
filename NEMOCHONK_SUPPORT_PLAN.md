@@ -6,9 +6,10 @@ host through `CompletionEngine.launchTurn` (28 s for 2 tokens after the BLAS
 vectorization, first token 34 = `[THINK]`), the tool contract is wired through
 the harness, the formatter, both server routes and history replay, and both
 API protocols answer a tool request streaming and non-streaming with the
-follow-up history rendered as the v15 template. Phase 5 is the device graph:
-prefix reuse, the memory plan, `NemoChonkMetalForward`, the expert arena and
-the Metal kernels.
+follow-up history rendered as the v15 template. Phase 5 is IN PROGRESS: the
+host half is done (prefix reuse, the memory plan, the chunked-prefill gates);
+the device graph — `NemoChonkMetalForward`, the expert arena, the Metal
+kernels — is not built.
 
 The family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt
 renders, and the launch now takes its own branch (`NemoChonk/`) instead of
@@ -787,6 +788,43 @@ as an object and serialized).
 - A cancelled turn resumes exactly its committed prefix.
 - A chunk size never changes what runs.
 - The arena's hit rate and pread time are measured on the published checkpoint.
+
+**Recorded 2026-12-22: IN PROGRESS. The host half is done; the device graph is
+not built.**
+
+Landed as `53b88d8` (prefix reuse), `0be93b7` (the memory plan), `d5844cc`
+(the chunk-size and progress gates).
+
+- **Prefix reuse on the host** (`53b88d8`): `NemoChonkSequenceState` carries
+  `tokenHistory` (appended by `forwardToken`, cleared by `reset`), and
+  `reusablePrefix` compares it against the prompt. The answer is either the
+  WHOLE stored sequence or nothing: the sparse K/V rows are position-indexed
+  and could be truncated, but the GDP recurrence and its convolution history
+  cannot be unwound, so a partial cut would be a state the model could not
+  have reached. Only the no-op `rollback` is exact; a shorter target resets.
+  The engine branch now proposes `PrefixCacheManager.findCommonPrefix` and
+  lets the forward decide. 7 cases in `NemoChonkPrefixReuseTests` (synthetic
+  config, no checkpoint) and 2 in `NemoChonkTurnTests`.
+- **`NemoChonkMemoryPlan`** (`0be93b7`): the host-form KV rows (20,480
+  B/position), the fixed GDP state (31,653,888 B), the dense trunk (9.453 GiB
+  = 10.15 decimal GB), the routed experts (44.625 GiB = 47.92 GB, 3,342,336 B
+  per expert slot), the head (1.61 GB), the vision (3.339 GB) and MTP
+  (1.878 GB) sidecars. `fixedBytes`, `requiredBytes(expertSlots:)`,
+  `affordableContextLength` and `affordableExpertSlots` all read one function.
+  The load log prints `plan.describe(expertSlots:)`. 7 cases in
+  `NemoChonkMemoryPlanTests` on the published checkpoint's own catalog.
+- **Chunked prefill** already existed in the turn runner (`prefillChunk: 8`,
+  `onPrefill`, cancellation between chunks); `d5844cc` pins the two contracts:
+  a chunk size never changes what runs (chunk 1, 3 and 100 produce the same
+  tokens, finish reason and positions), and the progress callback reports
+  positions relative to the reused prefix.
+
+Still to build: `NemoChonkMetalForward`, the expert arena (47.92 GB routed
+experts, 0.936 GB touched per position), the Metal kernels (0 nemo shaders
+today), and the device-side gates (device matches the host at every block;
+a follow-up turn resumes its prefix and matches a fresh prefill; a cancelled
+turn resumes exactly its committed prefix; the arena's hit rate and pread
+time measured on the published checkpoint).
 
 ### Phase 6: Vision
 
