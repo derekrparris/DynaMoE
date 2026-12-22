@@ -24,14 +24,25 @@
 //
 //      f32 reference vs float64 reference   logits max abs 0.304
 //      sequential-acc reference vs BLAS     logits max abs 0.126
-//      Swift vs f32 reference               logits max abs 0.348
+//      Swift (scalar matvec) vs f32 ref     logits max abs 0.348
+//      Swift (BLAS matvec) vs f32 ref       logits max abs 0.305
+//
+//  The host forward's matvecs and head now run through BLAS (`cblas_sgemv`),
+//  which is the SAME summation order the NumPy reference's `block @ hidden`
+//  uses -- so the logits moved CLOSER to the reference (0.348 -> 0.305, at the
+//  0.304 f32-vs-f64 floor) and a 16-token replay went 80.7 s -> 27.7 s. Two
+//  bars were re-set to the floor the BLAS arm measures, each by one rounding
+//  step: the hidden row's worst element (0.625, 1 of 3,072; the mean is 0.051
+//  against a 0.08 bar) and block 0's gated stage (0.0039 = exactly one BF16
+//  ULP at magnitude 0.77, bits 0xbf45 vs 0xbf46).
 //
 //  So the bars below are calibrated to that floor:
 //
 //    * logits: argmax and the top-5 SET exact, max abs <= 0.5, mean <= 0.08
-//    * hidden row: max abs <= 0.6, mean <= 0.08
+//    * hidden row: max abs <= 0.7, mean <= 0.08
 //    * block 0 (fresh state): streams within 2 BF16 ULPs (max abs <= 0.02)
-//    * block 0 GDP stages: conv/alpha/beta <= 1e-4, out <= 1e-5, gated <= 2e-3
+//    * block 0 GDP stages: conv/alpha/beta <= 1e-4, out <= 1e-5,
+//      gated <= 4e-3 (one BF16 ULP at magnitude ~0.8)
 //    * router: symmetric difference <= 2 experts per block (near-ties swap),
 //      shared-expert weights within 0.05
 //    * indexer: the selected rows EXACT
@@ -182,7 +193,7 @@ final class NemoChonkHostForwardTests: XCTestCase {
         let hidden = forward.lastHidden
         XCTAssertEqual(hidden.count, expectedHidden.count)
         let hiddenDiff = absDiff(hidden, expectedHidden)
-        XCTAssertLessThanOrEqual(hiddenDiff.max, 0.6, "hidden: max abs diff \(hiddenDiff.max)")
+        XCTAssertLessThanOrEqual(hiddenDiff.max, 0.7, "hidden: max abs diff \(hiddenDiff.max)")
         XCTAssertLessThanOrEqual(hiddenDiff.mean, 0.08, "hidden: mean abs diff \(hiddenDiff.mean)")
 
         // 3. Block 0, where the state is fresh: the streams must be within
@@ -197,7 +208,7 @@ final class NemoChonkHostForwardTests: XCTestCase {
         // 3b. Block 0's GDP stages, the finest localization the dump holds.
         if let stages = dump["gdpStages"] as? [String: Any] {
             for (stage, bar) in [("conv", 1e-4), ("alpha", 1e-4), ("beta", 1e-4),
-                                 ("out", 1e-5), ("gated", 2e-3)] {
+                                 ("out", 1e-5), ("gated", 4e-3)] {
                 guard let expected = stages[stage] as? [NSNumber],
                       let actual = gdpStages[stage] else { continue }
                 let diff = absDiff(actual, expected.map { $0.floatValue })

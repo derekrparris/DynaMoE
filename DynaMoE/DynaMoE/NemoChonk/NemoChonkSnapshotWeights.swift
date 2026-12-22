@@ -26,6 +26,7 @@
 
 import Foundation
 import Metal
+import Accelerate
 
 // MARK: - Source protocol
 
@@ -160,16 +161,44 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
 
     // MARK: Decoding
 
+    /// Widens `count` BF16 values to Float, eight lanes at a time.
+    ///
+    /// BF16 is the top half of an F32, so the widen is a shift: load eight
+    /// UInt16, widen to UInt32, shift left 16, bitcast. The scalar loop this
+    /// replaces was the head's whole cost -- 262,144 x 3,072 values re-decoded
+    /// on every token -- and the head is a third of a position.
+    static func decodeBF16(_ pointer: UnsafeRawPointer, count: Int) -> [Float] {
+        var output = [Float](repeating: 0, count: count)
+        let source = pointer.assumingMemoryBound(to: UInt16.self)
+        output.withUnsafeMutableBufferPointer { destination in
+            guard let base = destination.baseAddress else { return }
+            let lanes = count / 8
+            // Store the widened lane group straight into the destination: the
+            // lane-by-lane copy this replaces was 910 samples of a 1,138-sample
+            // profile -- the vector work was there, the scalar store undid it.
+            for group in 0..<lanes {
+                let bits = UnsafeRawPointer(source + group * 8)
+                    .loadUnaligned(as: SIMD8<UInt16>.self)
+                let wide = SIMD8<UInt32>(truncatingIfNeeded: bits) &<< 16
+                let values = unsafeBitCast(wide, to: SIMD8<Float>.self)
+                UnsafeMutableRawPointer(base + group * 8).storeBytes(of: values, as: SIMD8<Float>.self)
+            }
+            var index = lanes * 8
+            while index < count {
+                base[index] = NemoChonkElement.bf16ToFloat(source[index])
+                index += 1
+            }
+        }
+        return output
+    }
+
     /// Widens stored elements to Float. BF16 is a shift, F32 a load, U8 its
     /// raw code (scales).
     static func decode(_ pointer: UnsafeRawPointer, dtype: String, count: Int) -> [Float] {
         var output = [Float](repeating: 0, count: count)
         let upper = dtype.uppercased()
         if upper.contains("BF16") {
-            for index in 0..<count {
-                let bits = pointer.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self)
-                output[index] = NemoChonkElement.bf16ToFloat(bits)
-            }
+            return decodeBF16(pointer, count: count)
         } else if upper.contains("F32") {
             for index in 0..<count {
                 output[index] = pointer.loadUnaligned(fromByteOffset: index * 4, as: Float.self)
@@ -285,20 +314,31 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
         let scalePointer = try bytes(of: scaleRef)
         var output = [Float](repeating: 0, count: rows * logicalColumns)
         let blocks = logicalColumns / 32
-        for row in 0..<rows {
-            let rowBytes = pointer.advanced(by: row * packedColumns)
-            let rowScales = scalePointer.advanced(by: row * blocks)
-            let rowOut = row * logicalColumns
-            for block in 0..<blocks {
-                let scale = NemoChonkElement.e8m0ToFloat(
-                    rowScales.loadUnaligned(fromByteOffset: block, as: UInt8.self)
-                )
-                let start = block * 32
-                for i in stride(from: 0, to: 32, by: 2) {
-                    let byte = rowBytes.loadUnaligned(fromByteOffset: (start + i) / 2, as: UInt8.self)
-                    let (lo, hi) = NemoChonkElement.decodeE2M1Pair(byte)
-                    output[rowOut + start + i] = lo * scale
-                    output[rowOut + start + i + 1] = hi * scale
+        // The nibble table as a flat 16-entry array read through an unsafe
+        // pointer: the bounds-checked `[Float]` subscript per nibble was the
+        // whole cost of dequantizing an expert (101 samples of a 1,138-sample
+        // profile). The values are the same 16 E2M1 codes.
+        let table = NemoChonkElement.e2m1Table
+        output.withUnsafeMutableBufferPointer { out in
+            table.withUnsafeBufferPointer { codes in
+                guard let outBase = out.baseAddress, let codeBase = codes.baseAddress else { return }
+                for row in 0..<rows {
+                    let rowBytes = pointer.advanced(by: row * packedColumns)
+                    let rowScales = scalePointer.advanced(by: row * blocks)
+                    let rowOut = row * logicalColumns
+                    for block in 0..<blocks {
+                        let scale = NemoChonkElement.e8m0ToFloat(
+                            rowScales.loadUnaligned(fromByteOffset: block, as: UInt8.self)
+                        )
+                        let start = block * 32
+                        let destination = outBase + rowOut + start
+                        let source = rowBytes.advanced(by: start / 2)
+                        for i in stride(from: 0, to: 32, by: 2) {
+                            let byte = source.loadUnaligned(fromByteOffset: i / 2, as: UInt8.self)
+                            destination[i] = codeBase[Int(byte & 0x0F)] * scale
+                            destination[i + 1] = codeBase[Int(byte >> 4)] * scale
+                        }
+                    }
                 }
             }
         }
@@ -346,11 +386,21 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
             let decoded = Self.decode(
                 pointer.advanced(by: rowStart * columns * 2), dtype: ref.dtype, count: count
             )
-            for r in 0..<chunk {
-                let base = r * columns
-                var total: Float = 0
-                for c in 0..<columns { total += decoded[base + c] * hidden[c] }
-                logits[rowStart + r] = total
+            // The dot runs through BLAS for the same reason `matvec` does: the
+            // head is 262,144 rows of 3,072 and a scalar dot per row was a
+            // third of a position.
+            decoded.withUnsafeBufferPointer { d in
+                hidden.withUnsafeBufferPointer { h in
+                    logits.withUnsafeMutableBufferPointer { o in
+                        cblas_sgemv(
+                            CblasRowMajor, CblasNoTrans,
+                            Int32(chunk), Int32(columns),
+                            1, d.baseAddress!, Int32(columns),
+                            h.baseAddress!, 1,
+                            0, o.baseAddress!.advanced(by: rowStart), 1
+                        )
+                    }
+                }
             }
             rowStart += chunk
         }

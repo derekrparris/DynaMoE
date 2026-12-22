@@ -34,6 +34,7 @@
 //
 
 import Foundation
+import Accelerate
 
 // MARK: - Options
 
@@ -216,13 +217,29 @@ nonisolated public enum NemoChonkMath {
     }
 
     /// `y = W x` for a row-major `[rows][columns]` weight.
+    ///
+    /// The dot products run through BLAS (`cblas_sgemv`) rather than a scalar
+    /// loop. The host graph is the reference the device half is compared
+    /// against, and a scalar 3072-wide dot per row was the whole cost of a
+    /// position (~5 s/position measured, 59% of it in these loops). The
+    /// summation order is BLAS's, which is also what the NumPy reference's
+    /// `block @ hidden` uses, so this is CLOSER to the reference than the
+    /// scalar loop was; the host-forward gate re-measures every bar.
     public static func matvec(_ weight: [Float], _ x: [Float], rows: Int, columns: Int) -> [Float] {
         var out = [Float](repeating: 0, count: rows)
-        for r in 0..<rows {
-            let base = r * columns
-            var total: Float = 0
-            for c in 0..<columns { total += weight[base + c] * x[c] }
-            out[r] = total
+        guard rows > 0, columns > 0 else { return out }
+        weight.withUnsafeBufferPointer { w in
+            x.withUnsafeBufferPointer { xb in
+                out.withUnsafeMutableBufferPointer { o in
+                    cblas_sgemv(
+                        CblasRowMajor, CblasNoTrans,
+                        Int32(rows), Int32(columns),
+                        1, w.baseAddress!, Int32(columns),
+                        xb.baseAddress!, 1,
+                        0, o.baseAddress!, 1
+                    )
+                }
+            }
         }
         return out
     }

@@ -155,11 +155,26 @@ nonisolated public enum NemoChonkElement {
         return (e8m0, exp2f(Float(e)))
     }
 
+    /// The 256 e8m0 values, indexed by their byte: `2^(byte - 127)`, with
+    /// byte 0 answering 0.
+    ///
+    /// A table rather than `exp2f` per block: a routed expert has 24 or 128
+    /// blocks per row and a position dequantizes 280 experts, so the
+    /// transcendental was called tens of millions of times per position. The
+    /// table is exact -- every entry is a power of two, which is what e8m0
+    /// encodes.
+    public static let e8m0Table: [Float] = {
+        var table = [Float](repeating: 0, count: 256)
+        for byte in 1..<256 {
+            table[byte] = exp2f(Float(byte - 127))
+        }
+        return table
+    }()
+
     /// The Float value of an e8m0 byte.
     @inline(__always)
     public static func e8m0ToFloat(_ byte: UInt8) -> Float {
-        if byte == 0 { return 0 }
-        return exp2f(Float(Int(byte) - 127))
+        e8m0Table[Int(byte)]
     }
 
     /// Quantizes one block of up to 32 values to MXFP8 (E4M3 + UE8M0) and
