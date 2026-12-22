@@ -519,6 +519,18 @@ public final class CompletionEngine: @unchecked Sendable {
     /// makes it assertable, the same way `inklingDeviceHalfStatus` does.
     private(set) var nemoChonkDeviceHalfStatus = "not attempted"
 
+    /// The NemoChonk vision tower, built once per checkpoint and kept.
+    private var cachedNemoChonkVision: (path: String, forward: NemoChonkVisionTower)?
+
+    /// Encoded image rows, keyed `snapshot path | image sha256`. A chat turn
+    /// re-renders the whole conversation, so a picture that stays in context
+    /// would otherwise re-run the tower on every turn.
+    private var cachedNemoChonkVisionRows: [String: [[Float]]] = [:]
+    /// How many pictures' rows the cache keeps before it resets to this turn's
+    /// encodes: a conversation addresses the same few pictures over and over,
+    /// and an unbounded cache of multi-megabyte row sets is a leak.
+    static let nemoChonkImageRowCacheLimit = 8
+
     /// Why the last Inkling turn's Metal visit runner was or was not installed.
     ///
     /// A host fallback is CORRECT and catastrophically slower (minutes per
@@ -2001,15 +2013,49 @@ public final class CompletionEngine: @unchecked Sendable {
                     "⚠️ Mistral 5 Nano params.json could not be decoded: \(error)"
                 )
             }
-            // This family has a vision tower in the snapshot but no vision path
-            // yet (Phase 6), so an attachment is refused by name rather than
-            // dropped in silence. The generic guard above already refuses it;
-            // this branch is the one that names the family.
-            if !request.images.isEmpty {
-                throw CompletionLaunchError.invalidRequest(
-                    "⚠️ Mistral 5 Nano's vision tower is not wired yet, so an attached image "
-                        + "cannot be seen."
-                )
+            // The pictures: price the expansion BEFORE the tower runs (one
+            // placeholder per picture becomes `ht * (wt + 1)` tokens, and the
+            // tower is seconds per picture), then encode each picture or reuse
+            // its digest's rows. A continuation arrives already expanded and
+            // carries its spans, so its length is its own.
+            let nemoCarriedSpans = request.imageSpans
+            let nemoGrids: [NemoChonkVisionGrid]
+            let nemoPricedPromptTokens: Int
+            if request.images.isEmpty && nemoCarriedSpans.isEmpty {
+                nemoGrids = []
+                nemoPricedPromptTokens = request.promptTokenIds.count
+            } else {
+                guard let visionSpec = nemoConfig.vision else {
+                    throw CompletionLaunchError.invalidRequest(
+                        "⚠️ Mistral 5 Nano's checkpoint publishes no vision_encoder, so an "
+                            + "attached image cannot be seen."
+                    )
+                }
+                if nemoCarriedSpans.isEmpty {
+                    nemoGrids = try NemoChonkVisionBinder.grids(for: request.images)
+                    let placeholders = request.promptTokenIds.reduce(0) {
+                        $0 + ($1 == UInt32(clamping: visionSpec.imageTokenID) ? 1 : 0)
+                    }
+                    guard placeholders == request.images.count else {
+                        throw CompletionLaunchError.invalidRequest(
+                            "⚠️ Mistral 5 Nano's prompt has \(placeholders) image placeholder(s) "
+                                + "but \(request.images.count) image(s) were attached."
+                        )
+                    }
+                    nemoPricedPromptTokens = NemoChonkVisionBinder.pricedPromptTokens(
+                        promptTokenIds: request.promptTokenIds, grids: nemoGrids,
+                        imageTokenID: visionSpec.imageTokenID
+                    )
+                } else {
+                    // A continuation: the prompt is already expanded, so its
+                    // length is its own. The grids are the carried spans' own,
+                    // recovered from the recorded range and the picture's
+                    // dimensions.
+                    nemoGrids = try nemoCarriedSpans.map { span in
+                        try NemoChonkVisionPixels.grid(width: span.width, height: span.height)
+                    }
+                    nemoPricedPromptTokens = request.promptTokenIds.count
+                }
             }
             guard !request.promptTokenIds.isEmpty else {
                 throw CompletionLaunchError.engineNotReady(
@@ -2063,7 +2109,7 @@ public final class CompletionEngine: @unchecked Sendable {
             let replyBudget: Int
             do {
                 replyBudget = try NemoChonkPreflight.check(
-                    promptTokens: request.promptTokenIds.count,
+                    promptTokens: nemoPricedPromptTokens,
                     contextLength: contextLength,
                     requestedReplyTokens: request.sampling.maxTokens
                 )
@@ -2246,16 +2292,127 @@ public final class CompletionEngine: @unchecked Sendable {
                 )
             }
 
+            // The pictures: encode each one (or reuse its digest's rows) and
+            // bind the rows to the prompt's `[IMG]` positions. The tower is
+            // built once per checkpoint and kept -- its init decodes the 276
+            // vision tensors into FP32 arrays.
+            var nemoBinding: NemoChonkVisionBinding?
+            if !request.images.isEmpty || !nemoCarriedSpans.isEmpty {
+                guard let visionSpec = nemoConfig.vision else {
+                    throw CompletionLaunchError.invalidRequest(
+                        "⚠️ Mistral 5 Nano's checkpoint publishes no vision_encoder, so an "
+                            + "attached image cannot be seen."
+                    )
+                }
+                var tower: NemoChonkVisionTower?
+                stateLock.lock()
+                if let cached = cachedNemoChonkVision, cached.path == snapshotDir.path {
+                    tower = cached.forward
+                }
+                stateLock.unlock()
+                if tower == nil {
+                    let source = NemoChonkSnapshotWeights(
+                        config: nemoConfig, catalog: catalog, shardBuffers: loadedShards
+                    )
+                    let built = NemoChonkVisionTower(
+                        config: visionSpec, weights: source, textNormEps: nemoConfig.normEps
+                    )
+                    stateLock.lock()
+                    cachedNemoChonkVision = (path: snapshotDir.path, forward: built)
+                    stateLock.unlock()
+                    tower = built
+                }
+                guard let tower else {
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Mistral 5 Nano's vision tower could not be built, so the attached "
+                            + "image cannot be seen."
+                    )
+                }
+                var freshSpans: [String: [[Float]]] = [:]
+                func encodeRows(_ image: TurnImage, grid: NemoChonkVisionGrid) throws -> [[Float]] {
+                    let key = image.sha256.isEmpty ? "" : "\(snapshotDir.path)|\(image.sha256)"
+                    if !key.isEmpty {
+                        stateLock.lock()
+                        let hit = cachedNemoChonkVisionRows[key]
+                        stateLock.unlock()
+                        if let hit { return hit }
+                        if let hit = freshSpans[key] { return hit }
+                    }
+                    let pixels = NemoChonkVisionPixels.RGB(
+                        rgb: image.rgb, width: image.width, height: image.height
+                    )
+                    let patches = try NemoChonkVisionPixels.patches(from: pixels)
+                    let rows = try tower.encode(patches: patches.values, grid: grid)
+                    if !key.isEmpty { freshSpans[key] = rows }
+                    return rows
+                }
+                var rows: [[[Float]]] = []
+                rows.reserveCapacity(request.images.count)
+                if nemoCarriedSpans.isEmpty || !request.images.isEmpty {
+                    for (index, image) in request.images.enumerated() {
+                        rows.append(try encodeRows(image, grid: nemoGrids[index]))
+                    }
+                } else {
+                    for (index, carried) in nemoCarriedSpans.enumerated() {
+                        let key = carried.sha256.isEmpty
+                            ? "" : "\(snapshotDir.path)|\(carried.sha256)"
+                        stateLock.lock()
+                        let hit = key.isEmpty ? nil : cachedNemoChonkVisionRows[key]
+                        stateLock.unlock()
+                        guard let hit else {
+                            throw CompletionLaunchError.engineNotReady(
+                                "⚠️ This turn continues a prompt that already carries an image, "
+                                    + "but image \(index + 1)'s rows are no longer encoded and its "
+                                    + "pixels were not sent again, so they cannot be rebuilt."
+                            )
+                        }
+                        rows.append(hit)
+                    }
+                }
+                if !freshSpans.isEmpty {
+                    stateLock.lock()
+                    for (key, value) in freshSpans { cachedNemoChonkVisionRows[key] = value }
+                    if cachedNemoChonkVisionRows.count > Self.nemoChonkImageRowCacheLimit {
+                        cachedNemoChonkVisionRows = freshSpans
+                    }
+                    stateLock.unlock()
+                }
+                nemoBinding = try NemoChonkVisionBinder.bind(
+                    promptTokenIds: request.promptTokenIds,
+                    grids: nemoGrids, rows: rows,
+                    imageTokenID: visionSpec.imageTokenID,
+                    breakTokenID: visionSpec.imageBreakTokenID,
+                    endTokenID: visionSpec.imageEndTokenID
+                )
+            }
+            // The prompt the turn actually runs: the expanded ids when a
+            // picture is attached, the caller's own otherwise.
+            let nemoTurnPromptIds = nemoBinding?.promptTokenIds
+                ?? request.promptTokenIds.map { Int($0) }
+            let nemoImageRows = nemoBinding?.imageRows ?? [:]
+            // The spans a continuation carries: the recorded range and the
+            // picture's digest, so a changed picture is never bound to old rows.
+            let nemoTurnImageSpans: [TurnImageSpan] = (nemoBinding?.spans ?? []).enumerated()
+                .map { index, span in
+                    let image = index < request.images.count ? request.images[index] : nil
+                    return TurnImageSpan(
+                        sha256: image?.sha256 ?? "",
+                        width: image?.width ?? 0,
+                        height: image?.height ?? 0,
+                        range: span.range
+                    )
+                }
+
             // What the cached forward provably holds: its own token history
             // against this prompt. The pin proposes; the forward decides (the
             // history is the authority, and the answer is either the whole
             // stored sequence or nothing, because the GDP recurrence cannot be
             // unwound). A prompt that diverges inside the stored sequence
             // re-prefills in full.
-            let nemoPromptIdsForReuse = request.promptTokenIds.map { Int($0) }
+            let nemoPromptIdsForReuse = nemoTurnPromptIds
             let reusablePrefix = executor.reusablePrefix(
                 proposedPrefix: PrefixCacheManager.shared.findCommonPrefix(
-                    promptTokenIds: request.promptTokenIds,
+                    promptTokenIds: nemoTurnPromptIds.map { UInt32($0) },
                     sessionId: request.sessionId
                 ),
                 promptTokenIds: nemoPromptIdsForReuse
@@ -2289,7 +2446,10 @@ public final class CompletionEngine: @unchecked Sendable {
             let engineSelf = self
             let nemoTokenizer = tokenizer
             let nemoSampling = request.sampling
-            let nemoPromptIds = request.promptTokenIds.map { Int($0) }
+            // The prompt the turn runs: expanded when a picture is attached.
+            let nemoPromptIds = nemoTurnPromptIds
+            // What the caller sent, which is what the result reports.
+            let nemoCallerPromptIds = request.promptTokenIds.map { Int($0) }
             let nemoPrompt = request.formattedPrompt
             let nemoStopSequences = request.stopSequences
             let nemoSessionId = request.sessionId
@@ -2371,7 +2531,7 @@ public final class CompletionEngine: @unchecked Sendable {
                 do {
                     let output = try NemoChonkTurnRunner.run(
                         forward: executor,
-                        promptTokenIds: nemoPromptIds,
+                        promptTokenIds: nemoTurnPromptIds,
                         prefixTokens: reusablePrefix,
                         settings: settings,
                         sample: { logits, generated in
@@ -2400,6 +2560,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         decode: { ids in
                             (try? nemoTokenizer.decode(ids: ids)) ?? ""
                         },
+                        imageRows: nemoImageRows,
                         onPrefill: { done, total in
                             let now = CFAbsoluteTimeGetCurrent()
                             let isFinal = done >= total
@@ -2509,7 +2670,7 @@ public final class CompletionEngine: @unchecked Sendable {
                     emit(.finished(TurnResult(
                         finishReason: output.finishReason,
                         formattedPrompt: nemoPrompt,
-                        promptTokenIds: nemoPromptIds.map { UInt32($0) },
+                        promptTokenIds: nemoCallerPromptIds.map { UInt32($0) },
                         generatedTokenIds: output.generatedTokenIds,
                         rawDecodedText: output.text,
                         thinkingText: split.thinking,
@@ -2536,7 +2697,7 @@ public final class CompletionEngine: @unchecked Sendable {
                         gestureSkipNotices: nemoGestureNotices,
                         brokenFragments: nemoBroken,
                         matchedStopSequence: output.matchedStopSequence,
-                        imageSpans: []
+                        imageSpans: nemoTurnImageSpans
                     )))
                 } catch {
                     emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))

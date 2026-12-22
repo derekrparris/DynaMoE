@@ -223,10 +223,14 @@ extension NemoChonkEngineTests {
         XCTAssertFalse(CompletionEngine.shared.isActive)
     }
 
-    /// An attachment is refused by NAME: the snapshot ships a vision tower, so
-    /// the generic sentence ("the loaded model has no vision tower") would be
-    /// false about it. The refusal is a client error, not a 503.
-    func testAnAttachmentIsRefusedByName() throws {
+    /// An attachment whose prompt has no `[IMG]` placeholder is refused by
+    /// NAME: the picture has nowhere to go. The refusal is a client error, not
+    /// a 503, and it happens BEFORE the tower runs.
+    ///
+    /// (The prompt here is a text-only one, so the placeholder count is 0
+    /// against 1 image. A prompt that DOES carry the placeholder is the vision
+    /// path's own gate, `NemoChonkVisionTests`.)
+    func testAnAttachmentWithoutAPlaceholderIsRefusedByName() throws {
         let snapshot = try publishedSnapshot()
         let config = try bridgedConfig()
         let engine = try configureEmptyCatalog(snapshot, config)
@@ -237,13 +241,13 @@ extension NemoChonkEngineTests {
         let image = TurnImage(rgb: [UInt8](repeating: 0, count: 12), width: 2, height: 2)
         do {
             _ = try CompletionEngine.shared.launchTurn(request(images: [image]))
-            XCTFail("a picture cannot be seen yet")
+            XCTFail("a picture with no placeholder cannot be placed")
         } catch {
             let launchError = try XCTUnwrap(error as? CompletionLaunchError)
             guard case .invalidRequest(let text) = launchError else {
                 return XCTFail("expected .invalidRequest, got \(launchError)")
             }
-            XCTAssertTrue(text.contains("vision tower is not wired yet"), text)
+            XCTAssertTrue(text.contains("image placeholder"), text)
             XCTAssertTrue(launchError.isClientError)
         }
         XCTAssertFalse(CompletionEngine.shared.isActive)

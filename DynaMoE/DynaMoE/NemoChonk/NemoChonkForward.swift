@@ -884,6 +884,44 @@ nonisolated public final class NemoChonkCPUForward {
         return try weights.logits(hidden)
     }
 
+    /// Runs one position from an explicit embedding row -- an image row the
+    /// vision tower produced -- instead of a token's embedding.
+    ///
+    /// The reference replaces the `[IMG]` positions of the embedding matrix
+    /// with the tower's rows before the three-stream repeat; nothing else in
+    /// the text model knows about images (no position ids, no masks -- the
+    /// trunk is NoPE). `token` is still recorded in the token history so the
+    /// prefix rule sees the same ids the prompt carried.
+    public func forwardEmbeddingRow(
+        _ row: [Float], token: Int, position: Int
+    ) throws -> [Float] {
+        guard position == sequence.positions else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is not the sequence tail \(sequence.positions)"
+            )
+        }
+        guard position < positionLimit else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is past the provisioned limit \(positionLimit)"
+            )
+        }
+        guard row.count == config.dim else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "an image row is \(row.count) wide, expected \(config.dim)"
+            )
+        }
+        let dim = config.dim
+        let streams = config.wideResidual.numResiduals
+        for s in 0..<streams {
+            for i in 0..<dim { sequence.streams[s * dim + i] = row[i] }
+        }
+        let hidden = try forwardHidden(position: position)
+        sequence.positions = position + 1
+        sequence.tokenHistory.append(token)
+        lastHidden = hidden
+        return try weights.logits(hidden)
+    }
+
     /// Runs the 40-block trunk for one position and returns the final hidden
     /// row (after the wide-residual readout and the final norm).
     public func forwardHidden(position: Int) throws -> [Float] {

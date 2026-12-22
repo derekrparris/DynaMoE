@@ -85,6 +85,14 @@ nonisolated public protocol NemoChonkPositionForward: AnyObject {
     func reset()
     /// Appends one position and returns its logits.
     func forwardToken(_ token: Int, position: Int) throws -> [Float]
+    /// Appends one position from an explicit embedding row -- an image row the
+    /// vision tower produced -- instead of the token's embedding.
+    ///
+    /// The reference replaces the `[IMG]` positions of the embedding matrix
+    /// with the tower's rows before the three-stream repeat. An executor that
+    /// cannot do that refuses by name rather than silently embedding the
+    /// `[IMG]` token id.
+    func forwardEmbeddingRow(_ row: [Float], token: Int, position: Int) throws -> [Float]
 }
 
 public extension NemoChonkPositionForward {
@@ -101,6 +109,15 @@ public extension NemoChonkPositionForward {
     /// And nothing here can prove the target state either, which is the same
     /// default said the other way round.
     func rollbackIsExact(to positions: Int) -> Bool { false }
+
+    /// Conservative default: an executor that has not implemented image rows
+    /// refuses rather than embedding the `[IMG]` token id, which would read as
+    /// a model that ignores pictures.
+    func forwardEmbeddingRow(_ row: [Float], token: Int, position: Int) throws -> [Float] {
+        throw NemoChonkForwardError.unsupported(
+            "this executor cannot place an image row at position \(position)"
+        )
+    }
 }
 
 // MARK: - The host forward as a position source
@@ -226,6 +243,7 @@ nonisolated public enum NemoChonkTurnRunner {
         constrain: (inout [Float], String) -> Void = { _, _ in },
         shouldFreeze: (String) -> Bool = { _ in false },
         decode: ([UInt32]) -> String,
+        imageRows: [Int: [Float]] = [:],
         onPrefill: (Int, Int) -> Void = { _, _ in },
         onText: (String, Int) -> Void = { _, _ in },
         isCancelled: () -> Bool = { false }
@@ -270,7 +288,15 @@ nonisolated public enum NemoChonkTurnRunner {
             }
             for index in position..<end {
                 do {
-                    logits = try forward.forwardToken(promptTokenIds[index], position: index)
+                    // An image row replaces the token's embedding at its
+                    // `[IMG]` position; every other position embeds its token.
+                    if let row = imageRows[index] {
+                        logits = try forward.forwardEmbeddingRow(
+                            row, token: promptTokenIds[index], position: index
+                        )
+                    } else {
+                        logits = try forward.forwardToken(promptTokenIds[index], position: index)
+                    }
                 } catch {
                     throw NemoChonkTurnError.prefillFailed(position: index, underlying: "\(error)")
                 }

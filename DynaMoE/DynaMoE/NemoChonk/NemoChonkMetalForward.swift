@@ -793,6 +793,62 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         return output
     }
 
+    /// Runs one position from an explicit embedding row -- an image row the
+    /// vision tower produced -- instead of the token's embedding.
+    ///
+    /// The reference replaces the `[IMG]` positions of the embedding matrix
+    /// with the tower's rows before the three-stream repeat; nothing else in
+    /// the text model knows about images.
+    public func forwardEmbeddingRow(
+        _ row: [Float], token: Int, position: Int
+    ) throws -> [Float] {
+        guard position == storedPositions else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is not the sequence tail \(storedPositions)"
+            )
+        }
+        guard position < positionLimit else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is past the provisioned limit \(positionLimit)"
+            )
+        }
+        guard row.count == config.dim else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "an image row is \(row.count) wide, expected \(config.dim)"
+            )
+        }
+        _ = try beginEncoding()
+        do {
+            try encodeStreamsFromRow(try currentEncoder(), row: row)
+            try encodeTrunk(position: position)
+            try encodeHead(try currentEncoder())
+            try flushAndWait()
+        } catch {
+            abortEncoding()
+            throw error
+        }
+        let hiddenRow = readBack(hidden, count: config.dim)
+        lastHidden = hiddenRow
+        let output = readBack(logits, count: config.vocabSize)
+        storedPositions = position + 1
+        tokenHistory.append(token)
+        return output
+    }
+
+    /// Seeds the three streams from an explicit row: the same repeat the
+    /// embedding kernel does, from a host buffer.
+    private func encodeStreamsFromRow(
+        _ encoder: MTLComputeCommandEncoder, row: [Float]
+    ) throws {
+        let dim = config.dim
+        let residuals = config.wideResidual.numResiduals
+        let pointer = streams.contents().bindMemory(to: Float.self, capacity: residuals * dim)
+        for s in 0..<residuals {
+            for i in 0..<dim { pointer[s * dim + i] = row[i] }
+        }
+        _ = encoder
+    }
+
     private func readBack(_ buffer: MTLBuffer, count: Int) -> [Float] {
         let pointer = buffer.contents().bindMemory(to: Float.self, capacity: count)
         return Array(UnsafeBufferPointer(start: pointer, count: count))
