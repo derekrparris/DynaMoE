@@ -1,9 +1,11 @@
 # Mistral 5 Nano (NemoChonk): Native Support Plan
 
-**Status (2026-12-22):** Phases 0-3 landed. A real chat turn runs end to end on
+**Status (2026-12-22):** Phases 0-4 landed. A real chat turn runs end to end on
 the host through `CompletionEngine.launchTurn` (102 s for 2 tokens, first token
-34 = `[THINK]`). Phase 4 — tools, agent continuations, server routes — is the
-next slice; Phase 5 is the device graph.
+34 = `[THINK]`), and the tool contract is wired through the harness, the
+formatter, both server routes and history replay (63 tests, 2 opt-in skipped).
+Phase 5 is the device graph: prefix reuse, the memory plan, `NemoChonkMetalForward`,
+the expert arena and the Metal kernels.
 
 The family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt
 renders, and the launch now takes its own branch (`NemoChonk/`) instead of
@@ -647,6 +649,62 @@ prompt's 16 positions, so the real-turn gate is opt-in and short.
 - Both API protocols answer a tool request, streaming and non-streaming, with
   correct follow-up history.
 - The system prompt teaches the v15 call shape, not ChatML's.
+
+**Recorded 2026-12-22: DONE for the pure-logic half; the real-checkpoint gates
+are opt-in and not yet run.**
+
+Landed as `b017328`. 14 new cases in `NemoChonkToolDialectTests`; the full
+NemoChonk suite is 63 cases, 2 opt-in skipped, 0 failures.
+
+- **One rule decides freeze and canonicalization.** `NemoChonkToolDialect
+  .shouldFreeze` delegates to `NemoChonkReply.shouldFreeze`, and `canonicalized`
+  is `NemoChonkReply.split(..., isFinal: true).content` — the reply splitter's
+  own reduction, with `[THINK]` dropped. A complete, parseable
+  `[TOOL_CALLS]name[ARGS]{json}` with a non-empty name freezes; a truncated
+  payload freezes nothing.
+- **The dialect teaches the family's own shape**, not ChatML's:
+  `instructions()` is a `# Tool Call Format` block with a worked
+  `example_function_name` example; `truncatedCallInstruction()` and
+  `actionContinuationInstruction()` are recovery sentences in the same
+  spelling; `resultTurn(payload:)` is `[TOOL_RESULTS]payload[/TOOL_RESULTS]`.
+- **`renderCall` rebuilds a stored call with Python `json.dumps` spelling**
+  (keys sorted by unicode scalar), each argument value parsed as JSON when it
+  parses and kept as a string otherwise — so a rebuilt turn is byte-identical
+  to the recorded one. `ContentView`'s history-rebuild branch prefers the
+  recorded `rawArguments` verbatim for the same reason: the parsed form has
+  already lost a nested object's order and a float's spelling.
+- **`AgentHarness`**: `buildSystemPrompt` and `buildWorkerSystemPrompt` gained
+  `isNemoChonkModel`; the arm appends `NemoChonkToolDialect.instructions()`,
+  `webResearchGroundingRules()` and a tool-result reading-guidance paragraph.
+  `hasToolCallMarkup` matches `[TOOL_CALLS]`; `responseTextWithoutToolCalls`
+  strips it. The two recovery-sentence helpers have NemoChonk arms.
+- **`ChatPromptFormatter`**: `assistantTurnCloseTag` is `[end-token]` (id 2,
+  EOS); `harnessInstructionSuffix` is `[INST]text[/INST]` in both positions
+  (the template has no assistant prefix and no separator);
+  `renderedSystemBody` gained `nemoChonkTools:` and renders
+  `[AVAILABLE_TOOLS]` + `[MODEL_SETTINGS]`.
+- **`ServerController`**: `declaresToolsInTemplate` is true for NemoChonk, so
+  the generic ChatML declaration paragraph is withheld; both the OpenAI and
+  Anthropic routes map client tools to `NemoChonkToolDeclaration` (re-parsing
+  the raw schema JSON so `json.dumps` sees the client's object);
+  `nemoChonkTools` is passed through `renderedSystemBody`, `formatPrompt` and
+  `formatConversation`.
+- **`toolResultsNameTheTool` is true for NemoChonk** (decision): v15 carries no
+  call id and no tool name in the result block, so the adapters resolve
+  `tool_call_id` to the tool name and render the bare payload inside
+  `[TOOL_RESULTS]`.
+- **The live continuation suffix equals the history rebuild byte-for-byte**
+  (`testTheLiveContinuationSuffixEqualsTheHistoryRebuild`).
+
+Deviations: `NemoChonkToolDeclaration` gained `init(OpenAIChatRequest.Tool)`
+and `init(AnthropicMessagesRequest.Tool)` (the two routes' tool types are not
+`ToolDefinition`); `extension NemoChonkPrompt` is now `nonisolated`.
+
+Exit gates still to run on the published checkpoint (opt-in, minutes each on
+the host forward): a tool call freezing through `CompletionEngine.launchTurn`'s
+own path, the continuation after a tool result answering, and both API
+protocols answering a tool request streaming and non-streaming with correct
+follow-up history.
 
 ### Phase 5: Stateful prefill, prefix reuse, and the device graph
 
