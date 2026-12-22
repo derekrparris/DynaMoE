@@ -503,6 +503,22 @@ public final class CompletionEngine: @unchecked Sendable {
         path: String, contextLength: Int, forward: NemoChonkCPUForward
     )?
 
+    /// The device executor, when one was built for this checkpoint.
+    ///
+    /// The device graph is the one a turn should run: 0.13 s/token against the
+    /// host's ~1.7 s/token (measured, 16 tokens). It is built once per
+    /// checkpoint and kept for the same reason the host forward is: its
+    /// per-block recurrent state is what a follow-up turn resumes.
+    private var cachedNemoChonkDevice: (
+        path: String, contextLength: Int, forward: NemoChonkMetalForward
+    )?
+
+    /// Why the last NemoChonk turn ran the host graph instead of the device
+    /// graph, or that it ran the device graph. A host fallback is CORRECT and
+    /// ~13x slower, and the only other evidence is a unified-log line; this
+    /// makes it assertable, the same way `inklingDeviceHalfStatus` does.
+    private(set) var nemoChonkDeviceHalfStatus = "not attempted"
+
     /// Why the last Inkling turn's Metal visit runner was or was not installed.
     ///
     /// A host fallback is CORRECT and catastrophically slower (minutes per
@@ -2066,6 +2082,105 @@ public final class CompletionEngine: @unchecked Sendable {
 
             // Build once per checkpoint and keep it: a fresh forward per turn
             // would drop the resident sequence and re-prefill the conversation.
+            //
+            // The DEVICE graph is preferred when it can be built: 0.13 s/token
+            // against the host's ~1.7 s/token (measured, 16 tokens), and the
+            // two are the same graph (the device gate holds it to the host's
+            // own calibrated bars). The host forward is the fallback, and the
+            // reason is recorded in `nemoChonkDeviceHalfStatus`.
+            var deviceForward: NemoChonkMetalForward?
+            stateLock.lock()
+            if let cached = cachedNemoChonkDevice,
+               cached.path == snapshotDir.path, cached.contextLength >= contextLength {
+                deviceForward = cached.forward
+                nemoChonkDeviceHalfStatus = "cached"
+            }
+            stateLock.unlock()
+            if deviceForward == nil,
+               !UserDefaults.standard.bool(forKey: "dynamoe_nemochonk_device_off") {
+                if let device = MTLCreateSystemDefaultDevice(),
+                   let library = device.makeDefaultLibrary(),
+                   let queue = device.makeCommandQueue() {
+                    do {
+                        let built = try NemoChonkMetalForward(
+                            config: nemoConfig, catalog: catalog, shardBuffers: loadedShards,
+                            device: device, commandQueue: queue, library: library,
+                            maxPositions: contextLength
+                        )
+                        // The arena is the residency layer: 47.92 GB of routed
+                        // experts in a bounded set of slots, filled by pread.
+                        // Its capacity is the memory plan's, and the measured
+                        // hit rate at 2,048 slots is 53.7% on the reference
+                        // prompt (NemoChonkExpertArenaTests).
+                        let plan = NemoChonkMemoryPlan.make(
+                            config: nemoConfig, catalog: catalog, contextLength: contextLength
+                        )
+                        // The arena is capped at the measured saturation point
+                        // (2,048 slots: 53.7% hit, 6.46 GB read). The plan's
+                        // 21,425 slots is 71.6 GB, which alongside the 63 GB of
+                        // mapped shards failed the first engine turn with
+                        // `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
+                        let slotBytes = max(1, plan.bytesPerExpertSlot)
+                        let ceilingSlots = Int(min(
+                            UInt64(device.maxBufferLength),
+                            UInt64(device.recommendedMaxWorkingSetSize)
+                        ) / UInt64(slotBytes))
+                        let slots = NemoChonkArenaCapacity.slots(
+                            planned: plan.affordableExpertSlots(physicalGB: physicalGB),
+                            ceilingSlots: ceilingSlots,
+                            override: UserDefaults.standard.integer(
+                                forKey: NemoChonkArenaCapacity.overrideDefaultsKey
+                            ),
+                            minimum: nemoConfig.moe.numExpertsPerTok
+                        )
+                        let shardURLs = loadedSummary.shards
+                            .sorted { $0.index < $1.index }
+                            .map { snapshotDir.appendingPathComponent($0.filename) }
+                        if NemoChonkArenaCapacity.holdsOneVisit(
+                            ceilingSlots: ceilingSlots,
+                            minimum: nemoConfig.moe.numExpertsPerTok
+                        ) {
+                            do {
+                                try built.installExpertArena(capacity: slots, shardURLs: shardURLs)
+                            } catch {
+                                DiagLog.warning(
+                                    "nemochonk.arena",
+                                    "the expert arena was not installed, so routed experts read "
+                                        + "from the shard mappings: \(error)"
+                                )
+                            }
+                        } else {
+                            DiagLog.warning(
+                                "nemochonk.arena",
+                                "no arena: the device holds \(ceilingSlots) slot(s), fewer than one "
+                                    + "visit's \(nemoConfig.moe.numExpertsPerTok) routed experts"
+                            )
+                        }
+                        stateLock.lock()
+                        cachedNemoChonkDevice = (
+                            path: snapshotDir.path, contextLength: contextLength, forward: built
+                        )
+                        stateLock.unlock()
+                        deviceForward = built
+                        nemoChonkDeviceHalfStatus = "built at \(contextLength) positions"
+                            + (built.expertArena.map { ", arena \($0.capacity) slot(s)" } ?? "")
+                        DiagLog.info("nemochonk.device", nemoChonkDeviceHalfStatus)
+                    } catch {
+                        nemoChonkDeviceHalfStatus = "failed: \(error)"
+                        DiagLog.warning(
+                            "nemochonk.device",
+                            "the Metal graph was not built, so this turn runs the host graph: \(error)"
+                        )
+                    }
+                } else {
+                    nemoChonkDeviceHalfStatus = "no Metal device, queue or library"
+                    DiagLog.warning(
+                        "nemochonk.device",
+                        "no Metal device, command queue or default library, so this turn runs the host graph"
+                    )
+                }
+            }
+
             var forward: NemoChonkCPUForward?
             stateLock.lock()
             if let cached = cachedNemoChonkForward,
@@ -2073,7 +2188,7 @@ public final class CompletionEngine: @unchecked Sendable {
                 forward = cached.forward
             }
             stateLock.unlock()
-            if forward == nil {
+            if forward == nil && deviceForward == nil {
                 // A half-written download is PRESENT and has a plausible size:
                 // only the offsets a shard's own header declares can tell it from
                 // a finished file. This runs once per checkpoint, where the
@@ -2121,7 +2236,11 @@ public final class CompletionEngine: @unchecked Sendable {
                     plan.describe(expertSlots: plan.affordableExpertSlots(physicalGB: physicalGB))
                 )
             }
-            guard let forward else {
+            // The executor this turn runs: the device graph when it was built,
+            // the host graph otherwise. Both conform to
+            // `NemoChonkPositionForward`, so the runner, the prefix-reuse rule
+            // and the chunked-prefill contracts are the same code either way.
+            guard let executor: any NemoChonkPositionForward = deviceForward ?? forward else {
                 throw CompletionLaunchError.engineNotReady(
                     "⚠️ Mistral 5 Nano's forward could not be built."
                 )
@@ -2134,7 +2253,7 @@ public final class CompletionEngine: @unchecked Sendable {
             // unwound). A prompt that diverges inside the stored sequence
             // re-prefills in full.
             let nemoPromptIdsForReuse = request.promptTokenIds.map { Int($0) }
-            let reusablePrefix = forward.reusablePrefix(
+            let reusablePrefix = executor.reusablePrefix(
                 proposedPrefix: PrefixCacheManager.shared.findCommonPrefix(
                     promptTokenIds: request.promptTokenIds,
                     sessionId: request.sessionId
@@ -2251,7 +2370,7 @@ public final class CompletionEngine: @unchecked Sendable {
                 }
                 do {
                     let output = try NemoChonkTurnRunner.run(
-                        forward: forward,
+                        forward: executor,
                         promptTokenIds: nemoPromptIds,
                         prefixTokens: reusablePrefix,
                         settings: settings,

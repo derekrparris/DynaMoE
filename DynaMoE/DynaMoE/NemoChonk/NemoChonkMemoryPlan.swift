@@ -298,3 +298,72 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
             + "vision \(gb(visionWeightBytes)), mtp \(gb(mtpWeightBytes))"
     }
 }
+
+// MARK: - Arena capacity
+
+/// How many routed-expert slots the DEVICE arena may hold.
+///
+/// `affordableExpertSlots` answers what the plan's fixed terms leave of
+/// `fraction` of RAM, and it does NOT charge the checkpoint's shard mappings:
+/// those are mmap'd, so they cost page cache rather than an allocation, and the
+/// plan's budget arrives with the dense trunk already off the top. On a 128 GB
+/// machine that answer is 21,425 slots = 71.6 GB, which alongside the 63 GB of
+/// mapped shards is more than the machine has: the first turn through the
+/// engine failed with `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
+///
+/// So the arena is capped by the device's own working set, the way Inkling's
+/// is (`Inkling2ArenaCapacity`), and the floor is one visit's routing: below
+/// `numExpertsPerTok` slots the arena can only alias two experts onto one slot,
+/// and the mixture would read the later fill's bytes for both.
+nonisolated public enum NemoChonkArenaCapacity {
+    /// `UserDefaults` key for the measurement override, read on the turn's own
+    /// task.
+    public static let overrideDefaultsKey = "dynamoe_nemochonk_arena_slots"
+
+    /// Whether an arena this big can host one routed visit's experts at all.
+    public static func holdsOneVisit(ceilingSlots: Int, minimum: Int) -> Bool {
+        max(1, ceilingSlots) >= max(1, minimum)
+    }
+
+    /// Where the hit rate saturates, measured on the published checkpoint.
+    ///
+    /// The 16-token reference prompt touches 2,071 distinct (block, expert)
+    /// pairs. A sweep over the arena's capacity, same prompt, same machine:
+    ///
+    ///     capacity   16 tokens   hit rate   bytes read
+    ///     0 (mmap)      1.66 s         -            -
+    ///     280           1.55 s     18.7%      11.34 GB
+    ///     512           1.50 s     36.7%       8.82 GB
+    ///     2,048         1.63 s     53.7%       6.46 GB
+    ///     4,096         1.76 s     53.7%       6.46 GB
+    ///     8,192         5.73 s     53.7%       6.46 GB
+    ///     16,384       thrash
+    ///
+    /// Past 2,048 slots the arena reads the SAME bytes and costs more: the
+    /// allocation is 3.34 MB a slot, and at 16,384 (54.8 GB) the machine
+    /// thrashes. So the shipped capacity is the saturation point, not the
+    /// plan's 21,425 (71.6 GB), which alongside the 63 GB of mapped shards
+    /// failed the first engine turn with
+    /// `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
+    public static let measuredSaturationSlots = 2048
+
+    /// The slot count to install.
+    ///
+    /// - Parameters:
+    ///   - planned: what `affordableExpertSlots` answers.
+    ///   - ceilingSlots: `min(maxBufferLength, recommendedMaxWorkingSetSize)`
+    ///     divided by the slot size.
+    ///   - override: a positive `overrideDefaultsKey` value, still held under
+    ///     the ceiling.
+    ///   - minimum: one visit's routing (`numExpertsPerTok`): below this the
+    ///     arena can only alias two experts of one block onto one slot.
+    public static func slots(
+        planned: Int, ceilingSlots: Int,
+        override: Int = 0, minimum: Int = 1
+    ) -> Int {
+        let ceiling = max(1, ceilingSlots)
+        let floor = max(1, min(minimum, ceiling))
+        if override > 0 { return max(floor, min(override, ceiling)) }
+        return max(floor, min(planned, ceiling, measuredSaturationSlots))
+    }
+}
