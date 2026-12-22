@@ -1,6 +1,6 @@
 # Mistral 5 Nano (NemoChonk): Native Support Plan
 
-**Status (2026-12-22):** Phases 0-5 landed and every Phase 5 exit gate is
+**Status (2026-12-22):** Phases 0-6 landed and every Phase 6 exit gate is
 verified on the published checkpoint. A real chat turn runs end to end on the
 host through `CompletionEngine.launchTurn` (28 s for 2 tokens after the BLAS
 vectorization, first token 34 = `[THINK]`), the tool contract is wired through
@@ -10,7 +10,11 @@ follow-up history rendered as the v15 template. Phase 5 is DONE: the host half
 (prefix reuse, the memory plan, the chunked-prefill gates) and the device half
 (`NemoChonkMetalForward` with 22 Metal kernels, the 47.92 GB expert arena) are
 built, and the device graph matches the host at every block on the host's own
-calibrated bars. Phase 6 (vision) is not started.
+calibrated bars. Phase 6 is DONE: the Pixtral tower, the image token grid,
+the prompt layout, the `[IMG]` marker in both entry points, and the vision
+gates (a red square, a striped image, two images in order, text around an
+image, the expanded token count, a continuation). Phase 7 (MTP) is closed by
+decision; Phase 8 (release hardening) is next.
 
 The family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt
 renders, and the launch now takes its own branch (`NemoChonk/`) instead of
@@ -914,6 +918,60 @@ arena's hit rate and pread time are measured.
   response usage paths.
 - A continuation places the same digest's rows at recorded spans and never binds
   a changed picture to old rows.
+
+**Recorded 2026-12-22: DONE. Every exit gate is verified on the published
+checkpoint.**
+
+Landed as `aa98bba` (the grid, the prompt layout, the tower), `e3b0eed` (the
+engine wiring), `4676535` (the marker in the prompt, both entry points),
+`6d8d183` (the vision gates and the stale device cache they found), `8e7589f`
+(the token-count gate and the continuation path).
+
+- **The grid** (`aa98bba`): `NemoChonkVisionPixels.grid` is mistral-common's
+  ImageEncoder rule — scale the longer side to 1540, round half to even
+  (Python's round, not Swift's), count 28-pixel cells, feed the encoder
+  `(28*wt, 28*ht)` rather than the rounded source size. Pinned against the
+  spec's own table: 1024x768 -> 37x28 -> 1064 tokens; 1540x1540 -> 55x55 ->
+  3080; 4000x10 -> 55x1 -> 56; 28x28 -> 1x1 -> 2; 29x1 -> 2x1 -> 3. Plus the
+  area-average resize, the CLIP normalization and the `(c, i, j)` patch order.
+- **The prompt layout** (`aa98bba`): `([IMG] x wt + [IMG_BREAK]) x ht` with the
+  last token `[IMG_END]`; the expansion of one placeholder into the whole span;
+  the placement of the tower's rows at the `[IMG]` positions only (the markers
+  keep their embeddings); the refusals.
+- **The tower** (`aa98bba`): patch conv, 30 encoder blocks with 2D RoPE (rows
+  use the even frequencies, columns the odd ones, pairs interleaved), RMSNorm
+  Variant B (two roundings), the 2x2 patch merger in F.unfold order, the
+  pre-projector norm at the TEXT model's eps, the adapter's tanh GELU.
+- **The engine wiring** (`e3b0eed`): `NemoChonkVisionBinder` prices the
+  expansion before the tower runs, encodes each picture (or reuses its digest's
+  rows), binds the rows to the prompt's `[IMG]` positions;
+  `NemoChonkPositionForward.forwardEmbeddingRow` places an image row at a
+  position on both executors; `NemoChonkTurnRunner.run(imageRows:)` places it
+  during prefill; the engine records the spans in the TurnResult.
+- **The marker** (`4676535`): `ServerImageParts.visionMarker` answers
+  NemoChonk's `[IMG]`; the server prices the expansion through
+  `NemoChonkVisionBinder.pricedPromptTokens`; `ContentView`'s attachment
+  fragment writes one `[IMG]` per picture and its history rebuild uses it. No
+  newline after the span: the reference's worked example (d) runs the text
+  straight on from `[IMG_END]`.
+- **The gates** (`6d8d183`, `8e7589f`): a red square answers "Red"; a striped
+  image answers "horizontal stripes in black, white, and teal/green"; a green
+  square between two sentences answers "Green"; two images answer "Red blue" in
+  order; the spec's worked example expands to the reference span;
+  `count_tokens` with a picture answers the EXPANDED size (173 with a 56x56
+  image, 167 without, delta 6 = the 2x2 span); a continuation re-places the
+  same digest's rows at the recorded spans and refuses a changed picture.
+- **A real bug the gates found** (`6d8d183`): `configure` cleared
+  `cachedNemoChonkForward` but not `cachedNemoChonkDevice` /
+  `cachedNemoChonkVision` / the rows cache. A re-configure left the device
+  forward and the tower holding `bytesNoCopy` buffers over the OLD engine's
+  unmapped shards: the first turn after it produced NaN logits, and the
+  router's top-k then answered expert -1 (a NaN compares false against every
+  key, so the selection never advanced). Fixed by clearing all three.
+- **A continuation bug** (`8e7589f`): the carried-span path called `bind`,
+  which EXPANDS — so an already-expanded prompt would have turned each `[IMG]`
+  of a span into a whole new span. `NemoChonkVisionBinder.place` validates the
+  recorded ranges and builds the position -> row map without re-expanding.
 
 ### Phase 7: MTP (closed by decision, not built)
 
