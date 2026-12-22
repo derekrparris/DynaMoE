@@ -28,7 +28,8 @@ public enum ChatPromptFormatter {
         modelConfig: ModelConfig?,
         thinkingEffort: ThinkingEffort? = nil,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
-        inklingTools: [Inkling2ToolDeclaration] = []
+        inklingTools: [Inkling2ToolDeclaration] = [],
+        nemoChonkTools: [NemoChonkToolDeclaration] = []
     ) -> String {
         let thinkSuffix: String
         if thinkingEnabled {
@@ -41,7 +42,27 @@ public enum ChatPromptFormatter {
 
         let isLing = (modelConfig?.isLingModel == true)
         let formattedPrompt: String
-        if modelConfig?.isInkling2Model == true {
+        if modelConfig?.isNemoChonkModel == true {
+            // Mistral 5 Nano: the v15 template. The prompt opens with BOS and
+            // always carries the [MODEL_SETTINGS] block; there is no assistant
+            // prefix, so generation begins after the last [/INST].
+            if prompt.contains(NemoChonkPromptMarkers.familyDefault.beginInst) {
+                formattedPrompt = prompt
+            } else {
+                let turns: [NemoChonkTurn] = [
+                    cleanSystem.isEmpty ? nil : .system(cleanSystem),
+                    .user(prompt),
+                ].compactMap { $0 }
+                formattedPrompt = Self.nemoChonkRendered(
+                    turns: turns,
+                    effort: NemoChonkEffort.from(
+                        thinkingEnabled: thinkingEnabled, effort: thinkingEffort
+                    ),
+                    tools: nemoChonkTools,
+                    lastResort: [cleanSystem, prompt].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                )
+            }
+        } else if modelConfig?.isInkling2Model == true {
             // Inkling 2: role markers plus typed content blocks, and an effort
             // line as its own system message. The template has no assistant
             // prefix -- generation begins after the last message's end marker --
@@ -325,6 +346,33 @@ public enum ChatPromptFormatter {
         }
     }
 
+    /// Renders a NemoChonk turn sequence, and says so when it cannot.
+    ///
+    /// `NemoChonkPrompt.render` refuses rather than papering over: an empty
+    /// tool name is the one refusal. The prompt still has to exist for the turn
+    /// to report anything, so a refusal is logged BY NAME and the caller's own
+    /// text is used as the last resort.
+    nonisolated static func nemoChonkRendered(
+        turns: [NemoChonkTurn],
+        effort: NemoChonkEffort,
+        tools: [NemoChonkToolDeclaration],
+        lastResort: String
+    ) -> String {
+        do {
+            return try NemoChonkPrompt().render(turns: turns, effort: effort, tools: tools)
+        } catch {
+            DiagLog.error("prompt", "NemoChonk prompt render failed: \(String(describing: error))")
+        }
+        if let retried = try? NemoChonkPrompt().render(turns: turns, effort: effort, tools: []) {
+            return retried
+        }
+        DiagLog.error(
+            "prompt",
+            "NemoChonk prompt render failed again without tools; using the caller's text"
+        )
+        return lastResort
+    }
+
     /// Renders an Inkling 2 turn sequence, and says so when it cannot.
     ///
     /// `Inkling2Prompt.render` refuses rather than papering over: an effort
@@ -548,9 +596,61 @@ public enum ChatPromptFormatter {
         modelConfig: ModelConfig?,
         thinkingEffort: ThinkingEffort? = nil,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
-        inklingTools: [Inkling2ToolDeclaration] = []
+        inklingTools: [Inkling2ToolDeclaration] = [],
+        nemoChonkTools: [NemoChonkToolDeclaration] = []
     ) -> String {
         guard !turns.isEmpty else { return "" }
+
+        if modelConfig?.isNemoChonkModel == true {
+            // Mistral 5 Nano: the v15 template. A completed assistant turn is
+            // rendered from its own content: `[THINK]...[/THINK]` for its
+            // reasoning, then its text, then any `[TOOL_CALLS]` blocks, then
+            // `</s>`. A tool result is `[TOOL_RESULTS]...[/TOOL_RESULTS]`.
+            var rendered: [NemoChonkTurn] = []
+            if !cleanSystem.isEmpty { rendered.append(.system(cleanSystem)) }
+            for turn in turns {
+                if case .toolResult(let name) = turn.kind {
+                    // The payload crosses the same sanitizer the live loop
+                    // applies, so a rebuild is byte-identical to the prompt the
+                    // pin recorded.
+                    rendered.append(.toolResult(
+                        AgentHarness.sanitizeToolPayload(turn.text, toolName: name)
+                    ))
+                    continue
+                }
+                guard turn.role == .assistant else {
+                    rendered.append(.user(turn.text))
+                    continue
+                }
+                let text = turn.text
+                let parts = NemoChonkReply.split(text)
+                if parts.recognized {
+                    // Already a rendering of this family's assistant turn.
+                    var calls: [NemoChonkToolCall] = []
+                    for block in NemoChonkReply.canonicalCalls(in: parts.content) {
+                        calls.append(block)
+                    }
+                    let content = NemoChonkReply.removingCanonicalBlocks(parts.content)
+                    rendered.append(.assistant(
+                        reasoning: parts.reasoning.isEmpty ? nil : parts.reasoning,
+                        content: content.isEmpty ? nil : content,
+                        calls: calls
+                    ))
+                } else {
+                    rendered.append(.assistant(reasoning: nil, content: text))
+                }
+            }
+            return Self.nemoChonkRendered(
+                turns: rendered,
+                effort: NemoChonkEffort.from(
+                    thinkingEnabled: thinkingEnabled, effort: thinkingEffort
+                ),
+                tools: nemoChonkTools,
+                lastResort: ([cleanSystem] + turns.map(\.text))
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+            )
+        }
 
         if modelConfig?.isInkling2Model == true {
             // The checkpoint's template renders roles and typed blocks and has

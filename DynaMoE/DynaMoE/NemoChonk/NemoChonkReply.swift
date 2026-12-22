@@ -312,6 +312,46 @@ nonisolated public enum NemoChonkReply {
         return "[tool_call]<function=" + safeName + ">" + json + "</function>[/tool_call]"
     }
 
+    /// The canonical call blocks in `content`, as tool calls with their
+    /// argument JSON verbatim.
+    static func canonicalCalls(in content: String) -> [NemoChonkToolCall] {
+        var calls: [NemoChonkToolCall] = []
+        var cursor = content.startIndex
+        while let open = content.range(of: "[tool_call]", range: cursor..<content.endIndex) {
+            guard let close = content.range(of: "[/tool_call]", range: open.upperBound..<content.endIndex) else {
+                break
+            }
+            let body = content[open.upperBound..<close.lowerBound]
+            if let fn = body.range(of: "<function="),
+               let gt = body[fn.upperBound...].firstIndex(of: ">") {
+                let name = String(body[fn.upperBound..<gt])
+                var json = String(body[body.index(after: gt)..<body.endIndex])
+                if json.hasSuffix("</function>") {
+                    json = String(json.dropLast("</function>".count))
+                }
+                calls.append(NemoChonkToolCall(name: name, argumentsJSON: json))
+            }
+            cursor = close.upperBound
+        }
+        return calls
+    }
+
+    /// `content` with every canonical call block removed.
+    static func removingCanonicalBlocks(_ content: String) -> String {
+        var kept = ""
+        var cursor = content.startIndex
+        while let open = content.range(of: "[tool_call]", range: cursor..<content.endIndex) {
+            kept += content[cursor..<open.lowerBound]
+            guard let close = content.range(of: "[/tool_call]", range: open.upperBound..<content.endIndex) else {
+                cursor = content.endIndex
+                break
+            }
+            cursor = close.upperBound
+        }
+        kept += content[cursor...]
+        return kept
+    }
+
     /// How many trailing characters of `text` could still become `marker`.
     static func trailingMarkerPrefixLength(_ text: String, marker: String) -> Int {
         var length = min(text.count, marker.count - 1)
