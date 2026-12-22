@@ -146,7 +146,7 @@ nonisolated public enum NemoChonkConformance {
         ),
         Entry(
             name: "promptTemplate",
-            gate: .unverified,
+            gate: .verifiedAgainstReference,
             detail: "v15: <s> [SYSTEM_PROMPT] [AVAILABLE_TOOLS] [MODEL_SETTINGS]{\"reasoning_effort\": ...} [INST]...[/INST] ... </s>"
         ),
     ]

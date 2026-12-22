@@ -1,0 +1,346 @@
+//
+//  NemoChonkPrompt.swift
+//  DynaMoE
+//
+//  The prompt dialect for Mistral 5 Nano (NemoChonk): the v15 template.
+//
+//  Every rendering below is what `mistral-common` 1.13.1 produced from the
+//  checkpoint's own `tekken.json` (`MistralTokenizer.encode_chat_completion`),
+//  pinned verbatim in `NemoChonkPromptTests`. The shape:
+//
+//      <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]
+//         [AVAILABLE_TOOLS][{...}][/AVAILABLE_TOOLS]
+//         [MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]
+//         [INST]...[/INST]
+//         [THINK]...[/THINK]ANSWER</s>
+//         [TOOL_CALLS]name[ARGS]{...}</s>
+//         [TOOL_RESULTS]...[/TOOL_RESULTS]
+//
+//  The rules that are easy to miss and are pinned by goldens:
+//
+//    * The prompt opens with `<s>` (BOS id 1) and the model settings block is
+//      ALWAYS present, default `{"reasoning_effort": "high"}`; the effort is
+//      one of low/high/max.
+//    * A completed assistant turn ends with `</s>` (EOS id 2) right after its
+//      content or its last tool call, with NO space.
+//    * A tool call is `[TOOL_CALLS]name[ARGS]{json}` with no call id (v15
+//      dropped it); several calls in one turn are concatenated, then one
+//      `</s>`.
+//    * A tool result is `[TOOL_RESULTS]content[/TOOL_RESULTS]`, one block per
+//      result, with no name and no id.
+//    * The tools JSON is Python's `json.dumps` spelling: `", "` and `": "`
+//      separators (NOT compact), keys in the order the declaration carries.
+//    * A system prompt is `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, before the
+//      tools block.
+//
+//  Tool declarations, call parsing and canonical replay are Phase 4. This file
+//  renders the text path (system / user / assistant / tool result) plus the
+//  tool declarations, which is what a plain chat turn and a history replay need.
+//
+
+import Foundation
+
+// MARK: - Markers
+
+nonisolated public struct NemoChonkPromptMarkers: Sendable, Equatable {
+    public let beginOfText: String
+    public let endOfText: String
+    public let beginInst: String
+    public let endInst: String
+    public let beginSystem: String
+    public let endSystem: String
+    public let beginTools: String
+    public let endTools: String
+    public let beginToolResults: String
+    public let endToolResults: String
+    public let toolCalls: String
+    public let args: String
+    public let beginThink: String
+    public let endThink: String
+    public let beginModelSettings: String
+    public let endModelSettings: String
+
+    /// The checkpoint's own special-token spellings (tekken ids 1, 2, 3, 4,
+    /// 17, 18, 5, 6, 7, 8, 9, 32, 34, 35, 36, 37).
+    public static let familyDefault = NemoChonkPromptMarkers(
+        beginOfText: "<s>",
+        endOfText: "</s>",
+        beginInst: "[INST]",
+        endInst: "[/INST]",
+        beginSystem: "[SYSTEM_PROMPT]",
+        endSystem: "[/SYSTEM_PROMPT]",
+        beginTools: "[AVAILABLE_TOOLS]",
+        endTools: "[/AVAILABLE_TOOLS]",
+        beginToolResults: "[TOOL_RESULTS]",
+        endToolResults: "[/TOOL_RESULTS]",
+        toolCalls: "[TOOL_CALLS]",
+        args: "[ARGS]",
+        beginThink: "[THINK]",
+        endThink: "[/THINK]",
+        beginModelSettings: "[MODEL_SETTINGS]",
+        endModelSettings: "[/MODEL_SETTINGS]"
+    )
+}
+
+// MARK: - Effort
+
+/// The v15 `reasoning_effort` values: low, high (the default), max.
+nonisolated public enum NemoChonkEffort: String, Sendable, Equatable, CaseIterable {
+    case low
+    case high
+    case max
+
+    public static let defaultValue: NemoChonkEffort = .high
+
+    /// Maps the app's `ThinkingEffort` onto the family's three levels. The app
+    /// exposes low/high; `max` is reachable only through the family's own
+    /// settings.
+    public static func from(thinkingEnabled: Bool, effort: ThinkingEffort?) -> NemoChonkEffort {
+        guard thinkingEnabled else { return .low }
+        switch effort ?? .high {
+        case .low: return .low
+        case .high: return .high
+        }
+    }
+}
+
+// MARK: - Turns
+
+/// One conversation turn, in the shape the v15 template consumes.
+nonisolated public enum NemoChonkTurn: Sendable, Equatable {
+    case system(String)
+    case user(String)
+    /// An assistant turn: optional reasoning (`[THINK]...[/THINK]`), optional
+    /// content, and zero or more tool calls (`[TOOL_CALLS]name[ARGS]{json}`).
+    case assistant(reasoning: String?, content: String?, calls: [NemoChonkToolCall] = [])
+    /// A tool RESULT: `[TOOL_RESULTS]content[/TOOL_RESULTS]`.
+    case toolResult(String)
+
+    public var role: String {
+        switch self {
+        case .system: return "system"
+        case .user: return "user"
+        case .assistant: return "assistant"
+        case .toolResult: return "tool"
+        }
+    }
+}
+
+/// One tool call in an assistant turn: the name and its argument JSON text.
+///
+/// v15 carries no call id, so the arguments are the whole payload. The text is
+/// kept VERBATIM (the model's own spelling) rather than re-encoded from a
+/// parsed dictionary: a re-encode would sort keys and re-spell floats, and the
+/// pinned prompt would stop matching the generation it came from.
+nonisolated public struct NemoChonkToolCall: Sendable, Equatable {
+    public let name: String
+    public let argumentsJSON: String
+
+    public init(name: String, argumentsJSON: String) {
+        self.name = name
+        self.argumentsJSON = argumentsJSON
+    }
+}
+
+/// A tool declaration, as the `[AVAILABLE_TOOLS]` JSON carries it.
+nonisolated public struct NemoChonkToolDeclaration: Sendable, Equatable {
+    public let name: String
+    public let description: String
+    /// The JSON Schema object, as JSON text (kept verbatim so the declaration
+    /// renders the way the caller wrote it).
+    public let parametersJSON: String
+
+    public init(name: String, description: String, parametersJSON: String) {
+        self.name = name
+        self.description = description
+        self.parametersJSON = parametersJSON
+    }
+
+    /// Builds a declaration from the app's `ToolDefinition`, encoding the
+    /// parameters with Python's `json.dumps` spelling.
+    public init(_ definition: ToolDefinition) {
+        self.name = definition.function.name
+        self.description = definition.function.description
+        let value = MCPJSONValue(any: definition.function.parameters)
+        self.parametersJSON = NemoChonkPrompt.pythonJSON(value)
+    }
+}
+
+// MARK: - Errors
+
+nonisolated public enum NemoChonkPromptError: Error, Equatable, CustomStringConvertible {
+    case emptyToolName
+    case invalidArgumentsJSON(String)
+
+    public var description: String {
+        switch self {
+        case .emptyToolName:
+            return "a NemoChonk tool call must name a tool"
+        case .invalidArgumentsJSON(let text):
+            return "NemoChonk tool arguments are not valid JSON: \(text)"
+        }
+    }
+}
+
+// MARK: - Renderer
+
+nonisolated public struct NemoChonkPrompt: Sendable {
+
+    public let markers: NemoChonkPromptMarkers
+
+    public init(markers: NemoChonkPromptMarkers = .familyDefault) {
+        self.markers = markers
+    }
+
+    /// Renders a conversation exactly as the v15 template does.
+    ///
+    /// `effort` is one of low/high/max (nil means the template's default,
+    /// high). `tools` are declarations, rendered as the `[AVAILABLE_TOOLS]`
+    /// block after the system prompt and before the model settings.
+    public func render(
+        turns: [NemoChonkTurn], effort: NemoChonkEffort? = nil,
+        tools: [NemoChonkToolDeclaration] = []
+    ) throws -> String {
+        let resolved = effort ?? NemoChonkEffort.defaultValue
+        var output = markers.beginOfText
+        var systemEmitted = false
+        var toolsEmitted = false
+        var settingsEmitted = false
+        for turn in turns {
+            switch turn {
+            case .system(let text):
+                // The system prompt is a header block, before the tools and the
+                // settings; a second system turn is appended to the first.
+                if !systemEmitted {
+                    output += markers.beginSystem + text + markers.endSystem
+                    systemEmitted = true
+                } else {
+                    output += text
+                }
+            case .user, .assistant, .toolResult:
+                if !toolsEmitted {
+                    if !tools.isEmpty { output += try toolDeclarationBlock(tools) }
+                    toolsEmitted = true
+                }
+                if !settingsEmitted {
+                    output += settingsBlock(resolved)
+                    settingsEmitted = true
+                }
+                output += try render(turn: turn)
+            }
+        }
+        if !toolsEmitted && !tools.isEmpty { output += try toolDeclarationBlock(tools) }
+        if !settingsEmitted { output += settingsBlock(resolved) }
+        return output
+    }
+
+    /// `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]` — Python's
+    /// `json.dumps` spelling, with a space after the colon.
+    public func settingsBlock(_ effort: NemoChonkEffort) -> String {
+        markers.beginModelSettings
+            + "{\"reasoning_effort\": \"\(effort.rawValue)\"}"
+            + markers.endModelSettings
+    }
+
+    /// `[AVAILABLE_TOOLS][{...}][/AVAILABLE_TOOLS]` — a JSON array of
+    /// `{"type": "function", "function": {"name": ..., "description": ...,
+    /// "parameters": ...}}`, Python `json.dumps` spelling.
+    public func toolDeclarationBlock(_ tools: [NemoChonkToolDeclaration]) throws -> String {
+        var entries: [String] = []
+        for tool in tools {
+            guard !tool.name.isEmpty else { throw NemoChonkPromptError.emptyToolName }
+            let name = NemoChonkPrompt.pythonQuoted(tool.name)
+            let description = NemoChonkPrompt.pythonQuoted(tool.description)
+            entries.append(
+                "{\"type\": \"function\", \"function\": {\"name\": \(name), "
+                    + "\"description\": \(description), \"parameters\": \(tool.parametersJSON)}}"
+            )
+        }
+        return markers.beginTools + "[" + entries.joined(separator: ", ") + "]" + markers.endTools
+    }
+
+    /// One non-system turn.
+    public func render(turn: NemoChonkTurn) throws -> String {
+        switch turn {
+        case .system(let text):
+            return markers.beginSystem + text + markers.endSystem
+        case .user(let text):
+            return markers.beginInst + text + markers.endInst
+        case .assistant(let reasoning, let content, let calls):
+            var output = ""
+            if let reasoning, !reasoning.isEmpty {
+                output += markers.beginThink + reasoning + markers.endThink
+            }
+            if let content, !content.isEmpty { output += content }
+            for call in calls {
+                guard !call.name.isEmpty else { throw NemoChonkPromptError.emptyToolName }
+                output += markers.toolCalls + call.name + markers.args + call.argumentsJSON
+            }
+            // A completed assistant turn ends with EOS, with no space.
+            return output + markers.endOfText
+        case .toolResult(let content):
+            return markers.beginToolResults + content + markers.endToolResults
+        }
+    }
+}
+
+// MARK: - Python JSON spelling
+
+extension NemoChonkPrompt {
+
+    /// Python's `json.dumps` default separators: `", "` and `": "`, keys sorted
+    /// by codepoint (which is what `json.dumps(sort_keys=True)` does; the
+    /// template's `tojson` sorts).
+    public static func pythonJSON(_ value: MCPJSONValue) -> String {
+        switch value {
+        case .null: return "null"
+        case .bool(let flag): return flag ? "true" : "false"
+        case .int(let number): return String(number)
+        case .double(let number): return pythonFloat(number)
+        case .string(let text): return pythonQuoted(text)
+        case .array(let items):
+            return "[" + items.map(pythonJSON).joined(separator: ", ") + "]"
+        case .object(let fields):
+            let keys = fields.keys.sorted { left, right in
+                left.unicodeScalars.lexicographicallyPrecedes(right.unicodeScalars) { a, b in
+                    a.value < b.value
+                }
+            }
+            return "{" + keys.map { pythonQuoted($0) + ": " + pythonJSON(fields[$0] ?? .null) }
+                .joined(separator: ", ") + "}"
+        }
+    }
+
+    /// Python's `repr` of a float: `3.0` not `3`, and `1e+15` spelled out.
+    public static func pythonFloat(_ value: Double) -> String {
+        if value.isNaN { return "NaN" }
+        if value.isInfinite { return value > 0 ? "Infinity" : "-Infinity" }
+        if value == value.rounded() && abs(value) < 1e16 {
+            return String(format: "%.1f", value)
+        }
+        return String(value)
+    }
+
+    /// Python's string escaping with `ensure_ascii=False`.
+    public static func pythonQuoted(_ text: String) -> String {
+        var output = "\""
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\"": output += "\\\""
+            case "\\": output += "\\\\"
+            case "\n": output += "\\n"
+            case "\r": output += "\\r"
+            case "\t": output += "\\t"
+            case "\u{08}": output += "\\b"
+            case "\u{0C}": output += "\\f"
+            default:
+                if scalar.value < 0x20 {
+                    output += String(format: "\\u%04x", scalar.value)
+                } else {
+                    output.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return output + "\""
+    }
+}
