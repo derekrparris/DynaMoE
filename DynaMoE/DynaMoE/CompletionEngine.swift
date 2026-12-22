@@ -14302,6 +14302,15 @@ if layer.attnGateProjTensor != nil,
         cachedInklingVision = nil
         cachedInklingImageSpans.removeAll()
         cachedNemoChonkForward = nil
+        // The device forward and the vision tower hold buffers over the SAME
+        // shards, and the rows cache is keyed by the old snapshot's path. A
+        // re-configure that left them behind kept a forward reading unmapped
+        // memory: the first turn after it produced NaN logits, and the router's
+        // top-k then answered expert -1 (a NaN compares false against every
+        // key, so the selection never advanced).
+        cachedNemoChonkDevice = nil
+        cachedNemoChonkVision = nil
+        cachedNemoChonkVisionRows.removeAll()
         cachedImageSpans.removeAll()
         stateLock.unlock()
         // The prefill rate belongs to the checkpoint that measured it. A spawn
