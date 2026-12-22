@@ -1,0 +1,475 @@
+//
+//  NemoChonkExpertArena.swift
+//  DynaMoE
+//
+//  The routed-expert arena for Mistral 5 Nano: 47.92 GB of packed MXFP4
+//  experts, 0.936 GB touched per position, held in a bounded number of slots
+//  and filled by `pread` from the shard files.
+//
+//  The Inkling 2 arena (`Inkling2ExpertArena.swift`) is the precedent; this is
+//  the same shape with the parts NemoChonk does not need removed. What is
+//  different:
+//
+//    * Every routed expert in the checkpoint has the SAME geometry: w1 is
+//      `[4096][384]` packed bytes with a `[4096][24]` scale bank, w2 is
+//      `[768][2048]` with a `[768][128]` scale bank. There is no per-layer
+//      layout to resolve and no fused bank to slice: one expert is four
+//      tensors, so a slot is four ranges.
+//    * The four tensors are separate entries in the catalog, so a fill is four
+//      `pread`s per expert and the arena carries no bank header.
+//
+//  The admission policy is measured, not guessed. `NemoChonkExpertReuseTests`
+//  ran the reference prompt and recorded 4,480 router selections over 16
+//  positions: 2,071 distinct (block, expert) pairs, and an LRU of 2,048 slots
+//  gets a 53.8% hit rate (512 slots: 36.8%; 256 or fewer: 0%, because one
+//  position touches 280 experts and a smaller cache never survives to the next
+//  position). So the arena is a plain LRU and the capacity is the caller's
+//  budget: `NemoChonkMemoryPlan.affordableExpertSlots` prices it.
+//
+//  A failed read evicts everything rather than leaving a reservation behind:
+//  a slot whose bytes never arrived would be a HIT on the next lookup, and a
+//  kernel would read another expert's weights as a plausible number.
+//
+
+import Foundation
+import Metal
+
+// MARK: - Errors
+
+nonisolated public enum NemoChonkArenaError: Error, Equatable, CustomStringConvertible {
+    case cannotOpen(String)
+    case rangeOutsideTheShard(path: String, offset: Int, length: Int, fileSize: Int)
+    case shortRead(path: String, offset: Int, wanted: Int, got: Int)
+    case unknownExpert(layer: Int, expert: Int)
+    case noSlotBuffer
+
+    public var description: String {
+        switch self {
+        case .cannotOpen(let detail):
+            return "NemoChonk expert arena cannot open \(detail)"
+        case .rangeOutsideTheShard(let path, let offset, let length, let fileSize):
+            return "NemoChonk expert arena: \(path) range \(offset)+\(length) is outside the \(fileSize)-byte file"
+        case .shortRead(let path, let offset, let wanted, let got):
+            return "NemoChonk expert arena: \(path) read \(got) of \(wanted) bytes at \(offset)"
+        case .unknownExpert(let layer, let expert):
+            return "NemoChonk expert arena: no expert \(expert) in layer \(layer)"
+        case .noSlotBuffer:
+            return "NemoChonk expert arena has no slot buffer"
+        }
+    }
+}
+
+// MARK: - Slot geometry
+
+/// One expert's four regions inside a slot, in bytes.
+///
+/// The geometry is uniform across the checkpoint: every routed expert is the
+/// same shape, so this is derived once from the config and the stored widths.
+nonisolated public struct NemoChonkExpertSlotGeometry: Sendable, Equatable {
+    /// `w1.weight`: `[expertHiddenDim][expertLatentDim / 2]` packed bytes.
+    public let w1WeightBytes: Int
+    /// `w1.weight_scale`: `[expertHiddenDim][expertLatentDim / 32]` e8m0 bytes.
+    public let w1ScaleBytes: Int
+    /// `w2.weight`: `[expertLatentDim][expertHiddenDim / 2]` packed bytes.
+    public let w2WeightBytes: Int
+    /// `w2.weight_scale`: `[expertLatentDim][expertHiddenDim / 32]` e8m0 bytes.
+    public let w2ScaleBytes: Int
+
+    public var w1WeightOffset: Int { 0 }
+    public var w1ScaleOffset: Int { w1WeightBytes }
+    public var w2WeightOffset: Int { w1ScaleOffset + w1ScaleBytes }
+    public var w2ScaleOffset: Int { w2WeightOffset + w2WeightBytes }
+    public var slotBytes: Int { w2ScaleOffset + w2ScaleBytes }
+
+    public init(
+        w1WeightBytes: Int, w1ScaleBytes: Int, w2WeightBytes: Int, w2ScaleBytes: Int
+    ) {
+        self.w1WeightBytes = w1WeightBytes
+        self.w1ScaleBytes = w1ScaleBytes
+        self.w2WeightBytes = w2WeightBytes
+        self.w2ScaleBytes = w2ScaleBytes
+    }
+
+    /// The geometry the config implies: packed MXFP4 is two nibbles per byte,
+    /// the scale bank is one e8m0 byte per 32 logical columns.
+    public static func make(config: NemoChonkConfig) -> NemoChonkExpertSlotGeometry? {
+        let moe = config.moe
+        let hidden = moe.expertHiddenDim
+        let latent = moe.expertLatentDim
+        guard hidden > 0, latent > 0, latent % 32 == 0, hidden % 32 == 0 else { return nil }
+        return NemoChonkExpertSlotGeometry(
+            w1WeightBytes: hidden * (latent / 2),
+            w1ScaleBytes: hidden * (latent / 32),
+            w2WeightBytes: latent * (hidden / 2),
+            w2ScaleBytes: latent * (hidden / 32)
+        )
+    }
+}
+
+// MARK: - Counters
+
+nonisolated public struct NemoChonkArenaCounters: Sendable, Equatable {
+    public var hits: Int = 0
+    public var misses: Int = 0
+    public var evictions: Int = 0
+    public var bytesRead: UInt64 = 0
+    public var preadNanoseconds: UInt64 = 0
+
+    public init() {}
+
+    public var hitRate: Double {
+        let total = hits + misses
+        return total > 0 ? Double(hits) / Double(total) : 0
+    }
+}
+
+// MARK: - Shard reader
+
+/// `pread` over the checkpoint's shard files, one descriptor per shard.
+///
+/// The arena reads ranges that are NOT 256-byte aligned (a tensor's offset is
+/// whatever the safetensors header says), so the destination is a raw pointer
+/// into a slot buffer and the offset is the file's own.
+nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
+    public struct Range {
+        public let shard: Int
+        public let fileOffset: Int
+        public let destination: UnsafeMutableRawPointer
+        public let length: Int
+        public init(
+            shard: Int, fileOffset: Int, destination: UnsafeMutableRawPointer, length: Int
+        ) {
+            self.shard = shard
+            self.fileOffset = fileOffset
+            self.destination = destination
+            self.length = length
+        }
+    }
+
+    public let paths: [String]
+    public let fileSizes: [Int]
+    private let descriptors: [Int32]
+    private let lock = NSLock()
+    private var isClosed = false
+
+    /// Opens one descriptor per shard, in shard-index order.
+    public init(urls: [URL]) throws {
+        var descriptors: [Int32] = []
+        var sizes: [Int] = []
+        for url in urls {
+            let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else {
+                for openFd in descriptors { close(openFd) }
+                throw NemoChonkArenaError.cannotOpen("\(url.lastPathComponent): errno \(errno)")
+            }
+            var status = stat()
+            guard fstat(fd, &status) == 0 else {
+                let code = errno
+                close(fd)
+                for openFd in descriptors { close(openFd) }
+                throw NemoChonkArenaError.cannotOpen("\(url.lastPathComponent): fstat failed, errno \(code)")
+            }
+            descriptors.append(fd)
+            sizes.append(Int(status.st_size))
+        }
+        self.descriptors = descriptors
+        self.paths = urls.map(\.lastPathComponent)
+        self.fileSizes = sizes
+    }
+
+    deinit { closeNow() }
+
+    public func closeNow() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { return }
+        isClosed = true
+        for fd in descriptors { close(fd) }
+    }
+
+    /// Reads every range, in parallel when there are several. Returns the
+    /// bytes read.
+    @discardableResult
+    public func read(_ ranges: [Range]) throws -> Int {
+        guard !ranges.isEmpty else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed else { throw NemoChonkArenaError.cannotOpen("the reader was closed") }
+        for range in ranges {
+            guard range.shard >= 0, range.shard < fileSizes.count else {
+                throw NemoChonkArenaError.rangeOutsideTheShard(
+                    path: "shard \(range.shard)", offset: range.fileOffset,
+                    length: range.length, fileSize: 0
+                )
+            }
+            let (end, overflow) = range.fileOffset.addingReportingOverflow(range.length)
+            guard range.fileOffset >= 0, range.length >= 0, !overflow,
+                  end <= fileSizes[range.shard] else {
+                throw NemoChonkArenaError.rangeOutsideTheShard(
+                    path: paths[range.shard], offset: range.fileOffset,
+                    length: range.length, fileSize: fileSizes[range.shard]
+                )
+            }
+        }
+        let descriptors = self.descriptors
+        let paths = self.paths
+        let failure = NemoChonkReadFailure()
+        let readOne: @Sendable (Int) -> Void = { index in
+            let range = ranges[index]
+            let fd = descriptors[range.shard]
+            let path = paths[range.shard]
+            var total = 0
+            while total < range.length {
+                let got = pread(
+                    fd, range.destination.advanced(by: total),
+                    range.length - total, off_t(range.fileOffset + total)
+                )
+                if got < 0 {
+                    if errno == EINTR { continue }
+                    failure.record(.shortRead(
+                        path: path, offset: range.fileOffset + total,
+                        wanted: range.length - total, got: Int(got)
+                    ))
+                    return
+                }
+                if got == 0 {
+                    failure.record(.shortRead(
+                        path: path, offset: range.fileOffset + total,
+                        wanted: range.length - total, got: 0
+                    ))
+                    return
+                }
+                total += got
+            }
+        }
+        if ranges.count >= 2 {
+            DispatchQueue.concurrentPerform(iterations: ranges.count, execute: readOne)
+        } else {
+            readOne(0)
+        }
+        if let first = failure.first { throw first }
+        return ranges.reduce(0) { $0 + $1.length }
+    }
+}
+
+nonisolated private final class NemoChonkReadFailure: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: NemoChonkArenaError?
+
+    func record(_ error: NemoChonkArenaError) {
+        lock.lock()
+        if stored == nil { stored = error }
+        lock.unlock()
+    }
+
+    var first: NemoChonkArenaError? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
+// MARK: - Where one expert's four tensors live
+
+/// One routed expert's four tensors, as (shard, file offset) pairs.
+nonisolated public struct NemoChonkExpertOffsets: Sendable, Equatable {
+    public let w1WeightShard: Int
+    public let w1WeightOffset: Int
+    public let w1ScaleShard: Int
+    public let w1ScaleOffset: Int
+    public let w2WeightShard: Int
+    public let w2WeightOffset: Int
+    public let w2ScaleShard: Int
+    public let w2ScaleOffset: Int
+
+    public init(
+        w1WeightShard: Int, w1WeightOffset: Int,
+        w1ScaleShard: Int, w1ScaleOffset: Int,
+        w2WeightShard: Int, w2WeightOffset: Int,
+        w2ScaleShard: Int, w2ScaleOffset: Int
+    ) {
+        self.w1WeightShard = w1WeightShard
+        self.w1WeightOffset = w1WeightOffset
+        self.w1ScaleShard = w1ScaleShard
+        self.w1ScaleOffset = w1ScaleOffset
+        self.w2WeightShard = w2WeightShard
+        self.w2WeightOffset = w2WeightOffset
+        self.w2ScaleShard = w2ScaleShard
+        self.w2ScaleOffset = w2ScaleOffset
+    }
+
+    /// Resolves one expert's four tensors from the catalog.
+    public static func resolve(
+        layer: Int, expert: Int, catalog: NemoChonkWeightCatalog
+    ) -> NemoChonkExpertOffsets? {
+        let base = "layers.\(layer).experts.\(expert)"
+        guard let w1 = catalog.tensor("\(base).w1.weight"),
+              let w1s = catalog.tensor("\(base).w1.weight_scale"),
+              let w2 = catalog.tensor("\(base).w2.weight"),
+              let w2s = catalog.tensor("\(base).w2.weight_scale") else { return nil }
+        return NemoChonkExpertOffsets(
+            w1WeightShard: Int(w1.shardIndex), w1WeightOffset: Int(w1.byteOffset),
+            w1ScaleShard: Int(w1s.shardIndex), w1ScaleOffset: Int(w1s.byteOffset),
+            w2WeightShard: Int(w2.shardIndex), w2WeightOffset: Int(w2.byteOffset),
+            w2ScaleShard: Int(w2s.shardIndex), w2ScaleOffset: Int(w2s.byteOffset)
+        )
+    }
+}
+
+// MARK: - The arena
+
+/// A bounded set of routed-expert slots, filled by `pread` and evicted LRU.
+///
+/// The capacity is the caller's: `NemoChonkMemoryPlan.affordableExpertSlots`
+/// prices it from the machine's memory. The admission policy is plain LRU,
+/// which is what the measured reuse supports (2,048 slots -> 53.8% hit rate on
+/// the reference prompt; 512 -> 36.8%).
+nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
+    public let capacity: Int
+    public let geometry: NemoChonkExpertSlotGeometry
+    /// The buffer the slots live in: `capacity * geometry.slotBytes`, shared
+    /// so a kernel reads it and `pread` writes it.
+    public let slotBuffer: MTLBuffer
+    private let lock = NSRecursiveLock()
+    private var residents: [(layer: Int, expert: Int)?]
+    /// Most recently used first.
+    private var order: [(layer: Int, expert: Int)] = []
+    private var counters = NemoChonkArenaCounters()
+
+    public init(
+        capacity: Int,
+        geometry: NemoChonkExpertSlotGeometry,
+        device: MTLDevice
+    ) throws {
+        let capacity = max(1, capacity)
+        self.capacity = capacity
+        self.geometry = geometry
+        let bytes = capacity * geometry.slotBytes
+        guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+            throw NemoChonkArenaError.noSlotBuffer
+        }
+        self.slotBuffer = buffer
+        self.residents = Array(repeating: nil, count: capacity)
+    }
+
+    public var statistics: NemoChonkArenaCounters {
+        lock.lock()
+        defer { lock.unlock() }
+        return counters
+    }
+
+    /// The slot holding (layer, expert), if any, marking it most recently used.
+    public func resident(layer: Int, expert: Int) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let index = order.firstIndex(where: { $0.layer == layer && $0.expert == expert })
+        else { return nil }
+        let entry = order.remove(at: index)
+        order.insert(entry, at: 0)
+        guard let slot = residents.firstIndex(where: {
+            $0?.layer == entry.layer && $0?.expert == entry.expert
+        }) else { return nil }
+        counters.hits += 1
+        return slot
+    }
+
+    /// Whether (layer, expert) is resident, without counting a hit.
+    public func isResident(layer: Int, expert: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return residents.contains { $0?.layer == layer && $0?.expert == expert }
+    }
+
+    /// The slot to fill for (layer, expert): an empty one, or the least
+    /// recently used one (counted as an eviction).
+    private func take(layer: Int, expert: Int) -> Int {
+        if let empty = residents.firstIndex(where: { $0 == nil }) {
+            residents[empty] = (layer, expert)
+            order.insert((layer, expert), at: 0)
+            return empty
+        }
+        let victim = order.removeLast()
+        let slot = residents.firstIndex(where: {
+            $0?.layer == victim.layer && $0?.expert == victim.expert
+        }) ?? 0
+        residents[slot] = (layer, expert)
+        order.insert((layer, expert), at: 0)
+        counters.evictions += 1
+        return slot
+    }
+
+    /// One expert's slot, filling it from the shard files on a miss.
+    ///
+    /// `offsets` are the four tensors' file offsets: w1 weight, w1 scale, w2
+    /// weight, w2 scale.
+    public func slot(
+        layer: Int, expert: Int,
+        offsets: NemoChonkExpertOffsets,
+        reader: NemoChonkArenaShardReader
+    ) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = resident(layer: layer, expert: expert) { return hit }
+        counters.misses += 1
+        let slot = take(layer: layer, expert: expert)
+        let base = slotBuffer.contents().advanced(by: slot * geometry.slotBytes)
+        let ranges = [
+            NemoChonkArenaShardReader.Range(
+                shard: offsets.w1WeightShard, fileOffset: offsets.w1WeightOffset,
+                destination: base.advanced(by: geometry.w1WeightOffset),
+                length: geometry.w1WeightBytes
+            ),
+            NemoChonkArenaShardReader.Range(
+                shard: offsets.w1ScaleShard, fileOffset: offsets.w1ScaleOffset,
+                destination: base.advanced(by: geometry.w1ScaleOffset),
+                length: geometry.w1ScaleBytes
+            ),
+            NemoChonkArenaShardReader.Range(
+                shard: offsets.w2WeightShard, fileOffset: offsets.w2WeightOffset,
+                destination: base.advanced(by: geometry.w2WeightOffset),
+                length: geometry.w2WeightBytes
+            ),
+            NemoChonkArenaShardReader.Range(
+                shard: offsets.w2ScaleShard, fileOffset: offsets.w2ScaleOffset,
+                destination: base.advanced(by: geometry.w2ScaleOffset),
+                length: geometry.w2ScaleBytes
+            ),
+        ]
+        let started = DispatchTime.now().uptimeNanoseconds
+        let read: Int
+        do {
+            read = try reader.read(ranges)
+        } catch {
+            // A reservation whose bytes never arrived must not read as a
+            // resident expert: the next lookup would be a HIT on another
+            // expert's weights.
+            evictAll()
+            throw error
+        }
+        counters.preadNanoseconds += DispatchTime.now().uptimeNanoseconds - started
+        counters.bytesRead += UInt64(read)
+        return slot
+    }
+
+    public func evictAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        residents = Array(repeating: nil, count: capacity)
+        order.removeAll()
+    }
+
+    /// One line for the load log / the profile.
+    public func describe() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let stats = counters
+        let gigabytes = Double(stats.bytesRead) / 1_073_741_824
+        let milliseconds = Double(stats.preadNanoseconds) / 1_000_000
+        let bandwidth = stats.preadNanoseconds > 0
+            ? gigabytes / (Double(stats.preadNanoseconds) / 1_000_000_000) : 0
+        return "expert arena \(capacity) slot(s) of \(geometry.slotBytes) B: "
+            + "\(stats.hits) hit(s), \(stats.misses) miss(es), \(stats.evictions) eviction(s), "
+            + String(format: "%.2f GB read in %.1f ms (%.1f GB/s), hit rate %.1f%%",
+                     gigabytes, milliseconds, bandwidth, 100 * stats.hitRate)
+    }
+}

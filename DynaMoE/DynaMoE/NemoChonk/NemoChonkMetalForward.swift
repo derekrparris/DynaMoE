@@ -374,6 +374,13 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     private var pendingCommandBuffer: MTLCommandBuffer?
     private var pendingEncoder: MTLComputeCommandEncoder?
 
+    /// The routed-expert arena, when one is installed. Without it the routed
+    /// experts are read straight from the shard mappings (the mmap), which is
+    /// correct but re-reads 0.936 GB per position from the page cache.
+    public private(set) var expertArena: NemoChonkExpertArena?
+    /// The `pread` reader the arena fills from.
+    private var arenaReader: NemoChonkArenaShardReader?
+
     /// Diagnostic seam: called after each block with the streams, for the
     /// block-by-block comparison against the host graph.
     public var onBlockComplete: ((_ blockIndex: Int, _ streams: [Float]) -> Void)?
@@ -526,10 +533,6 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     // MARK: - Command buffer plumbing
 
     private func beginEncoding() throws -> MTLComputeCommandEncoder {
-        if pendingEncoder != nil {
-            print("NEMO LEAK: beginEncoding while an encoder is open")
-            Thread.callStackSymbols.prefix(12).forEach { print("  \($0)") }
-        }
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
             throw NemoChonkMetalError.allocationFailed("a command buffer")
@@ -682,6 +685,28 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         for buffer in sparseVCache { zero(buffer) }
         for buffer in sparseIndexerK { zero(buffer) }
         zero(streams)
+    }
+
+    /// Installs the routed-expert arena. The reader is opened over the
+    /// checkpoint's shard files, in shard-index order.
+    public func installExpertArena(
+        capacity: Int, shardURLs: [URL]
+    ) throws {
+        guard let geometry = NemoChonkExpertSlotGeometry.make(config: config) else {
+            throw NemoChonkArenaError.noSlotBuffer
+        }
+        let reader = try NemoChonkArenaShardReader(urls: shardURLs)
+        let arena = try NemoChonkExpertArena(
+            capacity: capacity, geometry: geometry, device: device
+        )
+        expertArena = arena
+        arenaReader = reader
+    }
+
+    /// Removes the arena; the routed experts fall back to the shard mappings.
+    public func removeExpertArena() {
+        expertArena = nil
+        arenaReader = nil
     }
 
     private func zero(_ buffer: MTLBuffer) {
@@ -1390,15 +1415,14 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
         // 3. Each routed expert: w1 (MXFP4) -> clamped ReLU² -> w2 accumulate.
         for (i, expert) in experts.enumerated() {
-            let w1 = try weights.expert("layers.\(ffnIndex).experts.\(expert).w1.weight")
-            let w2 = try weights.expert("layers.\(ffnIndex).experts.\(expert).w2.weight")
+            let banks = try expertBanks(layer: ffnIndex, expert: expert)
             try encodeExpertGemv(
-                encoder2, bank: w1, inDim: latent, outDim: hidden,
+                encoder2, bank: banks.w1, inDim: latent, outDim: hidden,
                 input: routedInput, output: expertPre
             )
             try encodeClampedRelu2(encoder2, values: expertPre, count: hidden)
             try encodeExpertDownAccumulate(
-                encoder2, bank: w2, inDim: hidden, outDim: latent,
+                encoder2, bank: banks.w2, inDim: hidden, outDim: latent,
                 input: expertPre, accumulator: routedAccum, routingWeight: selectedWeights[i]
             )
         }
@@ -1425,6 +1449,37 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         try encodeStoreRow(
             encoder2, source: routedOut, destination: output, destinationOffset: 0, count: dim
         )
+    }
+
+    /// One expert's two banks: the arena slot when an arena is installed,
+    /// otherwise the shard mappings.
+    private func expertBanks(
+        layer: Int, expert: Int
+    ) throws -> (w1: NemoChonkExpertBank, w2: NemoChonkExpertBank) {
+        if let arena = expertArena, let reader = arenaReader,
+           let offsets = NemoChonkExpertOffsets.resolve(
+               layer: layer, expert: expert, catalog: weights.catalog
+           ) {
+            let slot = try arena.slot(
+                layer: layer, expert: expert, offsets: offsets, reader: reader
+            )
+            let geometry = arena.geometry
+            let base = UInt64(slot * geometry.slotBytes)
+            let w1 = NemoChonkExpertBank(
+                weight: arena.slotBuffer, weightOffset: base + UInt64(geometry.w1WeightOffset),
+                scale: arena.slotBuffer, scaleOffset: base + UInt64(geometry.w1ScaleOffset),
+                rows: config.moe.expertHiddenDim, columns: config.moe.expertLatentDim
+            )
+            let w2 = NemoChonkExpertBank(
+                weight: arena.slotBuffer, weightOffset: base + UInt64(geometry.w2WeightOffset),
+                scale: arena.slotBuffer, scaleOffset: base + UInt64(geometry.w2ScaleOffset),
+                rows: config.moe.expertLatentDim, columns: config.moe.expertHiddenDim
+            )
+            return (w1, w2)
+        }
+        let w1 = try weights.expert("layers.\(layer).experts.\(expert).w1.weight")
+        let w2 = try weights.expert("layers.\(layer).experts.\(expert).w2.weight")
+        return (w1, w2)
     }
 
     /// One dense block: `w1` -> clamped ReLU² -> `w2`.
