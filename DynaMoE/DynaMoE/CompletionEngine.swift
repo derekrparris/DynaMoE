@@ -628,7 +628,8 @@ public final class CompletionEngine: @unchecked Sendable {
             // adapters cannot disagree with the family the prompt formatter is
             // about to render with: `isInkling2Model` is the same predicate
             // `ChatPromptFormatter` branches on.
-            toolResultsNameTheTool: modelConfig?.isInkling2Model == true,
+            toolResultsNameTheTool: modelConfig?.isInkling2Model == true
+                || modelConfig?.isNemoChonkModel == true,
             weightsSizeGB: summary?.sizeGb ?? 0
         )
     }

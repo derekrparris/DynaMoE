@@ -277,7 +277,8 @@ public enum ChatPromptFormatter {
         thinkingEffort: ThinkingEffort?,
         modelConfig: ModelConfig?,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
-        inklingTools: [Inkling2ToolDeclaration] = []
+        inklingTools: [Inkling2ToolDeclaration] = [],
+        nemoChonkTools: [NemoChonkToolDeclaration] = []
     ) throws -> String {
         if modelConfig?.isSparkModel == true {
             return sparkSystemBody(
@@ -301,6 +302,20 @@ public enum ChatPromptFormatter {
             }
             header += try prompt.effortLine(
                 inkling2Effort(thinkingEnabled: thinkingEnabled, thinkingEffort: thinkingEffort)
+            )
+            return header
+        }
+        if modelConfig?.isNemoChonkModel == true {
+            // The v15 template renders the tool declarations and the effort
+            // line as their own blocks (before the settings block), so the
+            // digest that decides whether a recorded turn is still valid has to
+            // cover them: changing the tools or the effort changes the prompt.
+            var header = cleanSystem
+            if !nemoChonkTools.isEmpty {
+                header += try NemoChonkPrompt().toolDeclarationBlock(nemoChonkTools)
+            }
+            header += NemoChonkPrompt().settingsBlock(
+                NemoChonkEffort.from(thinkingEnabled: thinkingEnabled, effort: thinkingEffort)
             )
             return header
         }
@@ -977,6 +992,12 @@ public enum ChatPromptFormatter {
         if modelConfig?.isInkling2Model == true {
             return Inkling2PromptMarkers.familyDefault.contentModelEndSampling
         }
+        // Mistral 5 Nano's v15 template closes a completed assistant turn with
+        // `</s>` (EOS id 2), with no space before it. `[im_end]` is not one of
+        // this checkpoint's added tokens at all.
+        if modelConfig?.isNemoChonkModel == true {
+            return NemoChonkPromptMarkers.familyDefault.endOfText
+        }
         if modelConfig?.isDeepSeekV41Model == true { return promptDialect.markers.endOfSentence }
         if modelConfig?.isLingModel == true { return lingRoleEnd }
         if modelConfig?.isSparkModel == true { return nil }
@@ -1097,6 +1118,14 @@ public enum ChatPromptFormatter {
             // last message's end marker, so this system turn IS the whole suffix.
             let markers = Inkling2PromptMarkers.familyDefault
             return markers.system + markers.contentText + text + markers.endMessage
+        }
+        if modelConfig?.isNemoChonkModel == true {
+            // The v15 template has one turn frame -- `[INST]...[/INST]` -- and
+            // NO assistant prefix: generation starts after the last `[/INST]`.
+            // Both positions therefore write the same user turn, with no
+            // separator: the template writes no whitespace between messages.
+            let markers = NemoChonkPromptMarkers.familyDefault
+            return markers.beginInst + text + markers.endInst
         }
         switch position {
         case .afterSealedTurn:

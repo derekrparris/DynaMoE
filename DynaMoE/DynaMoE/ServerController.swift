@@ -1741,6 +1741,10 @@ final class ServerController: ObservableObject {
         /// renders (Inkling 2's `tool_declare` message). Empty for every other
         /// family, whose declaration travels in the system prompt instead.
         var inklingTools: [Inkling2ToolDeclaration] = []
+        /// The same client tools in the shape Mistral 5 Nano's v15 template
+        /// renders (`[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]`). Empty for every
+        /// other family.
+        var nemoChonkTools: [NemoChonkToolDeclaration] = []
         var maskSchemas: [GrammarToolSchema]
         var sessionId: UUID
         /// Images attached to specific turns, keyed by that turn's index in
@@ -2052,10 +2056,12 @@ final class ServerController: ObservableObject {
         // shape this model was not post-trained to emit. Every other family
         // keeps it in the system prompt, where it has always lived.
         let declaresToolsInTemplate = engine.promptModelConfig?.isInkling2Model == true
+            || engine.promptModelConfig?.isNemoChonkModel == true
         if inputs.hasTools, !declaresToolsInTemplate, let declaration = inputs.toolDeclaration {
             cleanSystem = cleanSystem.isEmpty ? declaration : cleanSystem + "\n\n" + declaration
         }
-        let inklingTools = declaresToolsInTemplate ? inputs.inklingTools : []
+        let inklingTools = engine.promptModelConfig?.isInkling2Model == true ? inputs.inklingTools : []
+        let nemoChonkTools = engine.promptModelConfig?.isNemoChonkModel == true ? inputs.nemoChonkTools : []
 
         let thinkingEnabled = info.supportsThinking && inputs.thinkingRequested
         let thinkingEffort = Self.resolvedThinkingEffort(
@@ -2076,7 +2082,8 @@ final class ServerController: ObservableObject {
             thinkingEffort: thinkingEffort,
             modelConfig: engine.promptModelConfig,
             promptDialect: engine.promptDialect,
-            inklingTools: inklingTools
+            inklingTools: inklingTools,
+            nemoChonkTools: nemoChonkTools
         )
         // What a follow-up request has to reproduce before its own raw turn can
         // be trusted: the leading history as the client sent it, plus the system
@@ -2127,7 +2134,8 @@ final class ServerController: ObservableObject {
                 modelConfig: engine.promptModelConfig,
                 thinkingEffort: thinkingEffort,
                 promptDialect: engine.promptDialect,
-                inklingTools: inklingTools
+                inklingTools: inklingTools,
+                nemoChonkTools: nemoChonkTools
             )
         } else {
             formattedPrompt = ChatPromptFormatter.formatConversation(
@@ -2138,7 +2146,8 @@ final class ServerController: ObservableObject {
                 modelConfig: engine.promptModelConfig,
                 thinkingEffort: thinkingEffort,
                 promptDialect: engine.promptDialect,
-                inklingTools: inklingTools
+                inklingTools: inklingTools,
+                nemoChonkTools: nemoChonkTools
             )
         }
 
@@ -2354,6 +2363,7 @@ final class ServerController: ObservableObject {
             hasTools: hasTools,
             toolDeclaration: hasTools ? OpenAIAdapter.toolDeclarationText(apiRequest.tools ?? []) : nil,
             inklingTools: hasTools ? (apiRequest.tools ?? []).map { Inkling2ToolDeclaration($0) } : [],
+            nemoChonkTools: hasTools ? (apiRequest.tools ?? []).map { NemoChonkToolDeclaration($0) } : [],
             maskSchemas: hasTools ? (apiRequest.tools ?? []).filter { ($0.type ?? "function") == "function" }.map {
                 GrammarToolSchema(name: $0.function.name, schemaJSON: $0.function.parametersData)
             } : [],
@@ -2456,6 +2466,7 @@ final class ServerController: ObservableObject {
             hasTools: hasTools,
             toolDeclaration: hasTools ? AnthropicAdapter.toolDeclarationText(apiRequest.tools ?? []) : nil,
             inklingTools: hasTools ? (apiRequest.tools ?? []).map { Inkling2ToolDeclaration($0) } : [],
+            nemoChonkTools: hasTools ? (apiRequest.tools ?? []).map { NemoChonkToolDeclaration($0) } : [],
             maskSchemas: hasTools ? (apiRequest.tools ?? []).map {
                 GrammarToolSchema(name: $0.name, schemaJSON: $0.inputSchemaData)
             } : [],

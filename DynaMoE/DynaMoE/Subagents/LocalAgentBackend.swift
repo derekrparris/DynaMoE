@@ -871,6 +871,7 @@ nonisolated final class LocalAgentBackend: AgentModelBackend, @unchecked Sendabl
             isGemma4Model: config?.isGemma4Model == true,
             isDeepSeekV41Model: config?.isDeepSeekV41Model == true,
             isInkling2Model: config?.isInkling2Model == true,
+            isNemoChonkModel: config?.isNemoChonkModel == true,
             budget: budget
         )
     }

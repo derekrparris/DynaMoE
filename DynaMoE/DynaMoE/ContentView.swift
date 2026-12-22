@@ -5918,6 +5918,7 @@ struct ContentView: View {
                     isGemma4Model: modelConfig?.isGemma4Model == true,
                     isDeepSeekV41Model: modelConfig?.isDeepSeekV41Model == true,
                     isInkling2Model: modelConfig?.isInkling2Model == true,
+                    isNemoChonkModel: modelConfig?.isNemoChonkModel == true,
                     mode: sessionMode,
                     // THIS conversation's directory: the prompt names it, so the
                     // model can resolve relative paths without guessing.
@@ -6428,6 +6429,80 @@ struct ContentView: View {
                 modelConfig: modelConfig,
                 thinkingEffort: thinkingEffortLevel,
                 inklingTools: inklingTools
+            )
+        } else if modelConfig?.isNemoChonkModel == true {
+            // Mistral 5 Nano: the v15 template, rebuilt from the stored session
+            // the same way the live continuation renders it -- one
+            // `formatConversation` call, so a history replay and a live suffix
+            // cannot drift into two shapes.
+            let markers = NemoChonkPromptMarkers.familyDefault
+            var turns: [ChatPromptFormatter.ConversationTurn] = []
+            for msg in sessions[sessionIdx].messages.dropLast() {
+                let cleanMsg = msg.content
+                    .replacingOccurrences(of: "[im_start]", with: "")
+                    .replacingOccurrences(of: "[im_end]", with: "")
+                    .replacingOccurrences(of: "<|endoftext|>", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasTools = (msg.toolCalls != nil && !msg.toolCalls!.isEmpty)
+                let hasReasoning = !(msg.thinkingContent ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let attachmentNotice = msg.role == .user ? Self.localAttachmentNotice(for: msg) : ""
+                guard !cleanMsg.isEmpty || hasReasoning || hasTools || !attachmentNotice.isEmpty
+                else { continue }
+                if msg.role == .user {
+                    turns.append(.init(role: .user, text: cleanMsg + attachmentNotice))
+                } else if msg.role == .assistant {
+                    let think = (msg.thinkingContent ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    var body = ""
+                    if !think.isEmpty {
+                        body += markers.beginThink + think + markers.endThink
+                    }
+                    if !cleanMsg.isEmpty { body += cleanMsg }
+                    // A tool turn's call is rendered from its own record, always:
+                    // the reply's `content` carries it in the canonical block,
+                    // which is not a shape this template can reproduce.
+                    for call in msg.toolCalls ?? [] {
+                        // The payload TEXT when the record still has it: the
+                        // parsed form has already lost a nested object's order
+                        // and a float's spelling, and a rebuilt turn that
+                        // differs from the recorded generation loses the pin.
+                        if !call.rawArguments.isEmpty {
+                            body += markers.toolCalls + call.name + markers.args + call.rawArguments
+                        } else {
+                            body += NemoChonkToolDialect.renderCall(
+                                name: call.name,
+                                arguments: call.arguments.mapValues { "\($0)" }
+                            )
+                        }
+                    }
+                    turns.append(.init(role: .assistant, text: body))
+                    for call in msg.toolCalls ?? [] {
+                        guard let output = call.output ?? call.error, !output.isEmpty else { continue }
+                        turns.append(.init(
+                            role: .user, text: output, kind: .toolResult(name: call.name)
+                        ))
+                    }
+                }
+            }
+            let nemoChonkTools: [NemoChonkToolDeclaration] = agentToolsEnabled
+                ? AgentHarness.shared.availableToolDefinitions(
+                    mode: sessionMode,
+                    toolSet: self.sendToolSet(
+                        for: currentSessionId,
+                        mode: sessionMode,
+                        runsAgentLoop: sendRunsAgentLoop
+                    )
+                ).map { NemoChonkToolDeclaration($0) }
+                : []
+            promptString = ChatPromptFormatter.formatConversation(
+                turns: turns,
+                cleanSystem: effectiveSystem,
+                thinkingEnabled: thinkingEnabled,
+                modelSupportsThinking: modelSupportsThinking,
+                modelConfig: modelConfig,
+                thinkingEffort: thinkingEffortLevel,
+                nemoChonkTools: nemoChonkTools
             )
         } else if isLing {
             let thinkingOption = thinkingEnabled ? "on" : "off"

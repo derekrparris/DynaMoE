@@ -164,6 +164,40 @@ nonisolated public struct NemoChonkToolDeclaration: Sendable, Equatable {
         let value = MCPJSONValue(any: definition.function.parameters)
         self.parametersJSON = NemoChonkPrompt.pythonJSON(value)
     }
+
+    /// From an OpenAI-route tool: the schema arrives as raw JSON text, which is
+    /// re-parsed here so the template's `json.dumps` sees the client's own
+    /// object rather than a string containing it.
+    init(_ tool: OpenAIChatRequest.Tool) {
+        let parameters: MCPJSONValue
+        if let data = tool.function.parametersData,
+           let parsed = MCPJSONValue(data: data) {
+            parameters = parsed
+        } else {
+            parameters = .object([:])
+        }
+        self.init(
+            name: tool.function.name,
+            description: tool.function.description ?? "",
+            parametersJSON: NemoChonkPrompt.pythonJSON(parameters)
+        )
+    }
+
+    /// From an Anthropic-route tool, whose input schema is the same raw JSON.
+    init(_ tool: AnthropicMessagesRequest.Tool) {
+        let parameters: MCPJSONValue
+        if let data = tool.inputSchemaData,
+           let parsed = MCPJSONValue(data: data) {
+            parameters = parsed
+        } else {
+            parameters = .object([:])
+        }
+        self.init(
+            name: tool.name,
+            description: tool.description ?? "",
+            parametersJSON: NemoChonkPrompt.pythonJSON(parameters)
+        )
+    }
 }
 
 // MARK: - Errors
@@ -286,7 +320,7 @@ nonisolated public struct NemoChonkPrompt: Sendable {
 
 // MARK: - Python JSON spelling
 
-extension NemoChonkPrompt {
+nonisolated extension NemoChonkPrompt {
 
     /// Python's `json.dumps` default separators: `", "` and `": "`, keys sorted
     /// by codepoint (which is what `json.dumps(sort_keys=True)` does; the

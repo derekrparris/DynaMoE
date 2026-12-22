@@ -6210,6 +6210,7 @@ public final class AgentHarness {
         isGemma4Model: Bool = false,
         isDeepSeekV41Model: Bool = false,
         isInkling2Model: Bool = false,
+        isNemoChonkModel: Bool = false,
         currentDate: Date = Date(),
         budget: AgentBudget? = nil
     ) -> String {
@@ -6235,7 +6236,8 @@ public final class AgentHarness {
             isLingModel: isLingModel,
             isGemma4Model: isGemma4Model,
             isDeepSeekV41Model: isDeepSeekV41Model,
-            isInkling2Model: isInkling2Model
+            isInkling2Model: isInkling2Model,
+            isNemoChonkModel: isNemoChonkModel
         )
         prompt += """
 
@@ -6298,13 +6300,17 @@ public final class AgentHarness {
         isLingModel: Bool,
         isGemma4Model: Bool,
         isDeepSeekV41Model: Bool,
-        isInkling2Model: Bool = false
+        isInkling2Model: Bool = false,
+        isNemoChonkModel: Bool = false
     ) -> String {
         if isDeepSeekV41Model {
             return "\n\n" + DeepSeekV41ToolDialect.instructions() + "\n\n"
         }
         if isInkling2Model {
             return "\n\n" + Inkling2ToolDialect.instructions() + "\n\n"
+        }
+        if isNemoChonkModel {
+            return "\n\n" + NemoChonkToolDialect.instructions() + "\n\n"
         }
         if isLingModel {
             return """
@@ -6561,7 +6567,7 @@ public final class AgentHarness {
         """
     }
 
-    public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, mode: AgentMode = .code, workingDirectory: URL? = nil) -> String {
+    public func buildSystemPrompt(baseSystem: String, modelName: String? = nil, currentDate: Date = Date(), isLingModel: Bool = false, isGemma4Model: Bool = false, isDeepSeekV41Model: Bool = false, isInkling2Model: Bool = false, isNemoChonkModel: Bool = false, mode: AgentMode = .code, workingDirectory: URL? = nil) -> String {
         var cleanBase = baseSystem.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanBase.isEmpty {
             cleanBase = "You are an expert AI software engineering and reasoning assistant with direct access to local macOS development tools."
@@ -6718,6 +6724,24 @@ public final class AgentHarness {
 
             \(AgentHarness.webResearchGroundingRules())
             </IMPORTANT>
+            """
+        } else if isNemoChonkModel {
+            // The v15 template declares the tools in `[AVAILABLE_TOOLS]` and
+            // defines the call as `[TOOL_CALLS]name[ARGS]{json}`, so the
+            // instructions teach exactly that block rather than ChatML's.
+            prompt += "\n\n" + NemoChonkToolDialect.instructions()
+            prompt += """
+
+
+            \(AgentHarness.webResearchGroundingRules())
+
+            Tool Result Format & Reading Guidance:
+            Tool results arrive as text blocks inside the family's tool-results
+            block, not as JSON, and may carry `--- content ---` sections,
+            truncation markers and page hints. Read the content section as the
+            actual file/page text; `next_start_line`/`continuation_hint` mean the
+            result was paged, so call the tool again with that start line rather
+            than assuming the document is broken.
             """
         } else if isInkling2Model {
             // The checkpoint's own template defines the call shape, so the
@@ -7207,6 +7231,9 @@ public final class AgentHarness {
         if modelConfig?.isInkling2Model == true {
             return Inkling2ToolDialect.truncatedCallInstruction()
         }
+        if modelConfig?.isNemoChonkModel == true {
+            return NemoChonkToolDialect.truncatedCallInstruction()
+        }
         return "Your previous tool call was cut off before it could be parsed. Re-emit the "
             + "ENTIRE call now, complete and correctly formatted: the <tool_call> opener, "
             + "<function=name> with every needed <parameter=key>value</parameter> block, then "
@@ -7218,6 +7245,9 @@ public final class AgentHarness {
     public static func actionContinuationInstruction(modelConfig: ModelConfig?) -> String {
         if modelConfig?.isInkling2Model == true {
             return Inkling2ToolDialect.actionContinuationInstruction()
+        }
+        if modelConfig?.isNemoChonkModel == true {
+            return NemoChonkToolDialect.actionContinuationInstruction()
         }
         return "If you intended to take an action, execute it now by emitting a complete tool "
             + "call like <tool_call><function=file_read><parameter=path>/Users/example.txt"
@@ -7271,6 +7301,7 @@ public final class AgentHarness {
             || text.contains(StreamingToolParser.gemmaToolCallOpen)
             || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolJSON)
             || text.contains(Inkling2PromptMarkers.familyDefault.contentInvokeToolText)
+            || text.contains(NemoChonkPromptMarkers.familyDefault.toolCalls)
     }
 
     /// Response text with every `<tool_call>…</tool_call>` block removed, so callers can
@@ -7284,7 +7315,7 @@ public final class AgentHarness {
     /// matches without a surrounding `<tool_call>`). Missing any of these would leave raw
     /// markup behind, making the caller think the model wrote an answer.
     public func responseTextWithoutToolCalls(_ text: String) -> String {
-        let pattern = #"<tool_call>[\s\S]*?</tool_call>|<\|python_tag\|>[\s\S]*?(?:</\|python_tag\|>|$)|<function=[^>]*>[\s\S]*?(?:</function>|$)|<\|tool_call>[\s\S]*$"#
+        let pattern = #"<tool_call>[\s\S]*?</tool_call>|<\|python_tag\|>[\s\S]*?(?:</\|python_tag\|>|$)|<function=[^>]*>[\s\S]*?(?:</function>|$)|<\|tool_call>[\s\S]*$|\[TOOL_CALLS\][\s\S]*$"#
         guard let re = try? NSRegularExpression(pattern: pattern, options: []) else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return re.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
