@@ -1,15 +1,15 @@
 # Mistral 5 Nano (NemoChonk): Native Support Plan
 
-**Status (2026-12-21):** Phases 0-2 landed. Phase 3 — the `CompletionEngine` branch
-that makes a chat turn run end to end on the host — is the next slice.
+**Status (2026-12-22):** Phases 0-3 landed. A real chat turn runs end to end on
+the host through `CompletionEngine.launchTurn` (102 s for 2 tokens, first token
+34 = `[THINK]`). Phase 4 — tools, agent continuations, server routes — is the
+next slice; Phase 5 is the device graph.
 
-**No NemoChonk turn has ever run through `CompletionEngine.launchTurn`.** The
-family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt renders
-— and then the launch falls through to the generic branch, which cannot bind
-this graph: `tok_embeddings.weight` matches none of `GenericRoleTensors`'
-embedding predicates, so the turn dies on `Embedding weight tensor not found.`
-That is a fail-closed accident, not a refusal by name, and it is the first thing
-Phase 3 replaces.
+The family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt
+renders, and the launch now takes its own branch (`NemoChonk/`) instead of
+falling through to the generic decode loop, which cannot bind this graph
+(`tok_embeddings.weight` matches none of `GenericRoleTensors`' embedding
+predicates, so it died on `Embedding weight tensor not found`).
 
 ## How to use this document
 
@@ -233,7 +233,7 @@ heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
 
 ### 3.1 Files
 
-`DynaMoE/DynaMoE/NemoChonk/` — 10 files, 4,050 lines:
+`DynaMoE/DynaMoE/NemoChonk/` — 11 files, 4,148 lines:
 
 | File | Lines | Responsibility |
 |---|---|---|
@@ -247,8 +247,9 @@ heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
 | `NemoChonkPrompt.swift` | 346 | v15 prompt renderer |
 | `NemoChonkReply.swift` | 364 | v15 reply splitter (append-only walker) |
 | `NemoChonkTurn.swift` | 358 | Turn runner over a position-forward protocol |
+| `NemoChonkEngine.swift` | 76 | Host-forward budget arithmetic: per-position bytes, fixed state, affordable context |
 
-Tests — 5 files, 40 cases (39 default-run, 1 opt-in):
+Tests — 6 files, 49 cases (47 default-run, 2 opt-in):
 
 | File | Cases | What it pins |
 |---|---|---|
@@ -257,6 +258,7 @@ Tests — 5 files, 40 cases (39 default-run, 1 opt-in):
 | `NemoChonkTurnTests.swift` | 8 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic |
 | `NemoChonkFormatterTests.swift` | 5 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result |
 | `NemoChonkHostForwardTests.swift` | 1 | The host forward against the NumPy reference dump (opt-in, 83 s) |
+| `NemoChonkEngineTests.swift` | 9 | Phase 3: budget arithmetic, freeze predicate, the launch branch, the real turn (opt-in, 102 s) |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
 vLLM reference graph; `--selftest` passes).
@@ -275,24 +277,22 @@ vLLM reference graph; `--selftest` passes).
 
 ### 3.3 What is NOT wired
 
-- **`CompletionEngine.launchTurn` has zero NemoChonk references.** No turn has
-  ever run. The launch falls through to the generic branch and dies on
-  `Embedding weight tensor not found.`
-- `NemoChonkTurnRunner.run` has **0 app callers** (8 test callers).
-- `NemoChonkPreflight.check` has **0 callers** anywhere.
-- `NemoChonkConformance.diagnosticLine` has **0 callers** — the ledger is never
-  printed at load.
-- `NemoChonkWeightCatalog.validate` has **0 callers anywhere** (the Inkling
-  branch calls its own at `CompletionEngine.swift:865`).
-- `NemoChonkPreflight.shardIssues` has **0 callers** anywhere.
-- `NemoChonkSnapshotWeights`, `NemoChonkCPUForward`, `NemoChonkWeightCatalog`
-  are referenced only by `NemoChonkHostForwardTests`.
+- `NemoChonkTurnRunner.run` is called from the engine branch (Phase 3); the
+  turn runs on the host graph.
+- `NemoChonkPreflight.check`, `NemoChonkConformance.diagnosticLine`,
+  `NemoChonkWeightCatalog.validate` and `NemoChonkPreflight.shardIssues` all
+  have callers in the engine branch (Phase 3).
 - `ContentView`, `ServerController`, `AgentHarness`, `EngineRuntime`,
-  `InferenceEngine` have **0 NemoChonk references**.
+  `InferenceEngine` have **0 NemoChonk references** (Phase 4).
 - `DynaMoE/ComputeShaders.metal` has **0 nemo shaders** (206 `dsv41_` shaders).
-- The image guard at `CompletionEngine.swift:769-770` exempts only DeepSeek
-  V4.1 and Inkling 2, so a NemoChonk attachment is refused with "the loaded
-  model has no vision tower" — correct today, since no vision path exists.
+- The image guard at `CompletionEngine.swift:788` exempts NemoChonk so the
+  branch can refuse an attachment by name ("its vision tower is not wired
+  yet") — the snapshot ships 276 vision tensors, so the generic sentence
+  would be false about it.
+- `NemoChonkToolDialect` does not exist; `shouldFreeze` lives on
+  `NemoChonkReply` for now.
+- `NemoChonkMetalForward`, `NemoChonkMemoryPlan`, `NemoChonkVision` do not
+  exist.
 
 ### 3.4 The conformance ledger
 
@@ -563,6 +563,53 @@ stall the stream.
   cannot unwind its GDP recurrence or sparse K/V rows, so a resumed turn
   re-prefills in full rather than mixing two sequences silently. Prefix reuse is
   Phase 5.
+
+**Recorded 2026-12-22: DONE for the host turn. The device graph is Phase 5.**
+
+Landed as one commit: `NemoChonk/NemoChonkEngine.swift` (the budget arithmetic),
+the `isNemoChonkModel` branch in `CompletionEngine.launchTurn`, and
+`NemoChonkEngineTests` (9 cases, 8 default-run + 1 opt-in).
+
+- **A real chat turn ran end to end through `CompletionEngine.launchTurn`**
+  (`testARealTurnRunsThroughTheEngine`, opt-in via
+  `/tmp/dynamoe_nemochonk_turn`): the 16-token v15 reference prompt, greedy,
+  2 tokens, **102.1 s**, 2 frames streamed, **first token 34 = `[THINK]`** --
+  the host-forward gate's own argmax. The result's prompt ids are the caller's.
+- **The branch is ordered before the generic decode loop**
+  (`testTheLaunchBranchIsReachedBeforeTheGenericLoop`): with an empty catalog
+  the refusal names the family and the catalog, not "Embedding weight tensor
+  not found" -- which is what a NemoChonk launch hit before this slice.
+- **A prompt past the provisioned cache is a CLIENT error**
+  (`testAPromptPastTheProvisionedCacheIsRefusedAsAClientError`): the policy
+  ceiling plus one, refused as `.promptTooLong`, 400 +
+  `context_length_exceeded` on the wire. `NemoChonkPreflight.check` now has a
+  caller.
+- **An attachment is refused by name** (`testAnAttachmentIsRefusedByName`):
+  `.invalidRequest` ("vision tower is not wired yet"), not the generic "the
+  loaded model has no vision tower" -- which would be false, the snapshot
+  ships 276 vision tensors. The generic image guard at
+  `CompletionEngine.swift:788` now exempts NemoChonk for that reason.
+- **The load log prints the conformance line and the plan**:
+  `NemoChonkConformance.diagnosticLine` (warning when a gate is unverified,
+  info when none is) and a `nemochonk.plan` line with the provisioned context,
+  the dense GB, the per-position KV bytes and the fixed state.
+  `NemoChonkWeightCatalog.validate` and `NemoChonkPreflight.shardIssues` are
+  called at load and refuse by name.
+- **`NemoChonkReply.shouldFreeze`** exists (a complete, parseable call with a
+  non-empty name; a truncated payload freezes nothing) and is wired into the
+  turn's `shouldFreeze` closure when agent tools are enabled.
+- **The budget is priced from the HOST form**: `NemoChonkContextBudget`
+  (`NemoChonkEngine.swift`) prices 20,480 B/position (16,384 KV + 4,096
+  indexer K, all Float) and 31,653,888 B of fixed GDP state, against the
+  policy ceiling (`KVCacheProvisioning.policyMaxRows`, 32,768), never the
+  checkpoint's 1,048,576 declaration. The dense footprint charged to the
+  memory budget is the non-routed-expert bytes (10.15 GB), not the 63 GB
+  checkpoint: the routed experts are read per position rather than held.
+
+Deviations: `NemoChonkWeightCatalog`'s extension is now `nonisolated` (the
+budget helper calls `requiredTensors` from a nonisolated context). The host
+forward is the only executor; a turn is ~50 s per token at the reference
+prompt's 16 positions, so the real-turn gate is opt-in and short.
 
 ### Phase 4: Tools, agent continuations, server routes
 

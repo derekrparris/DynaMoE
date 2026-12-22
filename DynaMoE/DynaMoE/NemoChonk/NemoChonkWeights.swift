@@ -131,7 +131,7 @@ nonisolated public struct NemoChonkWeightCatalog: Sendable {
     }
 }
 
-extension NemoChonkWeightCatalog {
+nonisolated extension NemoChonkWeightCatalog {
 
     /// Every tensor a checkpoint for `config` must contain, with the shape it
     /// must have.

@@ -312,6 +312,28 @@ nonisolated public enum NemoChonkReply {
         return "[tool_call]<function=" + safeName + ">" + json + "</function>[/tool_call]"
     }
 
+    /// Whether `text` completes a tool call, i.e. whether an agent turn should
+    /// freeze on it.
+    ///
+    /// The rule is the same one `parseCall` uses: a `[TOOL_CALLS]` block whose
+    /// payload is a COMPLETE, parseable JSON object with a non-empty name. A
+    /// truncated payload freezes nothing and stays as prose -- the freeze is
+    /// what stops the turn, so a half-written call must not stop it.
+    public static func shouldFreeze(
+        _ text: String, markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> Bool {
+        guard text.contains(markers.toolCalls) else { return false }
+        var cursor = text.startIndex
+        while let open = text.range(of: markers.toolCalls, range: cursor..<text.endIndex) {
+            let bodyStart = open.upperBound
+            let callEnd = callBoundary(in: text, from: bodyStart, markers: markers)
+            if parseCall(text[bodyStart..<callEnd], markers: markers) != nil { return true }
+            cursor = max(callEnd, bodyStart)
+            if cursor >= text.endIndex { break }
+        }
+        return false
+    }
+
     /// The canonical call blocks in `content`, as tool calls with their
     /// argument JSON verbatim.
     static func canonicalCalls(in content: String) -> [NemoChonkToolCall] {

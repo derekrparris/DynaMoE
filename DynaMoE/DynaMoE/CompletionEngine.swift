@@ -490,6 +490,19 @@ public final class CompletionEngine: @unchecked Sendable {
     private var cachedInklingImageSpans: [String: Inkling2ImagePrompt.ImageSpan] = [:]
     private static let inklingImageSpanCacheLimit = 4
 
+    /// The Mistral 5 Nano host forward, kept between turns for the same reason
+    /// as the Inkling one: building it allocates every block's recurrent state
+    /// and sparse K/V rows, and a fresh one per turn would throw the resident
+    /// sequence away. Keyed by the context it was provisioned for, because a
+    /// turn that needs more rows needs a bigger cache.
+    ///
+    /// The host forward is the only executor this family has (Phase 3): it
+    /// cannot unwind its GDP recurrence or sparse K/V rows, so a resumed turn
+    /// re-prefills in full rather than mixing two sequences.
+    private var cachedNemoChonkForward: (
+        path: String, contextLength: Int, forward: NemoChonkCPUForward
+    )?
+
     /// Why the last Inkling turn's Metal visit runner was or was not installed.
     ///
     /// A host fallback is CORRECT and catastrophically slower (minutes per
@@ -766,8 +779,13 @@ public final class CompletionEngine: @unchecked Sendable {
         // attachment there would be dropped in silence and the model would answer
         // about a picture it never saw. Fail closed instead. The two families
         // whose own branches DO read pixels are exempt.
+        //
+        // NemoChonk is exempted for a different reason: its branch refuses an
+        // attachment by NAME ("its vision tower is not wired yet"), because the
+        // snapshot ships a tower and the generic sentence -- "the loaded model
+        // has no vision tower" -- would be false about it.
         if let config = modelConfig, !config.isDeepSeekV41Model,
-           !config.isInkling2Model, !request.images.isEmpty {
+           !config.isInkling2Model, !config.isNemoChonkModel, !request.images.isEmpty {
             stateLock.unlock()
             throw CompletionLaunchError.engineNotReady(
                 "❌ \(request.images.count == 1 ? "An image was" : "\(request.images.count) images were") "
@@ -1916,6 +1934,492 @@ public final class CompletionEngine: @unchecked Sendable {
             // about to be registered. If the claim were dropped anywhere in
             // between, this is where a model swap would be free to run
             // `configure` over the shard buffers captured above.
+            Self.preparationHookForTesting?(.registering)
+#endif
+            stateLock.lock()
+            if currentGenerationId == myGenerationId && endedGenerationId != myGenerationId {
+                currentGenerationTask = handleTask
+            }
+            stateLock.unlock()
+            return CompletionLaunch(
+                prep: prep,
+                handle: CompletionTurnHandle(generationId: myGenerationId, task: handleTask),
+                stream: stream
+            )
+        }
+        // Mistral 5 Nano (NemoChonk) is detected natively but its 40-block
+        // wide-residual trunk, GDP linear-attention mixers, sparse MQA with its
+        // lightning indexer and latent shortcut MoE are served by a dedicated
+        // runtime (see `NemoChonk/`). The generic decode loop cannot bind these
+        // tensors -- `tok_embeddings.weight` matches none of its role
+        // predicates, so it died on "Embedding weight tensor not found" -- and
+        // it would emit plausible text from the wrong graph if it could.
+        //
+        // Phase 3: the HOST graph is the only executor. It is scalar Swift and
+        // costs ~83 s for 16 tokens, so a turn is minutes; the device graph is
+        // Phase 5. The forward is kept between turns (like the DeepSeek
+        // runtime) because its per-block recurrent state is what a follow-up
+        // would reuse once the host forward can prove a prefix.
+        if let config = modelConfig, config.isNemoChonkModel {
+            let path = activeLoadedModelPath
+            let loadedSummary = summary
+            let loadedShards = shardBuffers
+            stateLock.unlock()
+#if DEBUG
+            Self.preparationHookForTesting?(.preparing)
+#endif
+
+            guard let snapshotDir = path.map({ URL(fileURLWithPath: $0) }) else {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Mistral 5 Nano is loaded but its snapshot directory is unknown."
+                )
+            }
+            let nemoConfig: NemoChonkConfig
+            do {
+                nemoConfig = try NemoChonkConfig.decode(
+                    contentsOf: snapshotDir.appendingPathComponent("params.json")
+                )
+            } catch {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Mistral 5 Nano params.json could not be decoded: \(error)"
+                )
+            }
+            // This family has a vision tower in the snapshot but no vision path
+            // yet (Phase 6), so an attachment is refused by name rather than
+            // dropped in silence. The generic guard above already refuses it;
+            // this branch is the one that names the family.
+            if !request.images.isEmpty {
+                throw CompletionLaunchError.invalidRequest(
+                    "⚠️ Mistral 5 Nano's vision tower is not wired yet, so an attached image "
+                        + "cannot be seen."
+                )
+            }
+            guard !request.promptTokenIds.isEmpty else {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Prompt tokenization produced 0 tokens."
+                )
+            }
+
+            // The catalog is the checkpoint's own: every required tensor must be
+            // present with the shape the block schedule expects, and no tensor
+            // the catalog does not know may be in the snapshot. A renamed
+            // projection would otherwise load clean and run with a zero matrix.
+            let catalog = NemoChonkWeightCatalog(metadata: loadedSummary.tensors)
+            let catalogProblems = catalog.validate(config: nemoConfig)
+            if !catalogProblems.isEmpty {
+                let shown = catalogProblems.prefix(4).joined(separator: "; ")
+                let more = catalogProblems.count > 4 ? " (+\(catalogProblems.count - 4) more)" : ""
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Mistral 5 Nano's checkpoint does not match this engine: \(shown)\(more)"
+                )
+            }
+
+            // The budget the cache is priced against, from the same function the
+            // generic engine uses. The charged footprint is the DENSE trunk: the
+            // routed experts are read per position rather than held, so charging
+            // the checkpoint's 63 GB would call every machine constrained.
+            let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+            let denseBytes = NemoChonkContextBudget.denseWeightBytes(
+                catalog: catalog, config: nemoConfig
+            )
+            let denseGB = Double(denseBytes) / 1_073_741_824
+            let effectiveMode = request.memory.executionMode
+                .resolveEffectiveMode(modelFootprintGB: denseGB)
+            let budgetMode: MemoryBudgetMode =
+                (effectiveMode == .residentRAM || request.memory.budgetMode == .unrestricted)
+                ? .unrestricted : request.memory.budgetMode
+            let budgetGB = KVCacheProvisioning.budgetGB(
+                physicalGB: physicalGB, modelFootprintGB: denseGB,
+                budgetMode: budgetMode, residentFootprintGB: denseGB
+            )
+            let policyCeiling = KVCacheProvisioning.policyMaxRows(config: modelConfig)
+            let contextLength = NemoChonkContextBudget.affordableContextLength(
+                config: nemoConfig, budgetGB: budgetGB, ceiling: policyCeiling
+            )
+
+            // A prompt past the provisioned cache is a REQUEST-SHAPE problem,
+            // not engine state: it must reach the caller as `promptTooLong`
+            // (400 + context_length_exceeded), not `engineNotReady` (503, which
+            // tells an SDK to retry). The rule lives in `NemoChonkPreflight`,
+            // which is the one place that answers "does this prompt fit, and
+            // how much reply is left".
+            let replyBudget: Int
+            do {
+                replyBudget = try NemoChonkPreflight.check(
+                    promptTokens: request.promptTokenIds.count,
+                    contextLength: contextLength,
+                    requestedReplyTokens: request.sampling.maxTokens
+                )
+            } catch NemoChonkPreflightError.promptTooLong(let prompt, let available) {
+                throw CompletionLaunchError.promptTooLong(
+                    "⚠️ Mistral 5 Nano needs \(prompt) positions for this prompt but its "
+                        + "cache was provisioned for \(available); shorten the prompt."
+                )
+            } catch NemoChonkPreflightError.emptyPrompt {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Prompt tokenization produced 0 tokens."
+                )
+            } catch {
+                throw error
+            }
+
+            // Build once per checkpoint and keep it: a fresh forward per turn
+            // would drop the resident sequence and re-prefill the conversation.
+            var forward: NemoChonkCPUForward?
+            stateLock.lock()
+            if let cached = cachedNemoChonkForward,
+               cached.path == snapshotDir.path, cached.contextLength >= contextLength {
+                forward = cached.forward
+            }
+            stateLock.unlock()
+            if forward == nil {
+                // A half-written download is PRESENT and has a plausible size:
+                // only the offsets a shard's own header declares can tell it from
+                // a finished file. This runs once per checkpoint, where the
+                // forward is built, rather than per turn.
+                if let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshotDir),
+                   !issues.isEmpty {
+                    let shown = issues.prefix(4).joined(separator: "; ")
+                    let more = issues.count > 4 ? "; \(issues.count - 4) more" : ""
+                    DiagLog.warning(
+                        "nemochonk.preflight",
+                        "checkpoint incomplete: \(issues.count) shard issue(s): \(shown)"
+                    )
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Mistral 5 Nano's checkpoint is incomplete: \(shown)\(more). "
+                            + "Re-download the model."
+                    )
+                }
+                let source = NemoChonkSnapshotWeights(
+                    config: nemoConfig, catalog: catalog, shardBuffers: loadedShards
+                )
+                let built = NemoChonkCPUForward(
+                    config: nemoConfig, weights: source,
+                    options: NemoChonkForwardOptions(maxPositions: contextLength)
+                )
+                stateLock.lock()
+                cachedNemoChonkForward = (
+                    path: snapshotDir.path, contextLength: contextLength, forward: built
+                )
+                stateLock.unlock()
+                forward = built
+                // The conformance ledger, said out loud where the plan is said
+                // out loud: an unmatched numeric rule is a fact the load log
+                // should print, not documentation nobody sees. Once per build,
+                // because it is a property of the checkpoint and not of a turn.
+                if NemoChonkConformance.unverified.isEmpty {
+                    DiagLog.info("nemochonk.conformance", NemoChonkConformance.diagnosticLine)
+                } else {
+                    DiagLog.warning("nemochonk.conformance", NemoChonkConformance.diagnosticLine)
+                }
+                DiagLog.info(
+                    "nemochonk.plan",
+                    "provisioned \(contextLength) position(s): dense "
+                        + String(format: "%.2f GB", denseGB)
+                        + ", KV \(NemoChonkContextBudget.hostBytesPerPosition(nemoConfig)) B/position, "
+                        + "fixed state \(NemoChonkContextBudget.fixedStateBytes(nemoConfig)) B"
+                )
+            }
+            guard let forward else {
+                throw CompletionLaunchError.engineNotReady(
+                    "⚠️ Mistral 5 Nano's forward could not be built."
+                )
+            }
+
+            // The host forward cannot unwind its GDP recurrence or its sparse
+            // K/V rows, so `reusablePrefix` answers 0 and the prompt is
+            // prefilled in full. The pin is still recorded below, so a later
+            // phase that can prove a prefix has the history to compare against.
+            let reusablePrefix = 0
+            let prep = TurnPrepInfo(
+                prefixTokensReused: reusablePrefix,
+                promptTokenCount: request.promptTokenIds.count,
+                effectiveKVPrecision: .fp32,
+                provisionedSequenceLength: contextLength
+            )
+
+            // Same ordering as the Inkling and DeepSeek branches: grammar
+            // token, then the turn id. Committing and minting the id are one
+            // step, so a preemption refuses a committed claim and a turn that
+            // has become live can never have its id overwritten.
+            _ = GrammarConstrainedSampler.shared.beginGeneration()
+            stateLock.lock()
+            guard held.commit() else {
+                stateLock.unlock()
+                throw CompletionLaunchError.engineNotReady(
+                    "❌ This turn's reservation on the generation slot was given back before it could start. Try again in a moment."
+                )
+            }
+            let myGenerationId = held.ticket
+            currentGenerationId = myGenerationId
+            endedGenerationId = 0
+            activeTurnCancelled = false
+            activeTurnPriority = request.turnPriority
+            stateLock.unlock()
+
+            let engineSelf = self
+            let nemoTokenizer = tokenizer
+            let nemoSampling = request.sampling
+            let nemoPromptIds = request.promptTokenIds.map { Int($0) }
+            let nemoPrompt = request.formattedPrompt
+            let nemoStopSequences = request.stopSequences
+            let nemoSessionId = request.sessionId
+            let nemoAsOfDate = request.asOfDate
+            let nemoRunAgentTools = request.agentToolsEnabled && !request.forceSynthesis
+            // The checkpoint's own EOS list, from the tokenizer it shipped: a
+            // tekken file that renumbers `</s>` is a refusal rather than a
+            // wrong stop id. `</s>` is id 2 on the published file.
+            let nemoEos: [UInt32] = {
+                if let eos = nemoTokenizer.eosTokenId() { return [eos] }
+                return [2]
+            }()
+            let nemoMarkers = NemoChonkPromptMarkers.familyDefault
+            let (stream, continuation) = AsyncStream.makeStream(
+                of: CompletionEvent.self, bufferingPolicy: .unbounded
+            )
+            let handleTask = Task.detached(priority: .userInitiated) {
+                func emit(_ event: CompletionEvent) { continuation.yield(event) }
+                let isCurrentGeneration = { (id: UInt64) in
+                    engineSelf.isCurrentGenerationUnchecked(id)
+                }
+                engineSelf.turnDidBegin(myGenerationId)
+                defer {
+                    engineSelf.turnDidEnd(id: myGenerationId)
+                    continuation.finish()
+                }
+                emit(.started)
+
+                let startTime = CFAbsoluteTimeGetCurrent()
+                var lastFrameTime = 0.0
+                let prefillStartedAt = CFAbsoluteTimeGetCurrent()
+                var lastPrefillEmit = 0.0
+                let prefillPositions = max(0, nemoPromptIds.count - reusablePrefix)
+                if prefillPositions > 0 {
+                    emit(.prefillProgress(
+                        status: "Prefilling 0/\(prefillPositions)…",
+                        speed: nil,
+                        rssGB: WorkingSetManager.shared.effectiveResidentMemoryGB
+                    ))
+                }
+                let settings = NemoChonkTurnRunner.Settings(
+                    temperature: nemoSampling.temperature,
+                    topP: nemoSampling.topP,
+                    minP: nemoSampling.minP,
+                    topK: nemoSampling.topK,
+                    repetitionPenalty: nemoSampling.repetitionPenalty,
+                    presencePenalty: nemoSampling.presencePenalty,
+                    maxTokens: min(nemoSampling.maxTokens, replyBudget),
+                    eosTokenIds: nemoEos,
+                    stopSequences: nemoStopSequences
+                )
+                // This checkpoint writes its OWN block markers (`[THINK]`,
+                // `[TOOL_CALLS]`) instead of the reasoning tags
+                // `TurnTextSplitter` knows, so its visible answer is divided by
+                // `NemoChonkReply` and the generic splitter is only the fallback
+                // for text that is not this family's rendering at all.
+                // `isFinal` is threaded through because a STREAMING frame must
+                // not settle the inside of a call whose payload is still
+                // arriving: a snapshot that shrinks would stall
+                // `ServerController.safeStreamDelta`.
+                let splitNemoText:
+                    (String, Bool) -> (thinking: String, resp: String, isThinking: Bool) = { raw, isFinal in
+                    let parts = NemoChonkReply.split(raw, markers: nemoMarkers, isFinal: isFinal)
+                    guard parts.recognized else {
+                        let split = TurnTextSplitter.splitThinkingAndResponse(
+                            raw: raw,
+                            promptRequestsThinking: TurnTextSplitter.promptRequestsThinking(
+                                nemoPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                        )
+                        return (
+                            split.thinkClose || split.thinkOpen ? split.think : "",
+                            split.resp,
+                            split.thinkOpen && !split.thinkClose
+                        )
+                    }
+                    return (parts.reasoning, parts.content, parts.isThinking)
+                }
+                do {
+                    let output = try NemoChonkTurnRunner.run(
+                        forward: forward,
+                        promptTokenIds: nemoPromptIds,
+                        prefixTokens: reusablePrefix,
+                        settings: settings,
+                        sample: { logits, generated in
+                            var scratch = logits
+                            return scratch.withUnsafeMutableBufferPointer { buffer in
+                                InferenceEngine.sampleNextToken(
+                                    logits: buffer.baseAddress!,
+                                    vocabSize: buffer.count,
+                                    contextTokens: nemoPromptIds.map { UInt32($0) } + generated,
+                                    temperature: nemoSampling.temperature,
+                                    topP: nemoSampling.topP,
+                                    minP: nemoSampling.minP,
+                                    topK: nemoSampling.topK,
+                                    repetitionPenalty: nemoSampling.repetitionPenalty,
+                                    presencePenalty: nemoSampling.presencePenalty,
+                                    frequencyPenalty: nemoSampling.frequencyPenalty,
+                                    logitBias: nemoSampling.logitBias,
+                                    eosTokenIds: nemoEos
+                                )
+                            }
+                        },
+                        shouldFreeze: { text in
+                            guard nemoRunAgentTools else { return false }
+                            return NemoChonkReply.shouldFreeze(text, markers: nemoMarkers)
+                        },
+                        decode: { ids in
+                            (try? nemoTokenizer.decode(ids: ids)) ?? ""
+                        },
+                        onPrefill: { done, total in
+                            let now = CFAbsoluteTimeGetCurrent()
+                            let isFinal = done >= total
+                            guard done == 0 || isFinal || now - lastPrefillEmit >= 0.25
+                            else { return }
+                            lastPrefillEmit = now
+                            let elapsed = now - prefillStartedAt
+                            let rate: Double? = done > 0 && elapsed > 0.05
+                                ? Double(done) / elapsed
+                                : nil
+                            if isFinal, let rate { PrefillThroughput.note(tokensPerSecond: rate) }
+                            var text = "Prefilling \(done)/\(total)"
+                            if let rate {
+                                text += rate >= 10
+                                    ? String(format: " • %.0f pos/s", rate)
+                                    : String(format: " • %.1f pos/s", rate)
+                            }
+                            emit(.prefillProgress(
+                                status: text + "…", speed: rate,
+                                rssGB: WorkingSetManager.shared.effectiveResidentMemoryGB
+                            ))
+                            if isFinal {
+                                emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
+                            }
+                        },
+                        onText: { text, tokens in
+                            let now = CFAbsoluteTimeGetCurrent()
+                            let elapsed = now - startTime
+                            guard tokens == 1 || now - lastFrameTime >= 0.016 || tokens % 4 == 0
+                            else { return }
+                            lastFrameTime = now
+                            let split = splitNemoText(text, false)
+                            emit(.frame(CompletionFrame(
+                                rawText: text,
+                                thinkingText: split.thinking,
+                                responseText: split.resp,
+                                isActivelyThinking: split.isThinking,
+                                tokensGenerated: tokens,
+                                elapsedMs: elapsed * 1000,
+                                tokensPerSecond: elapsed > 0 ? Double(tokens) / elapsed : 0,
+                                timeToFirstTokenSeconds: nil,
+                                thinkingDurationSeconds: nil,
+                                jetSpecActive: false,
+                                jetSpecMeanTau: 0,
+                                jetSpecDraftAccepted: 0,
+                                jetSpecDraftProposed: 0,
+                                residentMemoryGB: WorkingSetManager.shared.effectiveResidentMemoryGB,
+                                residentExpertCount: 0,
+                                totalExpertCount: 0,
+                                cacheHitRatePercent: 0,
+                                prefetchEfficiencyPercent: 0,
+                                pagingLatencyMs: 0
+                            )))
+                        },
+                        isCancelled: {
+                            Task.isCancelled || !isCurrentGeneration(myGenerationId)
+                        }
+                    )
+                    emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
+                    let storedPromptOnly = max(
+                        0,
+                        min(
+                            nemoPromptIds.count,
+                            output.storedPromptTokens - output.forwardedGeneratedTokens
+                        )
+                    )
+                    PrefixCacheManager.shared.recordTurn(
+                        promptTokenIds: nemoPromptIds.prefix(storedPromptOnly).map { UInt32($0) },
+                        generatedTokenIds: output.pinnedGeneratedTokenIds,
+                        sessionId: nemoSessionId,
+                        asOfDate: nemoAsOfDate
+                    )
+
+                    if output.cancelled || Task.isCancelled || !isCurrentGeneration(myGenerationId) {
+                        emit(.failedTurn(TurnFailure(
+                            kind: .cancelled,
+                            message: "⏹ Generation stopped by user.",
+                            cancelled: true,
+                            tokensGenerated: output.tokensGenerated,
+                            clearStreamingPlaceholders: false
+                        )))
+                        return
+                    }
+
+                    let split = splitNemoText(output.text, true)
+                    // Agent calls arrive in this checkpoint's own dialect
+                    // (`[TOOL_CALLS]name[ARGS]{json}`). Rewriting into the
+                    // canonical block keeps the executor, HITL gating, timeline
+                    // and history on the one shared path every family uses. An
+                    // incomplete call is left as prose, and the freeze above
+                    // stops the turn at the first COMPLETE one.
+                    var nemoParsedCalls: [ParsedToolCall] = []
+                    var nemoGestureNotices: [Int: String] = [:]
+                    var nemoActionable: [Int] = []
+                    var nemoBroken: [String] = []
+                    if nemoRunAgentTools {
+                        let parsed = StreamingToolParser.shared.parseStreamingToolCalls(
+                            from: split.resp, format: .qwenXML
+                        )
+                        let gestures = AgentHarness.splitGestureCalls(parsed.calls)
+                        nemoParsedCalls = parsed.calls
+                        nemoGestureNotices = gestures.skipNotices
+                        nemoActionable = gestures.actionableIndices
+                        nemoBroken = parsed.brokenFragments
+                    }
+                    let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
+                    emit(.finished(TurnResult(
+                        finishReason: output.finishReason,
+                        formattedPrompt: nemoPrompt,
+                        promptTokenIds: nemoPromptIds.map { UInt32($0) },
+                        generatedTokenIds: output.generatedTokenIds,
+                        rawDecodedText: output.text,
+                        thinkingText: split.thinking,
+                        responseText: split.resp,
+                        tokensGenerated: output.tokensGenerated,
+                        elapsedMs: elapsedMs,
+                        tokensPerSecond: output.tokensGenerated > 0 && elapsedMs > 0
+                            ? Double(output.tokensGenerated) / (elapsedMs / 1000) : 0,
+                        timeToFirstTokenSeconds: nil,
+                        thinkingDurationSeconds: nil,
+                        jetSpecActive: false,
+                        jetSpecMeanTau: 0,
+                        jetSpecDraftAccepted: 0,
+                        jetSpecDraftProposed: 0,
+                        residentMemoryGB: WorkingSetManager.shared.effectiveResidentMemoryGB,
+                        residentExpertCount: 0,
+                        totalExpertCount: 0,
+                        cacheHitRatePercent: 0,
+                        prefetchEfficiencyPercent: 0,
+                        pagingLatencyMs: 0,
+                        prefixTokensReused: output.prefixTokensReused,
+                        parsedToolCalls: nemoParsedCalls,
+                        actionableCallIndices: nemoActionable,
+                        gestureSkipNotices: nemoGestureNotices,
+                        brokenFragments: nemoBroken,
+                        matchedStopSequence: output.matchedStopSequence,
+                        imageSpans: []
+                    )))
+                } catch {
+                    emit(.prefillProgress(status: nil, speed: nil, rssGB: nil))
+                    emit(.failedTurn(TurnFailure(
+                        kind: .forwardPassFailed,
+                        message: "❌ Mistral 5 Nano turn failed: \(error)",
+                        cancelled: Task.isCancelled,
+                        tokensGenerated: 0
+                    )))
+                }
+            }
+#if DEBUG
             Self.preparationHookForTesting?(.registering)
 #endif
             stateLock.lock()
@@ -13507,6 +14011,7 @@ if layer.attnGateProjTensor != nil,
         cachedInklingDevice = nil
         cachedInklingVision = nil
         cachedInklingImageSpans.removeAll()
+        cachedNemoChonkForward = nil
         cachedImageSpans.removeAll()
         stateLock.unlock()
         // The prefill rate belongs to the checkpoint that measured it. A spawn
