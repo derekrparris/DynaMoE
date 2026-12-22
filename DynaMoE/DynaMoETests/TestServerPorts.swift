@@ -58,6 +58,14 @@ enum TestServerPort {
     static let nemochonkToolStreamChat = 8824
     static let nemochonkToolStreamMessages = 8825
 
+    // MARK: - NemoChonk vision (8826 - 8827)
+
+    /// The image path's two wire-level gates: the Anthropic pre-flight's count
+    /// against the turn it precedes, and the continuation that re-places a
+    /// digest's rows.
+    static let nemochonkVisionCount = 8826
+    static let nemochonkVisionChat = 8827
+
     /// Every port above. `TestServerPortTests` walks this, so an entry that is
     /// added without being listed here (and an entry that duplicates another) is
     /// what the case catches.
@@ -84,6 +92,8 @@ enum TestServerPort {
         nemochonkToolMessages,
         nemochonkToolStreamChat,
         nemochonkToolStreamMessages,
+        nemochonkVisionCount,
+        nemochonkVisionChat,
     ]
 }
 

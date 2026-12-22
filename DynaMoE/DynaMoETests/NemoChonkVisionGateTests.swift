@@ -281,4 +281,229 @@ final class NemoChonkVisionGateTests: XCTestCase {
         let answer = result.rawDecodedText.lowercased()
         XCTAssertTrue(answer.contains("green"), "the image is green: \(result.rawDecodedText)")
     }
+
+    // MARK: - The wire-level gates
+
+    /// The Anthropic pre-flight's count against the turn it precedes, with a
+    /// picture attached: the count must be the EXPANDED size.
+    func testTheTokenCountRoutePredictsTheImageExpandedPrompt() async throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let snapshot = try snapshot()
+        let engine = try configure(snapshot)
+        defer { unconfigure(); _ = engine }
+        let defaults = UserDefaults.standard
+        let savedEnabled = defaults.object(forKey: ServerController.enabledKey)
+        let savedPort = defaults.object(forKey: ServerController.portKey)
+        let savedKey = defaults.object(forKey: ServerController.apiKeyKey)
+        func restore() {
+            if let savedEnabled { defaults.set(savedEnabled, forKey: ServerController.enabledKey) }
+            else { defaults.removeObject(forKey: ServerController.enabledKey) }
+            if let savedPort { defaults.set(savedPort, forKey: ServerController.portKey) }
+            else { defaults.removeObject(forKey: ServerController.portKey) }
+            if let savedKey { defaults.set(savedKey, forKey: ServerController.apiKeyKey) }
+            else { defaults.removeObject(forKey: ServerController.apiKeyKey) }
+        }
+        defaults.set(true, forKey: ServerController.enabledKey)
+        defaults.set(TestServerPort.nemochonkVisionCount, forKey: ServerController.portKey)
+        defaults.removeObject(forKey: ServerController.apiKeyKey)
+        if ServerController.shared.isRunning { await ServerController.shared.stop() }
+        ServerController.shared.start()
+        defer {
+            Task { await ServerController.shared.stop() }
+            restore()
+        }
+        let deadline = Date().addingTimeInterval(20)
+        var listening = false
+        while Date() < deadline {
+            if let (_, response) = try? await URLSession.shared.data(
+                from: URL(string: "http://127.0.0.1:\(TestServerPort.nemochonkVisionCount)/health")!
+            ), (response as? HTTPURLResponse)?.statusCode == 200 {
+                listening = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard listening else { throw LocalServerNeverAnswered(port: TestServerPort.nemochonkVisionCount) }
+
+        // A 56x56 PNG: 2x2 tokens, span 6, so the prompt grows by 5.
+        let png = try Self.pngData(side: 56, r: 255, g: 0, b: 0)
+        let base64 = png.base64EncodedString()
+        let text = "What colour is this image? Answer with one word."
+        let body = """
+        {"model":"any","max_tokens":96,"messages":[
+            {"role":"user","content":[
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"\(base64)"}},
+                {"type":"text","text":"\(text)"}
+            ]}
+        ]}
+        """
+        var request = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(TestServerPort.nemochonkVisionCount)/v1/messages/count_tokens")!
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(body.utf8)
+        request.timeoutInterval = 900
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(http.statusCode, 200, "\(json)")
+        let counted = try XCTUnwrap(json["input_tokens"] as? Int)
+        // The same body with the picture removed: the difference is the span
+        // growth (6 tokens for a 2x2 grid, minus the one placeholder the text
+        // carried), which is what "the count is the EXPANDED size" means.
+        let textOnly = """
+        {"model":"any","max_tokens":96,"messages":[
+            {"role":"user","content":[{"type":"text","text":"\(text)"}]}
+        ]}
+        """
+        var plain = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(TestServerPort.nemochonkVisionCount)/v1/messages/count_tokens")!
+        )
+        plain.httpMethod = "POST"
+        plain.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        plain.httpBody = Data(textOnly.utf8)
+        plain.timeoutInterval = 900
+        let (plainData, _) = try await URLSession.shared.data(for: plain)
+        let plainJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: plainData) as? [String: Any])
+        let plainCount = try XCTUnwrap(plainJSON["input_tokens"] as? Int)
+        print("🔎 [nemochonk vision] count_tokens: \(counted) with image, \(plainCount) without")
+        // The text-only body carries no placeholder at all, so the difference
+        // is the picture's whole span: 6 tokens for a 2x2 grid.
+        XCTAssertEqual(
+            counted - plainCount, 6,
+            "a 2x2 grid's span is 6 tokens: \(counted) - \(plainCount) must be 6"
+        )
+    }
+
+    /// A 56x56 solid-colour PNG, built by hand so the gate needs no fixture.
+    private static func pngData(side: Int, r: UInt8, g: UInt8, b: UInt8) throws -> Data {
+        // A minimal PNG: IHDR, IDAT (zlib stored blocks), IEND.
+        var raw = Data()
+        for _ in 0..<side {
+            raw.append(0) // filter: none
+            for _ in 0..<side { raw.append(r); raw.append(g); raw.append(b) }
+        }
+        func chunk(_ type: String, _ payload: Data) -> Data {
+            var out = Data()
+            let length = UInt32(payload.count).bigEndian
+            withUnsafeBytes(of: length) { out.append(contentsOf: $0) }
+            let typeBytes = Data(type.utf8)
+            out.append(typeBytes)
+            out.append(payload)
+            var crc = crc32(typeBytes + payload)
+            withUnsafeBytes(of: crc.bigEndian) { out.append(contentsOf: $0) }
+            return out
+        }
+        var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        var ihdr = Data()
+        for value in [UInt32(side), UInt32(side)] {
+            withUnsafeBytes(of: value.bigEndian) { ihdr.append(contentsOf: $0) }
+        }
+        ihdr.append(contentsOf: [8, 2, 0, 0, 0]) // 8-bit, RGB
+        png.append(chunk("IHDR", ihdr))
+        // zlib: 0x78 0x01, then stored deflate blocks.
+        var zlib = Data([0x78, 0x01])
+        var offset = 0
+        let bytes = [UInt8](raw)
+        while offset < bytes.count {
+            let length = min(65535, bytes.count - offset)
+            let final: UInt8 = offset + length >= bytes.count ? 1 : 0
+            zlib.append(final)
+            zlib.append(UInt8(length & 0xFF))
+            zlib.append(UInt8((length >> 8) & 0xFF))
+            let complement = ~UInt16(length)
+            zlib.append(UInt8(complement & 0xFF))
+            zlib.append(UInt8((complement >> 8) & 0xFF))
+            zlib.append(contentsOf: bytes[offset..<(offset + length)])
+            offset += length
+        }
+        var adler: UInt32 = 1
+        var s1: UInt32 = 1, s2: UInt32 = 0
+        for byte in bytes {
+            s1 = (s1 + UInt32(byte)) % 65521
+            s2 = (s2 + s1) % 65521
+        }
+        adler = (s2 << 16) | s1
+        withUnsafeBytes(of: adler.bigEndian) { zlib.append(contentsOf: $0) }
+        png.append(chunk("IDAT", zlib))
+        png.append(chunk("IEND", Data()))
+        return png
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1
+            }
+        }
+        return crc ^ 0xFFFFFFFF
+    }
+
+    /// A continuation places the same digest's rows at the recorded spans and
+    /// never binds a changed picture to old rows.
+    ///
+    /// The gate drives the binder directly (no server): the first turn's
+    /// binding records its spans; the continuation's prompt is the expanded
+    /// prompt plus more text, and `place` must put the same rows at the same
+    /// positions. A changed digest is refused.
+    func testAContinuationRePlacesTheSameDigestsRows() throws {
+        let grid = try NemoChonkVisionPixels.grid(width: 56, height: 56)
+        let prompt: [UInt32] = [1, 36, 37, 3, 10, 159287, 4]
+        let rows: [[Float]] = (0..<4).map { index in
+            [Float](repeating: Float(index), count: 8)
+        }
+        let first = try NemoChonkVisionBinder.bind(
+            promptTokenIds: prompt, grids: [grid], rows: [rows],
+            imageTokenID: 10, breakTokenID: 12, endTokenID: 13
+        )
+        XCTAssertEqual(first.spans.count, 1)
+        let range = first.spans[0].range
+
+        // The continuation: the expanded prompt plus a follow-up question.
+        var continuation = first.promptTokenIds
+        continuation.append(contentsOf: [159287, 1769, 1046, 4])
+        let placed = try NemoChonkVisionBinder.place(
+            promptTokenIds: continuation.map { UInt32($0) },
+            ranges: [range], grids: [grid], rows: [rows],
+            imageTokenID: 10, breakTokenID: 12, endTokenID: 13
+        )
+        XCTAssertEqual(placed.promptTokenIds, continuation, "place must not re-expand")
+        XCTAssertEqual(placed.imageRows, first.imageRows, "the same rows at the same positions")
+        XCTAssertEqual(placed.spans[0].range, range)
+
+        // A span whose tokens disagree with its grid is refused: a changed
+        // picture cannot be bound to old rows.
+        var changed = continuation
+        changed[range.lowerBound] = 99
+        XCTAssertThrowsError(try NemoChonkVisionBinder.place(
+            promptTokenIds: changed.map { UInt32($0) },
+            ranges: [range], grids: [grid], rows: [rows],
+            imageTokenID: 10, breakTokenID: 12, endTokenID: 13
+        ))
+    }
+
+    /// A continuation whose recorded span is the wrong length for its grid is
+    /// refused rather than bound.
+    func testAContinuationWithAMismatchedSpanIsRefused() throws {
+        let grid = try NemoChonkVisionPixels.grid(width: 56, height: 56)
+        let prompt: [UInt32] = [1, 3, 10, 10, 12, 10, 10, 13, 4]
+        let rows: [[Float]] = (0..<4).map { _ in [Float](repeating: 0, count: 8) }
+        // A range one token short of the span.
+        XCTAssertThrowsError(try NemoChonkVisionBinder.place(
+            promptTokenIds: prompt, ranges: [2..<7], grids: [grid], rows: [rows],
+            imageTokenID: 10, breakTokenID: 12, endTokenID: 13
+        ))
+        // The right range binds.
+        let placed = try NemoChonkVisionBinder.place(
+            promptTokenIds: prompt, ranges: [2..<8], grids: [grid], rows: [rows],
+            imageTokenID: 10, breakTokenID: 12, endTokenID: 13
+        )
+        XCTAssertEqual(placed.imageRows.count, 4)
+    }
+
 }

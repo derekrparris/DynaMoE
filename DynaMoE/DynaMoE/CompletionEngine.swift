@@ -2377,13 +2377,28 @@ public final class CompletionEngine: @unchecked Sendable {
                     }
                     stateLock.unlock()
                 }
-                nemoBinding = try NemoChonkVisionBinder.bind(
-                    promptTokenIds: request.promptTokenIds,
-                    grids: nemoGrids, rows: rows,
-                    imageTokenID: visionSpec.imageTokenID,
-                    breakTokenID: visionSpec.imageBreakTokenID,
-                    endTokenID: visionSpec.imageEndTokenID
-                )
+                if nemoCarriedSpans.isEmpty {
+                    nemoBinding = try NemoChonkVisionBinder.bind(
+                        promptTokenIds: request.promptTokenIds,
+                        grids: nemoGrids, rows: rows,
+                        imageTokenID: visionSpec.imageTokenID,
+                        breakTokenID: visionSpec.imageBreakTokenID,
+                        endTokenID: visionSpec.imageEndTokenID
+                    )
+                } else {
+                    // A continuation: the prompt is ALREADY expanded, so the
+                    // recorded spans are validated and re-placed rather than
+                    // expanded again (which would turn each `[IMG]` of a span
+                    // into a whole new span).
+                    nemoBinding = try NemoChonkVisionBinder.place(
+                        promptTokenIds: request.promptTokenIds,
+                        ranges: nemoCarriedSpans.map(\.range),
+                        grids: nemoGrids, rows: rows,
+                        imageTokenID: visionSpec.imageTokenID,
+                        breakTokenID: visionSpec.imageBreakTokenID,
+                        endTokenID: visionSpec.imageEndTokenID
+                    )
+                }
             }
             // The prompt the turn actually runs: the expanded ids when a
             // picture is attached, the caller's own otherwise.
