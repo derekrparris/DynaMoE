@@ -872,6 +872,24 @@ turn resumes its prefix and matches a fresh prefill; a cancelled turn resumes
 exactly its committed prefix; a chunk size never changes what runs; the
 arena's hit rate and pread time are measured.
 
+- **Wired into the engine** (`66e6d70`): the branch builds
+  `NemoChonkMetalForward` first and runs the turn through it; the host forward
+  stays as the fallback and the reason is recorded in
+  `nemoChonkDeviceHalfStatus`. A real engine turn through
+  `CompletionEngine.launchTurn` on the published checkpoint: 2.70 s for 2
+  tokens (was 28.0 s on the host), first token 34 = [THINK], arena 2,048
+  slots.
+- **The arena's capacity is capped at its measured saturation point.** A sweep
+  over the capacity on the reference prompt: 0 (mmap) 1.66 s; 280 1.55 s /
+  18.7% hit / 11.34 GB read; 512 1.50 s / 36.7% / 8.82 GB; 2,048 1.63 s /
+  53.7% / 6.46 GB; 4,096 1.76 s / 53.7% / 6.46 GB; 8,192 5.73 s / 53.7% /
+  6.46 GB; 16,384 thrashes. Past 2,048 the arena reads the SAME bytes and
+  costs more. The plan's 21,425 slots (71.6 GB) alongside the 63 GB of mapped
+  shards failed the first engine turn with
+  `kIOGPUCommandBufferCallbackErrorOutOfMemory`, which is what the cap fixes.
+  `NemoChonkArenaCapacity` owns the rule, the floor (one visit's routing) and
+  the `dynamoe_nemochonk_arena_slots` override seam.
+
 ### Phase 6: Vision
 
 **Work**

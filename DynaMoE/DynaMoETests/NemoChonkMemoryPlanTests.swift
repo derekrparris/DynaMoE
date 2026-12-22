@@ -152,6 +152,51 @@ final class NemoChonkMemoryPlanTests: XCTestCase {
         XCTAssertEqual(plan.affordableExpertSlots(physicalGB: 0.01), 1)
     }
 
+    /// The arena's capacity is the measured saturation point, not the plan's
+    /// 21,425 slots: past 2,048 the arena reads the same bytes and costs more,
+    /// and 21,425 (71.6 GB) alongside the 63 GB of mapped shards failed the
+    /// first engine turn with an out-of-memory command buffer.
+    func testTheArenaCapacityIsCappedAtItsMeasuredSaturation() throws {
+        let plan = try publishedPlan()
+        let planned = plan.affordableExpertSlots(physicalGB: 128)
+        XCTAssertGreaterThan(planned, NemoChonkArenaCapacity.measuredSaturationSlots)
+        let slots = NemoChonkArenaCapacity.slots(
+            planned: planned, ceilingSlots: 24_000, minimum: 10
+        )
+        XCTAssertEqual(slots, NemoChonkArenaCapacity.measuredSaturationSlots)
+        // A machine that cannot afford the saturation point gets what it can.
+        XCTAssertEqual(
+            NemoChonkArenaCapacity.slots(planned: 512, ceilingSlots: 24_000, minimum: 10),
+            512
+        )
+        // The ceiling wins over the plan.
+        XCTAssertEqual(
+            NemoChonkArenaCapacity.slots(planned: 21_425, ceilingSlots: 100, minimum: 10),
+            100
+        )
+        // The floor is one visit's routing: below it the arena would alias two
+        // experts of one block onto one slot.
+        XCTAssertEqual(
+            NemoChonkArenaCapacity.slots(planned: 1, ceilingSlots: 24_000, minimum: 10),
+            10
+        )
+        // An override is honoured, still held under the ceiling.
+        XCTAssertEqual(
+            NemoChonkArenaCapacity.slots(
+                planned: 21_425, ceilingSlots: 24_000, override: 4096, minimum: 10
+            ),
+            4096
+        )
+        XCTAssertEqual(
+            NemoChonkArenaCapacity.slots(
+                planned: 21_425, ceilingSlots: 100, override: 4096, minimum: 10
+            ),
+            100
+        )
+        XCTAssertTrue(NemoChonkArenaCapacity.holdsOneVisit(ceilingSlots: 10, minimum: 10))
+        XCTAssertFalse(NemoChonkArenaCapacity.holdsOneVisit(ceilingSlots: 9, minimum: 10))
+    }
+
     func testTheDescriptionNamesEveryTerm() throws {
         let plan = try publishedPlan()
         let line = plan.describe(expertSlots: 100)
