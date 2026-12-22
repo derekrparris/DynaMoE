@@ -2113,12 +2113,12 @@ public final class CompletionEngine: @unchecked Sendable {
                 } else {
                     DiagLog.warning("nemochonk.conformance", NemoChonkConformance.diagnosticLine)
                 }
+                let plan = NemoChonkMemoryPlan.make(
+                    config: nemoConfig, catalog: catalog, contextLength: contextLength
+                )
                 DiagLog.info(
                     "nemochonk.plan",
-                    "provisioned \(contextLength) position(s): dense "
-                        + String(format: "%.2f GB", denseGB)
-                        + ", KV \(NemoChonkContextBudget.hostBytesPerPosition(nemoConfig)) B/position, "
-                        + "fixed state \(NemoChonkContextBudget.fixedStateBytes(nemoConfig)) B"
+                    plan.describe(expertSlots: plan.affordableExpertSlots(physicalGB: physicalGB))
                 )
             }
             guard let forward else {
