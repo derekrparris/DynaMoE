@@ -1,15 +1,16 @@
 # Mistral 5 Nano (NemoChonk): Native Support Plan
 
-**Status (2026-12-22):** Phases 0-4 landed and every Phase 4 exit gate is
+**Status (2026-12-22):** Phases 0-5 landed and every Phase 5 exit gate is
 verified on the published checkpoint. A real chat turn runs end to end on the
 host through `CompletionEngine.launchTurn` (28 s for 2 tokens after the BLAS
 vectorization, first token 34 = `[THINK]`), the tool contract is wired through
 the harness, the formatter, both server routes and history replay, and both
 API protocols answer a tool request streaming and non-streaming with the
-follow-up history rendered as the v15 template. Phase 5 is IN PROGRESS: the
-host half is done (prefix reuse, the memory plan, the chunked-prefill gates);
-the device graph — `NemoChonkMetalForward`, the expert arena, the Metal
-kernels — is not built.
+follow-up history rendered as the v15 template. Phase 5 is DONE: the host half
+(prefix reuse, the memory plan, the chunked-prefill gates) and the device half
+(`NemoChonkMetalForward` with 22 Metal kernels, the 47.92 GB expert arena) are
+built, and the device graph matches the host at every block on the host's own
+calibrated bars. Phase 6 (vision) is not started.
 
 The family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt
 renders, and the launch now takes its own branch (`NemoChonk/`) instead of
@@ -789,11 +790,13 @@ as an object and serialized).
 - A chunk size never changes what runs.
 - The arena's hit rate and pread time are measured on the published checkpoint.
 
-**Recorded 2026-12-22: IN PROGRESS. The host half is done; the device graph is
-not built.**
+**Recorded 2026-12-22: DONE. The host half and the device half are both
+built, and every exit gate is verified on the published checkpoint.**
 
 Landed as `53b88d8` (prefix reuse), `0be93b7` (the memory plan), `d5844cc`
-(the chunk-size and progress gates).
+(the chunk-size and progress gates), `e06cc68` (the E4M3 subnormal sign fix),
+`6bc47eb` (the device graph), `2f046a0` (the expert arena), `bcae37d` (the
+device resume gates).
 
 - **Prefix reuse on the host** (`53b88d8`): `NemoChonkSequenceState` carries
   `tokenHistory` (appended by `forwardToken`, cleared by `reset`), and
@@ -819,12 +822,55 @@ Landed as `53b88d8` (prefix reuse), `0be93b7` (the memory plan), `d5844cc`
   tokens, finish reason and positions), and the progress callback reports
   positions relative to the reused prefix.
 
-Still to build: `NemoChonkMetalForward`, the expert arena (47.92 GB routed
-experts, 0.936 GB touched per position), the Metal kernels (0 nemo shaders
-today), and the device-side gates (device matches the host at every block;
-a follow-up turn resumes its prefix and matches a fresh prefill; a cancelled
-turn resumes exactly its committed prefix; the arena's hit rate and pread
-time measured on the published checkpoint).
+- **The device graph** (`6bc47eb`): `NemoChonkMetalForward`, conforming to
+  `NemoChonkPositionForward` so the turn runner, the prefix-reuse rule and the
+  chunked-prefill contracts are the same code the host graph runs under. 22
+  new kernels in `ComputeShaders.metal` (0 -> 22 nemo shaders): the
+  wide-residual read/write with their BF16 rounding points, the GDP width-4
+  convolution + gates + Householder delta rule + gated RMSNorm, the indexer's
+  scores and the sparse attention over the selected rows, the MoE router, the
+  MXFP4 GEMV and down-accumulate, the clamped-ReLU², the MXFP8 load-time
+  conversion, LayerNorm/RMSNorm and the embedding seed.
+  `NemoChonkDeviceWeights` binds the shard mappings directly; a weight with a
+  `qscale_weight` partner is converted ONCE at first use to the BF16 value the
+  reference's load-time conversion produces (BF16-exact: E4M3 has 3 mantissa
+  bits and the scale is a power of two). The router's top-k and the indexer's
+  top-k stay host-side: both decide which bytes a kernel reads next.
+  The gate (`NemoChonkDeviceParityTests`, opt-in, 16 tokens, 27 s) passes on
+  the host's own calibrated bars: logits max abs 0.249 / mean 0.033 (bars
+  0.5 / 0.08), argmax + top-5 exact, hidden max abs 0.50 / mean 0.038 (bars
+  0.7 / 0.08), block 0 streams 0.0078 (bar 0.02), router worst symmetric
+  difference 2 and worst weight gap 0.0094 (bar 0.05), indexer selections
+  exact at all 8 sparse blocks. The one expert swap (block 32: 17 @ 0.182 vs
+  89 @ 0.169) is a 0.012 near-tie, printed by the gate.
+- **The expert arena** (`2f046a0`): 2,048 slots of 3,342,336 B (one expert's
+  four tensors: w1 weight + scale, w2 weight + scale), filled by `pread` from
+  the shard files and evicted LRU. Measured on the published checkpoint over
+  the 16-token reference prompt: hit rate 53.7% (the reuse measurement
+  predicted 53.8%), 6.46 GB read in 319 ms = 20.2 GB/s, 16 tokens in 2.07 s =
+  0.13 s/token, and the arena path vs the mmap path is bit-identical (logits
+  max abs 0.0). `NemoChonkExpertArenaTests` pins the slot geometry against the
+  checkpoint's own shapes.
+- **The device resume gates** (`bcae37d`): a follow-up turn resumes its
+  prefix and matches a fresh prefill (logits max abs 0.0, argmax equal); a
+  cancelled turn resumes exactly its committed prefix (logits max abs 0.0).
+  `NemoChonkDeviceResumeTests`, 2 cases, opt-in.
+
+Also fixed while building the device half (`e06cc68`): `roundToE4M3` rounded
+the SIGNED value for the subnormal arm and then negated it again, so every
+negative subnormal came back positive (`roundToE4M3(-0.001)` was
++0.001953125). The reference's `e4m3_round` is symmetric. Measured on the
+published checkpoint, 1.5-2.8% of the down-projection weights land in that
+range (ffn.w2 1.53%, shared w2 2.79%). 12 cases in `NemoChonkElementTests`
+pin BF16's round-to-nearest-even, E4M3's symmetry/saturation/idempotence, the
+UE8M0 byte as a power of two, and the E2M1 nibble order.
+
+Every Phase 5 exit gate is verified on the published checkpoint: device
+matches the host at every block within the calibrated bars with selected
+expert ids exact (one near-tie swap within the host's own bar); a follow-up
+turn resumes its prefix and matches a fresh prefill; a cancelled turn resumes
+exactly its committed prefix; a chunk size never changes what runs; the
+arena's hit rate and pread time are measured.
 
 ### Phase 6: Vision
 
