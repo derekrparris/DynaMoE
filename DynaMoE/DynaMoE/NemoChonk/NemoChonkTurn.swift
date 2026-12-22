@@ -107,13 +107,32 @@ public extension NemoChonkPositionForward {
 
 extension NemoChonkCPUForward: NemoChonkPositionForward {
     // `positionLimit` and `storedPositions` are already declared on the class.
-    /// The host forward cannot unwind its GDP recurrence or its sparse K/V
-    /// rows to a shorter prefix: the recurrent state after N tokens is not
-    /// recoverable from the token ids without replaying them. So a prefix is
-    /// never reused (`reusablePrefix` stays the protocol's 0) and `rollback`
-    /// stays the protocol's `reset`. A resumed turn therefore re-prefills in
-    /// full, which is merely slower -- the alternative is a cache holding two
-    /// sequences with no error anywhere.
+
+    /// What the host cache provably holds: the sequence's own token history
+    /// against the prompt. See `NemoChonkSequenceState.reusablePrefix`.
+    public func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int {
+        sequence.reusablePrefix(proposedPrefix: proposedPrefix, promptTokenIds: promptTokenIds)
+    }
+
+    /// Whether `rollback(to:)` would leave EXACTLY the state a fresh run to
+    /// `positions` holds. Only the no-op target is exact: the GDP recurrence
+    /// cannot be unwound. The turn runner reads this before calling `rollback`,
+    /// and a false answer sends it to `reset()` instead.
+    public func rollbackIsExact(to positions: Int) -> Bool {
+        sequence.rollbackIsExact(to: positions)
+    }
+
+    /// Drops the sequence so the next forward starts at position 0.
+    ///
+    /// A shorter target is not reachable exactly (see `rollbackIsExact`), so
+    /// this is `reset()`: a cache left holding rows past the reuse point is two
+    /// mixed sequences, and re-prefilling is merely slower.
+    public func rollback(to positions: Int) {
+        guard positions == sequence.positions else {
+            reset()
+            return
+        }
+    }
 }
 
 // MARK: - Runner

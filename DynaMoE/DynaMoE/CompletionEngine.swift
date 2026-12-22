@@ -2127,11 +2127,20 @@ public final class CompletionEngine: @unchecked Sendable {
                 )
             }
 
-            // The host forward cannot unwind its GDP recurrence or its sparse
-            // K/V rows, so `reusablePrefix` answers 0 and the prompt is
-            // prefilled in full. The pin is still recorded below, so a later
-            // phase that can prove a prefix has the history to compare against.
-            let reusablePrefix = 0
+            // What the cached forward provably holds: its own token history
+            // against this prompt. The pin proposes; the forward decides (the
+            // history is the authority, and the answer is either the whole
+            // stored sequence or nothing, because the GDP recurrence cannot be
+            // unwound). A prompt that diverges inside the stored sequence
+            // re-prefills in full.
+            let nemoPromptIdsForReuse = request.promptTokenIds.map { Int($0) }
+            let reusablePrefix = forward.reusablePrefix(
+                proposedPrefix: PrefixCacheManager.shared.findCommonPrefix(
+                    promptTokenIds: request.promptTokenIds,
+                    sessionId: request.sessionId
+                ),
+                promptTokenIds: nemoPromptIdsForReuse
+            )
             let prep = TurnPrepInfo(
                 prefixTokensReused: reusablePrefix,
                 promptTokenCount: request.promptTokenIds.count,

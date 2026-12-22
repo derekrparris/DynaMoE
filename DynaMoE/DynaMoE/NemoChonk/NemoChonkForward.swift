@@ -114,6 +114,13 @@ nonisolated public final class NemoChonkSequenceState {
     public var gdp: [NemoChonkGDPState]
     public var sparse: [NemoChonkSparseState]
     public var positions: Int = 0
+    /// The token ids this sequence actually forwarded, one per position.
+    ///
+    /// The history is what `reusablePrefix` compares a new prompt against: a
+    /// session key or a matching id prefix is not evidence that the state is
+    /// the same sequence (two conversations can share one), so the history is
+    /// the authority. Appended by `forwardToken`; cleared by `reset`.
+    public var tokenHistory: [Int] = []
 
     public init(config: NemoChonkConfig, maxPositions: Int) {
         self.config = config
@@ -155,6 +162,43 @@ nonisolated public final class NemoChonkSequenceState {
             state.count = 0
         }
         positions = 0
+        tokenHistory.removeAll(keepingCapacity: true)
+    }
+
+    /// How much of `promptTokenIds` is provably resident: the sequence's own
+    /// token history against the prompt.
+    ///
+    /// The history is the authority, not the session key or a matching id
+    /// prefix -- two conversations can share one. And the answer is either the
+    /// WHOLE stored sequence or nothing: the sparse K/V rows are position-
+    /// indexed and could be truncated, but the GDP recurrence and its
+    /// convolution history cannot be unwound (the state after N tokens is not
+    /// recoverable from the ids without replaying them). So a prompt that
+    /// diverges anywhere inside the stored sequence gets 0 and the turn
+    /// re-prefills in full, which is merely slower; the alternative is a cache
+    /// holding two sequences with no error anywhere.
+    ///
+    /// The last prompt position is always run (its logits are the first draw's),
+    /// so a prompt that is exactly the stored sequence gets `stored - 1`.
+    public func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int {
+        let stored = positions
+        guard stored > 0, tokenHistory.count == stored else { return 0 }
+        // The caller's proposal is advisory; the sequence's own history decides.
+        let cap = max(0, min(proposedPrefix, stored, promptTokenIds.count - 1))
+        guard cap == stored else { return 0 }
+        for index in 0..<stored where tokenHistory[index] != promptTokenIds[index] {
+            return 0
+        }
+        return stored
+    }
+
+    /// Whether `rollback(to:)` would leave EXACTLY the state a fresh run to
+    /// `positions` holds.
+    ///
+    /// Only the no-op target is exact: the GDP recurrence cannot be unwound, so
+    /// any shorter target would be a state the model could not have reached.
+    public func rollbackIsExact(to positions: Int) -> Bool {
+        positions == self.positions
     }
 }
 
@@ -835,6 +879,7 @@ nonisolated public final class NemoChonkCPUForward {
         }
         let hidden = try forwardHidden(position: position)
         sequence.positions = position + 1
+        sequence.tokenHistory.append(token)
         lastHidden = hidden
         return try weights.logits(hidden)
     }

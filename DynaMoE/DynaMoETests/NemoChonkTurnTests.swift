@@ -169,4 +169,38 @@ final class NemoChonkTurnTests: XCTestCase {
         XCTAssertEqual(forward.calls, [0, 1, 2, 3, 4])
         XCTAssertEqual(forward.storedPositions, 5)
     }
+
+    /// A forward that can resume skips the prefix it holds: the prefill starts
+    /// at the reused count, and the last prompt position is always run.
+    func testAResumableForwardSkipsItsPrefix() throws {
+        let forward = ScriptedForward(script: [0, 1])
+        forward.promptLength = 5
+        forward.canResume = true
+        let output = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3, 4, 5], prefixTokens: 3,
+            settings: .init(maxTokens: 10), sample: sample, decode: decode
+        )
+        XCTAssertEqual(output.prefixTokensReused, 3)
+        // Positions 0..2 were skipped; the prefill ran 3 and 4, then the
+        // generated tokens at 5 and 6.
+        XCTAssertEqual(Array(forward.calls.prefix(2)), [3, 4])
+        // The scripted forward emits script[0] at the last prompt position,
+        // script[1] at the next, then EOS.
+        XCTAssertEqual(output.generatedTokenIds, [0, 1, 2])
+        XCTAssertEqual(output.finishReason, .eos)
+    }
+
+    /// A forward that cannot resume ignores the proposal: the prefill runs the
+    /// whole prompt.
+    func testANonResumableForwardIgnoresTheProposal() throws {
+        let forward = ScriptedForward(script: [0])
+        forward.promptLength = 5
+        forward.canResume = false
+        let output = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3, 4, 5], prefixTokens: 3,
+            settings: .init(maxTokens: 10), sample: sample, decode: decode
+        )
+        XCTAssertEqual(output.prefixTokensReused, 0)
+        XCTAssertEqual(Array(forward.calls.prefix(5)), [0, 1, 2, 3, 4])
+    }
 }
