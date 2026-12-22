@@ -49,6 +49,15 @@ enum TestServerPort {
     static let deepSeekReplyBudget = 8820
     static let deepSeekModelId = 8821
 
+    // MARK: - NemoChonk tool turn (8822 - 8825)
+
+    /// One port per protocol shape, so no case inherits a listener a previous
+    /// one left behind.
+    static let nemochonkToolChat = 8822
+    static let nemochonkToolMessages = 8823
+    static let nemochonkToolStreamChat = 8824
+    static let nemochonkToolStreamMessages = 8825
+
     /// Every port above. `TestServerPortTests` walks this, so an entry that is
     /// added without being listed here (and an entry that duplicates another) is
     /// what the case catches.
@@ -71,6 +80,10 @@ enum TestServerPort {
         deepSeekLogitBias,
         deepSeekReplyBudget,
         deepSeekModelId,
+        nemochonkToolChat,
+        nemochonkToolMessages,
+        nemochonkToolStreamChat,
+        nemochonkToolStreamMessages,
     ]
 }
 
