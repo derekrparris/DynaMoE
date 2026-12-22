@@ -190,6 +190,49 @@ final class NemoChonkTurnTests: XCTestCase {
         XCTAssertEqual(output.finishReason, .eos)
     }
 
+    /// A chunk size never changes WHAT runs: the same prompt and script under
+    /// chunk 1, 3 and 100 produce the same tokens, the same finish reason and
+    /// the same positions forwarded.
+    func testAChunkSizeNeverChangesWhatRuns() throws {
+        func run(chunk: Int) throws -> (ids: [UInt32], finish: TurnFinishReason, calls: [Int]) {
+            let forward = ScriptedForward(script: [0, 1, 2])
+            forward.promptLength = 7
+            let output = try NemoChonkTurnRunner.run(
+                forward: forward, promptTokenIds: [1, 2, 3, 4, 5, 6, 7],
+                prefillChunk: chunk, settings: .init(maxTokens: 10),
+                sample: sample, decode: decode
+            )
+            return (output.generatedTokenIds, output.finishReason, forward.calls)
+        }
+        let one = try run(chunk: 1)
+        let three = try run(chunk: 3)
+        let hundred = try run(chunk: 100)
+        XCTAssertEqual(one.ids, three.ids)
+        XCTAssertEqual(one.ids, hundred.ids)
+        XCTAssertEqual(one.finish, three.finish)
+        XCTAssertEqual(one.finish, hundred.finish)
+        XCTAssertEqual(one.calls, three.calls)
+        XCTAssertEqual(one.calls, hundred.calls)
+        XCTAssertEqual(one.finish, .eos)
+    }
+
+    /// The progress callback reports positions relative to the reused prefix,
+    /// and the final report is the whole prefill.
+    func testThePrefillProgressIsRelativeToTheReusedPrefix() throws {
+        let forward = ScriptedForward(script: [0])
+        forward.promptLength = 5
+        forward.canResume = true
+        var reports: [(Int, Int)] = []
+        _ = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3, 4, 5], prefixTokens: 3,
+            prefillChunk: 1, settings: .init(maxTokens: 10), sample: sample, decode: decode,
+            onPrefill: { done, total in reports.append((done, total)) }
+        )
+        // Two positions ran (3 and 4), one per chunk.
+        XCTAssertEqual(reports.map { $0.0 }, [1, 2])
+        XCTAssertEqual(reports.map { $0.1 }, [2, 2])
+    }
+
     /// A forward that cannot resume ignores the proposal: the prefill runs the
     /// whole prompt.
     func testANonResumableForwardIgnoresTheProposal() throws {
