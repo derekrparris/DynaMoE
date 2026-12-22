@@ -352,13 +352,15 @@ DynaMoE/
 ├── Benchmarks/                     # Headless decode benchmark (dynamoe_stream_bench.swift)
 │                                   #   and the PERF_FINDINGS measurement journal
 ├── Tools/                          # Sparkle release/appcast scripts (appcast/, sparkle-*),
-│                                   #   install_profile.py, plan_lint.py (checks the Inkling 2
-│                                   #   plan against the tree), and the per-family golden/probe
-│                                   #   scripts (dsv41_*.py, inkling2_*.py, nb43_goldens.py)
+│                                   #   install_profile.py, plan_lint.py (checks the support plans
+│                                   #   against the tree), and the per-family golden/probe
+│                                   #   scripts (dsv41_*.py, inkling2_*.py, nemochonk_goldens.py,
+│                                   #   nb43_goldens.py)
 ├── Skills/                         # Starter skills (subq-decisions), byte-identical to the embedded copy
 ├── SETTINGS_GUIDE.md               # Complete Settings documentation & hardware tuning guide
 ├── SUBAGENTS.md                    # Subagent runtime design and working document
 ├── INKLING_2_MINI_SUPPORT_PLAN.md   # Inkling 2 port plan and its phase records
+├── NEMOCHONK_SUPPORT_PLAN.md        # Mistral 5 Nano port plan and its phase records
 └── README.md
 ```
 

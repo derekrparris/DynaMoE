@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Check the claims INKLING_2_MINI_SUPPORT_PLAN.md makes about this tree.
+"""Check the claims a support plan makes about this tree.
+
+Two plans are checked: INKLING_2_MINI_SUPPORT_PLAN.md (the Inkling 2 port) and
+NEMOCHONK_SUPPORT_PLAN.md (the Mistral 5 Nano port).  The Inkling plan carries
+a global slice sequence; the NemoChonk plan is phase-only, so the slice checks
+are skipped for a plan that declares no slice headings at all (and the
+non-vacuity floor is applied only to the plan that has them).
 
 The plan is 6,000 lines of forward-looking prose that outlives the code it
 describes, and four of the checks below each fire on a defect that had already
@@ -146,10 +152,11 @@ def check_paths(plan, root):
     """
     findings = []
     prefixes = ["", "DynaMoE/", "DynaMoE/DynaMoE/", "DynaMoE/DynaMoE/Inkling2/",
-                "DynaMoE/DynaMoE/DeepSeekV41/", "DynaMoE/DynaMoETests/"]
+                "DynaMoE/DynaMoE/DeepSeekV41/", "DynaMoE/DynaMoE/NemoChonk/",
+                "DynaMoE/DynaMoETests/"]
     path_pattern = re.compile(
         r"`((?:DynaMoE/)?(?:DynaMoETests/|DynaMoE/)?"
-        r"(?:Inkling2|DeepSeekV41)[A-Za-z0-9_/]*\.swift)[^`]*`"
+        r"(?:Inkling2|DeepSeekV41|NemoChonk)[A-Za-z0-9_/]*\.swift)[^`]*`"
     )
     checked = 0
     for number, line in enumerate(plan.split("\n"), start=1):
@@ -209,10 +216,13 @@ def check_numbering(plan):
     """
     findings = []
     headings = [int(n) for n in re.findall(r"^### Slice (\d+):", plan, re.M)]
-    # A document whose slice headings were demoted (or never written) makes the
-    # whole check vacuous: it printed `0 slice heading(s) ... 0 finding(s)` and
-    # exited 0 with every heading at `####`, which is the same silent-zero shape
-    # the plan's own section 6 warns about for a test filter.
+    # A plan that never used the slice sequence (the NemoChonk plan is
+    # phase-only) has nothing to check here; the Inkling plan's headings were
+    # demoted once and that must still be a finding, so the check is skipped
+    # only when the document has no slice heading AND no slice record at all.
+    has_slice_record = re.search(r"\*\*(?:Progress|Status): [A-Za-z0-9 ,]*?slice \d+", plan) is not None
+    if not headings and not has_slice_record:
+        return findings, 0, 0, 0
     if not headings:
         findings.append(
             "no `### Slice N:` headings: the global slice sequence cannot be checked at all"
@@ -330,7 +340,10 @@ def main():
         findings.append("no file path found: the plan may have lost its file references")
     if tools == 0:
         findings.append("no Tools/ script found: the plan may have lost its tooling section")
-    if headings == 0:
+    # Only a plan that USES the slice sequence can lose it. The NemoChonk plan
+    # is phase-only: it has no slice heading and no slice record, and its prose
+    # says "the next slice" without ever numbering one.
+    if headings == 0 and (global_records > 0 or local_records > 0):
         findings.append("no slice heading found: the plan may have lost its slice records")
 
     print(

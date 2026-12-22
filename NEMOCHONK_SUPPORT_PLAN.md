@@ -1,0 +1,803 @@
+# Mistral 5 Nano (NemoChonk): Native Support Plan
+
+**Status (2026-12-21):** Phases 0-2 landed. Phase 3 — the `CompletionEngine` branch
+that makes a chat turn run end to end on the host — is the next slice.
+
+**No NemoChonk turn has ever run through `CompletionEngine.launchTurn`.** The
+family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt renders
+— and then the launch falls through to the generic branch, which cannot bind
+this graph: `tok_embeddings.weight` matches none of `GenericRoleTensors`'
+embedding predicates, so the turn dies on `Embedding weight tensor not found.`
+That is a fail-closed accident, not a refusal by name, and it is the first thing
+Phase 3 replaces.
+
+## How to use this document
+
+Implement the phases in order and do not mark a phase complete until every exit
+gate passes. Record measured results and deviations in this file. Keep the fast,
+model-independent tests separate from the opt-in real-checkpoint tests. Preserve
+native numerics and fail closed on unsupported checkpoint changes; plausible
+text is not evidence that a graph is correct.
+
+"Full support" in this plan means native execution of this exact checkpoint with:
+
+- text and still-image input;
+- its original MXFP8 dense weights and packed MXFP4 routed experts, not a
+  converted replacement;
+- prefill, decode, cancellation, stop handling, prefix reuse, and long-context
+  memory planning;
+- chat, reasoning effort, tool calling and agent continuations;
+- the in-app composer plus OpenAI and Anthropic routes, streaming and
+  non-streaming;
+- optimized Metal kernels and a packed-expert residency/streaming policy.
+
+The MTP head, audio, and alternate GGUF/MLX requantizations are separate
+follow-up projects. Do not silently substitute them for this checkpoint.
+
+## 1. The checkpoint
+
+### 1.1 Identity and files
+
+`mistralai/NemoChonk-Nano-95B-A7B-Preview`, hub snapshot
+`001e8a39c5a0559a4da5683056bcc5547f0a2a18`.
+
+This family is unlike every other one in the repo in one structural way: **it
+ships no `config.json`**. The snapshot carries `params.json` (the training
+config's own field names), `tekken.json` (the tokenizer), and
+`consolidated.safetensors.index.json` over four shards. `ModelConfig.load`
+returns nil for it, which is why `ModelConfig.nemoChonkBridge` exists: it
+synthesizes a minimal `ModelConfig` with `model_type: "mistral_large5"` and
+`architectures: ["MistralLarge5ForConditionalGeneration"]` so every
+`modelConfig?.isX` gate in the app can answer.
+
+| | |
+|---|---|
+| tensors in the index | 60,861 |
+| bytes on disk | 63.28 GB |
+| trunk tensors (the catalog's required set) | 58,504 |
+| vision sidecar | 276 tensors, 3.339 GB |
+| MTP sidecar | 2,081 tensors, 1.878 GB |
+| shards | 4 (`consolidated-0000{1..4}-of-00004.safetensors`) |
+
+### 1.2 Geometry
+
+| field | value |
+|---|---|
+| `dim` | 3072 |
+| `n_layers` (SUBlayers) | 72 |
+| decoder blocks | 40 |
+| `head_dim` | 256 |
+| `n_heads` / `n_kv_heads` | 16 / 1 |
+| `hidden_dim` | 12288 |
+| `vocab_size` | 262144 |
+| `max_position_embeddings` | 1,048,576 |
+| `norm_eps` | 1e-5 |
+| `ffn_type` | `squared_relu`, clamp scale 16.0 |
+| `nope` | `nope` (no RoPE anywhere) |
+| `tied_embeddings` | false |
+
+### 1.3 The block schedule
+
+`hybrid_layer_pattern` is 72 characters, one per SUBLAYER, not per layer:
+
+```
+M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-
+```
+
+`M` is a Gated DeltaProduct linear-attention mixer, `*` a sparse full-attention
+(DSA) mixer, `-` a dense FFN and `E` a MoE FFN. A feed-forward belongs to the
+mixer immediately before it; a mixer followed by another mixer has no FFN.
+
+- 40 blocks: **32 GDP mixers, 8 sparse** (blocks 3, 7, 12, 17, 22, 27, 32, 36).
+- **28 MoE FFNs, 4 dense FFNs, 8 blocks with no FFN at all.**
+- `dsa.sharing` is `full` on the 8 sparse sublayers and `off` everywhere else:
+  no cross-layer indexer sharing, and the decoder refuses any other answer.
+- **Megatron naming**: a MoE block's FFN tensors live at the MIXER's sublayer
+  index (`layers.5.*` holds block 3's sparse attention AND its MoE FFN), while
+  a dense block's FFN gets its own `-` position. A catalog that assumed the `E`
+  position reports 57,000 missing tensors.
+
+### 1.4 Storage and arithmetic
+
+- **BF16** dense weights, norms, embeddings, unembedding.
+- **MXFP8** (E4M3 values + UE8M0 block-32 scale) on the sparse blocks' `wq`,
+  `wk`, `wv`, `wo` and the indexer's `wq_b` — the only projections that carry a
+  `qscale_weight` partner.
+- **Packed MXFP4** (E2M1 nibbles, low nibble = even index, e8m0 block-32 scale)
+  on the 28 x 512 routed experts.
+- `dsa.fp8_indexer: true` and `dsa.fp8_kv_cache: true`. The host forward stores
+  FP32 K/V and computes FP32 indexer scores; `NemoChonkForwardOptions.fp8Indexer`
+  exists and is not read.
+- `quantization`: `qformat_weight: fp8_e4m3`, `qscheme_weight: BLOCK`,
+  `block_size_in: 32`, `use_ue8m0_for_qscales: true`, `qdynamic_act: true`,
+  `quantize_attn_projections: true`, `quantize_indexer_q_projection: true`.
+
+### 1.5 Cache and memory
+
+| term | bytes |
+|---|---|
+| KV per position | **8,192** (8 sparse blocks x 2 x 1 KV head x 256 x 2 B) |
+| KV at 1,000 positions | 8.19 MB |
+| KV at 32K / 1M positions | 268 MB / 8.19 GB |
+| GDP recurrent state per block | 786,432 (24 x 64 x 128 x 4 B) |
+| GDP recurrent state, 32 blocks | **25.17 MB** |
+| GDP conv state per block | 202,752 ((3072+9216+4608) x 3 x 4 B) |
+| GDP conv state, 32 blocks | **6.49 MB** |
+| fixed recurrent state | **31.65 MB** |
+
+Per position read, at the published widths:
+
+| term | bytes |
+|---|---|
+| dense trunk (GDP + sparse + dense FFN + MoE non-expert + shared) | 10.238 GB |
+| routed experts (10 of 512 x 28 layers x 3.34 MB) | 0.936 GB |
+| unembedding head | 1.611 GB |
+| **total per position** | **12.785 GB** |
+
+The routed-expert bank is 47.92 GB — 76% of the checkpoint — and one position
+touches 0.936 GB of it. That is the number the expert arena exists to manage.
+
+## 2. Architecture
+
+### 2.1 The graph, in one paragraph
+
+One position walks 40 blocks. The residual is **THREE streams** (`num_residuals:
+3`), not one. A block reads its mixer input by mixing the streams with
+`sigmoid(read_logit)` and RMS-norming the mix; it writes its mixer output back
+with `x = x * (1 - max_forget * sigmoid(-retention_logit)) + update * 2 *
+sigmoid(write_logit)`, rounded to BF16. A block with an FFN writes the mixer
+update FIRST, reads the FFN input from the updated streams, then writes the FFN
+update. A MoE block reads its ROUTER input from a SECOND wide-residual read
+(`shortcut_moe_reader.read_logit` + `shortcut_moe_pre_norm`) taken at block
+input, not from the FFN-normed input: the shared experts see the FFN input, the
+router and the routed experts see the shortcut.
+
+### 2.2 The two mixers
+
+**GDP (32 blocks)** — `MistralGDPAttention.forward`:
+
+1. `wq` (3072 x 3072), `wk` (9216 x 3072), `wv` (4608 x 3072), `wo_gate`
+   (1536 x 3072).
+2. `w_decay` (24 x 3072) and `w_beta` (72 x 3072).
+3. A causal width-4 convolution over the concatenated `[q|k|v]` channels, then
+   SiLU, FP32 accumulation.
+4. `g = -exp(A_log) * softplus(decay + dt_bias)`, softplus linear above 20;
+   `beta = sigmoid`.
+5. Three Householder steps: one decay per token on the FIRST step only;
+   `kq = l2norm(k_j)`; `u = S kq`; `S += beta_j * (v_j - u) (x) kq`.
+6. `out = S (l2norm(q) * 256^-0.5)`; RMSNormGated(group 64,
+   norm_before_gate=false, silu) on `(output, gate)`; `wo`.
+
+**Sparse MQA (8 blocks)** — `MistralSparseMQAAttention.forward`:
+
+1. `wq` (4096 x 3072) -> 16 heads of 256; `wk` / `wv` (256 x 3072) -> ONE KV
+   head of 256 each. NoPE, scale 256^-0.5.
+2. The lightning indexer scores every causal position: `q_in = LayerNorm(x)`,
+   `q = wq_b(q_in)` (4 x 128), `k = k_norm(wk(x))` (128),
+   `w = weights_proj(x) * 128^-0.5 * 4^-0.5`, and
+   `score = sum_h ReLU(q_h . k) * w_h`.
+3. Causal top-2048 by score (ties break by lower position); the main attention
+   runs softmax over the selected rows only.
+
+### 2.3 The FFNs
+
+**Dense (4 blocks)** — `w1` (12288 x 3072), `w2` (3072 x 12288), clamped
+ReLU-squared: `relu(16 * tanh(x/16))^2` in FP32, rounded to BF16 at the OUTPUT.
+
+**MoE (28 blocks)** — 512 experts, top-10, `routed_scale` 3.16:
+
+1. `gate` (512 x 3072) on the shortcut; `keys = sigmoid(logits) + router_biases`
+   (score space), top-10; `weights = sigmoid(logits)` renormalized.
+2. Routed experts are LATENT: `routed_expert_down_proj` (768 x 3072) ->
+   `routed_expert_norm` (768) -> per-expert `w1` (4096 x 384 packed MXFP4) ->
+   clamped ReLU-squared -> per-expert `w2` (768 x 2048 packed) ->
+   `routed_expert_up_proj` (3072 x 768).
+3. One shared expert (`shared_experts.w1` 4096 x 3072, `w2` 3072 x 4096),
+   clamped ReLU-squared, on the FFN-normed input.
+
+### 2.4 The v15 template
+
+```
+<s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]
+[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]...[/INST]
+[THINK]...[/THINK]answer</s>[TOOL_CALLS]name[ARGS]{json}[TOOL_RESULTS]...[/TOOL_RESULTS]
+```
+
+- Order: BOS -> system -> tools -> settings -> turns. `[MODEL_SETTINGS]` is
+  ALWAYS present; effort is `low` / `high` / `max`, default `high`.
+- A completed assistant turn ends `[end-token]` with no space; there is no
+  assistant prefix (generation starts after the last `[/INST]`).
+- Calls carry NO id; several calls concatenate, one `[end-token]` after the
+  last, then one `[TOOL_RESULTS]` block per result.
+- The tools block uses Python `json.dumps` spelling: `", "` / `": "`
+  separators, codepoint-sorted keys, `3.0` not `3`, `ensure_ascii=False`.
+
+Special token ids: 0 `<unk>`, 1 `[end-token]`, 2 `[end-token]` (EOS), 3 `[INST]`,
+4 `[/INST]`, 5/6 `[AVAILABLE_TOOLS]`/`[/AVAILABLE_TOOLS]`, 7/8
+`[TOOL_RESULTS]`/`[/TOOL_RESULTS]`, 9 `[TOOL_CALLS]`, 10 `[IMG]`, 12
+`[IMG_BREAK]`, 13 `[IMG_END]`, 17/18 `[SYSTEM_PROMPT]`/`[/SYSTEM_PROMPT]`, 32
+`[ARGS]`, 33 `[CALL_ID]`, 34/35 `[THINK]`/`[/THINK]`, 36/37
+`[MODEL_SETTINGS]`/`[/MODEL_SETTINGS]`.
+
+### 2.5 The vision tower
+
+Pixtral-shaped, 30 layers, `hidden_size` 2048, `intermediate_size` 6144, 16
+heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
+`mm_projector_id: "patch_merge"`, `add_pre_mm_projector_layer_norm: true`,
+`projector_gelu_tanh_approximate: true`. Tensor names: `vision_encoder.patch_conv`,
+`vision_encoder.ln_pre`, `vision_encoder.transformer.layers.N.{attention,attention_norm,ffn_norm,feed_forward}`,
+`patch_merger.merging_layer`, `pre_mm_projector_norm`,
+`vision_language_adapter.w_in` / `w_out`. Image markers are ids 10 / 12 / 13.
+
+## 3. What exists today
+
+### 3.1 Files
+
+`DynaMoE/DynaMoE/NemoChonk/` — 10 files, 4,050 lines:
+
+| File | Lines | Responsibility |
+|---|---|---|
+| `NemoChonkConfig.swift` | 850 | Strict `params.json` decoder, block schedule, cache-size formulas |
+| `NemoChonkWeights.swift` | 288 | Name-based tensor catalog, `requiredTensors`, `validate` |
+| `NemoChonkElement.swift` | 213 | BF16 / E4M3 / UE8M0 / E2M1 nibble formats and rounding |
+| `NemoChonkSnapshotWeights.swift` | 359 | `NemoChonkWeightSource` over the mapped shards, bounded matrix cache |
+| `NemoChonkForward.swift` | 930 | The 40-block host reference graph |
+| `NemoChonkPreflight.swift` | 165 | Prompt fit, vision tower presence, shard truncation |
+| `NemoChonkConformance.swift` | 177 | 14 numeric-rule gates |
+| `NemoChonkPrompt.swift` | 346 | v15 prompt renderer |
+| `NemoChonkReply.swift` | 364 | v15 reply splitter (append-only walker) |
+| `NemoChonkTurn.swift` | 358 | Turn runner over a position-forward protocol |
+
+Tests — 5 files, 40 cases (39 default-run, 1 opt-in):
+
+| File | Cases | What it pins |
+|---|---|---|
+| `NemoChonkPromptTests.swift` | 15 | 12 verbatim renderings from mistral-common 1.13.1, 5 token-id goldens, Python JSON spelling, empty-tool-name refusal |
+| `NemoChonkReplyTests.swift` | 11 | thinking/answer split, canonical call blocks, append-only across every prefix |
+| `NemoChonkTurnTests.swift` | 8 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic |
+| `NemoChonkFormatterTests.swift` | 5 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result |
+| `NemoChonkHostForwardTests.swift` | 1 | The host forward against the NumPy reference dump (opt-in, 83 s) |
+
+Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
+vLLM reference graph; `--selftest` passes).
+
+### 3.2 What is wired into the app
+
+- `ModelConfig`: `isNemoChonkModel`, `isNemoChonkIdentity`, `isNemoChonkDirectory`,
+  `nemoChonkBridge`, `supportsThinking`, `supportsThinkingLevels`,
+  `supportsVision` (via `NemoChonkPreflight.visionTowerIsPresent`).
+- `LocalModelManager`: architecture name, `isMoE`, `expertCount` 512, the
+  `"MXFP8 + MXFP4 experts"` label, `hasTokenizer` for `tekken.json`.
+- `ContentView`: loads `tekken.json` through `DynaMoeTokenizer.newTekken`.
+- `ChatPromptFormatter`: the v15 branch in `formatPrompt` and
+  `formatConversation`, with `nemoChonkTools:` on both.
+- `core/src/tekken.rs`: the tekken tokenizer backend, 3 Rust tests.
+
+### 3.3 What is NOT wired
+
+- **`CompletionEngine.launchTurn` has zero NemoChonk references.** No turn has
+  ever run. The launch falls through to the generic branch and dies on
+  `Embedding weight tensor not found.`
+- `NemoChonkTurnRunner.run` has **0 app callers** (8 test callers).
+- `NemoChonkPreflight.check` has **0 callers** anywhere.
+- `NemoChonkConformance.diagnosticLine` has **0 callers** — the ledger is never
+  printed at load.
+- `NemoChonkWeightCatalog.validate` has **0 callers anywhere** (the Inkling
+  branch calls its own at `CompletionEngine.swift:865`).
+- `NemoChonkPreflight.shardIssues` has **0 callers** anywhere.
+- `NemoChonkSnapshotWeights`, `NemoChonkCPUForward`, `NemoChonkWeightCatalog`
+  are referenced only by `NemoChonkHostForwardTests`.
+- `ContentView`, `ServerController`, `AgentHarness`, `EngineRuntime`,
+  `InferenceEngine` have **0 NemoChonk references**.
+- `DynaMoE/ComputeShaders.metal` has **0 nemo shaders** (206 `dsv41_` shaders).
+- The image guard at `CompletionEngine.swift:769-770` exempts only DeepSeek
+  V4.1 and Inkling 2, so a NemoChonk attachment is refused with "the loaded
+  model has no vision tower" — correct today, since no vision path exists.
+
+### 3.4 The conformance ledger
+
+14 gates. 12 are `.verifiedAgainstLocalDump` (the host forward matched the
+NumPy reference on a 16-token v15 prefix, argmax 34 = `[THINK]`), `promptTemplate`
+is `.verifiedAgainstReference`, and **`mxfp8Activation` is `.unverified`** —
+the host forward runs the BF16-dequantized arm.
+
+The bars are calibrated, not guessed: the model is chaotic. Measured on this
+checkpoint, an FP32 reference vs a float64 reference differs by 0.304 in the
+logits; sequential accumulation vs BLAS by 0.126; Swift vs FP32 by 0.348. A
+1-BF16-ULP difference at block 0 grows to ~0.3 through 40 blocks of
+BF16-rounded wide-residual writes and top-10 routing. So the gate is argmax and
+top-5 set exact, logits max abs <= 0.5 / mean <= 0.08, block 0 streams <= 0.02,
+block 0 GDP stages (conv/alpha/beta <= 1e-4, out <= 1e-5, gated <= 2e-3),
+router symmetric difference <= 2 experts and shared weights <= 0.05, indexer
+rows exact, indexer scores <= 1% relative.
+
+### 3.5 Known gaps in the landed code
+
+1. `NemoChonkForwardOptions.quantizeActivations` (default true) and
+   `fp8Indexer` (default false) are declared but **never read** — the forward
+   only reads `options.maxPositions`.
+2. `dsa.fp8KVCache` is decoded but never used.
+3. `NemoChonkPreflight.check` is never called, so a prompt past the provisioned
+   cache is not refused as `promptTooLong` (400 + `context_length_exceeded`).
+4. `NemoChonkConformance.diagnosticLine` is never printed at load.
+5. `NemoChonkWeightCatalog.validate` is never called at load.
+6. `NemoChonkPreflight.shardIssues` is never called at load.
+7. `NemoChonkReply` has no `shouldFreeze` predicate — the turn runner takes one
+   as a closure, but nothing supplies a NemoChonk one.
+8. `NemoChonkToolDialect` does not exist (named in `NemoChonkConformance`'s doc
+   comment).
+9. `NemoChonkMetalForward`, `NemoChonkMemoryPlan`, `NemoChonkVision` do not
+   exist (named in the same doc comment).
+10. `NemoChonkEffort.from(thinkingEnabled:effort:)` maps `ThinkingEffort`'s two
+    cases to `low`/`high`; `max` is unreachable from the app.
+11. `NemoChonkTurnRunner.Settings` and `Output` are internal, not public,
+    because `TurnFinishReason` is internal.
+
+## 4. Implementation phases
+
+### Phase 0: Identity, discovery, config, catalog, tokenizer
+
+**Work**
+
+1. `NemoChonkConfig`: strict `params.json` decode, unknown keys refused,
+   `hybrid_layer_pattern` -> 40 blocks with the sublayer->block map,
+   `dsa.sharing` cross-checked against the pattern.
+2. `NemoChonkWeights`: name-based tensor catalog built from the block schedule,
+   `requiredTensors` with shapes, `validate` reporting missing / shape-mismatch
+   / unknown.
+3. `NemoChonkPreflight`: prompt-fit check, vision tower presence, shard
+   truncation check resolving hub symlinks.
+4. `NemoChonkConformance`: the 14-gate ledger.
+5. `ModelConfig`: `.nemochonkNano` architecture case (checked BEFORE the
+   `maxExpertId >= 500` Qwen 3.8 rule), `isNemoChonkModel`,
+   `isNemoChonkIdentity`, `isNemoChonkDirectory`, `nemoChonkBridge`,
+   `supportsThinking` / `supportsThinkingLevels` / `supportsVision`.
+6. `LocalModelManager`: architecture name, MoE flag, expert count, quantization
+   label, `hasTokenizer` for `tekken.json`.
+7. `ContentView`: load `tekken.json` via `DynaMoeTokenizer.newTekken`.
+8. `core/src/tekken.rs`: tekken v15 tokenizer (byte-level BPE, tiktoken-style
+   pre-tokenizer regex, regular ids offset by the special-token count),
+   `encode` / `encode_ordinary` / `decode`, `new_tekken`, `is_tekken`,
+   `bos_token_id`, `eos_token_id`, `special_token_id(name:)`.
+9. `resolve_model_index` recognizes `consolidated.safetensors.index.json` by
+   name; `parse_layer_and_expert` classifies `mtp_*` as MTP and
+   `vision_encoder.*` / `vision_language_adapter.*` / `patch_merger.*` /
+   `pre_mm_projector_norm.*` as Vision.
+
+**Exit gates**
+
+- The catalog validates the published snapshot: 58,504 required tensors, 0
+  missing, 0 unknown.
+- `params.json` with an unknown key is refused by name.
+- The tekken tokenizer matches mistral-common 1.13.1 on the published
+  `tekken.json`.
+- `cargo test` passes.
+
+**Recorded 2026-12-21: DONE.**
+
+Landed as `9cc9f04` (Swift side) and `2f50a15` (Rust half). The catalog was
+verified against the published snapshot: 58,504 required, 0 missing, 0 unknown.
+`core/src/tekken.rs` carries 3 Rust tests, one of which pins the published
+tekken against mistral-common.
+
+Deviations: the catalog's required set is 58,504, not the 58,460 a hand count
+of the block schedule gives — the difference is 16 indexer `q_input_norm`
+weight/bias tensors (2 per sparse block) plus 28 shared-expert `qscale_weight`
+tensors the hand count omitted. The
+`supportsVision` gate reads `NemoChonkPreflight.visionTowerIsPresent`, which
+requires all 30 blocks plus patch conv, pre-norm and adapter; the published
+snapshot has all 276 vision tensors.
+
+### Phase 1: Host reference forward and numeric primitives
+
+**Work**
+
+1. `NemoChonkElement`: BF16 widen/round, E4M3 decode table + encode (RNE,
+   saturating at +-448), UE8M0 block scale, E2M1 nibble decode (low nibble =
+   even index).
+2. `NemoChonkSnapshotWeights`: `NemoChonkWeightSource` over the mapped shards.
+   BF16/F32/F16/U8 widening, load-time MXFP8 dequant for weights with a
+   `qscale_weight` partner, packed MXFP4 expert dequant, chunked unembedding,
+   bounded matrix cache.
+3. `NemoChonkForward`: the 40-block host graph — three-stream wide residual
+   read/write/readout, GDP (conv + SiLU, softplus decay, 3 Householder steps,
+   gated RMSNorm), sparse MQA with the lightning indexer (causal top-k), latent
+   shortcut MoE + dense clamped-ReLU2 MLP.
+4. `Tools/nemochonk_goldens.py`: an independent NumPy transcription of the vLLM
+   reference graph reading the published shards directly.
+5. `NemoChonkHostForwardTests`: one replay of the reference sequence checked
+   against logits, hidden row, 40 blocks of streams, 28 router selections and 8
+   indexer selections.
+
+**Exit gates**
+
+- The host forward matches the independent reference on a real checkpoint
+  prefix: argmax and top-5 set exact, logits within the calibrated bars,
+  block 0 streams within 2 BF16 ULPs, router set within 2 experts, indexer rows
+  exact.
+- Every numeric rule has a gate; the gates that have been matched are
+  `.verifiedAgainstLocalDump` or `.verifiedAgainstReference`.
+
+**Recorded 2026-12-21: DONE. 12 of 14 gates verified.**
+
+Landed as `f5a0987`, `ef58199`, `50c0304`, `758ce7f`. The host forward passes
+the real-checkpoint gate: 16-token v15 prefix for "Hello", argmax 34 =
+`[THINK]`. Two rule errors were fixed on the way:
+
+- `clampedRelu2`: the reference's dense/shared MLP kernel and the CuTe MoE
+  compute `relu(16*tanh(x/16))^2` in FP32 and round only the OUTPUT to BF16.
+  The BF16-after-clamp variant is the non-Blackwell fallback, not the path that
+  runs. Both the Swift and the Python reference had the fallback rule.
+- The gate's original 5e-4 logit bar is unachievable: the model is chaotic (see
+  section 3.4). The bars were re-set from the measured floor.
+
+`mxfp8Activation` remains `.unverified`: the host forward runs the
+BF16-dequantized arm, and the activation-quantization difference is not
+measured.
+
+Deviations: the host forward is scalar Swift and costs ~83 s for 16 tokens. The
+matrix cache is bounded at `physicalMemory / 4` clamped to `[1 GB, 24 GB]`.
+
+### Phase 2: Prompt, reply, turn runner, formatter
+
+**Work**
+
+1. `NemoChonkPrompt`: the v15 template — BOS, system header, tools block,
+   settings block, turns. `NemoChonkEffort` (low/high/max, default high).
+   `NemoChonkToolDeclaration` encoding parameters with Python `json.dumps`
+   spelling. `NemoChonkToolCall` keeping argument JSON verbatim.
+2. `NemoChonkReply`: divide a raw v15 generation into reasoning and answer.
+   `[THINK]...[/THINK]` -> reasoning, the rest -> content, a
+   `[TOOL_CALLS]name[ARGS]{json}` block -> the canonical
+   `[tool_call]<function=NAME>{...}</function>[/tool_call]` block. Append-only
+   for streaming. `canonicalCalls(in:)` and `removingCanonicalBlocks(_:)` for
+   history replay.
+3. `NemoChonkTurnRunner`: prefill in chunks, decode, and the stop conditions
+   (EOS id 2, token cap, context limit, stop sequences, tool freeze,
+   degenerate-cycle guard, cancellation). Over a `NemoChonkPositionForward`
+   protocol so it is testable without a checkpoint.
+4. `ChatPromptFormatter`: the v15 branch in `formatPrompt` and
+   `formatConversation`, with `nemoChonkTools:` on both.
+
+**Exit gates**
+
+- Every rendered prompt matches mistral-common 1.13.1 verbatim, including
+  special tokens and no double templating.
+- The rendered prompts tokenize to the reference ids through the Rust tekken
+  tokenizer.
+- The reply reduction is append-only across every streaming prefix.
+- The turn runner ends a turn on EOS, the token cap, a stop sequence,
+  cancellation and a tool freeze, and refuses an empty prompt and a prompt past
+  the limit.
+- A conversation replays an assistant turn from its own content and a tool
+  result as `[TOOL_RESULTS]...[/TOOL_RESULTS]`.
+
+**Recorded 2026-12-21: DONE for the pure-logic half.**
+
+Landed as `05304b4`, `dfd1422`, `03642f2`, `edee16d`. 39 cases green:
+
+- `NemoChonkPromptTests` 15/15 — 12 verbatim renderings from mistral-common
+  1.13.1, 5 token-level goldens through the Rust tekken tokenizer, the Python
+  JSON spelling, the integral-float rule, the empty-tool-name refusal.
+- `NemoChonkReplyTests` 11/11 — including
+  `testTheReductionIsAppendOnlyAcrossStreamingFrames`, which walks every prefix
+  of a full turn and caught a real bug: a trailing partial marker (`[TOOL_CALLS`
+  or `</s`) was emitted as content and then withdrawn on the next frame, which
+  would stall `ServerController.safeStreamDelta`.
+- `NemoChonkTurnTests` 8/8 — scripted fake forward.
+- `NemoChonkFormatterTests` 5/5 — the formatter branch.
+
+`promptTemplate` gate flipped to `.verifiedAgainstReference` (the goldens live
+in the test file, so the comparison runs on a clean checkout).
+
+Deviations: `NemoChonkTurnRunner.Settings` and `Output` are internal, not
+public, because `TurnFinishReason` is internal. `NemoChonkReply` is a walker,
+not `replacingOccurrences`, because `safeStreamDelta` delivers the suffix of
+the engine snapshot a client has not seen — a reduction that ever shrank would
+stall the stream.
+
+### Phase 3: The engine branch — one real turn on the host
+
+**This is the next slice.** Nothing in Phase 3 exists yet.
+
+**Work**
+
+1. **The launch branch.** Add `if let config = modelConfig,
+   config.isNemoChonkModel` to `CompletionEngine.launchTurn`, beside the
+   Inkling 2 branch at line 792 and the DeepSeek V4.1 branch at line 1943.
+   Mirror the Inkling branch's shape: take the slot claim, capture the loaded
+   summary / shard buffers / path, unlock, build the runtime, commit the claim,
+   register the task, return a `CompletionLaunch`.
+2. **The runtime.** Build `NemoChonkConfig` from `params.json`,
+   `NemoChonkWeightCatalog(metadata: summary.tensors)`, validate it (fail
+   closed by name), build `NemoChonkSnapshotWeights` over the shard buffers, and
+   construct `NemoChonkCPUForward` with `NemoChonkForwardOptions(maxPositions:)`.
+   Keep it between turns (like the DeepSeek runtime) so a follow-up can reuse
+   its state once Phase 5 gives the host forward a real `reusablePrefix`.
+3. **The KV budget.** Price the context with `NemoChonkConfig.kvBytesPerPosition`
+   (8,192 B), `gdpStateBytesPerBlock` (786,432 B), `gdpConvStateBytesPerBlock`
+   (202,752 B) and the dense-trunk bytes, against the machine's memory. Refuse a
+   prompt past the provisioned cache as `promptTooLong` (400 +
+   `context_length_exceeded`), not `engineNotReady` (503) — call
+   `NemoChonkPreflight.check(promptTokens:contextLength:requestedReplyTokens:)`,
+   which currently has zero callers.
+4. **The turn.** Render the prompt through `ChatPromptFormatter`'s v15 branch
+   (already wired), tokenize with the tekken tokenizer (already loaded), run
+   `NemoChonkTurnRunner.run` with the engine's sampling settings, and stream
+   text through `NemoChonkReply.split(raw, markers:isFinal:)` — mirroring
+   `Inkling2Reply.split` at `CompletionEngine.swift:1691`.
+5. **The tool freeze.** Supply a `shouldFreeze` closure that recognizes a
+   complete `[TOOL_CALLS]name[ARGS]{json}` block. `NemoChonkReply` has the
+   parser (`parseCall`, `callBoundary`, `jsonObjectEnd`) but no public
+   `shouldFreeze`; either add one or build `NemoChonkToolDialect` now (Phase 4
+   owns the dialect, but the freeze is needed for an agent turn to stop).
+6. **The image guard.** Decide `CompletionEngine.swift:769-770`: NemoChonk has
+   a vision tower in the snapshot but no vision path, so keep the refusal
+   deliberately (and make its sentence name the family) until Phase 6.
+7. **The load log.** Print `NemoChonkConformance.diagnosticLine` at load, the
+   way the Inkling branch prints its own. Call `NemoChonkWeightCatalog.validate`
+   and `NemoChonkPreflight.shardIssues` at load and refuse by name.
+8. **The effort mapping.** `NemoChonkEffort.from(thinkingEnabled:effort:)` maps
+   the app's two levels to `low`/`high`; decide whether `max` is reachable.
+
+**Exit gates**
+
+- A real chat turn runs end to end on the published checkpoint through
+  `CompletionEngine.launchTurn` — app order, not a test-only pipeline — and
+  produces text.
+- The turn's first token is `[THINK]` (id 34) on the reference prompt, matching
+  the host-forward gate.
+- A prompt past the provisioned cache is refused as `promptTooLong`, not
+  `engineNotReady`.
+- The load log prints the conformance line and the catalog validation result.
+- A tool call freezes the turn at its own block.
+- The image guard refuses an attachment by name.
+
+**Open questions for this phase**
+
+- The host forward is ~83 s for 16 tokens. A real chat turn on the host is
+  minutes per position; the Phase 3 gate is a SHORT turn (a few tokens), and
+  the device graph is Phase 5.
+- `NemoChonkCPUForward` uses the conservative `NemoChonkPositionForward`
+  defaults (`reusablePrefix` -> 0, `rollback` -> `reset`): the host forward
+  cannot unwind its GDP recurrence or sparse K/V rows, so a resumed turn
+  re-prefills in full rather than mixing two sequences silently. Prefix reuse is
+  Phase 5.
+
+### Phase 4: Tools, agent continuations, server routes
+
+**Work**
+
+1. `NemoChonkToolDialect`: the family's own call contract —
+   `[TOOL_CALLS]name[ARGS]{json}`. `shouldFreeze(text)` (a complete, parseable
+   call), `canonicalized(text)` (the canonical block the shared parser reads),
+   `instructions()` (the system-prompt paragraph that teaches the shape),
+   `truncatedCallInstruction()`, `actionContinuationInstruction()`.
+2. Wire the dialect into `AgentHarness.buildSystemPrompt` (the `isInkling2Model`
+   arm at `AgentHarness.swift:6722` is the model), `truncatedToolCallInstruction`
+   and `actionContinuationInstruction`.
+3. Thread `isNemoChonkModel` through the engine's agent turn: freeze, parse
+   through the dialect, canonicalize into the shared parser, carry the parsed
+   call in `TurnResult`.
+4. `ServerController`: `toolResultsNameTheTool` for NemoChonk (v15 carries no
+   call id and no tool name in the result block, so the result is anonymous —
+   decide whether the server's planner names it), the tool-declaration
+   paragraph withheld for this family, `nemoChonkTools:` passed through on both
+   routes.
+5. `ChatPromptFormatter.assistantTurnCloseTag` / `assistantTurnTerminator`: the
+   v15 closer is `[end-token]` (id 1) / `</s>` (id 2). Add the arm so the six
+   continuation paths that seal a turn do not seal it with `[im_end]`.
+6. History replay: a stored assistant turn's canonical call blocks become
+   `NemoChonkToolCall`s and its content is re-rendered as
+   `[THINK]...[/THINK]content[TOOL_CALLS]...`. `ChatPromptFormatter`'s v15 branch
+   already does this; pin it with a live-continuation-vs-history-rebuild digest.
+
+**Exit gates**
+
+- A tool call freezes the turn at its own block through the engine's own path.
+- The continuation after a tool result answers, and the live continuation
+  suffix is byte-identical to the history replay.
+- Both API protocols answer a tool request, streaming and non-streaming, with
+  correct follow-up history.
+- The system prompt teaches the v15 call shape, not ChatML's.
+
+### Phase 5: Stateful prefill, prefix reuse, and the device graph
+
+**Work**
+
+1. **Prefix reuse on the host.** `NemoChonkCPUForward` cannot unwind its GDP
+   recurrence or sparse K/V rows. Either give it a real `reusablePrefix`
+   (compare the recorded token history against the prompt, return the common
+   prefix, and `rollback` by truncating the sparse rows and restoring the GDP
+   state from a checkpoint) or keep reuse off and record why.
+2. **`NemoChonkMemoryPlan`**: weights, expert arena, KV, GDP state, conv state,
+   vision and workspace budgets. `NemoChonkConfig` already exposes the three
+   cache-size formulas; the plan is the policy on top.
+3. **`NemoChonkMetalForward`**: one numerical graph used by chunked prefill and
+   single-position decode. The host graph keeps the schedule and stands as the
+   reference the device half is compared against stage by stage. It degrades to
+   the host walk by name when Metal or the expert arena is unavailable, and logs
+   which.
+4. **The expert arena.** 47.92 GB of routed experts, 0.936 GB touched per
+   position. Packed ranges, residency, pread fills, a measured admission
+   policy. The Inkling 2 arena (`Inkling2ExpertArena.swift`, 1,720 lines) is the
+   precedent.
+5. **Metal kernels** in `DynaMoE/ComputeShaders.metal`: the 40-block trunk, the
+   GDP mixer, the sparse MQA + indexer, the MoE mixture, the dense MLP. There
+   are 0 nemo shaders today.
+6. **Chunked prefill** with progress callbacks, cancellation points between
+   chunks, and commit-only-after-success.
+
+**Exit gates**
+
+- Device matches the host at every block within the calibrated bars; selected
+  expert ids match exactly.
+- A follow-up turn resumes its prefix and matches a fresh prefill.
+- A cancelled turn resumes exactly its committed prefix.
+- A chunk size never changes what runs.
+- The arena's hit rate and pread time are measured on the published checkpoint.
+
+### Phase 6: Vision
+
+**Work**
+
+1. `NemoChonkVision`: the Pixtral tower from the checkpoint's own vision
+   tensors — patch conv, 30 encoder layers, patch merger, pre-norm, adapter.
+2. `NemoChonkVisionPixels`: image decode, resize, normalize, tile into
+   `image_size` 1540 / `patch_size` 14 cells with `spatial_merge_size` 2.
+3. Span pricing before encoding, the encoded-span cache keyed
+   `snapshot | sha256`, and the `[IMG]` / `[IMG_BREAK]` / `[IMG_END]` markers
+   (ids 10 / 12 / 13) in content order.
+4. Exempt NemoChonk from the image guard at `CompletionEngine.swift:769-770`
+   once the path exists.
+5. `supportsVision` already answers true from the snapshot's own files; the
+   composer's attachment button is already open.
+
+**Exit gates**
+
+- A red-square image, a text-rich image, two interleaved images, and
+  before/after-text images produce semantically correct answers on real weights.
+- Image-expanded input tokens match `/v1/messages/count_tokens` and both
+  response usage paths.
+- A continuation places the same digest's rows at recorded spans and never binds
+  a changed picture to old rows.
+
+### Phase 7: MTP (closed by decision, not built)
+
+The checkpoint publishes an MTP head (`mtp_layers.0.*`, `mtp_norm*`,
+`mtp_linear`, 2,081 tensors, 1.878 GB). Nothing of it is wired, and nothing
+should be until the base turn is correct and a measured acceptance rate exists.
+Recorded rather than implied: no speculative verify ships in this port.
+
+### Phase 8: Release hardening
+
+**Work**
+
+1. The whole `DynaMoETests` target at `-O` is green.
+2. Both API protocols over a real listening server: text, tools, images,
+   streaming and non-streaming, usage counts, stop handling, queue behavior,
+   cancellation.
+3. A long resumed session reports `cached_tokens`.
+4. A model switch mid-preparation waits.
+5. The release-facing docs (README, SETTINGS_GUIDE, the availability comment)
+   say what runs.
+6. `NemoChonkConformance`'s `mxfp8Activation` gate is measured or recorded as
+   deliberately unverified.
+
+**Exit gates**
+
+- The default-run suite is green.
+- The live dogfood cases pass on the published checkpoint.
+- `Tools/plan_lint.py` reports 0 findings for this document.
+
+## 5. Verification commands
+
+Use fully qualified destinations and three-part test identifiers. On this
+machine prefix with `DEVELOPER_DIR` if `xcode-select` points at Command Line
+Tools. Always inspect per-case passed lines.
+
+```bash
+cd core && cargo test
+
+cd DynaMoE
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+xcodebuild build-for-testing \
+  -project DynaMoE.xcodeproj \
+  -scheme DynaMoE \
+  -destination 'platform=macOS,arch=arm64' \
+  -derivedDataPath /tmp/dd_nc_opt \
+  SWIFT_OPTIMIZATION_LEVEL=-O
+
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+xcodebuild test-without-building \
+  -project DynaMoE.xcodeproj \
+  -scheme DynaMoE \
+  -destination 'platform=macOS,arch=arm64' \
+  -parallel-testing-enabled NO \
+  -derivedDataPath /tmp/dd_nc_opt \
+  -only-testing:DynaMoETests/NemoChonkPromptTests
+```
+
+`xcodebuild test` is deliberately not the form above: it rebuilds the derived
+data at Debug's `-Onone`, so a later `test-without-building` silently runs
+unoptimized. Pass `SWIFT_OPTIMIZATION_LEVEL=-O` on every build, or build once
+and only ever run `test-without-building`.
+
+For a single case:
+
+```bash
+-only-testing:DynaMoETests/NemoChonkHostForwardTests/testTheHostForwardMatchesTheReference
+```
+
+The class half is `DynaMoETests/<ClassName>` and the case half is
+`DynaMoETests/<ClassName>/<testName>`; `Tools/plan_lint.py` checks every
+identifier this document prints against the test sources.
+
+The host-forward gate is opt-in: it skips unless
+`/tmp/nemochonk_host_goldens.json` exists. Generate it with:
+
+```bash
+python3 Tools/nemochonk_goldens.py
+python3 Tools/nemochonk_goldens.py --selftest
+```
+
+Verify test freshness before trusting the run:
+
+```bash
+strings /tmp/dd_nc_opt/Build/Products/Debug/DynaMoE.app/Contents/PlugIns/DynaMoETests.xctest/Contents/MacOS/DynaMoETests \
+  | grep -c testTheHostForwardMatchesTheReference
+```
+
+The bundle is INSIDE the app, not beside it: `DynaMoETests` is app-hosted
+(`TEST_HOST`), so `Build/Products/Debug/DynaMoETests.xctest` does not exist on
+this project.
+
+## 6. Test matrix
+
+| Layer | Fast/default tests | Opt-in real-checkpoint and measurement tests |
+|---|---|---|
+| Config/catalog | `params.json` decode, unknown-key refusal, pattern -> 40 blocks, `dsa.sharing` cross-check | Published JSON and tensor header parity (58,504 required, 0 missing, 0 unknown) |
+| Quantization | E4M3 / UE8M0 / E2M1 / BF16 rounding, packed nibble order | Native layer outputs against the NumPy reference |
+| Graph | Synthetic block schedule, wide-residual read/write, GDP Householder order, router score-space bias | Stage logits, greedy continuations, long prompts |
+| State | Commit count, prefix reuse, rollback, cancel | Follow-up and long resumed conversations |
+| Prompt/tools | Exact string goldens from mistral-common, token-id goldens, escaping, replay, the prose-vs-markup split | Model-generated calls and multi-step agent turns |
+| Vision | Pixels, tiles, grid, span pricing/order | Red/color/text images, multiple images, large-image pricing |
+| API | Both protocols, stream/non-stream, usage/refusals | Real HTTP image/tool turns and queue behavior |
+| Performance | Synthetic shapes plus parity instrumentation | Cold/warm published-width stage and whole-turn benchmarks |
+| MTP | Closed with Phase 7: no test of this row will be written, because no MTP head is wired | Not built and not planned |
+
+## 7. Highest-risk invariants
+
+1. Never allow generic transformer execution as a fallback for this family.
+2. The residual is THREE streams, not one; a block with an FFN writes the mixer
+   update FIRST, then reads the FFN input from the updated streams.
+3. A MoE block's router and routed experts read the SHORTCUT stream (taken at
+   block input), not the FFN-normed input; the shared experts read the FFN
+   input.
+4. Megatron naming: a MoE block's FFN tensors live at the MIXER's sublayer
+   index, a dense block's at its own `-` position.
+5. The GDP decay lands on the FIRST Householder step only; q is read on the
+   LAST step only.
+6. The router bias is in SCORE space (`sigmoid(logits) + bias`), and the
+   weights are `sigmoid(logits)` renormalized, times `routed_scale` 3.16.
+7. Clamped ReLU-squared is `relu(16*tanh(x/16))^2` in FP32, rounded to BF16 at
+   the OUTPUT.
+8. The v15 template has NO assistant prefix; a completed assistant turn ends
+   `[end-token]` with no space; calls carry no id.
+9. The reply reduction is append-only: a frame that shrinks stalls
+   `ServerController.safeStreamDelta`.
+10. Every optimization needs independent parity plus an in-situ measured win.
+11. New tensor roles, quant declarations, or processor behavior fail closed
+    until revalidated.
+
+## 8. Primary references
+
+- Local checkpoint `params.json`, `tekken.json`, `consolidated.safetensors.index.json`,
+  and the four SafeTensors headers.
+- The vLLM fork's `ml5_model.py`, `ml5_gdp.py`, `ml5_smq.py`, `ml5_moe.py`,
+  `ml5_wr.py` — transcribed independently into `Tools/nemochonk_goldens.py`.
+- `mistral-common` 1.13.1 `MistralTokenizer.encode_chat_completion` on the
+  checkpoint's own `tekken.json` — the prompt goldens.
+- The Inkling 2 port plan (`INKLING_2_MINI_SUPPORT_PLAN.md`) — the phase and
+  slice discipline, the conformance-ledger pattern, and the expert-arena
+  precedent.
