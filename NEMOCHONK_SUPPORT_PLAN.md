@@ -1,11 +1,14 @@
 # Mistral 5 Nano (NemoChonk): Native Support Plan
 
-**Status (2026-12-22):** Phases 0-4 landed. A real chat turn runs end to end on
-the host through `CompletionEngine.launchTurn` (102 s for 2 tokens, first token
-34 = `[THINK]`), and the tool contract is wired through the harness, the
-formatter, both server routes and history replay (63 tests, 2 opt-in skipped).
-Phase 5 is the device graph: prefix reuse, the memory plan, `NemoChonkMetalForward`,
-the expert arena and the Metal kernels.
+**Status (2026-12-22):** Phases 0-4 landed and every Phase 4 exit gate is
+verified on the published checkpoint. A real chat turn runs end to end on the
+host through `CompletionEngine.launchTurn` (28 s for 2 tokens after the BLAS
+vectorization, first token 34 = `[THINK]`), the tool contract is wired through
+the harness, the formatter, both server routes and history replay, and both
+API protocols answer a tool request streaming and non-streaming with the
+follow-up history rendered as the v15 template. Phase 5 is the device graph:
+prefix reuse, the memory plan, `NemoChonkMetalForward`, the expert arena and
+the Metal kernels.
 
 The family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt
 renders, and the launch now takes its own branch (`NemoChonk/`) instead of
@@ -650,11 +653,14 @@ prompt's 16 positions, so the real-turn gate is opt-in and short.
   correct follow-up history.
 - The system prompt teaches the v15 call shape, not ChatML's.
 
-**Recorded 2026-12-22: DONE for the pure-logic half; the real-checkpoint gates
-are opt-in and not yet run.**
+**Recorded 2026-12-22: DONE. All four exit gates verified on the published
+checkpoint.**
 
-Landed as `b017328`. 14 new cases in `NemoChonkToolDialectTests`; the full
-NemoChonk suite is 63 cases, 2 opt-in skipped, 0 failures.
+Landed as `b017328` (the dialect and the wiring), `56375da` (the host forward
+through BLAS), `1a568a1` and `77b1d7e` (the real-checkpoint gates). 14 new
+cases in `NemoChonkToolDialectTests`; the full NemoChonk suite is 63 cases,
+2 opt-in skipped, 0 failures, plus `NemoChonkToolTurnTests` (11 cases, 8
+opt-in) and `TestServerPortTests` 5/5.
 
 - **One rule decides freeze and canonicalization.** `NemoChonkToolDialect
   .shouldFreeze` delegates to `NemoChonkReply.shouldFreeze`, and `canonicalized`
@@ -700,11 +706,51 @@ Deviations: `NemoChonkToolDeclaration` gained `init(OpenAIChatRequest.Tool)`
 and `init(AnthropicMessagesRequest.Tool)` (the two routes' tool types are not
 `ToolDefinition`); `extension NemoChonkPrompt` is now `nonisolated`.
 
-Exit gates still to run on the published checkpoint (opt-in, minutes each on
-the host forward): a tool call freezing through `CompletionEngine.launchTurn`'s
-own path, the continuation after a tool result answering, and both API
-protocols answering a tool request streaming and non-streaming with correct
-follow-up history.
+**The real-checkpoint gates (`NemoChonkToolTurnTests`, opt-in via
+`/tmp/dynamoe_nemochonk_tool_turn`).** The host forward was vectorized first
+(`56375da`): `cblas_sgemv` for `matvec` and the head, an 8-lane `decodeBF16`
+that stores the SIMD8 straight into the destination, an unsafe-pointer E2M1
+table read, and a 256-entry `e8m0ToFloat` table. 16-token host-forward gate:
+80.7 s -> 26.1 s; real engine turn: 102.6 s -> 28.0 s, same first token 34.
+The logits moved CLOSER to the reference (0.348 -> 0.305 max abs, at the 0.304
+f32-vs-f64 floor) because BLAS is the summation order the NumPy reference
+uses; two bars were re-set to the floor the BLAS arm measures, each by one
+rounding step (hidden 0.625, 1 of 3,072; block 0 GDP gated 0.0039 = exactly
+one BF16 ULP at magnitude 0.77).
+
+- **A tool call freezes the turn at its own block through the engine's own
+  path** (`testAnAgentTurnFreezesACompleteCallThroughTheEngine`): 138.5 s,
+  34 tokens, `finish=toolFreeze`, one actionable call
+  `read_file {"path": "/tmp/notes.txt"}`, `brokenFragments` empty, the
+  reasoning in `thinkingText`, the canonical `[tool_call]` block in
+  `responseText`.
+- **The continuation after a tool result answers**
+  (`testTheContinuationAfterAToolResultAnswers`): the 153-token live
+  continuation (prompt + the model's own call + `</s>` + the
+  `[TOOL_RESULTS]` block) ran 200.2 s, 41 tokens, `finish=eos`, and read the
+  result back ("the answer is 42").
+- **Both API protocols answer a tool request, streaming and non-streaming**
+  (`testTheOpenAIRouteAnswersAToolRequest` 213.8 s; the streaming route
+  201.9 s; `testTheAnthropicRouteAnswersAToolRequest` 163.6 s; the streaming
+  route 159.5 s): OpenAI `finish=tool_calls` with one call and `[DONE]`;
+  Anthropic `stop=tool_use` with one `tool_use` block and `message_stop`.
+  Prompt 116 / completion 70 (OpenAI) and 116 / 21 (Anthropic).
+- **The follow-up history is correct** (`testTheOpenAIRouteAnswersAfterAToolResult`,
+  484.3 s): the client echoes the assistant's `tool_calls` and sends the tool
+  result; the server renders the v15 history and the model answers
+  `finish=stop`, 209 / 43, reading the result back.
+
+The gates run the SHORT v15 tool prompt (96 tokens: the template's own
+`[AVAILABLE_TOOLS]` block plus the ask) or the server-shaped one (117 tokens
+with a client-supplied dated system prompt; 237 with the server's prepended
+temporal context). The full app-order prompt is 3,215 tokens (~85 minutes of
+host prefill), so its shape stays pinned by the pure-logic cases.
+
+Two findings fixed on the way: `dynamoe_server_inline_reasoning` is ON in this
+machine's defaults (the fixture pins it off and restores the operator's
+value), and `JSONSerialization` escapes `/` as `\/` in tool arguments (the
+gates compare arguments by parsed JSON value, and the follow-up body is built
+as an object and serialized).
 
 ### Phase 5: Stateful prefill, prefix reuse, and the device graph
 
