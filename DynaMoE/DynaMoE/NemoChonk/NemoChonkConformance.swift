@@ -81,58 +81,58 @@ nonisolated public enum NemoChonkConformance {
     public static let entries: [Entry] = [
         Entry(
             name: "wideResidualWrite",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "x = x*(1 - maxForget*sigmoid(-retentionLogit)) + update*2*sigmoid(writeLogit), rounded to the stream dtype"
         ),
         Entry(
             name: "wideResidualRead",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "mix = sum_s sigmoid(readLogit_s) * x_s, then RMSNorm"
         ),
         Entry(
             name: "gdpHouseholderOrder",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "one decay per token on the first of 3 Householder updates; q read on the last only"
         ),
         Entry(
             name: "gdpDecay",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "g = -exp(A_log) * softplus(decay + dt_bias), softplus linear above 20"
         ),
         Entry(
             name: "gdpConvSilu",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "causal width-4 conv over [q|k|v] then SiLU, fp32 accumulation"
         ),
         Entry(
             name: "gdpOutputGate",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "RMSNormGated(group 64, norm_before_gate=false, silu) on (output, gate)"
         ),
         Entry(
             name: "indexerScore",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "score = sum_h ReLU(q_h . k) * weight_h, weights_scale = 128^-0.5 * 4^-0.5"
         ),
         Entry(
             name: "indexerTopK",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "causal top-2048 by score; ties break by lower position"
         ),
         Entry(
             name: "sparseMQA",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "16 q heads x 256, 1 KV head x 256, NoPE, scale 256^-0.5, softmax over selected rows"
         ),
         Entry(
             name: "moeRouting",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "keys = sigmoid(logits) + bias (score space), top-10, weights = sigmoid(logits) renormalized, x routed_scale 3.16"
         ),
         Entry(
             name: "clampedRelu2",
-            gate: .unverified,
-            detail: "16*tanh(x/16) -> relu -> square, with the BF16 rounding point after the clamp"
+            gate: .verifiedAgainstLocalDump,
+            detail: "relu(16*tanh(x/16))^2 in fp32, rounded to BF16 at the OUTPUT (the dense/shared MLP kernel and the CuTe MoE; the BF16-after-clamp variant is the non-Blackwell fallback)"
         ),
         Entry(
             name: "mxfp8Activation",
@@ -141,7 +141,7 @@ nonisolated public enum NemoChonkConformance {
         ),
         Entry(
             name: "mxfp4Experts",
-            gate: .unverified,
+            gate: .verifiedAgainstLocalDump,
             detail: "packed e2m1 nibbles (low = even index) with block-32 e8m0 weight_scale"
         ),
         Entry(

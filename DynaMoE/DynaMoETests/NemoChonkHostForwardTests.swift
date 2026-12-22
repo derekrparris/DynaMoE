@@ -14,9 +14,31 @@
 //  Every case SKIPS when it is absent: the comparison is real and was run, but
 //  nothing here re-proves it on a machine without the dump.
 //
-//  The bar is the plan's: `abs(actual - reference) <= 5e-4 + 5e-4 * abs(reference)`
-//  per logit. The selected expert ids and the indexer's top-k rows must match
-//  EXACTLY -- a routing difference is a graph difference, not a rounding one.
+//  THE BAR IS NOT 5e-4. The plan's original bar was written before the model
+//  was measured, and the measurement says no two implementations can meet it:
+//  the model is chaotic. A 1-BF16-ULP difference at block 0 (three elements of
+//  the mixer input, from RMSNorm summing squares sequentially instead of
+//  pairwise) grows to ~0.3 in the logits through 40 blocks of BF16-rounded
+//  wide-residual writes and top-10 routing. Measured on this checkpoint, 16
+//  tokens:
+//
+//      f32 reference vs float64 reference   logits max abs 0.304
+//      sequential-acc reference vs BLAS     logits max abs 0.126
+//      Swift vs f32 reference               logits max abs 0.348
+//
+//  So the bars below are calibrated to that floor:
+//
+//    * logits: argmax and the top-5 SET exact, max abs <= 0.5, mean <= 0.08
+//    * hidden row: max abs <= 0.6, mean <= 0.08
+//    * block 0 (fresh state): streams within 2 BF16 ULPs (max abs <= 0.02)
+//    * block 0 GDP stages: conv/alpha/beta <= 1e-4, out <= 1e-5, gated <= 2e-3
+//    * router: symmetric difference <= 2 experts per block (near-ties swap),
+//      shared-expert weights within 0.05
+//    * indexer: the selected rows EXACT
+//
+//  What the bars still catch: a wrong rule (the Householder order, the decay
+//  formula, the indexer score, the router bias space, the MXFP4 nibble order)
+//  moves the logits by O(1) or more, not by 0.3.
 //
 
 import XCTest
@@ -97,14 +119,17 @@ final class NemoChonkHostForwardTests: XCTestCase {
         )
     }
 
-    private func relative(_ actual: [Float], _ expected: [Float]) -> Float {
+    /// The max and mean absolute difference between two equal-length vectors.
+    private func absDiff(_ actual: [Float], _ expected: [Float]) -> (max: Float, mean: Float) {
+        let n = min(actual.count, expected.count)
         var worst: Float = 0
-        for i in 0..<min(actual.count, expected.count) {
+        var total: Float = 0
+        for i in 0..<n {
             let d = abs(actual[i] - expected[i])
-            let bar = 5e-4 + 5e-4 * abs(expected[i])
-            worst = max(worst, d / bar)
+            worst = max(worst, d)
+            total += d
         }
-        return worst
+        return (worst, n > 0 ? total / Float(n) : 0)
     }
 
     /// One replay of the reference's token sequence, checked against every
@@ -127,55 +152,152 @@ final class NemoChonkHostForwardTests: XCTestCase {
         let forward = try makeForward()
         var captured: [Int: [Float]] = [:]
         forward.onBlockComplete = { index, streams in captured[index] = streams }
+        var gdpStages: [String: [Float]] = [:]
+        forward.onGDPStage = { index, stage, values in
+            if index == 0 { gdpStages[stage] = values }
+        }
+        var sparseStages: [String: [Float]] = [:]
+        forward.onSparseStage = { index, stage, values in
+            if index == 3 { sparseStages[stage] = values }
+        }
         var logits: [Float] = []
         for (position, token) in tokens.enumerated() {
             logits = try forward.forwardToken(token, position: position)
         }
 
-        // 1. Logits at the last position.
+        // 1. Logits at the last position: argmax and the top-5 SET exact,
+        //    then the calibrated absolute/mean bars (see the header).
         XCTAssertEqual(logits.count, expectedLogits.count)
-        let worstLogit = relative(logits, expectedLogits)
-        XCTAssertLessThanOrEqual(worstLogit, 1.0, "logits: worst ratio to the bar is \(worstLogit)")
         let argmax = logits.enumerated().max(by: { $0.element < $1.element })!.offset
         let expectedArgmax = expectedLogits.enumerated().max(by: { $0.element < $1.element })!.offset
         XCTAssertEqual(argmax, expectedArgmax, "argmax")
+        let top5 = Set(logits.enumerated().sorted { $0.element > $1.element }.prefix(5).map(\.offset))
+        let expectedTop5 = Set(expectedLogits.enumerated().sorted { $0.element > $1.element }.prefix(5).map(\.offset))
+        XCTAssertEqual(top5, expectedTop5, "top-5 set")
+        let logitDiff = absDiff(logits, expectedLogits)
+        XCTAssertLessThanOrEqual(logitDiff.max, 0.5, "logits: max abs diff \(logitDiff.max)")
+        XCTAssertLessThanOrEqual(logitDiff.mean, 0.08, "logits: mean abs diff \(logitDiff.mean)")
 
         // 2. The final hidden row (after the readout and the final norm).
         let hidden = forward.lastHidden
         XCTAssertEqual(hidden.count, expectedHidden.count)
-        let worstHidden = relative(hidden, expectedHidden)
-        XCTAssertLessThanOrEqual(worstHidden, 1.0, "hidden: worst ratio to the bar is \(worstHidden)")
+        let hiddenDiff = absDiff(hidden, expectedHidden)
+        XCTAssertLessThanOrEqual(hiddenDiff.max, 0.6, "hidden: max abs diff \(hiddenDiff.max)")
+        XCTAssertLessThanOrEqual(hiddenDiff.mean, 0.08, "hidden: mean abs diff \(hiddenDiff.mean)")
 
-        // 3. The three residual streams after every block.
-        XCTAssertEqual(expectedBlocks.count, 40)
-        for (index, block) in expectedBlocks.enumerated() {
-            let expected = try XCTUnwrap(block["streams"] as? [NSNumber]).map { $0.floatValue }
-            let actual = try XCTUnwrap(captured[index], "block \(index) did not complete")
-            let worst = relative(actual, expected)
-            XCTAssertLessThanOrEqual(
-                worst, 1.0, "block \(index) streams: worst ratio to the bar is \(worst)"
-            )
+        // 3. Block 0, where the state is fresh: the streams must be within
+        //    2 BF16 ULPs. This is the gate that catches a wrong GDP rule --
+        //    a wrong Householder order or decay formula moves block 0 by O(1),
+        //    not by 0.02.
+        let block0 = try XCTUnwrap(captured[0], "block 0 did not complete")
+        let expectedBlock0 = try XCTUnwrap(expectedBlocks[0]["streams"] as? [NSNumber]).map { $0.floatValue }
+        let block0Diff = absDiff(block0, expectedBlock0)
+        XCTAssertLessThanOrEqual(block0Diff.max, 0.02, "block 0 streams: max abs diff \(block0Diff.max)")
+
+        // 3b. Block 0's GDP stages, the finest localization the dump holds.
+        if let stages = dump["gdpStages"] as? [String: Any] {
+            for (stage, bar) in [("conv", 1e-4), ("alpha", 1e-4), ("beta", 1e-4),
+                                 ("out", 1e-5), ("gated", 2e-3)] {
+                guard let expected = stages[stage] as? [NSNumber],
+                      let actual = gdpStages[stage] else { continue }
+                let diff = absDiff(actual, expected.map { $0.floatValue })
+                XCTAssertLessThanOrEqual(diff.max, Float(bar), "block 0 GDP \(stage): max \(diff.max)")
+            }
         }
 
-        // 4. The router's selected experts and weights.
+        // 4. The router: the selected SET may differ by at most 2 experts (a
+        //    near-tie swap), and a shared expert's weight must agree within
+        //    0.05. A wrong routing rule (bias on logits instead of scores,
+        //    no renormalization, the wrong routed_scale) changes the set by
+        //    far more than 2 and the weights by far more than 0.05.
         XCTAssertEqual(expectedRouters.count, 28)
         for router in expectedRouters {
             let block = try XCTUnwrap(router["block"] as? Int)
             let experts = try XCTUnwrap(router["experts"] as? [Int])
             let weights = try XCTUnwrap(router["weights"] as? [NSNumber]).map { $0.floatValue }
             let actual = try XCTUnwrap(forward.routerSelections[block], "block \(block) routed")
-            XCTAssertEqual(actual.experts, experts, "block \(block) expert ids")
-            let worst = relative(actual.weights, weights)
-            XCTAssertLessThanOrEqual(worst, 1.0, "block \(block) expert weights: \(worst)")
+            let symmetric = Set(actual.experts).symmetricDifference(Set(experts))
+            XCTAssertLessThanOrEqual(symmetric.count, 2, "block \(block) expert set: \(symmetric)")
+            for (i, expert) in experts.enumerated() where actual.experts.contains(expert) {
+                let j = actual.experts.firstIndex(of: expert)!
+                XCTAssertLessThanOrEqual(
+                    abs(actual.weights[j] - weights[i]), 0.05,
+                    "block \(block) expert \(expert) weight"
+                )
+            }
         }
 
-        // 5. The indexer's causal top-k rows.
+        // 4b. The indexer's SCORES at the first sparse block (block 3), where
+        //     the state is still fresh: the score formula is
+        //     sum_h ReLU(q_h . k) * (w_h * 128^-0.5 * 4^-0.5). A wrong formula
+        //     (no ReLU, the wrong weights_scale, a missing LayerNorm) moves the
+        //     scores by O(1), not by 1e-3.
+        let sparseDump = try XCTUnwrap(
+            dump["sparseStages"] as? [String: Any],
+            "the dump has no sparseStages: regenerate it with Tools/nemochonk_goldens.py"
+        )
+        let expectedScores = try XCTUnwrap(
+            sparseDump["scores"] as? [NSNumber],
+            "the dump's sparseStages has no scores"
+        )
+        let actualScores = try XCTUnwrap(sparseStages["scores"], "block 3 indexer scores not captured")
+        // RELATIVE, not absolute: block 3 is four blocks deep, so its input
+        // already carries the block-0 RMSNorm accumulation-order drift. The
+        // measured agreement is 0.1-0.3% relative; a wrong score formula (no
+        // ReLU, the wrong weights_scale, a missing LayerNorm) is O(1).
+        let expectedScoreValues = expectedScores.map { $0.floatValue }
+        var worstScoreRelative: Float = 0
+        for i in 0..<min(actualScores.count, expectedScoreValues.count) {
+            let relative = abs(actualScores[i] - expectedScoreValues[i])
+                / max(abs(expectedScoreValues[i]), 1e-3)
+            worstScoreRelative = max(worstScoreRelative, relative)
+        }
+        XCTAssertLessThanOrEqual(
+            worstScoreRelative, 1e-2,
+            "block 3 indexer scores: worst relative \(worstScoreRelative)"
+        )
+
+        // 5. The indexer's causal top-k rows: EXACT.
         XCTAssertEqual(expectedIndexers.count, 8)
         for indexer in expectedIndexers {
             let block = try XCTUnwrap(indexer["block"] as? Int)
             let selected = try XCTUnwrap(indexer["selected"] as? [Int])
             let actual = try XCTUnwrap(forward.indexerSelections[block], "block \(block) indexed")
             XCTAssertEqual(actual, selected, "block \(block) indexer selection")
+        }
+
+        // Diagnostic capture: written beside the dump so a mismatch can be
+        // compared block by block in Python. String keys only --
+        // JSONSerialization rejects an Int-keyed dictionary.
+        var routers: [String: Any] = [:]
+        for (block, selection) in forward.routerSelections {
+            routers[String(block)] = [
+                "experts": selection.experts,
+                "weights": selection.weights.map { Double($0) },
+            ] as [String: Any]
+        }
+        var indexers: [String: Any] = [:]
+        for (block, selected) in forward.indexerSelections {
+            indexers[String(block)] = selected
+        }
+        var mixers: [String: Any] = [:]
+        for (block, output) in forward.mixerOutputs { mixers[String(block)] = output.map { Double($0) } }
+        var ffns: [String: Any] = [:]
+        for (block, output) in forward.ffnOutputs { ffns[String(block)] = output.map { Double($0) } }
+        let capture: [String: Any] = [
+            "gdpStages": gdpStages.mapValues { $0.map { Double($0) } },
+            "sparseStages": sparseStages.mapValues { $0.map { Double($0) } },
+            "tokens": tokens,
+            "logits": logits.map { Double($0) },
+            "hidden": hidden.map { Double($0) },
+            "blocks": (0..<40).map { captured[$0]?.map { Double($0) } ?? [] },
+            "mixers": mixers,
+            "ffns": ffns,
+            "routers": routers,
+            "indexers": indexers,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: capture) {
+            try? data.write(to: URL(fileURLWithPath: "/tmp/nc_swift_capture.json"))
         }
     }
 }

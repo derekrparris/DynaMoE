@@ -273,8 +273,15 @@ def layer_norm(x, weight, bias, eps):
 
 
 def clamped_relu2(x, scale):
-    """16*tanh(x/16) -> BF16 -> relu -> square (BF16)."""
-    clamped = f32_to_bf16_round(scale * np.tanh(x / scale))
+    """relu(scale * tanh(x / scale)) ** 2, rounded to BF16 at the OUTPUT.
+
+    The reference's dense/shared MLP kernel (`_clamped_relu2_kernel` in
+    mlp.py) and the CuTe MoE's ClampedRelu2 both compute the clamp, the relu
+    and the square in fp32 and cast only the result to BF16. The
+    BF16-after-the-clamp variant is `clamped_relu2` in moe.py, which is the
+    non-Blackwell Triton FALLBACK -- not the path that runs.
+    """
+    clamped = scale * np.tanh(x / scale)
     return f32_to_bf16_round(np.maximum(clamped, 0.0) ** 2)
 
 
@@ -319,6 +326,9 @@ class Reference:
         self.sparse_state = {}
         self.positions = 0
         self._m = {}
+        # When a dict, `gdp()` records its intermediate stages here (the last
+        # GDP block to run wins). A diagnostic, like the Swift `onGDPStage`.
+        self.stages = None
 
     # -- tensor access -----------------------------------------------------
 
@@ -392,6 +402,15 @@ class Reference:
 
         alpha = np.exp(-np.exp(a_log) * softplus(decay + dt_bias))
         beta = sigmoid(beta_logits)
+        stages = self.stages if s == 0 else None
+        if stages is not None:
+            stages["mixerIn"] = hidden.tolist()
+            stages["q"] = q.tolist()
+            stages["k"] = k.tolist()
+            stages["v"] = v.tolist()
+            stages["conv"] = conv_all.tolist()
+            stages["alpha"] = alpha.tolist()
+            stages["beta"] = beta.tolist()
 
         scale = 1.0 / math.sqrt(qk_dim)
         out = np.zeros((v_heads, v_dim), dtype=np.float32)
@@ -409,11 +428,15 @@ class Reference:
             qh = l2_normalize(conv_all[qo:qo + qk_dim])
             out[h] = (rec @ qh) * scale
 
+        if stages is not None:
+            stages["out"] = out.reshape(-1).tolist()
         # RMSNormGated(group 64, norm_before_gate=False, silu)
         onw = self.vec(f"layers.{s}.attention.o_norm.weight").reshape(v_heads, v_dim)
         gated = out * silu(gate.reshape(v_heads, v_dim))
         inv = 1.0 / np.sqrt(np.mean(gated * gated, axis=1, keepdims=True) + self.eps)
         normed = f32_to_bf16_round(gated * inv * onw)
+        if stages is not None:
+            stages["gated"] = normed.reshape(-1).tolist()
         return self.mat(f"layers.{s}.attention.wo.weight") @ normed.reshape(-1)
 
     # -- sparse MQA --------------------------------------------------------
@@ -450,6 +473,12 @@ class Reference:
         dots = np.maximum(iq @ ik_all.T, 0.0)  # [n_heads, count]
         scores = (dots * (iw * weights_scale)[:, None]).sum(axis=0)
 
+        # Block 3's mixer sublayer is 5 (the pattern's `*` position), not 3.
+        stages = self.stages if s == 5 else None
+        if stages is not None:
+            stages["scores"] = scores.tolist()
+            stages["indexerQ"] = iq.reshape(-1).tolist()
+            stages["indexerW"] = iw.tolist()
         topk = min(dsa["topk"], count)
         if topk < count:
             # ties break by lower position: stable sort on -score
@@ -604,6 +633,7 @@ def run(directory, tokens, capture=True):
     snap = Snapshot(directory)
     params = load_params(directory)
     ref = Reference(snap, params, capture=capture)
+    ref.stages = {}
     logits = hidden = record = None
     for position, token in enumerate(tokens):
         logits, hidden, record = ref.forward(token, position)
@@ -631,8 +661,11 @@ def main():
     snap, params, ref, logits, hidden, record = run(
         args.snapshot, tokens, capture=not args.no_capture
     )
+    sparse_keys = {"scores", "indexerQ", "indexerW"}
     payload = {
         "snapshot": os.path.basename(os.path.normpath(args.snapshot)),
+        "gdpStages": {k: v for k, v in ref.stages.items() if k not in sparse_keys},
+        "sparseStages": {k: v for k, v in ref.stages.items() if k in sparse_keys},
         "tokens": tokens,
         "logits": logits.tolist(),
         "hidden": hidden.tolist(),

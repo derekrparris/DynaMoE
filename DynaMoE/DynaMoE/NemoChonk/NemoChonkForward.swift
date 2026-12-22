@@ -227,15 +227,20 @@ nonisolated public enum NemoChonkMath {
         return out
     }
 
-    /// The clamped squared ReLU: `16 * tanh(x / 16)` -> BF16 round -> relu ->
-    /// square. The BF16 rounding point is the reference's (`clamped_relu2` in
-    /// `moe.py` rounds the clamp to the input dtype before the square).
+    /// The clamped squared ReLU: `relu(16 * tanh(x / 16))^2`, rounded to BF16
+    /// at the OUTPUT.
+    ///
+    /// The reference's dense/shared MLP kernel (`_clamped_relu2_kernel` in
+    /// `mlp.py`) and the CuTe MoE's ClampedRelu2 compute the clamp, the relu
+    /// and the square in fp32 and cast only the result to BF16. The
+    /// BF16-after-the-clamp variant is `clamped_relu2` in `moe.py`, which is
+    /// the non-Blackwell Triton FALLBACK -- not the path that runs.
     public static func clampedRelu2(_ x: [Float], clampScale: Float) -> [Float] {
         var out = [Float](repeating: 0, count: x.count)
         for i in 0..<x.count {
-            let clamped = NemoChonkElement.roundToBF16(clampScale * tanhf(x[i] / clampScale))
+            let clamped = clampScale * tanhf(x[i] / clampScale)
             let relu = max(0, clamped)
-            out[i] = relu * relu
+            out[i] = NemoChonkElement.roundToBF16(relu * relu)
         }
         return out
     }
@@ -340,7 +345,8 @@ nonisolated public struct NemoChonkGDP {
     ///   6. `out = S (l2norm(q) * scale)`; `o_norm(out, gate)`; `wo`.
     public static func forward(
         hidden: [Float], state: NemoChonkGDPState, block: NemoChonkBlock,
-        config: NemoChonkConfig, weights: NemoChonkWeightSource
+        config: NemoChonkConfig, weights: NemoChonkWeightSource,
+        capture: ((_ stage: String, _ values: [Float]) -> Void)? = nil
     ) throws -> [Float] {
         let s = block.mixerSublayer
         let gdp = config.gdp
@@ -355,6 +361,7 @@ nonisolated public struct NemoChonkGDP {
         let vDimTotal = vHeads * householder * vDim
         let outDim = vHeads * vDim
 
+        capture?("mixerIn", hidden)
         // 1. qkv + gate
         let wq = try weights.matrix("layers.\(s).attention.wq.weight")
         let wk = try weights.matrix("layers.\(s).attention.wk.weight")
@@ -364,6 +371,9 @@ nonisolated public struct NemoChonkGDP {
         let k = NemoChonkMath.matvec(wk, hidden, rows: kDim, columns: dim)
         let v = NemoChonkMath.matvec(wv, hidden, rows: vDimTotal, columns: dim)
         let gate = NemoChonkMath.matvec(woGate, hidden, rows: outDim, columns: dim)
+        capture?("q", q)
+        capture?("k", k)
+        capture?("v", v)
 
         // 2. decay + beta
         let wDecay = try weights.matrix("layers.\(s).attention.w_decay.weight")
@@ -387,6 +397,7 @@ nonisolated public struct NemoChonkGDP {
         for i in 0..<kDim { convolved[qDim + i] = NemoChonkMath.silu(kConv[i]) }
         for i in 0..<vDimTotal { convolved[qDim + kDim + i] = NemoChonkMath.silu(vConv[i]) }
 
+        capture?("conv", convolved)
         // 4. gates
         var alpha = [Float](repeating: 0, count: vHeads)
         for h in 0..<vHeads {
@@ -398,6 +409,8 @@ nonisolated public struct NemoChonkGDP {
             beta[i] = NemoChonkMath.sigmoid(betaLogits[i])
         }
 
+        capture?("alpha", alpha)
+        capture?("beta", beta)
         // 5. Householder delta rule
         let scale = 1 / sqrtf(Float(qkDim))
         var output = [Float](repeating: 0, count: outDim)
@@ -438,6 +451,7 @@ nonisolated public struct NemoChonkGDP {
             }
         }
 
+        capture?("out", output)
         // 7. gated RMSNorm: RMSNormGated(group 64, norm_before_gate=false, silu)
         let oNormWeight = try weights.vector("layers.\(s).attention.o_norm.weight")
         var normed = [Float](repeating: 0, count: outDim)
@@ -453,6 +467,7 @@ nonisolated public struct NemoChonkGDP {
             }
         }
 
+        capture?("gated", normed)
         // 8. wo
         let wo = try weights.matrix("layers.\(s).attention.wo.weight")
         return NemoChonkMath.matvec(wo, normed, rows: dim, columns: outDim)
@@ -507,7 +522,8 @@ nonisolated public struct NemoChonkSparseMQA {
     ///   4. `wo` (3072 x 4096).
     public static func forward(
         hidden: [Float], state: NemoChonkSparseState, block: NemoChonkBlock,
-        config: NemoChonkConfig, weights: NemoChonkWeightSource, position: Int
+        config: NemoChonkConfig, weights: NemoChonkWeightSource, position: Int,
+        capture: ((_ stage: String, _ values: [Float]) -> Void)? = nil
     ) throws -> (output: [Float], selected: [Int]) {
         let s = block.mixerSublayer
         let dim = config.dim
@@ -567,6 +583,9 @@ nonisolated public struct NemoChonkSparseMQA {
             }
             scores[p] = total
         }
+        capture?("scores", scores)
+        capture?("indexerQ", indexerQ)
+        capture?("indexerW", indexerW)
 
         // 4. top-k (causal: only positions <= current exist)
         let topk = min(dsa.topk, count)
@@ -719,6 +738,19 @@ nonisolated public final class NemoChonkCPUForward {
     public var onRouterSelected: ((_ blockIndex: Int, _ experts: [Int], _ weights: [Float]) -> Void)?
     /// Called when a sparse block's indexer has selected its causal top-k rows.
     public var onIndexerSelected: ((_ blockIndex: Int, _ selected: [Int]) -> Void)?
+    /// Called with a block's mixer output, before it is written to the streams.
+    public var onMixerComplete: ((_ blockIndex: Int, _ output: [Float]) -> Void)?
+    /// Called with a GDP block's intermediate stages (conv, alpha, beta, out,
+    /// gated), for the golden comparison. A diagnostic seam.
+    public var onGDPStage: ((_ blockIndex: Int, _ stage: String, _ values: [Float]) -> Void)?
+    /// Called with a sparse block's indexer stages (scores, indexerQ,
+    /// indexerW), for the golden comparison. A diagnostic seam.
+    public var onSparseStage: ((_ blockIndex: Int, _ stage: String, _ values: [Float]) -> Void)?
+    /// Called with a block's FFN output, before it is written to the streams.
+    public var onFFNComplete: ((_ blockIndex: Int, _ output: [Float]) -> Void)?
+    /// The last mixer and FFN output of each block, for the golden comparison.
+    public private(set) var mixerOutputs: [Int: [Float]] = [:]
+    public private(set) var ffnOutputs: [Int: [Float]] = [:]
     /// The last selection each MoE block's router made, for the golden
     /// comparison. Cleared by `reset()`.
     public private(set) var routerSelections: [Int: (experts: [Int], weights: [Float])] = [:]
@@ -753,6 +785,8 @@ nonisolated public final class NemoChonkCPUForward {
         sequence.reset()
         routerSelections.removeAll()
         indexerSelections.removeAll()
+        mixerOutputs.removeAll()
+        ffnOutputs.removeAll()
     }
 
     /// Runs one position and returns its logits.
@@ -822,17 +856,21 @@ nonisolated public final class NemoChonkCPUForward {
             case .gdp:
                 mixerOutput = try NemoChonkGDP.forward(
                     hidden: mixerInput, state: sequence.gdp[block.index], block: block,
-                    config: config, weights: weights
+                    config: config, weights: weights,
+                    capture: onGDPStage.map { sink in { stage, values in sink(block.index, stage, values) } }
                 )
             case .sparse:
                 let sparse = try NemoChonkSparseMQA.forward(
                     hidden: mixerInput, state: sequence.sparse[block.index], block: block,
-                    config: config, weights: weights, position: position
+                    config: config, weights: weights, position: position,
+                    capture: onSparseStage.map { sink in { stage, values in sink(block.index, stage, values) } }
                 )
                 mixerOutput = sparse.output
                 indexerSelections[block.index] = sparse.selected
                 onIndexerSelected?(block.index, sparse.selected)
             }
+            mixerOutputs[block.index] = mixerOutput
+            onMixerComplete?(block.index, mixerOutput)
             // Write the mixer update.
             let attnWriteLogit = try weights.vector("layers.\(s).attention_connection.writer.write_logit")
             let attnRetention = try weights.vector("layers.\(s).attention_connection.writer.discount.retention_logit")
@@ -869,6 +907,8 @@ nonisolated public final class NemoChonkCPUForward {
                         input: ffnInput, block: block, config: config, weights: weights
                     )
                 }
+                ffnOutputs[block.index] = ffnOutput
+                onFFNComplete?(block.index, ffnOutput)
                 let ffnWriteLogit = try weights.vector("layers.\(ffnIndex).ffn_connection.writer.write_logit")
                 let ffnRetention = try weights.vector("layers.\(ffnIndex).ffn_connection.writer.discount.retention_logit")
                 NemoChonkWideResidual.write(
