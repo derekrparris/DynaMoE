@@ -1,0 +1,183 @@
+//
+//  NemoChonkElementTests.swift
+//  DynaMoE
+//
+//  The numeric element formats the checkpoint stores, and the rounding rules
+//  the reference applies to them.
+//
+//  These are the rules every weight in the model passes through before a dot
+//  product sees it: BF16's round-to-nearest-even, E4M3's 3-bit mantissa and
+//  ±448 saturation, the UE8M0 block scale, and the E2M1 nibble order. A wrong
+//  rule here is not a crash -- it is a plausible number, which is why each one
+//  is pinned against the reference's own definition rather than against itself.
+//
+
+import XCTest
+@testable import DynaMoE
+
+final class NemoChonkElementTests: XCTestCase {
+
+    // MARK: BF16
+
+    func testBF16RoundTripsThroughItsTopHalf() {
+        // BF16 is the top half of an F32: the widen is a shift, and the round
+        // is the top 16 bits with round-to-nearest-even.
+        XCTAssertEqual(NemoChonkElement.bf16ToFloat(0x3F80), 1.0)
+        XCTAssertEqual(NemoChonkElement.bf16ToFloat(0xBF80), -1.0)
+        XCTAssertEqual(NemoChonkElement.bf16ToFloat(0x0000), 0.0)
+        XCTAssertEqual(NemoChonkElement.roundToBF16(1.0), 1.0)
+        XCTAssertEqual(NemoChonkElement.roundToBF16(-1.0), -1.0)
+        // 1 + 2^-8 is exactly halfway between 1 and 1 + 2^-7; ties to even
+        // keeps the even mantissa (1.0).
+        XCTAssertEqual(NemoChonkElement.roundToBF16(1.0 + 1.0 / 256), 1.0)
+        // 1 + 3 * 2^-8 is halfway between 1 + 2^-7 and 1 + 2^-6; ties to even
+        // goes up to 1 + 2^-6 (mantissa 2, even).
+        XCTAssertEqual(NemoChonkElement.roundToBF16(1.0 + 3.0 / 256), 1.0 + 2.0 / 128)
+    }
+
+    func testBF16KeepsNaN() {
+        let nan = Float.nan
+        let rounded = NemoChonkElement.roundToBF16(nan)
+        XCTAssertTrue(rounded.isNaN)
+    }
+
+    // MARK: E4M3
+
+    /// The reference's `e4m3_round` is symmetric: `e4m3_round(-x) ==
+    /// -e4m3_round(x)`. The subnormal arm is where a sign bug hides, because
+    /// the mantissa is an integer and rounding the SIGNED value then negating
+    /// it flips the sign.
+    func testE4M3IsSymmetricAboutZero() {
+        let probes: [Float] = [
+            0, 0.0005, 0.001, 0.001953125, 0.003, 0.0078125, 0.015, 0.015625,
+            0.02, 0.1, 0.3, 1.0, 1.5, 7.0, 100, 448, 500,
+        ]
+        for value in probes {
+            let positive = NemoChonkElement.roundToE4M3(value)
+            let negative = NemoChonkElement.roundToE4M3(-value)
+            XCTAssertEqual(
+                negative, -positive,
+                "e4m3_round(\(value)) is not symmetric: \(positive) vs \(negative)"
+            )
+        }
+    }
+
+    /// The subnormal range is `m * 2^-9` for `m` in 0...7, and the sign is the
+    /// value's own.
+    func testE4M3SubnormalsKeepTheirSign() {
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(0.001), 0.001953125)
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(-0.001), -0.001953125)
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(0.0), 0.0)
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(-0.0).sign, .minus)
+        // The largest subnormal is 7 * 2^-9 = 0.013671875; 0.015625 is the
+        // smallest normal (2^-6).
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(0.013671875), 0.013671875)
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(0.015625), 0.015625)
+    }
+
+    /// Saturation at ±448, and the largest finite value is 448 (code 0x7E).
+    func testE4M3SaturatesAt448() {
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(448), 448)
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(500), 448)
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(-500), -448)
+        XCTAssertEqual(NemoChonkElement.roundToE4M3(1e9), 448)
+    }
+
+    /// The encode/decode pair is a round trip on every value the table holds.
+    func testE4M3TableAndEncodeAgree() {
+        for code in 0..<256 {
+            let value = NemoChonkElement.e4m3Table[code]
+            if value == 0 { continue }
+            XCTAssertEqual(
+                NemoChonkElement.encodeE4M3(value), UInt8(code),
+                "code \(code) (\(value)) re-encodes to a different code"
+            )
+        }
+    }
+
+    /// A value that is already an E4M3 value is a fixed point of the round.
+    func testE4M3RoundIsIdempotent() {
+        for code in 0..<256 {
+            let value = NemoChonkElement.e4m3Table[code]
+            if value == 0 { continue }
+            XCTAssertEqual(NemoChonkElement.roundToE4M3(value), value, "code \(code)")
+        }
+    }
+
+    // MARK: UE8M0
+
+    func testTheE8M0ByteIsAPowerOfTwo() {
+        XCTAssertEqual(NemoChonkElement.e8m0ToFloat(0), 0)
+        XCTAssertEqual(NemoChonkElement.e8m0ToFloat(127), 1)
+        XCTAssertEqual(NemoChonkElement.e8m0ToFloat(128), 2)
+        XCTAssertEqual(NemoChonkElement.e8m0ToFloat(126), 0.5)
+        XCTAssertEqual(NemoChonkElement.e8m0ToFloat(254), exp2f(127))
+        // Byte 255 is 2^128, which overflows Float32 to infinity -- the same
+        // answer NumPy's `exp2(255 - 127)` gives, so the table is right and the
+        // finite range is 1...254.
+        XCTAssertTrue(NemoChonkElement.e8m0ToFloat(255).isInfinite)
+        for byte in 1..<255 {
+            let value = NemoChonkElement.e8m0ToFloat(UInt8(byte))
+            let exponent = log2f(value)
+            XCTAssertEqual(exponent, Float(byte - 127), accuracy: 0)
+        }
+    }
+
+    /// The Triton kernel's rule: the smallest power of two `s` with
+    /// `amax / s <= 448`.
+    func testTheE8M0ScaleIsTheSmallestPowerOfTwoThatFits() {
+        let (byte, scale) = NemoChonkElement.e8m0Scale(amax: 448)
+        XCTAssertEqual(byte, 127)
+        XCTAssertEqual(scale, 1)
+        let (byte2, scale2) = NemoChonkElement.e8m0Scale(amax: 449)
+        XCTAssertEqual(byte2, 128)
+        XCTAssertEqual(scale2, 2)
+        XCTAssertEqual(NemoChonkElement.e8m0Scale(amax: 0).scale, 0)
+        XCTAssertEqual(NemoChonkElement.e8m0Scale(amax: 0).e8m0, 0)
+    }
+
+    // MARK: E2M1
+
+    func testTheE2M1NibbleOrderIsLowThenHigh() {
+        // Low nibble = even index, high nibble = odd.
+        let (lo, hi) = NemoChonkElement.decodeE2M1Pair(0x21)
+        XCTAssertEqual(lo, 0.5, "low nibble 1 is 0.5")
+        XCTAssertEqual(hi, 1.0, "high nibble 2 is 1.0")
+        let (lo2, hi2) = NemoChonkElement.decodeE2M1Pair(0xF8)
+        XCTAssertEqual(lo2, -0, "low nibble 8 is -0")
+        XCTAssertEqual(hi2, -6, "high nibble 15 is -6")
+    }
+
+    func testTheE2M1TableIsTheSixteenCodes() {
+        let expected: [Float] = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6]
+        XCTAssertEqual(NemoChonkElement.e2m1Table, expected)
+    }
+
+    /// A packed row dequantizes to the nibble values times the block's e8m0
+    /// scale, one scale per 32 logical columns.
+    func testAPackedMXFP4RowDequantizesPerBlock() {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        bytes[0] = 0x21 // 0.5, 1.0
+        var scales = [UInt8](repeating: 127, count: 1) // scale 1
+        let row = bytes.withUnsafeBufferPointer { b in
+            scales.withUnsafeBufferPointer { s in
+                NemoChonkElement.dequantizeMXFP4Row(
+                    bytes: b.baseAddress!, scales: s.baseAddress!, logicalColumns: 32
+                )
+            }
+        }
+        XCTAssertEqual(row[0], 0.5)
+        XCTAssertEqual(row[1], 1.0)
+        XCTAssertEqual(row[2], 0)
+        scales[0] = 128 // scale 2
+        let doubled = bytes.withUnsafeBufferPointer { b in
+            scales.withUnsafeBufferPointer { s in
+                NemoChonkElement.dequantizeMXFP4Row(
+                    bytes: b.baseAddress!, scales: s.baseAddress!, logicalColumns: 32
+                )
+            }
+        }
+        XCTAssertEqual(doubled[0], 1.0)
+        XCTAssertEqual(doubled[1], 2.0)
+    }
+}

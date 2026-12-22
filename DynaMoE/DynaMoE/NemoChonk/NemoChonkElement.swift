@@ -75,9 +75,12 @@ nonisolated public enum NemoChonkElement {
         if magnitude > 0x7F80_0000 { return value } // NaN stays NaN
         if magnitude >= 0x43E0_0000 { return Float(bitPattern: sign | 0x43E0_0000) } // >= 448
         if magnitude < 0x3C80_0000 {
-            // Subnormal range: below 2^-6. `value * 512` is exact, so the
-            // nearest-even integer is the E4M3 subnormal code.
-            let m = (value * 512).rounded(.toNearestOrEven)
+            // Subnormal range: below 2^-6. `|value| * 512` is exact, so the
+            // nearest-even integer is the E4M3 subnormal code. The MAGNITUDE is
+            // what rounds: rounding the signed value gave a negative mantissa
+            // and then negated it again, so every negative subnormal came back
+            // POSITIVE (measured: 1.5-2.8% of the down-projection weights).
+            let m = (abs(value) * 512).rounded(.toNearestOrEven)
             if m == 0 { return Float(bitPattern: sign) }
             if m >= 8 { return Float(bitPattern: sign | 0x3C80_0000) } // 2^-6
             let magnitude = m * 0.001953125 // m * 2^-9
