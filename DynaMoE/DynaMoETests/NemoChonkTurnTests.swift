@@ -1,0 +1,172 @@
+//
+//  NemoChonkTurnTests.swift
+//  DynaMoE
+//
+//  The turn loop's stop conditions, token cap, cancellation and position
+//  arithmetic, tested with a fake position forward -- no checkpoint, no GPU.
+//
+//  The fake forward is a scripted token source: `forwardToken` returns logits
+//  whose argmax is the next scripted id, and it records the positions it was
+//  asked for so the tests can assert the loop's position arithmetic.
+//
+
+import XCTest
+@testable import DynaMoE
+
+/// A scripted position forward: each position's logits peak at the next id in
+/// the script (or at EOS once the script runs out).
+private final class ScriptedForward: NemoChonkPositionForward {
+    let positionLimit: Int
+    var storedPositions: Int = 0
+    var script: [UInt32]
+    var vocabSize: Int = 64
+    var eos: UInt32 = 2
+    var calls: [Int] = []
+    /// When true, `reusablePrefix` answers the proposal (a cache that can
+    /// resume); when false it answers 0 (the host forward's honest default).
+    var canResume = false
+
+    init(script: [UInt32], limit: Int = 128) {
+        self.script = script
+        self.positionLimit = limit
+    }
+
+    func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int {
+        canResume ? proposedPrefix : 0
+    }
+
+    func rollback(to positions: Int) { storedPositions = positions }
+
+    func rollbackIsExact(to positions: Int) -> Bool { canResume }
+
+    func reset() { storedPositions = 0 }
+
+    func forwardToken(_ token: Int, position: Int) throws -> [Float] {
+        calls.append(position)
+        storedPositions = position + 1
+        var logits = [Float](repeating: 0, count: vocabSize)
+        // The token to emit is the script entry for the NEXT position (the
+        // prompt's last position emits script[0]).
+        let index = position - promptLength + 1
+        let next: UInt32 = index >= 0 && index < script.count ? script[index] : eos
+        logits[Int(next)] = 10
+        return logits
+    }
+
+    var promptLength: Int = 0
+}
+
+final class NemoChonkTurnTests: XCTestCase {
+
+    private func decode(_ ids: [UInt32]) -> String {
+        ids.map { String(UnicodeScalar(65 + Int($0 % 26))!) }.joined()
+    }
+
+    private func sample(_ logits: [Float], _ generated: [UInt32]) -> UInt32 {
+        logits.enumerated().max(by: { $0.element < $1.element })!.offset == 0
+            ? 0 : UInt32(logits.enumerated().max(by: { $0.element < $1.element })!.offset)
+    }
+
+    func testEosEndsTheTurn() throws {
+        let forward = ScriptedForward(script: [0, 1, 2])
+        forward.promptLength = 3
+        let output = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3], settings: .init(maxTokens: 10),
+            sample: sample, decode: decode
+        )
+        XCTAssertEqual(output.finishReason, .eos)
+        XCTAssertEqual(output.generatedTokenIds, [0, 1, 2])
+        XCTAssertEqual(output.tokensGenerated, 2, "EOS is not counted")
+        XCTAssertEqual(output.pinnedGeneratedTokenIds, [0, 1], "EOS is not pinned")
+    }
+
+    func testTheTokenCapEndsTheTurn() throws {
+        let forward = ScriptedForward(script: [0, 1, 3, 4, 5])
+        forward.promptLength = 3
+        let output = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3], settings: .init(maxTokens: 3),
+            sample: sample, decode: decode
+        )
+        XCTAssertEqual(output.finishReason, .lengthCapped)
+        XCTAssertEqual(output.generatedTokenIds.count, 3)
+    }
+
+    func testAStopSequenceTrimsTheAnswer() throws {
+        let forward = ScriptedForward(script: [0, 1, 2, 3])
+        forward.promptLength = 3
+        let output = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3],
+            settings: .init(maxTokens: 10, eosTokenIds: [63], stopSequences: ["BC"]),
+            sample: sample, decode: decode
+        )
+        XCTAssertEqual(output.finishReason, .stoppedBySequence)
+        XCTAssertEqual(output.matchedStopSequence, "BC")
+        XCTAssertEqual(output.text, "A")
+    }
+
+    func testCancellationStopsBeforeTheNextDraw() throws {
+        let forward = ScriptedForward(script: [0, 1, 3, 4])
+        forward.promptLength = 3
+        var draws = 0
+        let output = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3], settings: .init(maxTokens: 10),
+            sample: { logits, generated in
+                draws += 1
+                return self.sample(logits, generated)
+            },
+            decode: decode,
+            isCancelled: { draws >= 2 }
+        )
+        XCTAssertTrue(output.cancelled)
+        XCTAssertEqual(output.finishReason, .stopped)
+        XCTAssertEqual(output.generatedTokenIds.count, 2)
+    }
+
+    func testTheToolFreezeEndsTheTurn() throws {
+        let forward = ScriptedForward(script: [0, 1, 3, 4])
+        forward.promptLength = 3
+        let output = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3], settings: .init(maxTokens: 10),
+            sample: sample, shouldFreeze: { $0.hasSuffix("B") }, decode: decode
+        )
+        XCTAssertEqual(output.finishReason, .toolFreeze)
+        XCTAssertEqual(output.generatedTokenIds.count, 2)
+    }
+
+    func testAnEmptyPromptIsRefused() {
+        let forward = ScriptedForward(script: [5])
+        XCTAssertThrowsError(
+            try NemoChonkTurnRunner.run(
+                forward: forward, promptTokenIds: [], settings: .init(), sample: sample, decode: decode
+            )
+        ) { error in
+            XCTAssertEqual(error as? NemoChonkTurnError, .emptyPrompt)
+        }
+    }
+
+    func testAPromptPastTheLimitIsRefused() {
+        let forward = ScriptedForward(script: [5], limit: 4)
+        XCTAssertThrowsError(
+            try NemoChonkTurnRunner.run(
+                forward: forward, promptTokenIds: [1, 2, 3, 4, 5], settings: .init(),
+                sample: sample, decode: decode
+            )
+        ) { error in
+            XCTAssertEqual(error as? NemoChonkTurnError, .promptTooLong(promptTokens: 5, limit: 4))
+        }
+    }
+
+    func testThePositionArithmeticWalksThePromptThenTheGeneratedTokens() throws {
+        let forward = ScriptedForward(script: [0, 1, 2])
+        forward.promptLength = 3
+        _ = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3], settings: .init(maxTokens: 10),
+            sample: sample, decode: decode
+        )
+        // Prompt positions 0,1,2, then the forwarded generated tokens at 3 and
+        // 4 -- the EOS token is forwarded before it is sampled, so its row is
+        // committed too.
+        XCTAssertEqual(forward.calls, [0, 1, 2, 3, 4])
+        XCTAssertEqual(forward.storedPositions, 5)
+    }
+}
