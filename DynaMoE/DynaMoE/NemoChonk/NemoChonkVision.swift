@@ -824,3 +824,46 @@ nonisolated public final class NemoChonkVisionTower {
         return output
     }
 }
+
+// MARK: - Markers
+
+/// How an image occupies the prompt.
+///
+/// The rendered prompt carries ONE `[IMG]` per attached picture -- the
+/// placeholder the template writes -- and `NemoChonkVisionPrompt.expand` turns
+/// it into the picture's whole span: `([IMG] x wt + [IMG_BREAK]) x ht` with the
+/// last token `[IMG_END]`. The expansion is a token-id expansion rather than a
+/// string edit, so the rendered prompt stays exactly what the template writes
+/// and its goldens and its digest do not move.
+///
+/// The three ids are the checkpoint's own (`params.json`'s `vision_encoder`:
+/// `image_token_id` 10, `image_break_token_id` 12, `image_end_token_id` 13),
+/// and the strings are the tekken special tokens at those ranks.
+nonisolated public struct NemoChonkVisionMarkers: Sendable, Equatable {
+    /// What the chat UI/API writes where an image belongs.
+    public let imagePlaceholder: String
+    /// The token text of an image position.
+    public let imageToken: String
+    /// The token text of a row break.
+    public let imageBreakToken: String
+    /// The token text of the last token of a span.
+    public let imageEndToken: String
+
+    public init(
+        imagePlaceholder: String, imageToken: String,
+        imageBreakToken: String, imageEndToken: String
+    ) {
+        self.imagePlaceholder = imagePlaceholder
+        self.imageToken = imageToken
+        self.imageBreakToken = imageBreakToken
+        self.imageEndToken = imageEndToken
+    }
+
+    /// The checkpoint's own spellings: tekken special tokens 10, 12 and 13.
+    public static let familyDefault = NemoChonkVisionMarkers(
+        imagePlaceholder: "[IMG]",
+        imageToken: "[IMG]",
+        imageBreakToken: "[IMG_BREAK]",
+        imageEndToken: "[IMG_END]"
+    )
+}

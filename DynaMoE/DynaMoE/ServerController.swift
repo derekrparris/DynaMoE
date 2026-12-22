@@ -1811,7 +1811,13 @@ final class ServerController: ObservableObject {
         ) else {
             throw noVisionTower(info)
         }
-        return try attachImageMarkers(turns: inputs.conversation, images: inputs.images, marker: marker)
+        // Mistral 5 Nano's span is followed directly by the text (the
+        // reference's worked example: `[IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END]
+        // Describe this.`); DeepSeek V4.1's marker carries its own newline.
+        let suffix = CompletionEngine.shared.promptModelConfig?.isNemoChonkModel == true ? "" : "\n"
+        return try attachImageMarkers(
+            turns: inputs.conversation, images: inputs.images, marker: marker, suffix: suffix
+        )
     }
 
     /// The bytes an image part carries, or the refusal that names why it has none.
@@ -1937,7 +1943,8 @@ final class ServerController: ObservableObject {
     nonisolated static func attachImageMarkers(
         turns: [ChatPromptFormatter.ConversationTurn],
         images: [Int: [ServerImagePart]],
-        marker: String
+        marker: String,
+        suffix: String = "\n"
     ) throws -> ResolvedTurnImages {
         var turns = turns
         var decoded: [TurnImage] = []
@@ -1960,7 +1967,7 @@ final class ServerController: ObservableObject {
                         "An attached image could not be decoded: \(error.localizedDescription)"
                     )
                 }
-                markerTexts.append(marker + "\n")
+                markerTexts.append(marker + suffix)
                 decoded.append(
                     TurnImage(
                         rgb: pixels.rgb,
@@ -2173,7 +2180,22 @@ final class ServerController: ObservableObject {
         // marker is a 400 here instead of an engine error later.
         var promptTokenCount = promptTokenIds.count
         if !vision.images.isEmpty {
-            if engine.promptModelConfig?.isInkling2Model == true {
+            if engine.promptModelConfig?.isNemoChonkModel == true {
+                // One `[IMG]` per picture expands to `ht * (wt + 1)` tokens, and
+                // the grids are the pictures' own.
+                guard let path = info.path.map({ URL(fileURLWithPath: $0).appendingPathComponent("params.json") }),
+                      let config = try? NemoChonkConfig.decode(contentsOf: path),
+                      let visionSpec = config.vision else {
+                    throw noVisionTower(info)
+                }
+                let grids = try vision.images.map { image in
+                    try NemoChonkVisionPixels.grid(width: image.width, height: image.height)
+                }
+                promptTokenCount = NemoChonkVisionBinder.pricedPromptTokens(
+                    promptTokenIds: promptTokenIds, grids: grids,
+                    imageTokenID: visionSpec.imageTokenID
+                )
+            } else if engine.promptModelConfig?.isInkling2Model == true {
                 // One placeholder per picture expands to one marker per 40-pixel
                 // cell, and the grids on the turns are in the order the renderer
                 // wrote them.

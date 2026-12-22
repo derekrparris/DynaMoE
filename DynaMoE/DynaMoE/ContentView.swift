@@ -5948,11 +5948,45 @@ struct ContentView: View {
                   ModelConfig.supportsVision(modelPath: activeLoadedModelPath) else { return nil }
             return DeepSeekV41VisionMarkers.familyDefault
         }()
+        // Mistral 5 Nano's own marker: one `[IMG]` per picture, which the engine
+        // expands to the picture's whole span. The pixels decode through the
+        // same ImageIO path DeepSeek V4.1 uses; the tower resizes them itself.
+        let nemoChonkVision = (modelConfig?.isNemoChonkModel == true
+            && ModelConfig.supportsVision(modelPath: activeLoadedModelPath))
         let inklingVision = (modelConfig?.isInkling2Model == true
             && ModelConfig.supportsVision(modelPath: activeLoadedModelPath))
         var turnImages: [TurnImage] = []
         func attachmentFragment(for message: ChatMessage) -> String {
             guard let refs = message.attachments, !refs.isEmpty else { return "" }
+            if nemoChonkVision {
+                var fragment = ""
+                var unreadable = 0
+                for ref in refs {
+                    guard let data = ImageAttachmentStore.shared.data(for: ref),
+                          let pixels = try? DeepSeekV41ImagePixels.decode(data) else {
+                        unreadable += 1
+                        continue
+                    }
+                    // No newline after the span: the reference's worked
+                    // example runs the text straight on from `[IMG_END]`.
+                    fragment += NemoChonkVisionMarkers.familyDefault.imagePlaceholder
+                    turnImages.append(
+                        TurnImage(
+                            rgb: pixels.rgb,
+                            width: pixels.width,
+                            height: pixels.height,
+                            sha256: ref.sha256
+                        )
+                    )
+                }
+                if fragment.isEmpty { return Self.localAttachmentNotice(for: message) }
+                if unreadable > 0 {
+                    return fragment + "\n" + CloudMessageAssembler.omittedImagesNotice(
+                        count: unreadable, reason: "could not be read"
+                    )
+                }
+                return fragment
+            }
             guard let visionMarkers else {
                 return Self.localAttachmentNotice(for: message)
             }
@@ -6446,11 +6480,24 @@ struct ContentView: View {
                 let hasTools = (msg.toolCalls != nil && !msg.toolCalls!.isEmpty)
                 let hasReasoning = !(msg.thinkingContent ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                let attachmentNotice = msg.role == .user ? Self.localAttachmentNotice(for: msg) : ""
+                // A user turn's pictures: the `[IMG]` marker (and the RGB
+                // buffers in prompt order) when this family can read pixels,
+                // the metadata notice otherwise. The engine expands the marker
+                // to the picture's whole span.
+                let attachmentNotice = msg.role == .user
+                    ? (nemoChonkVision ? attachmentFragment(for: msg)
+                        : Self.localAttachmentNotice(for: msg))
+                    : ""
                 guard !cleanMsg.isEmpty || hasReasoning || hasTools || !attachmentNotice.isEmpty
                 else { continue }
                 if msg.role == .user {
-                    turns.append(.init(role: .user, text: cleanMsg + attachmentNotice))
+                    // A picture's marker goes FIRST inside the turn (the
+                    // reference's own order); a metadata notice goes after the
+                    // text, where it has always been.
+                    let body = nemoChonkVision
+                        ? attachmentNotice + cleanMsg
+                        : cleanMsg + attachmentNotice
+                    turns.append(.init(role: .user, text: body))
                 } else if msg.role == .assistant {
                     let think = (msg.thinkingContent ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)

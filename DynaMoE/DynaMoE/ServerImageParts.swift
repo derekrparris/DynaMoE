@@ -213,9 +213,14 @@ nonisolated enum ServerImageParts {
     /// and expanding a placeholder there would bind no rows.
     static func visionMarker(modelPath: String?, config: ModelConfig?) -> String? {
         guard let modelPath, !modelPath.isEmpty,
-              config?.isDeepSeekV41Model == true,
               ModelConfig.supportsVision(modelPath: modelPath) else { return nil }
-        return DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder
+        if config?.isDeepSeekV41Model == true {
+            return DeepSeekV41VisionMarkers.familyDefault.imagePlaceholder
+        }
+        if config?.isNemoChonkModel == true {
+            return NemoChonkVisionMarkers.familyDefault.imagePlaceholder
+        }
+        return nil
     }
 
     // MARK: - Decoding helpers
