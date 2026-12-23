@@ -373,6 +373,19 @@ What is still open, named rather than implied:
    cannot leave a generation trusted under a prompt it was never produced with.
 4. `NemoChonkTurnRunner.Settings` and `Output` are internal, not public,
    because `TurnFinishReason` is internal.
+5. **Possible future enhancement (not planned): the API surface cannot name
+   `max`.** `OpenAIAdapter.reasoningEffortVocabulary` is the protocol's four
+   words (`minimal` / `low` / `medium` / `high`) mapped onto the engine's
+   two-level `ThinkingEffort`, and the models route advertises that same list
+   for every level-capable model — so for NemoChonk it advertises four words
+   that are not the family's ladder, and a client sending
+   `reasoning_effort: "max"` gets a 400. Over the API, `max` is reachable only
+   through `dynamoe_nemochonk_effort` (and a client's explicit level beats that
+   override). Closing it would mean making the vocabulary family-aware:
+   advertise the checkpoint's own ladder and accept `max` as a third level,
+   which `ThinkingEffort`'s two cases cannot carry today. The in-app menu is
+   the surface that matters for running the model in DynaMoE, and it has the
+   full ladder; serving `max` to another client is deferred, not scheduled.
 
 ## 4. Implementation phases
 
