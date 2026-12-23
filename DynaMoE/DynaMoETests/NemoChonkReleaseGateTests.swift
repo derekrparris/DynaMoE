@@ -632,4 +632,230 @@ final class NemoChonkReleaseGateTests: XCTestCase {
             )
         }
     }
+    // MARK: - Images over the wire
+
+    /// A 56x56 solid-colour PNG, built by hand so the gate needs no fixture.
+    private static func solidPNG(side: Int, r: UInt8, g: UInt8, b: UInt8) -> Data {
+        var raw = Data()
+        for _ in 0..<side {
+            raw.append(0) // filter: none
+            for _ in 0..<side { raw.append(r); raw.append(g); raw.append(b) }
+        }
+        func chunk(_ type: String, _ payload: Data) -> Data {
+            var out = Data()
+            var length = UInt32(payload.count).bigEndian
+            withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
+            let typeBytes = Data(type.utf8)
+            out.append(typeBytes)
+            out.append(payload)
+            var crc = crc32(typeBytes + payload).bigEndian
+            withUnsafeBytes(of: &crc) { out.append(contentsOf: $0) }
+            return out
+        }
+        var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        var ihdr = Data()
+        for value in [UInt32(side), UInt32(side)] {
+            var big = value.bigEndian
+            withUnsafeBytes(of: &big) { ihdr.append(contentsOf: $0) }
+        }
+        ihdr.append(contentsOf: [8, 2, 0, 0, 0]) // 8-bit, RGB
+        png.append(chunk("IHDR", ihdr))
+        var zlib = Data([0x78, 0x01])
+        var offset = 0
+        let bytes = [UInt8](raw)
+        while offset < bytes.count {
+            let length = min(65535, bytes.count - offset)
+            let final: UInt8 = offset + length >= bytes.count ? 1 : 0
+            zlib.append(final)
+            zlib.append(UInt8(length & 0xFF))
+            zlib.append(UInt8((length >> 8) & 0xFF))
+            let complement = ~UInt16(length)
+            zlib.append(UInt8(complement & 0xFF))
+            zlib.append(UInt8((complement >> 8) & 0xFF))
+            zlib.append(contentsOf: bytes[offset..<(offset + length)])
+            offset += length
+        }
+        var s1: UInt32 = 1, s2: UInt32 = 0
+        for byte in bytes {
+            s1 = (s1 + UInt32(byte)) % 65521
+            s2 = (s2 + s1) % 65521
+        }
+        var adler = ((s2 << 16) | s1).bigEndian
+        withUnsafeBytes(of: &adler) { zlib.append(contentsOf: $0) }
+        png.append(chunk("IDAT", zlib))
+        png.append(chunk("IEND", Data()))
+        return png
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1
+            }
+        }
+        return crc ^ 0xFFFFFFFF
+    }
+
+    /// One image turn over `/v1/chat/completions`: the prompt grows by the
+    /// picture's whole span (6 tokens for a 2x2 grid) and the answer names the
+    /// colour.
+    ///
+    /// OPT-IN: ~2 minutes (the tower runs on the first image turn).
+    func testAnImageTurnAnswersOverTheOpenAIRoute() async throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let port = TestServerPort.nemochonkVisionChat
+        let png = Self.solidPNG(side: 56, r: 255, g: 0, b: 0)
+        let base64 = png.base64EncodedString()
+        try await withServer(on: port) { _ in
+            let question = "What colour is this image? Answer with one word."
+            let plainBody: [String: Any] = [
+                "model": "any", "max_tokens": 96,
+                "messages": [["role": "user", "content": question]],
+            ]
+            let plain = try await postChat(port: port, body: plainBody)
+            XCTAssertEqual(plain.status, 200)
+
+            let picturedBody: [String: Any] = [
+                "model": "any", "max_tokens": 96,
+                "messages": [[
+                    "role": "user",
+                    "content": [
+                        [
+                            "type": "image_url",
+                            "image_url": ["url": "data:image/png;base64,\(base64)"],
+                        ],
+                        ["type": "text", "text": question],
+                    ],
+                ]],
+            ]
+            let pictured = try await postChat(port: port, body: picturedBody)
+            print(
+                "🔎 [nemochonk vision wire] openai: plain \(plain.promptTokens) prompt tokens, "
+                    + "pictured \(pictured.promptTokens), answer "
+                    + "\(pictured.content.debugDescription)"
+            )
+            XCTAssertEqual(pictured.status, 200)
+            // A 56x56 picture is a 2x2 grid: its span is 6 tokens
+            // (`[IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END]`). The text-only body
+            // carries NO placeholder at all, so the delta is the whole span.
+            XCTAssertEqual(
+                pictured.promptTokens - plain.promptTokens, 6,
+                "a 2x2 grid's span is 6 tokens: "
+                    + "\(plain.promptTokens) -> \(pictured.promptTokens)"
+            )
+            let visible = (pictured.content + " " + pictured.reasoning).lowercased()
+            XCTAssertTrue(
+                visible.contains("red"),
+                "the answer must name the colour: \(pictured.content.debugDescription)"
+            )
+        }
+    }
+
+    /// The same picture over `/v1/messages`: the Anthropic envelope's
+    /// `input_tokens` grows by the same span, and the answer names the colour.
+    ///
+    /// OPT-IN: ~2 minutes.
+    func testAnImageTurnAnswersOverTheAnthropicRoute() async throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let port = TestServerPort.nemochonkVisionChat
+        let png = Self.solidPNG(side: 56, r: 255, g: 0, b: 0)
+        let base64 = png.base64EncodedString()
+        try await withServer(on: port) { _ in
+            let question = "What colour is this image? Answer with one word."
+            let plainBody: [String: Any] = [
+                "model": "any", "max_tokens": 96,
+                "messages": [["role": "user", "content": question]],
+            ]
+            let plain = try await postMessages(port: port, body: plainBody)
+            XCTAssertEqual(plain.status, 200)
+
+            let picturedBody: [String: Any] = [
+                "model": "any", "max_tokens": 96,
+                "messages": [[
+                    "role": "user",
+                    "content": [
+                        [
+                            "type": "image",
+                            "source": [
+                                "type": "base64", "media_type": "image/png", "data": base64,
+                            ],
+                        ],
+                        ["type": "text", "text": question],
+                    ],
+                ]],
+            ]
+            let pictured = try await postMessages(port: port, body: picturedBody)
+            print(
+                "🔎 [nemochonk vision wire] anthropic: plain \(plain.promptTokens) input tokens, "
+                    + "pictured \(pictured.promptTokens), answer "
+                    + "\(pictured.content.debugDescription)"
+            )
+            XCTAssertEqual(pictured.status, 200)
+            XCTAssertEqual(
+                pictured.promptTokens - plain.promptTokens, 6,
+                "a 2x2 grid's span is 6 tokens: "
+                    + "\(plain.promptTokens) -> \(pictured.promptTokens)"
+            )
+            let visible = (pictured.content + " " + pictured.reasoning).lowercased()
+            XCTAssertTrue(
+                visible.contains("red"),
+                "the answer must name the colour: \(pictured.content.debugDescription)"
+            )
+        }
+    }
+
+    // MARK: - The Anthropic route
+
+    private struct MessagesReply {
+        let status: Int
+        let promptTokens: Int
+        let completionTokens: Int
+        let content: String
+        let reasoning: String
+        let stopReason: String?
+    }
+
+    private func postMessages(
+        port: Int, body: [String: Any], timeout: TimeInterval = 1800
+    ) async throws -> MessagesReply {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.timeoutInterval = timeout
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "the messages route answered something other than a JSON object: "
+                + String(decoding: data, as: UTF8.self)
+        )
+        let blocks = json["content"] as? [[String: Any]] ?? []
+        var content = ""
+        var reasoning = ""
+        for block in blocks {
+            switch block["type"] as? String {
+            case "text": content += block["text"] as? String ?? ""
+            case "thinking": reasoning += block["thinking"] as? String ?? ""
+            default: break
+            }
+        }
+        let usage = json["usage"] as? [String: Any] ?? [:]
+        return MessagesReply(
+            status: http.statusCode,
+            promptTokens: usage["input_tokens"] as? Int ?? -1,
+            completionTokens: usage["output_tokens"] as? Int ?? -1,
+            content: content,
+            reasoning: reasoning,
+            stopReason: json["stop_reason"] as? String
+        )
+    }
+
 }
