@@ -110,9 +110,15 @@ nonisolated public enum NemoChonkReply {
         // Recognized when the text carries one of the family's own markers, or
         // is plain prose with no other family's reasoning tag (a bare answer
         // after `[/INST]` is legal: the model may skip `[THINK]`).
+        // A trailing PARTIAL closer counts as a marker too. The walker is what
+        // holds a half marker back until it settles; a frame that skipped the
+        // walker would put the half marker on the wire as text and then take it
+        // back when the closer completed -- a snapshot that shrinks, which
+        // stalls `ServerController.safeStreamDelta` for the rest of the turn.
         let hasMarker = rest.hasPrefix(markers.beginThink) || rest.hasPrefix(markers.toolCalls)
             || rest.contains(markers.beginThink) || rest.contains(markers.toolCalls)
             || rest.contains(markers.endThink)
+            || trailingMarkerPrefixLength(String(rest), marker: markers.endThink) > 0
         if !hasMarker {
             return NemoChonkReplyParts(
                 reasoning: "", content: text, recognized: false, isThinking: false
@@ -127,6 +133,24 @@ nonisolated public enum NemoChonkReply {
             // The end-of-text marker closes the turn: nothing after it is this
             // turn's text.
             if rest.hasPrefix(markers.endOfText) { break }
+            // A `[/THINK]` with no `[THINK]` open: the model closing a reasoning
+            // channel it never opened. That is not this family's rendering -- the
+            // v15 template has no assistant prefix, so the model writes its own
+            // `[THINK]` -- but it is what a prompt that left a channel open
+            // produces, and the ChatML tool-result continuation this family used
+            // to fall into injected exactly that (`[im_start]assistant\n<think>`).
+            //
+            // The marker is DROPPED rather than rendered, and the text before it
+            // stays where the walker already put it. Reclassifying it as reasoning
+            // would be the better reading, but it is not reachable here: the text
+            // is on the wire as `content` by the time the closer arrives, and
+            // moving it would SHRINK the snapshot -- which stalls
+            // `ServerController.safeStreamDelta` for the rest of the turn. The
+            // shape itself is fixed at the source, in the continuation prompt.
+            if rest.hasPrefix(markers.endThink) {
+                cursor = text.index(cursor, offsetBy: markers.endThink.count)
+                continue
+            }
             // A thinking block.
             if rest.hasPrefix(markers.beginThink) {
                 let bodyStart = text.index(cursor, offsetBy: markers.beginThink.count)
@@ -164,14 +188,20 @@ nonisolated public enum NemoChonkReply {
                 cursor = callEnd
                 continue
             }
-            // Plain answer text: up to the next marker, or the end. A trailing
-            // PARTIAL marker ("[TOOL_", "</s") is held back: settling it now
-            // would put it on the wire as text and the next frame would take it
-            // back, which is a snapshot that shrinks.
+            // Plain text: up to the next marker, or the end. A trailing PARTIAL
+            // marker ("[TOOL_", "</s") is held back: settling it now would put
+            // it on the wire as text and the next frame would take it back,
+            // which is a snapshot that shrinks.
             let next = nextMarker(in: text, from: cursor, markers: markers)
             var chunk = String(text[cursor..<next])
             if next == text.endIndex, !isFinal {
-                let held = [markers.beginThink, markers.toolCalls, markers.endOfText]
+                // `[/THINK]` is in the list because the walker DROPS a stray
+                // closer: a frame that emitted a half one as text would take it
+                // back when the closer completed, and a snapshot that shrinks
+                // stalls `ServerController.safeStreamDelta`.
+                let held = [
+                    markers.beginThink, markers.endThink, markers.toolCalls, markers.endOfText,
+                ]
                     .map { trailingMarkerPrefixLength(chunk, marker: $0) }
                     .max() ?? 0
                 chunk = String(chunk.dropLast(held))
@@ -214,7 +244,9 @@ nonisolated public enum NemoChonkReply {
     /// Whether `text` is a prefix of one of the family's openers (a streaming
     /// frame whose first marker is still arriving).
     static func isPartialOpener(_ text: Substring, markers: NemoChonkPromptMarkers) -> Bool {
-        let openers = [markers.beginThink, markers.toolCalls, markers.endOfText]
+        let openers = [
+            markers.beginThink, markers.endThink, markers.toolCalls, markers.endOfText,
+        ]
         for opener in openers where text.count < opener.count {
             if opener.hasPrefix(text) { return true }
         }
@@ -222,10 +254,16 @@ nonisolated public enum NemoChonkReply {
     }
 
     /// The index of the next structural marker at or after `start`, or the end.
+    ///
+    /// `[/THINK]` is a candidate too: the walker drops a stray closer, and a
+    /// call body cut short by one ends there rather than swallowing the rest of
+    /// the turn.
     static func nextMarker(
         in text: String, from start: String.Index, markers: NemoChonkPromptMarkers
     ) -> String.Index {
-        let candidates = [markers.beginThink, markers.toolCalls, markers.endOfText]
+        let candidates = [
+            markers.beginThink, markers.endThink, markers.toolCalls, markers.endOfText,
+        ]
         var best = text.endIndex
         for marker in candidates {
             if let range = text.range(of: marker, range: start..<text.endIndex),

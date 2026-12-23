@@ -1278,6 +1278,35 @@ shipped app rather than by a test:
   Verified: 146 default-run NemoChonk cases, 1 skipped (the opt-in host
   forward), 0 failures, and a probe confirmed the bubble strips the block.
 
+- **The tool-result continuation was ChatML, not v15.** `framedToolResponses`
+  in `ContentView` had an arm for Gemma, Ling, Spark, DeepSeek V4.1 and
+  Inkling 2 but NOT NemoChonk, so a post-tool turn fell into the `else` and
+  called `formatToolResponseTurn` — which writes `[im_start]user` +
+  `[tool_response]` + `[im_start]assistant\n<think>`. The v15 template has no
+  assistant prefix and its result block is `[TOOL_RESULTS]payload[/TOOL_RESULTS]`,
+  so the injected `<think>` opened a reasoning channel the checkpoint was never
+  post-trained to see. The model then wrote its reasoning with NO `[THINK]`
+  opener and only a `[/THINK]` closer, and `NemoChonkReply.split` read the whole
+  reasoning block as answer text — the reasoning appeared in the bubble, with a
+  stray `[/THINK]` on the end (the operator's screenshots). The mid-stream
+  break-out is the same cause: while no marker had arrived `hasMarker` was
+  false, so the frame was `recognized: false` and the generic
+  `TurnTextSplitter` ran with `promptRequestsThinking == true` (the prompt ends
+  `<think>`) and streamed the text into the accordion; the instant `[/THINK]`
+  arrived the walker took over and the text jumped to `content`, shrinking the
+  snapshot and stalling `safeStreamDelta` on the API path.
+  `AgentHarness.formatNemoChonkToolResponseTurn` now renders the v15 block (no
+  role marker, no assistant prefix, one block per result) and
+  `framedToolResponses` has the NemoChonk arm. The reducer also drops a stray
+  `[/THINK]` instead of rendering it, and holds a partial closer back so the
+  snapshot never shrinks. Pinned by
+  `testTheToolResultContinuationIsTheV15BlockNotChatML`,
+  `testTwoResultsRenderAsTwoAdjacentBlocks`,
+  `testTheNemoChonkLiveContinuationMatchesTheHistoryRebuild`,
+  `testAStrayThinkCloserIsDroppedNotRendered`,
+  `testTheReductionIsAppendOnlyWithAStrayCloser` and
+  `testACloserInsideACallPayloadIsData`.
+
 **The same rounding, in the other two families.** `97c31ba` also recorded that
 `DeepSeekV41MetalForward` and `Inkling2MetalForward` carry the same rounding.
 Inkling 2 does (`Inkling2MetalForward`'s block-read, staged-bytes and router

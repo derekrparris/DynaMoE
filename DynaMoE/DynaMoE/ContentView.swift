@@ -11574,6 +11574,19 @@ struct ContentView: View {
                                 thinkingEnabled: thinkingEnabled,
                                 promptDialect: CompletionEngine.shared.promptDialect
                             ), "")
+                        } else if modelConfig?.isNemoChonkModel == true {
+                            // The v15 template's own result block, with no role
+                            // marker and no assistant prefix: a result follows
+                            // the call turn's `</s>` directly and generation
+                            // begins right after the last `[/TOOL_RESULTS]`.
+                            // The ChatML fallback this family used to fall into
+                            // injected `[im_start]assistant\n<think>`, which made
+                            // the model write its reasoning with no `[THINK]`
+                            // opener -- and `NemoChonkReply.split` then read the
+                            // whole reasoning block as answer text.
+                            return (AgentHarness.shared.formatNemoChonkToolResponseTurn(
+                                responses: responses
+                            ), "")
                         } else if modelConfig?.isInkling2Model == true {
                             // The checkpoint's own tool message: the tool's name
                             // after the role marker, then the payload as a text

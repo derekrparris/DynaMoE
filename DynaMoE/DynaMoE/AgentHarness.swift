@@ -6897,6 +6897,37 @@ public final class AgentHarness {
         return turn
     }
 
+    /// Mistral 5 Nano's v15 tool-result turn: one `[TOOL_RESULTS]payload[/TOOL_RESULTS]`
+    /// block per result, with no role marker and NO assistant prefix.
+    ///
+    /// The template has exactly one turn frame (`[INST]...[/INST]`) and writes no
+    /// whitespace between messages, so a result follows the call turn's `</s>`
+    /// directly and generation begins right after the last `[/TOOL_RESULTS]`.
+    ///
+    /// This arm exists because the ChatML shape this family used to fall into
+    /// (`[im_start]user` + `[tool_response]` + `[im_start]assistant\n<think>`) is
+    /// not this checkpoint's dialect at all. The injected `<think>` opened a
+    /// reasoning channel the model was never post-trained to see, so it wrote its
+    /// reasoning with NO `[THINK]` opener and only a `[/THINK]` closer -- which
+    /// `NemoChonkReply.split` then read as answer text, putting the whole reasoning
+    /// block in the bubble and breaking the append-only contract mid-stream.
+    ///
+    /// The payload is the same `renderToolResultForModel` rendering the history
+    /// rebuild embeds, so a live continuation and a rebuilt history are the same
+    /// bytes and the pin survives the round trip. The ground-truth and
+    /// registration notices are deliberately NOT written here: the rebuild cannot
+    /// reproduce them (it holds the rendered payload, not the result JSON), and a
+    /// notice on one side only would diverge the prefix at the first result block.
+    public func formatNemoChonkToolResponseTurn(responses: [String]) -> String {
+        var turn = ""
+        for r in responses {
+            turn += NemoChonkToolDialect.resultTurn(
+                payload: Self.renderToolResultForModel(r)
+            )
+        }
+        return turn
+    }
+
     /// Ling/Bailing-3.0-native equivalent of `formatToolResponseTurn`. Ling's chat template
     /// expects tool results wrapped in `<role>OBSERVATION</role> ... <|role_end|>` followed by
     /// a fresh `<role>ASSISTANT</role>` turn, not ChatML `<|im_start|>user` / `<|im_end|>` tags.

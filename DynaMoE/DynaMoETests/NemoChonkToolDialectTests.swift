@@ -194,6 +194,121 @@ final class NemoChonkToolDialectTests: XCTestCase {
         XCTAssertEqual(live, rebuilt)
     }
 
+    // MARK: - The tool-result continuation
+
+    /// The live continuation after a tool result must be the v15 result block,
+    /// NOT the ChatML fallback.
+    ///
+    /// This is the bug the operator reported: `framedToolResponses` had no
+    /// NemoChonk arm, so a post-tool turn fell into `formatToolResponseTurn` and
+    /// spliced `[im_start]user` + `[tool_response]` + `[im_start]assistant\n<think>`
+    /// into a prompt whose template has no assistant prefix. The injected
+    /// `<think>` opened a reasoning channel the checkpoint never saw in training,
+    /// so the model wrote its reasoning with NO `[THINK]` opener and only a
+    /// `[/THINK]` closer -- and `NemoChonkReply.split` then read the whole
+    /// reasoning block as answer text, putting it in the bubble.
+    func testTheToolResultContinuationIsTheV15BlockNotChatML() throws {
+        let resultJSON = AgentHarness.toolSuccessJSON(
+            tool: "web_search", data: ["count": 4]
+        )
+        let turn = AgentHarness.shared.formatNemoChonkToolResponseTurn(responses: [resultJSON])
+
+        XCTAssertTrue(turn.hasPrefix(markers.beginToolResults), turn)
+        XCTAssertTrue(turn.hasSuffix(markers.endToolResults), turn)
+        XCTAssertFalse(turn.contains("[im_start]"), "ChatML leaked into the v15 continuation: \(turn)")
+        XCTAssertFalse(turn.contains("[im_end]"), "ChatML leaked into the v15 continuation: \(turn)")
+        XCTAssertFalse(turn.contains("[tool_response]"), "ChatML leaked into the v15 continuation: \(turn)")
+        XCTAssertFalse(turn.contains("<think>"), "an assistant prefix leaked into the v15 continuation: \(turn)")
+    }
+
+    /// One result block per result, in order, with no separator between them --
+    /// the template writes no whitespace between messages.
+    func testTwoResultsRenderAsTwoAdjacentBlocks() {
+        let a = AgentHarness.toolSuccessJSON(tool: "web_search", data: ["count": 1])
+        let b = AgentHarness.toolSuccessJSON(tool: "web_fetch", data: ["chars": 10])
+        let turn = AgentHarness.shared.formatNemoChonkToolResponseTurn(responses: [a, b])
+        XCTAssertEqual(
+            turn.components(separatedBy: markers.beginToolResults).count - 1, 2,
+            "one block per result: \(turn)"
+        )
+        XCTAssertEqual(
+            turn.components(separatedBy: markers.endToolResults).count - 1, 2,
+            "one closer per result: \(turn)"
+        )
+    }
+
+    /// The live continuation and the history rebuild must be the same bytes, or
+    /// a post-tool turn can never extend its pin.
+    func testTheNemoChonkLiveContinuationMatchesTheHistoryRebuild() throws {
+        let model = try config("mistral_large5")
+        let call = "[TOOL_CALLS]web_search[ARGS]{\"query\": \"x\"}"
+        let resultJSON = AgentHarness.toolSuccessJSON(tool: "web_search", data: ["count": 4])
+        let payload = AgentHarness.renderToolResultForModel(resultJSON)
+
+        let live = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+            + "[INST]Search[/INST]" + call + "</s>"
+            + AgentHarness.shared.formatNemoChonkToolResponseTurn(responses: [resultJSON])
+        let rebuilt = ChatPromptFormatter.formatConversation(
+            turns: [
+                .init(role: .user, text: "Search"),
+                .init(role: .assistant, text: call),
+                .init(role: .user, text: payload, kind: .toolResult(name: "web_search")),
+            ],
+            cleanSystem: "", thinkingEnabled: true,
+            modelSupportsThinking: true, modelConfig: model
+        )
+        XCTAssertEqual(live, rebuilt)
+    }
+
+    /// A `[/THINK]` with no `[THINK]` open is dropped, never rendered as answer
+    /// text -- and the text before it stays where the walker already put it, so
+    /// the snapshot never shrinks.
+    func testAStrayThinkCloserIsDroppedNotRendered() {
+        let parts = NemoChonkReply.split(
+            "Fetch.[/THINK][tool_call]<function=web_fetch>{\"url\": \"https://x\"}</function>[/tool_call]"
+        )
+        XCTAssertFalse(parts.content.contains("[/THINK]"), parts.content.debugDescription)
+        XCTAssertFalse(parts.reasoning.contains("[/THINK]"), parts.reasoning.debugDescription)
+        XCTAssertTrue(
+            parts.content.contains(NemoChonkReply.canonicalOpen), parts.content.debugDescription
+        )
+    }
+
+    /// The append-only contract over the shape a stray closer produces: every
+    /// streaming prefix's reduction is a prefix of the next frame's. A shrink
+    /// stalls `ServerController.safeStreamDelta` for the rest of the turn.
+    func testTheReductionIsAppendOnlyWithAStrayCloser() {
+        let full = "Fetch.[/THINK][tool_call]<function=web_fetch>{\"url\": \"https://x\"}</function>[/tool_call]"
+        var previous = NemoChonkReplyParts(reasoning: "", content: "", recognized: true, isThinking: false)
+        var index = full.startIndex
+        while index < full.endIndex {
+            index = full.index(after: index)
+            let frame = NemoChonkReply.split(String(full[..<index]), isFinal: false)
+            XCTAssertTrue(
+                frame.reasoning.hasPrefix(previous.reasoning),
+                "reasoning shrank at \(full[..<index])"
+            )
+            XCTAssertTrue(
+                frame.content.hasPrefix(previous.content),
+                "content shrank at \(full[..<index])"
+            )
+            previous = frame
+        }
+    }
+
+    /// A call whose JSON carries the closer as DATA still parses: the closer
+    /// inside a quoted value is not structure.
+    func testACloserInsideACallPayloadIsData() {
+        let parts = NemoChonkReply.split(
+            "[THINK]t[/THINK][TOOL_CALLS]write[ARGS]{\"content\": \"[/THINK]\"}</s>"
+        )
+        XCTAssertEqual(parts.reasoning, "t")
+        XCTAssertTrue(
+            parts.content.contains(NemoChonkReply.canonicalOpen), parts.content.debugDescription
+        )
+        XCTAssertTrue(parts.content.contains("[/THINK]"), "the payload's own bytes must survive")
+    }
+
     // MARK: - The server's tool declarations
 
     func testTheServerWithholdsTheGenericDeclarationAndPassesTheV15Tools() throws {
