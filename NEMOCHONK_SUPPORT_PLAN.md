@@ -1258,6 +1258,25 @@ shipped app rather than by a test:
   `testAClientsExplicitEffortBeatsTheOverrideOnTheServerPath`.
 - **`94a0d83` — the API-side `max` recorded as a possible future
   enhancement.** See §3.5 item 5.
+- **`9c51c5c` — the canonical call block used square brackets, so the bubble
+  showed it.** The app's canonical tool-call block is
+  `<tool_call><function=NAME>{...}</function></tool_call>` (angle brackets):
+  that is what `StreamingToolParser.qwenToolCallOpen`,
+  `Inkling2ToolDialect.canonicalOpen`, `DeepSeekV41ToolDialect.canonicalOpen`,
+  `ChatDetailView.cleanedMarkdown`'s strip regex and
+  `AgentHarness.responseTextWithoutToolCalls` all read. `NemoChonkReply`
+  emitted `[tool_call]...[/tool_call]` (square) — the only file in the app that
+  did. The display strip regex therefore found nothing,
+  `firstToolCallOpenerRange` matched `<function=` and truncated there, and the
+  bubble showed the prose followed by a stray `[tool_call]` (the operator's
+  first real turn). The shared parser could not read the block as a canonical
+  call either, so `responseTextWithoutToolCalls` counted the call text as an
+  answer. `canonicalBlock` now emits the shared form and
+  `canonicalCalls` / `removingCanonicalBlocks` read it through
+  `canonicalOpen` / `canonicalClose`, so the spelling lives in one place; the
+  four NemoChonk test files that pinned the square spelling are updated.
+  Verified: 146 default-run NemoChonk cases, 1 skipped (the opt-in host
+  forward), 0 failures, and a probe confirmed the bubble strips the block.
 
 **The same rounding, in the other two families.** `97c31ba` also recorded that
 `DeepSeekV41MetalForward` and `Inkling2MetalForward` carry the same rounding.
