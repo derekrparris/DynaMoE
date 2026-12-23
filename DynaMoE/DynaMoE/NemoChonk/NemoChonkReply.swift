@@ -31,7 +31,7 @@
 //     -- an unterminated block's text is emitted minus any trailing partial
 //     closer, and a block whose opener is still ambiguous emits nothing.
 //  2. **A call block is not deleted.** A complete, parseable call becomes the
-//     canonical `[tool_call]<function=NAME>{...}</function>[/tool_call]` block
+//     canonical `<tool_call><function=NAME>{...}</function></tool_call>` block
 //     every other family puts in `content`; anything else is left as the text
 //     the model wrote.
 //
@@ -303,13 +303,13 @@ nonisolated public enum NemoChonkReply {
     }
 
     /// The canonical block every other family puts in `content`:
-    /// `[tool_call]<function=NAME>{...}</function>[/tool_call]`.
+    /// `<tool_call><function=NAME>{...}</function></tool_call>`.
     static func canonicalBlock(name: String, argumentsJSON: String) -> String {
         let json = argumentsJSON.replacingOccurrences(of: "</", with: "<\\/")
         let safeName = name
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "<", with: "&lt;")
-        return "[tool_call]<function=" + safeName + ">" + json + "</function>[/tool_call]"
+        return "<tool_call><function=" + safeName + ">" + json + "</function></tool_call>"
     }
 
     /// Whether `text` completes a tool call, i.e. whether an agent turn should
@@ -334,15 +334,22 @@ nonisolated public enum NemoChonkReply {
         return false
     }
 
+    /// The canonical block's opener and closer, as the shared parser reads
+    /// them: angle brackets, the form every other family emits and the one
+    /// `ChatDetailView.cleanedMarkdown` and
+    /// `AgentHarness.responseTextWithoutToolCalls` strip.
+    static let canonicalOpen = "<tool_call>"
+    static let canonicalClose = "</tool_call>"
+
     /// The canonical call blocks in `content`, as tool calls with their
     /// argument JSON verbatim.
     static func canonicalCalls(in content: String) -> [NemoChonkToolCall] {
         var calls: [NemoChonkToolCall] = []
         var cursor = content.startIndex
-        while let open = content.range(of: "[tool_call]", range: cursor..<content.endIndex) {
-            guard let close = content.range(of: "[/tool_call]", range: open.upperBound..<content.endIndex) else {
-                break
-            }
+        while let open = content.range(of: canonicalOpen, range: cursor..<content.endIndex) {
+            guard let close = content.range(
+                of: canonicalClose, range: open.upperBound..<content.endIndex
+            ) else { break }
             let body = content[open.upperBound..<close.lowerBound]
             if let fn = body.range(of: "<function="),
                let gt = body[fn.upperBound...].firstIndex(of: ">") {
@@ -362,9 +369,11 @@ nonisolated public enum NemoChonkReply {
     static func removingCanonicalBlocks(_ content: String) -> String {
         var kept = ""
         var cursor = content.startIndex
-        while let open = content.range(of: "[tool_call]", range: cursor..<content.endIndex) {
+        while let open = content.range(of: canonicalOpen, range: cursor..<content.endIndex) {
             kept += content[cursor..<open.lowerBound]
-            guard let close = content.range(of: "[/tool_call]", range: open.upperBound..<content.endIndex) else {
+            guard let close = content.range(
+                of: canonicalClose, range: open.upperBound..<content.endIndex
+            ) else {
                 cursor = content.endIndex
                 break
             }

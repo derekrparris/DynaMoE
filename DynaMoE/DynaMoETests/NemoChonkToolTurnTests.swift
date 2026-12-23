@@ -217,7 +217,7 @@ final class NemoChonkToolTurnTests: XCTestCase {
         // The reasoning block is the family's own and the visible answer is the
         // canonical call block, not the raw `[TOOL_CALLS]` text.
         XCTAssertTrue(turn.thinkingText.contains("read_file"), turn.thinkingText)
-        XCTAssertTrue(turn.responseText.contains("[tool_call]"), turn.responseText)
+        XCTAssertTrue(turn.responseText.contains("<tool_call>"), turn.responseText)
         XCTAssertFalse(turn.responseText.contains("[TOOL_CALLS]"), "the v15 marker must be canonicalized")
         XCTAssertEqual(turn.promptTokenIds, ids, "the result's prompt ids are the caller's")
     }

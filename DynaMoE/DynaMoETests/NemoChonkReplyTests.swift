@@ -4,7 +4,7 @@
 //
 //  The v15 reply splitter: `[THINK]...[/THINK]` is reasoning, the rest is the
 //  answer, and a `[TOOL_CALLS]name[ARGS]{json}` block becomes the canonical
-//  `[tool_call]<function=...>` block every other family emits.
+//  `<tool_call><function=...>` block every other family emits.
 //
 //  The streaming cases matter most: the reduction must APPEND only, because
 //  `ServerController.safeStreamDelta` delivers the suffix of the snapshot a
@@ -65,7 +65,7 @@ final class NemoChonkReplyTests: XCTestCase {
         XCTAssertEqual(parts.reasoning, "")
         XCTAssertEqual(
             parts.content,
-            "[tool_call]<function=get_weather>{\"city\": \"Paris\"}</function>[/tool_call]"
+            "<tool_call><function=get_weather>{\"city\": \"Paris\"}</function></tool_call>"
         )
         XCTAssertTrue(parts.recognized)
     }
@@ -75,7 +75,7 @@ final class NemoChonkReplyTests: XCTestCase {
         XCTAssertEqual(parts.reasoning, "hmm")
         XCTAssertEqual(
             parts.content,
-            "[tool_call]<function=get_weather>{\"city\": \"Paris\"}</function>[/tool_call]"
+            "<tool_call><function=get_weather>{\"city\": \"Paris\"}</function></tool_call>"
         )
     }
 
@@ -84,7 +84,7 @@ final class NemoChonkReplyTests: XCTestCase {
         XCTAssertEqual(parts.reasoning, "")
         XCTAssertEqual(
             parts.content,
-            "Let me check.[tool_call]<function=get_weather>{\"city\": \"Paris\"}</function>[/tool_call]"
+            "Let me check.<tool_call><function=get_weather>{\"city\": \"Paris\"}</function></tool_call>"
         )
     }
 
@@ -127,7 +127,7 @@ final class NemoChonkReplyTests: XCTestCase {
         XCTAssertEqual(final.reasoning, "plan")
         XCTAssertEqual(
             final.content,
-            "Let me check.[tool_call]<function=get_weather>{\"city\": \"Paris\"}</function>[/tool_call]"
+            "Let me check.<tool_call><function=get_weather>{\"city\": \"Paris\"}</function></tool_call>"
         )
     }
 }

@@ -176,7 +176,7 @@ final class NemoChonkFormatterTests: XCTestCase {
         let storedContent = NemoChonkReply.split(
             "[THINK]let me look[/THINK][TOOL_CALLS]read_file[ARGS]{\"path\": \"/tmp/a\"}"
         ).content
-        XCTAssertTrue(storedContent.contains("[tool_call]"), "precondition: the canonical block")
+        XCTAssertTrue(storedContent.contains("<tool_call>"), "precondition: the canonical block")
 
         // Exactly what ContentView builds, through the helper it calls.
         let record = ToolCallRecord(
@@ -203,7 +203,7 @@ final class NemoChonkFormatterTests: XCTestCase {
             rendered.components(separatedBy: markers.toolCalls).count - 1, 1,
             "the call is in the prompt more than once: \(rendered.debugDescription)"
         )
-        XCTAssertFalse(rendered.contains("[tool_call]"), "a canonical block survived into the prompt")
+        XCTAssertFalse(rendered.contains("<tool_call>"), "a canonical block survived into the prompt")
     }
 
     // MARK: - The operator's effort override

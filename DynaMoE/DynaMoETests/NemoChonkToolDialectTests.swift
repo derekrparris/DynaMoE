@@ -27,7 +27,7 @@ final class NemoChonkToolDialectTests: XCTestCase {
         XCTAssertTrue(text.contains(markers.toolCalls), text)
         XCTAssertTrue(text.contains(markers.args), text)
         XCTAssertTrue(text.contains("example_function_name"), text)
-        XCTAssertFalse(text.contains("[tool_call]"), "must not teach ChatML's tags")
+        XCTAssertFalse(text.contains("<tool_call>"), "must not teach ChatML's tags")
         XCTAssertFalse(text.contains("<function="), "must not teach ChatML's tags")
         XCTAssertFalse(text.contains("[im_start]"), "must not teach ChatML's tags")
     }
@@ -36,11 +36,11 @@ final class NemoChonkToolDialectTests: XCTestCase {
         let truncated = NemoChonkToolDialect.truncatedCallInstruction()
         XCTAssertTrue(truncated.contains(markers.toolCalls), truncated)
         XCTAssertTrue(truncated.contains(markers.args), truncated)
-        XCTAssertFalse(truncated.contains("[tool_call]"), truncated)
+        XCTAssertFalse(truncated.contains("<tool_call>"), truncated)
         let action = NemoChonkToolDialect.actionContinuationInstruction()
         XCTAssertTrue(action.contains(markers.toolCalls), action)
         XCTAssertTrue(action.contains(markers.args), action)
-        XCTAssertFalse(action.contains("[tool_call]"), action)
+        XCTAssertFalse(action.contains("<tool_call>"), action)
     }
 
     func testShouldFreezeIsTheReplysOwnRule() {
@@ -60,7 +60,7 @@ final class NemoChonkToolDialectTests: XCTestCase {
         let canonical = NemoChonkToolDialect.canonicalized(raw)
         XCTAssertEqual(
             canonical,
-            "Let me check.[tool_call]<function=get_weather>{\"city\": \"Paris\"}</function>[/tool_call]"
+            "Let me check.<tool_call><function=get_weather>{\"city\": \"Paris\"}</function></tool_call>"
         )
         XCTAssertFalse(canonical.contains(markers.toolCalls), "the v15 marker is gone")
         XCTAssertFalse(canonical.contains(markers.beginThink), "the reasoning is dropped")
