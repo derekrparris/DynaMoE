@@ -1205,6 +1205,46 @@ struct ContentView: View {
         return out
     }
 
+    /// One assistant turn of a NemoChonk history rebuild, as the v15 template
+    /// writes it: `[THINK]...[/THINK]` for the reasoning, the stored prose, then
+    /// the record's own `[TOOL_CALLS]` blocks.
+    ///
+    /// The canonical call block the reply reducer leaves in `content` is
+    /// REMOVED first: the record's own block is what the template receives, and
+    /// leaving the canonical one in place put the call in the prompt twice --
+    /// once as prose, once as the family's block -- so the rebuilt turn no
+    /// longer matched the generation the pin recorded. Extracted so the
+    /// composition is testable without a live session.
+    nonisolated static func nemoChonkRebuiltAssistantBody(
+        thinking: String?,
+        content: String,
+        calls: [ToolCallRecord],
+        markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> String {
+        let think = (thinking ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var body = ""
+        if !think.isEmpty {
+            body += markers.beginThink + think + markers.endThink
+        }
+        let prose = calls.isEmpty
+            ? content
+            : NemoChonkReply.removingCanonicalBlocks(content)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prose.isEmpty { body += prose }
+        for call in calls {
+            if !call.rawArguments.isEmpty {
+                body += markers.toolCalls + call.name + markers.args + call.rawArguments
+            } else {
+                body += NemoChonkToolDialect.renderCall(
+                    name: call.name,
+                    arguments: call.arguments.mapValues { "\($0)" }
+                )
+            }
+        }
+        return body
+    }
+
+
     /// Reads each TOOL RESULT's pictures once and encodes them as `image_url`
     /// data URLs, keyed by the `ToolCallRecord.id` that produced them.
     ///
@@ -6499,30 +6539,12 @@ struct ContentView: View {
                         : cleanMsg + attachmentNotice
                     turns.append(.init(role: .user, text: body))
                 } else if msg.role == .assistant {
-                    let think = (msg.thinkingContent ?? "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    var body = ""
-                    if !think.isEmpty {
-                        body += markers.beginThink + think + markers.endThink
-                    }
-                    if !cleanMsg.isEmpty { body += cleanMsg }
-                    // A tool turn's call is rendered from its own record, always:
-                    // the reply's `content` carries it in the canonical block,
-                    // which is not a shape this template can reproduce.
-                    for call in msg.toolCalls ?? [] {
-                        // The payload TEXT when the record still has it: the
-                        // parsed form has already lost a nested object's order
-                        // and a float's spelling, and a rebuilt turn that
-                        // differs from the recorded generation loses the pin.
-                        if !call.rawArguments.isEmpty {
-                            body += markers.toolCalls + call.name + markers.args + call.rawArguments
-                        } else {
-                            body += NemoChonkToolDialect.renderCall(
-                                name: call.name,
-                                arguments: call.arguments.mapValues { "\($0)" }
-                            )
-                        }
-                    }
+                    let body = Self.nemoChonkRebuiltAssistantBody(
+                        thinking: msg.thinkingContent,
+                        content: cleanMsg,
+                        calls: msg.toolCalls ?? [],
+                        markers: markers
+                    )
                     turns.append(.init(role: .assistant, text: body))
                     for call in msg.toolCalls ?? [] {
                         guard let output = call.output ?? call.error, !output.isEmpty else { continue }

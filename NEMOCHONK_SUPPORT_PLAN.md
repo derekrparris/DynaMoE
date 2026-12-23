@@ -329,25 +329,33 @@ rows exact, indexer scores <= 1% relative.
 
 ### 3.5 Known gaps in the landed code
 
+Eight of the eleven gaps this section listed when Phase 1 landed were closed by
+later phases, and the list is rewritten here so it says what is true now rather
+than what was true then:
+
+- **Closed**: `NemoChonkPreflight.check` (Phase 3 — a prompt past the provisioned
+  cache is `promptTooLong`, 400 + `context_length_exceeded`);
+  `NemoChonkConformance.diagnosticLine` (Phase 8 — printed once per checkpoint
+  after the executor is chosen, so the device path says it too);
+  `NemoChonkWeightCatalog.validate` and `NemoChonkPreflight.shardIssues` (both
+  called at load); `NemoChonkReply.shouldFreeze` (Phase 4 — the turn runner is
+  supplied one); `NemoChonkToolDialect`, `NemoChonkMetalForward`,
+  `NemoChonkMemoryPlan` and `NemoChonkVision` (all exist).
+
+What is still open, named rather than implied:
+
 1. `NemoChonkForwardOptions.quantizeActivations` (default true) and
    `fp8Indexer` (default false) are declared but **never read** — the forward
-   only reads `options.maxPositions`.
+   only reads `options.maxPositions`. `quantizeActivations` is the
+   `mxfp8Activation` conformance gate's subject: the host forward runs the
+   BF16-dequantized arm, and the activation-quantization difference has not
+   been measured against a reference run (Phase 8 records it as deliberately
+   unverified).
 2. `dsa.fp8KVCache` is decoded but never used.
-3. `NemoChonkPreflight.check` is never called, so a prompt past the provisioned
-   cache is not refused as `promptTooLong` (400 + `context_length_exceeded`).
-4. `NemoChonkConformance.diagnosticLine` is never printed at load.
-5. `NemoChonkWeightCatalog.validate` is never called at load.
-6. `NemoChonkPreflight.shardIssues` is never called at load.
-7. `NemoChonkReply` has no `shouldFreeze` predicate — the turn runner takes one
-   as a closure, but nothing supplies a NemoChonk one.
-8. `NemoChonkToolDialect` does not exist (named in `NemoChonkConformance`'s doc
-   comment).
-9. `NemoChonkMetalForward`, `NemoChonkMemoryPlan`, `NemoChonkVision` do not
-   exist (named in the same doc comment).
-10. `NemoChonkEffort.from(thinkingEnabled:effort:)` maps `ThinkingEffort`'s two
-    cases to `low`/`high`; `max` is unreachable from the app.
-11. `NemoChonkTurnRunner.Settings` and `Output` are internal, not public,
-    because `TurnFinishReason` is internal.
+3. `NemoChonkEffort.from(thinkingEnabled:effort:)` maps `ThinkingEffort`'s two
+   cases to `low`/`high`; `max` is unreachable from the app.
+4. `NemoChonkTurnRunner.Settings` and `Output` are internal, not public,
+   because `TurnFinishReason` is internal.
 
 ## 4. Implementation phases
 

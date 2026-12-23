@@ -160,4 +160,50 @@ final class NemoChonkFormatterTests: XCTestCase {
         )
     }
 
+    /// The history rebuild must not render a stored tool turn's call TWICE.
+    ///
+    /// `ContentView`'s NemoChonk branch builds an assistant turn from the stored
+    /// message: `thinkingContent` as `[THINK]...[/THINK]`, `content` verbatim,
+    /// then the record's own `[TOOL_CALLS]` block. The reply's `content` ALREADY
+    /// carries the call as the canonical block, so without stripping it the
+    /// prompt holds the call twice -- once as prose, once as the family's own
+    /// block -- and the rebuilt turn no longer matches the generation the pin
+    /// recorded.
+    func testTheContentViewRebuildDoesNotRenderTheCallTwice() throws {
+        let model = try config("mistral_large5")
+        let markers = NemoChonkPromptMarkers.familyDefault
+        // What the reply reducer puts in `content` for a tool turn.
+        let storedContent = NemoChonkReply.split(
+            "[THINK]let me look[/THINK][TOOL_CALLS]read_file[ARGS]{\"path\": \"/tmp/a\"}"
+        ).content
+        XCTAssertTrue(storedContent.contains("[tool_call]"), "precondition: the canonical block")
+
+        // Exactly what ContentView builds, through the helper it calls.
+        let record = ToolCallRecord(
+            name: "read_file",
+            arguments: ["path": "\"/tmp/a\""],
+            rawArguments: "{\"path\": \"/tmp/a\"}"
+        )
+        let body = ContentView.nemoChonkRebuiltAssistantBody(
+            thinking: "let me look",
+            content: storedContent,
+            calls: [record]
+        )
+
+        let rendered = ChatPromptFormatter.formatConversation(
+            turns: [
+                .init(role: .user, text: "Read /tmp/a"),
+                .init(role: .assistant, text: body),
+                .init(role: .user, text: "done", kind: .toolResult(name: "read_file")),
+            ],
+            cleanSystem: "", thinkingEnabled: true,
+            modelSupportsThinking: true, modelConfig: model
+        )
+        XCTAssertEqual(
+            rendered.components(separatedBy: markers.toolCalls).count - 1, 1,
+            "the call is in the prompt more than once: \(rendered.debugDescription)"
+        )
+        XCTAssertFalse(rendered.contains("[tool_call]"), "a canonical block survived into the prompt")
+    }
+
 }
