@@ -1,0 +1,635 @@
+//
+//  NemoChonkReleaseGateTests.swift
+//  DynaMoE
+//
+//  Phase 8 (release hardening) on the published checkpoint: the dimensions a
+//  release has to be able to state, over a real listening server and a real
+//  socket.
+//
+//    * a resumed conversation reports the rows it skipped as
+//      `usage.prompt_tokens_details.cached_tokens` (and the request log's
+//      `cachedInputTokens`), on the non-streaming and streaming routes;
+//    * a real turn cancelled through the engine's own slot gives the slot back;
+//    * a prompt past the provisioned cache is refused as a CLIENT error on both
+//      protocols (400 + `context_length_exceeded` on the OpenAI envelope).
+//
+//  OPT-IN: loads the 63 GB checkpoint. Touch
+//  /tmp/dynamoe_nemochonk_tool_turn to run the gates.
+//
+//  The prompt is the reference's own worked example: a user turn, the v15
+//  settings block, and the model's answer. The resumed session's turn two is
+//  the same conversation with the assistant's answer echoed back, which is what
+//  a stateless client sends.
+//
+
+import HTTPTypes
+import Metal
+import XCTest
+@testable import DynaMoE
+
+@MainActor
+final class NemoChonkReleaseGateTests: XCTestCase {
+
+    static let optInMarker = "/tmp/dynamoe_nemochonk_tool_turn"
+
+    // MARK: - Fixture
+
+    private func snapshot() throws -> URL {
+        let hub = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                ".cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots"
+            )
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: hub, includingPropertiesForKeys: nil
+        ) else {
+            throw XCTSkip("the NemoChonk hub directory is missing")
+        }
+        guard let snapshot = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            .first(where: {
+                FileManager.default.fileExists(atPath: $0.appendingPathComponent("params.json").path)
+            }) else {
+            throw XCTSkip("the NemoChonk snapshot is not downloaded")
+        }
+        return snapshot
+    }
+
+    private func bridgedConfig() throws -> ModelConfig {
+        let json = "{\"model_type\":\"mistral_large5\",\"architectures\":[\"MistralLarge5ForConditionalGeneration\"]}"
+        return try JSONDecoder().decode(ModelConfig.self, from: Data(json.utf8))
+    }
+
+    private func tokenizer(_ snapshot: URL) throws -> DynaMoeTokenizer {
+        try DynaMoeTokenizer.newTekken(
+            tekkenPath: snapshot.appendingPathComponent("tekken.json").path
+        )
+    }
+
+    /// Configures the shared engine the way the app does, and returns the
+    /// engine that owns the shard mappings (the buffers point into them).
+    private func configureEngine(_ snapshot: URL) throws -> DynaMoeEngine {
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let indexed = try engine.getSummary()
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            indexed, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        CompletionEngine.shared.configure(
+            summary: segmented, modelConfig: try bridgedConfig(),
+            tokenizer: try tokenizer(snapshot), shardBuffers: buffers,
+            activeLoadedModelPath: snapshot.path
+        )
+        return engine
+    }
+
+    private func unconfigure() {
+        CompletionEngine.shared.configure(
+            summary: nil, modelConfig: nil, tokenizer: nil,
+            shardBuffers: [:], activeLoadedModelPath: nil
+        )
+    }
+
+    /// The server's own fixture: the checkpoint loaded the way the app loads
+    /// it, the server listening on `port`, every default saved and restored.
+    private func withServer(
+        on port: Int,
+        settings: [String: Any] = [:],
+        _ body: (ServerRequestLogStore) async throws -> Void
+    ) async throws {
+        let snapshot = try snapshot()
+        let engine = try configureEngine(snapshot)
+        let defaults = UserDefaults.standard
+        let baseKeys = [
+            ServerController.enabledKey,
+            ServerController.portKey,
+            ServerController.apiKeyKey,
+            ServerController.maxPromptTokensKey,
+            ServerController.queueTimeoutKey,
+            ServerRequestLogRecorder.captureBodiesKey,
+            ServerController.inlineReasoningKey,
+        ]
+        let saved = (baseKeys + settings.keys.filter { !baseKeys.contains($0) })
+            .map { (key: $0, value: defaults.object(forKey: $0)) }
+        let store = ServerRequestLogStore.inMemory()
+
+        func restore() {
+            for (key, value) in saved {
+                if let value { defaults.set(value, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
+            ServerRequestLogRecorder.shared.useOverrideStore(nil)
+        }
+
+        defaults.set(true, forKey: ServerController.enabledKey)
+        defaults.set(port, forKey: ServerController.portKey)
+        defaults.removeObject(forKey: ServerController.apiKeyKey)
+        defaults.set(false, forKey: ServerController.inlineReasoningKey)
+        defaults.set(true, forKey: ServerRequestLogRecorder.captureBodiesKey)
+        for (key, value) in settings { defaults.set(value, forKey: key) }
+        ServerRequestLogRecorder.shared.useOverrideStore(store)
+
+        if ServerController.shared.isRunning { await ServerController.shared.stop() }
+        ServerController.shared.start()
+        do {
+            let deadline = Date().addingTimeInterval(20)
+            var listening = false
+            while Date() < deadline {
+                if let (_, response) = try? await URLSession.shared.data(
+                    from: URL(string: "http://127.0.0.1:\(port)/health")!
+                ), (response as? HTTPURLResponse)?.statusCode == 200 {
+                    listening = true
+                    break
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard listening else { throw LocalServerNeverAnswered(port: port) }
+            try await body(store)
+        } catch {
+            await ServerController.shared.stop()
+            restore()
+            unconfigure()
+            withExtendedLifetime(engine) {}
+            throw error
+        }
+        await ServerController.shared.stop()
+        restore()
+        unconfigure()
+        withExtendedLifetime(engine) {}
+    }
+
+    // MARK: - Wire helpers
+
+    private struct ChatReply {
+        let status: Int
+        let promptTokens: Int
+        let completionTokens: Int
+        let cachedTokens: Int?
+        let content: String
+        let reasoning: String
+        let finishReason: String?
+    }
+
+    private func postChat(
+        port: Int, body: [String: Any], timeout: TimeInterval = 1800
+    ) async throws -> ChatReply {
+        var request = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.timeoutInterval = timeout
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "the chat route answered something other than a JSON object: "
+                + String(decoding: data, as: UTF8.self)
+        )
+        let usage = json["usage"] as? [String: Any] ?? [:]
+        let choice = (json["choices"] as? [[String: Any]])?.first ?? [:]
+        let message = choice["message"] as? [String: Any] ?? [:]
+        let details = usage["prompt_tokens_details"] as? [String: Any]
+        return ChatReply(
+            status: http.statusCode,
+            promptTokens: usage["prompt_tokens"] as? Int ?? -1,
+            completionTokens: usage["completion_tokens"] as? Int ?? -1,
+            cachedTokens: details?["cached_tokens"] as? Int,
+            content: message["content"] as? String ?? "",
+            reasoning: message["reasoning_content"] as? String ?? "",
+            finishReason: choice["finish_reason"] as? String
+        )
+    }
+
+    /// One streamed chat completion, with the usage tail the client asked for.
+    private struct StreamedReply {
+        let status: Int
+        let promptTokens: Int?
+        let cachedTokens: Int?
+        let usageFrames: Int
+        let body: String
+    }
+
+    private func postStreamingChat(
+        port: Int, body: [String: Any], timeout: TimeInterval = 1800
+    ) async throws -> StreamedReply {
+        var payload = body
+        payload["stream"] = true
+        payload["stream_options"] = ["include_usage": true]
+        var request = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        request.timeoutInterval = timeout
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        let text = String(decoding: data, as: UTF8.self)
+        var promptTokens: Int?
+        var cachedTokens: Int?
+        var usageFrames = 0
+        for block in text.components(separatedBy: "\n\n") {
+            guard let line = block.split(separator: "\n").first(where: { $0.hasPrefix("data: ") }),
+                  let json = try? JSONSerialization.jsonObject(
+                      with: Data(line.dropFirst("data: ".count).utf8)
+                  ) as? [String: Any],
+                  let usage = json["usage"] as? [String: Any]
+            else { continue }
+            usageFrames += 1
+            promptTokens = usage["prompt_tokens"] as? Int
+            cachedTokens = (usage["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int
+        }
+        return StreamedReply(
+            status: http.statusCode, promptTokens: promptTokens,
+            cachedTokens: cachedTokens, usageFrames: usageFrames, body: text
+        )
+    }
+
+    /// The first `count` rows this suite's chat requests wrote, oldest first.
+    private func chatRows(
+        in store: ServerRequestLogStore, count: Int
+    ) async throws -> [ServerRequestLog] {
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            let rows = await store.fetch(limit: 50)
+                .filter { $0.path == "/v1/chat/completions" }
+                .sorted { $0.timestamp < $1.timestamp }
+            if rows.count >= count { return rows }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return await store.fetch(limit: 50)
+            .filter { $0.path == "/v1/chat/completions" }
+            .sorted { $0.timestamp < $1.timestamp }
+    }
+
+    // MARK: - The resumed session
+
+    /// Turn two of a real conversation is served from turn one's pinned prefix,
+    /// and the wire says how much of it: `usage.prompt_tokens_details.cached_tokens`.
+    ///
+    /// The number is the claim. `cached_tokens` counts rows the engine skipped;
+    /// for a follow-up whose prompt really extends the pin it has to be at least
+    /// the whole first prompt, because everything up to and including the first
+    /// user turn is byte-identical in both renders.
+    ///
+    /// OPT-IN: ~4 minutes (two turns on the device graph).
+    func testAResumedConversationReportsItsCachedTokens() async throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let port = TestServerPort.nemochonkResumedSession
+        // The prefix pin is process-global and no fixture resets it, so a case
+        // that ran earlier could leave turn one reporting a cache split it did
+        // not earn.
+        PrefixCacheManager.shared.invalidate()
+        try await withServer(on: port) { store in
+            let question = "Name three primary colours."
+            // 128 tokens: this checkpoint always opens its reasoning channel
+            // (`[MODEL_SETTINGS]` has no off switch -- low/high/max only), so a
+            // 48-token budget is spent entirely in `[THINK]` and the visible
+            // answer comes back empty. An empty assistant turn then renders as
+            // nothing, turn two's prompt is SHORTER than the pin, and the reuse
+            // rule answers "nothing" -- which is what the first run of this
+            // case measured.
+            let firstBody: [String: Any] = [
+                "model": "any",
+                "max_tokens": 128,
+                "messages": [["role": "user", "content": question]],
+            ]
+            let first = try await postChat(port: port, body: firstBody)
+            print(
+                "🔎 [nemochonk resume] turn 1: \(first.status), prompt \(first.promptTokens), "
+                    + "completion \(first.completionTokens), cached "
+                    + "\(first.cachedTokens.map(String.init) ?? "none"), "
+                    + "answer \(first.content.debugDescription)"
+            )
+            XCTAssertEqual(first.status, 200)
+            XCTAssertFalse(
+                (first.content + first.reasoning)
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                "turn one must say something, or there is nothing for turn two to echo back"
+            )
+            XCTAssertNil(
+                first.cachedTokens,
+                "nothing is pinned before the first turn, so the route must report no cache split"
+            )
+
+            // The echo carries `reasoning_content` as well as `content`: this
+            // checkpoint always opens its reasoning channel (the template has
+            // low/high/max, no off switch), so the raw generation is
+            // `[THINK]...[/THINK]answer`. A client that echoes only the visible
+            // answer cannot reproduce that block, and the prompt diverges at
+            // the first assistant turn. Both adapters fold echoed reasoning
+            // back in as `reasoning + "</think>" + "\n\n" + answer`, which
+            // the formatter splits back into the family's own `[THINK]` block.
+            let secondBody: [String: Any] = [
+                "model": "any",
+                "max_tokens": 128,
+                "messages": [
+                    ["role": "user", "content": question],
+                    [
+                        "role": "assistant",
+                        "content": first.content,
+                        "reasoning_content": first.reasoning,
+                    ],
+                    ["role": "user", "content": "Now name three secondary colours."],
+                ],
+            ]
+            let second = try await postChat(port: port, body: secondBody)
+            print(
+                "🔎 [nemochonk resume] turn 2: \(second.status), prompt \(second.promptTokens), "
+                    + "completion \(second.completionTokens), cached "
+                    + "\(second.cachedTokens.map(String.init) ?? "none"), "
+                    + "answer \(second.content.debugDescription)"
+            )
+            XCTAssertEqual(second.status, 200)
+
+            let cached = try XCTUnwrap(
+                second.cachedTokens,
+                "a follow-up whose history repeats the previous turn must reuse its pinned prefix"
+            )
+            XCTAssertGreaterThan(cached, 0)
+            XCTAssertLessThan(
+                cached, second.promptTokens,
+                "the new user turn is not pinned, so the reuse cannot cover the whole prompt"
+            )
+            // The whole point: the pin holds the first prompt plus the answer
+            // that followed it, so a follow-up must skip both. One token of
+            // slack is the sampled token the runner never forwarded, which the
+            // cache therefore does not hold.
+            XCTAssertGreaterThanOrEqual(
+                cached, first.promptTokens + first.completionTokens - 1,
+                "reuse must reach through the assistant turn, not stop at the first prompt"
+            )
+            XCTAssertLessThanOrEqual(
+                cached, first.promptTokens + first.completionTokens,
+                "the pin holds the first prompt plus its generation, and nothing else"
+            )
+
+            // The row is the operator's copy of the same fact.
+            let rows = try await chatRows(in: store, count: 2)
+            XCTAssertEqual(rows.count, 2, "both turns are logged requests")
+            XCTAssertNil(rows.first?.cachedInputTokens)
+            XCTAssertEqual(
+                rows.last?.cachedInputTokens, cached,
+                "the log row must carry the same reuse the wire reported"
+            )
+            XCTAssertEqual(rows.last?.inputTokens, second.promptTokens)
+
+            // The streaming transport reports the same fact, and only because
+            // this request asked for it.
+            let thirdBody: [String: Any] = [
+                "model": "any",
+                "max_tokens": 128,
+                "messages": [
+                    ["role": "user", "content": question],
+                    [
+                        "role": "assistant",
+                        "content": first.content,
+                        "reasoning_content": first.reasoning,
+                    ],
+                    ["role": "user", "content": "Now name three secondary colours."],
+                    [
+                        "role": "assistant",
+                        "content": second.content,
+                        "reasoning_content": second.reasoning,
+                    ],
+                    ["role": "user", "content": "Which of those is closest to violet?"],
+                ],
+            ]
+            let streamed = try await postStreamingChat(port: port, body: thirdBody)
+            print("🔎 [nemochonk resume] turn 2 reasoning chars: \(second.reasoning.count), "
+                + "content chars: \(second.content.count)")
+            print(
+                "🔎 [nemochonk resume] turn 3 (streamed): \(streamed.status), prompt "
+                    + "\(streamed.promptTokens.map(String.init) ?? "none"), cached "
+                    + "\(streamed.cachedTokens.map(String.init) ?? "none"), usage frames "
+                    + "\(streamed.usageFrames)"
+            )
+            XCTAssertEqual(streamed.status, 200)
+            XCTAssertTrue(
+                streamed.body.contains("[DONE]"),
+                "the stream must terminate: \(streamed.body.suffix(200))"
+            )
+            XCTAssertEqual(
+                streamed.usageFrames, 1,
+                "exactly one usage tail, because the client asked for it"
+            )
+            let streamedCached = try XCTUnwrap(
+                streamed.cachedTokens,
+                "a streaming client learns about reuse from the usage tail or from nothing"
+            )
+            XCTAssertGreaterThanOrEqual(
+                streamedCached, second.promptTokens + second.completionTokens - 1,
+                "the third turn extends the second's pin, answer included"
+            )
+        }
+    }
+
+    // MARK: - Cancellation
+
+    /// Cancelling a real NemoChonk turn stops it inside the turn runner and
+    /// gives the single-flight slot back.
+    ///
+    /// The assertion is deliberately threefold, because each half fails
+    /// differently: the terminal EVENT proves the loop noticed (a cancelled turn
+    /// emits `.failedTurn` with kind `.cancelled` rather than `.finished`); the
+    /// TOKEN COUNT proves the stop was cooperative rather than the model
+    /// happening to finish; and `awaitIdle` proves the detached task released
+    /// the slot, which is what lets the next turn launch at all.
+    ///
+    /// OPT-IN: the checkpoint is loaded for the case.
+    func testCancellingARealTurnStopsItAndGivesTheSlotBack() async throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let snapshot = try snapshot()
+        let engine = try configureEngine(snapshot)
+        defer {
+            unconfigure()
+            _ = engine
+        }
+        let tokenizer = try tokenizer(snapshot)
+        // A prompt the model answers with a long stream: the reference prompt's
+        // 16-token v15 prefix, whose argmax is 34 = `[THINK]`.
+        let promptIds: [UInt32] = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449,
+                                   1557, 1418, 34037, 23665, 37, 3, 21424, 4]
+        let prompt = try tokenizer.decode(ids: promptIds)
+        let budget = 128
+        let request = CompletionTurnRequest(
+            promptTokenIds: promptIds,
+            formattedPrompt: prompt,
+            sessionId: nil,
+            sampling: TurnSampling(
+                temperature: 0, topP: 1, minP: 0, topK: 1,
+                repetitionPenalty: 1, maxTokens: budget
+            ),
+            memory: TurnMemorySettings(
+                executionMode: .residentRAM, budgetMode: .unrestricted, kvPrecision: .fp32
+            ),
+            agentToolsEnabled: false,
+            thinkingEnabled: true
+        )
+        let launch = try CompletionEngine.shared.launchTurn(request)
+        let turnTask = launch.handle.task
+        XCTAssertTrue(CompletionEngine.shared.isActive, "a launched turn must occupy the slot")
+
+        // Cancel on the first frame the model emits, and keep a watchdog so a
+        // turn that never frames cannot hang the suite.
+        final class Watchdog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            func noteFired() { lock.lock(); fired = true; lock.unlock() }
+            var didFire: Bool { lock.lock(); defer { lock.unlock() }; return fired }
+        }
+        let watchdogState = Watchdog()
+        let watchdog = Task.detached {
+            do { try await Task.sleep(nanoseconds: 120_000_000_000) } catch { return }
+            watchdogState.noteFired()
+            turnTask.cancel()
+        }
+        var failure: TurnFailure?
+        var finished: TurnResult?
+        var frames = 0
+        var firstFrameAt: CFAbsoluteTime?
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        for await event in launch.stream {
+            switch event {
+            case .frame(_):
+                frames += 1
+                if firstFrameAt == nil {
+                    firstFrameAt = CFAbsoluteTimeGetCurrent()
+                    turnTask.cancel()
+                }
+            case let .failedTurn(candidate):
+                failure = candidate
+            case let .finished(result):
+                finished = result
+            default:
+                continue
+            }
+        }
+        watchdog.cancel()
+
+        let seconds = CFAbsoluteTimeGetCurrent() - startedAt
+        let stop = try XCTUnwrap(failure, "a cancelled turn must emit .failedTurn, never .finished")
+        print(
+            "🔎 [nemochonk dogfood] cancelled after \(frames) frame(s) in "
+                + String(format: "%.1f s", seconds)
+                + ", \(stop.tokensGenerated) of \(budget) tokens"
+        )
+        XCTAssertNil(finished, "a cancelled turn must not finalize")
+        XCTAssertEqual(stop.kind, .cancelled)
+        XCTAssertTrue(stop.cancelled)
+        XCTAssertLessThan(stop.tokensGenerated, budget, "the turn ran to completion instead of being stopped")
+        if watchdogState.didFire && frames == 0 {
+            XCTAssertNil(firstFrameAt, "no frame arrived, so none could be timed")
+            print(
+                "🔎 [nemochonk dogfood] the watchdog stopped this during prefill, so the "
+                    + "post-frame cancellation path was not exercised"
+            )
+        } else {
+            XCTAssertGreaterThan(
+                frames, 0,
+                "no frame arrived and the watchdog did not fire, so nothing stopped the turn"
+            )
+            XCTAssertNotNil(firstFrameAt, "a post-frame stop must have timed its first frame")
+        }
+        let idle = await CompletionEngine.shared.awaitIdle(boundedBy: 15)
+        XCTAssertTrue(idle, "a stopped turn must give the single-flight slot back")
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+    }
+
+    // MARK: - The prompt ceiling
+
+    /// The refusal over the wire, on both protocols, from a real listening
+    /// server: one ceiling, one status, one code.
+    ///
+    /// The threshold is lowered through its own setting
+    /// (`dynamoe_server_max_prompt_tokens`) rather than by sending a genuinely
+    /// huge prompt, so the case costs a turn plan and no generation. Eight
+    /// tokens is below the app's own system block, so both requests are refused
+    /// in the planner -- before the KV cache is provisioned, which is the point
+    /// of having a cheap ceiling at all.
+    ///
+    /// The Anthropic envelope carries no `code` field (the protocol has none),
+    /// so that half asserts the status and the error TYPE, and the OpenAI half
+    /// asserts the code.
+    ///
+    /// OPT-IN: the checkpoint is loaded for the case.
+    func testThePromptCeilingRefusesWithTheContextLengthCodeOnBothProtocols() async throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let port = TestServerPort.nemochonkDogfood
+        try await withServer(on: port, settings: [ServerController.maxPromptTokensKey: 8]) { _ in
+            let body = """
+            {"model":"any","max_tokens":8,"messages":[{"role":"user","content":"The capital of France is"}]}
+            """
+
+            var openAIRequest = URLRequest(
+                url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!
+            )
+            openAIRequest.httpMethod = "POST"
+            openAIRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            openAIRequest.httpBody = Data(body.utf8)
+            openAIRequest.timeoutInterval = 120
+            let (openAIData, openAIResponse) = try await URLSession.shared.data(for: openAIRequest)
+            let openAIHTTP = try XCTUnwrap(openAIResponse as? HTTPURLResponse)
+            let openAIText = String(decoding: openAIData, as: UTF8.self)
+            print("🔎 [nemochonk dogfood] openai ceiling \(openAIHTTP.statusCode): \(openAIText)")
+            XCTAssertEqual(openAIHTTP.statusCode, 400, "a prompt past the ceiling is a client error")
+            let openAIJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: openAIData) as? [String: Any]
+            )
+            let openAIError = try XCTUnwrap(openAIJSON["error"] as? [String: Any])
+            XCTAssertEqual(openAIError["type"] as? String, "invalid_request_error")
+            XCTAssertEqual(
+                openAIError["code"] as? String, "context_length_exceeded",
+                "the code is what a client classifies this by"
+            )
+            XCTAssertTrue(
+                (openAIError["message"] as? String ?? "").contains("Prompt is too long"),
+                openAIText
+            )
+
+            var anthropicRequest = URLRequest(
+                url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!
+            )
+            anthropicRequest.httpMethod = "POST"
+            anthropicRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            anthropicRequest.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            anthropicRequest.httpBody = Data(body.utf8)
+            anthropicRequest.timeoutInterval = 120
+            let (anthropicData, anthropicResponse) = try await URLSession.shared.data(
+                for: anthropicRequest
+            )
+            let anthropicHTTP = try XCTUnwrap(anthropicResponse as? HTTPURLResponse)
+            let anthropicText = String(decoding: anthropicData, as: UTF8.self)
+            print("🔎 [nemochonk dogfood] anthropic ceiling \(anthropicHTTP.statusCode): \(anthropicText)")
+            XCTAssertEqual(anthropicHTTP.statusCode, 400)
+            let anthropicJSON = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: anthropicData) as? [String: Any]
+            )
+            XCTAssertEqual(anthropicJSON["type"] as? String, "error")
+            let anthropicError = try XCTUnwrap(anthropicJSON["error"] as? [String: Any])
+            XCTAssertEqual(anthropicError["type"] as? String, "invalid_request_error")
+            XCTAssertTrue(
+                (anthropicError["message"] as? String ?? "").contains("Prompt is too long"),
+                anthropicText
+            )
+        }
+    }
+}

@@ -651,6 +651,25 @@ public enum ChatPromptFormatter {
                         content: content.isEmpty ? nil : content,
                         calls: calls
                     ))
+                } else if TurnTextSplitter.containsReasoningClose(text) {
+                    // A client's ECHO of the turn: both adapters fold echoed
+                    // reasoning back in as `reasoning + "</think>" + "\n\n" +
+                    // answer` (and the inline-reasoning mode emits the same
+                    // shape). This family writes `[THINK]...[/THINK]`, so
+                    // without this branch the echo renders as plain content:
+                    // the prompt diverges at the FIRST assistant turn, and
+                    // because `ServerTurnMemory` keeps only the LATEST record,
+                    // a three-turn conversation loses its prefix there and
+                    // `cached_tokens` is nil on turn three. Splitting the echo
+                    // back into its parts makes the renderer reproduce the
+                    // pinned bytes.
+                    let split = TurnTextSplitter.splitThinkingAndResponse(
+                        raw: text, promptRequestsThinking: true
+                    )
+                    rendered.append(.assistant(
+                        reasoning: split.think.isEmpty ? nil : split.think,
+                        content: split.resp.isEmpty ? nil : split.resp
+                    ))
                 } else {
                     rendered.append(.assistant(reasoning: nil, content: text))
                 }

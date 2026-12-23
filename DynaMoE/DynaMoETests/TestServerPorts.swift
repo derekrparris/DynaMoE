@@ -66,6 +66,15 @@ enum TestServerPort {
     static let nemochonkVisionCount = 8826
     static let nemochonkVisionChat = 8827
 
+    // MARK: - NemoChonk release hardening (8828 - 8829)
+
+    /// A resumed conversation over the wire: turn two must report the rows it
+    /// skipped as `usage.prompt_tokens_details.cached_tokens`.
+    static let nemochonkResumedSession = 8828
+    /// The live dogfood gates: cancellation through the engine's own slot, and
+    /// the prompt ceiling on both protocols.
+    static let nemochonkDogfood = 8829
+
     /// Every port above. `TestServerPortTests` walks this, so an entry that is
     /// added without being listed here (and an entry that duplicates another) is
     /// what the case catches.
@@ -94,6 +103,8 @@ enum TestServerPort {
         nemochonkToolStreamMessages,
         nemochonkVisionCount,
         nemochonkVisionChat,
+        nemochonkResumedSession,
+        nemochonkDogfood,
     ]
 }
 
