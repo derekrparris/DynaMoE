@@ -904,6 +904,36 @@ turn resumes its prefix and matches a fresh prefill; a cancelled turn resumes
 exactly its committed prefix; a chunk size never changes what runs; the
 arena's hit rate and pread time are measured.
 
+**Fixed after a real Debug run (`b95ab1f`'s successor): the threadgroup
+staging was not a 16-byte multiple.** A chat turn from Xcode died at the first
+device dispatch with
+
+    -[MTLDebugComputeCommandEncoder setThreadgroupMemoryLength:atIndex:], line 804:
+    error 'length(8) must be a multiple of 16 bytes.'
+
+Seven reduction sites sized their staging as `(lanes / 32) * 4` and four of
+them dispatch with `lanes = 64`, i.e. 8 bytes. The driver runs an unrounded
+length, so every test passed — `NemoChonkDeviceParityTests` included — and
+only the app's Metal API Validation rejected it, which is why the failure
+appeared in the UI and nowhere else. `NemoChonkMetalForward.threadgroupBytes`
+rounds to 16 and `reductionStagingBytes(lanes:)` is the one expression every
+reduction site now goes through (the router's `2 * numExperts * 4` staging is
+rounded too, so an odd expert count cannot reintroduce the trap).
+`DeepSeekV41MetalForward` and `Inkling2MetalForward` carry the same rounding
+for the same reason.
+
+Verified by reverting the rounding and re-running the parity gate under the
+debug layer: it reproduces the app's error verbatim and the process dies
+(`Executed 0 tests`); with the rounding it passes (27.6 s). The recipe is the
+one `AGENTS.md` records — copy the built `.xctestrun` beside itself with
+`MTL_DEBUG_LAYER=1` in the test target's `EnvironmentVariables` and pass it as
+`-xctestrun`; `xcodebuild`'s own environment does NOT reach the test host, so
+`MTL_DEBUG_LAYER=1 xcodebuild …` silently validates nothing. Under that setup
+the five NemoChonk device suites are clean: 10 cases, 0 failures, 0 validation
+violations. `testEveryReductionStagingIsAMultipleOfSixteenBytes` and
+`testTheRouterStagingIsRoundedForAnyExpertCount` pin the rounding without the
+checkpoint.
+
 - **Wired into the engine** (`66e6d70`): the branch builds
   `NemoChonkMetalForward` first and runs the turn through it; the host forward
   stays as the fallback and the reason is recorded in

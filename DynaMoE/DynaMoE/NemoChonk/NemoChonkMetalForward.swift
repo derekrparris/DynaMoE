@@ -562,6 +562,29 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         pendingCommandBuffer = nil
     }
 
+    /// A threadgroup staging length the device accepts.
+    ///
+    /// Metal requires `setThreadgroupMemoryLength` to be a multiple of 16 bytes.
+    /// The reduction helpers index their shared array from the front
+    /// (`shared[tid / 32]`), so rounding the tail up costs nothing and is what
+    /// every shipped dispatch does. The driver runs an unrounded length;
+    /// Xcode's Metal API Validation rejects it by name, which is how a real
+    /// Debug turn died on `length(8) must be a multiple of 16 bytes`.
+    /// `DeepSeekV41MetalForward` carries the same rounding for the same reason.
+    static func threadgroupBytes(_ bytes: Int) -> Int {
+        (bytes + 15) / 16 * 16
+    }
+
+    /// The staging a reduction over `lanes` threads needs: one float per SIMD
+    /// group, rounded to the device's 16-byte granularity.
+    ///
+    /// Every reduction site in this graph goes through this, so the rounding
+    /// cannot be forgotten at one of them: a 64-thread threadgroup asks for 8
+    /// bytes, and four of the seven sites dispatch with 64 lanes.
+    static func reductionStagingBytes(lanes: Int) -> Int {
+        threadgroupBytes((lanes / 32) * MemoryLayout<Float>.stride)
+    }
+
     private func pipeline(_ name: String) throws -> MTLComputePipelineState {
         guard let state = pipelines[name] else {
             throw NemoChonkMetalError.missingPipeline(name)
@@ -617,7 +640,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&outDimension, length: 4, index: 5)
         encoder.setBytes(&zero, length: 4, index: 6)
         encoder.setBytes(&zero, length: 4, index: 7)
-        encoder.setThreadgroupMemoryLength((lanes / 32) * MemoryLayout<Float>.stride, index: 0)
+        encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
         dispatch(encoder, groups: outDim, perGroup: lanes)
     }
 
@@ -1026,7 +1049,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&dimension, length: 4, index: 6)
         encoder.setBytes(&residualCount, length: 4, index: 7)
         encoder.setBytes(&epsilon, length: 4, index: 8)
-        encoder.setThreadgroupMemoryLength((lanes / 32) * MemoryLayout<Float>.stride, index: 0)
+        encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
         dispatch(encoder, groups: 1, perGroup: lanes)
     }
 
@@ -1179,7 +1202,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBuffer(gdpNormed, offset: 0, index: 4)
         encoder.setBytes(&vDimNorm, length: 4, index: 5)
         encoder.setBytes(&epsilon, length: 4, index: 6)
-        encoder.setThreadgroupMemoryLength((lanes / 32) * MemoryLayout<Float>.stride, index: 0)
+        encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
         dispatch(encoder, groups: vHeads, perGroup: lanes)
 
         // 7. wo.
@@ -1228,7 +1251,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBuffer(output, offset: 0, index: 2)
         encoder.setBytes(&widthValue, length: 4, index: 3)
         encoder.setBytes(&epsilon, length: 4, index: 4)
-        encoder.setThreadgroupMemoryLength((lanes / 32) * MemoryLayout<Float>.stride, index: 0)
+        encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
         dispatch(encoder, groups: vectors, perGroup: lanes)
     }
 
@@ -1360,7 +1383,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder2.setComputePipelineState(try pipeline(NemoChonkKernels.softmaxRows))
         encoder2.setBuffer(sparseLogits, offset: 0, index: 0)
         encoder2.setBytes(&countValue, length: 4, index: 1)
-        encoder2.setThreadgroupMemoryLength((lanes / 32) * MemoryLayout<Float>.stride, index: 0)
+        encoder2.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
         dispatch(encoder2, groups: nHeads, perGroup: lanes)
 
         // The weighted sum of the selected V rows.
@@ -1416,7 +1439,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBuffer(output, offset: 0, index: 5)
         encoder.setBytes(&dimension, length: 4, index: 6)
         encoder.setBytes(&epsilon, length: 4, index: 7)
-        encoder.setThreadgroupMemoryLength((lanes / 32) * MemoryLayout<Float>.stride, index: 0)
+        encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
         dispatch(encoder, groups: 1, perGroup: lanes)
     }
 
@@ -1454,7 +1477,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&expertCount, length: 4, index: 5)
         encoder.setBytes(&topK, length: 4, index: 6)
         encoder.setBytes(&routedScale, length: 4, index: 7)
-        encoder.setThreadgroupMemoryLength(2 * moe.numExperts * MemoryLayout<Float>.stride, index: 0)
+        encoder.setThreadgroupMemoryLength(Self.threadgroupBytes(2 * moe.numExperts * MemoryLayout<Float>.stride), index: 0)
         dispatch(encoder, groups: 1, perGroup: lanes)
         try flushAndWait()
 
@@ -1582,7 +1605,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBuffer(output, offset: 0, index: 3)
         encoder.setBytes(&dimension, length: 4, index: 4)
         encoder.setBytes(&epsilon, length: 4, index: 5)
-        encoder.setThreadgroupMemoryLength((lanes / 32) * MemoryLayout<Float>.stride, index: 0)
+        encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
         dispatch(encoder, groups: 1, perGroup: lanes)
     }
 

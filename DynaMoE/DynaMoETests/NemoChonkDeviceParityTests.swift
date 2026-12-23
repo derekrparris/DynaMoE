@@ -271,4 +271,49 @@ final class NemoChonkDeviceParityTests: XCTestCase {
             XCTAssertNotNil(library.makeFunction(name: name), "kernel '\(name)' is not in the library")
         }
     }
+    // MARK: - Threadgroup staging (no checkpoint needed)
+
+    /// Every reduction dispatch in the device graph asks for a threadgroup
+    /// staging length the device accepts.
+    ///
+    /// This is a real defect's regression test: a 64-thread threadgroup asked
+    /// for `(64 / 32) * 4 = 8` bytes, the driver ran it, and Xcode's Metal API
+    /// Validation killed the turn on
+    /// `-[MTLDebugComputeCommandEncoder setThreadgroupMemoryLength:atIndex:]:
+    /// error 'length(8) must be a multiple of 16 bytes.'` — which is exactly
+    /// what a Debug run from Xcode hit while every test passed, because the
+    /// driver tolerates an unrounded length and the validation layer does not.
+    func testEveryReductionStagingIsAMultipleOfSixteenBytes() {
+        // The lane counts the graph actually dispatches with.
+        for lanes in [32, 64, 128, 256, 512] {
+            let bytes = NemoChonkMetalForward.reductionStagingBytes(lanes: lanes)
+            XCTAssertEqual(
+                bytes % 16, 0,
+                "lanes \(lanes) stages \(bytes) bytes, which Metal refuses"
+            )
+            XCTAssertGreaterThanOrEqual(
+                bytes, (lanes / 32) * MemoryLayout<Float>.stride,
+                "the staging must still hold one float per SIMD group"
+            )
+        }
+        // The exact shape that failed: 64 lanes, one float per SIMD group.
+        XCTAssertEqual(NemoChonkMetalForward.reductionStagingBytes(lanes: 64), 16)
+        XCTAssertEqual(NemoChonkMetalForward.reductionStagingBytes(lanes: 256), 32)
+    }
+
+    /// The router's staging is sized from the checkpoint's expert count, so it
+    /// has to be rounded too: 512 experts is already a multiple of 16, but an
+    /// odd count would not be.
+    func testTheRouterStagingIsRoundedForAnyExpertCount() {
+        for experts in [1, 3, 8, 512, 513] {
+            let bytes = NemoChonkMetalForward.threadgroupBytes(
+                2 * experts * MemoryLayout<Float>.stride
+            )
+            XCTAssertEqual(
+                bytes % 16, 0,
+                "\(experts) experts stages \(bytes) bytes, which Metal refuses"
+            )
+        }
+    }
+
 }
