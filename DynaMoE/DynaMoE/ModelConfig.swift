@@ -1828,14 +1828,77 @@ public struct ModelConfig: Codable {
     /// `model_settings_builder` is the authority on whether the level menu is
     /// honest for this checkpoint.
     nonisolated static func nemoChonkPublishesReasoningEffort(_ directory: URL) -> Bool {
+        nemoChonkEffortLadder(directory) != nil
+    }
+
+    /// The `reasoning_effort` words the snapshot's `tekken.json` publishes, in
+    /// the checkpoint's own order, or nil when it publishes none.
+    ///
+    /// This is the ladder the menu offers: the checkpoint's
+    /// `model_settings_builder.reasoning_effort.values` is `["low", "high",
+    /// "max"]` on the published snapshot, so a menu that offered only the
+    /// engine's two levels would hide a level the model was trained to read.
+    ///
+    /// Gated on the FAMILY, not on the file: `tekken.json` is Mistral's own
+    /// tokenizer format and another Mistral checkpoint could ship one whose
+    /// `model_settings_builder` names a setting this app does not render. Only
+    /// a NemoChonk snapshot's ladder is this family's.
+    ///
+    /// Memoized by path with the same stamp rule as `supportsVision`: a
+    /// positive never needs revisiting, a negative does, because a
+    /// half-finished download lands `tekken.json` later.
+    nonisolated public static func nemoChonkEffortLadder(modelPath: String?) -> [String]? {
+        guard let modelPath, !modelPath.isEmpty else { return nil }
+        return nemoChonkEffortLadder(URL(fileURLWithPath: modelPath))
+    }
+
+    nonisolated static func nemoChonkEffortLadder(_ directory: URL) -> [String]? {
+        let key = directory.path as NSString
+        let stamp = snapshotStamp(directory)
+        if let cached = nemoChonkLadderCache.object(forKey: key) as? StampedLadderBox,
+           cached.ladder.isEmpty || (cached.stamp != nil && cached.stamp == stamp) {
+            return cached.ladder.isEmpty ? nil : cached.ladder
+        }
+        let ladder = isNemoChonkDirectory(directory)
+            ? readNemoChonkEffortLadder(directory) : nil
+        nemoChonkLadderCache.setObject(
+            StampedLadderBox(
+                ladder: ladder ?? [],
+                stamp: ladder == nil ? stamp : nil
+            ),
+            forKey: key
+        )
+        return ladder
+    }
+
+    /// One read of `tekken.json`'s `model_settings_builder.reasoning_effort`.
+    /// The file is ~33 MB, so this is called once per path, not per frame.
+    nonisolated private static func readNemoChonkEffortLadder(_ directory: URL) -> [String]? {
         let tekkenUrl = directory.appendingPathComponent("tekken.json")
         guard let data = try? Data(contentsOf: tekkenUrl),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let builder = json["model_settings_builder"] as? [String: Any] else {
-            return false
+              let builder = json["model_settings_builder"] as? [String: Any],
+              let effort = builder["reasoning_effort"] as? [String: Any],
+              let values = effort["values"] as? [String],
+              !values.isEmpty else {
+            return nil
         }
-        return builder["reasoning_effort"] != nil
+        return values
     }
+
+    /// A memoized ladder plus, for a nil answer, the stamp it was decided at.
+    private final class StampedLadderBox: NSObject {
+        /// Empty for a negative; `stamp` then says when that was decided.
+        let ladder: [String]
+        let stamp: TimeInterval?
+
+        init(ladder: [String], stamp: TimeInterval?) {
+            self.ladder = ladder
+            self.stamp = stamp
+        }
+    }
+
+    nonisolated(unsafe) private static let nemoChonkLadderCache = NSCache<NSString, NSObject>()
 
     /// Whether the model directory holds an Inkling 2 checkpoint. Uses the same
     /// identity probe as the full decode so discovery and load agree: the

@@ -987,6 +987,16 @@ struct ContentView: View {
         return defaultThinkingEnabled
     }
 
+    /// The effort words the active conversation's model publishes, when its
+    /// family names its own ladder (NemoChonk's `tekken.json` publishes
+    /// `low`/`high`/`max`). Empty for every other family, which keeps the
+    /// engine's High/Low menu.
+    var activeModelEffortLadder: [String] {
+        let session = activeSessionBinding.wrappedValue
+        let path = session?.selectedModelPath ?? activeLoadedModelPath
+        return ModelConfig.nemoChonkEffortLadder(modelPath: path) ?? []
+    }
+
     /// Whether the active model's chat template exposes graded thinking levels
     /// (Spark X2.6's `reasoning_effort`), for rendering the level menu.
     var activeModelSupportsThinkingLevels: Bool {
@@ -1388,6 +1398,17 @@ struct ContentView: View {
         session?.thinkingEffort ?? defaultThinkingEffortLevel
     }
 
+    /// The family's own effort word for a conversation, when its model names a
+    /// ladder: the conversation's menu choice (only while the checkpoint's own
+    /// ladder still offers it), else the operator's `dynamoe_nemochonk_effort`
+    /// override. nil for every other family, and nil when nothing was chosen.
+    private func nemoChonkEffortLevel(for session: ChatSession?) -> NemoChonkEffort? {
+        let path = session?.selectedModelPath ?? activeLoadedModelPath
+        let ladder = ModelConfig.nemoChonkEffortLadder(modelPath: path) ?? []
+        let selection = NemoChonkEffort.offered(session?.nemoChonkEffort, ladder: ladder)
+        return NemoChonkEffort.chosen(selection: selection, ladder: ladder)
+    }
+
     var activeSessionBinding: Binding<ChatSession?> {
         Binding<ChatSession?>(
             get: {
@@ -1553,8 +1574,17 @@ struct ContentView: View {
     private func assignSelectedModel(_ model: DiscoveredModel, toSession sessionId: UUID?) {
         guard let sessionId,
               let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
-        sessions[idx].cloudReasoningEffort = Self.cloudReasoningEffortAfterModelChange(
+        sessions[idx].cloudReasoningEffort = Self.effortWordAfterModelChange(
             sessions[idx].cloudReasoningEffort,
+            from: sessions[idx].selectedModelId,
+            to: model.id
+        )
+        // The family's own word is a choice against THIS family's ladder, so a
+        // model change drops it for the same reason the cloud word is dropped:
+        // a word the next model happens to offer was still chosen for the
+        // previous one.
+        sessions[idx].nemoChonkEffort = Self.effortWordAfterModelChange(
+            sessions[idx].nemoChonkEffort,
             from: sessions[idx].selectedModelId,
             to: model.id
         )
@@ -1563,10 +1593,13 @@ struct ContentView: View {
         sessions[idx].selectedModelPath = model.snapshotPath
     }
 
-    /// The stored cloud effort after the conversation's model changes: kept
-    /// only when the model did not, and nil otherwise. Pure so the rule is
-    /// pinned without a view or a load.
-    nonisolated static func cloudReasoningEffortAfterModelChange(
+    /// A stored effort WORD after the conversation's model changes: kept only
+    /// when the model did not, and nil otherwise. Serves both the cloud
+    /// provider's word and NemoChonk's own ladder word -- each is a choice
+    /// against ONE model's ladder, and a word the next model happens to offer
+    /// was still chosen for the previous one. Pure so the rule is pinned
+    /// without a view or a load.
+    nonisolated static func effortWordAfterModelChange(
         _ current: String?,
         from previousModelId: String?,
         to newModelId: String
@@ -2834,6 +2867,25 @@ struct ContentView: View {
         PrefixCacheManager.shared.invalidate(sessionId: sessionId)
     }
 
+    /// Applies a family-named effort word (NemoChonk's `low`/`high`/`max`) to
+    /// the conversation.
+    ///
+    /// Choosing a level is a thinking-ON action: the menu's level buttons sit
+    /// beside "Thinking Off", and a level picked while thinking was off would
+    /// otherwise render the floor (`low`) and look like it did nothing. The
+    /// effort is part of the prompt, so a change drops the pin for this
+    /// conversation the way `setThinking` does.
+    private func setNemoChonkEffort(_ effort: String?) {
+        let targetSessionId: UUID? = selectedSessionId ?? sessions.first?.id
+        guard let targetSessionId,
+              let idx = sessions.firstIndex(where: { $0.id == targetSessionId }) else { return }
+        let changed = sessions[idx].nemoChonkEffort != effort
+            || (effort != nil && sessions[idx].isThinkingEnabled != true)
+        sessions[idx].nemoChonkEffort = effort
+        if effort != nil { sessions[idx].isThinkingEnabled = true }
+        if changed { PrefixCacheManager.shared.invalidate(sessionId: targetSessionId) }
+    }
+
     /// Applies the composer's Thinking choice to the conversation and to the
     /// app-wide defaults.
     private func setThinking(enabled: Bool, effort: ThinkingEffort?) {
@@ -3036,6 +3088,7 @@ struct ContentView: View {
                     isThinkingEnabled: isThinkingEnabledForActiveSession,
                     thinkingEffort: levelCapable ? thinkingEffortForActiveSession : nil,
                     supportsThinkingLevels: levelCapable,
+                    modelEffortLadder: activeModelEffortLadder,
                     cloudReasoningChoices: activeCloudReasoningChoices,
                     supportsVision: activeModelSupportsVision,
                     windowNotice: visibleStatusNotice,
@@ -3081,6 +3134,7 @@ struct ContentView: View {
                         openSettingsWindow()
                     },
                     onSetThinking: setThinking,
+                    onSetModelEffort: setNemoChonkEffort,
                     onToggleAgentTools: setAgentTools,
                     onSetWorkingDirectory: { value, sid in
                         setWorkingDirectory(value, sessionId: sid)
@@ -6572,7 +6626,7 @@ struct ContentView: View {
                 modelConfig: modelConfig,
                 thinkingEffort: thinkingEffortLevel,
                 nemoChonkTools: nemoChonkTools,
-                nemoChonkEffortOverride: NemoChonkEffort.overrideFromDefaults()
+                nemoChonkEffortLevel: nemoChonkEffortLevel(for: sessions[sessionIdx])
             )
         } else if isLing {
             let thinkingOption = thinkingEnabled ? "on" : "off"
@@ -10385,7 +10439,7 @@ struct ContentView: View {
             modelConfig: modelConfig,
             thinkingEffort: thinkingEffortLevel,
             promptDialect: CompletionEngine.shared.promptDialect,
-            nemoChonkEffortOverride: NemoChonkEffort.overrideFromDefaults()
+            nemoChonkEffortLevel: nemoChonkEffortLevel(for: generationSession)
         )
 
         // Expose the exact prompt text to the harness: the path-repair hint uses it

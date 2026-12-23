@@ -353,16 +353,22 @@ What is still open, named rather than implied:
    unverified).
 2. `dsa.fp8KVCache` is decoded but never used.
 3. **Closed** (decision): `NemoChonkEffort.from(thinkingEnabled:effort:)` maps
-   `ThinkingEffort`'s two cases to `low`/`high`, and `max` is reachable through
-   the family's own settings — `dynamoe_nemochonk_effort` (`low` / `high` /
-   `max`), read per turn by `NemoChonkEffort.overrideFromDefaults()` at the
-   boundaries (`ContentView`'s history rebuild and agent continuation,
-   `ServerController`'s digest and both renders) and handed to the formatter as
-   `nemoChonkEffortOverride`. The override wins over the menu's level; Thinking
-   Off stays at the floor (`low`) whatever it says. The digest that validates a
-   recorded turn is built from the same value the render is, so a level change
-   cannot leave a generation trusted under a prompt it was never produced with.
-   Pinned by six effort cases in `NemoChonkPromptTests` (the mapping, the override's vocabulary, and the defaults reader) and three render cases in `NemoChonkFormatterTests` (the settings block, the digest body, the conversation renderer).
+   `ThinkingEffort`'s two cases to `low`/`high`, and `max` is a MENU CHOICE.
+   The Thinking menu reads the checkpoint's own ladder from `tekken.json`
+   (`model_settings_builder.reasoning_effort.values` = `["low", "high", "max"]`
+   on the published snapshot) through
+   `ModelConfig.nemoChonkEffortLadder(modelPath:)`, and offers those words
+   instead of the engine's High/Low pair. The choice is stored per
+   conversation (`ChatSession.nemoChonkEffort`) and dropped when the
+   conversation switches models, like the cloud word. `dynamoe_nemochonk_effort`
+   (`low` / `high` / `max`) remains as a machine-wide fallback for a
+   conversation that has not chosen; the conversation's choice wins over it,
+   and both are held to the ladder (`NemoChonkEffort.offered` /
+   `chosen(selection:ladder:)`). The API server has no menu, so the override is
+   its only route and it is held to the same ladder. Thinking Off stays at the
+   floor (`low`) whatever is chosen. The digest that validates a recorded turn
+   is built from the same value the render is, so a level change cannot leave a
+   generation trusted under a prompt it was never produced with.
 4. `NemoChonkTurnRunner.Settings` and `Output` are internal, not public,
    because `TurnFinishReason` is internal.
 

@@ -64,6 +64,12 @@ struct ChatDetailView: View {
     /// Whether the model's chat template exposes graded thinking levels
     /// (Spark X2.6's `reasoning_effort`). When false, the plain On/Off menu shows.
     var supportsThinkingLevels: Bool = false
+    /// The effort words THIS model publishes, when its family names its own
+    /// ladder rather than the engine's two-level one. NemoChonk's `tekken.json`
+    /// publishes `["low", "high", "max"]`, so the menu offers those words --
+    /// `max` included -- instead of the engine's High/Low pair. Empty for every
+    /// other family, which keeps the High/Low/Off menu.
+    var modelEffortLadder: [String] = []
     /// What this CLOUD model knows about reasoning: an accepted ladder, a
     /// definite "no control", or nothing discovered yet. Never hides the
     /// control -- a cloud conversation always gets the Reasoning menu, and the
@@ -91,6 +97,53 @@ struct ChatDetailView: View {
 
     private func setCloudReasoningEffort(_ effort: String?) {
         $session.wrappedValue?.cloudReasoningEffort = effort
+    }
+
+    /// The conversation's own word for a family that names its ladder, when the
+    /// ladder still offers it. nil renders the operator's default (or the
+    /// template's), and the SEND path applies the same rule through the same
+    /// `NemoChonkEffort.offered` helper, so the two cannot disagree about which
+    /// word reaches the prompt.
+    private var selectedModelEffort: String? {
+        NemoChonkEffort.offered(session?.nemoChonkEffort, ladder: modelEffortLadder)?.rawValue
+    }
+
+    private func setModelEffort(_ effort: String?) {
+        onSetModelEffort?(effort)
+    }
+
+    /// The operator's machine-wide override, held to the ladder the same way a
+    /// stored choice is: a word this checkpoint does not publish is not shown
+    /// and does not reach the prompt.
+    private var modelEffortOverride: String? {
+        NemoChonkEffort.offered(
+            NemoChonkEffort.overrideFromDefaults()?.rawValue, ladder: modelEffortLadder
+        )?.rawValue
+    }
+
+    /// The word the menu shows as selected: the conversation's choice, else the
+    /// operator's `dynamoe_nemochonk_effort` override, else the template's own
+    /// default. The send path resolves the same three in the same order.
+    private var effectiveModelEffort: String {
+        selectedModelEffort
+            ?? modelEffortOverride
+            ?? NemoChonkEffort.defaultValue.rawValue
+    }
+
+    /// Whether the "Default" row is the one in force: no choice on this
+    /// conversation AND no override, so the template's own default applies.
+    /// Without this the override's row and Default would both check.
+    private var isModelEffortDefault: Bool {
+        selectedModelEffort == nil && modelEffortOverride == nil
+    }
+
+    /// The Default row's tooltip: with an override set, "Default" means the
+    /// override's word rather than the template's, and the row must say so.
+    private var modelEffortDefaultHelp: String {
+        if let override = modelEffortOverride {
+            return "No choice for this conversation: the dynamoe_nemochonk_effort override (\(override)) applies"
+        }
+        return "The template's own default (\(NemoChonkEffort.defaultValue.rawValue))"
     }
 
     /// Opens Settings on the pane that owns the control, because the selected
@@ -311,6 +364,11 @@ struct ChatDetailView: View {
     /// Sets the conversation's thinking mode: enabled flag plus the graded
     /// effort (nil for plain on/off models or when disabling).
     var onSetThinking: ((Bool, ThinkingEffort?) -> Void)? = nil
+    /// Sets THIS conversation's family-named effort word (NemoChonk's
+    /// `low`/`high`/`max`), or nil to fall back to the operator's default.
+    /// Separate from `onSetThinking` because the word is not a `ThinkingEffort`:
+    /// the engine's enum has two levels and this family names three.
+    var onSetModelEffort: ((String?) -> Void)? = nil
     var onToggleAgentTools: ((Bool) -> Void)? = nil
     /// Sets THIS conversation's working directory. `nil` restores inheritance
     /// of the system default, `""` clears it (no directory), a path pins it.
@@ -1947,6 +2005,67 @@ struct ChatDetailView: View {
                                 .menuStyle(.borderlessButton)
                                 .fixedSize()
                                 .help(cloudReasoningHelp)
+                                .transition(.opacity.combined(with: .scale))
+                            } else if supportsThinking && !isCloudConversation && !modelEffortLadder.isEmpty {
+                                // A family that names its own ladder (NemoChonk's
+                                // `low`/`high`/`max`) gets THAT ladder, not the
+                                // engine's two-level pair: `max` is a level the
+                                // checkpoint was trained to read, and a menu that
+                                // could not name it hid it.
+                                Menu {
+                                    ForEach(modelEffortLadder, id: \.self) { option in
+                                        Button(action: {
+                                            setModelEffort(option)
+                                        }) {
+                                            HStack {
+                                                if isThinkingEnabled && effectiveModelEffort == option {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                                Label(
+                                                    CloudReasoningVocabulary.displayName(for: option),
+                                                    systemImage: "brain"
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Divider()
+
+                                    Button(action: {
+                                        setModelEffort(nil)
+                                    }) {
+                                        HStack {
+                                            if isThinkingEnabled && isModelEffortDefault {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label("Default", systemImage: "gearshape")
+                                        }
+                                    }
+                                    .help(modelEffortDefaultHelp)
+
+                                    Button(action: {
+                                        onSetThinking?(false, nil)
+                                    }) {
+                                        HStack {
+                                            if !isThinkingEnabled {
+                                                Image(systemName: "checkmark")
+                                            }
+                                            Label("Thinking Off (Direct Response)", systemImage: "bolt.slash")
+                                        }
+                                    }
+                                } label: {
+                                    thinkingMenuLabel(
+                                        isThinkingEnabled
+                                            ? "Thinking \(CloudReasoningVocabulary.displayName(for: effectiveModelEffort))"
+                                            : "Thinking Off",
+                                        isOn: isThinkingEnabled
+                                    )
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .help(isThinkingEnabled
+                                    ? "Graded thinking level: \(effectiveModelEffort)"
+                                    : "Direct response without thinking is enabled")
                                 .transition(.opacity.combined(with: .scale))
                             } else if supportsThinking && !isCloudConversation && supportsThinkingLevels {
                                 let activeEffort: ThinkingEffort? = isThinkingEnabled ? (thinkingEffort ?? .high) : nil

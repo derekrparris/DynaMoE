@@ -218,7 +218,7 @@ final class NemoChonkFormatterTests: XCTestCase {
             thinkingEnabled: true,
             modelSupportsThinking: true,
             modelConfig: model,
-            nemoChonkEffortOverride: .max
+            nemoChonkEffortLevel: .max
         )
         XCTAssertEqual(
             rendered,
@@ -236,7 +236,7 @@ final class NemoChonkFormatterTests: XCTestCase {
             thinkingEnabled: true,
             thinkingEffort: .high,
             modelConfig: model,
-            nemoChonkEffortOverride: .max
+            nemoChonkEffortLevel: .max
         )
         XCTAssertTrue(
             body.contains("{\"reasoning_effort\": \"max\"}"),
@@ -258,7 +258,7 @@ final class NemoChonkFormatterTests: XCTestCase {
             thinkingEnabled: true,
             modelSupportsThinking: true,
             modelConfig: model,
-            nemoChonkEffortOverride: .max
+            nemoChonkEffortLevel: .max
         )
         XCTAssertTrue(
             rendered.hasPrefix(

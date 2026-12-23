@@ -2088,7 +2088,14 @@ final class ServerController: ObservableObject {
         // prompt the turn is actually run against must be built from the same
         // value, or a level change would leave a generation trusted under a
         // prompt it was never produced with.
-        let nemoChonkEffortOverride = NemoChonkEffort.overrideFromDefaults()
+        //
+        // The API has no per-conversation menu, so the override is its only
+        // route to the family's own words; it is held to the checkpoint's
+        // published ladder, so a stale word cannot reach the prompt.
+        let nemoChonkLadder = ModelConfig.nemoChonkEffortLadder(modelPath: info.path) ?? []
+        let nemoChonkEffortLevel = NemoChonkEffort.chosen(
+            selection: nil, ladder: nemoChonkLadder
+        )
         let memorySystem = try ChatPromptFormatter.renderedSystemBody(
             cleanSystem: cleanSystem,
             thinkingEnabled: thinkingEnabled,
@@ -2097,7 +2104,7 @@ final class ServerController: ObservableObject {
             promptDialect: engine.promptDialect,
             inklingTools: inklingTools,
             nemoChonkTools: nemoChonkTools,
-            nemoChonkEffortOverride: nemoChonkEffortOverride
+            nemoChonkEffortLevel: nemoChonkEffortLevel
         )
         // What a follow-up request has to reproduce before its own raw turn can
         // be trusted: the leading history as the client sent it, plus the system
@@ -2150,7 +2157,7 @@ final class ServerController: ObservableObject {
                 promptDialect: engine.promptDialect,
                 inklingTools: inklingTools,
                 nemoChonkTools: nemoChonkTools,
-                nemoChonkEffortOverride: nemoChonkEffortOverride
+                nemoChonkEffortLevel: nemoChonkEffortLevel
             )
         } else {
             formattedPrompt = ChatPromptFormatter.formatConversation(
@@ -2163,7 +2170,7 @@ final class ServerController: ObservableObject {
                 promptDialect: engine.promptDialect,
                 inklingTools: inklingTools,
                 nemoChonkTools: nemoChonkTools,
-                nemoChonkEffortOverride: nemoChonkEffortOverride
+                nemoChonkEffortLevel: nemoChonkEffortLevel
             )
         }
 

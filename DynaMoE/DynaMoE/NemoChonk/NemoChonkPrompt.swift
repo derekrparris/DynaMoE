@@ -100,42 +100,77 @@ nonisolated public enum NemoChonkEffort: String, Sendable, Equatable, CaseIterab
     /// is still valid has to see the same value the render did.
     public static let overrideDefaultsKey = "dynamoe_nemochonk_effort"
 
-    /// The override's value, or nil when it is absent or not one of the
-    /// family's own words. Case and surrounding whitespace are ignored, because
-    /// a `defaults write` is not required to be canonical; an unknown word is
-    /// ignored rather than refused, so a typo cannot make the prompt
-    /// unrenderable.
-    public static func override(_ raw: String?) -> NemoChonkEffort? {
+    /// One of the family's own words, or nil when the text is absent or not
+    /// one of them. Case and surrounding whitespace are ignored, because a
+    /// stored value or a `defaults write` is not required to be canonical; an
+    /// unknown word is ignored rather than refused, so a typo cannot make the
+    /// prompt unrenderable.
+    public static func parse(_ raw: String?) -> NemoChonkEffort? {
         guard let raw else { return nil }
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return NemoChonkEffort(rawValue: normalized)
     }
 
     /// The operator's override as stored, or nil when it is unset or unusable.
-    /// The boundary reads this once per render and hands it to the formatter,
-    /// so the prompt and the digest that validates a recorded turn are built
-    /// from the same value.
     public static func overrideFromDefaults(
         _ defaults: UserDefaults = .standard
     ) -> NemoChonkEffort? {
-        override(defaults.string(forKey: overrideDefaultsKey))
+        parse(defaults.string(forKey: overrideDefaultsKey))
     }
 
-    /// Maps the app's `ThinkingEffort` onto the family's three levels. The app
-    /// exposes low/high; `max` is reachable only through the family's own
-    /// settings (`overrideDefaultsKey`), which the formatter takes as
-    /// `nemoChonkEffortOverride`.
+    /// The stored word only when the checkpoint's own ladder still offers it.
     ///
-    /// Thinking OFF is the floor (`low`) whatever the override says: the
-    /// template has no "off" value, and a turn that asked for no reasoning
-    /// must not be handed the checkpoint's top effort.
+    /// A stale value (the model's ladder changed under an old conversation, or
+    /// a hand-edited file) is dropped rather than mapped to a level the
+    /// operator did not choose -- the same rule `CloudReasoningPolicy` applies
+    /// to a provider word.
+    public static func offered(_ stored: String?, ladder: [String]) -> NemoChonkEffort? {
+        guard let parsed = parse(stored), ladder.contains(parsed.rawValue) else { return nil }
+        return parsed
+    }
+
+    /// The family's own level for one conversation: the conversation's menu
+    /// choice, else the operator's `overrideDefaultsKey` value, else nil (the
+    /// template's own default).
+    ///
+    /// The menu choice wins: it is a direct action on this conversation, while
+    /// the defaults key is a machine-wide fallback for a conversation that has
+    /// not chosen. Both are held to the checkpoint's published ladder when one
+    /// is known, so a word the model was never trained to read cannot reach
+    /// the prompt; an empty ladder (a snapshot whose `tekken.json` is not
+    /// there yet) holds nothing back.
+    public static func chosen(
+        selection: NemoChonkEffort?,
+        ladder: [String] = [],
+        defaults: UserDefaults = .standard
+    ) -> NemoChonkEffort? {
+        if let selection, ladder.isEmpty || ladder.contains(selection.rawValue) {
+            return selection
+        }
+        if let override = overrideFromDefaults(defaults),
+           ladder.isEmpty || ladder.contains(override.rawValue) {
+            return override
+        }
+        return nil
+    }
+
+    /// Maps the app's `ThinkingEffort` onto the family's three levels.
+    ///
+    /// `level` is the family's own word when one was chosen for this turn
+    /// (`chosen(selection:)`): the conversation's menu selection, or the
+    /// operator's override. The app's own ladder is two-level, so `max` can
+    /// only arrive this way.
+    ///
+    /// Thinking OFF is the floor (`low`) whatever `level` says: the template
+    /// has no "off" value, and a turn that asked for no reasoning must not be
+    /// handed the checkpoint's top effort.
     public static func from(
         thinkingEnabled: Bool,
         effort: ThinkingEffort?,
-        override: NemoChonkEffort? = nil
+        level: NemoChonkEffort? = nil
     ) -> NemoChonkEffort {
         guard thinkingEnabled else { return .low }
-        if let override { return override }
+        if let level { return level }
         switch effort ?? .high {
         case .low: return .low
         case .high: return .high

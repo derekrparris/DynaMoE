@@ -30,7 +30,7 @@ public enum ChatPromptFormatter {
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
         inklingTools: [Inkling2ToolDeclaration] = [],
         nemoChonkTools: [NemoChonkToolDeclaration] = [],
-        nemoChonkEffortOverride: NemoChonkEffort? = nil
+        nemoChonkEffortLevel: NemoChonkEffort? = nil
     ) -> String {
         let thinkSuffix: String
         if thinkingEnabled {
@@ -58,7 +58,7 @@ public enum ChatPromptFormatter {
                     turns: turns,
                     effort: NemoChonkEffort.from(
                         thinkingEnabled: thinkingEnabled, effort: thinkingEffort,
-                        override: nemoChonkEffortOverride
+                        level: nemoChonkEffortLevel
                     ),
                     tools: nemoChonkTools,
                     lastResort: [cleanSystem, prompt].filter { !$0.isEmpty }.joined(separator: "\n\n")
@@ -281,7 +281,7 @@ public enum ChatPromptFormatter {
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
         inklingTools: [Inkling2ToolDeclaration] = [],
         nemoChonkTools: [NemoChonkToolDeclaration] = [],
-        nemoChonkEffortOverride: NemoChonkEffort? = nil
+        nemoChonkEffortLevel: NemoChonkEffort? = nil
     ) throws -> String {
         if modelConfig?.isSparkModel == true {
             return sparkSystemBody(
@@ -320,7 +320,7 @@ public enum ChatPromptFormatter {
             header += NemoChonkPrompt().settingsBlock(
                 NemoChonkEffort.from(
                     thinkingEnabled: thinkingEnabled, effort: thinkingEffort,
-                    override: nemoChonkEffortOverride
+                    level: nemoChonkEffortLevel
                 )
             )
             return header
@@ -619,7 +619,7 @@ public enum ChatPromptFormatter {
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
         inklingTools: [Inkling2ToolDeclaration] = [],
         nemoChonkTools: [NemoChonkToolDeclaration] = [],
-        nemoChonkEffortOverride: NemoChonkEffort? = nil
+        nemoChonkEffortLevel: NemoChonkEffort? = nil
     ) -> String {
         guard !turns.isEmpty else { return "" }
 
@@ -685,7 +685,7 @@ public enum ChatPromptFormatter {
                 turns: rendered,
                 effort: NemoChonkEffort.from(
                     thinkingEnabled: thinkingEnabled, effort: thinkingEffort,
-                    override: nemoChonkEffortOverride
+                    level: nemoChonkEffortLevel
                 ),
                 tools: nemoChonkTools,
                 lastResort: ([cleanSystem] + turns.map(\.text))

@@ -292,12 +292,12 @@ final class NemoChonkPromptTests: XCTestCase {
     func testTheOperatorOverrideReachesMax() {
         XCTAssertEqual(
             NemoChonkEffort.from(
-                thinkingEnabled: true, effort: .low, override: .max
+                thinkingEnabled: true, effort: .low, level: .max
             ), .max
         )
         XCTAssertEqual(
             NemoChonkEffort.from(
-                thinkingEnabled: true, effort: .high, override: .low
+                thinkingEnabled: true, effort: .high, level: .low
             ), .low
         )
     }
@@ -307,7 +307,7 @@ final class NemoChonkPromptTests: XCTestCase {
     func testThinkingOffIgnoresTheOperatorOverride() {
         XCTAssertEqual(
             NemoChonkEffort.from(
-                thinkingEnabled: false, effort: .high, override: .max
+                thinkingEnabled: false, effort: .high, level: .max
             ), .low
         )
     }
@@ -316,13 +316,13 @@ final class NemoChonkPromptTests: XCTestCase {
     /// whitespace-insensitively; anything else is ignored rather than refused,
     /// so a typo cannot make the prompt unrenderable.
     func testTheOverrideReadsOnlyTheFamilysOwnWords() {
-        XCTAssertEqual(NemoChonkEffort.override("max"), .max)
-        XCTAssertEqual(NemoChonkEffort.override("  MAX\n"), .max)
-        XCTAssertEqual(NemoChonkEffort.override("low"), .low)
-        XCTAssertEqual(NemoChonkEffort.override("high"), .high)
-        XCTAssertNil(NemoChonkEffort.override("medium"))
-        XCTAssertNil(NemoChonkEffort.override(""))
-        XCTAssertNil(NemoChonkEffort.override(nil))
+        XCTAssertEqual(NemoChonkEffort.parse("max"), .max)
+        XCTAssertEqual(NemoChonkEffort.parse("  MAX\n"), .max)
+        XCTAssertEqual(NemoChonkEffort.parse("low"), .low)
+        XCTAssertEqual(NemoChonkEffort.parse("high"), .high)
+        XCTAssertNil(NemoChonkEffort.parse("medium"))
+        XCTAssertNil(NemoChonkEffort.parse(""))
+        XCTAssertNil(NemoChonkEffort.parse(nil))
     }
 
     func testTheOverrideKeyIsTheDocumentedOne() {
@@ -345,6 +345,152 @@ final class NemoChonkPromptTests: XCTestCase {
         XCTAssertNil(
             NemoChonkEffort.overrideFromDefaults(defaults),
             "an unusable value is ignored, not refused"
+        )
+    }
+
+    // MARK: - The checkpoint's own ladder (the menu's source)
+
+    /// The checkpoint's `tekken.json` publishes the words the menu offers, in
+    /// its own order. The published snapshot's ladder is low/high/max, so a
+    /// menu built from the engine's two-level enum would hide `max`.
+    func testTheLadderIsReadFromTheCheckpointsTekkenJSON() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkLadder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        try Self.writeNemoChonkIdentity(to: dir)
+        let tekken = """
+        {"model_settings_builder": {"reasoning_effort": {"type": "enum",
+          "accepts_none": true, "default": "high", "values": ["low", "high", "max"]}}}
+        """
+        try tekken.write(
+            to: dir.appendingPathComponent("tekken.json"), atomically: true, encoding: .utf8
+        )
+        XCTAssertEqual(
+            ModelConfig.nemoChonkEffortLadder(modelPath: dir.path),
+            ["low", "high", "max"]
+        )
+        XCTAssertTrue(ModelConfig.nemoChonkPublishesReasoningEffort(dir))
+    }
+
+    /// The ladder is gated on the FAMILY: `tekken.json` is Mistral's tokenizer
+    /// format, and another Mistral checkpoint shipping one must not get this
+    /// family's effort menu.
+    func testAnotherFamilysTekkenJSONIsNotThisFamilysLadder() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkLadder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        // No params.json: not a NemoChonk snapshot.
+        let tekken = """
+        {"model_settings_builder": {"reasoning_effort": {"values": ["low", "high", "max"]}}}
+        """
+        try tekken.write(
+            to: dir.appendingPathComponent("tekken.json"), atomically: true, encoding: .utf8
+        )
+        XCTAssertNil(
+            ModelConfig.nemoChonkEffortLadder(modelPath: dir.path),
+            "a ladder is only this family's when the snapshot is"
+        )
+    }
+
+    /// The minimal `params.json` shape `NemoChonkConfig.identifies` accepts.
+    static func writeNemoChonkIdentity(to dir: URL) throws {
+        let params = """
+        {"hybrid_layer_pattern": "GDP", "gdp": {}, "dsa": {}, "moe": {}}
+        """
+        try params.write(
+            to: dir.appendingPathComponent("params.json"), atomically: true, encoding: .utf8
+        )
+    }
+
+    /// A snapshot with no `tekken.json`, or one that publishes no effort
+    /// setting, answers nil rather than inventing a ladder.
+    func testASnapshotWithoutTheSettingPublishesNoLadder() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkLadder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        try Self.writeNemoChonkIdentity(to: dir)
+        XCTAssertNil(ModelConfig.nemoChonkEffortLadder(modelPath: dir.path))
+        XCTAssertFalse(ModelConfig.nemoChonkPublishesReasoningEffort(dir))
+        try #"{"model_settings_builder": {"json_schema": {}}}"#.write(
+            to: dir.appendingPathComponent("tekken.json"), atomically: true, encoding: .utf8
+        )
+        XCTAssertNil(ModelConfig.nemoChonkEffortLadder(modelPath: dir.path))
+        XCTAssertNil(ModelConfig.nemoChonkEffortLadder(modelPath: nil))
+        XCTAssertNil(ModelConfig.nemoChonkEffortLadder(modelPath: ""))
+    }
+
+    /// A stored word the ladder no longer offers is dropped, not mapped to a
+    /// level the operator did not choose.
+    func testAStoredWordTheLadderDoesNotOfferIsDropped() {
+        let ladder = ["low", "high", "max"]
+        XCTAssertEqual(NemoChonkEffort.offered("max", ladder: ladder), .max)
+        XCTAssertEqual(NemoChonkEffort.offered("  HIGH ", ladder: ladder), .high)
+        XCTAssertNil(NemoChonkEffort.offered("medium", ladder: ladder))
+        XCTAssertNil(NemoChonkEffort.offered("", ladder: ladder))
+        XCTAssertNil(NemoChonkEffort.offered(nil, ladder: ladder))
+        XCTAssertNil(
+            NemoChonkEffort.offered("max", ladder: ["low", "high"]),
+            "a ladder that dropped max must not keep a stored max"
+        )
+    }
+
+    /// The conversation's choice wins over the operator's override, and both
+    /// are held to the ladder; an empty ladder (a snapshot whose tekken.json
+    /// has not landed) holds nothing back.
+    func testTheConversationsChoiceWinsOverTheOverride() throws {
+        let suite = "NemoChonkEffortChosen.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let ladder = ["low", "high", "max"]
+
+        XCTAssertNil(NemoChonkEffort.chosen(selection: nil, ladder: ladder, defaults: defaults))
+        defaults.set("max", forKey: NemoChonkEffort.overrideDefaultsKey)
+        XCTAssertEqual(
+            NemoChonkEffort.chosen(selection: nil, ladder: ladder, defaults: defaults), .max,
+            "no conversation choice: the operator's override applies"
+        )
+        XCTAssertEqual(
+            NemoChonkEffort.chosen(selection: .low, ladder: ladder, defaults: defaults), .low,
+            "the conversation's own choice wins over the machine-wide override"
+        )
+        XCTAssertNil(
+            NemoChonkEffort.chosen(selection: nil, ladder: ["low", "high"], defaults: defaults),
+            "an override the ladder does not publish does not reach the prompt"
+        )
+        XCTAssertEqual(
+            NemoChonkEffort.chosen(selection: .max, ladder: [], defaults: defaults), .max,
+            "an empty ladder holds nothing back"
+        )
+    }
+
+    /// The session keeps the family's word verbatim, and an old file without it
+    /// decodes nil.
+    func testASessionKeepsTheFamilyWordAndOldFilesDecodeNil() throws {
+        var session = ChatSession(title: "t")
+        session.nemoChonkEffort = "max"
+        let encoded = try JSONEncoder().encode(session)
+        let decoded = try JSONDecoder().decode(ChatSession.self, from: encoded)
+        XCTAssertEqual(decoded.nemoChonkEffort, "max", "decode must not clamp")
+
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object.removeValue(forKey: "nemoChonkEffort")
+        let legacy = try JSONDecoder().decode(
+            ChatSession.self, from: JSONSerialization.data(withJSONObject: object)
+        )
+        XCTAssertNil(legacy.nemoChonkEffort)
+    }
+
+    /// Switching the conversation's model drops the word, for the same reason
+    /// the cloud word is dropped: it was chosen against the previous model.
+    func testChangingTheModelDropsTheConversationsFamilyWord() {
+        XCTAssertEqual(
+            ContentView.effortWordAfterModelChange("max", from: "a", to: "a"), "max"
+        )
+        XCTAssertNil(
+            ContentView.effortWordAfterModelChange("max", from: "a", to: "b")
         )
     }
 

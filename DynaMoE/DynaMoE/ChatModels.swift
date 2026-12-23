@@ -370,6 +370,16 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
     /// model clears it for the same reason: a word the next ladder happens to
     /// contain was still chosen against the previous one.
     public var cloudReasoningEffort: String?
+    /// The family's own effort word for a NEMOCHONK conversation: `low`,
+    /// `high` or `max`. Kept apart from `thinkingEffort` for the same reason
+    /// `cloudReasoningEffort` is: that is the engine's two-level enum, and
+    /// this family names a third level (`max`) it cannot represent.
+    ///
+    /// Stored PER CONVERSATION and not inherited by a new chat, like the cloud
+    /// word: `max` only means something against this family's ladder, and a
+    /// fresh conversation can start on a different model. nil = unset, so the
+    /// operator's `dynamoe_nemochonk_effort` override (if any) applies.
+    public var nemoChonkEffort: String?
     public var isAgentToolsEnabled: Bool?
     /// The conversation's agent surface: the coder (nil or `.code`) or plan
     /// mode, which reads and searches but cannot write. Per conversation, like
@@ -444,6 +454,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         isThinkingEnabled: Bool? = nil,
         thinkingEffort: ThinkingEffort? = nil,
         cloudReasoningEffort: String? = nil,
+        nemoChonkEffort: String? = nil,
         isAgentToolsEnabled: Bool? = nil,
         agentMode: AgentMode? = nil,
         workingDirectory: String? = nil,
@@ -465,6 +476,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         self.isThinkingEnabled = isThinkingEnabled
         self.thinkingEffort = thinkingEffort
         self.cloudReasoningEffort = cloudReasoningEffort
+        self.nemoChonkEffort = nemoChonkEffort
         // Plan mode is an agent MODE, not a prompt preference: with the tool
         // surface off it has no directive, no read tools and no handoff, so a
         // turn runs as plain chat under a pill that claims otherwise. Callers
@@ -484,7 +496,8 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
     enum CodingKeys: String, CodingKey {
         case id, title, messages, createdAt, updatedAt
         case selectedModelId, selectedModelName, selectedModelPath
-        case isThinkingEnabled, thinkingEffort, cloudReasoningEffort, isAgentToolsEnabled
+        case isThinkingEnabled, thinkingEffort, cloudReasoningEffort, nemoChonkEffort
+        case isAgentToolsEnabled
         case agentMode
         case workingDirectory
         case queuedPrompts
@@ -513,6 +526,10 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         // No clamping: an unknown provider word becomes nil (omit the field),
         // never a different level the operator did not choose.
         self.cloudReasoningEffort = try container.decodeIfPresent(String.self, forKey: .cloudReasoningEffort)
+        // No clamping, like the cloud word: a stored value the family's ladder
+        // no longer offers is dropped at send time, never mapped to another
+        // level the operator did not choose.
+        self.nemoChonkEffort = try container.decodeIfPresent(String.self, forKey: .nemoChonkEffort)
         self.isAgentToolsEnabled = try container.decodeIfPresent(Bool.self, forKey: .isAgentToolsEnabled)
         // An unknown stored value (a hand-edited file, a newer build's mode)
         // falls back to the coder rather than trapping the conversation in a
@@ -552,6 +569,7 @@ nonisolated public struct ChatSession: Identifiable, Codable, Equatable, Sendabl
         try container.encodeIfPresent(isThinkingEnabled, forKey: .isThinkingEnabled)
         try container.encodeIfPresent(thinkingEffort?.rawValue, forKey: .thinkingEffort)
         try container.encodeIfPresent(cloudReasoningEffort, forKey: .cloudReasoningEffort)
+        try container.encodeIfPresent(nemoChonkEffort, forKey: .nemoChonkEffort)
         try container.encodeIfPresent(isAgentToolsEnabled, forKey: .isAgentToolsEnabled)
         try container.encodeIfPresent(agentMode?.rawValue, forKey: .agentMode)
         try container.encodeIfPresent(workingDirectory, forKey: .workingDirectory)

@@ -1321,16 +1321,16 @@ final class CloudReasoningLogicTests: XCTestCase {
     /// for B; switching the model has to drop it.
     func testChangingTheModelDropsTheConversationsCloudEffort() {
         XCTAssertEqual(
-            ContentView.cloudReasoningEffortAfterModelChange("high", from: "a", to: "a"),
+            ContentView.effortWordAfterModelChange("high", from: "a", to: "a"),
             "high",
             "re-selecting the same model keeps the choice"
         )
         XCTAssertNil(
-            ContentView.cloudReasoningEffortAfterModelChange("high", from: "a", to: "b"),
+            ContentView.effortWordAfterModelChange("high", from: "a", to: "b"),
             "a word the next model happens to offer was still chosen for the previous one"
         )
         XCTAssertNil(
-            ContentView.cloudReasoningEffortAfterModelChange("max", from: nil, to: "b"),
+            ContentView.effortWordAfterModelChange("max", from: nil, to: "b"),
             "a first assignment has no previous model to keep it for"
         )
     }
