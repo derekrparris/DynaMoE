@@ -1,13 +1,18 @@
 # Mistral 5 Nano (NemoChonk): Native Support Plan
 
-**Status (2026-12-22):** Phases 0-6 and 8 landed and every exit gate is
-verified on the published checkpoint. A real chat turn runs end to end on the
-host through `CompletionEngine.launchTurn` (28 s for 2 tokens after the BLAS
-vectorization, first token 34 = `[THINK]`), the tool contract is wired through
-the harness, the formatter, both server routes and history replay, and both
-API protocols answer a tool request streaming and non-streaming with the
-follow-up history rendered as the v15 template. Phase 5 is DONE: the host half
-(prefix reuse, the memory plan, the chunked-prefill gates) and the device half
+**Status (2026-12-23):** Phases 0-6 and 8 landed and every exit gate is
+verified on the published checkpoint. A real chat turn runs end to end through
+`CompletionEngine.launchTurn` on the device graph (2.70 s for 2 tokens, first
+token 34 = `[THINK]`; the host graph stays as the reference and the fallback),
+the tool contract is wired through the harness, the formatter, both server
+routes and history replay, and both API protocols answer a tool request
+streaming and non-streaming with the follow-up history rendered as the v15
+template. The Thinking menu offers the checkpoint's own ladder
+(`low` / `high` / `max`, read from `tekken.json`), stored per conversation;
+`dynamoe_nemochonk_effort` is the machine-wide fallback, and a client's
+explicit `reasoning_effort` beats it on the server path. Phase 5 is DONE: the
+host half (prefix reuse, the memory plan, the chunked-prefill gates) and the
+device half
 (`NemoChonkMetalForward` with 22 Metal kernels, the 47.92 GB expert arena) are
 built, and the device graph matches the host at every block on the host's own
 calibrated bars. Phase 6 is DONE: the Pixtral tower, the image token grid,
@@ -249,32 +254,53 @@ heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
 
 ### 3.1 Files
 
-`DynaMoE/DynaMoE/NemoChonk/` — 11 files, 4,148 lines:
+`DynaMoE/DynaMoE/NemoChonk/` — 17 files, 8,209 lines:
 
 | File | Lines | Responsibility |
 |---|---|---|
 | `NemoChonkConfig.swift` | 850 | Strict `params.json` decoder, block schedule, cache-size formulas |
 | `NemoChonkWeights.swift` | 288 | Name-based tensor catalog, `requiredTensors`, `validate` |
-| `NemoChonkElement.swift` | 213 | BF16 / E4M3 / UE8M0 / E2M1 nibble formats and rounding |
-| `NemoChonkSnapshotWeights.swift` | 359 | `NemoChonkWeightSource` over the mapped shards, bounded matrix cache |
-| `NemoChonkForward.swift` | 930 | The 40-block host reference graph |
+| `NemoChonkElement.swift` | 231 | BF16 / E4M3 / UE8M0 / E2M1 nibble formats and rounding |
+| `NemoChonkSnapshotWeights.swift` | 409 | `NemoChonkWeightSource` over the mapped shards, bounded matrix cache |
+| `NemoChonkForward.swift` | 1,030 | The 40-block host reference graph |
 | `NemoChonkPreflight.swift` | 165 | Prompt fit, vision tower presence, shard truncation |
-| `NemoChonkConformance.swift` | 177 | 14 numeric-rule gates |
-| `NemoChonkPrompt.swift` | 346 | v15 prompt renderer |
-| `NemoChonkReply.swift` | 364 | v15 reply splitter (append-only walker) |
-| `NemoChonkTurn.swift` | 358 | Turn runner over a position-forward protocol |
+| `NemoChonkConformance.swift` | 185 | 14 numeric-rule gates |
+| `NemoChonkPrompt.swift` | 454 | v15 prompt renderer, `NemoChonkEffort` |
+| `NemoChonkReply.swift` | 386 | v15 reply splitter (append-only walker) |
+| `NemoChonkTurn.swift` | 403 | Turn runner over a position-forward protocol |
 | `NemoChonkEngine.swift` | 76 | Host-forward budget arithmetic: per-position bytes, fixed state, affordable context |
+| `NemoChonkExpertArena.swift` | 475 | The 47.92 GB routed-expert arena: wired slots fed by `pread`, capacity rule |
+| `NemoChonkMemoryPlan.swift` | 369 | Cache and arena sizing from the checkpoint's own geometry |
+| `NemoChonkMetalForward.swift` | 1,645 | The device graph: 22 `nemo_*` kernels, the 16-byte staging rule, the block schedule on the GPU |
+| `NemoChonkToolDialect.swift` | 163 | The v15 call contract (`[TOOL_CALLS]name[ARGS]{json}`), freeze predicate |
+| `NemoChonkVision.swift` | 869 | The Pixtral tower from the checkpoint's own vision tensors |
+| `NemoChonkVisionBinding.swift` | 211 | Pixels, tiles, the image token grid, span pricing and the encoded-span cache |
 
-Tests — 6 files, 49 cases (47 default-run, 2 opt-in):
+Tests — 21 files, 179 cases:
 
 | File | Cases | What it pins |
 |---|---|---|
-| `NemoChonkPromptTests.swift` | 15 | 12 verbatim renderings from mistral-common 1.13.1, 5 token-id goldens, Python JSON spelling, empty-tool-name refusal |
+| `NemoChonkPromptTests.swift` | 29 | 12 verbatim renderings from mistral-common 1.13.1, 5 token-id goldens, Python JSON spelling, empty-tool-name refusal, the effort ladder (`offered` / `chosen`), the server-path precedence |
 | `NemoChonkReplyTests.swift` | 11 | thinking/answer split, canonical call blocks, append-only across every prefix |
-| `NemoChonkTurnTests.swift` | 8 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic |
-| `NemoChonkFormatterTests.swift` | 5 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result |
+| `NemoChonkTurnTests.swift` | 12 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic |
+| `NemoChonkFormatterTests.swift` | 10 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result, the canonical reasoning echo round-trip |
 | `NemoChonkHostForwardTests.swift` | 1 | The host forward against the NumPy reference dump (opt-in, 83 s) |
 | `NemoChonkEngineTests.swift` | 9 | Phase 3: budget arithmetic, freeze predicate, the launch branch, the real turn (opt-in, 102 s) |
+| `NemoChonkElementTests.swift` | 15 | BF16 round-to-nearest-even, E4M3 symmetry/saturation/idempotence, the UE8M0 byte, the E2M1 nibble order |
+| `NemoChonkMemoryPlanTests.swift` | 8 | Cache and arena sizing, the affordable context |
+| `NemoChonkPrefixReuseTests.swift` | 7 | Prefix reuse, rollback, the commit count |
+| `NemoChonkExpertArenaTests.swift` | 2 | The arena's capacity rule and its measured hit rate (opt-in) |
+| `NemoChonkExpertReuseTests.swift` | 1 | Expert reuse across a visit (opt-in) |
+| `NemoChonkDeviceParityTests.swift` | 4 | Device against host at every block (opt-in); the kernel list and the 16-byte staging rule need no checkpoint |
+| `NemoChonkDeviceResumeTests.swift` | 2 | Follow-up and cancelled-turn resume on the device graph (opt-in) |
+| `NemoChonkPreparationWindowTests.swift` | 2 | The `.preparing` / `.registering` window a model switch waits for |
+| `NemoChonkToolDialectTests.swift` | 14 | The v15 call contract, canonicalization, the freeze predicate |
+| `NemoChonkToolTurnTests.swift` | 12 | Real tool turns and multi-step agent continuations (opt-in) |
+| `NemoChonkReleaseGateTests.swift` | 7 | Both API protocols over a real listening server: text, tools, images, stop handling, queue, cancellation (opt-in) |
+| `NemoChonkVisionTests.swift` | 19 | Pixels, tiles, the grid, span pricing and order, and the tower's own rules (GELU tanh, RMSNorm variant B, the RoPE table, half-to-even rounding) |
+| `NemoChonkVisionBindingTests.swift` | 5 | The binding: marker placement, the span cache, the digest |
+| `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
+| `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
 vLLM reference graph; `--selftest` passes).
@@ -293,22 +319,27 @@ vLLM reference graph; `--selftest` passes).
 
 ### 3.3 What is NOT wired
 
-- `NemoChonkTurnRunner.run` is called from the engine branch (Phase 3); the
-  turn runs on the host graph.
+Everything Phase 3–6 named as missing is now wired; what is left is the
+deliberate gap and the two recorded-but-unused declarations, both in §3.5.
+For the record, the Phase 1 list is closed:
+
+- `NemoChonkTurnRunner.run` is called from the engine branch, and the turn runs
+  on the device graph with the host graph as its reference and fallback.
 - `NemoChonkPreflight.check`, `NemoChonkConformance.diagnosticLine`,
   `NemoChonkWeightCatalog.validate` and `NemoChonkPreflight.shardIssues` all
-  have callers in the engine branch (Phase 3).
-- `ContentView`, `ServerController`, `AgentHarness`, `EngineRuntime`,
-  `InferenceEngine` have **0 NemoChonk references** (Phase 4).
-- `DynaMoE/ComputeShaders.metal` has **0 nemo shaders** (206 `dsv41_` shaders).
-- The image guard at `CompletionEngine.swift:788` exempts NemoChonk so the
-  branch can refuse an attachment by name ("its vision tower is not wired
-  yet") — the snapshot ships 276 vision tensors, so the generic sentence
-  would be false about it.
-- `NemoChonkToolDialect` does not exist; `shouldFreeze` lives on
-  `NemoChonkReply` for now.
-- `NemoChonkMetalForward`, `NemoChonkMemoryPlan`, `NemoChonkVision` do not
-  exist.
+  have callers in the engine branch.
+- `ContentView`, `ServerController` and `AgentHarness` all reference the family
+  (34, 20 and 13 sites); `EngineRuntime` and `InferenceEngine` still have none,
+  because the branch lives in `CompletionEngine`.
+- `DynaMoE/ComputeShaders.metal` carries 22 `nemo_*` kernels.
+- `NemoChonkToolDialect`, `NemoChonkMetalForward`, `NemoChonkMemoryPlan` and
+  `NemoChonkVision` all exist.
+- The image guard exempts NemoChonk because its branch reads pixels: the
+  Pixtral tower is built from the checkpoint's own vision tensors, and an
+  attachment is refused by name only when that tower cannot be built.
+
+Not wired, by decision: **MTP / speculative verify** (Phase 7, closed — the
+checkpoint publishes an MTP head and nothing of it is wired).
 
 ### 3.4 The conformance ledger
 
@@ -1095,7 +1126,11 @@ handling and queue behaviour).
   port — the Inkling 2 plan records it as the one standing red). All 155
   NemoChonk cases passed, 1 skipped (the opt-in host forward), 0 failed. The
   stop-handling and queue gates landed after that run and were run separately
-  (2 cases, both pass).
+  (2 cases, both pass). **The suite has since grown to 179 NemoChonk cases**
+  (21 files) and the record above predates the eight commits that followed it
+  (`34c4e6e`, `98c61bd`, `b95ab1f`, `97c31ba`, `6984e66`, `17bca65`, `7d15229`,
+  `94a0d83`); the full target is re-run before the branch is opened for review,
+  and the fresh tally replaces this one.
 - **The preparation window** (`4be8273`): `NemoChonkPreparationWindowTests`
   (2 cases, default-run). `.preparing` at 0 ms and `.registering` at 358 ms of
   a 1,914 ms turn, so 358 ms (19%) is invisible to a task-only wait — on this
@@ -1150,6 +1185,95 @@ handling and queue behaviour).
   measured against a reference run. `NemoChonkConformanceTests` (3 cases) is
   the ledger's first test: the one unverified rule is named, the diagnostic
   line names it, and every gate carries a detail.
+
+### After Phase 8: the review-readiness fixes
+
+Eight commits landed after the Phase 8 record, each found by running the
+shipped app rather than by a test:
+
+- **`34c4e6e` — the history rebuild rendered a tool turn's call twice.**
+  `ContentView`'s NemoChonk history rebuild built an assistant turn from the
+  stored message: `thinkingContent` as `[THINK]...[/THINK]`, `content`
+  verbatim, then the record's own `[TOOL_CALLS]` block. The reply reducer's
+  `content` ALREADY carries the call as the canonical
+  `[tool_call]<function=...>` block, so the prompt held the call twice and the
+  rebuilt turn no longer matched the generation the prefix pin recorded.
+- **`98c61bd` — the Anthropic route's follow-up history gate.** The OpenAI
+  route had one since Phase 4; the Anthropic route had only the call turn, so
+  its follow-up history was never witnessed. A client echoes the assistant's
+  `tool_use` block and sends a `tool_result`; the server renders the v15
+  history (the recorded call, `</s>`, the `[TOOL_RESULTS]` block) and the
+  model answers. Measured: `stop=end_turn`, prompt 160, completion 39.
+- **`b95ab1f` — `max` effort reachable through the family's own settings.**
+  `dynamoe_nemochonk_effort` (`low` / `high` / `max`) is the machine-wide
+  fallback for a conversation that has not chosen.
+- **`97c31ba` — the reduction staging was not a 16-byte multiple.** A chat
+  turn from Xcode died at the first device dispatch:
+  `-[MTLDebugComputeCommandEncoder setThreadgroupMemoryLength:atIndex:], line
+  804: error 'length(8) must be a multiple of 16 bytes.'` Seven reduction
+  sites sized their staging as `(lanes / 32) * 4` and four of them dispatch
+  with `lanes = 64`, i.e. 8 bytes. The driver runs an unrounded length, so
+  every test passed and only the app's Metal API Validation rejected it.
+  `NemoChonkMetalForward.threadgroupBytes` rounds to 16 and
+  `reductionStagingBytes(lanes:)` is the one expression every reduction site
+  now goes through (the router's `2 * numExperts * 4` staging is rounded too).
+  Verified by reverting the rounding and re-running the parity gate under the
+  debug layer: it reproduces the app's error verbatim and the process dies
+  (`Executed 0 tests`); with the rounding it passes (27.6 s). Under that setup
+  the five NemoChonk device suites are clean: 10 cases, 0 failures, 0
+  validation violations. `testEveryReductionStagingIsAMultipleOfSixteenBytes`
+  and `testTheRouterStagingIsRoundedForAnyExpertCount` pin the rounding
+  without the checkpoint.
+- **`6984e66` — the Thinking menu offers the checkpoint's own ladder.** The
+  checkpoint's `tekken.json` publishes
+  `model_settings_builder.reasoning_effort.values = ["low", "high", "max"]`,
+  default `high`, `accepts_none: true`.
+  `ModelConfig.nemoChonkEffortLadder(modelPath:)` reads that ladder (memoized
+  by path, gated on `isNemoChonkDirectory` so another Mistral checkpoint cannot
+  get this menu), and the menu offers those words instead of the engine's
+  High/Low pair. The choice is stored per conversation
+  (`ChatSession.nemoChonkEffort`) and dropped when the conversation switches
+  models. `NemoChonkEffort.offered` / `chosen(selection:ladder:defaults:)`
+  hold both the conversation's choice and the machine-wide fallback to the
+  ladder; Thinking Off stays at the floor (`low`). The digest that validates a
+  recorded turn is built from the same value the render is.
+- **`17bca65` — a suite's server fixture no longer wakes the operator's app.**
+  The app-hosted test host shares `UserDefaults.standard` (`DRP.DynaMoE`) with
+  the operator's installed app, so a suite-port fixture writing
+  `dynamoe_server_enabled = true` made the running app's Settings window
+  observe the key and bind the suite's port. `start()` never reads that key
+  and the suite-port fixtures never call `applyRequestedState()`, so the write
+  was removed from all five fixtures. `TestServerPorts.swift` gained
+  `testServerWaitUntilListening(port:timeout:)`, which stops on
+  `ServerController.shared.lastError` and treats a 200 whose `model` is not
+  this process's own as another process's server
+  (`LocalServerPortHeldByAnotherProcess` names the port, the reported model
+  and the remedy).
+- **`7d15229` — a client's explicit `reasoning_effort` beats the operator
+  override on the server path.** `ServerController.buildTurnPlan` resolved the
+  level with `NemoChonkEffort.chosen(selection: nil, ladder:)`, so the
+  machine-wide override beat a request that named `low`. The client's level is
+  now the selection; the override is a default for a conversation that has not
+  chosen. Pinned by
+  `testAClientsExplicitEffortBeatsTheOverrideOnTheServerPath`.
+- **`94a0d83` — the API-side `max` recorded as a possible future
+  enhancement.** See §3.5 item 5.
+
+**The same rounding, in the other two families.** `97c31ba` also recorded that
+`DeepSeekV41MetalForward` and `Inkling2MetalForward` carry the same rounding.
+Inkling 2 does (`Inkling2MetalForward`'s block-read, staged-bytes and router
+staging), and DeepSeek rounds its engram gate and its attention score staging
+(`DeepSeekV41MetalForward`'s `dispatchEngramGate` and `scoreBytes`). One
+DeepSeek site did NOT: `encodeNorm` sized its staging as `(lanes / 32) * 4`
+with `lanes`
+taken from the pipeline's own max, so a kernel whose limit is 32 or 64 threads
+would have staged 4 or 8 bytes. It is now
+`DeepSeekV41DevicePlan.reductionStagingBytes(lanes:)` — the same expression,
+one place — and `DeepSeekV41NormDispatchTests
+.testTheNormStagingIsAMultipleOfSixteenBytes` pins it without a checkpoint.
+The engram gate's own inline rounding was routed through the same helper, and
+the three hand-rolled `max(16, ((lanes / 32) * 4 + 15) & ~15)` expressions in
+`DeepSeekV41DeviceExecutorTests` now call it too.
 
 ## 5. Verification commands
 
