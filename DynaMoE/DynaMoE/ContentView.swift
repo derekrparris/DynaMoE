@@ -6571,7 +6571,8 @@ struct ContentView: View {
                 modelSupportsThinking: modelSupportsThinking,
                 modelConfig: modelConfig,
                 thinkingEffort: thinkingEffortLevel,
-                nemoChonkTools: nemoChonkTools
+                nemoChonkTools: nemoChonkTools,
+                nemoChonkEffortOverride: NemoChonkEffort.overrideFromDefaults()
             )
         } else if isLing {
             let thinkingOption = thinkingEnabled ? "on" : "off"
@@ -10383,7 +10384,8 @@ struct ContentView: View {
             modelSupportsThinking: modelSupportsThinking,
             modelConfig: modelConfig,
             thinkingEffort: thinkingEffortLevel,
-            promptDialect: CompletionEngine.shared.promptDialect
+            promptDialect: CompletionEngine.shared.promptDialect,
+            nemoChonkEffortOverride: NemoChonkEffort.overrideFromDefaults()
         )
 
         // Expose the exact prompt text to the harness: the path-repair hint uses it

@@ -29,7 +29,8 @@ public enum ChatPromptFormatter {
         thinkingEffort: ThinkingEffort? = nil,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
         inklingTools: [Inkling2ToolDeclaration] = [],
-        nemoChonkTools: [NemoChonkToolDeclaration] = []
+        nemoChonkTools: [NemoChonkToolDeclaration] = [],
+        nemoChonkEffortOverride: NemoChonkEffort? = nil
     ) -> String {
         let thinkSuffix: String
         if thinkingEnabled {
@@ -56,7 +57,8 @@ public enum ChatPromptFormatter {
                 formattedPrompt = Self.nemoChonkRendered(
                     turns: turns,
                     effort: NemoChonkEffort.from(
-                        thinkingEnabled: thinkingEnabled, effort: thinkingEffort
+                        thinkingEnabled: thinkingEnabled, effort: thinkingEffort,
+                        override: nemoChonkEffortOverride
                     ),
                     tools: nemoChonkTools,
                     lastResort: [cleanSystem, prompt].filter { !$0.isEmpty }.joined(separator: "\n\n")
@@ -278,7 +280,8 @@ public enum ChatPromptFormatter {
         modelConfig: ModelConfig?,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
         inklingTools: [Inkling2ToolDeclaration] = [],
-        nemoChonkTools: [NemoChonkToolDeclaration] = []
+        nemoChonkTools: [NemoChonkToolDeclaration] = [],
+        nemoChonkEffortOverride: NemoChonkEffort? = nil
     ) throws -> String {
         if modelConfig?.isSparkModel == true {
             return sparkSystemBody(
@@ -315,7 +318,10 @@ public enum ChatPromptFormatter {
                 header += try NemoChonkPrompt().toolDeclarationBlock(nemoChonkTools)
             }
             header += NemoChonkPrompt().settingsBlock(
-                NemoChonkEffort.from(thinkingEnabled: thinkingEnabled, effort: thinkingEffort)
+                NemoChonkEffort.from(
+                    thinkingEnabled: thinkingEnabled, effort: thinkingEffort,
+                    override: nemoChonkEffortOverride
+                )
             )
             return header
         }
@@ -612,7 +618,8 @@ public enum ChatPromptFormatter {
         thinkingEffort: ThinkingEffort? = nil,
         promptDialect: DeepSeekV41PromptDialect = DeepSeekV41PromptDialect(),
         inklingTools: [Inkling2ToolDeclaration] = [],
-        nemoChonkTools: [NemoChonkToolDeclaration] = []
+        nemoChonkTools: [NemoChonkToolDeclaration] = [],
+        nemoChonkEffortOverride: NemoChonkEffort? = nil
     ) -> String {
         guard !turns.isEmpty else { return "" }
 
@@ -677,7 +684,8 @@ public enum ChatPromptFormatter {
             return Self.nemoChonkRendered(
                 turns: rendered,
                 effort: NemoChonkEffort.from(
-                    thinkingEnabled: thinkingEnabled, effort: thinkingEffort
+                    thinkingEnabled: thinkingEnabled, effort: thinkingEffort,
+                    override: nemoChonkEffortOverride
                 ),
                 tools: nemoChonkTools,
                 lastResort: ([cleanSystem] + turns.map(\.text))

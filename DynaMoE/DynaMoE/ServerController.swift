@@ -2083,6 +2083,12 @@ final class ServerController: ObservableObject {
         // and for a template-declared family it also carries the tool
         // declarations and the effort line, which the template renders as
         // messages of their own rather than inside `cleanSystem`.
+        // The operator's effort override is read ONCE here and handed to every
+        // render below: the digest that validates a recorded turn and the
+        // prompt the turn is actually run against must be built from the same
+        // value, or a level change would leave a generation trusted under a
+        // prompt it was never produced with.
+        let nemoChonkEffortOverride = NemoChonkEffort.overrideFromDefaults()
         let memorySystem = try ChatPromptFormatter.renderedSystemBody(
             cleanSystem: cleanSystem,
             thinkingEnabled: thinkingEnabled,
@@ -2090,7 +2096,8 @@ final class ServerController: ObservableObject {
             modelConfig: engine.promptModelConfig,
             promptDialect: engine.promptDialect,
             inklingTools: inklingTools,
-            nemoChonkTools: nemoChonkTools
+            nemoChonkTools: nemoChonkTools,
+            nemoChonkEffortOverride: nemoChonkEffortOverride
         )
         // What a follow-up request has to reproduce before its own raw turn can
         // be trusted: the leading history as the client sent it, plus the system
@@ -2142,7 +2149,8 @@ final class ServerController: ObservableObject {
                 thinkingEffort: thinkingEffort,
                 promptDialect: engine.promptDialect,
                 inklingTools: inklingTools,
-                nemoChonkTools: nemoChonkTools
+                nemoChonkTools: nemoChonkTools,
+                nemoChonkEffortOverride: nemoChonkEffortOverride
             )
         } else {
             formattedPrompt = ChatPromptFormatter.formatConversation(
@@ -2154,7 +2162,8 @@ final class ServerController: ObservableObject {
                 thinkingEffort: thinkingEffort,
                 promptDialect: engine.promptDialect,
                 inklingTools: inklingTools,
-                nemoChonkTools: nemoChonkTools
+                nemoChonkTools: nemoChonkTools,
+                nemoChonkEffortOverride: nemoChonkEffortOverride
             )
         }
 

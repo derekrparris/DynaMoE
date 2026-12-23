@@ -265,4 +265,87 @@ final class NemoChonkPromptTests: XCTestCase {
             XCTAssertEqual(error as? NemoChonkPromptError, .emptyToolName)
         }
     }
+    // MARK: - The effort mapping and the operator override
+
+    /// The app's two levels map onto the family's low/high, and thinking off is
+    /// the floor: the template has no "off" value.
+    func testTheEffortMappingCoversTheAppsTwoLevels() {
+        XCTAssertEqual(
+            NemoChonkEffort.from(thinkingEnabled: true, effort: .low), .low
+        )
+        XCTAssertEqual(
+            NemoChonkEffort.from(thinkingEnabled: true, effort: .high), .high
+        )
+        XCTAssertEqual(
+            NemoChonkEffort.from(thinkingEnabled: true, effort: nil), .high,
+            "an absent level is the template's own default"
+        )
+        XCTAssertEqual(
+            NemoChonkEffort.from(thinkingEnabled: false, effort: .high), .low,
+            "thinking off is the floor, not the level the app last stored"
+        )
+    }
+
+    /// `max` is the family's own word and the app's two-level ladder cannot
+    /// name it: the operator override is the only route, and it wins over the
+    /// app's level.
+    func testTheOperatorOverrideReachesMax() {
+        XCTAssertEqual(
+            NemoChonkEffort.from(
+                thinkingEnabled: true, effort: .low, override: .max
+            ), .max
+        )
+        XCTAssertEqual(
+            NemoChonkEffort.from(
+                thinkingEnabled: true, effort: .high, override: .low
+            ), .low
+        )
+    }
+
+    /// A turn that asked for no reasoning must not be handed the checkpoint's
+    /// top effort, whatever the operator wrote.
+    func testThinkingOffIgnoresTheOperatorOverride() {
+        XCTAssertEqual(
+            NemoChonkEffort.from(
+                thinkingEnabled: false, effort: .high, override: .max
+            ), .low
+        )
+    }
+
+    /// The override is one of the family's own words, read case- and
+    /// whitespace-insensitively; anything else is ignored rather than refused,
+    /// so a typo cannot make the prompt unrenderable.
+    func testTheOverrideReadsOnlyTheFamilysOwnWords() {
+        XCTAssertEqual(NemoChonkEffort.override("max"), .max)
+        XCTAssertEqual(NemoChonkEffort.override("  MAX\n"), .max)
+        XCTAssertEqual(NemoChonkEffort.override("low"), .low)
+        XCTAssertEqual(NemoChonkEffort.override("high"), .high)
+        XCTAssertNil(NemoChonkEffort.override("medium"))
+        XCTAssertNil(NemoChonkEffort.override(""))
+        XCTAssertNil(NemoChonkEffort.override(nil))
+    }
+
+    func testTheOverrideKeyIsTheDocumentedOne() {
+        XCTAssertEqual(
+            NemoChonkEffort.overrideDefaultsKey, "dynamoe_nemochonk_effort"
+        )
+    }
+
+    /// `overrideFromDefaults` reads the key from the defaults domain it is
+    /// handed, so the boundary and the tests do not have to touch the
+    /// operator's real domain.
+    func testTheOverrideReadsTheDefaultsDomainItIsHanded() throws {
+        let suite = "NemoChonkEffortTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertNil(NemoChonkEffort.overrideFromDefaults(defaults))
+        defaults.set("max", forKey: NemoChonkEffort.overrideDefaultsKey)
+        XCTAssertEqual(NemoChonkEffort.overrideFromDefaults(defaults), .max)
+        defaults.set("nonsense", forKey: NemoChonkEffort.overrideDefaultsKey)
+        XCTAssertNil(
+            NemoChonkEffort.overrideFromDefaults(defaults),
+            "an unusable value is ignored, not refused"
+        )
+    }
+
 }

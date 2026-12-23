@@ -92,11 +92,50 @@ nonisolated public enum NemoChonkEffort: String, Sendable, Equatable, CaseIterab
 
     public static let defaultValue: NemoChonkEffort = .high
 
+    /// `UserDefaults` key for the operator's effort override: one of the
+    /// family's own words (`low`, `high`, `max`). Read per turn, the way the
+    /// arena capacity and the device switch are, because the effort is part of
+    /// the prompt and therefore of the pinned prefix: changing it between
+    /// turns re-prefills, and the digest that decides whether a recorded turn
+    /// is still valid has to see the same value the render did.
+    public static let overrideDefaultsKey = "dynamoe_nemochonk_effort"
+
+    /// The override's value, or nil when it is absent or not one of the
+    /// family's own words. Case and surrounding whitespace are ignored, because
+    /// a `defaults write` is not required to be canonical; an unknown word is
+    /// ignored rather than refused, so a typo cannot make the prompt
+    /// unrenderable.
+    public static func override(_ raw: String?) -> NemoChonkEffort? {
+        guard let raw else { return nil }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return NemoChonkEffort(rawValue: normalized)
+    }
+
+    /// The operator's override as stored, or nil when it is unset or unusable.
+    /// The boundary reads this once per render and hands it to the formatter,
+    /// so the prompt and the digest that validates a recorded turn are built
+    /// from the same value.
+    public static func overrideFromDefaults(
+        _ defaults: UserDefaults = .standard
+    ) -> NemoChonkEffort? {
+        override(defaults.string(forKey: overrideDefaultsKey))
+    }
+
     /// Maps the app's `ThinkingEffort` onto the family's three levels. The app
     /// exposes low/high; `max` is reachable only through the family's own
-    /// settings.
-    public static func from(thinkingEnabled: Bool, effort: ThinkingEffort?) -> NemoChonkEffort {
+    /// settings (`overrideDefaultsKey`), which the formatter takes as
+    /// `nemoChonkEffortOverride`.
+    ///
+    /// Thinking OFF is the floor (`low`) whatever the override says: the
+    /// template has no "off" value, and a turn that asked for no reasoning
+    /// must not be handed the checkpoint's top effort.
+    public static func from(
+        thinkingEnabled: Bool,
+        effort: ThinkingEffort?,
+        override: NemoChonkEffort? = nil
+    ) -> NemoChonkEffort {
         guard thinkingEnabled else { return .low }
+        if let override { return override }
         switch effort ?? .high {
         case .low: return .low
         case .high: return .high

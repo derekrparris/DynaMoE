@@ -352,8 +352,17 @@ What is still open, named rather than implied:
    been measured against a reference run (Phase 8 records it as deliberately
    unverified).
 2. `dsa.fp8KVCache` is decoded but never used.
-3. `NemoChonkEffort.from(thinkingEnabled:effort:)` maps `ThinkingEffort`'s two
-   cases to `low`/`high`; `max` is unreachable from the app.
+3. **Closed** (decision): `NemoChonkEffort.from(thinkingEnabled:effort:)` maps
+   `ThinkingEffort`'s two cases to `low`/`high`, and `max` is reachable through
+   the family's own settings — `dynamoe_nemochonk_effort` (`low` / `high` /
+   `max`), read per turn by `NemoChonkEffort.overrideFromDefaults()` at the
+   boundaries (`ContentView`'s history rebuild and agent continuation,
+   `ServerController`'s digest and both renders) and handed to the formatter as
+   `nemoChonkEffortOverride`. The override wins over the menu's level; Thinking
+   Off stays at the floor (`low`) whatever it says. The digest that validates a
+   recorded turn is built from the same value the render is, so a level change
+   cannot leave a generation trusted under a prompt it was never produced with.
+   Pinned by six effort cases in `NemoChonkPromptTests` (the mapping, the override's vocabulary, and the defaults reader) and three render cases in `NemoChonkFormatterTests` (the settings block, the digest body, the conversation renderer).
 4. `NemoChonkTurnRunner.Settings` and `Output` are internal, not public,
    because `TurnFinishReason` is internal.
 
@@ -563,6 +572,12 @@ stall the stream.
    and `NemoChonkPreflight.shardIssues` at load and refuse by name.
 8. **The effort mapping.** `NemoChonkEffort.from(thinkingEnabled:effort:)` maps
    the app's two levels to `low`/`high`; decide whether `max` is reachable.
+   **Decided**: reachable, through the family's own settings — the
+   `dynamoe_nemochonk_effort` `UserDefaults` key (`low` / `high` / `max`),
+   read per turn and threaded through the formatter's three entry points as
+   `nemoChonkEffortOverride`. `ThinkingEffort` keeps its two cases: the app's
+   ladder is not widened for one family's word, which is the same rule the
+   cloud menu follows. Thinking Off is the floor (`low`) regardless.
 
 **Exit gates**
 

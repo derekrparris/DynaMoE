@@ -206,4 +206,66 @@ final class NemoChonkFormatterTests: XCTestCase {
         XCTAssertFalse(rendered.contains("[tool_call]"), "a canonical block survived into the prompt")
     }
 
+    // MARK: - The operator's effort override
+
+    /// The override reaches the rendered prompt, not just the enum: this is the
+    /// byte the model reads.
+    func testTheOverrideReachesTheRenderedSettingsBlock() throws {
+        let model = try config("mistral_large5")
+        let rendered = ChatPromptFormatter.formatPrompt(
+            prompt: "Hi",
+            cleanSystem: "",
+            thinkingEnabled: true,
+            modelSupportsThinking: true,
+            modelConfig: model,
+            nemoChonkEffortOverride: .max
+        )
+        XCTAssertEqual(
+            rendered,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
+        )
+    }
+
+    /// The digest that decides whether a recorded turn is still valid has to
+    /// see the same effort the render did, or a level change leaves a
+    /// generation trusted under a prompt it was never produced with.
+    func testTheOverrideReachesTheDigestSystemBody() throws {
+        let model = try config("mistral_large5")
+        let body = try ChatPromptFormatter.renderedSystemBody(
+            cleanSystem: "",
+            thinkingEnabled: true,
+            thinkingEffort: .high,
+            modelConfig: model,
+            nemoChonkEffortOverride: .max
+        )
+        XCTAssertTrue(
+            body.contains("{\"reasoning_effort\": \"max\"}"),
+            "the digest body must carry the overridden effort: \(body.debugDescription)"
+        )
+    }
+
+    /// The same override reaches the multi-turn renderer, which is the one the
+    /// history rebuild and the API server's conversation path use.
+    func testTheOverrideReachesTheConversationRenderer() throws {
+        let model = try config("mistral_large5")
+        let rendered = ChatPromptFormatter.formatConversation(
+            turns: [
+                .init(role: .user, text: "Hi"),
+                .init(role: .assistant, text: "Hello"),
+                .init(role: .user, text: "Again"),
+            ],
+            cleanSystem: "",
+            thinkingEnabled: true,
+            modelSupportsThinking: true,
+            modelConfig: model,
+            nemoChonkEffortOverride: .max
+        )
+        XCTAssertTrue(
+            rendered.hasPrefix(
+                "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS]"
+            ),
+            rendered
+        )
+    }
+
 }
