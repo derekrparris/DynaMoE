@@ -1024,4 +1024,102 @@ extension NemoChonkToolTurnTests {
             )
         }
     }
+    /// The Anthropic route's follow-up: after the call turn, a client echoes the
+    /// assistant's `tool_use` block and sends a `tool_result`, and the server
+    /// renders the v15 history (the recorded call, `</s>`, the
+    /// `[TOOL_RESULTS]` block) and the model answers.
+    ///
+    /// The OpenAI route has had this gate since Phase 4
+    /// (`testTheOpenAIRouteAnswersAfterAToolResult`); the Anthropic route had
+    /// only the call turn, so the follow-up history was never witnessed on this
+    /// protocol.
+    ///
+    /// OPT-IN: ~8 minutes (two turns: the call, then the continuation).
+    func testTheAnthropicRouteAnswersAfterAToolResult() async throws {
+        guard FileManager.default.fileExists(atPath: "/tmp/dynamoe_nemochonk_tool_turn") else {
+            throw XCTSkip("opt-in: touch /tmp/dynamoe_nemochonk_tool_turn")
+        }
+        try await withServer(on: TestServerPort.nemochonkToolMessages) {
+            let firstBody = """
+            {"model":"any","max_tokens":96,"system":"\(datedSystem)","messages":[
+                {"role":"user","content":"\(ask)"}
+            ],"tools":[\(anthropicToolsJSON)]}
+            """
+            let (firstStatus, firstJSON) = try await postJSON(
+                port: TestServerPort.nemochonkToolMessages, path: "/v1/messages", body: firstBody
+            )
+            XCTAssertEqual(firstStatus, 200, "\(firstJSON)")
+            let call = anthropicTurn(firstJSON)
+            XCTAssertEqual(call.finishReason, "tool_use", "precondition: the call turn")
+            XCTAssertEqual(call.toolCalls.count, 1)
+            // The `tool_use` block's id, which the tool_result must name.
+            let blocks = firstJSON["content"] as? [[String: Any]] ?? []
+            let toolUse = blocks.first { ($0["type"] as? String) == "tool_use" }
+            let useID = (toolUse?["id"] as? String) ?? "toolu_1"
+            print("🔎 [nemochonk api] anthropic follow-up: tool_use id \(useID), "
+                + "arguments \(call.toolCalls.first?.arguments ?? "nil")")
+
+            // The result the loop would hand back, rendered the way the harness
+            // does: the tool's OWN envelope, not a hand-typed copy of it.
+            let responseJSON = AgentHarness.toolSuccessJSON(
+                tool: "read_file",
+                data: ["path": "/tmp/notes.txt", "content": "the answer is 42"]
+            )
+            let payload = AgentHarness.renderToolResultForModel(responseJSON)
+
+            // The follow-up body is built as an OBJECT and serialized: the
+            // payload carries quotes and newlines, and a hand-interpolated
+            // string would have to re-escape them correctly to be the request
+            // the test meant.
+            let followUpObject: [String: Any] = [
+                "model": "any",
+                "max_tokens": 48,
+                "system": datedSystem,
+                "messages": [
+                    ["role": "user", "content": ask],
+                    [
+                        "role": "assistant",
+                        "content": [[
+                            "type": "tool_use",
+                            "id": useID,
+                            "name": "read_file",
+                            "input": ["path": "/tmp/notes.txt"],
+                        ]],
+                    ],
+                    [
+                        "role": "user",
+                        "content": [[
+                            "type": "tool_result",
+                            "tool_use_id": useID,
+                            "content": payload,
+                        ]],
+                    ],
+                ],
+                "tools": [try JSONSerialization.jsonObject(with: Data(anthropicToolsJSON.utf8))],
+            ]
+            let followUp = String(
+                decoding: try JSONSerialization.data(withJSONObject: followUpObject),
+                as: UTF8.self
+            )
+            let (status, json) = try await postJSON(
+                port: TestServerPort.nemochonkToolMessages, path: "/v1/messages", body: followUp
+            )
+            XCTAssertEqual(status, 200, "\(json)")
+            let answer = anthropicTurn(json)
+            print("🔎 [nemochonk api] anthropic follow-up answer: stop=\(answer.finishReason ?? "nil") "
+                + "prompt=\(answer.promptTokens) completion=\(answer.completionTokens)")
+            print("🔎 [nemochonk api] anthropic follow-up text: \(answer.content.debugDescription)")
+            print("🔎 [nemochonk api] anthropic follow-up reasoning: \(answer.reasoning.debugDescription)")
+
+            // The gate: the turn answers, and what it says carries the result.
+            XCTAssertNotEqual(answer.finishReason, "tool_use", "the model must answer, not call again")
+            XCTAssertGreaterThan(answer.completionTokens, 0)
+            let visible = (answer.content + " " + answer.reasoning).lowercased()
+            XCTAssertTrue(
+                visible.contains("42") || visible.contains("answer"),
+                "the answer must carry the result's content: \(answer.content.debugDescription)"
+            )
+        }
+    }
+
 }
