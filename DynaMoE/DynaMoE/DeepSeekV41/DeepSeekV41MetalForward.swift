@@ -476,6 +476,18 @@ nonisolated public enum DeepSeekV41DevicePlan {
         )
     }
 
+    /// The threadgroup staging a reduction over `lanes` threads needs: one
+    /// float per SIMD group, rounded up to Metal's 16-byte granularity.
+    ///
+    /// `setThreadgroupMemoryLength` refuses a length that is not a multiple of
+    /// 16 bytes, and `lanes` is the pipeline's own max: a kernel whose limit is
+    /// 32 or 64 threads would otherwise stage 4 or 8 bytes. The driver runs an
+    /// unrounded length, so only the debug layer names it.
+    public static func reductionStagingBytes(lanes: Int) -> Int {
+        let partials = (max(32, lanes) / 32) * MemoryLayout<Float>.stride
+        return (partials + 15) & ~15
+    }
+
     /// Bytes one VALUE occupies in a stored weight, which is what an address needs.
     ///
     /// This is not `DeepSeekV41DtypeWidth.bytesPerValue`: that one prices memory and
@@ -5858,10 +5870,9 @@ nonisolated public final class DeepSeekV41MetalForward: DeepSeekV41PositionForwa
         encoder.setBytes(&streams, length: 4, index: 6)
         encoder.setBytes(&epsilon, length: 4, index: 7)
         let lanes = max(32, min(256, pipelines.engramGate.maxTotalThreadsPerThreadgroup))
-        // One float per SIMD group, rounded up to Metal's 16-byte granularity: a
-        // 64-thread threadgroup asks for 8 bytes and is refused outright.
-        let gatePartials = (lanes / 32) * MemoryLayout<Float>.stride
-        encoder.setThreadgroupMemoryLength((gatePartials + 15) & ~15, index: 0)
+        encoder.setThreadgroupMemoryLength(
+            DeepSeekV41DevicePlan.reductionStagingBytes(lanes: lanes), index: 0
+        )
         dispatch(encoder, threadgroups:
             MTLSize(width: mult, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1)
@@ -7281,7 +7292,9 @@ nonisolated public final class DeepSeekV41MetalForward: DeepSeekV41PositionForwa
         var dim = UInt32(width)
         var epsilon = config.rmsNormEps
         let stride = width * MemoryLayout<Float>.stride
-        encoder.setThreadgroupMemoryLength((lanes / 32) * MemoryLayout<Float>.stride, index: 0)
+        encoder.setThreadgroupMemoryLength(
+            DeepSeekV41DevicePlan.reductionStagingBytes(lanes: lanes), index: 0
+        )
         for row in 0..<max(1, rows) {
             encoder.setComputePipelineState(pipelines.rmsNormGain)
             encoder.setBuffer(input, offset: inputByteOffset + row * stride, index: 0)

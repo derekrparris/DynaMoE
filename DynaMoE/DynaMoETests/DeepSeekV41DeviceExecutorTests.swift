@@ -553,6 +553,27 @@ final class DeepSeekV41NormDispatchTests: XCTestCase {
         }
     }
 
+    /// `setThreadgroupMemoryLength` refuses a length that is not a multiple of
+    /// 16 bytes, and `lanes` is the pipeline's own max: a kernel whose limit is
+    /// 32 or 64 threads would stage 4 or 8 bytes. The driver runs an unrounded
+    /// length, so only the debug layer names it.
+    func testTheNormStagingIsAMultipleOfSixteenBytes() {
+        for lanes in [32, 64, 128, 256, 512] {
+            let bytes = DeepSeekV41DevicePlan.reductionStagingBytes(lanes: lanes)
+            XCTAssertEqual(
+                bytes % 16, 0,
+                "lanes \(lanes) stages \(bytes) bytes, which Metal refuses"
+            )
+            XCTAssertGreaterThanOrEqual(
+                bytes, (max(32, lanes) / 32) * MemoryLayout<Float>.stride,
+                "the staging must still hold one float per SIMD group"
+            )
+        }
+        XCTAssertEqual(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: 32), 16)
+        XCTAssertEqual(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: 64), 16)
+        XCTAssertEqual(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: 256), 32)
+    }
+
     /// Golden vector: the real kernel, dispatched the way the executor dispatches,
     /// against the CPU definition. This is the case the planning tests cannot see,
     /// because they never run a kernel.
@@ -598,7 +619,7 @@ final class DeepSeekV41NormDispatchTests: XCTestCase {
         encoder.setBytes(&dim, length: 4, index: 3)
         encoder.setBytes(&eps, length: 4, index: 4)
         let lanes = 256
-        encoder.setThreadgroupMemoryLength(max(16, ((lanes / 32) * 4 + 15) & ~15), index: 0)
+        encoder.setThreadgroupMemoryLength(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: lanes), index: 0)
         let grid = DeepSeekV41DevicePlan.normDispatch(width: width, lanes: lanes)
         encoder.dispatchThreadgroups(grid.threadgroups, threadsPerThreadgroup: grid.threadsPerThreadgroup)
         encoder.endEncoding()
@@ -1668,7 +1689,7 @@ final class DeepSeekV41EngramGateKernelTests: XCTestCase {
         encoder.setBytes(&copies, length: 4, index: 6)
         encoder.setBytes(&epsilon, length: 4, index: 7)
         let lanes = 64
-        encoder.setThreadgroupMemoryLength(max(16, ((lanes / 32) * 4 + 15) & ~15), index: 0)
+        encoder.setThreadgroupMemoryLength(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: lanes), index: 0)
         encoder.dispatchThreadgroups(
             MTLSize(width: mult, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1)
@@ -1751,7 +1772,7 @@ final class DeepSeekV41EngramGateKernelTests: XCTestCase {
         encoder.setBytes(&copies, length: 4, index: 6)
         encoder.setBytes(&epsilon, length: 4, index: 7)
         let lanes = 64
-        encoder.setThreadgroupMemoryLength(max(16, ((lanes / 32) * 4 + 15) & ~15), index: 0)
+        encoder.setThreadgroupMemoryLength(DeepSeekV41DevicePlan.reductionStagingBytes(lanes: lanes), index: 0)
         encoder.dispatchThreadgroups(
             MTLSize(width: mult, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1)

@@ -810,16 +810,14 @@ public final class CompletionEngine: @unchecked Sendable {
             stateLock.unlock()
             throw CompletionLaunchError.engineNotReady("❌ Metal or Tokenizer not ready for text generation. Please load model and tokenizer in Settings.")
         }
-        // Only the DeepSeek V4.1 branch below reads pixels. Every other family
+        // Only the three family branches below read pixels. Every other family
         // would take the generic loop, which never looks at `request.images`, so an
         // attachment there would be dropped in silence and the model would answer
-        // about a picture it never saw. Fail closed instead. The two families
-        // whose own branches DO read pixels are exempt.
-        //
-        // NemoChonk is exempted for a different reason: its branch refuses an
-        // attachment by NAME ("its vision tower is not wired yet"), because the
-        // snapshot ships a tower and the generic sentence -- "the loaded model
-        // has no vision tower" -- would be false about it.
+        // about a picture it never saw. Fail closed instead. The three families
+        // whose own branches DO read pixels are exempt: DeepSeek V4.1, Inkling 2
+        // and NemoChonk, each of which builds its tower from the checkpoint's own
+        // vision tensors and refuses an attachment by name when the tower cannot
+        // be built.
         if let config = modelConfig, !config.isDeepSeekV41Model,
            !config.isInkling2Model, !config.isNemoChonkModel, !request.images.isEmpty {
             stateLock.unlock()
