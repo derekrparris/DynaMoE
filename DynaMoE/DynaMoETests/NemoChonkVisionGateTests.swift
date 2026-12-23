@@ -305,27 +305,31 @@ final class NemoChonkVisionGateTests: XCTestCase {
             if let savedKey { defaults.set(savedKey, forKey: ServerController.apiKeyKey) }
             else { defaults.removeObject(forKey: ServerController.apiKeyKey) }
         }
-        defaults.set(true, forKey: ServerController.enabledKey)
+        // NOT `dynamoe_server_enabled`: `start()` never reads it, and the
+        // app-hosted test host shares this defaults domain with the operator's
+        // installed app -- writing it wakes that app's Settings window, whose
+        // `@AppStorage` observer calls `applyRequestedState()` and binds THIS
+        // suite's port from the shared `dynamoe_server_port`.
         defaults.set(TestServerPort.nemochonkVisionCount, forKey: ServerController.portKey)
         defaults.removeObject(forKey: ServerController.apiKeyKey)
         if ServerController.shared.isRunning { await ServerController.shared.stop() }
-        ServerController.shared.start()
         defer {
             Task { await ServerController.shared.stop() }
             restore()
         }
-        let deadline = Date().addingTimeInterval(20)
-        var listening = false
-        while Date() < deadline {
-            if let (_, response) = try? await URLSession.shared.data(
-                from: URL(string: "http://127.0.0.1:\(TestServerPort.nemochonkVisionCount)/health")!
-            ), (response as? HTTPURLResponse)?.statusCode == 200 {
-                listening = true
-                break
-            }
-            try await Task.sleep(nanoseconds: 100_000_000)
+        // The app-hosted test host shares `UserDefaults.standard` with the
+        // operator's installed app, so a run that left `dynamoe_server_port` set
+        // to this suite's port makes the app bind it. A bare `/health` poll then
+        // gets a 200 from the OTHER process and the suite asserts against a
+        // different model. Name that instead of timing out.
+        let port = TestServerPort.nemochonkVisionCount
+        if await testServerPortIsListening(port) {
+            throw LocalServerPortHeldByAnotherProcess(
+                port: port, reportedModel: await testServerHealthModel(port)
+            )
         }
-        guard listening else { throw LocalServerNeverAnswered(port: TestServerPort.nemochonkVisionCount) }
+        ServerController.shared.start()
+        try await testServerWaitUntilListening(port: port)
 
         // A 56x56 PNG: 2x2 tokens, span 6, so the prompt grows by 5.
         let png = try Self.pngData(side: 56, r: 255, g: 0, b: 0)

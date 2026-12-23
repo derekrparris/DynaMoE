@@ -130,7 +130,11 @@ final class NemoChonkReleaseGateTests: XCTestCase {
             ServerRequestLogRecorder.shared.useOverrideStore(nil)
         }
 
-        defaults.set(true, forKey: ServerController.enabledKey)
+        // NOT `dynamoe_server_enabled`: `start()` never reads it, and the
+        // app-hosted test host shares this defaults domain with the operator's
+        // installed app -- writing it wakes that app's Settings window, whose
+        // `@AppStorage` observer calls `applyRequestedState()` and binds THIS
+        // suite's port from the shared `dynamoe_server_port`.
         defaults.set(port, forKey: ServerController.portKey)
         defaults.removeObject(forKey: ServerController.apiKeyKey)
         defaults.set(false, forKey: ServerController.inlineReasoningKey)
@@ -139,20 +143,22 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         ServerRequestLogRecorder.shared.useOverrideStore(store)
 
         if ServerController.shared.isRunning { await ServerController.shared.stop() }
+        // The app-hosted test host shares `UserDefaults.standard` with the
+        // operator's installed app, so a run that left `dynamoe_server_port` set
+        // to this suite's port makes the app bind it. A bare `/health` poll then
+        // gets a 200 from the OTHER process and the suite asserts against a
+        // different model. Name that instead of timing out.
+        if await testServerPortIsListening(port) {
+            restore()
+            unconfigure()
+            withExtendedLifetime(engine) {}
+            throw LocalServerPortHeldByAnotherProcess(
+                port: port, reportedModel: await testServerHealthModel(port)
+            )
+        }
         ServerController.shared.start()
         do {
-            let deadline = Date().addingTimeInterval(20)
-            var listening = false
-            while Date() < deadline {
-                if let (_, response) = try? await URLSession.shared.data(
-                    from: URL(string: "http://127.0.0.1:\(port)/health")!
-                ), (response as? HTTPURLResponse)?.statusCode == 200 {
-                    listening = true
-                    break
-                }
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-            guard listening else { throw LocalServerNeverAnswered(port: port) }
+            try await testServerWaitUntilListening(port: port)
             try await body(store)
         } catch {
             await ServerController.shared.stop()
