@@ -1,6 +1,6 @@
 # Mistral 5 Nano (NemoChonk): Native Support Plan
 
-**Status (2026-12-22):** Phases 0-6 landed and every Phase 6 exit gate is
+**Status (2026-12-22):** Phases 0-6 and 8 landed and every exit gate is
 verified on the published checkpoint. A real chat turn runs end to end on the
 host through `CompletionEngine.launchTurn` (28 s for 2 tokens after the BLAS
 vectorization, first token 34 = `[THINK]`), the tool contract is wired through
@@ -14,7 +14,12 @@ calibrated bars. Phase 6 is DONE: the Pixtral tower, the image token grid,
 the prompt layout, the `[IMG]` marker in both entry points, and the vision
 gates (a red square, a striped image, two images in order, text around an
 image, the expanded token count, a continuation). Phase 7 (MTP) is closed by
-decision; Phase 8 (release hardening) is next.
+decision. Phase 8 (release hardening) is DONE: the whole `DynaMoETests` target
+at `-O` is green apart from one pre-existing model-bound red, both API
+protocols answer text, tools, images, stop sequences and a queue wait over a
+real listening server, a resumed session reports `cached_tokens`, a model
+switch mid-preparation waits, the release docs say what runs, and the one
+unverified conformance rule is named in the load log.
 
 The family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt
 renders, and the launch now takes its own branch (`NemoChonk/`) instead of
@@ -1000,6 +1005,77 @@ Recorded rather than implied: no speculative verify ships in this port.
 - The default-run suite is green.
 - The live dogfood cases pass on the published checkpoint.
 - `Tools/plan_lint.py` reports 0 findings for this document.
+
+**Recorded 2026-12-22: DONE. Every exit gate is verified on the published
+checkpoint.**
+
+Landed as `4be8273` (the preparation window), `a81909d` (the resumed session
+and the echo defect it found), `0b056fa` (images over both protocols),
+`590feb1` (the release docs and the conformance line), `30790e5` (stop
+handling and queue behaviour).
+
+- **The whole `DynaMoETests` target at `-O`**: **3,957 executed, 207 skipped,
+  1 failure, 3,433 s**; 3,957 started = 3,957 terminal, 0 restarts, 0 failed
+  assertions. The single failure is the pre-existing
+  `testQwen38FlashNextForward` (model- and hardware-bound, outside this
+  port — the Inkling 2 plan records it as the one standing red). All 155
+  NemoChonk cases passed, 1 skipped (the opt-in host forward), 0 failed. The
+  stop-handling and queue gates landed after that run and were run separately
+  (2 cases, both pass).
+- **The preparation window** (`4be8273`): `NemoChonkPreparationWindowTests`
+  (2 cases, default-run). `.preparing` at 0 ms and `.registering` at 358 ms of
+  a 1,914 ms turn, so 358 ms (19%) is invisible to a task-only wait — on this
+  branch the window is the device graph's build plus the arena's 2,048-slot
+  install. At both ends `isActive` is true, no task is registered, and
+  `reserveTurnSlot()` is refused; a launch refused for the slot never enters
+  the window at all.
+- **The resumed session** (`a81909d`): turn 2 reports `cached_tokens` 252 of
+  261 and turn 3 (streamed) 356 of 367, with the row's `cachedInputTokens`
+  matching. **The gate found a real defect**: `ServerTurnMemory` keeps only
+  the LATEST record, so in a three-turn conversation the earlier assistant
+  turns are rendered from what the client echoed. Both adapters fold echoed
+  `reasoning_content` back in as `reasoning + "</think>" + "\n\n" + answer`,
+  but the NemoChonk branch of `formatConversation` only recognized the
+  family's own `[THINK]` markers — so the echo rendered as plain content, the
+  prompt diverged at the FIRST assistant turn, and turn 3 reported no cache
+  split at all (prompt 296 against the pin's 367). Fixed by splitting a
+  canonical reasoning echo back into its parts, the way the DeepSeek and
+  Inkling 2 branches already do; a weightless round-trip case in
+  `NemoChonkFormatterTests` pins it.
+- **Cancellation and the ceiling** (`a81909d`): a real turn cancelled on its
+  first frame stops (1 of 128 tokens, `.failedTurn` kind `.cancelled`) and
+  gives the slot back; the prompt ceiling refuses 400 + `context_length_exceeded`
+  on OpenAI and 400 + `invalid_request_error` on Anthropic.
+- **Images over the wire** (`0b056fa`): a 56x56 red square on both protocols —
+  OpenAI 167 -> 173 prompt tokens, Anthropic 167 -> 173 input tokens (the
+  delta is the 2x2 grid's whole 6-token span; the text-only body carries no
+  placeholder), answer "Red" on both. The `nemochonkVisionChat` port that was
+  declared for this and never used is now bound.
+- **Stop handling and the queue** (`30790e5`): a stop sequence ends the turn
+  early on both protocols — OpenAI `finish_reason: "stop"` at 25 tokens,
+  Anthropic `stop_reason: "stop_sequence"` at 15 tokens (budget 128) — with
+  the stop string gone from everything returned. The stop lands inside the
+  reasoning channel (this checkpoint always opens one and its reasoning
+  discusses the colours), so the visible answer is empty: the honest report,
+  and the gate asserts the structural fact. A request queued behind a real
+  NemoChonk turn waits its one-second budget, answers 408 naming the
+  generation queue (not the in-app one), and the turn it waited behind still
+  answers 200 with 91 tokens.
+- **The release docs** (`590feb1`): README gains a Mistral 5 Nano section (the
+  family had none), the tested-models list, the file tree, the
+  isolated-runtimes bullet and the vision sentence; SETTINGS_GUIDE gains a
+  Mistral 5 Nano section and the same vision sentence; the availability
+  comment records the one unverified rule.
+- **The conformance line** (`590feb1`): the ledger's diagnostic line was
+  printed ONLY when the HOST forward was built, so a device-path turn — the
+  normal one — never said which numeric rules are unverified. It now prints
+  once per checkpoint after the executor is chosen: `NemoChonk conformance: 1
+  of 14 numeric rules unverified (mxfp8Activation)`. `mxfp8Activation` is
+  recorded as **deliberately unverified**: the host forward runs the
+  BF16-dequantized arm and the activation-quantization difference has not been
+  measured against a reference run. `NemoChonkConformanceTests` (3 cases) is
+  the ledger's first test: the one unverified rule is named, the diagnostic
+  line names it, and every gate carries a detail.
 
 ## 5. Verification commands
 
