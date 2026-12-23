@@ -494,4 +494,41 @@ final class NemoChonkPromptTests: XCTestCase {
         )
     }
 
+    /// The server path's precedence: a client's explicit `reasoning_effort`
+    /// must win over the machine-wide override.
+    ///
+    /// The override is a default for a conversation that has not chosen; a
+    /// request that names a level has chosen. The protocol's vocabulary is the
+    /// two levels, so a client can only name low/high -- `max` stays the
+    /// override's route.
+    func testAClientsExplicitEffortBeatsTheOverrideOnTheServerPath() throws {
+        let suite = "NemoChonkPrecedence.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let ladder = ["low", "high", "max"]
+        defaults.set("max", forKey: NemoChonkEffort.overrideDefaultsKey)
+
+        // What ServerController does: the client's level becomes the selection.
+        let clientLow = NemoChonkEffort.chosen(
+            selection: .low, ladder: ladder, defaults: defaults
+        )
+        XCTAssertEqual(
+            NemoChonkEffort.from(thinkingEnabled: true, effort: .low, level: clientLow),
+            .low,
+            "a client that asked for low must not be handed the operator's max"
+        )
+        // A request that names nothing has not chosen: the override applies.
+        let silent = NemoChonkEffort.chosen(selection: nil, ladder: ladder, defaults: defaults)
+        XCTAssertEqual(
+            NemoChonkEffort.from(thinkingEnabled: true, effort: nil, level: silent),
+            .max,
+            "no client level: the operator's override is the default"
+        )
+        // Thinking off is still the floor, whatever the override says.
+        XCTAssertEqual(
+            NemoChonkEffort.from(thinkingEnabled: false, effort: .low, level: silent),
+            .low
+        )
+    }
+
 }

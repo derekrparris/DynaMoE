@@ -365,10 +365,12 @@ What is still open, named rather than implied:
    conversation that has not chosen; the conversation's choice wins over it,
    and both are held to the ladder (`NemoChonkEffort.offered` /
    `chosen(selection:ladder:)`). The API server has no menu, so the override is
-   its only route and it is held to the same ladder. Thinking Off stays at the
-   floor (`low`) whatever is chosen. The digest that validates a recorded turn
-   is built from the same value the render is, so a level change cannot leave a
-   generation trusted under a prompt it was never produced with.
+   its only route to `max`, and it is held to the same ladder; a client's
+   EXPLICIT `reasoning_effort` (the protocol's two levels) wins over it, since
+   the override is a default for a conversation that has not chosen. Thinking
+   Off stays at the floor (`low`) whatever is chosen. The digest that validates
+   a recorded turn is built from the same value the render is, so a level change
+   cannot leave a generation trusted under a prompt it was never produced with.
 4. `NemoChonkTurnRunner.Settings` and `Output` are internal, not public,
    because `TurnFinishReason` is internal.
 

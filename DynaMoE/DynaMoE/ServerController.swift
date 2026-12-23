@@ -2092,9 +2092,18 @@ final class ServerController: ObservableObject {
         // The API has no per-conversation menu, so the override is its only
         // route to the family's own words; it is held to the checkpoint's
         // published ladder, so a stale word cannot reach the prompt.
+        //
+        // A client's EXPLICIT `reasoning_effort` wins over the override: the
+        // override is a default for a conversation that has not chosen, and a
+        // request that names a level has chosen. The protocol's vocabulary is
+        // the two levels, so a client can only name low/high; `max` remains the
+        // override's route.
         let nemoChonkLadder = ModelConfig.nemoChonkEffortLadder(modelPath: info.path) ?? []
+        let clientSelection: NemoChonkEffort? = inputs.thinkingEffort.map {
+            $0 == .low ? .low : .high
+        }
         let nemoChonkEffortLevel = NemoChonkEffort.chosen(
-            selection: nil, ladder: nemoChonkLadder
+            selection: clientSelection, ladder: nemoChonkLadder
         )
         let memorySystem = try ChatPromptFormatter.renderedSystemBody(
             cleanSystem: cleanSystem,
