@@ -177,6 +177,9 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         let content: String
         let reasoning: String
         let finishReason: String?
+        /// The body as text, for the error envelopes a non-200 carries: their
+        /// `error.type` and `error.message` are what a client classifies by.
+        let rawBody: String
     }
 
     private func postChat(
@@ -207,7 +210,8 @@ final class NemoChonkReleaseGateTests: XCTestCase {
             cachedTokens: details?["cached_tokens"] as? Int,
             content: message["content"] as? String ?? "",
             reasoning: message["reasoning_content"] as? String ?? "",
-            finishReason: choice["finish_reason"] as? String
+            finishReason: choice["finish_reason"] as? String,
+            rawBody: String(decoding: data, as: UTF8.self)
         )
     }
 
@@ -856,6 +860,162 @@ final class NemoChonkReleaseGateTests: XCTestCase {
             reasoning: reasoning,
             stopReason: json["stop_reason"] as? String
         )
+    }
+
+    // MARK: - Stop handling
+
+    /// A client's stop sequence ends the turn and the wire says so.
+    ///
+    /// The prompt is the one the resumed-session gate measured: "Name three
+    /// primary colours." answers "Red, yellow, and blue." A stop on "yellow"
+    /// must cut the answer there, and the two protocols name the reason
+    /// differently: OpenAI maps it to `stop`, Anthropic to `stop_sequence`.
+    ///
+    /// OPT-IN: ~1 minute (one turn).
+    func testAStopSequenceEndsTheTurnOnBothProtocols() async throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let port = TestServerPort.nemochonkDogfood
+        try await withServer(on: port) { _ in
+            let question = "Name three primary colours."
+            let stop = "yellow"
+
+            let openAIBody: [String: Any] = [
+                "model": "any", "max_tokens": 128, "stop": [stop],
+                "messages": [["role": "user", "content": question]],
+            ]
+            let openAI = try await postChat(port: port, body: openAIBody)
+            print(
+                "🔎 [nemochonk dogfood] openai stop: finish=\(openAI.finishReason ?? "nil"), "
+                    + "\(openAI.completionTokens) token(s), answer "
+                    + "\(openAI.content.debugDescription)"
+            )
+            XCTAssertEqual(openAI.status, 200)
+            XCTAssertEqual(openAI.finishReason, "stop", "a stop sequence maps to OpenAI's stop")
+            // The stop matched inside the REASONING channel (this checkpoint
+            // always opens one, and its reasoning discusses the colours), so the
+            // visible answer is empty -- which is the honest report, not a
+            // failure. What the gate asserts is the structural fact: the turn
+            // ended EARLY, and the stop string is gone from everything returned.
+            XCTAssertLessThan(
+                openAI.completionTokens, 128,
+                "the stop sequence must end the turn before its budget"
+            )
+            XCTAssertGreaterThan(openAI.completionTokens, 0, "the turn must have generated something")
+            XCTAssertFalse(
+                (openAI.content + openAI.reasoning).contains(stop),
+                "the stop sequence must not appear in what was returned: "
+                    + "\(openAI.content.debugDescription) / \(openAI.reasoning.debugDescription)"
+            )
+
+            let anthropicBody: [String: Any] = [
+                "model": "any", "max_tokens": 128, "stop_sequences": [stop],
+                "messages": [["role": "user", "content": question]],
+            ]
+            let anthropic = try await postMessages(port: port, body: anthropicBody)
+            print(
+                "🔎 [nemochonk dogfood] anthropic stop: stop=\(anthropic.stopReason ?? "nil"), "
+                    + "\(anthropic.completionTokens) token(s), answer "
+                    + "\(anthropic.content.debugDescription)"
+            )
+            XCTAssertEqual(anthropic.status, 200)
+            XCTAssertEqual(
+                anthropic.stopReason, "stop_sequence",
+                "a stop sequence maps to Anthropic's stop_sequence"
+            )
+            XCTAssertLessThan(
+                anthropic.completionTokens, 128,
+                "the stop sequence must end the turn before its budget"
+            )
+            XCTAssertGreaterThan(anthropic.completionTokens, 0, "the turn must have generated something")
+            XCTAssertFalse(
+                (anthropic.content + anthropic.reasoning).contains(stop),
+                "the stop sequence must not appear in what was returned: "
+                    + "\(anthropic.content.debugDescription) / \(anthropic.reasoning.debugDescription)"
+            )
+        }
+    }
+
+    // MARK: - Queue behaviour
+
+    /// A request that arrives while a real NemoChonk turn holds the engine
+    /// queues, then answers **408** naming the generation queue, and the turn
+    /// it waited behind is unharmed.
+    ///
+    /// The queue is family-neutral, so what this adds is the composition: a
+    /// NemoChonk turn is long enough (a 128-token budget is ~20 s on the device
+    /// graph) that a one-second queue budget always expires while it is still
+    /// generating, and the winner must still answer 200 afterwards.
+    ///
+    /// OPT-IN: ~1 minute (one 128-token turn plus a one-second wait).
+    func testARequestQueuedBehindARealNemoChonkTurnAnswers408() async throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let port = TestServerPort.nemochonkDogfood
+        let queueWaitSeconds = 1.0
+        try await withServer(
+            on: port, settings: [ServerController.queueTimeoutKey: queueWaitSeconds]
+        ) { _ in
+            let winnerBody: [String: Any] = [
+                "model": "any", "max_tokens": 128,
+                "messages": [["role": "user", "content": "Name three primary colours."]],
+            ]
+            async let winner = postChat(port: port, body: winnerBody)
+
+            // Wait for the winner to reach the engine slot. `isActive` counts an
+            // outstanding claim as busy, so this can return before the first
+            // token -- which is exactly the window a second request queues in.
+            let deadline = Date().addingTimeInterval(30)
+            var held = false
+            while Date() < deadline {
+                if await CompletionEngine.shared.isActive { held = true; break }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertTrue(held, "the winner must reach the engine slot before a second request queues")
+
+            let queuedBody: [String: Any] = [
+                "model": "any", "max_tokens": 8,
+                "messages": [["role": "user", "content": "The capital of France is"]],
+            ]
+            let startedAt = CFAbsoluteTimeGetCurrent()
+            let queued = try await postChat(port: port, body: queuedBody)
+            let waited = CFAbsoluteTimeGetCurrent() - startedAt
+            print(
+                "🔎 [nemochonk queue] queued request answered \(queued.status) after "
+                    + String(format: "%.2f s", waited)
+            )
+            XCTAssertGreaterThanOrEqual(
+                waited, queueWaitSeconds * 0.9,
+                "the request must spend its queue budget waiting, not be refused on arrival"
+            )
+            XCTAssertEqual(queued.status, 408, "a request that waited out its budget is a timeout")
+            XCTAssertTrue(
+                queued.rawBody.contains("request_timeout"),
+                "the wire type is what a client classifies this by: \(queued.rawBody)"
+            )
+            XCTAssertTrue(
+                queued.rawBody.contains("generation queue"),
+                "a request that waited behind ANOTHER REQUEST must be told so: \(queued.rawBody)"
+            )
+            XCTAssertFalse(
+                queued.rawBody.contains("DynaMoE app"),
+                "and must NOT be told an in-app generation blocked it: \(queued.rawBody)"
+            )
+
+            // The winner is unharmed and still answers.
+            let answer = try await winner
+            print(
+                "🔎 [nemochonk queue] winner answered \(answer.status), "
+                    + "\(answer.completionTokens) token(s), answer "
+                    + "\(answer.content.debugDescription)"
+            )
+            XCTAssertEqual(answer.status, 200, "the turn that won the slot must still answer")
+            XCTAssertGreaterThan(answer.completionTokens, 0)
+            let depth = await ServerController.shared.pendingQueueDepth()
+            XCTAssertEqual(depth, 0, "both requests have drained, so the queue must be empty")
+        }
     }
 
 }
