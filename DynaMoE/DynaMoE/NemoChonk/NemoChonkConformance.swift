@@ -44,6 +44,14 @@ import Foundation
 /// What is NOT here, recorded rather than implied: no speculative verify (the
 /// checkpoint publishes an MTP head and nothing of it is wired -- Phase 7's own
 /// gate requires measured acceptance before any of it ships).
+///
+/// The conformance ledger below carries ONE unverified rule, and it is
+/// deliberate rather than pending: `mxfp8Activation`. The host forward runs the
+/// BF16-dequantized arm (the weight is the reference's load-time MXFP8 value,
+/// the activation is FP32), and the activation-quantization difference has not
+/// been measured against a reference run of the checkpoint's own quantized
+/// projections. The load log names it (`NemoChonkConformance.diagnosticLine`),
+/// so the fact is said out loud rather than left in a comment.
 nonisolated public enum NemoChonkAvailability {
     public static let isRuntimeAvailable = true
 }

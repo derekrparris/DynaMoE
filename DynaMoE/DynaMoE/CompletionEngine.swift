@@ -519,6 +519,13 @@ public final class CompletionEngine: @unchecked Sendable {
     /// makes it assertable, the same way `inklingDeviceHalfStatus` does.
     private(set) var nemoChonkDeviceHalfStatus = "not attempted"
 
+    /// Whether the conformance ledger's line has been logged for the loaded
+    /// checkpoint. It used to be printed only when the HOST forward was built,
+    /// so a device-path turn -- the normal one -- never said which numeric
+    /// rules are unverified. Once per checkpoint, because it is a property of
+    /// the checkpoint and not of a turn.
+    private var nemoChonkConformanceLogged = false
+
     /// The NemoChonk vision tower, built once per checkpoint and kept.
     private var cachedNemoChonkVision: (path: String, forward: NemoChonkVisionTower)?
 
@@ -2265,15 +2272,6 @@ public final class CompletionEngine: @unchecked Sendable {
                 )
                 stateLock.unlock()
                 forward = built
-                // The conformance ledger, said out loud where the plan is said
-                // out loud: an unmatched numeric rule is a fact the load log
-                // should print, not documentation nobody sees. Once per build,
-                // because it is a property of the checkpoint and not of a turn.
-                if NemoChonkConformance.unverified.isEmpty {
-                    DiagLog.info("nemochonk.conformance", NemoChonkConformance.diagnosticLine)
-                } else {
-                    DiagLog.warning("nemochonk.conformance", NemoChonkConformance.diagnosticLine)
-                }
                 let plan = NemoChonkMemoryPlan.make(
                     config: nemoConfig, catalog: catalog, contextLength: contextLength
                 )
@@ -2290,6 +2288,19 @@ public final class CompletionEngine: @unchecked Sendable {
                 throw CompletionLaunchError.engineNotReady(
                     "⚠️ Mistral 5 Nano's forward could not be built."
                 )
+            }
+            // The conformance ledger, said out loud where the plan is said out
+            // loud: an unmatched numeric rule is a fact the load log should
+            // print, not documentation nobody sees. Once per checkpoint, and
+            // AFTER the executor is chosen -- it used to sit inside the host
+            // build, so a device-path turn (the normal one) never printed it.
+            if !nemoChonkConformanceLogged {
+                nemoChonkConformanceLogged = true
+                if NemoChonkConformance.unverified.isEmpty {
+                    DiagLog.info("nemochonk.conformance", NemoChonkConformance.diagnosticLine)
+                } else {
+                    DiagLog.warning("nemochonk.conformance", NemoChonkConformance.diagnosticLine)
+                }
             }
 
             // The pictures: encode each one (or reuse its digest's rows) and
@@ -14326,6 +14337,7 @@ if layer.attnGateProjTensor != nil,
         cachedNemoChonkDevice = nil
         cachedNemoChonkVision = nil
         cachedNemoChonkVisionRows.removeAll()
+        nemoChonkConformanceLogged = false
         cachedImageSpans.removeAll()
         stateLock.unlock()
         // The prefill rate belongs to the checkpoint that measured it. A spawn

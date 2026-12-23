@@ -25,6 +25,7 @@ A comprehensive, practical guide to configuring, tuning, and operating DynaMoE o
    - [Memory Budget Modes & Limits](#memory-budget-modes--limits)
    - [KV Cache Precision (FP32, FP16, FP8 E4M3/E5M2)](#kv-cache-precision)
    - [Inkling 2 KV Format (FP32 / INT8)](#inkling-2-kv-format)
+   - [Mistral 5 Nano (NemoChonk)](#mistral-5-nano-nemochonk)
    - [Speculative MoE Lookahead Prefetching](#speculative-moe-lookahead-prefetching)
    - [Live Diagnostics & Working Set Metrics](#live-diagnostics--working-set-metrics)
    - [Cache Maintenance: Flush vs. Pre-Fault](#cache-maintenance-flush-vs-pre-fault)
@@ -353,6 +354,15 @@ Shown only while an Inkling 2 Mini checkpoint is loaded. Inkling 2 keeps its own
 - **INT8**: One signed byte per element plus an FP16 scale per KV head and token, using DynaMoE's `scale = max(abs(x), 1e-7) / 127` rule. 75% less KV memory, which is what makes a long conversation affordable on a 16 GB Mac - and it is the faster form at depth, not the cheaper-but-slower one: at 32,768 positions a walk runs 56.6 ms per position at INT8 against 59.8-60.2 at FP32, with the same greedy continuation.
 
 The choice applies to the next turn: the cache, the device staging buffers, and the reported context budget are all priced at the form it selects. Switching mid-conversation re-prefills, because the pinned prefix's bytes are only valid in the form that wrote them. Both forms batch their prefill - up to eight positions per schedule - so choosing INT8 costs nothing at the front of a long prompt either.
+
+### Mistral 5 Nano (NemoChonk)
+Shown only while a `NemoChonk-Nano-95B-A7B-Preview` checkpoint is loaded. The family ships no `config.json` (its snapshot carries `params.json`), so the app identifies it from that file and its own `tekken.json` tokenizer.
+
+- **KV cache**: the family keeps its own per-block state (32 GDP blocks' recurrent and convolution state, 8 sparse blocks' K/V and indexer rows) rather than the generic FP8 cache above, so the generic KV precision selector does not apply to it. Its context is what the machine's RAM budget affords, clamped to the checkpoint's 1,048,576 architectural positions; a prompt past the provisioned cache is refused as `400` + `context_length_exceeded` rather than run.
+- **Routed-expert arena**: the 47.92 GB routed-expert bank streams through an arena of wired slots fed by `pread`, capped at its measured saturation point (2,048 slots, 53.7% hit rate on the reference prompt). `dynamoe_nemochonk_arena_slots` overrides the capacity; the floor is one visit's routing (10 experts).
+- **Device graph**: `NemoChonkMetalForward` runs the 40-block trunk on the GPU. If Metal or the arena is unavailable the turn falls back to the host graph by name and logs which; `dynamoe_nemochonk_device_off` forces the host graph.
+- **Thinking**: the template's `reasoning_effort` is low/high/max (default high). The Thinking menu's On/Off maps to high/low; `max` is reachable through the family's own settings.
+- **Images**: the Pixtral tower is built from the checkpoint's own vision tensors on the first image turn; the span is priced before it is encoded and an encoded span is cached by content digest.
 
 ### Speculative MoE Lookahead Prefetching
 When running sparse MoE models in SSD streaming mode:
@@ -792,7 +802,7 @@ On the wire an attached user turn becomes `content: [{"type":"text",…}, {"type
 
 A model marked capable that rejects the image part is un-marked automatically (the Settings switch turns off), the turn is retried once without the picture, and a system message records it in the transcript. Only error bodies that name the image part itself trigger this, so an unrelated `400` never disables a working model. Re-mark it only after confirming the model really accepts images. Attachment files live at `~/Library/Application Support/DynaMoE/sessions/assets/<session>/`; deleting a conversation or letting auto-deletion prune it removes its images too.
 
-For local weights, vision is a property of the checkpoint rather than a switch: a family whose snapshot ships an image tower (`DeepSeek-V4.1-Flash-1017` today) takes images in the chat window and over the local inference server, and every other family plus the Apple on-device model is text-only, so attaching an image there is refused with a notice and the disabled attach menu items say why. The composer writes one image marker per attachment and prices the expanded prompt before the tower runs, so the chip's estimate is the encode it will pay. The local inference server answers an `image_url` / `image` content part with `400` and `"code": "unsupported_content"` when the loaded checkpoint publishes no tower, rather than silently stripping it, and the models list advertises `capabilities.vision` plus what an image costs so a client can discover either without sending one.
+For local weights, vision is a property of the checkpoint rather than a switch: a family whose snapshot ships an image tower (`DeepSeek-V4.1-Flash-1017`, `Inkling-2-Mini` and `NemoChonk-Nano-95B-A7B-Preview` today) takes images in the chat window and over the local inference server, and every other family plus the Apple on-device model is text-only, so attaching an image there is refused with a notice and the disabled attach menu items say why. The composer writes one image marker per attachment and prices the expanded prompt before the tower runs, so the chip's estimate is the encode it will pay. The local inference server answers an `image_url` / `image` content part with `400` and `"code": "unsupported_content"` when the loaded checkpoint publishes no tower, rather than silently stripping it, and the models list advertises `capabilities.vision` plus what an image costs so a client can discover either without sending one.
 
 ### What a Cloud Turn Supports
 - **Streaming** SSE text and, when the model reports it, `reasoning_content` thinking deltas in the usual accordion. Token counts come from the provider's `usage` when reported and fall back to character estimation. The provider's optional `stream_options.include_usage` field is retried without it if the endpoint rejects it.

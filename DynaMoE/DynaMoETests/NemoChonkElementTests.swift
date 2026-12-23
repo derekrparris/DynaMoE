@@ -181,3 +181,52 @@ final class NemoChonkElementTests: XCTestCase {
         XCTAssertEqual(doubled[1], 2.0)
     }
 }
+
+// MARK: - The conformance ledger
+
+/// Phase 8 item 6: the ledger says what it means, and the one unverified rule
+/// is named rather than implied.
+///
+/// The ledger had no test at all: `NemoChonkConformance` is a static table, so
+/// nothing could catch a gate flipped to `.verifiedAgainstReference` without
+/// the vectors that claim requires, or a `diagnosticLine` that stopped naming
+/// the pending rule. `mxfp8Activation` is the ONE gate this port deliberately
+/// leaves unverified -- the host forward runs the BF16-dequantized arm, and the
+/// activation-quantization difference has not been measured against a reference
+/// run -- and the load log has to say so.
+final class NemoChonkConformanceTests: XCTestCase {
+
+    func testTheLedgerNamesItsOneUnverifiedRule() {
+        XCTAssertEqual(
+            NemoChonkConformance.unverified.map(\.name), ["mxfp8Activation"],
+            "the ledger's one unverified rule is the MXFP8 activation quantizer"
+        )
+        XCTAssertEqual(NemoChonkConformance.entries.count, 14)
+        XCTAssertEqual(NemoChonkConformance.verified.count, 13)
+        XCTAssertFalse(NemoChonkConformance.isVerified("mxfp8Activation"))
+        XCTAssertTrue(NemoChonkConformance.isVerified("moeRouting"))
+        XCTAssertTrue(NemoChonkConformance.isVerified("promptTemplate"))
+    }
+
+    /// The load-log sentence names the pending rule rather than counting it.
+    func testTheDiagnosticLineNamesThePendingRule() {
+        let line = NemoChonkConformance.diagnosticLine
+        XCTAssertTrue(line.contains("mxfp8Activation"), line)
+        XCTAssertTrue(line.contains("1 of 14"), line)
+        XCTAssertTrue(line.contains("unverified"), line)
+    }
+
+    /// Every gate carries a non-empty detail, so the ledger cannot degrade into
+    /// a list of names nobody can act on.
+    func testEveryGateCarriesADetail() {
+        for entry in NemoChonkConformance.entries {
+            XCTAssertFalse(entry.name.isEmpty, "a gate with no name cannot be named in the log")
+            XCTAssertFalse(entry.detail.isEmpty, "\(entry.name) has no detail")
+        }
+        XCTAssertEqual(
+            Set(NemoChonkConformance.entries.map(\.name)).count,
+            NemoChonkConformance.entries.count,
+            "two gates share a name, so one of them is invisible to the log"
+        )
+    }
+}

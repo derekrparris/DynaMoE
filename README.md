@@ -52,6 +52,7 @@ On macOS 26 or later with Apple Intelligence enabled, Apple's built-in **on-devi
 * **deepseek-ai/DeepSeek-V4.1-Flash-1017** - a ~475 GB, 48-shard sparse MoE with compressed attention, Engram n-gram memory, a vision tower and a draft block, served by its own runtime. See DeepSeek-V4.1-Flash below.
 * **Nanbeige/Nanbeige4.3-33B** - a 33B dense LlamaForCausalLM (66 GB BF16, 52 layers of 7168 hidden, 56/8 query/key-value heads, native 524,288-token context) tuned for agentic tool use. It needs a large-Unified-Memory Mac to hold in Full RAM; on a smaller machine raise the KV cache to FP8 before driving it past ~100k tokens. Its Quantize to Q4 / Q8 action (Models → ⋯) rewrites the weights into one contiguous quantized blob next to the snapshot: 66 GB becomes ~34 GB at Q8 and ~22 GB at Q4, which is what decode throughput tracks, and a Q4 repack of the published checkpoint still answers its published turn, with the same opening tokens as the full-precision run. DynaMoE renders its own chat template (<|im_start|> framing, a  thinking channel, <tool_response> tool turns) and its qwen3_coder XML tool calls. Its checkpoint declares model_type: llama, so the app identifies it from the checkpoint's shape (a 166,912-row vocabulary) rather than from its name.
 * **thinkingmachines/Inkling-2-Mini** - a 24-layer decoder executed as a fixed 48-visit loop with relative-position attention, block attention residuals and mixed NVFP4/MXFP8 experts (~20 GB on disk, 128 experts top-8, 1M architectural context). See Inkling 2 Mini below.
+* **mistralai/NemoChonk-Nano-95B-A7B-Preview** - a 40-block wide-residual trunk with GDP linear attention, sparse MQA with a lightning indexer, a latent-shortcut MoE and a Pixtral vision tower (63 GB on disk, 262,144-row vocabulary, 1,048,576 architectural positions). See Mistral 5 Nano below.
 * **google/gemma-4-26B-A4B**
 * **ornith-ai/Ornith-1.5-35B-A3B**
 * **inclusionAI/Ling-3.0-tiny**
@@ -72,7 +73,7 @@ On macOS 26 or later with Apple Intelligence enabled, Apple's built-in **on-devi
 * **Strict Working Set RAM Budgeting**: Double-bounded expert cache (`WorkingSetManager`) that evicts stale experts at layer boundaries during prefill and at token boundaries during generation, eliminating RAM spikes.
 * **KV-Cache Prefix Pinning & Delta Prefill**: Intelligent token prefix tracking (`PrefixCacheManager`) that preserves cached Key/Value slots across conversation turns, coupled with a custom Metal GQA kernel protocol that skips redundant invariant tokens to deliver $2.0\times - 3.5\times$ TTFT speedups.
 * **Headless Turn Engine & Local API Server**: One single-flight `CompletionEngine` owns prompt templating, prefill/decode dispatch, KV and working-set policing, sampling, stop sequences, and tool-call freezing, so the chat UI and the local server drive the same machinery. A Hummingbird-based server speaks OpenAI Chat Completions, the legacy OpenAI Completions endpoint and Anthropic Messages (streaming and non-streaming), reuses the pinned KV prefix across stateless API turns by replaying each turn's recorded generation, installs a client's own tool schemas into the grammar mask for the duration of its turn, and serializes concurrent requests through an in-process FIFO queue.
-* **Isolated Family Runtimes**: Architectures the generic decode loop cannot express (DeepSeek V4.1, Inkling 2) get their own runtime directory that `CompletionEngine` dispatches to, leaving the generic prefill/decode/JetSpec graph untouched for every other family.
+* **Isolated Family Runtimes**: Architectures the generic decode loop cannot express (DeepSeek V4.1, Inkling 2, Mistral 5 Nano) get their own runtime directory that `CompletionEngine` dispatches to, leaving the generic prefill/decode/JetSpec graph untouched for every other family.
 * **4-Stream Gated Residuals & N-Gram PLE Support**: 4 parallel structural residual streams with a rank-320 bottleneck read/write gate, unit-offset RMSNorms, and zero-copy N-gram Predictive Local Embedding (PLE) row gathering.
 * **JetSpec Speculative Tree Acceleration**: Parallel candidate tree drafting with tree-causal attention masking, expert-aware MoE pruning, and speculative KV cache compaction/rollback.
 * **Dynamic Architecture Auto-Detection**: Inspects `config.json`, SafeTensors headers, and tensor topologies to automatically configure layer count, hidden dimensions, attention heads, KV heads, RoPE theta, RMSNorm eps, unit offsets, and MLP projection types.
@@ -110,7 +111,7 @@ When verifying $N$ candidate tree nodes simultaneously on an MoE model, each can
 
 ## 🧠 Model Families
 
-DynaMoE is data-driven about models: a family is recognised from its own checkpoint (config fields, tensor names, stored dtypes) and gets a runtime only when the generic decode loop cannot express its graph. Two families have one today, and both keep the generic path untouched for every other model.
+DynaMoE is data-driven about models: a family is recognised from its own checkpoint (config fields, tensor names, stored dtypes) and gets a runtime only when the generic decode loop cannot express its graph. Three families have one today (DeepSeek V4.1, Inkling 2, Mistral 5 Nano), and all keep the generic path untouched for every other model.
 
 ### DeepSeek-V4.1-Flash
 
@@ -170,6 +171,27 @@ family's conformance ledger still marks unverified, and the load log now names t
 claimed to and did not); and the FP32 reference comparison has one unexplained early-position step,
 where positions 0-3 agree about 30x better than every row after them - a fidelity item that does not
 change the answer.
+
+### Mistral 5 Nano (NemoChonk)
+
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` is a 40-block wide-residual trunk (72 sublayers, `dim` 3072, 16 Q / 1 KV heads of 256, 262,144-row vocabulary, 1,048,576 architectural positions) whose runtime lives in `DynaMoE/DynaMoE/NemoChonk/`. It is the one family that ships **no `config.json`**: the snapshot carries `params.json`, `tekken.json` and four shards, and `ModelConfig.nemoChonkBridge` synthesizes the minimal config every `modelConfig?.isX` gate reads.
+
+* **Three residual streams, not one.** Every block reads its mixer input by mixing the streams with `sigmoid(read_logit)` and RMS-norming the mix, and writes its update back with `x = x * (1 - max_forget * sigmoid(-retention_logit)) + update * 2 * sigmoid(write_logit)`.
+* **Two mixers.** 32 blocks are GDP (a gated delta-rule linear attention: causal width-4 convolution, softplus decay, 3 Householder steps, gated RMSNorm); 8 are sparse MQA with a lightning indexer that scores every reachable row and keeps the causal top-2,048. No RoPE anywhere.
+* **Latent-shortcut MoE.** The router reads a second wide-residual read (`shortcut_moe_reader`), not the FFN-normed input; the shared experts read the FFN input. Routed experts are packed MXFP4, the dense projections MXFP8.
+* **The routed-expert bank is 47.92 GB — 76% of the checkpoint.** It streams through an arena of 2,048 wired slots fed by `pread`, capped at its measured saturation point (53.7% hit rate, 6.46 GB read on the reference prompt); past 2,048 slots the arena reads the same bytes and costs more.
+
+What it supports today:
+
+| Area | State |
+| --- | --- |
+| Text turns | Full: prefill, decode, stop handling, prefix reuse, cancellation, thinking levels (`reasoning_effort` low/high/max) |
+| Images | In-app turns and both API protocols: the Pixtral tower is built from the checkpoint's own vision tensors on the first image turn, the span is priced before it is encoded, and an encoded span is cached by content digest |
+| Tools | The v15 dialect (`[TOOL_CALLS]name[ARGS]{json}`), frozen on a complete call through the engine's own path; both API protocols answer a tool request streaming and non-streaming |
+| Device graph | `NemoChonkMetalForward` (22 Metal kernels) runs a block on the GPU; the host graph stays as the reference and the fallback, and the two match at every block on the host's own calibrated bars |
+| Speculative verify / MTP | Not wired: the checkpoint publishes an MTP head and nothing of it is wired (Phase 7 closed by decision) |
+
+The engine refuses the family by name when the runtime cannot serve a request (no tower for an image, a prompt the cache cannot hold) rather than running the wrong graph. The conformance ledger's one unverified rule is the MXFP8 **activation** quantizer: the host forward runs the BF16-dequantized arm, and the load log names it.
 
 ---
 
@@ -337,6 +359,7 @@ DynaMoE/
 │   │   ├── DiagLog.swift            # os.Logger facade (subsystem DRP.DynaMoE)
 │   │   ├── DeepSeekV41/             # 33 files: the DeepSeek-V4.1 runtime (see Model Families)
 │   │   ├── Inkling2/               # 23 files: the Inkling 2 runtime (see Model Families)
+│   │   ├── NemoChonk/              # 17 files: the Mistral 5 Nano runtime (see Model Families)
 │   │   └── Subagents/              # 19 files: scheduler, run store, backends, inspector, approvals
 │   ├── DynaMoETests/               # 103 XCTest files: pure logic plus opt-in model-bound cases
 │   └── DynaMoEUITests/              # UI tests
@@ -619,7 +642,7 @@ A slash command cannot carry images: the composer refuses the send and keeps the
 
 Attachments live beside the conversation files in `~/Library/Application Support/DynaMoE/sessions/assets/<session>/`, never inside the session JSON (base64 there would rewrite megabytes on every streaming save). Deleting a conversation, auto-deletion, and the orphan pass all remove their images.
 
-For local weights, image input is a property of the checkpoint rather than a switch: a family whose snapshot ships an image tower (DeepSeek-V4.1-Flash-1017 and Inkling-2-Mini today) takes pictures in the chat window and over the local inference server; every other local family and the Apple on-device model are text-only, so attaching an image to one is refused with a notice rather than dropped, and a historical image renders a metadata-only notice in the local prompt. The local inference server answers a non-text content part with `400` and `"code": "unsupported_content"` when the loaded checkpoint publishes no tower, instead of stripping it.
+For local weights, image input is a property of the checkpoint rather than a switch: a family whose snapshot ships an image tower (DeepSeek-V4.1-Flash-1017, Inkling-2-Mini and NemoChonk-Nano-95B-A7B-Preview today) takes pictures in the chat window and over the local inference server; every other local family and the Apple on-device model are text-only, so attaching an image to one is refused with a notice rather than dropped, and a historical image renders a metadata-only notice in the local prompt. The local inference server answers a non-text content part with `400` and `"code": "unsupported_content"` when the loaded checkpoint publishes no tower, instead of stripping it.
 
 ### Troubleshooting
 
