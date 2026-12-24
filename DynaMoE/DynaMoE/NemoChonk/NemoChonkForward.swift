@@ -884,6 +884,67 @@ nonisolated public final class NemoChonkCPUForward {
         return try weights.logits(hidden)
     }
 
+    /// Runs one position WITHOUT the output head, for a prefill position whose
+    /// logits are never sampled.
+    ///
+    /// The head is the `vocabSize` projection; a prompt of N positions samples
+    /// only the last one's logits. Everything else is identical to
+    /// `forwardToken`: the trunk runs, the position and the token history
+    /// advance, and `lastHidden` is kept.
+    public func forwardTokenWithoutHead(_ token: Int, position: Int) throws {
+        guard position == sequence.positions else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is not the sequence tail \(sequence.positions)"
+            )
+        }
+        guard position < positionLimit else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is past the provisioned limit \(positionLimit)"
+            )
+        }
+        guard token >= 0, token < config.vocabSize else {
+            throw NemoChonkForwardError.unsupported("token id \(token) is outside the vocabulary")
+        }
+        let dim = config.dim
+        let embedding = try weights.embeddingRow(token)
+        let streams = config.wideResidual.numResiduals
+        for s in 0..<streams {
+            for i in 0..<dim { sequence.streams[s * dim + i] = embedding[i] }
+        }
+        lastHidden = try forwardHidden(position: position)
+        sequence.positions = position + 1
+        sequence.tokenHistory.append(token)
+    }
+
+    /// The same skip for an image row.
+    public func forwardEmbeddingRowWithoutHead(
+        _ row: [Float], token: Int, position: Int
+    ) throws {
+        guard position == sequence.positions else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is not the sequence tail \(sequence.positions)"
+            )
+        }
+        guard position < positionLimit else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is past the provisioned limit \(positionLimit)"
+            )
+        }
+        guard row.count == config.dim else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "an image row is \(row.count) wide, expected \(config.dim)"
+            )
+        }
+        let dim = config.dim
+        let streams = config.wideResidual.numResiduals
+        for s in 0..<streams {
+            for i in 0..<dim { sequence.streams[s * dim + i] = row[i] }
+        }
+        lastHidden = try forwardHidden(position: position)
+        sequence.positions = position + 1
+        sequence.tokenHistory.append(token)
+    }
+
     /// Runs one position from an explicit embedding row -- an image row the
     /// vision tower produced -- instead of a token's embedding.
     ///

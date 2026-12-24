@@ -909,6 +909,81 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         return output
     }
 
+    /// Runs one position WITHOUT the output head, for a prefill position whose
+    /// logits are never sampled.
+    ///
+    /// The head is the `vocabSize` projection -- 262,144 x 3,072 BF16, 1.61 GB
+    /// -- and measured 4.3 ms of a position on the published checkpoint. A
+    /// prompt of N positions samples only the last one's logits, so the other
+    /// N-1 heads are computed and thrown away; a 256-position prefill pays
+    /// ~1.1 s for logits nobody reads.
+    ///
+    /// Everything else is identical to `forwardToken`: the trunk runs, the
+    /// position and the token history advance, and `lastHidden` is kept. Only
+    /// the head and its readback are skipped.
+    public func forwardTokenWithoutHead(_ token: Int, position: Int) throws {
+        guard position == storedPositions else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is not the sequence tail \(storedPositions)"
+            )
+        }
+        guard position < positionLimit else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is past the provisioned limit \(positionLimit)"
+            )
+        }
+        guard token >= 0, token < config.vocabSize else {
+            throw NemoChonkForwardError.unsupported("token id \(token) is outside the vocabulary")
+        }
+        _ = try beginEncoding()
+        do {
+            try encodeEmbedding(try currentEncoder(), token: token)
+            try encodeTrunk(position: position)
+            stageLabel = "head"
+            try flushAndWait()
+        } catch {
+            abortEncoding()
+            throw error
+        }
+        lastHidden = readBack(hidden, count: config.dim)
+        storedPositions = position + 1
+        tokenHistory.append(token)
+    }
+
+    /// The same skip for an image row.
+    public func forwardEmbeddingRowWithoutHead(
+        _ row: [Float], token: Int, position: Int
+    ) throws {
+        guard position == storedPositions else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is not the sequence tail \(storedPositions)"
+            )
+        }
+        guard position < positionLimit else {
+            throw NemoChonkForwardError.unsupported(
+                "position \(position) is past the provisioned limit \(positionLimit)"
+            )
+        }
+        guard row.count == config.dim else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "an image row is \(row.count) wide, expected \(config.dim)"
+            )
+        }
+        _ = try beginEncoding()
+        do {
+            try encodeStreamsFromRow(try currentEncoder(), row: row)
+            try encodeTrunk(position: position)
+            stageLabel = "head"
+            try flushAndWait()
+        } catch {
+            abortEncoding()
+            throw error
+        }
+        lastHidden = readBack(hidden, count: config.dim)
+        storedPositions = position + 1
+        tokenHistory.append(token)
+    }
+
     /// Runs one position from an explicit embedding row -- an image row the
     /// vision tower produced -- instead of the token's embedding.
     ///

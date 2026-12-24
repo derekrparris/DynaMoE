@@ -114,6 +114,16 @@ nonisolated public struct NemoChonkArenaCounters: Sendable, Equatable {
     public var evictions: Int = 0
     public var bytesRead: UInt64 = 0
     public var preadNanoseconds: UInt64 = 0
+    /// Misses that were a pair this arena had never loaded, and misses that
+    /// were a pair it had loaded, evicted and is loading again.
+    ///
+    /// The DeepSeek path measured the difference as the whole question of
+    /// replacement policy (`Benchmarks/PERF_FINDINGS.md`, "DSV4.1 #58"): a
+    /// compulsory miss is a floor no policy can remove, and only the re-fetch
+    /// column is what LFU could win back. Off unless `recordsMissComposition`
+    /// is set, because classifying a miss costs a hash insert.
+    public var firstTouchMisses: Int = 0
+    public var refetchMisses: Int = 0
 
     public init() {}
 
@@ -336,6 +346,17 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     private var order: [(layer: Int, expert: Int)] = []
     private var counters = NemoChonkArenaCounters()
 
+    /// Whether a miss is classified as a first touch or a re-fetch. Off in
+    /// production: the `Set` only grows while it is on.
+    public var recordsMissComposition = false
+    private var touchedPairs: Set<Int> = []
+    /// Distinct (layer, expert) pairs touched since the last `resetCounters`.
+    public var distinctPairs: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return touchedPairs.count
+    }
+
     public init(
         capacity: Int,
         geometry: NemoChonkExpertSlotGeometry,
@@ -411,6 +432,14 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         defer { lock.unlock() }
         if let hit = resident(layer: layer, expert: expert) { return hit }
         counters.misses += 1
+        if recordsMissComposition {
+            let key = layer * 65_536 + expert
+            if touchedPairs.insert(key).inserted {
+                counters.firstTouchMisses += 1
+            } else {
+                counters.refetchMisses += 1
+            }
+        }
         let slot = take(layer: layer, expert: expert)
         let base = slotBuffer.contents().advanced(by: slot * geometry.slotBytes)
         let ranges = [
@@ -456,6 +485,15 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         defer { lock.unlock() }
         residents = Array(repeating: nil, count: capacity)
         order.removeAll()
+    }
+
+    /// Zeroes the counters and the touched-pair set, so a warm pass can be
+    /// measured on its own rather than against a cold one.
+    public func resetCounters() {
+        lock.lock()
+        defer { lock.unlock() }
+        counters = NemoChonkArenaCounters()
+        touchedPairs.removeAll(keepingCapacity: true)
     }
 
     /// One line for the load log / the profile.

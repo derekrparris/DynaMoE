@@ -22,6 +22,9 @@ private final class ScriptedForward: NemoChonkPositionForward {
     var vocabSize: Int = 64
     var eos: UInt32 = 2
     var calls: [Int] = []
+    /// Positions that ran WITHOUT the output head, i.e. the prefill positions
+    /// whose logits are never sampled.
+    var headlessCalls: [Int] = []
     /// When true, `reusablePrefix` answers the proposal (a cache that can
     /// resume); when false it answers 0 (the host forward's honest default).
     var canResume = false
@@ -54,6 +57,18 @@ private final class ScriptedForward: NemoChonkPositionForward {
     }
 
     var promptLength: Int = 0
+
+    func forwardTokenWithoutHead(_ token: Int, position: Int) throws {
+        headlessCalls.append(position)
+        calls.append(position)
+        storedPositions = position + 1
+    }
+
+    func forwardEmbeddingRowWithoutHead(_ row: [Float], token: Int, position: Int) throws {
+        headlessCalls.append(position)
+        calls.append(position)
+        storedPositions = position + 1
+    }
 }
 
 final class NemoChonkTurnTests: XCTestCase {
@@ -231,6 +246,78 @@ final class NemoChonkTurnTests: XCTestCase {
         // Two positions ran (3 and 4), one per chunk.
         XCTAssertEqual(reports.map { $0.0 }, [1, 2])
         XCTAssertEqual(reports.map { $0.1 }, [2, 2])
+    }
+
+    /// Only the LAST prompt position runs the output head.
+    ///
+    /// A prompt of N positions samples only the last one's logits, so the other
+    /// N-1 heads are computed and thrown away. The head is the `vocabSize`
+    /// projection -- 1.61 GB on the published checkpoint, 4.3 ms a position --
+    /// so a 256-position prefill pays ~1.1 s for logits nobody reads.
+    func testOnlyTheLastPromptPositionRunsTheHead() throws {
+        let forward = ScriptedForward(script: [0, 1, 2])
+        forward.promptLength = 7
+        let output = try NemoChonkTurnRunner.run(
+            forward: forward, promptTokenIds: [1, 2, 3, 4, 5, 6, 7],
+            prefillChunk: 3, settings: .init(maxTokens: 10),
+            sample: sample, decode: decode
+        )
+        // Positions 0..5 skipped the head; 6 (the last prompt position) ran it,
+        // and the generated positions 7 and 8 run it because they are sampled.
+        XCTAssertEqual(forward.headlessCalls, [0, 1, 2, 3, 4, 5])
+        XCTAssertEqual(forward.calls, [0, 1, 2, 3, 4, 5, 6, 7, 8])
+        // The turn still ends the same way: the skip changes no arithmetic.
+        XCTAssertEqual(output.generatedTokenIds, [0, 1, 2])
+        XCTAssertEqual(output.finishReason, .eos)
+        XCTAssertEqual(output.storedPromptTokens, 9)
+    }
+
+    /// The skip does not change what runs: the same prompt through a forward
+    /// that implements the skip and one that takes the protocol's default
+    /// (run the head and discard) produces the same tokens.
+    func testTheHeadSkipChangesNoArithmetic() throws {
+        // The default extension is what an executor that has not implemented
+        // the skip uses: `forwardToken` for every position, head included.
+        final class HeadEverywhereForward: NemoChonkPositionForward {
+            let positionLimit = 128
+            var storedPositions = 0
+            var promptLength = 5
+            var calls: [Int] = []
+
+            func reusablePrefix(proposedPrefix: Int, promptTokenIds: [Int]) -> Int { 0 }
+            func rollback(to positions: Int) { storedPositions = positions }
+            func rollbackIsExact(to positions: Int) -> Bool { false }
+            func reset() { storedPositions = 0 }
+
+            func forwardToken(_ token: Int, position: Int) throws -> [Float] {
+                calls.append(position)
+                storedPositions = position + 1
+                var logits = [Float](repeating: 0, count: 64)
+                let index = position - promptLength + 1
+                let next: UInt32 = index >= 0 && index < 3 ? UInt32(index) : 2
+                logits[Int(next)] = 10
+                return logits
+            }
+        }
+        let skipping = ScriptedForward(script: [0, 1, 2])
+        skipping.promptLength = 5
+        let skipOutput = try NemoChonkTurnRunner.run(
+            forward: skipping, promptTokenIds: [1, 2, 3, 4, 5],
+            settings: .init(maxTokens: 10), sample: sample, decode: decode
+        )
+        let headEverywhere = HeadEverywhereForward()
+        let fullOutput = try NemoChonkTurnRunner.run(
+            forward: headEverywhere, promptTokenIds: [1, 2, 3, 4, 5],
+            settings: .init(maxTokens: 10), sample: sample, decode: decode
+        )
+        XCTAssertEqual(skipOutput.generatedTokenIds, fullOutput.generatedTokenIds)
+        XCTAssertEqual(skipOutput.finishReason, fullOutput.finishReason)
+        XCTAssertEqual(skipOutput.storedPromptTokens, fullOutput.storedPromptTokens)
+        XCTAssertEqual(skipOutput.forwardedGeneratedTokens, fullOutput.forwardedGeneratedTokens)
+        // The default path ran the head at every prompt position; the skipping
+        // one did not.
+        XCTAssertEqual(headEverywhere.calls, [0, 1, 2, 3, 4, 5, 6])
+        XCTAssertEqual(skipping.headlessCalls, [0, 1, 2, 3])
     }
 
     /// A forward that cannot resume ignores the proposal: the prefill runs the

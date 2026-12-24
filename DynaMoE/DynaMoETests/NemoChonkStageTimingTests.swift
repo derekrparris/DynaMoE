@@ -157,21 +157,182 @@ final class NemoChonkStageTimingTests: XCTestCase {
         // position is a real token id.
         let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
                     34037, 23665, 37, 3, 21424, 4]
+        // The two arms share one arena, so the second arm of each pair is
+        // WARM where the first is cold. The 16-position pair is therefore
+        // confounded (the arena is 53.7% hit cold and ~93% warm) and only the
+        // 64- and 256-position pairs compare like with like; the head's own
+        // contribution is the 2.9-4.3 ms the isolated table measures.
         for positions in [16, 64, 256] {
-            forward.reset()
             let tokens = (0..<positions).map { base[$0 % base.count] }
+            // The head at every position: what a caller that does not use the
+            // skip pays.
+            forward.reset()
             let started = CFAbsoluteTimeGetCurrent()
             for (position, token) in tokens.enumerated() {
                 _ = try forward.forwardToken(token, position: position)
             }
             let elapsed = CFAbsoluteTimeGetCurrent() - started
             let stats = try XCTUnwrap(forward.expertArena).statistics
-            print(String(format: "🔎 [nemochonk prefill] %d positions in %.2f s "
+            print(String(format: "🔎 [nemochonk prefill] %d positions, head everywhere: %.2f s "
                          + "(%.1f ms/position, %.1f pos/s), arena %.1f%% hit, %.2f GB read",
                          positions, elapsed, elapsed / Double(positions) * 1000,
                          Double(positions) / elapsed, 100 * stats.hitRate,
                          Double(stats.bytesRead) / 1e9))
+            // The head skipped at every position but the last: what the turn
+            // runner does for a prompt.
+            forward.reset()
+            let started2 = CFAbsoluteTimeGetCurrent()
+            for (position, token) in tokens.enumerated() {
+                if position == positions - 1 {
+                    _ = try forward.forwardToken(token, position: position)
+                } else {
+                    try forward.forwardTokenWithoutHead(token, position: position)
+                }
+            }
+            let elapsed2 = CFAbsoluteTimeGetCurrent() - started2
+            print(String(format: "🔎 [nemochonk prefill] %d positions, head skipped: %.2f s "
+                         + "(%.1f ms/position, %.1f pos/s)",
+                         positions, elapsed2, elapsed2 / Double(positions) * 1000,
+                         Double(positions) / elapsed2))
         }
+    }
+
+    /// Whether the arena's misses are compulsory or re-fetches, on a warm pass.
+    ///
+    /// A compulsory miss is a pair the arena has never loaded and no policy can
+    /// remove; a re-fetch is a pair it loaded, evicted and is loading again,
+    /// which is what LFU wins back on the DeepSeek path ("DSV4.1 #58").
+    func testTheArenaMissComposition() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        let arena = try XCTUnwrap(forward.expertArena)
+        arena.recordsMissComposition = true
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 128
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+
+        // Pass 1: cold. Pass 2: warm, on the same arena.
+        forward.reset()
+        for (position, token) in tokens.enumerated() {
+            _ = try forward.forwardToken(token, position: position)
+        }
+        let cold = arena.statistics
+        print(String(format: "🔎 [nemochonk arena] cold: %d hit / %d miss, %d first-touch, "
+                     + "%d re-fetch, %.1f%% hit, %.2f GB read",
+                     cold.hits, cold.misses, cold.firstTouchMisses, cold.refetchMisses,
+                     100 * cold.hitRate, Double(cold.bytesRead) / 1e9))
+        forward.reset()
+        arena.resetCounters()
+        for (position, token) in tokens.enumerated() {
+            _ = try forward.forwardToken(token, position: position)
+        }
+        let warm = arena.statistics
+        print(String(format: "🔎 [nemochonk arena] warm: %d hit / %d miss, %d first-touch, "
+                     + "%d re-fetch, %.1f%% hit, %.2f GB read, %d distinct pairs",
+                     warm.hits, warm.misses, warm.firstTouchMisses, warm.refetchMisses,
+                     100 * warm.hitRate, Double(warm.bytesRead) / 1e9, arena.distinctPairs))
+    }
+
+    /// The head skip is a skip and nothing else: the same prompt through
+    /// `forwardToken` at every position and through `forwardTokenWithoutHead`
+    /// at every position but the last must leave the same state and the same
+    /// final logits.
+    func testTheHeadSkipLeavesTheSameStateAndLogits() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let tokens = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                      34037, 23665, 37, 3, 21424, 4]
+        let full = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 64
+        )
+        let skip = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 64
+        )
+        var fullLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            fullLogits = try full.forwardToken(token, position: position)
+        }
+        var skipLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            if position == tokens.count - 1 {
+                skipLogits = try skip.forwardToken(token, position: position)
+            } else {
+                try skip.forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        var worst: Float = 0
+        for i in 0..<min(fullLogits.count, skipLogits.count) {
+            worst = max(worst, abs(fullLogits[i] - skipLogits[i]))
+        }
+        print("🔎 [nemochonk headskip] logits max abs \(worst), "
+            + "stored \(full.storedPositions) vs \(skip.storedPositions)")
+        XCTAssertEqual(worst, 0, "the head skip must not change the logits")
+        XCTAssertEqual(full.storedPositions, skip.storedPositions)
+        XCTAssertEqual(full.tokenHistory, skip.tokenHistory)
+        XCTAssertEqual(full.lastHidden, skip.lastHidden)
     }
 
 }

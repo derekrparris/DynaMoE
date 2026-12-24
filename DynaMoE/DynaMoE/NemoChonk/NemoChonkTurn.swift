@@ -93,6 +93,20 @@ nonisolated public protocol NemoChonkPositionForward: AnyObject {
     /// cannot do that refuses by name rather than silently embedding the
     /// `[IMG]` token id.
     func forwardEmbeddingRow(_ row: [Float], token: Int, position: Int) throws -> [Float]
+    /// Appends one position WITHOUT the output head, for a prefill position
+    /// whose logits are never sampled.
+    ///
+    /// A prompt of N positions samples only the last one's logits, so the other
+    /// N-1 heads are computed and thrown away. The head is the `vocabSize`
+    /// projection -- 262,144 x 3,072 BF16, 1.61 GB -- and measured 4.3 ms of a
+    /// position on the published checkpoint, so a 256-position prefill pays
+    /// ~1.1 s for logits nobody reads.
+    ///
+    /// The default is the honest one: an executor that has not implemented the
+    /// skip runs the head and discards, which is correct and merely slower.
+    func forwardTokenWithoutHead(_ token: Int, position: Int) throws
+    /// The same skip for an image row.
+    func forwardEmbeddingRowWithoutHead(_ row: [Float], token: Int, position: Int) throws
 }
 
 public extension NemoChonkPositionForward {
@@ -117,6 +131,17 @@ public extension NemoChonkPositionForward {
         throw NemoChonkForwardError.unsupported(
             "this executor cannot place an image row at position \(position)"
         )
+    }
+
+    /// Conservative default: run the head and discard its logits. Correct, and
+    /// merely slower than an executor that can skip it.
+    func forwardTokenWithoutHead(_ token: Int, position: Int) throws {
+        _ = try forwardToken(token, position: position)
+    }
+
+    /// The same default for an image row.
+    func forwardEmbeddingRowWithoutHead(_ row: [Float], token: Int, position: Int) throws {
+        _ = try forwardEmbeddingRow(row, token: token, position: position)
     }
 }
 
@@ -287,15 +312,36 @@ nonisolated public enum NemoChonkTurnRunner {
                 )
             }
             for index in position..<end {
+                // Only the LAST prompt position's logits are ever sampled: the
+                // draw at the end of the loop reads `logits`, and every other
+                // prefill position's head is computed and thrown away. The head
+                // is the `vocabSize` projection (1.61 GB on the published
+                // checkpoint, 4.3 ms a position), so a 256-position prefill
+                // pays ~1.1 s for logits nobody reads. An executor that can
+                // skip it says so by implementing the skip; the default runs
+                // the head and discards, which is correct and merely slower.
+                let isLast = index == promptTokenIds.count - 1
                 do {
                     // An image row replaces the token's embedding at its
                     // `[IMG]` position; every other position embeds its token.
                     if let row = imageRows[index] {
-                        logits = try forward.forwardEmbeddingRow(
-                            row, token: promptTokenIds[index], position: index
+                        if isLast {
+                            logits = try forward.forwardEmbeddingRow(
+                                row, token: promptTokenIds[index], position: index
+                            )
+                        } else {
+                            try forward.forwardEmbeddingRowWithoutHead(
+                                row, token: promptTokenIds[index], position: index
+                            )
+                        }
+                    } else if isLast {
+                        logits = try forward.forwardToken(
+                            promptTokenIds[index], position: index
                         )
                     } else {
-                        logits = try forward.forwardToken(promptTokenIds[index], position: index)
+                        try forward.forwardTokenWithoutHead(
+                            promptTokenIds[index], position: index
+                        )
                     }
                 } catch {
                     throw NemoChonkTurnError.prefillFailed(position: index, underlying: "\(error)")
