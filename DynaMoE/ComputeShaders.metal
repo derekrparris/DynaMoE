@@ -18475,6 +18475,165 @@ kernel void nemo_mxfp4_down_accumulate(
     output[row] += routingWeight * total;
 }
 
+
+/// Reads four consecutive bytes without assuming alignment.
+///
+/// The checkpoint's tensor offsets are only 2-byte aligned (the safetensors
+/// header puts `layers.12.experts.0.w1.weight` at 4371083914, i.e. 10 mod 16),
+/// so a direct `uchar4*` load from a row base would be misaligned and read
+/// garbage on Apple GPUs -- the same trap `load_ushort4_unaligned` documents.
+inline uchar4 nemo_load_uchar4_unaligned(device const uchar* p) {
+    return uchar4(p[0], p[1], p[2], p[3]);
+}
+
+/// One MXFP4 block's dot product: 16 packed bytes (32 values, low nibble =
+/// even index) against 32 input floats, scaled by the block's e8m0 byte.
+///
+/// Two accumulator pairs, because the 32 products of a block are a dependent
+/// chain in one register otherwise -- the defect the attention dot paid for
+/// (`Benchmarks/PERF_FINDINGS.md`, "DSV4.1 #17").
+inline float nemo_mxfp4_block_dot(
+    device const uchar* w, device const float* x, uchar scaleByte
+) {
+    uchar4 b0 = nemo_load_uchar4_unaligned(w + 0);
+    uchar4 b1 = nemo_load_uchar4_unaligned(w + 4);
+    uchar4 b2 = nemo_load_uchar4_unaligned(w + 8);
+    uchar4 b3 = nemo_load_uchar4_unaligned(w + 12);
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    a0 += dsv41_unpack_e2m1(b0.x & 0x0F) * x[0];
+    a1 += dsv41_unpack_e2m1((b0.x >> 4) & 0x0F) * x[1];
+    a0 += dsv41_unpack_e2m1(b0.y & 0x0F) * x[2];
+    a1 += dsv41_unpack_e2m1((b0.y >> 4) & 0x0F) * x[3];
+    a0 += dsv41_unpack_e2m1(b0.z & 0x0F) * x[4];
+    a1 += dsv41_unpack_e2m1((b0.z >> 4) & 0x0F) * x[5];
+    a0 += dsv41_unpack_e2m1(b0.w & 0x0F) * x[6];
+    a1 += dsv41_unpack_e2m1((b0.w >> 4) & 0x0F) * x[7];
+    a0 += dsv41_unpack_e2m1(b1.x & 0x0F) * x[8];
+    a1 += dsv41_unpack_e2m1((b1.x >> 4) & 0x0F) * x[9];
+    a0 += dsv41_unpack_e2m1(b1.y & 0x0F) * x[10];
+    a1 += dsv41_unpack_e2m1((b1.y >> 4) & 0x0F) * x[11];
+    a0 += dsv41_unpack_e2m1(b1.z & 0x0F) * x[12];
+    a1 += dsv41_unpack_e2m1((b1.z >> 4) & 0x0F) * x[13];
+    a0 += dsv41_unpack_e2m1(b1.w & 0x0F) * x[14];
+    a1 += dsv41_unpack_e2m1((b1.w >> 4) & 0x0F) * x[15];
+    a0 += dsv41_unpack_e2m1(b2.x & 0x0F) * x[16];
+    a1 += dsv41_unpack_e2m1((b2.x >> 4) & 0x0F) * x[17];
+    a0 += dsv41_unpack_e2m1(b2.y & 0x0F) * x[18];
+    a1 += dsv41_unpack_e2m1((b2.y >> 4) & 0x0F) * x[19];
+    a0 += dsv41_unpack_e2m1(b2.z & 0x0F) * x[20];
+    a1 += dsv41_unpack_e2m1((b2.z >> 4) & 0x0F) * x[21];
+    a0 += dsv41_unpack_e2m1(b2.w & 0x0F) * x[22];
+    a1 += dsv41_unpack_e2m1((b2.w >> 4) & 0x0F) * x[23];
+    a0 += dsv41_unpack_e2m1(b3.x & 0x0F) * x[24];
+    a1 += dsv41_unpack_e2m1((b3.x >> 4) & 0x0F) * x[25];
+    a0 += dsv41_unpack_e2m1(b3.y & 0x0F) * x[26];
+    a1 += dsv41_unpack_e2m1((b3.y >> 4) & 0x0F) * x[27];
+    a0 += dsv41_unpack_e2m1(b3.z & 0x0F) * x[28];
+    a1 += dsv41_unpack_e2m1((b3.z >> 4) & 0x0F) * x[29];
+    a0 += dsv41_unpack_e2m1(b3.w & 0x0F) * x[30];
+    a1 += dsv41_unpack_e2m1((b3.w >> 4) & 0x0F) * x[31];
+    return (a0 + a1) * decode_e8m0_scale(scaleByte);
+}
+
+/// MXFP4 GEMV, one threadgroup per output row.
+///
+/// `nemo_mxfp4_gemv` gives one thread a whole output row, so the grid is only
+/// `outDim` threads tall: 4,096 for an expert's w1 and 768 for its w2, i.e. 16
+/// and 3 threadgroups of 256 on a 40-core GPU. A warp's lanes are then a full
+/// row apart, so 32 lanes touch 32 sectors per 32 bytes requested, and each
+/// thread walks its whole row as one dependent chain (128 blocks for w2).
+/// Measured isolated on the published checkpoint: w1 65 GB/s, w2 17 GB/s,
+/// against 550 GB/s for the same GPU on `bf16_gemv_rows`.
+///
+/// Here a threadgroup owns one output row and lane `l` takes blocks `l,
+/// l + lanes, ...`, so a warp reads 32 adjacent 16-byte blocks -- one 512-byte
+/// window per step -- and the partials reduce with one `simd_sum` plus a
+/// lane-0 pass. Buffer indices match the one-thread form, so a caller swaps the
+/// pipeline and the dispatch shape and nothing else.
+///
+/// Grid: (outDim, 1, 1), one threadgroup per output row. `[[threadgroup(0)]]`
+/// needs one float per 32 lanes.
+kernel void nemo_mxfp4_gemv_rows(
+    device const uchar* weight [[buffer(0)]],
+    device const uchar* scale [[buffer(1)]],
+    device const float* input [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint64_t& weightOffset [[buffer(4)]],
+    constant uint64_t& scaleOffset [[buffer(5)]],
+    constant uint32_t& inDim [[buffer(6)]],
+    constant uint32_t& outDim [[buffer(7)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float total = 0.0f;
+    for (uint b = lane; b < blocks; b += laneCount) {
+        total += nemo_mxfp4_block_dot(w + b * 16u, input + b * 32u, s[b]);
+    }
+    float warpTotal = simd_sum(total);
+    if (laneInSimd == 0u) partials[simdIdx] = warpTotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float sum = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g];
+        output[row] = sum;
+    }
+}
+
+/// MXFP4 down projection accumulate, one threadgroup per output row:
+/// `y[row] += routingWeight * dot(W[row], x)`.
+///
+/// The same reshape as `nemo_mxfp4_gemv_rows`, and the shape that needed it
+/// most: w2 is 768 rows of 4,096 columns, so the one-thread form was 768
+/// threads -- three threadgroups -- each walking 128 blocks, and measured
+/// 17 GB/s.
+kernel void nemo_mxfp4_down_accumulate_rows(
+    device const uchar* weight [[buffer(0)]],
+    device const uchar* scale [[buffer(1)]],
+    device const float* input [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint64_t& weightOffset [[buffer(4)]],
+    constant uint64_t& scaleOffset [[buffer(5)]],
+    constant uint32_t& inDim [[buffer(6)]],
+    constant uint32_t& outDim [[buffer(7)]],
+    constant float& routingWeight [[buffer(8)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float total = 0.0f;
+    for (uint b = lane; b < blocks; b += laneCount) {
+        total += nemo_mxfp4_block_dot(w + b * 16u, input + b * 32u, s[b]);
+    }
+    float warpTotal = simd_sum(total);
+    if (laneInSimd == 0u) partials[simdIdx] = warpTotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float sum = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g];
+        output[row] += routingWeight * sum;
+    }
+}
+
 /// `y[i] += x[i]` (the shared expert's contribution folded into the routed
 /// output).
 kernel void nemo_vector_add(

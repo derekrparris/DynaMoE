@@ -98,6 +98,12 @@ nonisolated public enum NemoChonkKernels {
     public static let moeRouter = "nemo_moe_router"
     public static let mxfp4Gemv = "nemo_mxfp4_gemv"
     public static let mxfp4DownAccumulate = "nemo_mxfp4_down_accumulate"
+    /// The coalesced forms of the two above: one threadgroup per output row,
+    /// lanes striding the blocks. The one-thread forms dispatch `outDim`
+    /// threads (768 for an expert's w2), which is three threadgroups on a
+    /// 40-core GPU; these are what the graph runs.
+    public static let mxfp4GemvRows = "nemo_mxfp4_gemv_rows"
+    public static let mxfp4DownAccumulateRows = "nemo_mxfp4_down_accumulate_rows"
     public static let vectorAdd = "nemo_vector_add"
     public static let clear = "nemo_clear"
     /// Reused from the shared library: the BF16 dot product, in the
@@ -110,7 +116,8 @@ nonisolated public enum NemoChonkKernels {
         gdpConvSilu, gdpGates, l2Normalize, gdpHouseholder, gdpGatedNorm,
         layerNorm, rmsNorm, clampedRelu2, indexerScores, sparseAttentionScores,
         softmaxRows, sparseAttentionValues, storeRow, moeRouter, mxfp4Gemv,
-        mxfp4DownAccumulate, vectorAdd, clear, bf16GemvRows, bf16Gemv,
+        mxfp4DownAccumulate, mxfp4GemvRows, mxfp4DownAccumulateRows,
+        vectorAdd, clear, bf16GemvRows, bf16Gemv,
     ]
 }
 
@@ -374,6 +381,54 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     private var pendingCommandBuffer: MTLCommandBuffer?
     private var pendingEncoder: MTLComputeCommandEncoder?
 
+    // MARK: - Stage timing (diagnostic)
+
+    /// When on, `flushAndWait` accumulates each command buffer's GPU window
+    /// under the label of the stage that closed it, and counts the flushes and
+    /// the wall time spent blocked in `waitUntilCompleted`.
+    ///
+    /// Off in production: `gpuStartTime`/`gpuEndTime` are only meaningful once
+    /// the queue has run the buffer, and the accumulation is one dictionary
+    /// update per flush. It is the instrument that separates GPU work from the
+    /// host round trips the graph pays for its two top-k selections.
+    public var recordsStageTiming = false
+    /// GPU nanoseconds per labelled segment since `resetStageTiming`.
+    public private(set) var stageTiming: [String: UInt64] = [:]
+    /// Command buffers committed since `resetStageTiming`.
+    public private(set) var flushCount = 0
+    /// Wall nanoseconds spent blocked in `waitUntilCompleted` since
+    /// `resetStageTiming`.
+    public private(set) var waitNanoseconds: UInt64 = 0
+    /// The label the next flush is charged to.
+    private var stageLabel = "position"
+    /// Host nanoseconds spent in the indexer's top-k sort and the router's
+    /// selection readback, since `resetStageTiming`. These are the two places
+    /// the graph stops and thinks on the CPU, so they are the two places a
+    /// long context pays for.
+    public private(set) var hostTopKNanoseconds: UInt64 = 0
+    public private(set) var hostRouterNanoseconds: UInt64 = 0
+
+    public func resetStageTiming() {
+        stageTiming.removeAll(keepingCapacity: true)
+        flushCount = 0
+        waitNanoseconds = 0
+        hostTopKNanoseconds = 0
+        hostRouterNanoseconds = 0
+    }
+
+    /// One line for the load log / the profile.
+    public func describeStageTiming() -> String {
+        let total = stageTiming.values.reduce(0, +)
+        let ordered = stageTiming.sorted { $0.value > $1.value }
+        let parts = ordered.map { name, ns in
+            String(format: "%@ %.1f ms (%.0f%%)", name, Double(ns) / 1e6,
+                   total > 0 ? 100 * Double(ns) / Double(total) : 0)
+        }
+        return String(format: "gpu %.1f ms in %d flush(es), host wait %.1f ms; ",
+                      Double(total) / 1e6, flushCount, Double(waitNanoseconds) / 1e6)
+            + parts.joined(separator: ", ")
+    }
+
     /// The routed-expert arena, when one is installed. Without it the routed
     /// experts are read straight from the shard mappings (the mmap), which is
     /// correct but re-reads 0.936 GB per position from the page cache.
@@ -549,7 +604,17 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         guard let encoder = pendingEncoder, let commandBuffer = pendingCommandBuffer else { return }
         encoder.endEncoding()
         commandBuffer.commit()
+        let waitStarted = DispatchTime.now().uptimeNanoseconds
         commandBuffer.waitUntilCompleted()
+        if recordsStageTiming {
+            waitNanoseconds += DispatchTime.now().uptimeNanoseconds - waitStarted
+            let start = commandBuffer.gpuStartTime
+            let end = commandBuffer.gpuEndTime
+            if end > start {
+                stageTiming[stageLabel, default: 0] += UInt64((end - start) * 1_000_000_000)
+            }
+            flushCount += 1
+        }
         if let error = commandBuffer.error { throw error }
         pendingEncoder = nil
         pendingCommandBuffer = nil
@@ -645,6 +710,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     }
 
     /// One MXFP4 GEMV over a routed expert's packed bank.
+    ///
+    /// The coalesced form: one threadgroup per output row, lanes striding the
+    /// blocks. The one-thread form dispatches `outDim` threads (768 for an
+    /// expert's w2), which is three threadgroups on a 40-core GPU and measured
+    /// 17 GB/s against 550 GB/s for the same GPU on `bf16_gemv_rows`.
     private func encodeExpertGemv(
         _ encoder: MTLComputeCommandEncoder,
         bank: NemoChonkExpertBank,
@@ -655,7 +725,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var scaleOffset = bank.scaleOffset
         var inDimension = UInt32(inDim)
         var outDimension = UInt32(outDim)
-        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.mxfp4Gemv))
+        let lanes = 64
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.mxfp4GemvRows))
         encoder.setBuffer(bank.weight, offset: 0, index: 0)
         encoder.setBuffer(bank.scale, offset: 0, index: 1)
         encoder.setBuffer(input, offset: 0, index: 2)
@@ -664,11 +735,16 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&scaleOffset, length: 8, index: 5)
         encoder.setBytes(&inDimension, length: 4, index: 6)
         encoder.setBytes(&outDimension, length: 4, index: 7)
-        dispatch(encoder, threads: outDim)
+        encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
+        dispatch(encoder, groups: outDim, perGroup: lanes)
     }
 
     /// One MXFP4 down projection folded into an accumulator:
     /// `accum += routingWeight * (W * input)`.
+    ///
+    /// The coalesced form, and the shape that needed it most: w2 is 768 rows of
+    /// 4,096 columns, so the one-thread form was 768 threads -- three
+    /// threadgroups -- each walking 128 blocks, and measured 17 GB/s.
     private func encodeExpertDownAccumulate(
         _ encoder: MTLComputeCommandEncoder,
         bank: NemoChonkExpertBank,
@@ -680,7 +756,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var inDimension = UInt32(inDim)
         var outDimension = UInt32(outDim)
         var weight = routingWeight
-        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.mxfp4DownAccumulate))
+        let lanes = 64
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.mxfp4DownAccumulateRows))
         encoder.setBuffer(bank.weight, offset: 0, index: 0)
         encoder.setBuffer(bank.scale, offset: 0, index: 1)
         encoder.setBuffer(input, offset: 0, index: 2)
@@ -690,7 +767,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&inDimension, length: 4, index: 6)
         encoder.setBytes(&outDimension, length: 4, index: 7)
         encoder.setBytes(&weight, length: 4, index: 8)
-        dispatch(encoder, threads: outDim)
+        encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
+        dispatch(encoder, groups: outDim, perGroup: lanes)
     }
 
     // MARK: - Position forward
@@ -800,6 +878,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             try encodeEmbedding(try currentEncoder(), token: token)
             try encodeTrunk(position: position)
             try encodeHead(try currentEncoder())
+            stageLabel = "head"
             try flushAndWait()
         } catch {
             // An encoder left open is a Metal assertion in dealloc, which
@@ -845,6 +924,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             try encodeStreamsFromRow(try currentEncoder(), row: row)
             try encodeTrunk(position: position)
             try encodeHead(try currentEncoder())
+            stageLabel = "head"
             try flushAndWait()
         } catch {
             abortEncoding()
@@ -928,6 +1008,16 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
         for block in config.blocks {
             let s = block.mixerSublayer
+            if recordsStageTiming {
+                let mixer = block.mixer == .gdp ? "gdp" : "sparse"
+                let ffn: String
+                switch block.ffn {
+                case .none: ffn = "none"
+                case .dense: ffn = "dense"
+                case .moe: ffn = "moe"
+                }
+                stageLabel = "block:\(mixer)/\(ffn)"
+            }
             var encoder = try currentEncoder()
             // 1. The mixer input, read from the streams at block input.
             try encodeWideResidualRead(
@@ -1337,10 +1427,12 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&scaleValue, length: 4, index: 6)
         encoder.setBuffer(indexerScores, offset: 0, index: 7)
         dispatch(encoder, threads: count)
+        stageLabel = "indexer"
         try flushAndWait()
 
         // The top-k, on the host: the same total order the host graph sorts by
         // (score desc, index asc), so a tie picks the lower index.
+        let topkStarted = DispatchTime.now().uptimeNanoseconds
         let scores = readBack(indexerScores, count: count)
         let topk = min(dsa.topk, count)
         var selected = Array(0..<count)
@@ -1352,6 +1444,9 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             selected = Array(selected.prefix(topk))
         }
         selected.sort()
+        if recordsStageTiming {
+            hostTopKNanoseconds += DispatchTime.now().uptimeNanoseconds - topkStarted
+        }
         indexerSelections[block.index] = selected
         onIndexerSelected?(block.index, selected)
 
@@ -1479,10 +1574,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&routedScale, length: 4, index: 7)
         encoder.setThreadgroupMemoryLength(Self.threadgroupBytes(2 * moe.numExperts * MemoryLayout<Float>.stride), index: 0)
         dispatch(encoder, groups: 1, perGroup: lanes)
+        stageLabel = "router"
         try flushAndWait()
 
+        let routerStarted = DispatchTime.now().uptimeNanoseconds
         let experts = readBackInts(selectedExperts, count: moe.numExpertsPerTok)
         let selectedWeights = readBack(expertWeights, count: moe.numExpertsPerTok)
+        if recordsStageTiming {
+            hostRouterNanoseconds += DispatchTime.now().uptimeNanoseconds - routerStarted
+        }
         routerSelections[block.index] = (experts, selectedWeights)
         onRouterSelected?(block.index, experts, selectedWeights)
 
