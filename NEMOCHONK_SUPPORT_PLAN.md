@@ -1448,9 +1448,27 @@ from that pass, in the order the operator wants them worked:
    resume gates, and the full NemoChonk suite (47 + 84 cases green; one
    pre-existing failure in `NemoChonkToolDialectTests`, confirmed on a clean
    tree).
-2. **`nemo_gdp_householder` at 13 GB/s** (0.061 ms x 32 blocks, ~2 ms a
-   position) -- one thread per (head, row) walking `qkDim` twice per
-   Householder step. The same reshape as the three above.
+2. **`nemo_gdp_householder` at 13 GB/s -- ATTEMPTED, REVERTED, and the
+   reason is the finding.** The reshape the plan proposed (one threadgroup per
+   (head, row), lanes striding `qkDim`, `simd_sum` for `u` and the read) is
+   **6.85x** of that kernel isolated (0.097 -> 0.014 ms) and moved the blocked
+   prefill 14.8 -> 12.5 ms/position. It was reverted because the state is
+   RECURRENT: the tree reduction's 1-ULP difference in `u` compounds through
+   the next position's state. Isolated, the two forms diverge 2.5e-5 at step
+   0, 0.0029 at step 1, 0.31 at step 2, 32.0 at step 3, 5e25 by step 15. In
+   situ the calibrated gate still PASSED, but the margin thinned badly: 10
+   router swaps against 1, worst router weight 0.0080 -> 0.0245, worst block
+   1.25 -> 2.0, logits max abs 0.237 -> 0.312. That is a fidelity regression
+   the gate's bars do not catch, so it does not land.
+
+   Three bit-identical alternatives were measured and none is worth it:
+   column-major state `[head][column][row]` (same serial order, coalesced
+   access) 1.29x; the same with 2 or 4 rows per thread for ILP 0.57x / 0.50x
+   (worse -- the chain is latency-bound, not bandwidth-bound); a
+   threadgroup-staged row with the serial dot on lane 0 1.20x. The kernel is
+   bound by the 128-deep dependent chain in `u`, not by its access pattern, so
+   the only way to speed it up is to change the summation order -- which the
+   recurrence forbids. **Left as is.**
 3. **`nemo_indexer_scores` at 30 GB/s** (0.035 ms x 8 blocks) -- one thread per
    position, 4 heads x 128 dims in a serial loop.
 4. **`bf16_gemv_rows` lane width** -- 128 measured slightly better than 64 on
