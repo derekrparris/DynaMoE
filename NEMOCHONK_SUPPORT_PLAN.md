@@ -1469,8 +1469,62 @@ from that pass, in the order the operator wants them worked:
    bound by the 128-deep dependent chain in `u`, not by its access pattern, so
    the only way to speed it up is to change the summation order -- which the
    recurrence forbids. **Left as is.**
-3. **`nemo_indexer_scores` at 30 GB/s** (0.035 ms x 8 blocks) -- one thread per
-   position, 4 heads x 128 dims in a serial loop.
+3. **`nemo_indexer_scores` at 30 GB/s** -- the kernel is not the cost, and the
+   item was mis-priced twice. **LANDED: the identity top-k skip is 1.109x**
+   (3.57 s -> 3.22 s for 256 positions, interleaved A/B, 6 rounds,
+   `testTheRedundantIndexerTopK`).
+
+   The kernel itself is 0.0256 ms at count=256 and is dispatch-bound (0.0214 ms
+   at count=1, 0.0263 at count=512, batched 200 dispatches in one command
+   buffer) -- ~5-10 GB/s, not 30. The real prefill shape is 8 sparse blocks x
+   256 positions = 2,048 dispatches, 52 ms of GPU window, 1.4% of the wall.
+   The plan's "0.035 ms x 8 blocks" was never the shape: it counted one
+   dispatch per block, and the graph dispatches one per POSITION.
+
+   **The finding is that the 2,048 dispatches are 2,048 FLUSHES.** `dsa.topk`
+   is 2,048 and a 256-position prefill never reaches it, so for every position
+   `topk = min(2048, count) = count`: the selection is the IDENTITY, every
+   position so far is kept in order, and the scores cannot change it. The graph
+   still dispatched the kernel, flushed, read the scores back and sorted them.
+   Skipping all of it (the `count <= dsa.topk` branch in `encodeSparse`) removes
+   2,048 of the 2,976 command buffer round trips and 2,048 of the 341,215
+   dispatches, and is bit-identical -- the sort returns the identity, so the
+   two arms select the same rows at every sparse block (asserted in the test).
+
+   Where the 350 ms lands, measured by the stage labels:
+   - host wait **-325.2 ms** (3,021.1 -> 2,695.9 ms): 2,048 flushes at
+     0.159 ms each. An isolated commit+wait of one tiny dispatch is 0.138 ms
+     wall against a 0.0039 ms GPU window, i.e. **0.135 ms of pure round trip
+     per flush** (`flushcost2.swift`; an empty command buffer is 0.0135 ms, so
+     the cost is the commit+wait of a buffer with work in it, not the encoder).
+   - GPU window **-50.0 ms** (2,553.6 -> 2,503.6 ms): the 2,048 indexer
+     dispatches at 0.024 ms each, which matches the 0.0256 ms isolated
+     measurement. The `sparse/moe:indexer` label goes 792.1 -> 0.0 ms and
+     `sparse/moe:router` goes 61.0 -> 798.4 ms: the label was the flush
+     boundary, not the kernel, and the work it named moved to the next label
+     rather than disappearing.
+   - The two sum to 375 ms against a measured 350 ms delta; the residual is
+     the 2,048 host `readBack` copies and sorts (0.0 ms on the clock because
+     they were inside the flushed window).
+
+   **This also corrects item 5.** "An empty commit+wait is 0.018 ms" was
+   measured on an EMPTY command buffer. A command buffer with one dispatch in
+   it costs 0.138 ms to commit and wait -- 7.7x more -- and the graph had 2,976
+   of them. The 37 flushes the plan was counting were the per-position ones a
+   blocked prefill had already collapsed to 11.6; the 2,048 indexer flushes
+   were never in that count at all.
+
+   **The lesson: a flush is not free and a stage label is not a kernel.** The
+   `sparse/moe:indexer` label is the flush boundary, not the kernel: the
+   per-position flush closes a command buffer holding the sparse block's
+   projections (wq/wk/wv, the indexer's wq_b/wk/weights_proj, wo), the cache
+   writes, the attention, the softmax and the values -- and the indexer kernel
+   itself, which is 50 ms of the 792.1 ms (6%). The label named the kernel
+   because that is what the flush was FOR; the 792 ms was everything the flush
+   happened to close. Any item that proposes to speed up a kernel should first
+   check how much of its label is the kernel and how much is the flush that
+   closes it.
+
    **The slot-axis MXFP4 GEMV is LANDED, and it is 1.016x, not the 20% the
    reuse argument predicted.** A block of eight positions shares 41.3% of its
    (block, expert) pairs (`NemoChonkExpertReuseTests`: mean 2,240 selections,
@@ -1514,12 +1568,29 @@ from that pass, in the order the operator wants them worked:
    `skipsRoutedExperts` to get the share, and anything that proposes a
    weight-stationary kernel should first run the same-expert-vs-different
    L2 test (`mxl2.swift`) to see whether the re-reads are already cached.
+
+   **Re-measured after the indexer skip** (the wall is now 3.20 s, not 3.59 s):
+   the routed experts are **44.3% of the wall** (1.42 s of 3.20 s), and the
+   slot schedule is **1.022x** (3.27 -> 3.20 s) rather than 1.016x -- the same
+   absolute 60 ms, a larger share of a smaller wall. The dispatch delta is
+   unchanged at 60,066 (399,233 -> 339,167).
 4. **`bf16_gemv_rows` lane width** -- 128 measured slightly better than 64 on
    the head (574 vs 563 GB/s) and wq (622 vs 555). Marginal, and the head is
    now skipped for most of a prefill anyway.
-5. **The 37 flushes** -- an empty commit+wait is 0.018 ms and a dispatch is
-   1.59 us, so the round trips are not the cost; the host top-k sort is 0.1 ms
-   total. Not worth chasing until 1-3 are done.
+5. **The flushes -- WRONG, and the indexer item is what proved it.** "An empty
+   commit+wait is 0.018 ms" was measured on an EMPTY command buffer. A command
+   buffer with one dispatch in it costs **0.138 ms** to commit and wait (0.135
+   ms of round trip against a 0.0039 ms GPU window; `flushcost2.swift`), and a
+   completed-handler wait is the same 0.137 ms. Two command buffers in flight
+   halves it to 0.078 ms, which is the one lever left here.
+   A blocked prefill now flushes 3.6 times per position (928 for 256
+   positions: 28 MoE blocks x 32 blocks-of-8 + 32 head), down from 11.6, and
+   the 2,048 indexer flushes are gone. What is left is the router's flush
+   (896 of the 928), which is a host decision by construction -- the router's
+   top-10 picks the expert banks the next kernels read. Batching the router's
+   selection across a block of eight is already done (one flush per block, not
+   per position); the remaining 928 x 0.138 ms = 128 ms is the floor for a
+   host-decided top-k, and the only way under it is a device-side top-k.
 
 ## 5. Verification commands
 

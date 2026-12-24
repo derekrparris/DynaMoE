@@ -442,6 +442,74 @@ final class NemoChonkDeviceParityTests: XCTestCase {
         XCTAssertEqual(NemoChonkMetalForward.reductionStagingBytes(lanes: 256), 32)
     }
 
+    /// The indexer's top-k, with a topk SMALLER than the context.
+    ///
+    /// `dsa.topk` is 2,048 and every gate above runs 16 tokens, so for every
+    /// position of every gate `topk = min(2048, count) = count` and the
+    /// selection is the identity. That is the branch the identity skip takes;
+    /// the SORT branch (`count > topk`) is never reached by any other gate.
+    ///
+    /// This decodes the published params.json with `dsa.topk = 4`, so
+    /// positions 4..15 take the sort branch, and checks the device's selected
+    /// rows against the host's at every sparse block. The two must be EXACT:
+    /// the device sorts by (score desc, index asc) on the same scores.
+    func testTheIndexerTopKWhenTheContextOutgrowsIt() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let paramsURL = directory.appendingPathComponent("params.json")
+        let data = try Data(contentsOf: paramsURL)
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any],
+            "params.json is not a JSON object"
+        )
+        var dsa = try XCTUnwrap(object["dsa"] as? [String: Any], "no dsa")
+        dsa["topk"] = 4
+        object["dsa"] = dsa
+        let config = try NemoChonkConfig.decode(object: object)
+        XCTAssertEqual(config.dsa.topk, 4)
+        let loaded = try load()
+        let tokens = Self.tokens
+
+        // 1. The host reference, with the same small topk.
+        let hostWeights = NemoChonkSnapshotWeights(
+            config: config, catalog: loaded.catalog, shardBuffers: loaded.buffers
+        )
+        let host = NemoChonkCPUForward(
+            config: config, weights: hostWeights,
+            options: NemoChonkForwardOptions(maxPositions: 64)
+        )
+        for (position, token) in tokens.enumerated() {
+            _ = try host.forwardToken(token, position: position)
+        }
+        let hostIndexers = host.indexerSelections
+
+        // 2. The device graph.
+        let device = try NemoChonkMetalForward(
+            config: config, catalog: loaded.catalog, shardBuffers: loaded.buffers,
+            device: loaded.device, commandQueue: loaded.queue, library: loaded.library,
+            maxPositions: 64
+        )
+        for (position, token) in tokens.enumerated() {
+            _ = try device.forwardToken(token, position: position)
+        }
+
+        // 3. The selected rows are EXACT at every sparse block, and the last
+        //    position's selection is a strict prefix of the context (i.e. the
+        //    sort branch actually ran).
+        XCTAssertEqual(device.indexerSelections.count, hostIndexers.count)
+        var sawTruncated = false
+        for (block, expected) in hostIndexers {
+            let actual = try XCTUnwrap(device.indexerSelections[block], "block \(block) indexed")
+            XCTAssertEqual(actual, expected, "block \(block) indexer selection")
+            if expected.count == 4 && expected.last != tokens.count - 1 { sawTruncated = true }
+        }
+        XCTAssertTrue(sawTruncated, "no block took the sort branch: topk 4 never truncated")
+        print("🔎 [nemochonk indexer topk] topk 4 over \(tokens.count) tokens: "
+              + "\(hostIndexers.count) sparse blocks, selections exact")
+    }
+
     /// The router's staging is sized from the checkpoint's expert count, so it
     /// has to be rounded too: 512 experts is already a multiple of 16, but an
     /// odd count would not be.

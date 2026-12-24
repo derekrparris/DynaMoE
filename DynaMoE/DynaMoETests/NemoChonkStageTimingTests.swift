@@ -656,4 +656,147 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertLessThan(b, a, "the slot schedule must be the faster arm")
     }
 
+    /// The indexer's identity skip, INTERLEAVED in one process.
+    ///
+    /// `dsa.topk` is 2,048 and a 256-position prefill never reaches it, so for
+    /// every position of the prefill `topk = min(2048, count) = count`: the
+    /// selection is the IDENTITY and the scores cannot change it. The graph
+    /// still dispatched `nemo_indexer_scores`, flushed, read the scores back
+    /// and sorted them -- 8 sparse blocks x 256 positions = 2,048 dispatches
+    /// and 2,048 command buffer round trips that changed nothing.
+    ///
+    /// The two arms are bit-identical (the sort keeps every position), so this
+    /// is an A/B of the SCHEDULE and nothing else.
+    func testTheRedundantIndexerTopK() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        // Warm the mappings, the arena and the GPU clocks.
+        try run()
+        forward.reset()
+
+        var skip: [Double] = []
+        var redundant: [Double] = []
+        var skipSelections: [Int: [Int]] = [:]
+        var redundantSelections: [Int: [Int]] = [:]
+        var skipFlushes = 0
+        var redundantFlushes = 0
+        var skipDispatches = 0
+        var redundantDispatches = 0
+        var skipStages: [String: UInt64] = [:]
+        var redundantStages: [String: UInt64] = [:]
+        var skipWait: UInt64 = 0
+        var redundantWait: UInt64 = 0
+        for round in 0..<6 {
+            for arm in [false, true] {
+                forward.reset()
+                forward.usesRedundantIndexerTopK = arm
+                forward.recordsStageTiming = round == 0
+                forward.resetStageTiming()
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if arm {
+                    redundant.append(elapsed)
+                    if round == 0 {
+                        redundantSelections = forward.indexerSelections
+                        redundantFlushes = forward.flushCount
+                        redundantDispatches = forward.dispatchCount
+                        redundantStages = forward.stageTiming
+                        redundantWait = forward.waitNanoseconds
+                    }
+                } else {
+                    skip.append(elapsed)
+                    if round == 0 {
+                        skipSelections = forward.indexerSelections
+                        skipFlushes = forward.flushCount
+                        skipDispatches = forward.dispatchCount
+                        skipStages = forward.stageTiming
+                        skipWait = forward.waitNanoseconds
+                    }
+                }
+            }
+            let a = redundant.min()!, b = skip.min()!
+            print(String(format: "🔎 [nemochonk indexer skip] round %d: with the top-k %.2f s, "
+                         + "identity-skipped %.2f s, %.3fx", round, a, b, a / b))
+        }
+        // The two arms must select the same rows: the skip is only legal
+        // because the identity selection is what the sort returns.
+        XCTAssertEqual(skipSelections.count, redundantSelections.count)
+        for (block, rows) in skipSelections {
+            XCTAssertEqual(rows, redundantSelections[block],
+                           "block \(block) selected different rows")
+        }
+        print("🔎 [nemochonk indexer skip] flushes: with the top-k \(redundantFlushes), "
+              + "identity-skipped \(skipFlushes); dispatches: \(redundantDispatches) -> \(skipDispatches)")
+        // Where the delta lands: the stage labels are the flush boundaries, so
+        // "sparse/moe:indexer" is the whole sparse block's per-position span.
+        let keys = Set(redundantStages.keys).union(skipStages.keys).sorted()
+        for key in keys {
+            let a = Double(redundantStages[key] ?? 0) / 1e6
+            let b = Double(skipStages[key] ?? 0) / 1e6
+            print(String(format: "🔎 [nemochonk indexer skip] stage %@: with the top-k %.1f ms, "
+                         + "identity-skipped %.1f ms, delta %+.1f ms", key, a, b, b - a))
+        }
+        print(String(format: "🔎 [nemochonk indexer skip] host wait: with the top-k %.1f ms, "
+                     + "identity-skipped %.1f ms, delta %+.1f ms",
+                     Double(redundantWait) / 1e6, Double(skipWait) / 1e6,
+                     Double(Int64(skipWait) - Int64(redundantWait)) / 1e6))
+        let a = redundant.min()!, b = skip.min()!
+        print(String(format: "🔎 [nemochonk indexer skip] min of 6: with the top-k %.2f s "
+                     + "(%.1f ms/position), identity-skipped %.2f s (%.1f ms/position), %.3fx",
+                     a, a / Double(positions) * 1000, b, b / Double(positions) * 1000, a / b))
+        XCTAssertLessThan(b, a, "the identity skip must be the faster arm")
+    }
+
 }

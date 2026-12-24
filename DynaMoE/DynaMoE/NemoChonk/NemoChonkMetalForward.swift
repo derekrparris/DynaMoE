@@ -402,7 +402,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     private let indexerScores: MTLBuffer
     private let sparseLogits: MTLBuffer
     private let sparseAttention: MTLBuffer
-    private let selectedRows: MTLBuffer
+    /// The indexer's selected rows, ONE BUFFER PER SPARSE BLOCK, slot-major:
+    /// `[slot][row]`. Per block and not one shared buffer because the
+    /// per-position flush is gone: a block's eight slots are encoded into one
+    /// command buffer, and two sparse blocks can be encoded into the same one
+    /// (the published pattern happens to put a MoE block, and so a router
+    /// flush, after every sparse block -- but the safety must not rest on the
+    /// pattern). A shared buffer would be overwritten by the last writer
+    /// before the GPU ran.
+    private let sparseSelectedRows: [MTLBuffer]
 
     // MoE / dense scratch.
     private let routerLogits: MTLBuffer
@@ -512,6 +520,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// is measured rather than inferred from a stage label that also covers
     /// the shared expert and the up/down projections.
     public var skipsRoutedExperts = false
+
+    /// Diagnostic seam: run the indexer's score kernel and its host top-k even
+    /// when the selection is the identity (`count <= dsa.topk`), which is the
+    /// shape the graph had before the identity skip.
+    ///
+    /// The two arms are bit-identical -- the identity selection is what the
+    /// sort returns when it keeps every position -- so this is an A/B of the
+    /// SCHEDULE and nothing else.
+    public var usesRedundantIndexerTopK = false
 
     /// The routed-expert arena, when one is installed. Without it the routed
     /// experts are read straight from the shard mappings (the mmap), which is
@@ -639,7 +656,6 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         self.indexerScores = try slotBuffer(limit, "indexerScores")
         self.sparseLogits = try slotBuffer(config.nHeads * min(dsa.topk, limit), "sparseLogits")
         self.sparseAttention = try slotBuffer(config.nHeads * config.headDim, "sparseAttention")
-        self.selectedRows = try slotBuffer(min(dsa.topk, limit), "selectedRows")
 
         self.routerLogits = try slotBuffer(moe.numExperts, "routerLogits")
         self.selectedExperts = try slotBuffer(moe.numExpertsPerTok, "selectedExperts")
@@ -668,6 +684,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var kCache: [MTLBuffer] = []
         var vCache: [MTLBuffer] = []
         var indexerKCache: [MTLBuffer] = []
+        var selectedRows: [MTLBuffer] = []
         for block in config.blocks {
             if block.mixer == .gdp {
                 recurrent.append(try floatBuffer(gdp.nVHeads * gdp.vHeadDim * gdp.qkHeadDim, "gdp recurrent"))
@@ -680,10 +697,13 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 kCache.append(try floatBuffer(limit * config.headDim, "sparse K"))
                 vCache.append(try floatBuffer(limit * config.headDim, "sparse V"))
                 indexerKCache.append(try floatBuffer(limit * dsa.headDim, "indexer K"))
+                selectedRows.append(try floatBuffer(
+                    slots * min(dsa.topk, limit), "selected rows"))
             } else {
                 kCache.append(try floatBuffer(1, "unused"))
                 vCache.append(try floatBuffer(1, "unused"))
                 indexerKCache.append(try floatBuffer(1, "unused"))
+                selectedRows.append(try floatBuffer(1, "unused"))
             }
         }
         self.gdpRecurrent = recurrent
@@ -691,6 +711,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         self.sparseKCache = kCache
         self.sparseVCache = vCache
         self.sparseIndexerK = indexerKCache
+        self.sparseSelectedRows = selectedRows
     }
 
     // MARK: - Command buffer plumbing
@@ -1915,61 +1936,85 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 destinationOffset: position * dsa.headDim, count: dsa.headDim
             )
 
-            // 4. The causal scores over every position so far.
+            // 4. The causal top-k. While `count <= dsa.topk` the selection is
+            //    the IDENTITY -- every position so far is kept, in order -- so
+            //    the scores cannot change it. The kernel, the flush and the
+            //    host readback are skipped: at the published topk of 2,048
+            //    that is every position of a 256-position prefill, i.e. 2,048
+            //    dispatches and 2,048 command buffer round trips that changed
+            //    nothing. Past the topk the host sort runs as before.
             let count = position + 1
-            var positionCount = UInt32(count)
-            encoder.setComputePipelineState(try pipeline(NemoChonkKernels.indexerScores))
-            encoder.setBuffer(
-                indexerQ, offset: Self.slotOffset(slot, width: indexerQWidth), index: 0)
-            encoder.setBuffer(sparseIndexerK[block.index], offset: 0, index: 1)
-            encoder.setBuffer(
-                indexerW, offset: Self.slotOffset(slot, width: dsa.nHeads), index: 2)
-            encoder.setBytes(&nHeadCount, length: 4, index: 3)
-            encoder.setBytes(&indexerHeadDim, length: 4, index: 4)
-            encoder.setBytes(&positionCount, length: 4, index: 5)
-            encoder.setBytes(&scaleValue, length: 4, index: 6)
-            encoder.setBuffer(
-                indexerScores, offset: Self.slotOffset(slot, width: positionLimit), index: 7)
-            dispatch(encoder, threads: count)
-            stageLabel = "indexer"
-            try flushAndWait()
-
-            // The top-k, on the host: the same total order the host graph sorts
-            // by (score desc, index asc), so a tie picks the lower index.
-            let topkStarted = DispatchTime.now().uptimeNanoseconds
-            let scores = readBack(
-                indexerScores, count: count,
-                offset: Self.slotOffset(slot, width: positionLimit))
             let topk = min(dsa.topk, count)
-            var selected = Array(0..<count)
-            if topk < count {
-                selected.sort { a, b in
-                    if scores[a] != scores[b] { return scores[a] > scores[b] }
-                    return a < b
+            var selected: [Int]
+            if count <= dsa.topk && !usesRedundantIndexerTopK {
+                selected = Array(0..<count)
+            } else {
+                var positionCount = UInt32(count)
+                encoder.setComputePipelineState(try pipeline(NemoChonkKernels.indexerScores))
+                encoder.setBuffer(
+                    indexerQ, offset: Self.slotOffset(slot, width: indexerQWidth), index: 0)
+                encoder.setBuffer(sparseIndexerK[block.index], offset: 0, index: 1)
+                encoder.setBuffer(
+                    indexerW, offset: Self.slotOffset(slot, width: dsa.nHeads), index: 2)
+                encoder.setBytes(&nHeadCount, length: 4, index: 3)
+                encoder.setBytes(&indexerHeadDim, length: 4, index: 4)
+                encoder.setBytes(&positionCount, length: 4, index: 5)
+                encoder.setBytes(&scaleValue, length: 4, index: 6)
+                encoder.setBuffer(
+                    indexerScores, offset: Self.slotOffset(slot, width: positionLimit), index: 7)
+                dispatch(encoder, threads: count)
+                stageLabel = "indexer"
+                try flushAndWait()
+
+                // The top-k, on the host: the same total order the host graph
+                // sorts by (score desc, index asc), so a tie picks the lower
+                // index.
+                let topkStarted = DispatchTime.now().uptimeNanoseconds
+                let scores = readBack(
+                    indexerScores, count: count,
+                    offset: Self.slotOffset(slot, width: positionLimit))
+                selected = Array(0..<count)
+                if topk < count {
+                    selected.sort { a, b in
+                        if scores[a] != scores[b] { return scores[a] > scores[b] }
+                        return a < b
+                    }
+                    selected = Array(selected.prefix(topk))
                 }
-                selected = Array(selected.prefix(topk))
-            }
-            selected.sort()
-            if recordsStageTiming {
-                hostTopKNanoseconds += DispatchTime.now().uptimeNanoseconds - topkStarted
+                selected.sort()
+                if recordsStageTiming {
+                    hostTopKNanoseconds += DispatchTime.now().uptimeNanoseconds - topkStarted
+                }
             }
             indexerSelections[block.index] = selected
             onIndexerSelected?(block.index, selected)
 
             // Write the selection into the device buffer the attention reads.
-            let selectionPointer = selectedRows.contents()
-                .bindMemory(to: Int32.self, capacity: topk)
-            for (i, row) in selected.enumerated() { selectionPointer[i] = Int32(row) }
+            // The buffer is per sparse block and each slot has its own slice:
+            // with the per-position flush gone every slot of the block is
+            // encoded into ONE command buffer, so a shared slice would be
+            // overwritten by the last slot before the GPU ran and slot 0 would
+            // attend over slot 7's rows.
+            let selectionWidth = min(dsa.topk, positionLimit)
+            let selectionOffset = Self.slotOffset(slot, width: selectionWidth)
+            let selectionPointer = sparseSelectedRows[block.index].contents()
+                .bindMemory(to: Int32.self, capacity: selectionWidth * Self.maxBlockSlots)
+            for (i, row) in selected.enumerated() {
+                selectionPointer[slot * selectionWidth + i] = Int32(row)
+            }
 
-            // 5. The attention over the selected rows.
-            let encoder2 = try beginEncoding()
+            // 5. The attention over the selected rows. `currentEncoder()` and
+            //    not `beginEncoding()`: when the top-k was skipped there is no
+            //    flush to close the previous command buffer.
+            let encoder2 = try currentEncoder()
             var selectedCount = UInt32(selected.count)
             encoder2.setComputePipelineState(
                 try pipeline(NemoChonkKernels.sparseAttentionScores))
             encoder2.setBuffer(
                 sparseQ, offset: Self.slotOffset(slot, width: qDim), index: 0)
             encoder2.setBuffer(sparseKCache[block.index], offset: 0, index: 1)
-            encoder2.setBuffer(selectedRows, offset: 0, index: 2)
+            encoder2.setBuffer(
+                sparseSelectedRows[block.index], offset: selectionOffset, index: 2)
             encoder2.setBytes(&headCount, length: 4, index: 3)
             encoder2.setBytes(&headDimValue, length: 4, index: 4)
             encoder2.setBytes(&selectedCount, length: 4, index: 5)
@@ -1997,7 +2042,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             encoder2.setBuffer(
                 sparseLogits, offset: Self.slotOffset(slot, width: logitWidth), index: 0)
             encoder2.setBuffer(sparseVCache[block.index], offset: 0, index: 1)
-            encoder2.setBuffer(selectedRows, offset: 0, index: 2)
+            encoder2.setBuffer(
+                sparseSelectedRows[block.index], offset: selectionOffset, index: 2)
             encoder2.setBytes(&headCount, length: 4, index: 3)
             encoder2.setBytes(&headDimValue, length: 4, index: 4)
             encoder2.setBytes(&selectedCount, length: 4, index: 5)
