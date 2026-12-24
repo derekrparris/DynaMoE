@@ -13,7 +13,7 @@ template. The Thinking menu offers the checkpoint's own ladder
 explicit `reasoning_effort` beats it on the server path. Phase 5 is DONE: the
 host half (prefix reuse, the memory plan, the chunked-prefill gates) and the
 device half
-(`NemoChonkMetalForward` with 22 Metal kernels, the 47.92 GB expert arena) are
+(`NemoChonkMetalForward` with 25 Metal kernels, the 47.92 GB expert arena) are
 built, and the device graph matches the host at every block on the host's own
 calibrated bars. Phase 6 is DONE: the Pixtral tower, the image token grid,
 the prompt layout, the `[IMG]` marker in both entry points, and the vision
@@ -25,6 +25,13 @@ protocols answer text, tools, images, stop sequences and a queue wait over a
 real listening server, a resumed session reports `cached_tokens`, a model
 switch mid-preparation waits, the release docs say what runs, and the one
 unverified conformance rule is named in the load log.
+
+A performance pass followed (four commits, `3174e73` `dc47aac` `e7c83b5`
+`f2acd55`): decode 76.9 -> 42.9 ms/position (1.79x) and prefill at 256
+positions 41.4 -> 32.2 ms/position, each measured on the published checkpoint
+and gated on parity. **The operator's next items are recorded at the end of
+§4, "After Phase 8: the performance pass (landed), and what is next"** —
+prefill batching first, then the GDP Householder and indexer kernels.
 
 The family is detected (`isNemoChonkModel`), the tokenizer loads, the prompt
 renders, and the launch now takes its own branch (`NemoChonk/`) instead of
@@ -254,7 +261,7 @@ heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
 
 ### 3.1 Files
 
-`DynaMoE/DynaMoE/NemoChonk/` — 17 files, 8,209 lines:
+`DynaMoE/DynaMoE/NemoChonk/` — 17 files, 8,604 lines:
 
 | File | Lines | Responsibility |
 |---|---|---|
@@ -262,27 +269,27 @@ heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
 | `NemoChonkWeights.swift` | 288 | Name-based tensor catalog, `requiredTensors`, `validate` |
 | `NemoChonkElement.swift` | 231 | BF16 / E4M3 / UE8M0 / E2M1 nibble formats and rounding |
 | `NemoChonkSnapshotWeights.swift` | 409 | `NemoChonkWeightSource` over the mapped shards, bounded matrix cache |
-| `NemoChonkForward.swift` | 1,030 | The 40-block host reference graph |
+| `NemoChonkForward.swift` | 1,091 | The 40-block host reference graph |
 | `NemoChonkPreflight.swift` | 165 | Prompt fit, vision tower presence, shard truncation |
 | `NemoChonkConformance.swift` | 185 | 14 numeric-rule gates |
 | `NemoChonkPrompt.swift` | 454 | v15 prompt renderer, `NemoChonkEffort` |
 | `NemoChonkReply.swift` | 386 | v15 reply splitter (append-only walker) |
-| `NemoChonkTurn.swift` | 403 | Turn runner over a position-forward protocol |
+| `NemoChonkTurn.swift` | 449 | Turn runner over a position-forward protocol, including the head skip |
 | `NemoChonkEngine.swift` | 76 | Host-forward budget arithmetic: per-position bytes, fixed state, affordable context |
-| `NemoChonkExpertArena.swift` | 475 | The 47.92 GB routed-expert arena: wired slots fed by `pread`, capacity rule |
+| `NemoChonkExpertArena.swift` | 513 | The 47.92 GB routed-expert arena: wired slots fed by `pread`, capacity rule, miss-composition counters |
 | `NemoChonkMemoryPlan.swift` | 369 | Cache and arena sizing from the checkpoint's own geometry |
-| `NemoChonkMetalForward.swift` | 1,645 | The device graph: 22 `nemo_*` kernels, the 16-byte staging rule, the block schedule on the GPU |
+| `NemoChonkMetalForward.swift` | 1,848 | The device graph: 25 `nemo_*` kernels, the 16-byte staging rule, the block schedule on the GPU, the stage-timing instrument |
 | `NemoChonkToolDialect.swift` | 163 | The v15 call contract (`[TOOL_CALLS]name[ARGS]{json}`), freeze predicate |
 | `NemoChonkVision.swift` | 869 | The Pixtral tower from the checkpoint's own vision tensors |
 | `NemoChonkVisionBinding.swift` | 211 | Pixels, tiles, the image token grid, span pricing and the encoded-span cache |
 
-Tests — 21 files, 179 cases:
+Tests — 23 files, 194 cases:
 
 | File | Cases | What it pins |
 |---|---|---|
 | `NemoChonkPromptTests.swift` | 29 | 12 verbatim renderings from mistral-common 1.13.1, 5 token-id goldens, Python JSON spelling, empty-tool-name refusal, the effort ladder (`offered` / `chosen`), the server-path precedence |
 | `NemoChonkReplyTests.swift` | 11 | thinking/answer split, canonical call blocks, append-only across every prefix |
-| `NemoChonkTurnTests.swift` | 12 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic |
+| `NemoChonkTurnTests.swift` | 14 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic, the head skip |
 | `NemoChonkFormatterTests.swift` | 10 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result, the canonical reasoning echo round-trip |
 | `NemoChonkHostForwardTests.swift` | 1 | The host forward against the NumPy reference dump (opt-in, 83 s) |
 | `NemoChonkEngineTests.swift` | 9 | Phase 3: budget arithmetic, freeze predicate, the launch branch, the real turn (opt-in, 102 s) |
@@ -301,6 +308,8 @@ Tests — 21 files, 179 cases:
 | `NemoChonkVisionBindingTests.swift` | 5 | The binding: marker placement, the span cache, the digest |
 | `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
 | `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
+| `NemoChonkStageTimingTests.swift` | 4 | The stage-timing instrument: GPU window vs host wait, prefill cost, the arena's miss composition, the head skip's parity (opt-in) |
+| `NemoChonkKernelThroughputTests.swift` | 3 | The isolated kernel table: GEMV shapes, the small kernels, dispatch overhead and bandwidth (opt-in) |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
 vLLM reference graph; `--selftest` passes).
@@ -331,7 +340,7 @@ For the record, the Phase 1 list is closed:
 - `ContentView`, `ServerController` and `AgentHarness` all reference the family
   (34, 20 and 13 sites); `EngineRuntime` and `InferenceEngine` still have none,
   because the branch lives in `CompletionEngine`.
-- `DynaMoE/ComputeShaders.metal` carries 22 `nemo_*` kernels.
+- `DynaMoE/ComputeShaders.metal` carries 25 `nemo_*` kernels.
 - `NemoChonkToolDialect`, `NemoChonkMetalForward`, `NemoChonkMemoryPlan` and
   `NemoChonkVision` all exist.
 - The image guard exempts NemoChonk because its branch reads pixels: the
@@ -1126,11 +1135,13 @@ handling and queue behaviour).
   port — the Inkling 2 plan records it as the one standing red). All 155
   NemoChonk cases passed, 1 skipped (the opt-in host forward), 0 failed. The
   stop-handling and queue gates landed after that run and were run separately
-  (2 cases, both pass). **The suite has since grown to 179 NemoChonk cases**
-  (21 files) and the record above predates the eight commits that followed it
-  (`34c4e6e`, `98c61bd`, `b95ab1f`, `97c31ba`, `6984e66`, `17bca65`, `7d15229`,
-  `94a0d83`); the full target is re-run before the branch is opened for review,
-  and the fresh tally replaces this one.
+  (2 cases, both pass). **The suite has since grown to 194 NemoChonk cases**
+  (23 files) and the record above predates the eight review-readiness commits
+  that followed it (`34c4e6e`, `98c61bd`, `b95ab1f`, `97c31ba`, `6984e66`,
+  `17bca65`, `7d15229`, `94a0d83`) and the four performance commits
+  (`3174e73`, `dc47aac`, `e7c83b5`, `f2acd55`); the full target is re-run
+  before the branch is opened for review, and the fresh tally replaces this
+  one.
 - **The preparation window** (`4be8273`): `NemoChonkPreparationWindowTests`
   (2 cases, default-run). `.preparing` at 0 ms and `.registering` at 358 ms of
   a 1,914 ms turn, so 358 ms (19%) is invisible to a task-only wait — on this
@@ -1322,6 +1333,98 @@ one place — and `DeepSeekV41NormDispatchTests
 The engram gate's own inline rounding was routed through the same helper, and
 the three hand-rolled `max(16, ((lanes / 32) * 4 + 15) & ~15)` expressions in
 `DeepSeekV41DeviceExecutorTests` now call it too.
+
+### After Phase 8: the performance pass (landed), and what is next
+
+The operator's report was "the prefill is quite slow, and the decode speed is
+actually on the slow side as well". Four commits landed against it, each
+measured before and after on the published checkpoint (M5 Max, 40-core GPU,
+128 GB) and each gated on parity. The instrument that found them is
+`NemoChonkMetalForward.recordsStageTiming` (off in production): it separates
+the GPU window (`gpuStartTime`/`gpuEndTime`) from the wall time blocked in
+`waitUntilCompleted`, per labelled stage, and counts the 37 flushes a position
+pays. `NemoChonkStageTimingTests` and `NemoChonkKernelThroughputTests` are the
+opt-in measurements; the throughput table puts K dispatches in one command
+buffer so the commit+wait round trip is amortized out of each kernel's number.
+
+**What the measurement said.** A decode position was 76.9 ms wall, 60.0 ms of
+it GPU window, and 34.7 ms of that (58%) was the routed mixture: 28 MoE blocks
+x 10 experts x (w1 + w2), 0.94 GB of MXFP4 read at 17-65 GB/s while the same
+GPU does 550 GB/s on `bf16_gemv_rows`. The cause was the dispatch shape: both
+MXFP4 kernels gave one thread a whole output row, so the grid was only
+`outDim` threads tall (4,096 for w1, 768 for w2 -- 16 and 3 threadgroups of
+256 on a 40-core GPU) and a warp's lanes were a full row apart.
+
+- **`3174e73` — the routed-expert GEMV was one thread per row (1.59x of a
+  decode).** `nemo_mxfp4_gemv_rows` and `nemo_mxfp4_down_accumulate_rows` give
+  a threadgroup one output row and lane `l` blocks `l, l + lanes, ...`, with a
+  shared `nemo_mxfp4_block_dot` (two accumulator pairs) and
+  `nemo_load_uchar4_unaligned` (the checkpoint's expert offsets are 10 mod 16,
+  so a direct `uchar4*` load would be misaligned). Measured: expert w1
+  67 -> 149 GB/s, expert w2 17 -> 169 GB/s, decode position 76.9 -> 48.4 ms,
+  GPU window 60.0 -> 31.6 ms.
+- **`dc47aac` — the MoE router's top-k was one thread (8.3x of that kernel).**
+  It ran `topK * numExperts` = 5,120 dependent loads on a single lane, 0.208 ms
+  a call and 5.8 ms of a position. `nemo_moe_router` now scans the experts
+  strided across the threadgroup, one round per rank, `simd_max` on the key and
+  `simd_min` on the index among the lanes that hold it -- the host's tie-break
+  exactly. Measured: 0.208 -> 0.025 ms, decode position 48.4 -> 42.9 ms.
+  Parity unchanged to the digit (same logits 0.28634167, same three near-tie
+  swaps).
+- **`e7c83b5` — the sparse attention's value fold was one thread per (head,
+  dim) (4.7x of that kernel).** 4,096 threads each looping over every selected
+  row, 186 GB/s. `nemo_sparse_attention_values_rows` is the same reshape.
+  Measured: 186 -> 868 GB/s, prefill at 256 positions 41.4 -> 35.5 ms/position.
+  Parity got BETTER (logits max abs 0.256, worst block 1.03, router worst
+  weight 0.0086), because the tree reduction is shallower than the serial
+  chain.
+- **`f2acd55` — a prefill position that is never sampled no longer runs the
+  output head.** The head is the `vocabSize` projection (262,144 x 3,072 BF16,
+  1.61 GB, 4.3 ms a position) and a prompt of N positions samples only the
+  last one's logits. `NemoChonkPositionForward` gains
+  `forwardTokenWithoutHead` / `forwardEmbeddingRowWithoutHead`, with the
+  protocol default being run-and-discard; the turn runner calls the skip for
+  every prompt position but the last. Measured: prefill at 256 positions
+  35.4 -> 32.2 ms/position, at 64: 37.6 -> 34.6. Bit-identical (logits max abs
+  0.0, same stored positions, token history and `lastHidden`).
+
+**Net: decode 76.9 -> 42.9 ms/position (1.79x); prefill at 256 positions
+41.4 -> 32.2 ms/position (24 -> 31 pos/s).** All device gates pass: parity,
+arena-vs-mmap bit-identical, both resume gates, 14 turn-runner cases.
+
+**A negative result, recorded so it is not re-proposed.** The arena's miss
+composition was measured rather than porting LFU on the DeepSeek precedent
+("DSV4.1 #58"). At 128 positions the working set is 1,815 distinct pairs
+against 2,048 slots -- it FITS -- so a warm pass is 1,815 first-touch misses
+and only 90 re-fetches (94.7% hit). LFU would win ~5%, not the 43% DeepSeek
+measured in a working set that exceeded its arena. `NemoChonkExpertArena`
+carries `recordsMissComposition`, `firstTouchMisses`, `refetchMisses` and
+`distinctPairs` so the claim is checkable.
+
+**What is next (the operator's chosen order).** These are the remaining items
+from that pass, in the order the operator wants them worked:
+
+1. **Prefill batching — the structural fix, not done.** Prefill is still N x
+   decode: `NemoChonkTurnRunner` calls the forward once per position. A
+   3,072-wide projection is 18.9 MB and is read once per position, so a
+   1,000-token prompt reads 18.9 GB for a matrix that could be read once.
+   `bf16_gemv_rows8` and `bf16_gemv_batched` already exist in the shader
+   library and `DeepSeekV41MetalForward.prefillChunk` is the precedent. Needs a
+   slot dimension on the GEMV, the norms, the router and the indexer; the
+   sparse attention and the GDP recurrence stay per position (the cache write
+   tears if a block's writes get ahead of its queries). This is the one change
+   that moves prefill by a multiple rather than a few percent.
+2. **`nemo_gdp_householder` at 13 GB/s** (0.061 ms x 32 blocks, ~2 ms a
+   position) -- one thread per (head, row) walking `qkDim` twice per
+   Householder step. The same reshape as the three above.
+3. **`nemo_indexer_scores` at 30 GB/s** (0.035 ms x 8 blocks) -- one thread per
+   position, 4 heads x 128 dims in a serial loop.
+4. **`bf16_gemv_rows` lane width** -- 128 measured slightly better than 64 on
+   the head (574 vs 563 GB/s) and wq (622 vs 555). Marginal, and the head is
+   now skipped for most of a prefill anyway.
+5. **The 37 flushes** -- an empty commit+wait is 0.018 ms and a dispatch is
+   1.59 us, so the round trips are not the cost; the host top-k sort is 0.1 ms
+   total. Not worth chasing until 1-3 are done.
 
 ## 5. Verification commands
 
