@@ -94,6 +94,11 @@ nonisolated public enum NemoChonkKernels {
     public static let sparseAttentionScores = "nemo_sparse_attention_scores"
     public static let softmaxRows = "nemo_softmax_rows"
     public static let sparseAttentionValues = "nemo_sparse_attention_values"
+    /// The coalesced form: one threadgroup per (head, dim), lanes striding the
+    /// selected rows. The one-thread form gives a thread a whole (head, dim)
+    /// output -- 4,096 threads each looping over 2,048 selected rows -- and
+    /// measured 186 GB/s against 550 for a coalesced GEMV.
+    public static let sparseAttentionValuesRows = "nemo_sparse_attention_values_rows"
     public static let storeRow = "nemo_store_row"
     public static let moeRouter = "nemo_moe_router"
     public static let mxfp4Gemv = "nemo_mxfp4_gemv"
@@ -115,7 +120,8 @@ nonisolated public enum NemoChonkKernels {
         mxfp8Dequantize, embeddingSeed, wideResidualRead, wideResidualWrite,
         gdpConvSilu, gdpGates, l2Normalize, gdpHouseholder, gdpGatedNorm,
         layerNorm, rmsNorm, clampedRelu2, indexerScores, sparseAttentionScores,
-        softmaxRows, sparseAttentionValues, storeRow, moeRouter, mxfp4Gemv,
+        softmaxRows, sparseAttentionValues, sparseAttentionValuesRows, storeRow,
+        moeRouter, mxfp4Gemv,
         mxfp4DownAccumulate, mxfp4GemvRows, mxfp4DownAccumulateRows,
         vectorAdd, clear, bf16GemvRows, bf16Gemv,
     ]
@@ -1490,8 +1496,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder2.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
         dispatch(encoder2, groups: nHeads, perGroup: lanes)
 
-        // The weighted sum of the selected V rows.
-        encoder2.setComputePipelineState(try pipeline(NemoChonkKernels.sparseAttentionValues))
+        // The weighted sum of the selected V rows, one threadgroup per
+        // (head, dim) with the lanes striding the selected rows.
+        let valueLanes = 64
+        encoder2.setComputePipelineState(try pipeline(NemoChonkKernels.sparseAttentionValuesRows))
         encoder2.setBuffer(sparseLogits, offset: 0, index: 0)
         encoder2.setBuffer(sparseVCache[block.index], offset: 0, index: 1)
         encoder2.setBuffer(selectedRows, offset: 0, index: 2)
@@ -1499,7 +1507,9 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder2.setBytes(&headDimValue, length: 4, index: 4)
         encoder2.setBytes(&selectedCount, length: 4, index: 5)
         encoder2.setBuffer(sparseAttention, offset: 0, index: 6)
-        dispatch(encoder2, threads: nHeads * headDim)
+        encoder2.setThreadgroupMemoryLength(
+            Self.reductionStagingBytes(lanes: valueLanes), index: 0)
+        dispatch(encoder2, groups: nHeads * headDim, perGroup: valueLanes)
 
         // 6. wo.
         try encodeGemv(encoder2, weight: "layers.\(s).attention.wo.weight",

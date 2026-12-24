@@ -18342,6 +18342,58 @@ kernel void nemo_sparse_attention_values(
     attention[(uint64_t)h * headDim + d] = total;
 }
 
+/// The sparse attention's weighted sum of the selected V rows, one threadgroup
+/// per (head, dim) with the lanes striding the selected rows.
+///
+/// `nemo_sparse_attention_values` gives one thread a whole (head, dim) output:
+/// 16 heads x 256 dims = 4,096 threads, each looping over every selected row
+/// (2,048 at the published top-k) with a dependent load per iteration, and a
+/// warp's lanes are then a full row apart. Measured isolated at 186 GB/s on a
+/// GPU that does 550 GB/s on a coalesced GEMV.
+///
+/// Here a threadgroup owns one (head, dim) and lane l takes rows l, l + lanes,
+/// ... so a warp reads 32 adjacent selected rows' same column -- one sector per
+/// lane instead of 32 sectors per 32 bytes requested -- and the partials reduce
+/// with one `simd_sum` plus a lane-0 pass. Buffer indices match the one-thread
+/// form.
+///
+/// Grid: (nHeads * headDim, 1, 1), one threadgroup per output element.
+/// `[[threadgroup(0)]]` needs one float per 32 lanes.
+kernel void nemo_sparse_attention_values_rows(
+    device const float* weights [[buffer(0)]],
+    device const float* vCache [[buffer(1)]],
+    device const int* selected [[buffer(2)]],
+    constant uint32_t& nHeads [[buffer(3)]],
+    constant uint32_t& headDim [[buffer(4)]],
+    constant uint32_t& selectedCount [[buffer(5)]],
+    device float* attention [[buffer(6)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    uint h = gid / headDim;
+    uint d = gid % headDim;
+    if (h >= nHeads) return;
+    device const float* w = weights + (uint64_t)h * selectedCount;
+    float total = 0.0f;
+    for (uint i = lane; i < selectedCount; i += laneCount) {
+        uint p = (uint)selected[i];
+        total += w[i] * vCache[(uint64_t)p * headDim + d];
+    }
+    float warpTotal = simd_sum(total);
+    if (laneInSimd == 0u) partials[simdIdx] = warpTotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float sum = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g];
+        attention[(uint64_t)h * headDim + d] = sum;
+    }
+}
+
 /// Copies `count` floats from `source` to `destination + destinationOffset`.
 kernel void nemo_store_row(
     device const float* source [[buffer(0)]],

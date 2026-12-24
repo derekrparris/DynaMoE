@@ -295,6 +295,7 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
             length: nHeads * headDim * 4, options: .storageModeShared))
         let scoresPipeline = try pipeline(NemoChonkKernels.sparseAttentionScores)
         let valuesPipeline = try pipeline(NemoChonkKernels.sparseAttentionValues)
+        let valuesRowsPipeline = try pipeline(NemoChonkKernels.sparseAttentionValuesRows)
         do {
             var headCount = UInt32(nHeads)
             var headDimValue = UInt32(headDim)
@@ -336,6 +337,30 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
             report("sparse attention values 16h x 2048 rows",
+                   bytesPerDispatch: nHeads * selectedCount * headDim * 4,
+                   dispatches: 16, seconds: seconds)
+        }
+
+        for lanes in [32, 64, 128] {
+            var headCount = UInt32(nHeads)
+            var headDimValue = UInt32(headDim)
+            var selectedValue = UInt32(selectedCount)
+            let seconds = timed(dispatches: 16, iterations: 5) { encoder in
+                encoder.setComputePipelineState(valuesRowsPipeline)
+                encoder.setBuffer(logits, offset: 0, index: 0)
+                encoder.setBuffer(kCache, offset: 0, index: 1)
+                encoder.setBuffer(selected, offset: 0, index: 2)
+                encoder.setBytes(&headCount, length: 4, index: 3)
+                encoder.setBytes(&headDimValue, length: 4, index: 4)
+                encoder.setBytes(&selectedValue, length: 4, index: 5)
+                encoder.setBuffer(attn, offset: 0, index: 6)
+                encoder.setThreadgroupMemoryLength(
+                    NemoChonkMetalForward.reductionStagingBytes(lanes: lanes), index: 0)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: nHeads * headDim, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1))
+            }
+            report("sparse attention values rows lanes=\(lanes)",
                    bytesPerDispatch: nHeads * selectedCount * headDim * 4,
                    dispatches: 16, seconds: seconds)
         }
