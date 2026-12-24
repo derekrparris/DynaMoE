@@ -1471,6 +1471,15 @@ from that pass, in the order the operator wants them worked:
    recurrence forbids. **Left as is.**
 3. **`nemo_indexer_scores` at 30 GB/s** (0.035 ms x 8 blocks) -- one thread per
    position, 4 heads x 128 dims in a serial loop.
+   **The routed experts are the next structural win, and it is measured.** A
+   block of eight positions shares 41.3% of its (block, expert) pairs
+   (`NemoChonkExpertReuseTests.testWhatABlockOfEightSharesInItsExperts`: mean
+   2,240 selections, 1,314 distinct, over the 16-token reference prompt). A
+   slot-axis MXFP4 GEMV -- one weight read for up to eight positions, the same
+   shape `nemo_bf16_gemv_rows8` gave the dense half -- is **bit-identical**
+   (0/32,768 differ) and **2.31x (w1) / 2.51x (w2) per position** at eight
+   slots, measured isolated. The routed experts are 61% of the blocked
+   prefill's GPU window, so this is the largest remaining item.
 4. **`bf16_gemv_rows` lane width** -- 128 measured slightly better than 64 on
    the head (574 vs 563 GB/s) and wq (622 vs 555). Marginal, and the head is
    now skipped for most of a prefill anyway.
