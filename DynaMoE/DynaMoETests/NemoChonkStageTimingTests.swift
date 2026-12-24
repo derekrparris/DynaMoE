@@ -335,4 +335,190 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(full.lastHidden, skip.lastHidden)
     }
 
+
+    /// Where a prefill position's time goes at 256 positions, with the stage
+    /// instrument on.
+    ///
+    /// The per-position path flushes 37 times a position and reads every dense
+    /// weight once per position. This is the number the block form has to move:
+    /// the GPU window per stage, the host wait, the arena's pread, and the
+    /// flush count, all at the prompt length the operator named.
+    func testWhereAPrefillPositionsTimeGoes() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        forward.recordsStageTiming = true
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+
+        // Warm the mappings and the arena once, then measure.
+        for (position, token) in tokens.enumerated() {
+            if position == positions - 1 {
+                _ = try forward.forwardToken(token, position: position)
+            } else {
+                try forward.forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        forward.reset()
+        forward.resetStageTiming()
+        let arenaBefore = try XCTUnwrap(forward.expertArena).statistics
+
+        let started = CFAbsoluteTimeGetCurrent()
+        for (position, token) in tokens.enumerated() {
+            if position == positions - 1 {
+                _ = try forward.forwardToken(token, position: position)
+            } else {
+                try forward.forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - started
+        let arenaAfter = try XCTUnwrap(forward.expertArena).statistics
+        let preadMs = Double(arenaAfter.preadNanoseconds - arenaBefore.preadNanoseconds) / 1e6
+        let resolveMs = Double(forward.hostArenaNanoseconds) / 1e6
+
+        print(String(format: "🔎 [nemochonk prefill timing] %d positions in %.2f s "
+                     + "(%.1f ms/position, %.1f pos/s)",
+                     positions, elapsed, elapsed / Double(positions) * 1000,
+                     Double(positions) / elapsed))
+        print("🔎 [nemochonk prefill timing] \(forward.describeStageTiming())")
+        print(String(format: "🔎 [nemochonk prefill timing] flushes/position %.1f, "
+                     + "arena resolve %.1f ms/position (pread %.1f ms, placement %.1f ms), "
+                     + "host top-k %.1f ms, router readback %.1f ms",
+                     Double(forward.flushCount) / Double(positions),
+                     resolveMs / Double(positions), preadMs / Double(positions),
+                     (resolveMs - preadMs) / Double(positions),
+                     Double(forward.hostTopKNanoseconds) / 1e6,
+                     Double(forward.hostRouterNanoseconds) / 1e6))
+        XCTAssertGreaterThan(forward.flushCount, 0)
+    }
+
+
+    /// The prefill through the BLOCK path: the same 256 positions and the same
+    /// instrument as `testWhereAPrefillPositionsTimeGoes`, driven by
+    /// `forwardBlock` instead of one position at a time.
+    ///
+    /// The baseline to beat is 31.9 ms/position (31.3 pos/s), 37 flushes per
+    /// position, and a GPU window of 5,652 ms. The block path reads each dense
+    /// weight once per eight positions, so the GPU window is the number that
+    /// should move; the flush count should fall with it, because the router and
+    /// indexer top-k run once per block rather than once per position.
+    func testWhatABlockedPrefillCosts() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        forward.recordsStageTiming = true
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        // Warm the mappings and the arena once, then measure.
+        try run()
+        forward.reset()
+        forward.resetStageTiming()
+        let arenaBefore = try XCTUnwrap(forward.expertArena).statistics
+
+        let started = CFAbsoluteTimeGetCurrent()
+        try run()
+        let elapsed = CFAbsoluteTimeGetCurrent() - started
+        let arenaAfter = try XCTUnwrap(forward.expertArena).statistics
+        let preadMs = Double(arenaAfter.preadNanoseconds - arenaBefore.preadNanoseconds) / 1e6
+        let resolveMs = Double(forward.hostArenaNanoseconds) / 1e6
+
+        print(String(format: "🔎 [nemochonk blocked prefill] %d positions in %.2f s "
+                     + "(%.1f ms/position, %.1f pos/s)",
+                     positions, elapsed, elapsed / Double(positions) * 1000,
+                     Double(positions) / elapsed))
+        print("🔎 [nemochonk blocked prefill] \(forward.describeStageTiming())")
+        print(String(format: "🔎 [nemochonk blocked prefill] flushes/position %.1f, "
+                     + "arena resolve %.1f ms/position (pread %.1f ms, placement %.1f ms), "
+                     + "host top-k %.1f ms, router readback %.1f ms",
+                     Double(forward.flushCount) / Double(positions),
+                     resolveMs / Double(positions), preadMs / Double(positions),
+                     (resolveMs - preadMs) / Double(positions),
+                     Double(forward.hostTopKNanoseconds) / 1e6,
+                     Double(forward.hostRouterNanoseconds) / 1e6))
+        XCTAssertGreaterThan(forward.flushCount, 0)
+    }
+
 }

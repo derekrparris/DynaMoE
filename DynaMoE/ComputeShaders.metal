@@ -9,6 +9,24 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+// No FMA contraction, file-wide.
+//
+// The block GEMV (`nemo_bf16_gemv_rows8`) and the per-position GEMV
+// (`bf16_gemv_rows`) are the same arithmetic in the same lane order, but the
+// compiler contracts the eight-position loop's multiply-adds and not the
+// one-position loop's, so a block's slots 1..7 differed from the per-position
+// path by 1 ULP. That difference is enough to move a resumed turn 0.57 from a
+// fresh run through 40 blocks of BF16-rounded wide-residual writes and top-10
+// routing (`NemoChonkDeviceResumeTests`), which is over the calibrated 0.5 bar.
+//
+// Turning contraction off for the whole file makes the two kernels
+// bit-identical on every shape the model uses (verified on 3072x3072,
+// 3072x12288, 262144x3072 and the rest), so the block path is a scheduling
+// change and not a numeric one. It also changes `bf16_gemv_rows`'s own output
+// by 1 ULP on some rows; the calibrated parity gate re-measures that, and the
+// host reference is BLAS `sgemv`, whose summation order is neither form's.
+#pragma clang fp contract(off)
+
 /// Unpacks an FP8 (E4M3) byte into an unscaled FP32 float
 inline float unpack_e4m3(uchar u) {
     uint sign = (u >> 7) & 0x01;
@@ -18727,6 +18745,158 @@ kernel void nemo_mxfp4_down_accumulate_rows(
         float sum = 0.0f;
         for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g];
         output[row] += routingWeight * sum;
+    }
+}
+
+/// The BF16 GEMV over a block of up to eight positions, weight-stationary.
+///
+/// `bf16_gemv_rows` gives a threadgroup one (row, position) pair, so a block of
+/// eight positions reads the same weight row eight times: a 3,072-wide
+/// projection is 18.9 MB and a 1,000-token prompt reads it 1,000 times. Here a
+/// threadgroup owns one output row and streams it ONCE, keeping one
+/// accumulator PAIR per position, so the weight is read exactly as often as it
+/// changes.
+///
+/// The accumulation order is `bf16_gemv_rows`'s exactly -- the same lane
+/// assignment (`i = lane, lane + laneCount, ...`), the same two-accumulator
+/// pairing per position (`a*` takes the low half of each `ushort4`, `b*` the
+/// high half), the same `simd_sum(a + b)` and the same lane-0 pass over the
+/// SIMD partials -- so a block of eight produces the same bits the
+/// per-position kernel produces for each of its eight positions. That is what
+/// makes the block path a scheduling change rather than a numeric one: the
+/// parity gate compares the two paths at zero, not at a tolerance.
+///
+/// It only holds because the file turns FMA contraction off
+/// (`#pragma clang fp contract(off)` at the top): the compiler contracts the
+/// eight-position loop's multiply-adds and not the one-position loop's, which
+/// made slots 1..7 differ by 1 ULP. A pragma scoped to this kernel made it
+/// worse, because both sides must contract or neither.
+///
+/// The tail columns (`inDim % 4`) go to `a*` only, as they do in
+/// `bf16_gemv_rows`. No published row of this model needs it (2,304 and 3,072
+/// are both multiples of four), but dropping them would be a wrong number
+/// rather than an error.
+///
+/// Grid: (outDim, 1, 1), one threadgroup per output row. `[[threadgroup(0)]]`
+/// needs eight floats per 32 lanes, laid out warp-major.
+kernel void nemo_bf16_gemv_rows8(
+    device const ushort* rawWeightBuffer [[buffer(0)]],
+    device const float* inputVector [[buffer(1)]],
+    device float* outputVector [[buffer(2)]],
+    constant uint64_t& weightOffset [[buffer(3)]],
+    constant uint32_t& inDim [[buffer(4)]],
+    constant uint32_t& outDim [[buffer(5)]],
+    constant uint32_t& inputRowStride [[buffer(6)]],
+    constant uint32_t& outputRowStride [[buffer(7)]],
+    constant uint32_t& slots [[buffer(8)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (inDim == 0u || outDim == 0u || row >= outDim) return;
+
+    uint32_t inStride = inputRowStride != 0u ? inputRowStride : inDim;
+    uint32_t outStride = outputRowStride != 0u ? outputRowStride : outDim;
+    device const ushort* wRow = rawWeightBuffer + (weightOffset / 2) + ((uint64_t)row * inDim);
+
+    // One accumulator pair per position, named rather than indexed: an array
+    // indexed by a runtime bound does not stay in registers.
+    float a0 = 0.0f, b0 = 0.0f;
+    float a1 = 0.0f, b1 = 0.0f;
+    float a2 = 0.0f, b2 = 0.0f;
+    float a3 = 0.0f, b3 = 0.0f;
+    float a4 = 0.0f, b4 = 0.0f;
+    float a5 = 0.0f, b5 = 0.0f;
+    float a6 = 0.0f, b6 = 0.0f;
+    float a7 = 0.0f, b7 = 0.0f;
+    uint32_t num4 = inDim / 4;
+    for (uint32_t i = lane; i < num4; i += laneCount) {
+        uint32_t base = i * 4;
+        ushort4 w4 = load_ushort4_unaligned(wRow + base);
+        device const float* p = inputVector + base;
+        float4 v0 = *(device const float4*)(p);
+        a0 += (bf16_to_fp32(w4.x) * v0.x) + (bf16_to_fp32(w4.y) * v0.y);
+        b0 += (bf16_to_fp32(w4.z) * v0.z) + (bf16_to_fp32(w4.w) * v0.w);
+        float4 v1 = *(device const float4*)(p + inStride);
+        a1 += (bf16_to_fp32(w4.x) * v1.x) + (bf16_to_fp32(w4.y) * v1.y);
+        b1 += (bf16_to_fp32(w4.z) * v1.z) + (bf16_to_fp32(w4.w) * v1.w);
+        float4 v2 = *(device const float4*)(p + 2 * inStride);
+        a2 += (bf16_to_fp32(w4.x) * v2.x) + (bf16_to_fp32(w4.y) * v2.y);
+        b2 += (bf16_to_fp32(w4.z) * v2.z) + (bf16_to_fp32(w4.w) * v2.w);
+        float4 v3 = *(device const float4*)(p + 3 * inStride);
+        a3 += (bf16_to_fp32(w4.x) * v3.x) + (bf16_to_fp32(w4.y) * v3.y);
+        b3 += (bf16_to_fp32(w4.z) * v3.z) + (bf16_to_fp32(w4.w) * v3.w);
+        float4 v4 = *(device const float4*)(p + 4 * inStride);
+        a4 += (bf16_to_fp32(w4.x) * v4.x) + (bf16_to_fp32(w4.y) * v4.y);
+        b4 += (bf16_to_fp32(w4.z) * v4.z) + (bf16_to_fp32(w4.w) * v4.w);
+        float4 v5 = *(device const float4*)(p + 5 * inStride);
+        a5 += (bf16_to_fp32(w4.x) * v5.x) + (bf16_to_fp32(w4.y) * v5.y);
+        b5 += (bf16_to_fp32(w4.z) * v5.z) + (bf16_to_fp32(w4.w) * v5.w);
+        float4 v6 = *(device const float4*)(p + 6 * inStride);
+        a6 += (bf16_to_fp32(w4.x) * v6.x) + (bf16_to_fp32(w4.y) * v6.y);
+        b6 += (bf16_to_fp32(w4.z) * v6.z) + (bf16_to_fp32(w4.w) * v6.w);
+        float4 v7 = *(device const float4*)(p + 7 * inStride);
+        a7 += (bf16_to_fp32(w4.x) * v7.x) + (bf16_to_fp32(w4.y) * v7.y);
+        b7 += (bf16_to_fp32(w4.z) * v7.z) + (bf16_to_fp32(w4.w) * v7.w);
+    }
+    for (uint32_t i = num4 * 4 + lane; i < inDim; i += laneCount) {
+        float w = bf16_to_fp32(wRow[i]);
+        a0 += w * inputVector[i];
+        a1 += w * inputVector[inStride + i];
+        a2 += w * inputVector[2 * inStride + i];
+        a3 += w * inputVector[3 * inStride + i];
+        a4 += w * inputVector[4 * inStride + i];
+        a5 += w * inputVector[5 * inStride + i];
+        a6 += w * inputVector[6 * inStride + i];
+        a7 += w * inputVector[7 * inStride + i];
+    }
+
+    float s0 = simd_sum(a0 + b0);
+    float s1 = simd_sum(a1 + b1);
+    float s2 = simd_sum(a2 + b2);
+    float s3 = simd_sum(a3 + b3);
+    float s4 = simd_sum(a4 + b4);
+    float s5 = simd_sum(a5 + b5);
+    float s6 = simd_sum(a6 + b6);
+    float s7 = simd_sum(a7 + b7);
+    if (laneInSimd == 0u) {
+        uint32_t base = simdIdx * 8u;
+        partials[base + 0u] = s0;
+        partials[base + 1u] = s1;
+        partials[base + 2u] = s2;
+        partials[base + 3u] = s3;
+        partials[base + 4u] = s4;
+        partials[base + 5u] = s5;
+        partials[base + 6u] = s6;
+        partials[base + 7u] = s7;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        float t4 = 0.0f, t5 = 0.0f, t6 = 0.0f, t7 = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) {
+            uint32_t base = g * 8u;
+            t0 += partials[base + 0u];
+            t1 += partials[base + 1u];
+            t2 += partials[base + 2u];
+            t3 += partials[base + 3u];
+            t4 += partials[base + 4u];
+            t5 += partials[base + 5u];
+            t6 += partials[base + 6u];
+            t7 += partials[base + 7u];
+        }
+        if (0u < slots) outputVector[0u * outStride + row] = t0;
+        if (1u < slots) outputVector[1u * outStride + row] = t1;
+        if (2u < slots) outputVector[2u * outStride + row] = t2;
+        if (3u < slots) outputVector[3u * outStride + row] = t3;
+        if (4u < slots) outputVector[4u * outStride + row] = t4;
+        if (5u < slots) outputVector[5u * outStride + row] = t5;
+        if (6u < slots) outputVector[6u * outStride + row] = t6;
+        if (7u < slots) outputVector[7u * outStride + row] = t7;
     }
 }
 

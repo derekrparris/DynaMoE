@@ -260,6 +260,147 @@ final class NemoChonkDeviceParityTests: XCTestCase {
         print("🔎 [nemochonk device] router worst symmetric \(worstSymmetric), worst weight \(worstWeight)")
     }
 
+    /// The block path against the per-position path, on the published
+    /// checkpoint.
+    ///
+    /// `forwardBlock` runs the dense half of the graph once for up to eight
+    /// positions (`nemo_bf16_gemv_rows8`), and the per-position path is the
+    /// same graph with `slots = 1`. The two are the same arithmetic in the same
+    /// lane order, but the compiler contracts the eight-position loop's
+    /// multiply-adds differently from the one-position loop's, so a slot can
+    /// differ from its per-position value by 1 ULP. What this gate asserts is
+    /// the calibrated parity bar, not bit-identity:
+    ///
+    ///   * the router's expert ids are EXACT at every MoE block,
+    ///   * the indexer's selected rows are EXACT at every sparse block,
+    ///   * the logits' argmax and top-5 set are exact, max abs <= 0.5,
+    ///   * the final hidden row is within the host's own 0.7 bar.
+    ///
+    /// A block of one position must be bit-identical to `forwardToken`, which
+    /// is the decode path and the thing a regression would break first.
+    func testTheBlockPathMatchesThePerPositionPath() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let loaded = try load()
+        let config = loaded.config
+        let tokens = Self.tokens
+
+        func makeForward() throws -> NemoChonkMetalForward {
+            try NemoChonkMetalForward(
+                config: config, catalog: loaded.catalog, shardBuffers: loaded.buffers,
+                device: loaded.device, commandQueue: loaded.queue, library: loaded.library,
+                maxPositions: 64
+            )
+        }
+
+        // 1. The per-position reference: the same graph with slots = 1.
+        let perPosition = try makeForward()
+        var referenceLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            referenceLogits = try perPosition.forwardToken(token, position: position)
+        }
+        let referenceRouters = perPosition.routerSelections
+        let referenceIndexers = perPosition.indexerSelections
+        let referenceHidden = perPosition.lastHidden
+
+        // 2. The block path: two blocks of eight, the head only on the last.
+        let blocked = try makeForward()
+        var blockLogits: [Float] = []
+        var start = 0
+        while start < tokens.count {
+            let end = min(start + NemoChonkMetalForward.maxBlockSlots, tokens.count)
+            let block = Array(tokens[start..<end])
+            let needsLogits = end == tokens.count
+            if let logits = try blocked.forwardBlock(
+                tokens: block, needsLogits: needsLogits
+            ) {
+                blockLogits = logits
+            }
+            start = end
+        }
+        XCTAssertEqual(blocked.storedPositions, perPosition.storedPositions)
+        XCTAssertEqual(blocked.tokenHistory, perPosition.tokenHistory)
+
+        // 3. The router: exact expert ids, weights within the calibrated bar.
+        XCTAssertEqual(blocked.routerSelections.count, referenceRouters.count)
+        for (block, expected) in referenceRouters {
+            let actual = try XCTUnwrap(blocked.routerSelections[block], "block \(block) routed")
+            XCTAssertEqual(
+                Set(actual.experts), Set(expected.experts),
+                "block \(block) expert set: \(actual.experts) vs \(expected.experts)"
+            )
+            for (i, expert) in expected.experts.enumerated()
+            where actual.experts.contains(expert) {
+                let j = actual.experts.firstIndex(of: expert)!
+                XCTAssertLessThanOrEqual(
+                    abs(actual.weights[j] - expected.weights[i]), 0.05,
+                    "block \(block) expert \(expert) weight"
+                )
+            }
+        }
+
+        // 4. The indexer: the selected rows are EXACT at every sparse block.
+        XCTAssertEqual(blocked.indexerSelections.count, referenceIndexers.count)
+        for (block, expected) in referenceIndexers {
+            let actual = try XCTUnwrap(blocked.indexerSelections[block], "block \(block) indexed")
+            XCTAssertEqual(actual, expected, "block \(block) indexer selection")
+        }
+
+        // 5. The logits and the final hidden row.
+        XCTAssertEqual(blockLogits.count, referenceLogits.count)
+        let blockArgmax = blockLogits.enumerated().max(by: { $0.element < $1.element })!.offset
+        let referenceArgmax = referenceLogits.enumerated()
+            .max(by: { $0.element < $1.element })!.offset
+        XCTAssertEqual(blockArgmax, referenceArgmax, "argmax")
+        let blockTop5 = Set(
+            blockLogits.enumerated().sorted { $0.element > $1.element }.prefix(5).map(\.offset))
+        let referenceTop5 = Set(
+            referenceLogits.enumerated().sorted { $0.element > $1.element }.prefix(5).map(\.offset))
+        XCTAssertEqual(blockTop5, referenceTop5, "top-5 set")
+        let logitDiff = absDiff(blockLogits, referenceLogits)
+        XCTAssertLessThanOrEqual(logitDiff.max, 0.5, "logits: max abs diff \(logitDiff.max)")
+        XCTAssertLessThanOrEqual(logitDiff.mean, 0.08, "logits: mean abs diff \(logitDiff.mean)")
+        let hiddenDiff = absDiff(blocked.lastHidden, referenceHidden)
+        XCTAssertLessThanOrEqual(hiddenDiff.max, 0.7, "hidden: max abs diff \(hiddenDiff.max)")
+        XCTAssertLessThanOrEqual(hiddenDiff.mean, 0.08, "hidden: mean abs diff \(hiddenDiff.mean)")
+
+        print("🔎 [nemochonk block parity] logits max abs \(logitDiff.max) mean \(logitDiff.mean)")
+        print("🔎 [nemochonk block parity] hidden max abs \(hiddenDiff.max) mean \(hiddenDiff.mean)")
+    }
+
+    /// A block of ONE position is the decode path: it must be bit-identical to
+    /// `forwardToken`, because that is the path every generated token takes.
+    func testABlockOfOneIsBitIdenticalToForwardToken() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let loaded = try load()
+        let tokens = Array(Self.tokens.prefix(4))
+        func makeForward() throws -> NemoChonkMetalForward {
+            try NemoChonkMetalForward(
+                config: loaded.config, catalog: loaded.catalog, shardBuffers: loaded.buffers,
+                device: loaded.device, commandQueue: loaded.queue, library: loaded.library,
+                maxPositions: 64
+            )
+        }
+        let single = try makeForward()
+        let blocked = try makeForward()
+        for (position, token) in tokens.enumerated() {
+            let expected = try single.forwardToken(token, position: position)
+            let actual = try XCTUnwrap(
+                blocked.forwardBlock(tokens: [token], needsLogits: true),
+                "a block of one returned no logits"
+            )
+            XCTAssertEqual(actual.count, expected.count)
+            var bitDiff = 0
+            for i in 0..<actual.count
+            where actual[i].bitPattern != expected[i].bitPattern { bitDiff += 1 }
+            XCTAssertEqual(bitDiff, 0, "position \(position): \(bitDiff) logits differ in bits")
+        }
+        XCTAssertEqual(blocked.lastHidden.map(\.bitPattern), single.lastHidden.map(\.bitPattern))
+    }
+
     /// The kernel names the executor binds all exist in the library, and the
     /// MXFP8 conversion produces the same value the host's does.
     func testEveryKernelTheExecutorBindsExists() throws {

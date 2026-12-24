@@ -107,6 +107,25 @@ nonisolated public protocol NemoChonkPositionForward: AnyObject {
     func forwardTokenWithoutHead(_ token: Int, position: Int) throws
     /// The same skip for an image row.
     func forwardEmbeddingRowWithoutHead(_ row: [Float], token: Int, position: Int) throws
+    /// Appends a BLOCK of consecutive positions and returns the LAST one's
+    /// logits.
+    ///
+    /// This is the prefill path. The default is the honest one: run the block
+    /// one position at a time through the per-position methods, which is
+    /// correct and merely slower. An executor that can batch the dense half of
+    /// the graph over the block overrides it -- `NemoChonkMetalForward` does,
+    /// and that is the difference between reading a 3,072-wide projection once
+    /// per position and once per eight positions.
+    ///
+    /// `rows` maps a position's index WITHIN the block to an explicit
+    /// embedding row; every other position embeds its token.
+    ///
+    /// `needsLogits` says whether the LAST position of the block is the last
+    /// prompt position, i.e. whether its logits are sampled. A block that does
+    /// not end the prompt returns nil and skips the head.
+    func forwardBlock(
+        tokens: [Int], rows: [Int: [Float]], needsLogits: Bool
+    ) throws -> [Float]?
 }
 
 public extension NemoChonkPositionForward {
@@ -142,6 +161,33 @@ public extension NemoChonkPositionForward {
     /// The same default for an image row.
     func forwardEmbeddingRowWithoutHead(_ row: [Float], token: Int, position: Int) throws {
         _ = try forwardEmbeddingRow(row, token: token, position: position)
+    }
+
+    /// The honest default: the block one position at a time. Only the last
+    /// position's logits are returned, and only when `needsLogits` says they
+    /// are sampled.
+    func forwardBlock(
+        tokens: [Int], rows: [Int: [Float]], needsLogits: Bool
+    ) throws -> [Float]? {
+        var logits: [Float]?
+        let base = storedPositions
+        for (slot, token) in tokens.enumerated() {
+            let position = base + slot
+            let isLast = slot == tokens.count - 1
+            let runsHead = isLast && needsLogits
+            if let row = rows[slot] {
+                if runsHead {
+                    logits = try forwardEmbeddingRow(row, token: token, position: position)
+                } else {
+                    try forwardEmbeddingRowWithoutHead(row, token: token, position: position)
+                }
+            } else if runsHead {
+                logits = try forwardToken(token, position: position)
+            } else {
+                try forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        return logits
     }
 }
 
@@ -180,6 +226,12 @@ extension NemoChonkCPUForward: NemoChonkPositionForward {
 // MARK: - Runner
 
 nonisolated public enum NemoChonkTurnRunner {
+    /// Positions per prefill block. The block GEMV keeps one accumulator pair
+    /// per position, named rather than indexed, so the width is a kernel
+    /// constant (`NemoChonkMetalForward.maxBlockSlots`); a chunk is run as
+    /// blocks of this width, and the last block may be shorter.
+    static let prefillBlockWidth = 8
+
 
     /// What one turn needs from the caller's settings.
     struct Settings: Sendable, Equatable {
@@ -311,41 +363,32 @@ nonisolated public enum NemoChonkTurnRunner {
                     cancelled: true
                 )
             }
-            for index in position..<end {
-                // Only the LAST prompt position's logits are ever sampled: the
-                // draw at the end of the loop reads `logits`, and every other
-                // prefill position's head is computed and thrown away. The head
-                // is the `vocabSize` projection (1.61 GB on the published
-                // checkpoint, 4.3 ms a position), so a 256-position prefill
-                // pays ~1.1 s for logits nobody reads. An executor that can
-                // skip it says so by implementing the skip; the default runs
-                // the head and discards, which is correct and merely slower.
-                let isLast = index == promptTokenIds.count - 1
+            // The chunk is run as BLOCKS of at most `NemoChonkMetalForward.maxBlockSlots`
+            // positions: the dense half of the graph runs once per block, so a
+            // 3,072-wide projection is read once per eight positions rather
+            // than once per position. Only the LAST prompt position's logits
+            // are ever sampled, so only the block that holds it runs the head.
+            var blockStart = position
+            while blockStart < end {
+                let blockEnd = min(blockStart + Self.prefillBlockWidth, end)
+                let tokens = Array(promptTokenIds[blockStart..<blockEnd])
+                var rows: [Int: [Float]] = [:]
+                for index in blockStart..<blockEnd {
+                    if let row = imageRows[index] { rows[index - blockStart] = row }
+                }
                 do {
-                    // An image row replaces the token's embedding at its
-                    // `[IMG]` position; every other position embeds its token.
-                    if let row = imageRows[index] {
-                        if isLast {
-                            logits = try forward.forwardEmbeddingRow(
-                                row, token: promptTokenIds[index], position: index
-                            )
-                        } else {
-                            try forward.forwardEmbeddingRowWithoutHead(
-                                row, token: promptTokenIds[index], position: index
-                            )
-                        }
-                    } else if isLast {
-                        logits = try forward.forwardToken(
-                            promptTokenIds[index], position: index
-                        )
-                    } else {
-                        try forward.forwardTokenWithoutHead(
-                            promptTokenIds[index], position: index
-                        )
+                    let needsLogits = blockEnd == promptTokenIds.count
+                    if let blockLogits = try forward.forwardBlock(
+                        tokens: tokens, rows: rows, needsLogits: needsLogits
+                    ) {
+                        logits = blockLogits
                     }
                 } catch {
-                    throw NemoChonkTurnError.prefillFailed(position: index, underlying: "\(error)")
+                    throw NemoChonkTurnError.prefillFailed(
+                        position: blockStart, underlying: "\(error)"
+                    )
                 }
+                blockStart = blockEnd
             }
             position = end
             onPrefill(position - reusable, promptTokenIds.count - reusable)
