@@ -401,12 +401,18 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public private(set) var waitNanoseconds: UInt64 = 0
     /// The label the next flush is charged to.
     private var stageLabel = "position"
+    /// The block type the current flush belongs to, so a stage's cost can be
+    /// read per block kind ("gdp/moe:router" against "sparse/none:indexer").
+    private var blockLabel = "position"
     /// Host nanoseconds spent in the indexer's top-k sort and the router's
     /// selection readback, since `resetStageTiming`. These are the two places
     /// the graph stops and thinks on the CPU, so they are the two places a
     /// long context pays for.
     public private(set) var hostTopKNanoseconds: UInt64 = 0
     public private(set) var hostRouterNanoseconds: UInt64 = 0
+    /// Host nanoseconds spent resolving an expert's arena slot (the lookup, the
+    /// LRU bookkeeping and the `pread` fill) since `resetStageTiming`.
+    public private(set) var hostArenaNanoseconds: UInt64 = 0
 
     public func resetStageTiming() {
         stageTiming.removeAll(keepingCapacity: true)
@@ -414,6 +420,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         waitNanoseconds = 0
         hostTopKNanoseconds = 0
         hostRouterNanoseconds = 0
+        hostArenaNanoseconds = 0
     }
 
     /// One line for the load log / the profile.
@@ -611,7 +618,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             let start = commandBuffer.gpuStartTime
             let end = commandBuffer.gpuEndTime
             if end > start {
-                stageTiming[stageLabel, default: 0] += UInt64((end - start) * 1_000_000_000)
+                let key = blockLabel == "position" ? stageLabel : "\(blockLabel):\(stageLabel)"
+                stageTiming[key, default: 0] += UInt64((end - start) * 1_000_000_000)
             }
             flushCount += 1
         }
@@ -1016,7 +1024,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 case .dense: ffn = "dense"
                 case .moe: ffn = "moe"
                 }
-                stageLabel = "block:\(mixer)/\(ffn)"
+                blockLabel = "\(mixer)/\(ffn)"
             }
             var encoder = try currentEncoder()
             // 1. The mixer input, read from the streams at block input.
@@ -1103,6 +1111,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
         // The final readout: `mix = sum_s bf16(sigmoid(read_logit_s)) * x_s`,
         // round the mix to BF16, then the model's final RMSNorm.
+        if recordsStageTiming { blockLabel = "position" }
         let encoder = try currentEncoder()
         try encodeWideResidualRead(
             encoder, output: hidden,
@@ -1572,7 +1581,12 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&expertCount, length: 4, index: 5)
         encoder.setBytes(&topK, length: 4, index: 6)
         encoder.setBytes(&routedScale, length: 4, index: 7)
-        encoder.setThreadgroupMemoryLength(Self.threadgroupBytes(2 * moe.numExperts * MemoryLayout<Float>.stride), index: 0)
+        // scores + keys (2 * numExperts floats), then the cross-warp reduction:
+        // 32 floats of keys and 32 uints of indices.
+        encoder.setThreadgroupMemoryLength(
+            Self.threadgroupBytes(2 * moe.numExperts * MemoryLayout<Float>.stride + 64 * 4),
+            index: 0
+        )
         dispatch(encoder, groups: 1, perGroup: lanes)
         stageLabel = "router"
         try flushAndWait()
@@ -1594,7 +1608,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
         // 3. Each routed expert: w1 (MXFP4) -> clamped ReLU² -> w2 accumulate.
         for (i, expert) in experts.enumerated() {
+            let arenaStarted = DispatchTime.now().uptimeNanoseconds
             let banks = try expertBanks(layer: ffnIndex, expert: expert)
+            if recordsStageTiming {
+                hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
+            }
             try encodeExpertGemv(
                 encoder2, bank: banks.w1, inDim: latent, outDim: hidden,
                 input: routedInput, output: expertPre

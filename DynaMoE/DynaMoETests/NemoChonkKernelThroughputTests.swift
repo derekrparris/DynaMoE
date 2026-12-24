@@ -423,4 +423,318 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                    dispatches: 16, seconds: seconds)
         }
     }
+    /// What a dispatch costs when the work in it is nothing, and what the
+    /// machine's read bandwidth actually is.
+    func testDispatchOverheadAndBandwidthCeiling() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let clearFn = try XCTUnwrap(library.makeFunction(name: NemoChonkKernels.clear))
+        let clear = try device.makeComputePipelineState(function: clearFn)
+
+        // 1. N dispatches in ONE command buffer, each clearing 1 float.
+        let tiny = try XCTUnwrap(device.makeBuffer(length: 4, options: .storageModeShared))
+        func manyDispatches(_ n: Int) -> Double {
+            func once() {
+                guard let cb = queue.makeCommandBuffer(),
+                      let enc = cb.makeComputeCommandEncoder() else { return }
+                enc.setComputePipelineState(clear)
+                enc.setBuffer(tiny, offset: 0, index: 0)
+                var count: UInt32 = 1
+                enc.setBytes(&count, length: 4, index: 1)
+                for _ in 0..<n {
+                    enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+                }
+                enc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            for _ in 0..<2 { once() }
+            let started = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<10 { once() }
+            return (CFAbsoluteTimeGetCurrent() - started) / 10
+        }
+        let d1 = manyDispatches(1)
+        let d100 = manyDispatches(100)
+        let d1000 = manyDispatches(1000)
+        print(String(format: "🔎 [nemochonk dispatch] 1: %.3f ms, 100: %.3f ms, 1000: %.3f ms "
+                     + "-> %.2f us/dispatch",
+                     d1 * 1000, d100 * 1000, d1000 * 1000, (d1000 - d1) / 999 * 1e6))
+
+        // 2. A pure read: clear a 256 MB buffer, i.e. write bandwidth.
+        let big = try XCTUnwrap(device.makeBuffer(length: 256 << 20, options: .storageModePrivate))
+        func clearBig() -> Double {
+            func once() {
+                guard let cb = queue.makeCommandBuffer(),
+                      let enc = cb.makeComputeCommandEncoder() else { return }
+                enc.setComputePipelineState(clear)
+                enc.setBuffer(big, offset: 0, index: 0)
+                var count = UInt32(256 << 20) / 4
+                enc.setBytes(&count, length: 4, index: 1)
+                enc.dispatchThreads(MTLSize(width: Int(count), height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            for _ in 0..<2 { once() }
+            let started = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<5 { once() }
+            return (CFAbsoluteTimeGetCurrent() - started) / 5
+        }
+        let seconds = clearBig()
+        print(String(format: "🔎 [nemochonk bandwidth] 256 MB write: %.2f ms, %.0f GB/s",
+                     seconds * 1000, Double(256 << 20) / seconds / 1e9))
+    }
+
+    /// The small kernels the graph dispatches many times per position: what
+    /// each costs in situ, so the GPU window that is not a GEMV can be
+    /// attributed rather than guessed at.
+    func testTheSmallKernelsInSitu() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 64
+        )
+        _ = forward
+        func pipeline(_ name: String) throws -> MTLComputePipelineState {
+            let fn = try XCTUnwrap(library.makeFunction(name: name), "no \(name)")
+            return try device.makeComputePipelineState(function: fn)
+        }
+        func timed(dispatches: Int, iterations: Int,
+                   _ encode: (MTLComputeCommandEncoder) -> Void) -> Double {
+            func once() {
+                guard let cb = queue.makeCommandBuffer(),
+                      let enc = cb.makeComputeCommandEncoder() else { return }
+                for _ in 0..<dispatches { encode(enc) }
+                enc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            for _ in 0..<2 { once() }
+            let started = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<iterations { once() }
+            return (CFAbsoluteTimeGetCurrent() - started) / Double(iterations) / Double(dispatches)
+        }
+        let dim = config.dim
+        let gdp = config.gdp
+        let buf = { (n: Int) in try XCTUnwrap(device.makeBuffer(
+            length: max(1, n) * 4, options: .storageModeShared)) }
+
+        // wide residual read: 1 threadgroup of 256, dim 3072
+        do {
+            let streams = try buf(config.wideResidual.numResiduals * dim)
+            let out = try buf(dim)
+            let logit = try buf(8)
+            let gain = try buf(dim)
+            let p = try pipeline(NemoChonkKernels.wideResidualRead)
+            var lo: UInt64 = 0, go: UInt64 = 0
+            var d = UInt32(dim), r = UInt32(config.wideResidual.numResiduals)
+            var eps = config.normEps
+            let s = timed(dispatches: 64, iterations: 5) { enc in
+                enc.setComputePipelineState(p)
+                enc.setBuffer(streams, offset: 0, index: 0)
+                enc.setBuffer(logit, offset: 0, index: 1)
+                enc.setBytes(&lo, length: 8, index: 2)
+                enc.setBuffer(gain, offset: 0, index: 3)
+                enc.setBytes(&go, length: 8, index: 4)
+                enc.setBuffer(out, offset: 0, index: 5)
+                enc.setBytes(&d, length: 4, index: 6)
+                enc.setBytes(&r, length: 4, index: 7)
+                enc.setBytes(&eps, length: 4, index: 8)
+                enc.setThreadgroupMemoryLength(
+                    NemoChonkMetalForward.reductionStagingBytes(lanes: 256), index: 0)
+                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+            print(String(format: "🔎 [nemochonk small] wide residual read: %.4f ms", s * 1000))
+        }
+        // wide residual write: 3*dim threads
+        do {
+            let streams = try buf(config.wideResidual.numResiduals * dim)
+            let upd = try buf(dim)
+            let logit = try buf(8)
+            let p = try pipeline(NemoChonkKernels.wideResidualWrite)
+            var wo: UInt64 = 0, ro: UInt64 = 0
+            var d = UInt32(dim), r = UInt32(config.wideResidual.numResiduals)
+            var mf = config.wideResidual.maxForget
+            let s = timed(dispatches: 64, iterations: 5) { enc in
+                enc.setComputePipelineState(p)
+                enc.setBuffer(streams, offset: 0, index: 0)
+                enc.setBuffer(upd, offset: 0, index: 1)
+                enc.setBuffer(logit, offset: 0, index: 2)
+                enc.setBytes(&wo, length: 8, index: 3)
+                enc.setBuffer(logit, offset: 0, index: 4)
+                enc.setBytes(&ro, length: 8, index: 5)
+                enc.setBytes(&d, length: 4, index: 6)
+                enc.setBytes(&r, length: 4, index: 7)
+                enc.setBytes(&mf, length: 4, index: 8)
+                enc.dispatchThreads(
+                    MTLSize(width: config.wideResidual.numResiduals * dim, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+            print(String(format: "🔎 [nemochonk small] wide residual write: %.4f ms", s * 1000))
+        }
+
+        // gdp conv silu: channels = qDim + kDim + vDimTotal
+        do {
+            let qDim = gdp.nQKHeads * gdp.qkHeadDim
+            let kDim = gdp.nQKHeads * gdp.numHouseholder * gdp.qkHeadDim
+            let vDimTotal = gdp.nVHeads * gdp.numHouseholder * gdp.vHeadDim
+            let channels = qDim + kDim + vDimTotal
+            let input = try buf(channels)
+            let weight = try buf(channels * 4)
+            let state = try buf(channels * 3)
+            let output = try buf(channels)
+            let p = try pipeline(NemoChonkKernels.gdpConvSilu)
+            var wo: UInt64 = 0, so: UInt32 = 0, oo: UInt32 = 0, ch = UInt32(channels)
+            let s = timed(dispatches: 64, iterations: 5) { enc in
+                enc.setComputePipelineState(p)
+                enc.setBuffer(input, offset: 0, index: 0)
+                enc.setBuffer(weight, offset: 0, index: 1)
+                enc.setBytes(&wo, length: 8, index: 2)
+                enc.setBuffer(state, offset: 0, index: 3)
+                enc.setBytes(&so, length: 4, index: 4)
+                enc.setBuffer(output, offset: 0, index: 5)
+                enc.setBytes(&oo, length: 4, index: 6)
+                enc.setBytes(&ch, length: 4, index: 7)
+                enc.dispatchThreads(MTLSize(width: channels, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+            print(String(format: "🔎 [nemochonk small] gdp conv silu (%d ch): %.4f ms", channels, s * 1000))
+        }
+        // gdp gated norm: vHeads threadgroups of 64
+        do {
+            let out = try buf(gdp.nVHeads * gdp.vHeadDim)
+            let gate = try buf(gdp.nVHeads * gdp.vHeadDim)
+            let normed = try buf(gdp.nVHeads * gdp.vHeadDim)
+            let weight = try buf(gdp.nVHeads * gdp.vHeadDim)
+            let p = try pipeline(NemoChonkKernels.gdpGatedNorm)
+            var wo: UInt64 = 0, vd = UInt32(gdp.vHeadDim), eps = config.normEps
+            let s = timed(dispatches: 64, iterations: 5) { enc in
+                enc.setComputePipelineState(p)
+                enc.setBuffer(out, offset: 0, index: 0)
+                enc.setBuffer(gate, offset: 0, index: 1)
+                enc.setBuffer(weight, offset: 0, index: 2)
+                enc.setBytes(&wo, length: 8, index: 3)
+                enc.setBuffer(normed, offset: 0, index: 4)
+                enc.setBytes(&vd, length: 4, index: 5)
+                enc.setBytes(&eps, length: 4, index: 6)
+                enc.setThreadgroupMemoryLength(
+                    NemoChonkMetalForward.reductionStagingBytes(lanes: 64), index: 0)
+                enc.dispatchThreadgroups(MTLSize(width: gdp.nVHeads, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            }
+            print(String(format: "🔎 [nemochonk small] gdp gated norm: %.4f ms", s * 1000))
+        }
+
+        // l2 normalize: 24*3 vectors of 128
+        do {
+            let input = try buf(24 * 3 * 128)
+            let output = try buf(24 * 3 * 128)
+            let p = try pipeline(NemoChonkKernels.l2Normalize)
+            var io: UInt32 = 0, w = UInt32(128), eps: Float = 1e-6
+            let s = timed(dispatches: 64, iterations: 5) { enc in
+                enc.setComputePipelineState(p)
+                enc.setBuffer(input, offset: 0, index: 0)
+                enc.setBytes(&io, length: 4, index: 1)
+                enc.setBuffer(output, offset: 0, index: 2)
+                enc.setBytes(&w, length: 4, index: 3)
+                enc.setBytes(&eps, length: 4, index: 4)
+                enc.setThreadgroupMemoryLength(
+                    NemoChonkMetalForward.reductionStagingBytes(lanes: 64), index: 0)
+                enc.dispatchThreadgroups(MTLSize(width: 24 * 3, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            }
+            print(String(format: "🔎 [nemochonk small] l2 normalize: %.4f ms", s * 1000))
+        }
+        // clamped relu2: 4096
+        do {
+            let values = try buf(4096)
+            let p = try pipeline(NemoChonkKernels.clampedRelu2)
+            var n = UInt32(4096), cs = config.squaredReluTanhClampScale
+            let s = timed(dispatches: 64, iterations: 5) { enc in
+                enc.setComputePipelineState(p)
+                enc.setBuffer(values, offset: 0, index: 0)
+                enc.setBytes(&n, length: 4, index: 1)
+                enc.setBytes(&cs, length: 4, index: 2)
+                enc.dispatchThreads(MTLSize(width: 4096, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+            print(String(format: "🔎 [nemochonk small] clamped relu2 4096: %.4f ms", s * 1000))
+        }
+        // softmax rows: 16 rows of 2048
+        do {
+            let values = try buf(16 * 2048)
+            let p = try pipeline(NemoChonkKernels.softmaxRows)
+            var n = UInt32(2048)
+            let s = timed(dispatches: 64, iterations: 5) { enc in
+                enc.setComputePipelineState(p)
+                enc.setBuffer(values, offset: 0, index: 0)
+                enc.setBytes(&n, length: 4, index: 1)
+                enc.setThreadgroupMemoryLength(
+                    NemoChonkMetalForward.reductionStagingBytes(lanes: 64), index: 0)
+                enc.dispatchThreadgroups(MTLSize(width: 16, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            }
+            print(String(format: "🔎 [nemochonk small] softmax 16 rows x 2048: %.4f ms", s * 1000))
+        }
+        // moe router: 1 threadgroup of 256, 512 experts, topk 10
+        do {
+            let logits = try buf(512)
+            let biases = try buf(512)
+            let selected = try XCTUnwrap(device.makeBuffer(length: 40, options: .storageModeShared))
+            let weights = try buf(10)
+            let p = try pipeline(NemoChonkKernels.moeRouter)
+            var bo: UInt64 = 0, ne = UInt32(512), tk = UInt32(10), rs = config.moe.routedScale
+            let s = timed(dispatches: 64, iterations: 5) { enc in
+                enc.setComputePipelineState(p)
+                enc.setBuffer(logits, offset: 0, index: 0)
+                enc.setBuffer(biases, offset: 0, index: 1)
+                enc.setBytes(&bo, length: 8, index: 2)
+                enc.setBuffer(selected, offset: 0, index: 3)
+                enc.setBuffer(weights, offset: 0, index: 4)
+                enc.setBytes(&ne, length: 4, index: 5)
+                enc.setBytes(&tk, length: 4, index: 6)
+                enc.setBytes(&rs, length: 4, index: 7)
+                enc.setThreadgroupMemoryLength(
+                    NemoChonkMetalForward.threadgroupBytes(2 * 512 * 4), index: 0)
+                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+            print(String(format: "🔎 [nemochonk small] moe router (512 experts, topk 10): %.4f ms", s * 1000))
+        }
+    }
+
 }
