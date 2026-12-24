@@ -521,4 +521,139 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertGreaterThan(forward.flushCount, 0)
     }
 
+    /// The routed experts' two schedules, INTERLEAVED in one process.
+    ///
+    /// `testWhatABlockedPrefillCosts` compares two runs an hour apart, and this
+    /// machine's run-to-run drift on the same binary is 3.54-3.80 s for the
+    /// same 256 positions -- wider than the win the slot kernels are worth.
+    /// The two arms here are bit-identical (the slot kernel's accumulation
+    /// order is the per-position kernel's), so alternating them in one process
+    /// is an A/B of the SCHEDULE and nothing else.
+    func testTheSlotExpertScheduleAgainstThePerPositionOne() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        // Warm the mappings, the arena and the GPU clocks.
+        try run()
+        forward.reset()
+
+        var perPosition: [Double] = []
+        var bySlot: [Double] = []
+        var perPositionStages: [String: UInt64] = [:]
+        var bySlotStages: [String: UInt64] = [:]
+        var perPositionDispatches = 0
+        var bySlotDispatches = 0
+        for round in 0..<6 {
+            for arm in [false, true] {
+                forward.reset()
+                forward.usesSlotExpertKernels = arm
+                forward.recordsStageTiming = round == 0
+                forward.resetStageTiming()
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if arm {
+                    bySlot.append(elapsed)
+                    if round == 0 {
+                        bySlotStages = forward.stageTiming
+                        bySlotDispatches = forward.dispatchCount
+                    }
+                } else {
+                    perPosition.append(elapsed)
+                    if round == 0 {
+                        perPositionStages = forward.stageTiming
+                        perPositionDispatches = forward.dispatchCount
+                    }
+                }
+            }
+            let a = perPosition.min()!, b = bySlot.min()!
+            print(String(format: "🔎 [nemochonk slot schedule] round %d: per-position %.2f s, "
+                         + "by-slot %.2f s, %.3fx", round, a, b, a / b))
+        }
+        // Where the delta lands: the stage labels are the flush boundaries, so
+        // "gdp/moe:router" is the WHOLE MoE body (the routed experts, the
+        // shared expert, the routed norm and up projection, the latent down
+        // projection) -- not the routed experts alone.
+        let keys = Set(perPositionStages.keys).union(bySlotStages.keys).sorted()
+        for key in keys {
+            let a = Double(perPositionStages[key] ?? 0) / 1e6
+            let b = Double(bySlotStages[key] ?? 0) / 1e6
+            print(String(format: "🔎 [nemochonk slot schedule] stage %@: per-position %.1f ms, "
+                         + "by-slot %.1f ms, delta %+.1f ms", key, a, b, b - a))
+        }
+        print("🔎 [nemochonk slot schedule] dispatches: per-position \(perPositionDispatches), "
+              + "by-slot \(bySlotDispatches)")
+
+        // The routed experts' share of the window, measured rather than
+        // inferred: the same run with the routed experts skipped. The output is
+        // wrong on purpose; only the clock is read.
+        forward.reset()
+        forward.usesSlotExpertKernels = true
+        forward.skipsRoutedExperts = true
+        let skippedStarted = CFAbsoluteTimeGetCurrent()
+        try run()
+        let skipped = CFAbsoluteTimeGetCurrent() - skippedStarted
+        forward.skipsRoutedExperts = false
+        let withExperts = bySlot.min()!
+        print(String(format: "🔎 [nemochonk slot schedule] routed experts: %.2f s of %.2f s "
+                     + "(%.1f%% of the wall), %.2f s without them",
+                     withExperts - skipped, withExperts,
+                     100 * (withExperts - skipped) / withExperts, skipped))
+        let a = perPosition.min()!, b = bySlot.min()!
+        print(String(format: "🔎 [nemochonk slot schedule] min of 6: per-position %.2f s "
+                     + "(%.1f ms/position), by-slot %.2f s (%.1f ms/position), %.3fx",
+                     a, a / Double(positions) * 1000, b, b / Double(positions) * 1000, a / b))
+        XCTAssertLessThan(b, a, "the slot schedule must be the faster arm")
+    }
+
 }

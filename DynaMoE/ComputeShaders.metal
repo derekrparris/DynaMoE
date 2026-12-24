@@ -18704,6 +18704,261 @@ kernel void nemo_mxfp4_gemv_rows(
     }
 }
 
+/// The MXFP4 block dot with the weight bytes ALREADY in registers.
+///
+/// `nemo_mxfp4_block_dot` loads the 16 weight bytes itself. The slot kernels
+/// below read one weight block for up to eight positions, so the load is
+/// hoisted out of the slot loop and this is the arithmetic half. The
+/// accumulation order is `nemo_mxfp4_block_dot`'s exactly -- two accumulator
+/// pairs, low nibble first -- so a slot's result is bit-identical to the
+/// per-position kernel's (verified 0/32,768 differ for slot counts 1..8).
+inline float nemo_mxfp4_block_dot_loaded(
+    uchar4 b0, uchar4 b1, uchar4 b2, uchar4 b3,
+    device const float* x, uchar scaleByte
+) {
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    a0 += dsv41_unpack_e2m1(b0.x & 0x0F) * x[0];
+    a1 += dsv41_unpack_e2m1((b0.x >> 4) & 0x0F) * x[1];
+    a0 += dsv41_unpack_e2m1(b0.y & 0x0F) * x[2];
+    a1 += dsv41_unpack_e2m1((b0.y >> 4) & 0x0F) * x[3];
+    a0 += dsv41_unpack_e2m1(b0.z & 0x0F) * x[4];
+    a1 += dsv41_unpack_e2m1((b0.z >> 4) & 0x0F) * x[5];
+    a0 += dsv41_unpack_e2m1(b0.w & 0x0F) * x[6];
+    a1 += dsv41_unpack_e2m1((b0.w >> 4) & 0x0F) * x[7];
+    a0 += dsv41_unpack_e2m1(b1.x & 0x0F) * x[8];
+    a1 += dsv41_unpack_e2m1((b1.x >> 4) & 0x0F) * x[9];
+    a0 += dsv41_unpack_e2m1(b1.y & 0x0F) * x[10];
+    a1 += dsv41_unpack_e2m1((b1.y >> 4) & 0x0F) * x[11];
+    a0 += dsv41_unpack_e2m1(b1.z & 0x0F) * x[12];
+    a1 += dsv41_unpack_e2m1((b1.z >> 4) & 0x0F) * x[13];
+    a0 += dsv41_unpack_e2m1(b1.w & 0x0F) * x[14];
+    a1 += dsv41_unpack_e2m1((b1.w >> 4) & 0x0F) * x[15];
+    a0 += dsv41_unpack_e2m1(b2.x & 0x0F) * x[16];
+    a1 += dsv41_unpack_e2m1((b2.x >> 4) & 0x0F) * x[17];
+    a0 += dsv41_unpack_e2m1(b2.y & 0x0F) * x[18];
+    a1 += dsv41_unpack_e2m1((b2.y >> 4) & 0x0F) * x[19];
+    a0 += dsv41_unpack_e2m1(b2.z & 0x0F) * x[20];
+    a1 += dsv41_unpack_e2m1((b2.z >> 4) & 0x0F) * x[21];
+    a0 += dsv41_unpack_e2m1(b2.w & 0x0F) * x[22];
+    a1 += dsv41_unpack_e2m1((b2.w >> 4) & 0x0F) * x[23];
+    a0 += dsv41_unpack_e2m1(b3.x & 0x0F) * x[24];
+    a1 += dsv41_unpack_e2m1((b3.x >> 4) & 0x0F) * x[25];
+    a0 += dsv41_unpack_e2m1(b3.y & 0x0F) * x[26];
+    a1 += dsv41_unpack_e2m1((b3.y >> 4) & 0x0F) * x[27];
+    a0 += dsv41_unpack_e2m1(b3.z & 0x0F) * x[28];
+    a1 += dsv41_unpack_e2m1((b3.z >> 4) & 0x0F) * x[29];
+    a0 += dsv41_unpack_e2m1(b3.w & 0x0F) * x[30];
+    a1 += dsv41_unpack_e2m1((b3.w >> 4) & 0x0F) * x[31];
+    return (a0 + a1) * decode_e8m0_scale(scaleByte);
+}
+
+/// The MXFP4 GEMV over a block of positions, weight-stationary, for a
+/// COMPILE-TIME slot count.
+///
+/// `nemo_mxfp4_gemv_rows` gives a threadgroup one output row for ONE position,
+/// so a block of eight positions reads the same expert's weight row eight
+/// times. A block of eight positions shares 41.3% of its (block, expert) pairs
+/// (`NemoChonkExpertReuseTests`).
+///
+/// In situ the win is 1.016x of the blocked prefill rather than the isolated
+/// 1.19-1.48x: the per-position kernel's re-reads of the same expert are L2
+/// hits (1.14x a cold read, measured), so this saves dispatch count and
+/// almost no DRAM. The routed experts are 40.2% of the wall, measured by
+/// skipping them (`skipsRoutedExperts`), not the 61% a stage label covering
+/// the whole MoE body suggested.
+///
+/// Here a threadgroup owns one output row and streams it ONCE for every
+/// position in the block that routes to this expert. `slotIndices` names those
+/// positions (their place in the slot-major working buffers) and `S` is how
+/// many there are. The accumulation order is `nemo_mxfp4_gemv_rows`'s exactly
+/// -- the same per-block dot, the same `simd_sum` and the same lane-0 pass --
+/// so a slot's output is bit-identical to the per-position kernel's.
+///
+/// `S` is a template parameter rather than a runtime `slotCount` because the
+/// runtime form is SLOWER than the per-position kernel at one slot (0.68x):
+/// the eight `if (i < slotCount)` guards are in the inner loop and the
+/// accumulator array does not stay in registers. With `S` known the guards
+/// vanish, the loop unrolls, and the weight load hoists out of the slot loop
+/// -- measured 1.19-1.48x (w1) and 0.99-1.58x (w2) over the per-position
+/// kernel for slot counts 1..8, so the host dispatches this form at EVERY
+/// count and the per-position kernel is left for the dense projections.
+///
+/// Buffer indices 0-7 match `nemo_mxfp4_gemv_rows`; `slotIndices` is 8.
+/// `[[threadgroup(0)]]` needs `S` floats per 32 lanes.
+///
+/// Grid: (outDim, 1, 1), one threadgroup per output row.
+template <int S>
+inline void nemo_mxfp4_gemv_slots_t(
+    device const uchar* weight, device const uchar* scale,
+    device const float* input, device float* output,
+    uint64_t weightOffset, uint64_t scaleOffset,
+    uint32_t inDim, uint32_t outDim,
+    device const int* slotIndices,
+    threadgroup float* partials,
+    uint row, uint lane, uint laneCount, uint laneInSimd, uint simdIdx
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    // One accumulator per slot, and the slot indices in registers: both are
+    // indexed by the compile-time bound, so both stay in registers.
+    float acc[S];
+    int index[S];
+    for (int i = 0; i < S; i++) { acc[i] = 0.0f; index[i] = slotIndices[i]; }
+    for (uint b = lane; b < blocks; b += laneCount) {
+        device const uchar* wb = w + b * 16u;
+        uchar4 b0 = nemo_load_uchar4_unaligned(wb + 0);
+        uchar4 b1 = nemo_load_uchar4_unaligned(wb + 4);
+        uchar4 b2 = nemo_load_uchar4_unaligned(wb + 8);
+        uchar4 b3 = nemo_load_uchar4_unaligned(wb + 12);
+        uchar sc = s[b];
+        uint32_t xb = b * 32u;
+        for (int i = 0; i < S; i++) {
+            acc[i] += nemo_mxfp4_block_dot_loaded(
+                b0, b1, b2, b3, input + (uint64_t)index[i] * inDim + xb, sc);
+        }
+    }
+    for (int i = 0; i < S; i++) {
+        float warpTotal = simd_sum(acc[i]);
+        if (laneInSimd == 0u) partials[simdIdx * S + i] = warpTotal;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        for (int i = 0; i < S; i++) {
+            float sum = 0.0f;
+            for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g * S + i];
+            output[(uint64_t)index[i] * outDim + row] = sum;
+        }
+    }
+}
+
+/// The MXFP4 down projection over a block of positions, weight-stationary:
+/// `y[slot] += slotWeight[i] * dot(W[row], x[slot])`.
+///
+/// The same shape as `nemo_mxfp4_gemv_slots_t`, with the per-position routing
+/// weight read from `slotWeights` (buffer 9) so one weight read serves every
+/// position in the block that routes to this expert. Buffer indices 0-8 match
+/// `nemo_mxfp4_gemv_slots_t`; `slotWeights` is 9.
+template <int S>
+inline void nemo_mxfp4_down_accumulate_slots_t(
+    device const uchar* weight, device const uchar* scale,
+    device const float* input, device float* output,
+    uint64_t weightOffset, uint64_t scaleOffset,
+    uint32_t inDim, uint32_t outDim,
+    device const int* slotIndices, device const float* slotWeights,
+    threadgroup float* partials,
+    uint row, uint lane, uint laneCount, uint laneInSimd, uint simdIdx
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float acc[S];
+    int index[S];
+    float slotWeight[S];
+    for (int i = 0; i < S; i++) {
+        acc[i] = 0.0f; index[i] = slotIndices[i]; slotWeight[i] = slotWeights[i];
+    }
+    for (uint b = lane; b < blocks; b += laneCount) {
+        device const uchar* wb = w + b * 16u;
+        uchar4 b0 = nemo_load_uchar4_unaligned(wb + 0);
+        uchar4 b1 = nemo_load_uchar4_unaligned(wb + 4);
+        uchar4 b2 = nemo_load_uchar4_unaligned(wb + 8);
+        uchar4 b3 = nemo_load_uchar4_unaligned(wb + 12);
+        uchar sc = s[b];
+        uint32_t xb = b * 32u;
+        for (int i = 0; i < S; i++) {
+            acc[i] += nemo_mxfp4_block_dot_loaded(
+                b0, b1, b2, b3, input + (uint64_t)index[i] * inDim + xb, sc);
+        }
+    }
+    for (int i = 0; i < S; i++) {
+        float warpTotal = simd_sum(acc[i]);
+        if (laneInSimd == 0u) partials[simdIdx * S + i] = warpTotal;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        for (int i = 0; i < S; i++) {
+            float sum = 0.0f;
+            for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g * S + i];
+            output[(uint64_t)index[i] * outDim + row] += slotWeight[i] * sum;
+        }
+    }
+}
+
+/// One kernel per slot count, 1..8. The host picks by the number of positions
+/// in the block that route to the expert, which it already has from the
+/// router's readback.
+#define NEMO_MXFP4_SLOTS_KERNEL(NAME, S) \
+kernel void NAME( \
+    device const uchar* weight [[buffer(0)]], \
+    device const uchar* scale [[buffer(1)]], \
+    device const float* input [[buffer(2)]], \
+    device float* output [[buffer(3)]], \
+    constant uint64_t& weightOffset [[buffer(4)]], \
+    constant uint64_t& scaleOffset [[buffer(5)]], \
+    constant uint32_t& inDim [[buffer(6)]], \
+    constant uint32_t& outDim [[buffer(7)]], \
+    device const int* slotIndices [[buffer(8)]], \
+    threadgroup float* partials [[threadgroup(0)]], \
+    uint row [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_threadgroup]], \
+    uint laneCount [[threads_per_threadgroup]], \
+    uint laneInSimd [[thread_index_in_simdgroup]], \
+    uint simdIdx [[simdgroup_index_in_threadgroup]] \
+) { \
+    nemo_mxfp4_gemv_slots_t<S>( \
+        weight, scale, input, output, weightOffset, scaleOffset, inDim, outDim, \
+        slotIndices, partials, row, lane, laneCount, laneInSimd, simdIdx); \
+}
+
+#define NEMO_MXFP4_DOWN_SLOTS_KERNEL(NAME, S) \
+kernel void NAME( \
+    device const uchar* weight [[buffer(0)]], \
+    device const uchar* scale [[buffer(1)]], \
+    device const float* input [[buffer(2)]], \
+    device float* output [[buffer(3)]], \
+    constant uint64_t& weightOffset [[buffer(4)]], \
+    constant uint64_t& scaleOffset [[buffer(5)]], \
+    constant uint32_t& inDim [[buffer(6)]], \
+    constant uint32_t& outDim [[buffer(7)]], \
+    device const int* slotIndices [[buffer(8)]], \
+    device const float* slotWeights [[buffer(9)]], \
+    threadgroup float* partials [[threadgroup(0)]], \
+    uint row [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_threadgroup]], \
+    uint laneCount [[threads_per_threadgroup]], \
+    uint laneInSimd [[thread_index_in_simdgroup]], \
+    uint simdIdx [[simdgroup_index_in_threadgroup]] \
+) { \
+    nemo_mxfp4_down_accumulate_slots_t<S>( \
+        weight, scale, input, output, weightOffset, scaleOffset, inDim, outDim, \
+        slotIndices, slotWeights, partials, row, lane, laneCount, laneInSimd, simdIdx); \
+}
+
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_1, 1)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_2, 2)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_3, 3)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_4, 4)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_5, 5)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_6, 6)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_7, 7)
+NEMO_MXFP4_SLOTS_KERNEL(nemo_mxfp4_gemv_slots_8, 8)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_1, 1)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_2, 2)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_3, 3)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_4, 4)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_5, 5)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_6, 6)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_7, 7)
+NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_8, 8)
+
 /// MXFP4 down projection accumulate, one threadgroup per output row:
 /// `y[row] += routingWeight * dot(W[row], x)`.
 ///

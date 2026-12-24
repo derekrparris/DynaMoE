@@ -203,6 +203,23 @@ final class NemoChonkExpertReuseTests: XCTestCase {
                      + "mean %.0f distinct (%.1f%% reuse within the block)",
                      blocks, width, meanTotal, meanDistinct,
                      100 * (1 - meanDistinct / max(1, meanTotal))))
+
+        // The slot-count histogram: how many experts are shared by 1, 2, ...
+        // positions of a block. A slot-axis GEMV pays only when an expert is
+        // shared, so this is what sizes the win.
+        var histogram = [Int](repeating: 0, count: width + 1)
+        i = 0
+        while i + width <= perPosition.count {
+            let chunk = perPosition[i..<(i + width)].flatMap { $0 }
+            var counts: [String: Int] = [:]
+            for item in chunk { counts["\(item.block):\(item.expert)", default: 0] += 1 }
+            for (_, n) in counts { histogram[min(n, width)] += 1 }
+            i += width
+        }
+        let totalDistinct = histogram.reduce(0, +)
+        print("🔎 [nemochonk block reuse] slot-count histogram: "
+            + (1...width).map { "\($0):\(histogram[$0])" }.joined(separator: " ")
+            + String(format: " (mean %.2f)", Double(histogram.enumerated().reduce(0) { $0 + $1.offset * $1.element }) / Double(max(1, totalDistinct))))
         XCTAssertGreaterThan(totalSum, 0)
         withExtendedLifetime(engine) {}
     }

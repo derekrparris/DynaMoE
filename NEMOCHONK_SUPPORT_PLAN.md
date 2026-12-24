@@ -1471,15 +1471,49 @@ from that pass, in the order the operator wants them worked:
    recurrence forbids. **Left as is.**
 3. **`nemo_indexer_scores` at 30 GB/s** (0.035 ms x 8 blocks) -- one thread per
    position, 4 heads x 128 dims in a serial loop.
-   **The routed experts are the next structural win, and it is measured.** A
-   block of eight positions shares 41.3% of its (block, expert) pairs
-   (`NemoChonkExpertReuseTests.testWhatABlockOfEightSharesInItsExperts`: mean
-   2,240 selections, 1,314 distinct, over the 16-token reference prompt). A
-   slot-axis MXFP4 GEMV -- one weight read for up to eight positions, the same
-   shape `nemo_bf16_gemv_rows8` gave the dense half -- is **bit-identical**
-   (0/32,768 differ) and **2.31x (w1) / 2.51x (w2) per position** at eight
-   slots, measured isolated. The routed experts are 61% of the blocked
-   prefill's GPU window, so this is the largest remaining item.
+   **The slot-axis MXFP4 GEMV is LANDED, and it is 1.016x, not the 20% the
+   reuse argument predicted.** A block of eight positions shares 41.3% of its
+   (block, expert) pairs (`NemoChonkExpertReuseTests`: mean 2,240 selections,
+   1,314 distinct, slot-count histogram 1:1748 2:434 3:192 4:105 5:65 6:53
+   7:23 8:8, mean 1.70). The kernel is `nemo_mxfp4_gemv_slots_1..8` /
+   `nemo_mxfp4_down_accumulate_slots_1..8`, one per slot count because the
+   runtime-`slotCount` form is 0.68x at one slot (the guards sit in the inner
+   loop and the accumulator array leaves the registers). With the count a
+   template parameter it is bit-identical (0/32,768 differ) and 1.19-1.48x
+   (w1) / 0.99-1.58x (w2) isolated on a HOT expert.
+
+   **Why 1.016x and not 20%.** Three measurements, each of which reverses a
+   number the plan was resting on:
+   - The routed experts are **40.2% of the wall** (1.44 s of 3.59 s), measured
+     by skipping them (`skipsRoutedExperts`), not the 61% the
+     `gdp/moe:router` stage label suggested -- that label is the flush
+     boundary around the WHOLE MoE body (router logits, latent down
+     projection, routed experts, routed norm, up projection, shared expert,
+     vector add, store row).
+   - The per-position kernel's re-reads of the same expert are **L2 hits**:
+     8 per-position dispatches on the SAME expert cost 0.1551 ms against
+     0.1769 ms on 8 DIFFERENT ones (1.14x a cold read), and one slot-8
+     dispatch is 0.1490 ms -- **1.04x** of the 8x same-expert arm, not the
+     2.31x the hot-expert isolated benchmark showed. The 1.19-1.48x was
+     measured on ONE hot 1.67 MB expert where the re-reads were free; in the
+     14.59 GB arena they are not.
+   - 1.04x on 40.2% of the wall predicts **1.58%**; measured **1.57%**
+     (1.016x, interleaved A/B, 6 rounds, `testTheSlotExpertScheduleAgainstThe
+     PerPositionOne`). The arithmetic closes.
+
+   What the slot schedule DOES save is dispatch count: **401,281 -> 341,215**
+   (delta 60,066 against 59,136 predicted from 28 layers x 32 blocks x
+   (80x3 - (47x2 + 80))). At the port's 1.59 us per dispatch that is ~95 ms
+   of device window, which is more than the 60 ms actually saved -- so the
+   dispatch reduction is the dominant mechanism and the bandwidth saving is
+   partly offset.
+
+   **The lesson for the next item: a stage label is not a share.** The 61%
+   was never measured; it was read off a flush boundary. Anything that
+   proposes to attack "the routed experts" should first run
+   `skipsRoutedExperts` to get the share, and anything that proposes a
+   weight-stationary kernel should first run the same-expert-vs-different
+   L2 test (`mxl2.swift`) to see whether the re-reads are already cached.
 4. **`bf16_gemv_rows` lane width** -- 128 measured slightly better than 64 on
    the head (574 vs 563 GB/s) and wq (622 vs 555). Marginal, and the head is
    now skipped for most of a prefill anyway.

@@ -109,6 +109,34 @@ nonisolated public enum NemoChonkKernels {
     /// 40-core GPU; these are what the graph runs.
     public static let mxfp4GemvRows = "nemo_mxfp4_gemv_rows"
     public static let mxfp4DownAccumulateRows = "nemo_mxfp4_down_accumulate_rows"
+    /// The weight-stationary block forms: one threadgroup per output row,
+    /// streaming the expert's weight row ONCE for every position in the block
+    /// that routes to it. A block of eight shares 41.3% of its (block, expert)
+    /// pairs.
+    ///
+    /// One kernel per slot count, 1...8, because the runtime-`slotCount` form
+    /// is SLOWER than the per-position kernel at one slot (0.68x): the eight
+    /// guards sit in the inner loop and the accumulator array does not stay in
+    /// registers. With the count a template parameter the guards vanish and
+    /// the weight load hoists out of the slot loop, which is 1.19-1.48x (w1)
+    /// and 0.99-1.58x (w2) over `mxfp4GemvRows` for slot counts 1...8 on a
+    /// HOT expert.
+    ///
+    /// In situ the win is 1.016x of the blocked prefill, not the 1.19-1.48x
+    /// the isolated kernel shows: the per-position kernel's re-reads of the
+    /// same expert are L2 hits (1.14x a cold read, measured), so the slot
+    /// kernel saves dispatch count (401,281 -> 341,215) and almost no DRAM.
+    /// See `testTheSlotExpertScheduleAgainstThePerPositionOne`.
+    public static func mxfp4GemvSlots(_ slotCount: Int) -> String {
+        "nemo_mxfp4_gemv_slots_\(slotCount)"
+    }
+    public static func mxfp4DownAccumulateSlots(_ slotCount: Int) -> String {
+        "nemo_mxfp4_down_accumulate_slots_\(slotCount)"
+    }
+    /// Every slot-count variant, for the library check.
+    public static let mxfp4SlotKernels: [String] = (1...8).flatMap {
+        [mxfp4GemvSlots($0), mxfp4DownAccumulateSlots($0)]
+    }
     public static let vectorAdd = "nemo_vector_add"
     public static let clear = "nemo_clear"
     /// Reused from the shared library: the BF16 dot product, in the
@@ -128,6 +156,12 @@ nonisolated public enum NemoChonkKernels {
         softmaxRows, sparseAttentionValues, sparseAttentionValuesRows, storeRow,
         moeRouter, mxfp4Gemv,
         mxfp4DownAccumulate, mxfp4GemvRows, mxfp4DownAccumulateRows,
+        mxfp4GemvSlots(1), mxfp4GemvSlots(2), mxfp4GemvSlots(3), mxfp4GemvSlots(4),
+        mxfp4GemvSlots(5), mxfp4GemvSlots(6), mxfp4GemvSlots(7), mxfp4GemvSlots(8),
+        mxfp4DownAccumulateSlots(1), mxfp4DownAccumulateSlots(2),
+        mxfp4DownAccumulateSlots(3), mxfp4DownAccumulateSlots(4),
+        mxfp4DownAccumulateSlots(5), mxfp4DownAccumulateSlots(6),
+        mxfp4DownAccumulateSlots(7), mxfp4DownAccumulateSlots(8),
         vectorAdd, clear, bf16GemvRows, bf16Gemv, bf16GemvRows8,
     ]
 }
@@ -374,6 +408,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     private let routerLogits: MTLBuffer
     private let selectedExperts: MTLBuffer
     private let expertWeights: MTLBuffer
+    /// The block's slot indices for one expert, and their routing weights:
+    /// `nemo_mxfp4_gemv_slots` reads `slotIndices[0..<slotCount]` and
+    /// `nemo_mxfp4_down_accumulate_slots` also reads `slotWeights`.
+    private let expertSlotIndices: MTLBuffer
+    private let expertSlotWeights: MTLBuffer
     private let routedInput: MTLBuffer
     private let routedAccum: MTLBuffer
     private let expertPre: MTLBuffer
@@ -412,6 +451,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public private(set) var stageTiming: [String: UInt64] = [:]
     /// Command buffers committed since `resetStageTiming`.
     public private(set) var flushCount = 0
+    /// Compute dispatches encoded since `resetStageTiming`. The slot schedule
+    /// encodes fewer of them than the per-position one (one w1 and one w2 per
+    /// expert group instead of per position), and a dispatch costs this port
+    /// 1.59 us of device window, so this is the second half of the win.
+    public private(set) var dispatchCount = 0
     /// Wall nanoseconds spent blocked in `waitUntilCompleted` since
     /// `resetStageTiming`.
     public private(set) var waitNanoseconds: UInt64 = 0
@@ -433,6 +477,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public func resetStageTiming() {
         stageTiming.removeAll(keepingCapacity: true)
         flushCount = 0
+        dispatchCount = 0
         waitNanoseconds = 0
         hostTopKNanoseconds = 0
         hostRouterNanoseconds = 0
@@ -451,6 +496,22 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                       Double(total) / 1e6, flushCount, Double(waitNanoseconds) / 1e6)
             + parts.joined(separator: ", ")
     }
+
+    /// Diagnostic seam: run the routed experts through the per-position
+    /// kernels instead of the weight-stationary slot kernels.
+    ///
+    /// The two are bit-identical (the slot kernel's accumulation order is the
+    /// per-position kernel's), so this is an A/B of the SCHEDULE and nothing
+    /// else -- the arm that makes `testWhatABlockedPrefillCosts` an interleaved
+    /// comparison in one process rather than two runs an hour apart, which is
+    /// the only way a 1.6% win survives this machine's run-to-run drift.
+    public var usesSlotExpertKernels = true
+
+    /// Diagnostic seam: skip the routed experts entirely. The output is wrong
+    /// on purpose -- this is how the routed experts' share of the GPU window
+    /// is measured rather than inferred from a stage label that also covers
+    /// the shared expert and the up/down projections.
+    public var skipsRoutedExperts = false
 
     /// The routed-expert arena, when one is installed. Without it the routed
     /// experts are read straight from the shard mappings (the mmap), which is
@@ -534,6 +595,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         func slotBuffer(_ width: Int, _ label: String) throws -> MTLBuffer {
             try floatBuffer(slots * width, label)
         }
+        func intBuffer(_ count: Int, _ label: String) throws -> MTLBuffer {
+            guard count > 0,
+                  let buffer = device.makeBuffer(
+                      length: count * MemoryLayout<Int32>.stride, options: .storageModeShared
+                  ) else {
+                throw NemoChonkMetalError.allocationFailed(label)
+            }
+            return buffer
+        }
 
         self.streams = try floatBuffer(slots * config.wideResidual.numResiduals * dim, "streams")
         self.mixerInput = try slotBuffer(dim, "mixerInput")
@@ -574,6 +644,12 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         self.routerLogits = try slotBuffer(moe.numExperts, "routerLogits")
         self.selectedExperts = try slotBuffer(moe.numExpertsPerTok, "selectedExperts")
         self.expertWeights = try slotBuffer(moe.numExpertsPerTok, "expertWeights")
+        // Every group's slot indices and routing weights live in ONE buffer,
+        // laid out back to back: the GPU reads a buffer when it executes, so
+        // a per-group host write would race the groups already encoded.
+        let groupSlots = slots * moe.numExpertsPerTok * Self.maxBlockSlots
+        self.expertSlotIndices = try intBuffer(groupSlots, "expertSlotIndices")
+        self.expertSlotWeights = try floatBuffer(groupSlots, "expertSlotWeights")
         self.routedInput = try slotBuffer(moe.expertLatentDim, "routedInput")
         self.routedAccum = try slotBuffer(moe.expertLatentDim, "routedAccum")
         self.expertPre = try slotBuffer(moe.expertHiddenDim, "expertPre")
@@ -697,10 +773,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         threadgroupBytes((lanes / 32) * MemoryLayout<Float>.stride)
     }
 
-    /// The staging the block GEMV needs: eight floats per SIMD group (one
-    /// partial per position), rounded to the device's 16-byte granularity.
+    /// The staging the block GEMV needs: one float per (SIMD group, position),
+    /// rounded to the device's 16-byte granularity.
+    static func blockReductionStagingBytes(lanes: Int, slots: Int) -> Int {
+        threadgroupBytes((lanes / 32) * max(1, slots) * MemoryLayout<Float>.stride)
+    }
+
+    /// The eight-position form, which is what `bf16_gemv_rows8` stages.
     static func blockReductionStagingBytes(lanes: Int) -> Int {
-        threadgroupBytes((lanes / 32) * 8 * MemoryLayout<Float>.stride)
+        blockReductionStagingBytes(lanes: lanes, slots: maxBlockSlots)
     }
 
     private func pipeline(_ name: String) throws -> MTLComputePipelineState {
@@ -714,6 +795,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         _ encoder: MTLComputeCommandEncoder, threads: Int, perGroup: Int = 256
     ) {
         guard threads > 0 else { return }
+        dispatchCount += 1
         encoder.dispatchThreads(
             MTLSize(width: threads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(perGroup, threads), height: 1, depth: 1)
@@ -724,6 +806,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         _ encoder: MTLComputeCommandEncoder, groups: Int, perGroup: Int
     ) {
         guard groups > 0 else { return }
+        dispatchCount += 1
         encoder.dispatchThreadgroups(
             MTLSize(width: groups, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: perGroup, height: 1, depth: 1)
@@ -856,6 +939,74 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&outDimension, length: 4, index: 7)
         encoder.setBytes(&weight, length: 4, index: 8)
         encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
+        dispatch(encoder, groups: outDim, perGroup: lanes)
+    }
+
+    /// One MXFP4 GEMV over a routed expert's bank, weight-stationary: the
+    /// weight row is read ONCE for every position in the block that routes to
+    /// this expert.
+    ///
+    /// `slotIndices` names those positions in the slot-major working buffers,
+    /// and `slotCount` (1...8) picks the kernel: the count is a template
+    /// parameter, so the per-slot guards vanish and the weight load hoists out
+    /// of the slot loop. The accumulation order is `encodeExpertGemv`'s
+    /// exactly, so the output is bit-identical to the per-position kernel's.
+    private func encodeExpertGemvSlots(
+        _ encoder: MTLComputeCommandEncoder,
+        bank: NemoChonkExpertBank,
+        inDim: Int, outDim: Int,
+        input: MTLBuffer, output: MTLBuffer,
+        slotIndicesOffset: Int, slotCount: Int
+    ) throws {
+        var weightOffset = bank.weightOffset
+        var scaleOffset = bank.scaleOffset
+        var inDimension = UInt32(inDim)
+        var outDimension = UInt32(outDim)
+        let lanes = 64
+        encoder.setComputePipelineState(
+            try pipeline(NemoChonkKernels.mxfp4GemvSlots(slotCount)))
+        encoder.setBuffer(bank.weight, offset: 0, index: 0)
+        encoder.setBuffer(bank.scale, offset: 0, index: 1)
+        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(output, offset: 0, index: 3)
+        encoder.setBytes(&weightOffset, length: 8, index: 4)
+        encoder.setBytes(&scaleOffset, length: 8, index: 5)
+        encoder.setBytes(&inDimension, length: 4, index: 6)
+        encoder.setBytes(&outDimension, length: 4, index: 7)
+        encoder.setBuffer(expertSlotIndices, offset: slotIndicesOffset, index: 8)
+        encoder.setThreadgroupMemoryLength(
+            Self.blockReductionStagingBytes(lanes: lanes, slots: slotCount), index: 0)
+        dispatch(encoder, groups: outDim, perGroup: lanes)
+    }
+
+    /// The same, for the down projection folded into the accumulator:
+    /// `accum[slot] += slotWeight[i] * (W * input[slot])`.
+    private func encodeExpertDownAccumulateSlots(
+        _ encoder: MTLComputeCommandEncoder,
+        bank: NemoChonkExpertBank,
+        inDim: Int, outDim: Int,
+        input: MTLBuffer, accumulator: MTLBuffer,
+        slotIndicesOffset: Int, slotWeightsOffset: Int, slotCount: Int
+    ) throws {
+        var weightOffset = bank.weightOffset
+        var scaleOffset = bank.scaleOffset
+        var inDimension = UInt32(inDim)
+        var outDimension = UInt32(outDim)
+        let lanes = 64
+        encoder.setComputePipelineState(
+            try pipeline(NemoChonkKernels.mxfp4DownAccumulateSlots(slotCount)))
+        encoder.setBuffer(bank.weight, offset: 0, index: 0)
+        encoder.setBuffer(bank.scale, offset: 0, index: 1)
+        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(accumulator, offset: 0, index: 3)
+        encoder.setBytes(&weightOffset, length: 8, index: 4)
+        encoder.setBytes(&scaleOffset, length: 8, index: 5)
+        encoder.setBytes(&inDimension, length: 4, index: 6)
+        encoder.setBytes(&outDimension, length: 4, index: 7)
+        encoder.setBuffer(expertSlotIndices, offset: slotIndicesOffset, index: 8)
+        encoder.setBuffer(expertSlotWeights, offset: slotWeightsOffset, index: 9)
+        encoder.setThreadgroupMemoryLength(
+            Self.blockReductionStagingBytes(lanes: lanes, slots: slotCount), index: 0)
         dispatch(encoder, groups: outDim, perGroup: lanes)
     }
 
@@ -2001,32 +2152,26 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 offset: Self.slotOffset(slot, width: latent))
         }
 
-        // 3. Each routed expert, per position: w1 (MXFP4) -> clamped ReLU² ->
-        //    w2 accumulate.
-        for (slot, selection) in selections.enumerated() {
-            let slotLatent = Self.slotOffset(slot, width: latent)
-            let slotHidden = Self.slotOffset(slot, width: hidden)
-            for (i, expert) in selection.experts.enumerated() {
-                let arenaStarted = DispatchTime.now().uptimeNanoseconds
-                let banks = try expertBanks(layer: ffnIndex, expert: expert)
-                if recordsStageTiming {
-                    hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
-                }
-                try encodeExpertGemv(
-                    encoder2, bank: banks.w1, inDim: latent, outDim: hidden,
-                    input: routedInput, output: expertPre,
-                    inputOffset: slotLatent, outputOffset: slotHidden
-                )
-                try encodeClampedRelu2(
-                    encoder2, values: expertPre, count: hidden, offset: slotHidden)
-                try encodeExpertDownAccumulate(
-                    encoder2, bank: banks.w2, inDim: hidden, outDim: latent,
-                    input: expertPre, accumulator: routedAccum,
-                    routingWeight: selection.weights[i],
-                    inputOffset: slotHidden, accumulatorOffset: slotLatent
-                )
-            }
+        // 3. Each routed expert, WEIGHT-STATIONARY over the block: the
+        //    expert's weight row is read once for every position in the block
+        //    that routes to it.
+        //
+        //    A block of eight shares 41.3% of its (block, expert) pairs
+        //    (`NemoChonkExpertReuseTests`), so the per-position loop read the
+        //    same expert's weights up to eight times. Grouping the block's
+        //    selections by expert and dispatching the slot kernel once per
+        //    group is the win: w1 1.19-1.48x and w2 0.99-1.58x at slot counts
+        //    1...8, bit-identical to the per-position kernel.
+        if skipsRoutedExperts {
+            // Diagnostic only: the routed experts' share of the window.
+        } else if usesSlotExpertKernels {
+            try encodeRoutedExpertsBySlot(
+                encoder2, ffnIndex: ffnIndex, selections: selections, slots: slots)
+        } else {
+            try encodeRoutedExpertsPerPosition(
+                encoder2, ffnIndex: ffnIndex, selections: selections, slots: slots)
         }
+
 
         // 4. The routed norm and up projection, one pass for the whole block.
         for slot in 0..<slots {
@@ -2066,6 +2211,109 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 encoder2, source: routedOut, destination: output,
                 sourceOffset: slotDim,
                 destinationOffset: Self.slotElement(slot, width: dim), count: dim)
+        }
+    }
+
+    /// The routed experts, weight-stationary: group the block's selections by
+    /// expert and dispatch the slot kernel once per group.
+    ///
+    /// The groups are in first-appearance order, and each group's slot indices
+    /// and routing weights go into their own slice of the two host-visible
+    /// buffers -- the GPU reads a buffer when it executes, so a shared slice
+    /// would race the groups already encoded.
+    private func encodeRoutedExpertsBySlot(
+        _ encoder: MTLComputeCommandEncoder, ffnIndex: Int,
+        selections: [(experts: [Int], weights: [Float])], slots: Int
+    ) throws {
+        let moe = config.moe
+        let latent = moe.expertLatentDim
+        let hidden = moe.expertHiddenDim
+        var groups: [(expert: Int, slots: [Int], weights: [Float])] = []
+        var groupIndex: [Int: Int] = [:]
+        for (slot, selection) in selections.enumerated() {
+            for (i, expert) in selection.experts.enumerated() {
+                if let g = groupIndex[expert] {
+                    groups[g].slots.append(slot)
+                    groups[g].weights.append(selection.weights[i])
+                } else {
+                    groupIndex[expert] = groups.count
+                    groups.append((expert, [slot], [selection.weights[i]]))
+                }
+            }
+        }
+        let capacity = slots * moe.numExpertsPerTok * Self.maxBlockSlots
+        let indexPointer = expertSlotIndices.contents().bindMemory(
+            to: Int32.self, capacity: capacity)
+        let weightPointer = expertSlotWeights.contents().bindMemory(
+            to: Float.self, capacity: capacity)
+        for (g, group) in groups.enumerated() {
+            let base = g * Self.maxBlockSlots
+            for (i, slot) in group.slots.enumerated() {
+                indexPointer[base + i] = Int32(slot)
+                weightPointer[base + i] = group.weights[i]
+            }
+        }
+        for (g, group) in groups.enumerated() {
+            let slotCount = group.slots.count
+            let slotIndicesOffset = g * Self.maxBlockSlots * MemoryLayout<Int32>.stride
+            let slotWeightsOffset = g * Self.maxBlockSlots * MemoryLayout<Float>.stride
+            let arenaStarted = DispatchTime.now().uptimeNanoseconds
+            let banks = try expertBanks(layer: ffnIndex, expert: group.expert)
+            if recordsStageTiming {
+                hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
+            }
+            try encodeExpertGemvSlots(
+                encoder, bank: banks.w1, inDim: latent, outDim: hidden,
+                input: routedInput, output: expertPre,
+                slotIndicesOffset: slotIndicesOffset, slotCount: slotCount
+            )
+            for slot in group.slots {
+                try encodeClampedRelu2(
+                    encoder, values: expertPre, count: hidden,
+                    offset: Self.slotOffset(slot, width: hidden))
+            }
+            try encodeExpertDownAccumulateSlots(
+                encoder, bank: banks.w2, inDim: hidden, outDim: latent,
+                input: expertPre, accumulator: routedAccum,
+                slotIndicesOffset: slotIndicesOffset,
+                slotWeightsOffset: slotWeightsOffset, slotCount: slotCount
+            )
+        }
+    }
+
+    /// The routed experts, per position: the shape the graph ran before the
+    /// slot kernels. Kept as the A/B arm (`usesSlotExpertKernels`) and as the
+    /// reference the slot path is bit-identical to.
+    private func encodeRoutedExpertsPerPosition(
+        _ encoder: MTLComputeCommandEncoder, ffnIndex: Int,
+        selections: [(experts: [Int], weights: [Float])], slots: Int
+    ) throws {
+        let moe = config.moe
+        let latent = moe.expertLatentDim
+        let hidden = moe.expertHiddenDim
+        for (slot, selection) in selections.enumerated() {
+            let slotLatent = Self.slotOffset(slot, width: latent)
+            let slotHidden = Self.slotOffset(slot, width: hidden)
+            for (i, expert) in selection.experts.enumerated() {
+                let arenaStarted = DispatchTime.now().uptimeNanoseconds
+                let banks = try expertBanks(layer: ffnIndex, expert: expert)
+                if recordsStageTiming {
+                    hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
+                }
+                try encodeExpertGemv(
+                    encoder, bank: banks.w1, inDim: latent, outDim: hidden,
+                    input: routedInput, output: expertPre,
+                    inputOffset: slotLatent, outputOffset: slotHidden
+                )
+                try encodeClampedRelu2(
+                    encoder, values: expertPre, count: hidden, offset: slotHidden)
+                try encodeExpertDownAccumulate(
+                    encoder, bank: banks.w2, inDim: hidden, outDim: latent,
+                    input: expertPre, accumulator: routedAccum,
+                    routingWeight: selection.weights[i],
+                    inputOffset: slotHidden, accumulatorOffset: slotLatent
+                )
+            }
         }
     }
 
