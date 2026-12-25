@@ -18259,6 +18259,48 @@ kernel void nemo_gdp_gated_norm(
     }
 }
 
+/// The GDP's gated RMSNorm over `slots` positions, ONE THREADGROUP PER
+/// (position, head) in a single dispatch.
+///
+/// The per-position form was one dispatch of `vHeads` threadgroups per slot --
+/// 8,192 launches over a 256-position prefill. It reads only the Householder's
+/// output and the gate, so it is independent per position and can sit outside
+/// the recurrent loop; the three buffers are slot-major, so the slot is the
+/// high part of the threadgroup index. A decode position is `slots = 1`.
+kernel void nemo_gdp_gated_norm_slots(
+    device const float* output [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device const uchar* normWeight [[buffer(2)]],
+    constant uint64_t& normWeightOffset [[buffer(3)]],
+    device float* normed [[buffer(4)]],
+    constant uint32_t& vDim [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    constant uint32_t& headsPerSlot [[buffer(7)]],
+    constant uint32_t& slotStride [[buffer(8)]],
+    constant uint32_t& slots [[buffer(9)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    uint slot = gid / headsPerSlot;
+    if (slot >= slots) return;
+    uint h = gid % headsPerSlot;
+    uint base = slot * slotStride + h * vDim;
+    float sum = 0.0f;
+    for (uint i = tid; i < vDim; i += tgSize) {
+        float g = output[base + i] * (gate[base + i] / (1.0f + exp(-gate[base + i])));
+        normed[base + i] = g;
+        sum += g * g;
+    }
+    float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
+    float inv = 1.0f / sqrt(total / (float)vDim + eps);
+    for (uint i = tid; i < vDim; i += tgSize) {
+        float gain = read_bf16_unaligned(normWeight + normWeightOffset + (uint64_t)(h * vDim + i) * 2u);
+        normed[base + i] = nemo_round_bf16(normed[base + i] * inv * gain);
+    }
+}
+
 /// LayerNorm with bias (the indexer's two norms).
 kernel void nemo_layer_norm(
     device const float* input [[buffer(0)]],

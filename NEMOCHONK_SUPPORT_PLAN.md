@@ -1746,29 +1746,32 @@ the slot-major buffers make the slot a byte offset -- so the two arms are the
 same numbers and the A/B is of the SCHEDULE only.
 
 Measured (`testTheBatchedWideResidualRead`, 6 rounds, interleaved, all
-toggles): **2.71 -> 2.40 s, 1.128x**, dispatches **196,025 -> 104,409**
-(delta -91,616), logits max abs **0.0**. Isolated, the batched wide-residual
+toggles): **2.83 -> 2.49 s, 1.135x**, dispatches **196,025 -> 97,241**
+(delta -98,784), logits max abs **0.0**. Isolated, the batched wide-residual
 read is 7.83x (0.0637 -> 0.0081 ms for a block of eight). The calibrated block
 parity gate got BETTER: logits max abs 0.237 -> 0.1425, hidden 0.406 -> 0.25.
 
-The eight batched kernels, and what each is worth on its own
+The nine batched kernels, and what each is worth on its own
 (`testWhichBatchedKernelPays`: revert ONE toggle at a time from the
 all-batched arm, 4 rounds, min of 4):
 
 | kernel | dispatches | reverting it costs |
 |---|---:|---:|
-| `nemo_wide_residual_read` | 25,856 -> 3,232 | 1.077x |
-| `nemo_wide_residual_write` | 18,432 -> 2,304 | 1.013x |
-| `nemo_l2_normalize` | 16,384 -> 2,048 | 1.012x |
-| `nemo_store_rows` (sparse cache write) | 13,312 -> 1,664 | 1.008x |
-| `nemo_gdp_gates` | 8,192 -> 1,024 | 1.006x |
-| `nemo_vector_add_slots` (MoE shared fold) | 7,168 -> 896 | 1.006x |
-| `nemo_clamped_relu2_slots` | 8,192 -> 1,024 | 1.006x |
-| `nemo_rms_norm_slots` | 7,168 -> 896 | 1.004x |
+| `nemo_wide_residual_read` | 25,856 -> 3,232 | 1.078x |
+| `nemo_wide_residual_write` | 18,432 -> 2,304 | 1.014x |
+| `nemo_l2_normalize` | 16,384 -> 2,048 | 1.011x |
+| `nemo_store_rows` (sparse cache write) | 13,312 -> 1,664 | 1.011x |
+| `nemo_gdp_gated_norm_slots` | 8,192 -> 1,024 | 1.009x |
+| `nemo_gdp_gates` | 8,192 -> 1,024 | 1.008x |
+| `nemo_clamped_relu2_slots` | 8,192 -> 1,024 | 1.007x |
+| `nemo_rms_norm_slots` | 7,168 -> 896 | 1.007x |
+| `nemo_vector_add_slots` (MoE shared fold) | 7,168 -> 896 | 1.005x |
 
 `nemo_gdp_gates` reads only the decay and beta-logit projections, nothing
-recurrent, so it moved out of the per-position loop. `nemo_store_rows` is the
-sparse block's three cache rows per position (K, V, the indexer's K): the
+recurrent, so it moved out of the per-position loop. `nemo_gdp_gated_norm_slots`
+reads only the Householder's output and the gate, so it hoisted out of the same
+loop into one dispatch of `slots * vHeads` threadgroups. `nemo_store_rows` is
+the sparse block's three cache rows per position (K, V, the indexer's K): the
 causal selection at position p reads only rows 0..p, so writing every slot's
 row up front cannot change what any position sees. `nemo_vector_add_slots` is
 the MoE block's shared-expert fold, and the MoE output store rides the same
@@ -1782,6 +1785,22 @@ Householder state are position p-1's output -- so they stay per position and
 in slot order. `nemo_clamped_relu2` (the per-group expert form) is inside the
 routed experts' group loop, where the slot count is the group's, not the
 block's.
+
+**The A/B reference arm is the thing that has to be right.** Two of the nine
+batched kernels needed the same fix to their per-position arm, and both times
+the bit-identity assertion caught it rather than the clock:
+
+- `nemo_l2_normalize`'s per-position arm set `vectorsPerSlot = 1` and
+  `slots = 1`, so the kernel's `slot = v / vectorsPerSlot` sent every
+  threadgroup but the first out of range: logits max abs 30.0.
+- `nemo_gdp_gated_norm_slots`'s per-position arm set `headsPerSlot = 1` the
+  same way (logits max abs 33.6), and once that was fixed it still returned
+  EARLY from `encodeGDP`, skipping step 7 (`wo`) entirely -- the arm was
+  measuring a graph with no output projection. The fix is an `if/else`, not an
+  early `return`.
+
+A per-position arm is a small reimplementation of the old schedule, and a
+broken one reports a win for the wrong reason.
 
 **A measurement trap, worth recording.** The first `testWhichBatchedKernelPays`
 run reported the all-batched arm at 4.5 s against the A/B's 2.5 s, and the
@@ -1805,7 +1824,7 @@ reason, and the bit-identity assertion is what caught it.
 ms) is still the smallest of the levers and the one with the most parity
 surface. `nemo_gdp_conv_silu` (24,576) and `nemo_gdp_householder` (8,192) are
 the two largest remaining dispatch consumers, and both are recurrent. The
-routed experts are still ~0.96 s of the 2.40 s wall.
+routed experts are still ~0.96 s of the 2.49 s wall.
 
 
 ## 5. Verification commands

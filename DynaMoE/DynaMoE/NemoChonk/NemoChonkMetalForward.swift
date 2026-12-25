@@ -87,6 +87,10 @@ nonisolated public enum NemoChonkKernels {
     public static let l2Normalize = "nemo_l2_normalize"
     public static let gdpHouseholder = "nemo_gdp_householder"
     public static let gdpGatedNorm = "nemo_gdp_gated_norm"
+    /// The GDP's gated RMSNorm over `slots` positions in one dispatch, one
+    /// threadgroup per (position, head): the per-position form was 8,192
+    /// launches over a 256-position prefill.
+    public static let gdpGatedNormSlots = "nemo_gdp_gated_norm_slots"
     public static let layerNorm = "nemo_layer_norm"
     public static let rmsNorm = "nemo_rms_norm"
     /// The RMSNorm over `slots` vectors in one dispatch, one threadgroup per
@@ -186,6 +190,7 @@ nonisolated public enum NemoChonkKernels {
     public static let all: [String] = [
         mxfp8Dequantize, embeddingSeed, wideResidualRead, wideResidualWrite,
         gdpConvSilu, gdpGates, l2Normalize, gdpHouseholder, gdpGatedNorm,
+        gdpGatedNormSlots,
         layerNorm, rmsNorm, rmsNormSlots, clampedRelu2, clampedRelu2Slots,
         indexerScores, sparseAttentionScores,
         softmaxRows, sparseAttentionValues, sparseAttentionValuesRows, storeRow, storeRows,
@@ -636,6 +641,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// Diagnostic seam: run the routed RMSNorm one dispatch per position
     /// instead of one dispatch of `slots` threadgroups.
     public var usesPerPositionRMSNorm = false
+
+    /// Diagnostic seam: run the GDP's gated RMSNorm one dispatch per position
+    /// instead of one dispatch of `slots * vHeads` threadgroups.
+    public var usesPerPositionGDPGatedNorm = false
 
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
@@ -1939,9 +1948,9 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             inputSlotStride: channels, outputSlotStride: qhWidth, slots: slots
         )
 
-        // 5-6. The Householder delta rule and the gated RMSNorm, per position.
-        //      The Householder state is recurrent, so this loop is in slot
-        //      order too.
+        // 5. The Householder delta rule, per position. It is RECURRENT -- the
+        //    state at position p is position p-1's output -- so this loop is in
+        //    slot order.
         for slot in 0..<slots {
             let slotConv = Self.slotOffset(slot, width: channels)
             let slotOut = Self.slotOffset(slot, width: outDim)
@@ -1965,20 +1974,48 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             encoder.setBytes(&householderValue, length: 4, index: 11)
             encoder.setBytes(&scale, length: 4, index: 12)
             dispatch(encoder, threads: vHeads * vDim)
+        }
 
-            // 6. The gated RMSNorm, one threadgroup per head.
-            encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpGatedNorm))
-            encoder.setBuffer(gdpOut, offset: slotOut, index: 0)
-            encoder.setBuffer(gdpGate, offset: slotOut, index: 1)
-            encoder.setBuffer(oNorm.buffer, offset: 0, index: 2)
-            encoder.setBytes(&oNormOffset, length: 8, index: 3)
-            encoder.setBuffer(
-                gdpNormed, offset: Self.slotOffset(slot, width: outDim), index: 4)
-            encoder.setBytes(&vDimNorm, length: 4, index: 5)
-            encoder.setBytes(&epsilon, length: 4, index: 6)
-            encoder.setThreadgroupMemoryLength(
-                Self.reductionStagingBytes(lanes: normLanes), index: 0)
-            dispatch(encoder, groups: vHeads, perGroup: normLanes)
+        // 6. The gated RMSNorm, for the whole block in ONE dispatch of
+        //    `slots * vHeads` threadgroups. It reads only the Householder's
+        //    output and the gate, so it is independent per position -- and as
+        //    a per-position dispatch it was 8,192 launches over a 256-position
+        //    prefill.
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpGatedNormSlots))
+        encoder.setBuffer(oNorm.buffer, offset: 0, index: 2)
+        encoder.setBytes(&oNormOffset, length: 8, index: 3)
+        encoder.setBytes(&vDimNorm, length: 4, index: 5)
+        encoder.setBytes(&epsilon, length: 4, index: 6)
+        encoder.setThreadgroupMemoryLength(
+            Self.reductionStagingBytes(lanes: normLanes), index: 0)
+        if usesPerPositionGDPGatedNorm {
+            // The old schedule: one dispatch of `vHeads` threadgroups per
+            // position, the three buffers addressed by a buffer offset.
+            // `slots` is 1 and `headsPerSlot` is the whole head count, so
+            // every threadgroup lands in slot 0 and the strides are unused.
+            var perSlot = UInt32(vHeads)
+            var one: UInt32 = 1
+            encoder.setBytes(&perSlot, length: 4, index: 7)
+            encoder.setBytes(&one, length: 4, index: 8)
+            encoder.setBytes(&one, length: 4, index: 9)
+            for slot in 0..<slots {
+                let slotOffset = Self.slotOffset(slot, width: outDim)
+                encoder.setBuffer(gdpOut, offset: slotOffset, index: 0)
+                encoder.setBuffer(gdpGate, offset: slotOffset, index: 1)
+                encoder.setBuffer(gdpNormed, offset: slotOffset, index: 4)
+                dispatch(encoder, groups: vHeads, perGroup: normLanes)
+            }
+        } else {
+            var gatedHeads = UInt32(vHeads)
+            var gatedStride = UInt32(outDim)
+            var gatedSlots = UInt32(slots)
+            encoder.setBuffer(gdpOut, offset: 0, index: 0)
+            encoder.setBuffer(gdpGate, offset: 0, index: 1)
+            encoder.setBuffer(gdpNormed, offset: 0, index: 4)
+            encoder.setBytes(&gatedHeads, length: 4, index: 7)
+            encoder.setBytes(&gatedStride, length: 4, index: 8)
+            encoder.setBytes(&gatedSlots, length: 4, index: 9)
+            dispatch(encoder, groups: slots * vHeads, perGroup: normLanes)
         }
 
         // 7. wo -- one pass over the weight for the whole block.
