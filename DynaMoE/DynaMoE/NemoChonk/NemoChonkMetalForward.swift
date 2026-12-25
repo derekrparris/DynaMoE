@@ -83,6 +83,10 @@ nonisolated public enum NemoChonkKernels {
     public static let wideResidualRead = "nemo_wide_residual_read"
     public static let wideResidualWrite = "nemo_wide_residual_write"
     public static let gdpConvSilu = "nemo_gdp_conv_silu"
+    /// The GDP width-4 causal convolution over a whole block of positions, one
+    /// thread per channel walking the slots in order: the per-position form
+    /// was 24,576 launches over a 256-position prefill.
+    public static let gdpConvSiluSlots = "nemo_gdp_conv_silu_slots"
     public static let gdpGates = "nemo_gdp_gates"
     public static let l2Normalize = "nemo_l2_normalize"
     public static let gdpHouseholder = "nemo_gdp_householder"
@@ -193,7 +197,8 @@ nonisolated public enum NemoChonkKernels {
 
     public static let all: [String] = [
         mxfp8Dequantize, embeddingSeed, wideResidualRead, wideResidualWrite,
-        gdpConvSilu, gdpGates, l2Normalize, gdpHouseholder, gdpGatedNorm,
+        gdpConvSilu, gdpConvSiluSlots, gdpGates, l2Normalize, gdpHouseholder,
+        gdpGatedNorm,
         gdpGatedNormSlots,
         layerNorm, rmsNorm, rmsNormSlots, clampedRelu2, clampedRelu2Slots,
         indexerScores, sparseAttentionScores,
@@ -654,6 +659,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// Diagnostic seam: zero the routed accumulator one dispatch per position
     /// instead of one dispatch of `slots * count` threads.
     public var usesPerPositionClear = false
+
+    /// Diagnostic seam: run the GDP's width-4 causal convolution one dispatch
+    /// per position instead of one dispatch of `channels` threads walking the
+    /// block's slots in order.
+    public var usesPerPositionGDPConv = false
 
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
@@ -1911,34 +1921,34 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             dispatch(encoder, threads: slots * max(vHeads, betaWidth))
         }
 
-        // 3. The width-4 causal convolution over [q|k|v], per position. It is
-        //    RECURRENT -- position p's conv state is position p-1's output --
-        //    so this loop stays in slot order.
-        for slot in 0..<slots {
-            let slotQ = Self.slotOffset(slot, width: qDim)
-            let slotK = Self.slotOffset(slot, width: kDim)
-            let slotV = Self.slotOffset(slot, width: vDimTotal)
-            let slotConv = Self.slotOffset(slot, width: channels)
-
-            try encodeConvSegment(
-                encoder, weight: "layers.\(s).attention.q_conv1d.weight",
-                input: gdpQ, inputOffset: slotQ, channels: qDim,
-                stateOffset: 0, outputOffset: 0, outputByteOffset: slotConv,
-                state: gdpConvState[block.index]
-            )
-            try encodeConvSegment(
-                encoder, weight: "layers.\(s).attention.k_conv1d.weight",
-                input: gdpK, inputOffset: slotK, channels: kDim,
-                stateOffset: qDim, outputOffset: qDim, outputByteOffset: slotConv,
-                state: gdpConvState[block.index]
-            )
-            try encodeConvSegment(
-                encoder, weight: "layers.\(s).attention.v_conv1d.weight",
-                input: gdpV, inputOffset: slotV, channels: vDimTotal,
-                stateOffset: qDim + kDim, outputOffset: qDim + kDim,
-                outputByteOffset: slotConv, state: gdpConvState[block.index]
-            )
-        }
+        // 3. The width-4 causal convolution over [q|k|v], for the whole block
+        //    in three dispatches. The recurrence is per CHANNEL along the
+        //    sequence, so one thread per channel walks the block's slots in
+        //    order and does exactly the arithmetic the per-position kernel
+        //    did -- and as a per-position loop this was 24,576 launches over a
+        //    256-position prefill, the largest single consumer of the graph's
+        //    dispatches.
+        try encodeConvSegmentSlots(
+            encoder, weight: "layers.\(s).attention.q_conv1d.weight",
+            input: gdpQ, channels: qDim,
+            stateOffset: 0, outputOffset: 0,
+            inputSlotStride: qDim, outputSlotStride: channels,
+            state: gdpConvState[block.index], slots: slots
+        )
+        try encodeConvSegmentSlots(
+            encoder, weight: "layers.\(s).attention.k_conv1d.weight",
+            input: gdpK, channels: kDim,
+            stateOffset: qDim, outputOffset: qDim,
+            inputSlotStride: kDim, outputSlotStride: channels,
+            state: gdpConvState[block.index], slots: slots
+        )
+        try encodeConvSegmentSlots(
+            encoder, weight: "layers.\(s).attention.v_conv1d.weight",
+            input: gdpV, channels: vDimTotal,
+            stateOffset: qDim + kDim, outputOffset: qDim + kDim,
+            inputSlotStride: vDimTotal, outputSlotStride: channels,
+            state: gdpConvState[block.index], slots: slots
+        )
 
         // 4. L2-normalize the k vectors (kq) and the q vectors (qh), for the
         //    whole block in ONE dispatch each. Independent per position, so it
@@ -2033,29 +2043,59 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                        slots: slots)
     }
 
-    /// One segment of the width-4 causal convolution, then SiLU.
-    private func encodeConvSegment(
+    /// One segment of the width-4 causal convolution over a whole BLOCK of
+    /// positions, one thread per channel walking the block's slots in order.
+    ///
+    /// The recurrence is per CHANNEL along the sequence, so a thread per
+    /// channel does exactly the arithmetic the per-position kernel did, in
+    /// exactly the same order. `input` and `output` are slot-major;
+    /// `outputOffset` is the segment's offset WITHIN a slot.
+    private func encodeConvSegmentSlots(
         _ encoder: MTLComputeCommandEncoder,
         weight name: String,
-        input: MTLBuffer, inputOffset: Int = 0, channels: Int,
+        input: MTLBuffer, channels: Int,
         stateOffset: Int, outputOffset: Int,
-        outputByteOffset: Int = 0,
-        state: MTLBuffer
+        inputSlotStride: Int, outputSlotStride: Int,
+        state: MTLBuffer, slots: Int
     ) throws {
         let tensor = try weights.tensor(name)
         var weightOffset = tensor.offset
         var offset = UInt32(stateOffset)
         var outOffset = UInt32(outputOffset)
         var channelCount = UInt32(channels)
-        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpConvSilu))
-        encoder.setBuffer(input, offset: inputOffset, index: 0)
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpConvSiluSlots))
         encoder.setBuffer(tensor.buffer, offset: 0, index: 1)
         encoder.setBytes(&weightOffset, length: 8, index: 2)
         encoder.setBuffer(state, offset: 0, index: 3)
         encoder.setBytes(&offset, length: 4, index: 4)
-        encoder.setBuffer(gdpConv, offset: outputByteOffset, index: 5)
         encoder.setBytes(&outOffset, length: 4, index: 6)
         encoder.setBytes(&channelCount, length: 4, index: 7)
+        if usesPerPositionGDPConv {
+            // The old schedule: one dispatch of `channels` threads per
+            // position, the input and the output addressed by a buffer offset.
+            // `slots` is 1 and the strides are unused, so the kernel's
+            // `slot * stride` term is zero.
+            var one: UInt32 = 1
+            encoder.setBytes(&one, length: 4, index: 8)
+            encoder.setBytes(&one, length: 4, index: 9)
+            encoder.setBytes(&one, length: 4, index: 10)
+            for slot in 0..<slots {
+                encoder.setBuffer(
+                    input, offset: Self.slotOffset(slot, width: inputSlotStride), index: 0)
+                encoder.setBuffer(
+                    gdpConv, offset: Self.slotOffset(slot, width: outputSlotStride), index: 5)
+                dispatch(encoder, threads: channels)
+            }
+            return
+        }
+        var inStride = UInt32(inputSlotStride)
+        var outStride = UInt32(outputSlotStride)
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBuffer(gdpConv, offset: 0, index: 5)
+        encoder.setBytes(&inStride, length: 4, index: 8)
+        encoder.setBytes(&outStride, length: 4, index: 9)
+        encoder.setBytes(&slotCount, length: 4, index: 10)
         dispatch(encoder, threads: channels)
     }
 

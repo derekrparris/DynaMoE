@@ -18105,6 +18105,57 @@ kernel void nemo_gdp_conv_silu(
     output[outputOffset + c] = acc / (1.0f + exp(-acc));
 }
 
+/// The GDP width-4 causal convolution over a whole BLOCK of positions, ONE
+/// THREAD PER CHANNEL walking the block's slots in order.
+///
+/// The per-position form dispatched this once per slot -- 24,576 launches over
+/// a 256-position prefill, the largest single consumer of the graph's
+/// dispatches. The recurrence is per CHANNEL along the sequence: channel c's
+/// state after position p is position p-1's output for that channel, and the
+/// channels are independent. So one thread per channel can walk the block's
+/// slots in slot order and do exactly the arithmetic the per-position kernel
+/// did, in exactly the same order -- the state is a single buffer per block
+/// and the input and output are slot-major, so the slot is a byte offset.
+///
+/// A decode position is `slots = 1` and one iteration.
+kernel void nemo_gdp_conv_silu_slots(
+    device const float* input [[buffer(0)]],
+    device const uchar* weight [[buffer(1)]],
+    constant uint64_t& weightOffset [[buffer(2)]],
+    device float* state [[buffer(3)]],
+    constant uint32_t& stateOffset [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint32_t& outputOffset [[buffer(6)]],
+    constant uint32_t& channels [[buffer(7)]],
+    constant uint32_t& inputSlotStride [[buffer(8)]],
+    constant uint32_t& outputSlotStride [[buffer(9)]],
+    constant uint32_t& slots [[buffer(10)]],
+    uint c [[thread_position_in_grid]]
+) {
+    if (c >= channels) return;
+    uint64_t wBase = weightOffset + (uint64_t)c * 8u;
+    float w0 = read_bf16_unaligned(weight + wBase + 0u);
+    float w1 = read_bf16_unaligned(weight + wBase + 2u);
+    float w2 = read_bf16_unaligned(weight + wBase + 4u);
+    float w3 = read_bf16_unaligned(weight + wBase + 6u);
+    uint sBase = (stateOffset + c) * 3u;
+    float s0 = state[sBase + 0u];
+    float s1 = state[sBase + 1u];
+    float s2 = state[sBase + 2u];
+    for (uint slot = 0; slot < slots; slot++) {
+        float x = input[(uint64_t)slot * inputSlotStride + c];
+        float acc = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+        output[(uint64_t)slot * outputSlotStride + outputOffset + c] =
+            acc / (1.0f + exp(-acc));
+    }
+    state[sBase + 0u] = s0;
+    state[sBase + 1u] = s1;
+    state[sBase + 2u] = s2;
+}
+
 /// `log1p(t)` for a non-negative `t`: the series below 1e-3 (where `log(1+t)`
 /// loses the low bits), `log(1+t)` above. Metal has no `log1p`.
 inline float nemo_log1p(float t) {

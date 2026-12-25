@@ -1746,27 +1746,40 @@ the slot-major buffers make the slot a byte offset -- so the two arms are the
 same numbers and the A/B is of the SCHEDULE only.
 
 Measured (`testTheBatchedWideResidualRead`, 6 rounds, interleaved, all
-toggles): **2.77 -> 2.43 s, 1.137x**, dispatches **196,025 -> 90,969**
-(delta -105,056), logits max abs **0.0**. Isolated, the batched wide-residual
+toggles): **2.71 -> 2.35 s, 1.154x**, dispatches **196,025 -> 69,465**
+(delta -126,560), logits max abs **0.0**. Isolated, the batched wide-residual
 read is 7.83x (0.0637 -> 0.0081 ms for a block of eight). The calibrated block
 parity gate got BETTER: logits max abs 0.237 -> 0.1425, hidden 0.406 -> 0.25.
 
-The ten batched kernels, and what each is worth on its own
+The eleven batched kernels, and what each is worth on its own
 (`testWhichBatchedKernelPays`: revert ONE toggle at a time from the
 all-batched arm, 4 rounds, min of 4):
 
 | kernel | dispatches | reverting it costs |
 |---|---:|---:|
-| `nemo_wide_residual_read` | 25,856 -> 3,232 | 1.077x |
-| `nemo_wide_residual_write` | 18,432 -> 2,304 | 1.014x |
+| `nemo_wide_residual_read` | 25,856 -> 3,232 | 1.078x |
+| `nemo_gdp_conv_silu_slots` | 24,576 -> 3,072 | 1.016x |
+| `nemo_wide_residual_write` | 18,432 -> 2,304 | 1.012x |
 | `nemo_l2_normalize` | 16,384 -> 2,048 | 1.011x |
-| `nemo_gdp_gates` | 8,192 -> 1,024 | 1.009x |
-| `nemo_store_rows` (sparse cache write) | 13,312 -> 1,664 | 1.009x |
-| `nemo_clamped_relu2_slots` | 8,192 -> 1,024 | 1.008x |
 | `nemo_rms_norm_slots` | 7,168 -> 896 | 1.008x |
-| `nemo_gdp_gated_norm_slots` | 8,192 -> 1,024 | 1.007x |
-| `nemo_clear_slots` (routed accumulator) | 7,168 -> 896 | 1.006x |
-| `nemo_vector_add_slots` (MoE shared fold) | 7,168 -> 896 | 1.006x |
+| `nemo_gdp_gates` | 8,192 -> 1,024 | 1.007x |
+| `nemo_clamped_relu2_slots` | 8,192 -> 1,024 | 1.006x |
+| `nemo_gdp_gated_norm_slots` | 8,192 -> 1,024 | 1.006x |
+| `nemo_store_rows` (sparse cache write) | 13,312 -> 1,664 | 1.004x |
+| `nemo_vector_add_slots` (MoE shared fold) | 7,168 -> 896 | 1.003x |
+| `nemo_clear_slots` (routed accumulator) | 7,168 -> 896 | 1.003x |
+
+**The conv is the largest single win, and it is the one that looked
+recurrent.** `nemo_gdp_conv_silu` was the top consumer at 24,576 dispatches,
+and the plan had it down as un-batchable because "position p's conv state is
+position p-1's output". That is true per CHANNEL, not per dispatch: channel
+c's state after position p is position p-1's output for that channel, and the
+channels are independent. So one thread per channel walks the block's slots in
+slot order and does exactly the arithmetic the per-position kernel did, in
+exactly the same order -- `nemo_gdp_conv_silu_slots`, three dispatches per GDP
+block instead of 3 x `slots`. The state is a single buffer per block and the
+input and output are slot-major, so the slot is a byte offset. Bit-identical
+(logits max abs 0.0).
 
 `nemo_gdp_gates` reads only the decay and beta-logit projections, nothing
 recurrent, so it moved out of the per-position loop. `nemo_gdp_gated_norm_slots`
@@ -1782,12 +1795,16 @@ the MoE block's shared-expert fold, and the MoE output store rides the same
 and the dense FFN; `nemo_rms_norm_slots` is the routed norm, one threadgroup
 per position.
 
-**What was NOT batched, and why.** `nemo_gdp_conv_silu` (24,576) and
-`nemo_gdp_householder` (8,192) are RECURRENT -- position p's conv state and
-Householder state are position p-1's output -- so they stay per position and
-in slot order. `nemo_clamped_relu2` (the per-group expert form) is inside the
-routed experts' group loop, where the slot count is the group's, not the
-block's.
+**What was NOT batched, and why.** `nemo_gdp_householder` (8,192) is the last
+one: its state is a `[vHeads][vDim][qkDim]` matrix per head, and the
+recurrence is over the whole matrix -- position p's state is position p-1's
+output for every element -- so a thread per element would have to walk the
+slots in order exactly as the conv does, but the kernel's inner loop is a
+128-deep dependent chain over `qkDim` per Householder step and the plan's own
+measurement (`nemo_gdp_householder` at 13 GB/s) says it is bound by that
+chain, not by the dispatch. `nemo_clamped_relu2` (the per-group expert form)
+is inside the routed experts' group loop, where the slot count is the group's,
+not the block's.
 
 **The A/B reference arm is the thing that has to be right.** Two of the nine
 batched kernels needed the same fix to their per-position arm, and both times
@@ -1825,9 +1842,9 @@ reason, and the bit-identity assertion is what caught it.
 
 **What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
 ms) is still the smallest of the levers and the one with the most parity
-surface. `nemo_gdp_conv_silu` (24,576) and `nemo_gdp_householder` (8,192) are
-the two largest remaining dispatch consumers, and both are recurrent. The
-routed experts are still ~0.96 s of the 2.43 s wall.
+surface. `nemo_gdp_householder` (8,192) is the largest remaining dispatch
+consumer and it is bound by its own 128-deep dependent chain. The routed
+experts are still ~0.96 s of the 2.35 s wall.
 
 
 ## 5. Verification commands
