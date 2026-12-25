@@ -1242,6 +1242,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
                 forward.usesPerPositionWideResidualRead = arm
                 forward.usesPerPositionWideResidualWrite = arm
                 forward.usesPerPositionL2Normalize = arm
+                forward.usesPerPositionGDPGates = arm
                 forward.recordsStageTiming = round == 0
                 forward.resetStageTiming()
                 let started = CFAbsoluteTimeGetCurrent()
@@ -1269,6 +1270,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         forward.usesPerPositionWideResidualRead = true
         forward.usesPerPositionWideResidualWrite = true
         forward.usesPerPositionL2Normalize = true
+        forward.usesPerPositionGDPGates = true
         var perPositionLogits: [Float] = []
         for (position, token) in tokens.enumerated() {
             if position == positions - 1 {
@@ -1281,6 +1283,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         forward.usesPerPositionWideResidualRead = false
         forward.usesPerPositionWideResidualWrite = false
         forward.usesPerPositionL2Normalize = false
+        forward.usesPerPositionGDPGates = false
         var batchedLogits: [Float] = []
         for (position, token) in tokens.enumerated() {
             if position == positions - 1 {

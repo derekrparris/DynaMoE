@@ -18113,7 +18113,14 @@ inline float nemo_log1p(float t) {
 }
 
 /// The GDP gates: `alpha = exp(-exp(A_log) * softplus(decay + dt_bias))`,
-/// `beta = sigmoid(beta_logits)`.
+/// `beta = sigmoid(beta_logits)`, for a whole block in ONE dispatch.
+///
+/// The per-position form was one dispatch of `max(vHeads, totalBeta)` = 72
+/// threads per slot -- 8,192 launches over a 256-position prefill, each one
+/// two warps on a 40-core GPU. `slots * max(vHeads, totalBeta)` threads with
+/// the slot as the high part of the index is the same arithmetic: the decay,
+/// beta-logit, alpha and beta buffers are slot-major, so the slot is a byte
+/// offset. A decode position is `slots = 1`.
 kernel void nemo_gdp_gates(
     device const float* decay [[buffer(0)]],
     device const float* betaLogits [[buffer(1)]],
@@ -18125,16 +18132,26 @@ kernel void nemo_gdp_gates(
     device float* beta [[buffer(7)]],
     constant uint32_t& vHeads [[buffer(8)]],
     constant uint32_t& totalBeta [[buffer(9)]],
+    constant uint32_t& slots [[buffer(10)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid < vHeads) {
-        float x = decay[gid] + read_bf16_unaligned(dtBias + dtBiasOffset + (uint64_t)gid * 2u);
-        float a = read_bf16_unaligned(aLog + aLogOffset + (uint64_t)gid * 2u);
+    uint perSlot = max(vHeads, totalBeta);
+    uint slot = gid / perSlot;
+    if (slot >= slots) return;
+    uint local = gid % perSlot;
+    device const float* slotDecay = decay + (uint64_t)slot * vHeads;
+    device const float* slotBetaLogits = betaLogits + (uint64_t)slot * totalBeta;
+    device float* slotAlpha = alpha + (uint64_t)slot * vHeads;
+    device float* slotBeta = beta + (uint64_t)slot * totalBeta;
+    if (local < vHeads) {
+        float x = slotDecay[local]
+            + read_bf16_unaligned(dtBias + dtBiasOffset + (uint64_t)local * 2u);
+        float a = read_bf16_unaligned(aLog + aLogOffset + (uint64_t)local * 2u);
         float sp = x <= 20.0f ? nemo_log1p(exp(x)) : x;
-        alpha[gid] = exp(-exp(a) * sp);
+        slotAlpha[local] = exp(-exp(a) * sp);
     }
-    if (gid < totalBeta) {
-        beta[gid] = 1.0f / (1.0f + exp(-betaLogits[gid]));
+    if (local < totalBeta) {
+        slotBeta[local] = 1.0f / (1.0f + exp(-slotBetaLogits[local]));
     }
 }
 

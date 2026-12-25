@@ -602,6 +602,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// instead of one dispatch of `slots * vectors` threadgroups.
     public var usesPerPositionL2Normalize = false
 
+    /// Diagnostic seam: run the GDP's gates one dispatch per position instead
+    /// of one dispatch of `slots * max(vHeads, totalBeta)` threads.
+    public var usesPerPositionGDPGates = false
+
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
     /// shape the graph had before the identity skip.
@@ -1821,9 +1825,46 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var epsilon = config.normEps
         let normLanes = 64
 
-        // 2-3. The width-4 causal convolution over [q|k|v] and the gates, per
-        //      position. Both are RECURRENT -- position p's conv state is
-        //      position p-1's output -- so this loop stays in slot order.
+        // 2. The gates, for the whole block in ONE dispatch. They read the
+        //    decay and beta-logit projections and nothing recurrent, so they
+        //    do not belong in the per-position loop -- and as a per-position
+        //    dispatch they were 8,192 launches of 72 threads each.
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpGates))
+        encoder.setBuffer(aLog.buffer, offset: 0, index: 2)
+        encoder.setBytes(&aLogOffset, length: 8, index: 3)
+        encoder.setBuffer(dtBias.buffer, offset: 0, index: 4)
+        encoder.setBytes(&dtBiasOffset, length: 8, index: 5)
+        encoder.setBytes(&vHeadCount, length: 4, index: 8)
+        encoder.setBytes(&totalBeta, length: 4, index: 9)
+        if usesPerPositionGDPGates {
+            // The old schedule: one dispatch of `max(vHeads, totalBeta)`
+            // threads per position, the slot addressed by a buffer offset.
+            var one: UInt32 = 1
+            encoder.setBytes(&one, length: 4, index: 10)
+            for slot in 0..<slots {
+                encoder.setBuffer(
+                    gdpDecay, offset: Self.slotOffset(slot, width: vHeads), index: 0)
+                encoder.setBuffer(
+                    gdpBetaLogits, offset: Self.slotOffset(slot, width: betaWidth), index: 1)
+                encoder.setBuffer(
+                    gdpAlpha, offset: Self.slotOffset(slot, width: vHeads), index: 6)
+                encoder.setBuffer(
+                    gdpBeta, offset: Self.slotOffset(slot, width: betaWidth), index: 7)
+                dispatch(encoder, threads: max(vHeads, betaWidth))
+            }
+        } else {
+            var gateSlots = UInt32(slots)
+            encoder.setBuffer(gdpDecay, offset: 0, index: 0)
+            encoder.setBuffer(gdpBetaLogits, offset: 0, index: 1)
+            encoder.setBuffer(gdpAlpha, offset: 0, index: 6)
+            encoder.setBuffer(gdpBeta, offset: 0, index: 7)
+            encoder.setBytes(&gateSlots, length: 4, index: 10)
+            dispatch(encoder, threads: slots * max(vHeads, betaWidth))
+        }
+
+        // 3. The width-4 causal convolution over [q|k|v], per position. It is
+        //    RECURRENT -- position p's conv state is position p-1's output --
+        //    so this loop stays in slot order.
         for slot in 0..<slots {
             let slotQ = Self.slotOffset(slot, width: qDim)
             let slotK = Self.slotOffset(slot, width: kDim)
@@ -1848,23 +1889,6 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 stateOffset: qDim + kDim, outputOffset: qDim + kDim,
                 outputByteOffset: slotConv, state: gdpConvState[block.index]
             )
-
-            encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpGates))
-            encoder.setBuffer(
-                gdpDecay, offset: Self.slotOffset(slot, width: vHeads), index: 0)
-            encoder.setBuffer(
-                gdpBetaLogits, offset: Self.slotOffset(slot, width: betaWidth), index: 1)
-            encoder.setBuffer(aLog.buffer, offset: 0, index: 2)
-            encoder.setBytes(&aLogOffset, length: 8, index: 3)
-            encoder.setBuffer(dtBias.buffer, offset: 0, index: 4)
-            encoder.setBytes(&dtBiasOffset, length: 8, index: 5)
-            encoder.setBuffer(
-                gdpAlpha, offset: Self.slotOffset(slot, width: vHeads), index: 6)
-            encoder.setBuffer(
-                gdpBeta, offset: Self.slotOffset(slot, width: betaWidth), index: 7)
-            encoder.setBytes(&vHeadCount, length: 4, index: 8)
-            encoder.setBytes(&totalBeta, length: 4, index: 9)
-            dispatch(encoder, threads: max(vHeads, betaWidth))
         }
 
         // 4. L2-normalize the k vectors (kq) and the q vectors (qh), for the
