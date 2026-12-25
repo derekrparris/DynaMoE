@@ -591,6 +591,93 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         return slot
     }
 
+    /// Fills every expert of a block in ONE parallel read, so the existing
+    /// `slot(...)` lookups then hit.
+    ///
+    /// `slot(...)` holds the arena lock across its `pread`, so a block's ~47
+    /// experts fill one at a time: 9.45 GB at 34.6 GB/s against a 587 GB/s
+    /// DRAM ceiling, with the GPU idle behind the router flush
+    /// (`testTheArenaFillsShareOfTheWall`: 273 ms, 11.7% of the wall). The
+    /// reader already parallelises the four ranges of ONE expert; collecting
+    /// the ranges of every miss in the block and reading them in one
+    /// `concurrentPerform` is the same bytes and the same slots, read at once.
+    ///
+    /// The slot bookkeeping is `slot(...)`'s own (`take`, the counters, the
+    /// LRU push), so the hit/miss pattern and the eviction order are the
+    /// serial path's. Only the disk read is batched.
+    public func prefill(
+        layer: Int, experts: [Int],
+        offsets: (Int) -> NemoChonkExpertOffsets?,
+        reader: NemoChonkArenaShardReader
+    ) throws {
+        lock.lock()
+        var pending: [(slot: Int, offsets: NemoChonkExpertOffsets)] = []
+        var seen = Set<Int>()
+        for expert in experts where seen.insert(expert).inserted {
+            // A block whose misses exceed the capacity would have `take`
+            // evict a slot already reserved above, so two pending entries
+            // would share one slot. Fall back to the serial path rather than
+            // alias two experts onto one slot.
+            if pending.count >= capacity { break }
+            guard let resolved = offsets(expert) else { continue }
+            // `isResident`, not `resident`: the hit is counted and the LRU
+            // touched by the `slot(...)` lookup that follows, and counting it
+            // here too would double the hit rate.
+            if isResident(layer: layer, expert: expert) { continue }
+            counters.misses += 1
+            if recordsMissComposition {
+                let key = layer * 65_536 + expert
+                if touchedPairs.insert(key).inserted {
+                    counters.firstTouchMisses += 1
+                } else {
+                    counters.refetchMisses += 1
+                }
+            }
+            pending.append((take(layer: layer, expert: expert), resolved))
+        }
+        lock.unlock()
+        guard !pending.isEmpty, !skipsExpertFill else { return }
+
+        let base = slotBuffer.contents()
+        var ranges: [NemoChonkArenaShardReader.Range] = []
+        ranges.reserveCapacity(pending.count * 4)
+        for entry in pending {
+            let slotBase = base.advanced(by: entry.slot * geometry.slotBytes)
+            let o = entry.offsets
+            ranges.append(NemoChonkArenaShardReader.Range(
+                shard: o.w1WeightShard, fileOffset: o.w1WeightOffset,
+                destination: slotBase.advanced(by: geometry.w1WeightOffset),
+                length: geometry.w1WeightBytes))
+            ranges.append(NemoChonkArenaShardReader.Range(
+                shard: o.w1ScaleShard, fileOffset: o.w1ScaleOffset,
+                destination: slotBase.advanced(by: geometry.w1ScaleOffset),
+                length: geometry.w1ScaleBytes))
+            ranges.append(NemoChonkArenaShardReader.Range(
+                shard: o.w2WeightShard, fileOffset: o.w2WeightOffset,
+                destination: slotBase.advanced(by: geometry.w2WeightOffset),
+                length: geometry.w2WeightBytes))
+            ranges.append(NemoChonkArenaShardReader.Range(
+                shard: o.w2ScaleShard, fileOffset: o.w2ScaleOffset,
+                destination: slotBase.advanced(by: geometry.w2ScaleOffset),
+                length: geometry.w2ScaleBytes))
+        }
+        let started = DispatchTime.now().uptimeNanoseconds
+        let read: Int
+        do {
+            read = try reader.read(ranges)
+        } catch {
+            // A reservation whose bytes never arrived must not read as a
+            // resident expert: the next lookup would be a HIT on another
+            // expert's weights.
+            evictAll()
+            throw error
+        }
+        lock.lock()
+        counters.preadNanoseconds += DispatchTime.now().uptimeNanoseconds - started
+        counters.bytesRead += UInt64(read)
+        lock.unlock()
+    }
+
     public func evictAll() {
         lock.lock()
         defer { lock.unlock() }

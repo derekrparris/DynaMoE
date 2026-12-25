@@ -1920,12 +1920,29 @@ what makes it the next lever rather than the router top-k -- the router's 128
 ms is a round trip that a device-side top-k would remove, but the fill is
 twice as large and the overlap is a scheduling change, not a parity surface.
 
-**What is left.** The arena fill (273 ms, 11.7% of the wall, 9.45 GB at 34.6
-GB/s, serialized behind the router flush) is the largest item. The device-side
-router top-k (~128 ms, 928 flushes at 0.138 ms) is the next, and the one with
-the most parity surface. The routed experts are still ~0.96 s of the 2.25 s
-wall, at their measured ceiling. The dispatch count is now 52,441, of which
-13,696 (24.4%) is the dense GEMV's own one-per-row grid.
+**The fill batches too (1.059x).** `slot(...)` holds the arena lock across its
+`pread`, so a block's ~47 experts filled one at a time. `prefill(layer:experts:
+offsets:reader:)` collects every miss's ranges and reads them in ONE
+`concurrentPerform` (the reader already parallelised the four ranges of ONE
+expert); the slot bookkeeping is `slot(...)`'s own (`take`, the counters, the
+LRU push), so the hit/miss pattern and the eviction order are the serial
+path's and the A/B is of the READ SCHEDULE only. `usesSerialExpertFill` is the
+revert toggle. A block whose misses exceed the capacity breaks out to the
+serial path rather than letting `take` evict a slot already reserved in the
+pending list.
+
+Measured (`testTheArenaFillsShareOfTheWall`, 6 rounds, interleaved, arena
+evicted and counters reset per arm): serial 2.37 s, batched 2.24 s, skipped
+2.09 s -- **1.059x, 131 ms saved**; the fill is now 155 ms of the 2.24 s wall
+(6.9%), 9.55 GB read. The batched A/B is unchanged in shape: 2.67 -> 2.19 s,
+**1.219x**, dispatches 196,025 -> 52,441, logits max abs 0.0. Parity numbers
+unchanged (logits max abs 0.1425, hidden 0.25).
+
+**What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
+ms) is the last lever on the list, and the one with the most parity surface.
+The routed experts are still ~0.96 s of the 2.19 s wall, at their measured
+ceiling. The dispatch count is 52,441, of which 13,696 (24.4%) is the dense
+GEMV's own one-per-row grid.
 
 
 ## 5. Verification commands

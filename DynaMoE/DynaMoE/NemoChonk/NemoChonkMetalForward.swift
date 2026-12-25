@@ -600,6 +600,18 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             + parts.joined(separator: ", ")
     }
 
+    /// Diagnostic seam: fill the block's expert slots one `pread` at a time
+    /// (the serial form) instead of in one parallel read.
+    ///
+    /// `NemoChonkExpertArena.slot` holds the arena lock across its `pread`, so
+    /// a block's ~47 experts fill one at a time -- 9.45 GB at 34.6 GB/s with
+    /// the GPU idle behind the router flush (`testTheArenaFillsShareOfTheWall`:
+    /// 273 ms, 11.7% of the wall). The batched form collects every miss's
+    /// ranges and reads them in one `concurrentPerform`; the slot bookkeeping
+    /// is the serial path's own, so the hit/miss pattern and the eviction
+    /// order are identical and the A/B is of the READ SCHEDULE only.
+    public var usesSerialExpertFill = false
+
     /// Diagnostic seam: run the routed experts through the GROUPED kernels --
     /// one dispatch per slot count S covers every expert group of the block
     /// that has that S, instead of one dispatch per group.
@@ -2872,6 +2884,24 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             to: Float.self, capacity: groups.count * blockSlots)
         let idPointer = groupIds.contents().bindMemory(
             to: Int32.self, capacity: groups.count)
+
+        // Fill every miss in the block in ONE parallel read, so the lookups
+        // below hit. Serial, `slot(...)` holds the arena lock across its
+        // `pread`: ~47 experts one at a time, 9.45 GB at 34.6 GB/s with the
+        // GPU idle behind the router flush.
+        if !usesSerialExpertFill, let arena = expertArena, let reader = arenaReader {
+            let arenaStarted = DispatchTime.now().uptimeNanoseconds
+            try arena.prefill(
+                layer: ffnIndex, experts: groups.map(\.expert),
+                offsets: { [weak self] expert in
+                    self?.expertOffsets(layer: ffnIndex, expert: expert)
+                },
+                reader: reader
+            )
+            if recordsStageTiming {
+                hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
+            }
+        }
 
         // Resolve every group's banks once.
         var banks: [(w1: NemoChonkExpertBank, w2: NemoChonkExpertBank)] = []

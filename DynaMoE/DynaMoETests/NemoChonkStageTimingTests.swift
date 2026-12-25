@@ -1611,33 +1611,40 @@ final class NemoChonkStageTimingTests: XCTestCase {
 
         var withFill: [Double] = []
         var without: [Double] = []
+        var batched: [Double] = []
         var withBytes: UInt64 = 0
         for round in 0..<6 {
-            for skip in [false, true] {
+            for arm in 0..<3 {
                 forward.reset()
                 arena.evictAll()
                 arena.resetCounters()
-                arena.skipsExpertFill = skip
+                arena.skipsExpertFill = arm == 1
+                forward.usesSerialExpertFill = arm == 2
                 forward.recordsStageTiming = false
                 let started = CFAbsoluteTimeGetCurrent()
                 try run()
                 let elapsed = CFAbsoluteTimeGetCurrent() - started
-                if skip { without.append(elapsed) } else {
-                    withFill.append(elapsed)
+                switch arm {
+                case 0:
+                    batched.append(elapsed)
                     withBytes = arena.statistics.bytesRead
+                case 1: without.append(elapsed)
+                default: withFill.append(elapsed)
                 }
             }
-            let a = withFill.min()!, b = without.min()!
-            print(String(format: "🔎 [nemochonk arena fill] round %d: with %.2f s, "
-                         + "skipped %.2f s, delta %.0f ms", round, a, b, (a - b) * 1000))
+            let a = withFill.min()!, b = without.min()!, c = batched.min()!
+            print(String(format: "🔎 [nemochonk arena fill] round %d: serial %.2f s, "
+                         + "batched %.2f s, skipped %.2f s", round, a, c, b))
         }
-        let a = withFill.min()!, b = without.min()!
+        let a = withFill.min()!, b = without.min()!, c = batched.min()!
         let gigabytes = Double(withBytes) / 1_073_741_824
-        print(String(format: "🔎 [nemochonk arena fill] %.2f s of %.2f s (%.1f%% of the wall), "
-                     + "%.2f s without it; %.2f GB read in %.0f ms (%.1f GB/s)",
-                     a - b, a, 100 * (a - b) / a, b,
-                     gigabytes, (a - b) * 1000, gigabytes / (a - b)))
+        print(String(format: "🔎 [nemochonk arena fill] serial %.2f s, batched %.2f s, "
+                     + "skipped %.2f s; %.2f GB read", a, c, b, gigabytes))
+        print(String(format: "🔎 [nemochonk arena fill] batched vs serial: %.3fx, "
+                     + "%.0f ms saved; the fill is %.0f ms of the %.2f s wall (%.1f%%)",
+                     a / c, (a - c) * 1000, (c - b) * 1000, c, 100 * (c - b) / c))
         arena.skipsExpertFill = false
+        forward.usesSerialExpertFill = false
         XCTAssertGreaterThan(a, 0)
     }
 }
