@@ -18450,6 +18450,49 @@ kernel void nemo_layer_norm(
     }
 }
 
+/// LayerNorm with bias over `slots` positions, ONE THREADGROUP PER SLOT.
+///
+/// The per-position form dispatched this once per slot -- 4,096 launches over
+/// a 256-position prefill (the indexer's two norms, 8 sparse blocks x 2 x
+/// `slots`). Both buffers are slot-major, so the slot is a byte offset and
+/// every threadgroup still owns its own reduction and its own `shared` array.
+/// A decode position is `slots = 1`.
+kernel void nemo_layer_norm_slots(
+    device const float* input [[buffer(0)]],
+    device const uchar* weight [[buffer(1)]],
+    constant uint64_t& weightOffset [[buffer(2)]],
+    device const uchar* bias [[buffer(3)]],
+    constant uint64_t& biasOffset [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint32_t& dim [[buffer(6)]],
+    constant float& eps [[buffer(7)]],
+    constant uint32_t& stride [[buffer(8)]],
+    constant uint32_t& slots [[buffer(9)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    if (slot >= slots) return;
+    device const float* in = input + (uint64_t)slot * stride;
+    device float* out = output + (uint64_t)slot * stride;
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) sum += in[i];
+    float mean = threadgroup_reduce_sum(sum, shared, tid, tgSize) / (float)dim;
+    float variance = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) {
+        float d = in[i] - mean;
+        variance += d * d;
+    }
+    float var = threadgroup_reduce_sum(variance, shared, tid, tgSize) / (float)dim;
+    float inv = 1.0f / sqrt(var + eps);
+    for (uint i = tid; i < dim; i += tgSize) {
+        float w = read_bf16_unaligned(weight + weightOffset + (uint64_t)i * 2u);
+        float b = read_bf16_unaligned(bias + biasOffset + (uint64_t)i * 2u);
+        out[i] = (in[i] - mean) * inv * w + b;
+    }
+}
+
 /// RMSNorm with a BF16 gain, output rounded to BF16 (the routed-expert norm).
 kernel void nemo_rms_norm(
     device const float* input [[buffer(0)]],

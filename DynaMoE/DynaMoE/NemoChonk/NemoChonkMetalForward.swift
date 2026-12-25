@@ -100,6 +100,9 @@ nonisolated public enum NemoChonkKernels {
     /// launches over a 256-position prefill.
     public static let gdpGatedNormSlots = "nemo_gdp_gated_norm_slots"
     public static let layerNorm = "nemo_layer_norm"
+    /// LayerNorm with bias over `slots` positions in one dispatch, one
+    /// threadgroup per slot: the indexer's two norms ran once per position.
+    public static let layerNormSlots = "nemo_layer_norm_slots"
     public static let rmsNorm = "nemo_rms_norm"
     /// The RMSNorm over `slots` vectors in one dispatch, one threadgroup per
     /// position: the routed norm ran once per position.
@@ -208,7 +211,7 @@ nonisolated public enum NemoChonkKernels {
         gdpConvSilu, gdpConvSiluSlots, gdpGates, l2Normalize, gdpHouseholder,
         gdpHouseholderSlots, gdpGatedNorm,
         gdpGatedNormSlots,
-        layerNorm, rmsNorm, rmsNormSlots, clampedRelu2, clampedRelu2Slots,
+        layerNorm, layerNormSlots, rmsNorm, rmsNormSlots, clampedRelu2, clampedRelu2Slots,
         indexerScores, sparseAttentionScores,
         softmaxRows, sparseAttentionValues, sparseAttentionValuesRows, storeRow, storeRows,
         moeRouter, moeRouterSlots, mxfp4Gemv,
@@ -687,6 +690,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// Diagnostic seam: run the MoE router one dispatch per position instead
     /// of one dispatch of `slots` threadgroups.
     public var usesPerPositionRouter = false
+
+    /// Diagnostic seam: run the indexer's LayerNorms one dispatch per position
+    /// instead of one dispatch of `slots` threadgroups.
+    public var usesPerPositionLayerNorm = false
 
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
@@ -2265,17 +2272,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         try encodeGemv(encoder, weight: "layers.\(s).attention.wv.weight",
                        inDim: dim, outDim: kvDim, input: input, output: sparseV, slots: slots)
 
-        // 2. The indexer's projections.
-        for slot in 0..<slots {
-            try encodeLayerNorm(
-                encoder, input: input, output: indexerQIn,
-                inputOffset: Self.slotOffset(slot, width: dim),
-                outputOffset: Self.slotOffset(slot, width: dim),
-                weight: "layers.\(s).attention.indexer.q_input_norm.weight",
-                bias: "layers.\(s).attention.indexer.q_input_norm.bias",
-                dim: dim, eps: dsa.normEps
-            )
-        }
+        // 2. The indexer's projections. The q input norm is one dispatch of
+        //    `slots` threadgroups -- as a per-position loop it was 2,048
+        //    launches of one threadgroup each.
+        try encodeLayerNormSlots(
+            encoder, input: input, output: indexerQIn,
+            weight: "layers.\(s).attention.indexer.q_input_norm.weight",
+            bias: "layers.\(s).attention.indexer.q_input_norm.bias",
+            dim: dim, eps: dsa.normEps, stride: dim, slots: slots
+        )
         try encodeGemv(encoder, weight: "layers.\(s).attention.indexer.wq_b.weight",
                        inDim: dim, outDim: indexerQWidth,
                        input: indexerQIn, output: indexerQ, slots: slots)
@@ -2285,16 +2290,12 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         try encodeGemv(encoder, weight: "layers.\(s).attention.indexer.weights_proj.weight",
                        inDim: dim, outDim: dsa.nHeads, input: input,
                        output: indexerW, slots: slots)
-        for slot in 0..<slots {
-            try encodeLayerNorm(
-                encoder, input: indexerKRaw, output: indexerK,
-                inputOffset: Self.slotOffset(slot, width: dsa.headDim),
-                outputOffset: Self.slotOffset(slot, width: dsa.headDim),
-                weight: "layers.\(s).attention.indexer.k_norm.weight",
-                bias: "layers.\(s).attention.indexer.k_norm.bias",
-                dim: dsa.headDim, eps: dsa.normEps
-            )
-        }
+        try encodeLayerNormSlots(
+            encoder, input: indexerKRaw, output: indexerK,
+            weight: "layers.\(s).attention.indexer.k_norm.weight",
+            bias: "layers.\(s).attention.indexer.k_norm.bias",
+            dim: dsa.headDim, eps: dsa.normEps, stride: dsa.headDim, slots: slots
+        )
 
         let weightsScale = (1 / sqrtf(Float(dsa.headDim))) * (1 / sqrtf(Float(dsa.nHeads)))
         var nHeadCount = UInt32(dsa.nHeads)
@@ -2511,12 +2512,16 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         dispatch(encoder, threads: slots * count)
     }
 
-    private func encodeLayerNorm(
+    /// LayerNorm with bias over `slots` positions, ONE THREADGROUP PER SLOT.
+    ///
+    /// The per-position form dispatched this once per slot -- 4,096 launches
+    /// over a 256-position prefill (the indexer's two norms). Both buffers are
+    /// slot-major, so the slot is a byte offset.
+    private func encodeLayerNormSlots(
         _ encoder: MTLComputeCommandEncoder,
         input: MTLBuffer, output: MTLBuffer,
-        inputOffset: Int = 0, outputOffset: Int = 0,
         weight weightName: String, bias biasName: String,
-        dim: Int, eps: Float
+        dim: Int, eps: Float, stride: Int, slots: Int
     ) throws {
         let weight = try weights.tensor(weightName)
         let bias = try weights.tensor(biasName)
@@ -2525,17 +2530,35 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var dimension = UInt32(dim)
         var epsilon = eps
         let lanes = 256
-        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.layerNorm))
-        encoder.setBuffer(input, offset: inputOffset, index: 0)
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.layerNormSlots))
         encoder.setBuffer(weight.buffer, offset: 0, index: 1)
         encoder.setBytes(&weightOffset, length: 8, index: 2)
         encoder.setBuffer(bias.buffer, offset: 0, index: 3)
         encoder.setBytes(&biasOffset, length: 8, index: 4)
-        encoder.setBuffer(output, offset: outputOffset, index: 5)
         encoder.setBytes(&dimension, length: 4, index: 6)
         encoder.setBytes(&epsilon, length: 4, index: 7)
         encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
-        dispatch(encoder, groups: 1, perGroup: lanes)
+        if usesPerPositionLayerNorm {
+            // The old schedule: one dispatch of one threadgroup per position,
+            // both buffers addressed by a buffer offset.
+            var one: UInt32 = 1
+            encoder.setBytes(&one, length: 4, index: 8)
+            encoder.setBytes(&one, length: 4, index: 9)
+            for slot in 0..<slots {
+                let slotOffset = Self.slotOffset(slot, width: stride)
+                encoder.setBuffer(input, offset: slotOffset, index: 0)
+                encoder.setBuffer(output, offset: slotOffset, index: 5)
+                dispatch(encoder, groups: 1, perGroup: lanes)
+            }
+            return
+        }
+        var slotStride = UInt32(stride)
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBuffer(output, offset: 0, index: 5)
+        encoder.setBytes(&slotStride, length: 4, index: 8)
+        encoder.setBytes(&slotCount, length: 4, index: 9)
+        dispatch(encoder, groups: slots, perGroup: lanes)
     }
 
     // MARK: - The feed-forward

@@ -1746,30 +1746,31 @@ the slot-major buffers make the slot a byte offset -- so the two arms are the
 same numbers and the A/B is of the SCHEDULE only.
 
 Measured (`testTheBatchedWideResidualRead`, 6 rounds, interleaved, all
-toggles): **2.73 -> 2.26 s, 1.205x**, dispatches **196,025 -> 56,025**
-(delta -140,000), logits max abs **0.0**. Isolated, the batched wide-residual
+toggles): **2.73 -> 2.25 s, 1.211x**, dispatches **196,025 -> 52,441**
+(delta -143,584), logits max abs **0.0**. Isolated, the batched wide-residual
 read is 7.83x (0.0637 -> 0.0081 ms for a block of eight). The calibrated block
 parity gate got BETTER: logits max abs 0.237 -> 0.1425, hidden 0.406 -> 0.25.
 
-The thirteen batched kernels, and what each is worth on its own
+The fourteen batched kernels, and what each is worth on its own
 (`testWhichBatchedKernelPays`: revert ONE toggle at a time from the
 all-batched arm, 4 rounds, min of 4):
 
 | kernel | dispatches | reverting it costs |
 |---|---:|---:|
-| `nemo_wide_residual_read` | 25,856 -> 3,232 | 1.084x |
-| `nemo_moe_router_slots` | 7,168 -> 896 | 1.041x |
-| `nemo_gdp_householder_slots` | 8,192 -> 1,024 | 1.037x |
-| `nemo_gdp_conv_silu_slots` | 24,576 -> 3,072 | 1.035x |
-| `nemo_rms_norm_slots` | 7,168 -> 896 | 1.023x |
-| `nemo_gdp_gated_norm_slots` | 8,192 -> 1,024 | 1.023x |
-| `nemo_clear_slots` (routed accumulator) | 7,168 -> 896 | 1.021x |
-| `nemo_wide_residual_write` | 18,432 -> 2,304 | 1.017x |
-| `nemo_l2_normalize` | 16,384 -> 2,048 | 1.015x |
-| `nemo_gdp_gates` | 8,192 -> 1,024 | 1.012x |
-| `nemo_store_rows` (sparse cache write) | 13,312 -> 1,664 | 1.012x |
-| `nemo_clamped_relu2_slots` | 8,192 -> 1,024 | 1.008x |
-| `nemo_vector_add_slots` (MoE shared fold) | 7,168 -> 896 | 1.007x |
+| `nemo_wide_residual_read` | 25,856 -> 3,232 | 1.079x |
+| `nemo_moe_router_slots` | 7,168 -> 896 | 1.020x |
+| `nemo_gdp_householder_slots` | 8,192 -> 1,024 | 1.018x |
+| `nemo_gdp_conv_silu_slots` | 24,576 -> 3,072 | 1.016x |
+| `nemo_wide_residual_write` | 18,432 -> 2,304 | 1.013x |
+| `nemo_l2_normalize` | 16,384 -> 2,048 | 1.011x |
+| `nemo_store_rows` (sparse cache write) | 13,312 -> 1,664 | 1.008x |
+| `nemo_gdp_gates` | 8,192 -> 1,024 | 1.006x |
+| `nemo_rms_norm_slots` | 7,168 -> 896 | 1.006x |
+| `nemo_gdp_gated_norm_slots` | 8,192 -> 1,024 | 1.005x |
+| `nemo_layer_norm_slots` | 4,096 -> 512 | 1.005x |
+| `nemo_clamped_relu2_slots` | 8,192 -> 1,024 | 1.004x |
+| `nemo_vector_add_slots` (MoE shared fold) | 7,168 -> 896 | 1.004x |
+| `nemo_clear_slots` (routed accumulator) | 7,168 -> 896 | 1.003x |
 
 **The conv is the largest single win, and it is the one that looked
 recurrent.** `nemo_gdp_conv_silu` was the top consumer at 24,576 dispatches,
@@ -1821,9 +1822,16 @@ multiplied. Bit-identical (logits max abs 0.0, and the block parity gate's
 exact expert-set check passes). The 928 flushes are untouched -- that is the
 host decision -- but the kernel's own window and the dispatch count are not.
 
+**The indexer's LayerNorms batch too.** `nemo_layer_norm` was 4,096
+dispatches (the indexer's two norms, 8 sparse blocks x 2 x `slots`), one
+threadgroup per slot; `nemo_layer_norm_slots` is one dispatch of `slots`
+threadgroups. `encodeLayerNorm` is removed.
+
 **What was NOT batched, and why.** `nemo_clamped_relu2` (the per-group expert
 form) is inside the routed experts' group loop, where the slot count is the
-group's, not the block's.
+group's, not the block's. `nemo_bf16_gemv_rows8` is 13,696 dispatches (24.4%
+of what is left) and is the dense GEMV itself -- one dispatch per output row,
+which is the kernel's shape and not a batching opportunity.
 
 **The A/B reference arm is the thing that has to be right.** Two of the nine
 batched kernels needed the same fix to their per-position arm, and both times
@@ -1885,8 +1893,9 @@ summation order -- which the recurrence forbids.
 
 **What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
 ms) is the last lever on the list, and the one with the most parity surface.
-The routed experts are still ~0.96 s of the 2.26 s wall, at their measured
-ceiling.
+The routed experts are still ~0.96 s of the 2.25 s wall, at their measured
+ceiling. The dispatch count is now 52,441, of which 13,696 (24.4%) is the
+dense GEMV's own one-per-row grid.
 
 
 ## 5. Verification commands
