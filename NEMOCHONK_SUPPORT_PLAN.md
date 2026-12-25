@@ -1679,6 +1679,31 @@ arm dispatched fewer kernels (30,960 -> 19,312), so a silent fallback fails.
 ms) is now the smallest of the three levers and the one with the most parity
 surface. The routed experts are still ~1.1 s of the 2.75 s wall.
 
+**A negative result: the MXFP4 expert kernel is at its ceiling.** After the
+grouped kernels the routed experts are 0.96 s of the 2.75 s wall (34.9%,
+measured by `skipsRoutedExperts`), and the kernel runs at 157 GB/s against
+550 GB/s for the BF16 GEMV. That gap is not a shape defect. Measured on the
+repo's own metallib, one expert per dispatch:
+
+- a **pure read of the same bytes** (same grid, same lane stride, no unpack,
+  no dot) is 165 GB/s -- the kernel is at 95% of its own read ceiling;
+- the machine's write ceiling is 212 GB/s (`testDispatchOverheadAndBandwidth
+  Ceiling`), so 157 GB/s is 74% of the machine;
+- **every reshape tried was worse**: multi-row (R rows per threadgroup,
+  2/4/8) 0.34x, warp-per-row 0.41x, 32-bit unaligned loads 0.37x, float4
+  input loads 0.36x, arithmetic e2m1 unpack (no table) 0.24x;
+- lane count 64 is already optimal (32: 1.01x, 128: 0.85x).
+
+The w1 shape has 24 blocks of 32 values per row against 64 lanes, so 24 of 64
+lanes are active -- but the 32-lane arm is no faster (1.012 ms against 0.969
+ms for 47 groups), because the kernel is bound by the read, not by the lanes.
+The 550 GB/s BF16 number is a different kernel on a different shape (a 3,072-
+wide projection read once per block of eight); the MXFP4 expert is 1.67 MB
+read cold from a 14.59 GB arena, and a single-expert read tops out at 179
+GB/s even when 64 experts share one dispatch. **Do not re-propose a reshape of
+this kernel without first running the pure-read control.**
+
+
 ## 5. Verification commands
 
 Use fully qualified destinations and three-part test identifiers. On this
