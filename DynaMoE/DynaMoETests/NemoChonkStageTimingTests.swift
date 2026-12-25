@@ -1245,6 +1245,8 @@ final class NemoChonkStageTimingTests: XCTestCase {
                 forward.usesPerPositionGDPGates = arm
                 forward.usesPerPositionStoreRows = arm
                 forward.usesPerPositionVectorAdd = arm
+                forward.usesPerPositionClampedRelu2 = arm
+                forward.usesPerPositionRMSNorm = arm
                 forward.recordsStageTiming = round == 0
                 forward.resetStageTiming()
                 let started = CFAbsoluteTimeGetCurrent()
@@ -1275,6 +1277,8 @@ final class NemoChonkStageTimingTests: XCTestCase {
         forward.usesPerPositionGDPGates = true
         forward.usesPerPositionStoreRows = true
         forward.usesPerPositionVectorAdd = true
+        forward.usesPerPositionClampedRelu2 = true
+        forward.usesPerPositionRMSNorm = true
         var perPositionLogits: [Float] = []
         for (position, token) in tokens.enumerated() {
             if position == positions - 1 {
@@ -1290,6 +1294,8 @@ final class NemoChonkStageTimingTests: XCTestCase {
         forward.usesPerPositionGDPGates = false
         forward.usesPerPositionStoreRows = false
         forward.usesPerPositionVectorAdd = false
+        forward.usesPerPositionClampedRelu2 = false
+        forward.usesPerPositionRMSNorm = false
         var batchedLogits: [Float] = []
         for (position, token) in tokens.enumerated() {
             if position == positions - 1 {
@@ -1380,6 +1386,8 @@ final class NemoChonkStageTimingTests: XCTestCase {
             ("gdp_gates", \.usesPerPositionGDPGates),
             ("store_rows", \.usesPerPositionStoreRows),
             ("vector_add", \.usesPerPositionVectorAdd),
+            ("clamped_relu2", \.usesPerPositionClampedRelu2),
+            ("rms_norm", \.usesPerPositionRMSNorm),
         ]
 
         func arm(_ revert: String?) throws -> (Double, Int) {

@@ -89,7 +89,13 @@ nonisolated public enum NemoChonkKernels {
     public static let gdpGatedNorm = "nemo_gdp_gated_norm"
     public static let layerNorm = "nemo_layer_norm"
     public static let rmsNorm = "nemo_rms_norm"
+    /// The RMSNorm over `slots` vectors in one dispatch, one threadgroup per
+    /// position: the routed norm ran once per position.
+    public static let rmsNormSlots = "nemo_rms_norm_slots"
     public static let clampedRelu2 = "nemo_clamped_relu2"
+    /// The clamped squared ReLU over `slots` vectors in one dispatch: the
+    /// shared expert and the dense FFN each apply it once per position.
+    public static let clampedRelu2Slots = "nemo_clamped_relu2_slots"
     public static let indexerScores = "nemo_indexer_scores"
     public static let sparseAttentionScores = "nemo_sparse_attention_scores"
     public static let softmaxRows = "nemo_softmax_rows"
@@ -180,7 +186,8 @@ nonisolated public enum NemoChonkKernels {
     public static let all: [String] = [
         mxfp8Dequantize, embeddingSeed, wideResidualRead, wideResidualWrite,
         gdpConvSilu, gdpGates, l2Normalize, gdpHouseholder, gdpGatedNorm,
-        layerNorm, rmsNorm, clampedRelu2, indexerScores, sparseAttentionScores,
+        layerNorm, rmsNorm, rmsNormSlots, clampedRelu2, clampedRelu2Slots,
+        indexerScores, sparseAttentionScores,
         softmaxRows, sparseAttentionValues, sparseAttentionValuesRows, storeRow, storeRows,
         moeRouter, mxfp4Gemv,
         mxfp4DownAccumulate, mxfp4GemvRows, mxfp4DownAccumulateRows,
@@ -621,6 +628,14 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// Diagnostic seam: run the MoE block's shared-expert fold one dispatch per
     /// position instead of one dispatch of `slots` vectors.
     public var usesPerPositionVectorAdd = false
+
+    /// Diagnostic seam: run the clamped squared ReLU one dispatch per position
+    /// instead of one dispatch of `slots * count` threads.
+    public var usesPerPositionClampedRelu2 = false
+
+    /// Diagnostic seam: run the routed RMSNorm one dispatch per position
+    /// instead of one dispatch of `slots` threadgroups.
+    public var usesPerPositionRMSNorm = false
 
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
@@ -2486,15 +2501,13 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
 
         // 4. The routed norm and up projection, one pass for the whole block.
-        for slot in 0..<slots {
-            try encodeRMSNorm(
-                encoder2, input: routedAccum, output: routedNormed,
-                inputOffset: Self.slotOffset(slot, width: latent),
-                outputOffset: Self.slotOffset(slot, width: latent),
-                weight: "layers.\(ffnIndex).routed_expert_norm.weight",
-                dim: latent, eps: config.normEps
-            )
-        }
+        //    The norm is one dispatch of `slots` threadgroups -- as a
+        //    per-position loop it was 7,168 launches of one threadgroup each.
+        try encodeRMSNormSlots(
+            encoder2, input: routedAccum, output: routedNormed,
+            weight: "layers.\(ffnIndex).routed_expert_norm.weight",
+            dim: latent, eps: config.normEps, stride: latent, slots: slots
+        )
         try encodeGemv(encoder2, weight: "layers.\(ffnIndex).routed_expert_up_proj.weight",
                        inDim: latent, outDim: dim, input: routedNormed, output: routedOut,
                        slots: slots)
@@ -2504,11 +2517,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         try encodeGemv(encoder2, weight: "layers.\(ffnIndex).shared_experts.w1.weight",
                        inDim: dim, outDim: hidden, input: ffnInput, output: sharedPre,
                        slots: slots)
-        for slot in 0..<slots {
-            try encodeClampedRelu2(
-                encoder2, values: sharedPre, count: hidden,
-                offset: Self.slotOffset(slot, width: hidden))
-        }
+        try encodeClampedRelu2Slots(
+            encoder2, values: sharedPre, count: hidden, stride: hidden, slots: slots)
         try encodeGemv(encoder2, weight: "layers.\(ffnIndex).shared_experts.w2.weight",
                        inDim: hidden, outDim: dim, input: sharedPre, output: sharedOut,
                        slots: slots)
@@ -2875,11 +2885,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         try encodeGemv(encoder, weight: "layers.\(ffnIndex).ffn.ffn.w1.weight",
                        inDim: dim, outDim: hidden, input: input, output: densePre,
                        slots: slots)
-        for slot in 0..<slots {
-            try encodeClampedRelu2(
-                encoder, values: densePre, count: hidden,
-                offset: Self.slotOffset(slot, width: hidden))
-        }
+        try encodeClampedRelu2Slots(
+            encoder, values: densePre, count: hidden, stride: hidden, slots: slots)
         try encodeGemv(encoder, weight: "layers.\(ffnIndex).ffn.ffn.w2.weight",
                        inDim: hidden, outDim: dim, input: densePre, output: output,
                        slots: slots)
@@ -2898,26 +2905,80 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         dispatch(encoder, threads: count)
     }
 
-    private func encodeRMSNorm(
+    /// The clamped squared ReLU over `slots` vectors of `count` floats, in
+    /// place, in ONE dispatch. The vectors are independent and the buffer is
+    /// slot-major, so the slot is the high part of the flat index.
+    private func encodeClampedRelu2Slots(
+        _ encoder: MTLComputeCommandEncoder, values: MTLBuffer, count: Int,
+        stride: Int, slots: Int
+    ) throws {
+        var elementCount = UInt32(count)
+        var clampScale = config.squaredReluTanhClampScale
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.clampedRelu2Slots))
+        encoder.setBytes(&elementCount, length: 4, index: 1)
+        encoder.setBytes(&clampScale, length: 4, index: 2)
+        if usesPerPositionClampedRelu2 {
+            // The old schedule: one dispatch of `count` threads per position,
+            // the slot addressed by a buffer offset.
+            var one: UInt32 = 1
+            encoder.setBytes(&one, length: 4, index: 3)
+            encoder.setBytes(&one, length: 4, index: 4)
+            for slot in 0..<slots {
+                encoder.setBuffer(
+                    values, offset: Self.slotOffset(slot, width: stride), index: 0)
+                dispatch(encoder, threads: count)
+            }
+            return
+        }
+        var slotStride = UInt32(stride)
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(values, offset: 0, index: 0)
+        encoder.setBytes(&slotStride, length: 4, index: 3)
+        encoder.setBytes(&slotCount, length: 4, index: 4)
+        dispatch(encoder, threads: slots * count)
+    }
+
+    /// The RMSNorm over `slots` vectors of `dim` floats, ONE THREADGROUP PER
+    /// POSITION in a single dispatch. Both buffers are slot-major with `stride`
+    /// elements per slot.
+    private func encodeRMSNormSlots(
         _ encoder: MTLComputeCommandEncoder,
         input: MTLBuffer, output: MTLBuffer,
-        inputOffset: Int = 0, outputOffset: Int = 0,
-        weight name: String, dim: Int, eps: Float
+        weight name: String, dim: Int, eps: Float,
+        stride: Int, slots: Int
     ) throws {
         let weight = try weights.tensor(name)
         var weightOffset = weight.offset
         var dimension = UInt32(dim)
         var epsilon = eps
         let lanes = 256
-        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.rmsNorm))
-        encoder.setBuffer(input, offset: inputOffset, index: 0)
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.rmsNormSlots))
         encoder.setBuffer(weight.buffer, offset: 0, index: 1)
         encoder.setBytes(&weightOffset, length: 8, index: 2)
-        encoder.setBuffer(output, offset: outputOffset, index: 3)
         encoder.setBytes(&dimension, length: 4, index: 4)
         encoder.setBytes(&epsilon, length: 4, index: 5)
         encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
-        dispatch(encoder, groups: 1, perGroup: lanes)
+        if usesPerPositionRMSNorm {
+            // The old schedule: one dispatch of one threadgroup per position,
+            // both buffers addressed by a buffer offset.
+            var one: UInt32 = 1
+            encoder.setBytes(&one, length: 4, index: 6)
+            encoder.setBytes(&one, length: 4, index: 7)
+            for slot in 0..<slots {
+                let slotOffset = Self.slotOffset(slot, width: stride)
+                encoder.setBuffer(input, offset: slotOffset, index: 0)
+                encoder.setBuffer(output, offset: slotOffset, index: 3)
+                dispatch(encoder, groups: 1, perGroup: lanes)
+            }
+            return
+        }
+        var slotStride = UInt32(stride)
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBuffer(output, offset: 0, index: 3)
+        encoder.setBytes(&slotStride, length: 4, index: 6)
+        encoder.setBytes(&slotCount, length: 4, index: 7)
+        dispatch(encoder, groups: slots, perGroup: lanes)
     }
 
     /// `slots` vectors of `count` floats added in ONE dispatch, both buffers

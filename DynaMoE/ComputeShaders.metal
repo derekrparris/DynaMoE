@@ -18312,6 +18312,41 @@ kernel void nemo_rms_norm(
     }
 }
 
+/// The RMSNorm over `slots` vectors of `dim` floats, ONE THREADGROUP PER
+/// POSITION in a single dispatch.
+///
+/// The routed norm ran once per position -- 7,168 dispatches over a
+/// 256-position prefill, each one threadgroup of 256 on a 40-core GPU. Both
+/// buffers are slot-major, so the slot is a byte offset and every threadgroup
+/// still owns its own reduction and its own `shared` array. A decode position
+/// is `slots = 1`.
+kernel void nemo_rms_norm_slots(
+    device const float* input [[buffer(0)]],
+    device const uchar* weight [[buffer(1)]],
+    constant uint64_t& weightOffset [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint32_t& dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    constant uint32_t& stride [[buffer(6)]],
+    constant uint32_t& slots [[buffer(7)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]
+) {
+    if (slot >= slots) return;
+    device const float* in = input + (uint64_t)slot * stride;
+    device float* out = output + (uint64_t)slot * stride;
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += tgSize) sum += in[i] * in[i];
+    float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
+    float inv = 1.0f / sqrt(total / (float)dim + eps);
+    for (uint i = tid; i < dim; i += tgSize) {
+        float gain = read_bf16_unaligned(weight + weightOffset + (uint64_t)i * 2u);
+        out[i] = nemo_round_bf16(in[i] * inv * gain);
+    }
+}
+
 /// The clamped squared ReLU, in place: `bf16(relu(clampScale * tanh(x /
 /// clampScale))^2)`. The rounding is at the OUTPUT, which is what the
 /// reference's `_clamped_relu2_kernel` does.
@@ -18325,6 +18360,30 @@ kernel void nemo_clamped_relu2(
     float clamped = clampScale * tanh(values[gid] / clampScale);
     float relu = max(0.0f, clamped);
     values[gid] = nemo_round_bf16(relu * relu);
+}
+
+/// The clamped squared ReLU over `slots` vectors of `count` floats, in place,
+/// in ONE dispatch.
+///
+/// The shared expert and the dense FFN each apply this once per position --
+/// 8,192 dispatches over a 256-position prefill. The vectors are independent
+/// and the buffer is slot-major, so the slot is the high part of the flat
+/// index. A decode position is `slots = 1`.
+kernel void nemo_clamped_relu2_slots(
+    device float* values [[buffer(0)]],
+    constant uint32_t& count [[buffer(1)]],
+    constant float& clampScale [[buffer(2)]],
+    constant uint32_t& stride [[buffer(3)]],
+    constant uint32_t& slots [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint slot = gid / count;
+    if (slot >= slots) return;
+    uint i = gid % count;
+    uint64_t index = (uint64_t)slot * stride + i;
+    float clamped = clampScale * tanh(values[index] / clampScale);
+    float relu = max(0.0f, clamped);
+    values[index] = nemo_round_bf16(relu * relu);
 }
 
 /// The indexer's causal scores: `sum_h ReLU(q_h . k_p) * (w_h * weightsScale)`.
