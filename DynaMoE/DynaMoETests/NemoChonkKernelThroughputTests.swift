@@ -577,16 +577,21 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
         let buf = { (n: Int) in try XCTUnwrap(device.makeBuffer(
             length: max(1, n) * 4, options: .storageModeShared)) }
 
-        // wide residual read: 1 threadgroup of 256, dim 3072
+        // wide residual read: one threadgroup per position of the block. The
+        // kernel takes `slots` and a threadgroup position, so a block of eight
+        // is ONE dispatch of eight threadgroups instead of eight dispatches of
+        // one -- the graph's largest single dispatch consumer at 25,856.
         do {
-            let streams = try buf(config.wideResidual.numResiduals * dim)
-            let out = try buf(dim)
+            let slots = NemoChonkMetalForward.maxBlockSlots
+            let streams = try buf(slots * config.wideResidual.numResiduals * dim)
+            let out = try buf(slots * dim)
             let logit = try buf(8)
             let gain = try buf(dim)
             let p = try pipeline(NemoChonkKernels.wideResidualRead)
             var lo: UInt64 = 0, go: UInt64 = 0
             var d = UInt32(dim), r = UInt32(config.wideResidual.numResiduals)
             var eps = config.normEps
+            var slotCount = UInt32(slots)
             let s = timed(dispatches: 64, iterations: 5) { enc in
                 enc.setComputePipelineState(p)
                 enc.setBuffer(streams, offset: 0, index: 0)
@@ -598,22 +603,27 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                 enc.setBytes(&d, length: 4, index: 6)
                 enc.setBytes(&r, length: 4, index: 7)
                 enc.setBytes(&eps, length: 4, index: 8)
+                enc.setBytes(&slotCount, length: 4, index: 9)
                 enc.setThreadgroupMemoryLength(
                     NemoChonkMetalForward.reductionStagingBytes(lanes: 256), index: 0)
-                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                enc.dispatchThreadgroups(MTLSize(width: slots, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
-            print(String(format: "🔎 [nemochonk small] wide residual read: %.4f ms", s * 1000))
+            print(String(format: "🔎 [nemochonk small] wide residual read (%d slots): %.4f ms",
+                         slots, s * 1000))
         }
-        // wide residual write: 3*dim threads
+        // wide residual write: `slots * numResiduals * dim` threads in ONE
+        // dispatch, the slot being the high part of the flat index.
         do {
-            let streams = try buf(config.wideResidual.numResiduals * dim)
-            let upd = try buf(dim)
+            let slots = NemoChonkMetalForward.maxBlockSlots
+            let streams = try buf(slots * config.wideResidual.numResiduals * dim)
+            let upd = try buf(slots * dim)
             let logit = try buf(8)
             let p = try pipeline(NemoChonkKernels.wideResidualWrite)
             var wo: UInt64 = 0, ro: UInt64 = 0
             var d = UInt32(dim), r = UInt32(config.wideResidual.numResiduals)
             var mf = config.wideResidual.maxForget
+            var slotCount = UInt32(slots)
             let s = timed(dispatches: 64, iterations: 5) { enc in
                 enc.setComputePipelineState(p)
                 enc.setBuffer(streams, offset: 0, index: 0)
@@ -625,11 +635,14 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                 enc.setBytes(&d, length: 4, index: 6)
                 enc.setBytes(&r, length: 4, index: 7)
                 enc.setBytes(&mf, length: 4, index: 8)
+                enc.setBytes(&slotCount, length: 4, index: 9)
                 enc.dispatchThreads(
-                    MTLSize(width: config.wideResidual.numResiduals * dim, height: 1, depth: 1),
+                    MTLSize(width: slots * config.wideResidual.numResiduals * dim,
+                            height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
-            print(String(format: "🔎 [nemochonk small] wide residual write: %.4f ms", s * 1000))
+            print(String(format: "🔎 [nemochonk small] wide residual write (%d slots): %.4f ms",
+                         slots, s * 1000))
         }
 
         // gdp conv silu: channels = qDim + kDim + vDimTotal
@@ -684,12 +697,18 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
             print(String(format: "🔎 [nemochonk small] gdp gated norm: %.4f ms", s * 1000))
         }
 
-        // l2 normalize: 24*3 vectors of 128
+        // l2 normalize: `slots` positions x 24*3 vectors of 128, one dispatch
+        // of `slots * 72` threadgroups.
         do {
-            let input = try buf(24 * 3 * 128)
-            let output = try buf(24 * 3 * 128)
+            let slots = NemoChonkMetalForward.maxBlockSlots
+            let vectors = 24 * 3
+            let input = try buf(slots * vectors * 128)
+            let output = try buf(slots * vectors * 128)
             let p = try pipeline(NemoChonkKernels.l2Normalize)
             var io: UInt32 = 0, w = UInt32(128), eps: Float = 1e-6
+            var perSlot = UInt32(vectors)
+            var inStride = UInt32(vectors * 128), outStride = UInt32(vectors * 128)
+            var slotCount = UInt32(slots)
             let s = timed(dispatches: 64, iterations: 5) { enc in
                 enc.setComputePipelineState(p)
                 enc.setBuffer(input, offset: 0, index: 0)
@@ -697,12 +716,17 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                 enc.setBuffer(output, offset: 0, index: 2)
                 enc.setBytes(&w, length: 4, index: 3)
                 enc.setBytes(&eps, length: 4, index: 4)
+                enc.setBytes(&perSlot, length: 4, index: 5)
+                enc.setBytes(&inStride, length: 4, index: 6)
+                enc.setBytes(&outStride, length: 4, index: 7)
+                enc.setBytes(&slotCount, length: 4, index: 8)
                 enc.setThreadgroupMemoryLength(
                     NemoChonkMetalForward.reductionStagingBytes(lanes: 64), index: 0)
-                enc.dispatchThreadgroups(MTLSize(width: 24 * 3, height: 1, depth: 1),
+                enc.dispatchThreadgroups(MTLSize(width: slots * vectors, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             }
-            print(String(format: "🔎 [nemochonk small] l2 normalize: %.4f ms", s * 1000))
+            print(String(format: "🔎 [nemochonk small] l2 normalize (%d slots): %.4f ms",
+                         slots, s * 1000))
         }
         // clamped relu2: 4096
         do {

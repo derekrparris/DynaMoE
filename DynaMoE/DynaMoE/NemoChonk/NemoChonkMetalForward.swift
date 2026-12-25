@@ -508,6 +508,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// expert group instead of per position), and a dispatch costs this port
     /// 1.59 us of device window, so this is the second half of the win.
     public private(set) var dispatchCount = 0
+    /// Dispatches per kernel name since `resetStageTiming`. `dispatchCount`
+    /// says how many launches the graph pays for; this says WHICH kernels they
+    /// are, so a per-dispatch cost can be attributed to a stage instead of
+    /// inferred from a flush boundary that also covers the work around it.
+    public private(set) var dispatchesByKernel: [String: Int] = [:]
+    /// The kernel the last `pipeline(_:)` resolved. Every dispatch site calls
+    /// `pipeline(_:)` immediately before `setComputePipelineState`, so this is
+    /// the name the following `dispatch` belongs to.
+    private var currentKernelName = ""
     /// Wall nanoseconds spent blocked in `waitUntilCompleted` since
     /// `resetStageTiming`.
     public private(set) var waitNanoseconds: UInt64 = 0
@@ -530,6 +539,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         stageTiming.removeAll(keepingCapacity: true)
         flushCount = 0
         dispatchCount = 0
+        dispatchesByKernel.removeAll(keepingCapacity: true)
         waitNanoseconds = 0
         hostTopKNanoseconds = 0
         hostRouterNanoseconds = 0
@@ -575,6 +585,22 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// is measured rather than inferred from a stage label that also covers
     /// the shared expert and the up/down projections.
     public var skipsRoutedExperts = false
+
+    /// Diagnostic seam: run the wide-residual read one dispatch per position
+    /// (one threadgroup each) instead of one dispatch of `slots` threadgroups.
+    ///
+    /// The two arms are the same arithmetic -- each threadgroup owns its own
+    /// reduction and its own `shared` array, and the slot is a byte offset
+    /// either way -- so this is an A/B of the SCHEDULE and nothing else.
+    public var usesPerPositionWideResidualRead = false
+
+    /// Diagnostic seam: run the wide-residual write one dispatch per position
+    /// instead of one dispatch of `slots * numResiduals * dim` threads.
+    public var usesPerPositionWideResidualWrite = false
+
+    /// Diagnostic seam: run the GDP's L2 normalize one dispatch per position
+    /// instead of one dispatch of `slots * vectors` threadgroups.
+    public var usesPerPositionL2Normalize = false
 
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
@@ -895,6 +921,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         guard let state = pipelines[name] else {
             throw NemoChonkMetalError.missingPipeline(name)
         }
+        currentKernelName = name
         return state
     }
 
@@ -903,6 +930,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     ) {
         guard threads > 0 else { return }
         dispatchCount += 1
+        dispatchesByKernel[currentKernelName, default: 0] += 1
         encoder.dispatchThreads(
             MTLSize(width: threads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(perGroup, threads), height: 1, depth: 1)
@@ -914,6 +942,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     ) {
         guard groups > 0 else { return }
         dispatchCount += 1
+        dispatchesByKernel[currentKernelName, default: 0] += 1
         encoder.dispatchThreadgroups(
             MTLSize(width: groups, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: perGroup, height: 1, depth: 1)
@@ -1506,29 +1535,21 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             }
             var encoder = try currentEncoder()
             // 1. The mixer input, read from the streams at block input.
-            for slot in 0..<slots {
-                try encodeWideResidualRead(
-                    encoder, output: mixerInput,
-                    outputOffset: Self.slotOffset(slot, width: dim),
-                    streamsOffset: Self.slotOffset(slot, width: streamWidth),
-                    readLogit: "layers.\(s).attention_connection.reader.read_logit",
-                    normWeight: "layers.\(s).attention_norm.weight",
-                    dim: dim, residuals: residuals, eps: eps
-                )
-            }
+            try encodeWideResidualRead(
+                encoder, output: mixerInput,
+                readLogit: "layers.\(s).attention_connection.reader.read_logit",
+                normWeight: "layers.\(s).attention_norm.weight",
+                dim: dim, residuals: residuals, eps: eps, slots: slots
+            )
             // 2. A MoE block's shortcut read is taken from the streams AT BLOCK
             //    INPUT, so it must be read before the mixer write lands.
             if block.ffn == .moe {
-                for slot in 0..<slots {
-                    try encodeWideResidualRead(
-                        encoder, output: shortcut,
-                        outputOffset: Self.slotOffset(slot, width: dim),
-                        streamsOffset: Self.slotOffset(slot, width: streamWidth),
-                        readLogit: "layers.\(s).shortcut_moe_reader.read_logit",
-                        normWeight: "layers.\(s).shortcut_moe_pre_norm.weight",
-                        dim: dim, residuals: residuals, eps: eps
-                    )
-                }
+                try encodeWideResidualRead(
+                    encoder, output: shortcut,
+                    readLogit: "layers.\(s).shortcut_moe_reader.read_logit",
+                    normWeight: "layers.\(s).shortcut_moe_pre_norm.weight",
+                    dim: dim, residuals: residuals, eps: eps, slots: slots
+                )
             }
             // 3. The mixer.
             switch block.mixer {
@@ -1556,31 +1577,23 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 encoder = try currentEncoder()
             }
             // 4. Write the mixer update.
-            for slot in 0..<slots {
-                try encodeWideResidualWrite(
-                    encoder, update: mixerOutput,
-                    updateOffset: Self.slotOffset(slot, width: dim),
-                    streamsOffset: Self.slotOffset(slot, width: streamWidth),
-                    writeLogit: "layers.\(s).attention_connection.writer.write_logit",
-                    retentionLogit: "layers.\(s).attention_connection.writer.discount.retention_logit",
-                    dim: dim, residuals: residuals, maxForget: maxForget
-                )
-            }
+            try encodeWideResidualWrite(
+                encoder, update: mixerOutput,
+                writeLogit: "layers.\(s).attention_connection.writer.write_logit",
+                retentionLogit: "layers.\(s).attention_connection.writer.discount.retention_logit",
+                dim: dim, residuals: residuals, maxForget: maxForget, slots: slots
+            )
             // 5. The FFN, when the block has one. Megatron naming: a MoE
             //    block's feed-forward is stored under the MIXER's sublayer
             //    index, a dense block's under its own.
             if block.hasFFN, let f = block.ffnSublayer {
                 let ffnIndex = block.ffn == .moe ? s : f
-                for slot in 0..<slots {
-                    try encodeWideResidualRead(
-                        encoder, output: ffnInput,
-                        outputOffset: Self.slotOffset(slot, width: dim),
-                        streamsOffset: Self.slotOffset(slot, width: streamWidth),
-                        readLogit: "layers.\(ffnIndex).ffn_connection.reader.read_logit",
-                        normWeight: "layers.\(ffnIndex).ffn_norm.weight",
-                        dim: dim, residuals: residuals, eps: eps
-                    )
-                }
+                try encodeWideResidualRead(
+                    encoder, output: ffnInput,
+                    readLogit: "layers.\(ffnIndex).ffn_connection.reader.read_logit",
+                    normWeight: "layers.\(ffnIndex).ffn_norm.weight",
+                    dim: dim, residuals: residuals, eps: eps, slots: slots
+                )
                 if block.ffn == .moe {
                     try encodeMoE(
                         encoder, block: block, ffnIndex: ffnIndex,
@@ -1606,16 +1619,12 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                     }
                     encoder = try currentEncoder()
                 }
-                for slot in 0..<slots {
-                    try encodeWideResidualWrite(
-                        encoder, update: ffnOutput,
-                        updateOffset: Self.slotOffset(slot, width: dim),
-                        streamsOffset: Self.slotOffset(slot, width: streamWidth),
-                        writeLogit: "layers.\(ffnIndex).ffn_connection.writer.write_logit",
-                        retentionLogit: "layers.\(ffnIndex).ffn_connection.writer.discount.retention_logit",
-                        dim: dim, residuals: residuals, maxForget: maxForget
-                    )
-                }
+                try encodeWideResidualWrite(
+                    encoder, update: ffnOutput,
+                    writeLogit: "layers.\(ffnIndex).ffn_connection.writer.write_logit",
+                    retentionLogit: "layers.\(ffnIndex).ffn_connection.writer.discount.retention_logit",
+                    dim: dim, residuals: residuals, maxForget: maxForget, slots: slots
+                )
             }
             if onBlockComplete != nil {
                 try flushAndWait()
@@ -1633,28 +1642,32 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         // round the mix to BF16, then the model's final RMSNorm.
         if recordsStageTiming { blockLabel = "position" }
         let encoder = try currentEncoder()
-        for slot in 0..<slots {
-            try encodeWideResidualRead(
-                encoder, output: hidden,
-                outputOffset: Self.slotOffset(slot, width: dim),
-                streamsOffset: Self.slotOffset(slot, width: streamWidth),
-                readLogit: "wide_residual_readout.read_logit",
-                normWeight: "norm.weight",
-                dim: dim, residuals: residuals, eps: eps
-            )
-        }
+        try encodeWideResidualRead(
+            encoder, output: hidden,
+            readLogit: "wide_residual_readout.read_logit",
+            normWeight: "norm.weight",
+            dim: dim, residuals: residuals, eps: eps, slots: slots
+        )
     }
 
     /// `mix = sum_s bf16(sigmoid(read_logit_s)) * x_s`, round the mix to BF16,
     /// then RMSNorm with the BF16 gain, rounded to BF16.
+    /// The wide-residual read for a whole block: ONE dispatch of `slots`
+    /// threadgroups, one per position.
+    ///
+    /// The per-position form was one dispatch of ONE threadgroup per slot --
+    /// 25,856 launches over a 256-position prefill, the largest single
+    /// consumer of the graph's 196,025 dispatches, each leaving 39 of a
+    /// 40-core GPU's cores idle. The kernel is unchanged in its arithmetic:
+    /// every threadgroup still owns its own reduction and its own `shared`
+    /// array, and the slot is a byte offset into the slot-major buffers.
     private func encodeWideResidualRead(
         _ encoder: MTLComputeCommandEncoder,
         output: MTLBuffer,
-        outputOffset: Int = 0,
-        streamsOffset: Int = 0,
         readLogit: String,
         normWeight: String,
-        dim: Int, residuals: Int, eps: Float
+        dim: Int, residuals: Int, eps: Float,
+        slots: Int
     ) throws {
         let logit = try weights.tensor(readLogit)
         let gain = try weights.tensor(normWeight)
@@ -1665,28 +1678,47 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var epsilon = eps
         let lanes = 256
         encoder.setComputePipelineState(try pipeline(NemoChonkKernels.wideResidualRead))
-        encoder.setBuffer(streams, offset: streamsOffset, index: 0)
         encoder.setBuffer(logit.buffer, offset: 0, index: 1)
         encoder.setBytes(&logitOffset, length: 8, index: 2)
         encoder.setBuffer(gain.buffer, offset: 0, index: 3)
         encoder.setBytes(&gainOffset, length: 8, index: 4)
-        encoder.setBuffer(output, offset: outputOffset, index: 5)
         encoder.setBytes(&dimension, length: 4, index: 6)
         encoder.setBytes(&residualCount, length: 4, index: 7)
         encoder.setBytes(&epsilon, length: 4, index: 8)
         encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
-        dispatch(encoder, groups: 1, perGroup: lanes)
+        if usesPerPositionWideResidualRead {
+            // The old schedule: one dispatch of one threadgroup per position,
+            // the slot addressed by a buffer offset.
+            var one: UInt32 = 1
+            encoder.setBytes(&one, length: 4, index: 9)
+            for slot in 0..<slots {
+                encoder.setBuffer(
+                    streams, offset: Self.slotOffset(slot, width: residuals * dim), index: 0)
+                encoder.setBuffer(output, offset: Self.slotOffset(slot, width: dim), index: 5)
+                dispatch(encoder, groups: 1, perGroup: lanes)
+            }
+            return
+        }
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(streams, offset: 0, index: 0)
+        encoder.setBuffer(output, offset: 0, index: 5)
+        encoder.setBytes(&slotCount, length: 4, index: 9)
+        dispatch(encoder, groups: slots, perGroup: lanes)
     }
 
     /// `x_s = bf16(update * 2*sigmoid(write_logit_s) + x_s * (1 - max_forget *
-    /// sigmoid(-retention_logit_s)))`.
+    /// sigmoid(-retention_logit_s)))`, for a whole block in ONE dispatch.
+    ///
+    /// The per-position form was one dispatch of `residuals * dim` threads per
+    /// slot -- 18,432 launches over a 256-position prefill. The slot is the
+    /// high part of the flat index and the buffers are slot-major, so the
+    /// arithmetic is unchanged.
     private func encodeWideResidualWrite(
         _ encoder: MTLComputeCommandEncoder,
         update: MTLBuffer,
-        updateOffset: Int = 0,
-        streamsOffset: Int = 0,
         writeLogit: String, retentionLogit: String,
-        dim: Int, residuals: Int, maxForget: Float
+        dim: Int, residuals: Int, maxForget: Float,
+        slots: Int
     ) throws {
         let write = try weights.tensor(writeLogit)
         let retention = try weights.tensor(retentionLogit)
@@ -1696,8 +1728,6 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var residualCount = UInt32(residuals)
         var forget = maxForget
         encoder.setComputePipelineState(try pipeline(NemoChonkKernels.wideResidualWrite))
-        encoder.setBuffer(streams, offset: streamsOffset, index: 0)
-        encoder.setBuffer(update, offset: updateOffset, index: 1)
         encoder.setBuffer(write.buffer, offset: 0, index: 2)
         encoder.setBytes(&writeOffset, length: 8, index: 3)
         encoder.setBuffer(retention.buffer, offset: 0, index: 4)
@@ -1705,7 +1735,24 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&dimension, length: 4, index: 6)
         encoder.setBytes(&residualCount, length: 4, index: 7)
         encoder.setBytes(&forget, length: 4, index: 8)
-        dispatch(encoder, threads: residuals * dim)
+        if usesPerPositionWideResidualWrite {
+            // The old schedule: one dispatch of `residuals * dim` threads per
+            // position, the slot addressed by a buffer offset.
+            var one: UInt32 = 1
+            encoder.setBytes(&one, length: 4, index: 9)
+            for slot in 0..<slots {
+                encoder.setBuffer(
+                    streams, offset: Self.slotOffset(slot, width: residuals * dim), index: 0)
+                encoder.setBuffer(update, offset: Self.slotOffset(slot, width: dim), index: 1)
+                dispatch(encoder, threads: residuals * dim)
+            }
+            return
+        }
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(streams, offset: 0, index: 0)
+        encoder.setBuffer(update, offset: 0, index: 1)
+        encoder.setBytes(&slotCount, length: 4, index: 9)
+        dispatch(encoder, threads: slots * residuals * dim)
     }
 
     // MARK: - The GDP mixer
@@ -1774,14 +1821,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var epsilon = config.normEps
         let normLanes = 64
 
+        // 2-3. The width-4 causal convolution over [q|k|v] and the gates, per
+        //      position. Both are RECURRENT -- position p's conv state is
+        //      position p-1's output -- so this loop stays in slot order.
         for slot in 0..<slots {
             let slotQ = Self.slotOffset(slot, width: qDim)
             let slotK = Self.slotOffset(slot, width: kDim)
             let slotV = Self.slotOffset(slot, width: vDimTotal)
             let slotConv = Self.slotOffset(slot, width: channels)
-            let slotOut = Self.slotOffset(slot, width: outDim)
 
-            // 2. The width-4 causal convolution over [q|k|v], then SiLU.
             try encodeConvSegment(
                 encoder, weight: "layers.\(s).attention.q_conv1d.weight",
                 input: gdpQ, inputOffset: slotQ, channels: qDim,
@@ -1801,7 +1849,6 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 outputByteOffset: slotConv, state: gdpConvState[block.index]
             )
 
-            // 3. alpha and beta.
             encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpGates))
             encoder.setBuffer(
                 gdpDecay, offset: Self.slotOffset(slot, width: vHeads), index: 0)
@@ -1818,20 +1865,32 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             encoder.setBytes(&vHeadCount, length: 4, index: 8)
             encoder.setBytes(&totalBeta, length: 4, index: 9)
             dispatch(encoder, threads: max(vHeads, betaWidth))
+        }
 
-            // 4. L2-normalize the k vectors (kq) and the q vectors (qh).
-            try encodeL2Normalize(
-                encoder, input: gdpConv, inputOffset: Self.slotElement(slot, width: channels) + qDim,
-                output: gdpKQ, outputByteOffset: Self.slotOffset(slot, width: kqWidth),
-                width: qkDim, vectors: qHeads * householder
-            )
-            try encodeL2Normalize(
-                encoder, input: gdpConv, inputOffset: Self.slotElement(slot, width: channels),
-                output: gdpQH, outputByteOffset: Self.slotOffset(slot, width: qhWidth),
-                width: qkDim, vectors: qHeads
-            )
+        // 4. L2-normalize the k vectors (kq) and the q vectors (qh), for the
+        //    whole block in ONE dispatch each. Independent per position, so it
+        //    can sit outside the recurrent loop -- and it is 16,384 of the
+        //    graph's dispatches when it does not.
+        try encodeL2Normalize(
+            encoder, input: gdpConv, inputOffset: qDim,
+            output: gdpKQ,
+            width: qkDim, vectors: qHeads * householder,
+            inputSlotStride: channels, outputSlotStride: kqWidth, slots: slots
+        )
+        try encodeL2Normalize(
+            encoder, input: gdpConv, inputOffset: 0,
+            output: gdpQH,
+            width: qkDim, vectors: qHeads,
+            inputSlotStride: channels, outputSlotStride: qhWidth, slots: slots
+        )
 
-            // 5. The Householder delta rule.
+        // 5-6. The Householder delta rule and the gated RMSNorm, per position.
+        //      The Householder state is recurrent, so this loop is in slot
+        //      order too.
+        for slot in 0..<slots {
+            let slotConv = Self.slotOffset(slot, width: channels)
+            let slotOut = Self.slotOffset(slot, width: outDim)
+
             encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpHouseholder))
             encoder.setBuffer(gdpRecurrent[block.index], offset: 0, index: 0)
             encoder.setBuffer(
@@ -1899,25 +1958,61 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         dispatch(encoder, threads: channels)
     }
 
-    /// L2-normalize `vectors` vectors of `width` floats.
+    /// L2-normalize `vectors` vectors of `width` floats per position, for a
+    /// whole block in ONE dispatch of `slots * vectors` threadgroups.
+    ///
+    /// The per-position form dispatched this once per slot with 24 or 72
+    /// threadgroups -- 16,384 launches over a 256-position prefill. The slot is
+    /// the high part of the threadgroup index and both buffers are slot-major,
+    /// so `inputSlotStride`/`outputSlotStride` are the slot widths in elements
+    /// and `inputOffset` is the offset WITHIN a slot.
     private func encodeL2Normalize(
         _ encoder: MTLComputeCommandEncoder,
         input: MTLBuffer, inputOffset: Int, output: MTLBuffer,
-        outputByteOffset: Int = 0,
-        width: Int, vectors: Int
+        width: Int, vectors: Int,
+        inputSlotStride: Int, outputSlotStride: Int, slots: Int
     ) throws {
         var offset = UInt32(inputOffset)
         var widthValue = UInt32(width)
         var epsilon: Float = 1e-6
         let lanes = 64
         encoder.setComputePipelineState(try pipeline(NemoChonkKernels.l2Normalize))
-        encoder.setBuffer(input, offset: 0, index: 0)
-        encoder.setBytes(&offset, length: 4, index: 1)
-        encoder.setBuffer(output, offset: outputByteOffset, index: 2)
         encoder.setBytes(&widthValue, length: 4, index: 3)
         encoder.setBytes(&epsilon, length: 4, index: 4)
         encoder.setThreadgroupMemoryLength(Self.reductionStagingBytes(lanes: lanes), index: 0)
-        dispatch(encoder, groups: vectors, perGroup: lanes)
+        if usesPerPositionL2Normalize {
+            // The old schedule: one dispatch of `vectors` threadgroups per
+            // position, both buffers addressed by a buffer offset. `slots` is
+            // 1 and `vectorsPerSlot` is the whole vector count, so every
+            // threadgroup lands in slot 0 and the strides are unused.
+            var perSlot = UInt32(vectors)
+            var one: UInt32 = 1
+            encoder.setBytes(&perSlot, length: 4, index: 5)
+            encoder.setBytes(&one, length: 4, index: 6)
+            encoder.setBytes(&one, length: 4, index: 7)
+            encoder.setBytes(&one, length: 4, index: 8)
+            for slot in 0..<slots {
+                encoder.setBuffer(
+                    input, offset: Self.slotOffset(slot, width: inputSlotStride), index: 0)
+                encoder.setBytes(&offset, length: 4, index: 1)
+                encoder.setBuffer(
+                    output, offset: Self.slotOffset(slot, width: outputSlotStride), index: 2)
+                dispatch(encoder, groups: vectors, perGroup: lanes)
+            }
+            return
+        }
+        var vectorsPerSlot = UInt32(vectors)
+        var inStride = UInt32(inputSlotStride)
+        var outStride = UInt32(outputSlotStride)
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(input, offset: 0, index: 0)
+        encoder.setBytes(&offset, length: 4, index: 1)
+        encoder.setBuffer(output, offset: 0, index: 2)
+        encoder.setBytes(&vectorsPerSlot, length: 4, index: 5)
+        encoder.setBytes(&inStride, length: 4, index: 6)
+        encoder.setBytes(&outStride, length: 4, index: 7)
+        encoder.setBytes(&slotCount, length: 4, index: 8)
+        dispatch(encoder, groups: slots * vectors, perGroup: lanes)
     }
 
     // MARK: - The sparse block

@@ -1077,4 +1077,228 @@ final class NemoChonkStageTimingTests: XCTestCase {
                      a, a / Double(positions) * 1000, b, b / Double(positions) * 1000, a / b))
         XCTAssertLessThan(b, a, "the grouped schedule must be the faster arm")
     }
+
+    /// Where the 196,025 dispatches actually are, by kernel name.
+    ///
+    /// `dispatchCount` says how many launches the graph pays for; it does not
+    /// say which kernels they are, and the stage labels are flush boundaries
+    /// that cover whatever the flush happened to close. This counts each
+    /// dispatch under the kernel `pipeline(_:)` resolved for it, so a
+    /// per-dispatch cost can be attributed to a stage rather than inferred.
+    ///
+    /// The question it answers: the dense half is 1.37 s of the 2.33 s GPU
+    /// window, but its GEMV is only ~230 ms of that (108 GB of BF16 weights at
+    /// the 450-500 GB/s the 8-slot kernel reaches). The rest has to be the
+    /// per-position small kernels -- the wide-residual read alone is one
+    /// threadgroup per position, 808 dispatches per block of eight.
+    func testWhereTheDispatchesAre() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        try run()
+        forward.reset()
+        forward.recordsStageTiming = true
+        forward.resetStageTiming()
+        try run()
+
+        let byKernel = forward.dispatchesByKernel.sorted { $0.value > $1.value }
+        let total = forward.dispatchCount
+        print("🔎 [nemochonk dispatches] \(total) dispatch(es) over \(positions) positions")
+        for (name, count) in byKernel {
+            print(String(format: "🔎 [nemochonk dispatches] %-34@ %7d  (%.1f%%), %.2f/position",
+                         name as NSString, count, 100 * Double(count) / Double(total),
+                         Double(count) / Double(positions)))
+        }
+        XCTAssertEqual(byKernel.reduce(0) { $0 + $1.value }, total,
+                       "every dispatch must be attributed to a kernel")
+        XCTAssertGreaterThan(total, 0)
+    }
+
+    /// The wide-residual read batched across the block's positions, INTERLEAVED
+    /// in one process.
+    ///
+    /// The attribution (`testWhereTheDispatchesAre`) is what found this: 87% of
+    /// the graph's 196,025 dispatches are per-position elementwise kernels and
+    /// the dense GEMV is only 7%. The largest single consumer was this kernel
+    /// at 25,856 dispatches, each of ONE threadgroup on a 40-core GPU. Batching
+    /// it to one dispatch of `slots` threadgroups is the same arithmetic and
+    /// measured 7.83x on the isolated shape.
+    ///
+    /// The two arms are bit-identical, so this is an A/B of the SCHEDULE.
+    func testTheBatchedWideResidualRead() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        try run()
+        forward.reset()
+
+        var perPosition: [Double] = []
+        var batched: [Double] = []
+        var perPositionDispatches = 0
+        var batchedDispatches = 0
+        for round in 0..<6 {
+            for arm in [true, false] {
+                forward.reset()
+                forward.usesPerPositionWideResidualRead = arm
+                forward.usesPerPositionWideResidualWrite = arm
+                forward.usesPerPositionL2Normalize = arm
+                forward.recordsStageTiming = round == 0
+                forward.resetStageTiming()
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if arm {
+                    perPosition.append(elapsed)
+                    if round == 0 { perPositionDispatches = forward.dispatchCount }
+                } else {
+                    batched.append(elapsed)
+                    if round == 0 { batchedDispatches = forward.dispatchCount }
+                }
+            }
+            let a = perPosition.min()!, b = batched.min()!
+            print(String(format: "🔎 [nemochonk wide residual] round %d: per-position %.2f s, "
+                         + "batched %.2f s, %.3fx", round, a, b, a / b))
+        }
+        print("🔎 [nemochonk wide residual] dispatches: per-position \(perPositionDispatches), "
+              + "batched \(batchedDispatches), delta \(batchedDispatches - perPositionDispatches)")
+
+        // The two arms must be the same arithmetic: each threadgroup owns its
+        // own reduction and its own `shared` array, and the slot is a byte
+        // offset either way, so the logits must be bit-identical.
+        forward.reset()
+        forward.usesPerPositionWideResidualRead = true
+        forward.usesPerPositionWideResidualWrite = true
+        forward.usesPerPositionL2Normalize = true
+        var perPositionLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            if position == positions - 1 {
+                perPositionLogits = try forward.forwardToken(token, position: position)
+            } else {
+                try forward.forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        forward.reset()
+        forward.usesPerPositionWideResidualRead = false
+        forward.usesPerPositionWideResidualWrite = false
+        forward.usesPerPositionL2Normalize = false
+        var batchedLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            if position == positions - 1 {
+                batchedLogits = try forward.forwardToken(token, position: position)
+            } else {
+                try forward.forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        var worst: Float = 0
+        for i in 0..<min(perPositionLogits.count, batchedLogits.count) {
+            worst = max(worst, abs(perPositionLogits[i] - batchedLogits[i]))
+        }
+        print("🔎 [nemochonk wide residual] logits max abs \(worst)")
+        XCTAssertEqual(worst, 0, "the batched schedule must be bit-identical")
+        let a = perPosition.min()!, b = batched.min()!
+        print(String(format: "🔎 [nemochonk wide residual] min of 6: per-position %.2f s "
+                     + "(%.1f ms/position), batched %.2f s (%.1f ms/position), %.3fx",
+                     a, a / Double(positions) * 1000, b, b / Double(positions) * 1000, a / b))
+        XCTAssertLessThan(b, a, "the batched schedule must be the faster arm")
+    }
 }

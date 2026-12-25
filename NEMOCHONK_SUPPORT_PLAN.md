@@ -1703,6 +1703,75 @@ read cold from a 14.59 GB arena, and a single-expert read tops out at 179
 GB/s even when 64 experts share one dispatch. **Do not re-propose a reshape of
 this kernel without first running the pure-read control.**
 
+### After the grouped experts: the dispatch attribution, and the batched elementwise kernels
+
+The operator's next item was the device-side router top-k (~128 ms, 928
+flushes). Measuring it first turned up something larger and cheaper.
+
+**The attribution is the finding: 87% of the dispatches are not the GEMV.**
+`dispatchCount` said the graph pays 196,025 launches over a 256-position
+prefill; it did not say which kernels they are, and the stage labels are flush
+boundaries that cover whatever the flush happened to close. A per-kernel
+counter (`dispatchesByKernel`, recorded by the two `dispatch` helpers from the
+name `pipeline(_:)` resolved) attributes every one of them
+(`testWhereTheDispatchesAre`):
+
+| kernel | dispatches | share |
+|---|---:|---:|
+| `nemo_wide_residual_read` | 25,856 | 13.2% |
+| `nemo_gdp_conv_silu` | 24,576 | 12.5% |
+| `nemo_wide_residual_write` | 18,432 | 9.4% |
+| `nemo_l2_normalize` | 16,384 | 8.4% |
+| `nemo_bf16_gemv_rows8` | 13,696 | 7.0% |
+| `nemo_store_row` | 13,312 | 6.8% |
+| `nemo_clamped_relu2` / `gdp_gates` / `gdp_householder` / `gdp_gated_norm` | 8,192 each | 4.2% each |
+| `nemo_clear` | 8,064 | 4.1% |
+| `nemo_moe_router` / `rms_norm` / `vector_add` | 7,168 each | 3.7% each |
+
+**The dense GEMV is 7% of the dispatches, not the cost.** The dense half is
+1.37 s of the 2.33 s GPU window, but its GEMV is only ~230 ms of that: 108 GB
+of BF16 weights at the 450-500 GB/s the 8-slot kernel reaches when the flush
+is amortized out (`shapes2.swift`: wq 282, wk 442, wv 498, ffn.w1 491,
+shared.w1 489, head 456 GB/s; the machine's DRAM read ceiling is 587 GB/s
+measured on a 2 GB stream, 751 GB/s on a 1.2 GB one). The rest of the dense
+window is per-position elementwise kernels dispatched one at a time.
+
+**The fix is batching, and it is bit-identical.** The wide-residual read and
+write and the GDP's L2 normalize are independent per position, so each is now
+ONE dispatch covering the whole block (`slots` threadgroups, or
+`slots * numResiduals * dim` threads, or `slots * vectors` threadgroups) with
+the slot as the high part of the index. The kernel arithmetic is unchanged --
+each threadgroup still owns its own reduction and its own `shared` array, and
+the slot-major buffers make the slot a byte offset -- so the two arms are the
+same numbers and the A/B is of the SCHEDULE only.
+
+Measured (`testTheBatchedWideResidualRead`, 6 rounds, interleaved, all three
+toggles): **2.72 -> 2.48 s, 1.097x**, dispatches **196,025 -> 142,937**
+(delta -53,088), logits max abs **0.0**. Isolated, the batched wide-residual
+read is 7.83x (0.0637 -> 0.0081 ms for a block of eight). The calibrated block
+parity gate got BETTER: logits max abs 0.237 -> 0.1425, hidden 0.406 -> 0.25.
+
+**What was NOT batched, and why.** `nemo_gdp_conv_silu` (24,576) and
+`nemo_gdp_householder` (8,192) are RECURRENT -- position p's conv state and
+Householder state are position p-1's output -- so they stay per position and
+in slot order. `nemo_gdp_gates` (8,192) is independent per position and is the
+next candidate; `nemo_store_row` (13,312) is the sparse cache write and
+`nemo_clamped_relu2` (8,192) is one dispatch per slot of the MoE body.
+
+**A bug the A/B arm caught, worth recording.** The first per-position arm of
+the L2 normalize set `vectorsPerSlot = 1` and `slots = 1`, so the kernel's
+`slot = v / vectorsPerSlot` sent every threadgroup but the first out of range
+and the arm produced logits max abs 30.0 against the batched one. The BATCHED
+arm was right (the parity gate passed at 0.1425); the A/B's reference arm was
+wrong. An A/B whose reference arm is broken reports a win for the wrong
+reason, and the bit-identity assertion is what caught it.
+
+**What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
+ms) is still the smallest of the levers and the one with the most parity
+surface. `nemo_gdp_gates` (8,192 dispatches) and `nemo_store_row` (13,312) are
+the next two batching candidates, and the routed experts are still ~0.96 s of
+the 2.48 s wall.
+
 
 ## 5. Verification commands
 

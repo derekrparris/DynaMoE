@@ -17983,6 +17983,18 @@ kernel void nemo_embedding_seed(
 
 /// The wide-residual READ: `mix = sum_s bf16(sigmoid(read_logit_s)) * x_s`,
 /// round the mix to BF16, then RMSNorm with the BF16 gain, rounded to BF16.
+///
+/// ONE THREADGROUP PER POSITION of the block. The per-position form dispatched
+/// this kernel once per slot with a single threadgroup -- 25,856 dispatches
+/// over a 256-position prefill, the largest single consumer of the graph's
+/// 196,025 launches, and each one left 39 of a 40-core GPU's cores idle.
+/// `slots` threadgroups in one dispatch is the same arithmetic (each
+/// threadgroup still owns its own reduction and its own `shared` array) and
+/// measured 7.83x on the isolated shape.
+///
+/// The streams and the output are slot-major, so position `slot` is a byte
+/// offset: `streams + slot * numResiduals * dim` and `output + slot * dim`.
+/// A decode position is `slots = 1` and one threadgroup, exactly as before.
 kernel void nemo_wide_residual_read(
     device const float* streams [[buffer(0)]],
     device const uchar* readLogit [[buffer(1)]],
@@ -17993,10 +18005,15 @@ kernel void nemo_wide_residual_read(
     constant uint32_t& dim [[buffer(6)]],
     constant uint32_t& numResiduals [[buffer(7)]],
     constant float& eps [[buffer(8)]],
+    constant uint32_t& slots [[buffer(9)]],
     threadgroup float* shared [[threadgroup(0)]],
+    uint slot [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgSize [[threads_per_threadgroup]]
 ) {
+    if (slot >= slots) return;
+    device const float* slotStreams = streams + (uint64_t)slot * numResiduals * dim;
+    device float* slotOutput = output + (uint64_t)slot * dim;
     float factor[8];
     for (uint s = 0; s < numResiduals; s++) {
         float logit = read_bf16_unaligned(readLogit + readLogitOffset + (uint64_t)s * 2u);
@@ -18006,22 +18023,29 @@ kernel void nemo_wide_residual_read(
     for (uint i = tid; i < dim; i += tgSize) {
         float mix = 0.0f;
         for (uint s = 0; s < numResiduals; s++) {
-            mix += factor[s] * streams[(uint64_t)s * dim + i];
+            mix += factor[s] * slotStreams[(uint64_t)s * dim + i];
         }
         mix = nemo_round_bf16(mix);
-        output[i] = mix;
+        slotOutput[i] = mix;
         sum += mix * mix;
     }
     float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
     float inv = rsqrt(total / (float)dim + eps);
     for (uint i = tid; i < dim; i += tgSize) {
         float gain = read_bf16_unaligned(normWeight + normWeightOffset + (uint64_t)i * 2u);
-        output[i] = nemo_round_bf16(output[i] * inv * gain);
+        slotOutput[i] = nemo_round_bf16(slotOutput[i] * inv * gain);
     }
 }
 
 /// The wide-residual WRITE: `x_s = bf16(update * 2*sigmoid(write_logit_s) +
-/// x_s * (1 - max_forget * sigmoid(-retention_logit_s)))`.
+/// x_s * (1 - max_forget * sigmoid(-retention_logit_s)))`, for a whole block
+/// in ONE dispatch of `slots * numResiduals * dim` threads.
+///
+/// The per-position form was one dispatch of `numResiduals * dim` threads per
+/// slot -- 18,432 launches over a 256-position prefill, the second largest
+/// consumer of the graph's dispatches. `slot` is the high part of the flat
+/// index and the slot-major buffers make it a byte offset, so the arithmetic
+/// is unchanged. A decode position is `slots = 1`.
 kernel void nemo_wide_residual_write(
     device float* streams [[buffer(0)]],
     device const float* update [[buffer(1)]],
@@ -18032,15 +18056,21 @@ kernel void nemo_wide_residual_write(
     constant uint32_t& dim [[buffer(6)]],
     constant uint32_t& numResiduals [[buffer(7)]],
     constant float& maxForget [[buffer(8)]],
+    constant uint32_t& slots [[buffer(9)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    uint s = gid / dim;
-    uint i = gid % dim;
-    if (s >= numResiduals) return;
+    uint perSlot = numResiduals * dim;
+    uint slot = gid / perSlot;
+    if (slot >= slots) return;
+    uint within = gid % perSlot;
+    uint s = within / dim;
+    uint i = within % dim;
+    device float* slotStreams = streams + (uint64_t)slot * perSlot;
+    device const float* slotUpdate = update + (uint64_t)slot * dim;
     float write = 2.0f * (1.0f / (1.0f + exp(-read_bf16_unaligned(writeLogit + writeLogitOffset + (uint64_t)s * 2u))));
     float retention = 1.0f - maxForget * (1.0f / (1.0f + exp(read_bf16_unaligned(retentionLogit + retentionLogitOffset + (uint64_t)s * 2u))));
-    float x = update[i] * write + streams[(uint64_t)s * dim + i] * retention;
-    streams[(uint64_t)s * dim + i] = nemo_round_bf16(x);
+    float x = slotUpdate[i] * write + slotStreams[(uint64_t)s * dim + i] * retention;
+    slotStreams[(uint64_t)s * dim + i] = nemo_round_bf16(x);
 }
 
 
@@ -18108,20 +18138,36 @@ kernel void nemo_gdp_gates(
     }
 }
 
-/// L2-normalize `count` vectors of `width` floats: `v / sqrt(|v|^2 + eps)`.
+/// L2-normalize `slots * vectorsPerSlot` vectors of `width` floats:
+/// `v / sqrt(|v|^2 + eps)`, ONE THREADGROUP PER VECTOR in a single dispatch.
+///
+/// The per-position form dispatched this once per slot with `vectors` (24 or
+/// 72) threadgroups -- 16,384 launches over a 256-position prefill. The input
+/// and output are slot-major, so a vector's slot is `v / vectorsPerSlot` and
+/// its base is a slot stride plus the slot's own offset within the buffer.
+/// A decode position is `slots = 1` and the strides are unused.
 kernel void nemo_l2_normalize(
     device const float* input [[buffer(0)]],
     constant uint32_t& inputOffset [[buffer(1)]],
     device float* output [[buffer(2)]],
     constant uint32_t& width [[buffer(3)]],
     constant float& eps [[buffer(4)]],
+    constant uint32_t& vectorsPerSlot [[buffer(5)]],
+    constant uint32_t& inputSlotStride [[buffer(6)]],
+    constant uint32_t& outputSlotStride [[buffer(7)]],
+    constant uint32_t& slots [[buffer(8)]],
     threadgroup float* shared [[threadgroup(0)]],
     uint v [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgSize [[threads_per_threadgroup]]
 ) {
-    device const float* in = input + inputOffset + (uint64_t)v * width;
-    device float* out = output + (uint64_t)v * width;
+    uint slot = v / vectorsPerSlot;
+    if (slot >= slots) return;
+    uint local = v % vectorsPerSlot;
+    device const float* in = input + inputOffset + (uint64_t)slot * inputSlotStride
+        + (uint64_t)local * width;
+    device float* out = output + (uint64_t)slot * outputSlotStride
+        + (uint64_t)local * width;
     float sum = 0.0f;
     for (uint i = tid; i < width; i += tgSize) sum += in[i] * in[i];
     float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
