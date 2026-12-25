@@ -1840,11 +1840,34 @@ arm was right (the parity gate passed at 0.1425); the A/B's reference arm was
 wrong. An A/B whose reference arm is broken reports a win for the wrong
 reason, and the bit-identity assertion is what caught it.
 
+**The Householder is 588 ms of the wall, and the column-major state is a
+negative result.** `nemo_gdp_householder` is the last per-position dispatch
+consumer at 8,192 launches, and the plan had it down as bound by its own
+128-deep dependent chain (13 GB/s isolated, 0.061 ms a dispatch). 8,192 x 0.061
+would be ~500 ms of a 2.35 s wall -- a fifth -- which is exactly the kind of
+arithmetic the plan's own lesson says to distrust, so it was measured by
+skipping the kernel (`skipsGDPHouseholder`, `testTheGDPHouseholdersShare`, 6
+rounds interleaved): **588 ms of 2.40 s, 24.5% of the wall** (1.81 s without
+it). The arithmetic was right this time.
+
+The obvious attack is the access pattern: a thread owns one (head, row) and
+walks the row's 128 columns, so in row-major order a warp's 32 lanes are 512
+bytes apart. A bit-identical column-major state `[head][column][row]`
+(same accumulation order for `u`, the row update and the final dot) measured
+**0.955x in situ** -- SLOWER, not the 1.29x the plan recorded isolated. The
+isolated number is unstable (0.060-0.113 ms a dispatch across runs, 0.92-1.21x
+for the same two kernels), and the in-situ A/B is rock stable at 0.955x across
+six rounds with logits max abs 0.0. The reason is the state size: 768 KB per
+block, L2-resident, so the access pattern does not matter and the extra index
+arithmetic costs more than the coalescing buys. **Reverted; do not re-propose
+a state-layout change without the in-situ A/B.** The kernel is bound by its
+128-deep dependent chain after all, and the only way under it is to change the
+summation order -- which the recurrence forbids.
+
 **What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
-ms) is still the smallest of the levers and the one with the most parity
-surface. `nemo_gdp_householder` (8,192) is the largest remaining dispatch
-consumer and it is bound by its own 128-deep dependent chain. The routed
-experts are still ~0.96 s of the 2.35 s wall.
+ms) is the last lever on the list, and the one with the most parity surface.
+The routed experts are still ~0.96 s of the 2.35 s wall, at their measured
+ceiling.
 
 
 ## 5. Verification commands

@@ -665,6 +665,12 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// block's slots in order.
     public var usesPerPositionGDPConv = false
 
+    /// Diagnostic seam: skip the GDP's Householder delta rule entirely. The
+    /// output is wrong on purpose -- this is how its share of the wall is
+    /// measured rather than inferred from a dispatch count times an isolated
+    /// per-dispatch cost.
+    public var skipsGDPHouseholder = false
+
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
     /// shape the graph had before the identity skip.
@@ -1970,7 +1976,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         // 5. The Householder delta rule, per position. It is RECURRENT -- the
         //    state at position p is position p-1's output -- so this loop is in
         //    slot order.
-        for slot in 0..<slots {
+        for slot in 0..<slots where !skipsGDPHouseholder {
             let slotConv = Self.slotOffset(slot, width: channels)
             let slotOut = Self.slotOffset(slot, width: outDim)
 

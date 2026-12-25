@@ -1440,4 +1440,93 @@ final class NemoChonkStageTimingTests: XCTestCase {
                      baseline, counts["all-batched"]!))
         XCTAssertGreaterThan(counts["all-batched"]!, 0)
     }
+
+    /// The GDP Householder's share of the wall, MEASURED rather than inferred.
+    ///
+    /// `nemo_gdp_householder` is the last per-position dispatch consumer at
+    /// 8,192 launches, and the plan has it down as bound by its own 128-deep
+    /// dependent chain (13 GB/s isolated, 0.061 ms a dispatch). 8,192 x 0.061
+    /// would be ~500 ms of a 2.35 s wall -- a fifth -- which is exactly the
+    /// kind of arithmetic the plan's own lesson says to distrust: a dispatch
+    /// count times an isolated per-dispatch cost is not a share. This skips
+    /// the kernel and reads the clock.
+    func testTheGDPHouseholdersShare() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        try run()
+        forward.reset()
+
+        var withKernel: [Double] = []
+        var without: [Double] = []
+        for round in 0..<6 {
+            for skip in [false, true] {
+                forward.reset()
+                forward.skipsGDPHouseholder = skip
+                forward.recordsStageTiming = false
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if skip { without.append(elapsed) } else { withKernel.append(elapsed) }
+            }
+            let a = withKernel.min()!, b = without.min()!
+            print(String(format: "🔎 [nemochonk householder] round %d: with %.2f s, "
+                         + "skipped %.2f s, delta %.0f ms", round, a, b, (a - b) * 1000))
+        }
+        let a = withKernel.min()!, b = without.min()!
+        print(String(format: "🔎 [nemochonk householder] %.2f s of %.2f s (%.1f%% of the wall), "
+                     + "%.2f s without it", a - b, a, 100 * (a - b) / a, b))
+        forward.skipsGDPHouseholder = false
+        XCTAssertGreaterThan(a, 0)
+    }
 }
