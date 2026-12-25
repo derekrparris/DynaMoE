@@ -600,6 +600,35 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             + parts.joined(separator: ", ")
     }
 
+    /// Every MoE block's selection, in call order, for the router-flush A/B.
+    ///
+    /// `recordsRouterSelections` appends; `replaysRouterSelections` reads the
+    /// same list back. The point is that both arms then route to the SAME
+    /// experts: reusing the previous block's selection instead changes the
+    /// arena's hit rate (9.55 GB read against 4.79 GB), and the delta stops
+    /// being the round trip. With the selection replayed, the only difference
+    /// between the arms is the commit, the wait and the readback.
+    private var recordedRouterSelections: [[(experts: [Int], weights: [Float])]] = []
+    private var replayCursor = 0
+
+    /// Diagnostic seam: record every MoE block's selection, in call order.
+    public var recordsRouterSelections = false
+
+    /// How many MoE block selections have been recorded.
+    public var recordedRouterSelectionCount: Int { recordedRouterSelections.count }
+
+    /// Diagnostic seam: do NOT flush after the router -- replay the recorded
+    /// selection instead of reading this block's back.
+    ///
+    /// The output is wrong on purpose (it is the recorded arm's routing, not
+    /// this arm's). The router logits GEMV is still encoded and committed, so
+    /// the GPU window is unchanged and the delta is the round trip alone: the
+    /// commit, the wait and the readback. The plan's "928 flushes at 0.138 ms
+    /// = 128 ms" was measured when the queue was EMPTY behind the flush; now
+    /// that the shared expert is committed before the fill the queue is busy
+    /// and the round trip is what is left.
+    public var skipsRouterFlush = false
+
     /// Diagnostic seam: encode the shared expert AFTER the routed experts
     /// (the old order) instead of committing it before the arena fill.
     ///
@@ -1314,6 +1343,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public func reset() {
         storedPositions = 0
         tokenHistory.removeAll(keepingCapacity: true)
+        replayCursor = 0
         routerSelections.removeAll()
         indexerSelections.removeAll()
         lastHidden = []
@@ -2718,21 +2748,36 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             dispatch(encoder, groups: slots, perGroup: lanes)
         }
         stageLabel = "router"
-        try flushAndWait()
-
-        let routerStarted = DispatchTime.now().uptimeNanoseconds
         var selections: [(experts: [Int], weights: [Float])] = []
-        for slot in 0..<slots {
-            let experts = readBackInts(
-                selectedExperts, count: moe.numExpertsPerTok,
-                offset: Self.slotOffset(slot, width: moe.numExpertsPerTok))
-            let selectedWeights = readBack(
-                expertWeights, count: moe.numExpertsPerTok,
-                offset: Self.slotOffset(slot, width: moe.numExpertsPerTok))
-            selections.append((experts, selectedWeights))
+        if skipsRouterFlush {
+            // Diagnostic only: commit the router GEMV so the GPU window is
+            // unchanged, but do NOT wait and do NOT read back -- the RECORDED
+            // selection is replayed, so both arms route to the same experts
+            // and the arena traffic is identical. The delta is the round trip
+            // alone.
+            try commitWithoutWaiting()
+            if replayCursor < recordedRouterSelections.count {
+                selections = recordedRouterSelections[replayCursor]
+            }
+            replayCursor += 1
+        } else {
+            try flushAndWait()
+            let routerStarted = DispatchTime.now().uptimeNanoseconds
+            for slot in 0..<slots {
+                let experts = readBackInts(
+                    selectedExperts, count: moe.numExpertsPerTok,
+                    offset: Self.slotOffset(slot, width: moe.numExpertsPerTok))
+                let selectedWeights = readBack(
+                    expertWeights, count: moe.numExpertsPerTok,
+                    offset: Self.slotOffset(slot, width: moe.numExpertsPerTok))
+                selections.append((experts, selectedWeights))
+            }
+            if recordsStageTiming {
+                hostRouterNanoseconds += DispatchTime.now().uptimeNanoseconds - routerStarted
+            }
         }
-        if recordsStageTiming {
-            hostRouterNanoseconds += DispatchTime.now().uptimeNanoseconds - routerStarted
+        if recordsRouterSelections {
+            recordedRouterSelections.append(selections)
         }
         // The last position's selection is what the diagnostic seam reports,
         // as it was when a position was the unit.

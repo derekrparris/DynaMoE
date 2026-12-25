@@ -1962,11 +1962,34 @@ The batched A/B: 2.56 -> 2.10 s, **1.218x**, dispatches 196,025 -> 52,441,
 logits max abs 0.0. Parity numbers unchanged (logits max abs 0.1425, hidden
 0.25).
 
-**What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
-ms) is the last lever on the list, and the one with the most parity surface.
-The routed experts are still ~0.96 s of the 2.10 s wall, at their measured
-ceiling. The dispatch count is 52,441, of which 13,696 (24.4%) is the dense
-GEMV's own one-per-row grid.
+### The router flush is 288 ms, not 128 ms -- and the plan's item was wrong
+
+The plan has carried "928 flushes at 0.138 ms = 128 ms" since the indexer
+skip, when the queue was EMPTY behind the flush. The shared expert is now
+committed before the arena fill, so the queue is busy and the round trip is
+what is left. Measuring it (`testTheRouterFlushShareOfTheWall`, 6 rounds,
+interleaved) gives **288 ms of 2.11 s (13.6%)**, 0.310 ms a flush.
+
+The first attempt at this measurement was CONFOUNDED and the test now prints
+its own control: reusing the previous block's selection changed the arena's
+hit rate (9.55 GB read against 4.79 GB), so the delta was not the round trip.
+The seam now RECORDS the reference routing once and REPLAYS it in the skip
+arm (`recordsRouterSelections` / `skipsRouterFlush`), so both arms route to
+the same experts and the test asserts `bytesRead` is equal across the arms.
+
+**What the 288 ms is.** It is not the top-k: `hostRouterNanoseconds` is 0.0 ms
+and the readback is 1.9 ms. It is the SERIALIZATION the flush forces. In the
+skip arm the host gets ahead of the GPU and the wall is the GPU window (1.83 s
+against 1.818 s); in the flush arm the host blocks, then does its own work
+(pread 128 ms, encode ~120 ms) while the GPU is idle. So the plan's item --
+"a device-side top-k" -- would not remove the flush: the host still needs the
+selection to know which experts to `pread`. The lever is the overlap, not the
+top-k.
+
+**What is left.** The 288 ms of host work the router flush serializes (pread
+128 ms, encode ~120 ms, round trip ~40 ms). The routed experts are still ~0.96
+s of the 2.10 s wall, at their measured ceiling. The dispatch count is 52,441,
+of which 13,696 (24.4%) is the dense GEMV's own one-per-row grid.
 
 
 ## 5. Verification commands
