@@ -18829,6 +18829,99 @@ kernel void nemo_moe_router(
     }
 }
 
+/// The MoE router over a whole BLOCK of positions: ONE THREADGROUP PER SLOT.
+///
+/// The per-position form dispatched this once per slot with a single
+/// threadgroup -- 7,168 launches over a 256-position prefill, each one two
+/// warps on a 40-core GPU. The selection is independent per position (the
+/// logits are slot-major and the bias is shared), so `slots` threadgroups in
+/// one dispatch is the same arithmetic: every threadgroup still owns its own
+/// `scores`/`keys` staging and its own reduction, and the slot is a byte
+/// offset into the three slot-major buffers.
+///
+/// `[[threadgroup(0)]]` is per threadgroup, so the staging length is the same
+/// 2 * numExperts floats plus the 32 + 32 cross-warp reduction as before.
+kernel void nemo_moe_router_slots(
+    device const float* logits [[buffer(0)]],
+    device const float* biases [[buffer(1)]],
+    constant uint64_t& biasOffset [[buffer(2)]],
+    device int* selected [[buffer(3)]],
+    device float* weights [[buffer(4)]],
+    constant uint32_t& numExperts [[buffer(5)]],
+    constant uint32_t& topK [[buffer(6)]],
+    constant float& routedScale [[buffer(7)]],
+    constant uint32_t& logitsSlotStride [[buffer(8)]],
+    constant uint32_t& selectedSlotStride [[buffer(9)]],
+    constant uint32_t& weightsSlotStride [[buffer(10)]],
+    constant uint32_t& slots [[buffer(11)]],
+    threadgroup float* shared [[threadgroup(0)]],
+    uint slot [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (slot >= slots) return;
+    device const float* slotLogits = logits + (uint64_t)slot * logitsSlotStride;
+    device int* slotSelected = selected + (uint64_t)slot * selectedSlotStride;
+    device float* slotWeights = weights + (uint64_t)slot * weightsSlotStride;
+    threadgroup float* scores = shared;
+    threadgroup float* keys = shared + numExperts;
+    threadgroup float* warpKey = keys + numExperts;
+    threadgroup uint* warpIndex = (threadgroup uint*)(warpKey + 32);
+    device const float* bias = biases + (biasOffset / 4u);
+    for (uint e = tid; e < numExperts; e += tgSize) {
+        float s = 1.0f / (1.0f + exp(-slotLogits[e]));
+        scores[e] = s;
+        keys[e] = s + bias[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t simdCount = (tgSize + 31u) / 32u;
+    uint32_t count = min(topK, numExperts);
+    float weightSum = 0.0f;
+    for (uint i = 0; i < count; i++) {
+        float bestKey = -INFINITY;
+        uint bestIndex = 0xFFFFFFFFu;
+        for (uint e = tid; e < numExperts; e += tgSize) {
+            float key = keys[e];
+            if (key > bestKey || (key == bestKey && e < bestIndex)) {
+                bestKey = key;
+                bestIndex = e;
+            }
+        }
+        float laneKey = simd_max(bestKey);
+        uint laneIndex = simd_min(bestKey == laneKey ? bestIndex : 0xFFFFFFFFu);
+        if (laneInSimd == 0u) {
+            warpKey[simdIdx] = laneKey;
+            warpIndex[simdIdx] = laneIndex;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float topKey = -INFINITY;
+            uint topIndex = 0xFFFFFFFFu;
+            for (uint w = 0; w < simdCount; w++) {
+                float key = warpKey[w];
+                uint index = warpIndex[w];
+                if (key > topKey || (key == topKey && index < topIndex)) {
+                    topKey = key;
+                    topIndex = index;
+                }
+            }
+            if (topIndex == 0xFFFFFFFFu) topIndex = 0u;
+            slotSelected[i] = (int)topIndex;
+            weightSum += scores[topIndex];
+            keys[topIndex] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        for (uint i = 0; i < count; i++) {
+            slotWeights[i] = scores[slotSelected[i]] / weightSum * routedScale;
+        }
+    }
+}
+
 /// MXFP4 GEMV: `y[row] = dot(W[row], x)`, W packed two nibbles per byte with
 /// one e8m0 scale per 32 logical columns.
 kernel void nemo_mxfp4_gemv(

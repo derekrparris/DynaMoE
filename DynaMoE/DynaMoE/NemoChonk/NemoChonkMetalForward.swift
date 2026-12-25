@@ -123,6 +123,10 @@ nonisolated public enum NemoChonkKernels {
     /// dispatches over a 256-position prefill.
     public static let storeRows = "nemo_store_rows"
     public static let moeRouter = "nemo_moe_router"
+    /// The MoE router over a whole block of positions, one threadgroup per
+    /// slot: the per-position form was 7,168 launches over a 256-position
+    /// prefill, each one two warps on a 40-core GPU.
+    public static let moeRouterSlots = "nemo_moe_router_slots"
     public static let mxfp4Gemv = "nemo_mxfp4_gemv"
     public static let mxfp4DownAccumulate = "nemo_mxfp4_down_accumulate"
     /// The coalesced forms of the two above: one threadgroup per output row,
@@ -207,7 +211,7 @@ nonisolated public enum NemoChonkKernels {
         layerNorm, rmsNorm, rmsNormSlots, clampedRelu2, clampedRelu2Slots,
         indexerScores, sparseAttentionScores,
         softmaxRows, sparseAttentionValues, sparseAttentionValuesRows, storeRow, storeRows,
-        moeRouter, mxfp4Gemv,
+        moeRouter, moeRouterSlots, mxfp4Gemv,
         mxfp4DownAccumulate, mxfp4GemvRows, mxfp4DownAccumulateRows,
         mxfp4GemvSlots(1), mxfp4GemvSlots(2), mxfp4GemvSlots(3), mxfp4GemvSlots(4),
         mxfp4GemvSlots(5), mxfp4GemvSlots(6), mxfp4GemvSlots(7), mxfp4GemvSlots(8),
@@ -679,6 +683,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// of one dispatch of `vHeads * vDim` threads walking the block's slots in
     /// order.
     public var usesPerPositionHouseholder = false
+
+    /// Diagnostic seam: run the MoE router one dispatch per position instead
+    /// of one dispatch of `slots` threadgroups.
+    public var usesPerPositionRouter = false
 
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
@@ -2565,28 +2573,57 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var topK = UInt32(moe.numExpertsPerTok)
         var routedScale = moe.routedScale
         let lanes = 256
-        for slot in 0..<slots {
-            encoder.setComputePipelineState(try pipeline(NemoChonkKernels.moeRouter))
-            encoder.setBuffer(
-                routerLogits, offset: Self.slotOffset(slot, width: moe.numExperts), index: 0)
+        // scores + keys (2 * numExperts floats), then the cross-warp
+        // reduction: 32 floats of keys and 32 uints of indices. The staging is
+        // per THREADGROUP, so batching the block does not multiply it.
+        let routerStaging = Self.threadgroupBytes(
+            2 * moe.numExperts * MemoryLayout<Float>.stride + 64 * 4)
+        if usesPerPositionRouter {
+            // The old schedule: one dispatch of one threadgroup per position,
+            // the three slot-major buffers addressed by a buffer offset.
+            var one: UInt32 = 1
+            for slot in 0..<slots {
+                encoder.setComputePipelineState(try pipeline(NemoChonkKernels.moeRouterSlots))
+                encoder.setBuffer(
+                    routerLogits, offset: Self.slotOffset(slot, width: moe.numExperts), index: 0)
+                encoder.setBuffer(biases.buffer, offset: 0, index: 1)
+                encoder.setBytes(&biasOffset, length: 8, index: 2)
+                encoder.setBuffer(
+                    selectedExperts, offset: Self.slotOffset(slot, width: moe.numExpertsPerTok),
+                    index: 3)
+                encoder.setBuffer(
+                    expertWeights, offset: Self.slotOffset(slot, width: moe.numExpertsPerTok),
+                    index: 4)
+                encoder.setBytes(&expertCount, length: 4, index: 5)
+                encoder.setBytes(&topK, length: 4, index: 6)
+                encoder.setBytes(&routedScale, length: 4, index: 7)
+                encoder.setBytes(&one, length: 4, index: 8)
+                encoder.setBytes(&one, length: 4, index: 9)
+                encoder.setBytes(&one, length: 4, index: 10)
+                encoder.setBytes(&one, length: 4, index: 11)
+                encoder.setThreadgroupMemoryLength(routerStaging, index: 0)
+                dispatch(encoder, groups: 1, perGroup: lanes)
+            }
+        } else {
+            var logitsStride = UInt32(moe.numExperts)
+            var selectedStride = UInt32(moe.numExpertsPerTok)
+            var weightsStride = UInt32(moe.numExpertsPerTok)
+            var routerSlots = UInt32(slots)
+            encoder.setComputePipelineState(try pipeline(NemoChonkKernels.moeRouterSlots))
+            encoder.setBuffer(routerLogits, offset: 0, index: 0)
             encoder.setBuffer(biases.buffer, offset: 0, index: 1)
             encoder.setBytes(&biasOffset, length: 8, index: 2)
-            encoder.setBuffer(
-                selectedExperts, offset: Self.slotOffset(slot, width: moe.numExpertsPerTok),
-                index: 3)
-            encoder.setBuffer(
-                expertWeights, offset: Self.slotOffset(slot, width: moe.numExpertsPerTok),
-                index: 4)
+            encoder.setBuffer(selectedExperts, offset: 0, index: 3)
+            encoder.setBuffer(expertWeights, offset: 0, index: 4)
             encoder.setBytes(&expertCount, length: 4, index: 5)
             encoder.setBytes(&topK, length: 4, index: 6)
             encoder.setBytes(&routedScale, length: 4, index: 7)
-            // scores + keys (2 * numExperts floats), then the cross-warp
-            // reduction: 32 floats of keys and 32 uints of indices.
-            encoder.setThreadgroupMemoryLength(
-                Self.threadgroupBytes(2 * moe.numExperts * MemoryLayout<Float>.stride + 64 * 4),
-                index: 0
-            )
-            dispatch(encoder, groups: 1, perGroup: lanes)
+            encoder.setBytes(&logitsStride, length: 4, index: 8)
+            encoder.setBytes(&selectedStride, length: 4, index: 9)
+            encoder.setBytes(&weightsStride, length: 4, index: 10)
+            encoder.setBytes(&routerSlots, length: 4, index: 11)
+            encoder.setThreadgroupMemoryLength(routerStaging, index: 0)
+            dispatch(encoder, groups: slots, perGroup: lanes)
         }
         stageLabel = "router"
         try flushAndWait()

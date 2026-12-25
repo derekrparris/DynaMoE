@@ -1251,6 +1251,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
                 forward.usesPerPositionClear = arm
                 forward.usesPerPositionGDPConv = arm
                 forward.usesPerPositionHouseholder = arm
+                forward.usesPerPositionRouter = arm
                 forward.recordsStageTiming = round == 0
                 forward.resetStageTiming()
                 let started = CFAbsoluteTimeGetCurrent()
@@ -1287,6 +1288,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         forward.usesPerPositionClear = true
         forward.usesPerPositionGDPConv = true
         forward.usesPerPositionHouseholder = true
+        forward.usesPerPositionRouter = true
         var perPositionLogits: [Float] = []
         for (position, token) in tokens.enumerated() {
             if position == positions - 1 {
@@ -1308,6 +1310,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
         forward.usesPerPositionClear = false
         forward.usesPerPositionGDPConv = false
         forward.usesPerPositionHouseholder = false
+        forward.usesPerPositionRouter = false
         var batchedLogits: [Float] = []
         for (position, token) in tokens.enumerated() {
             if position == positions - 1 {
@@ -1404,6 +1407,7 @@ final class NemoChonkStageTimingTests: XCTestCase {
             ("clear", \.usesPerPositionClear),
             ("gdp_conv", \.usesPerPositionGDPConv),
             ("householder", \.usesPerPositionHouseholder),
+            ("router", \.usesPerPositionRouter),
         ]
 
         func arm(_ revert: String?) throws -> (Double, Int) {
