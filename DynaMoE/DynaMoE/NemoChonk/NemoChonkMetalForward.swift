@@ -90,6 +90,10 @@ nonisolated public enum NemoChonkKernels {
     public static let gdpGates = "nemo_gdp_gates"
     public static let l2Normalize = "nemo_l2_normalize"
     public static let gdpHouseholder = "nemo_gdp_householder"
+    /// The Householder delta rule over a whole block of positions, one thread
+    /// per (head, row) walking the block's slots in order: the per-position
+    /// form was 8,192 launches and 588 ms of a 2.40 s wall.
+    public static let gdpHouseholderSlots = "nemo_gdp_householder_slots"
     public static let gdpGatedNorm = "nemo_gdp_gated_norm"
     /// The GDP's gated RMSNorm over `slots` positions in one dispatch, one
     /// threadgroup per (position, head): the per-position form was 8,192
@@ -198,7 +202,7 @@ nonisolated public enum NemoChonkKernels {
     public static let all: [String] = [
         mxfp8Dequantize, embeddingSeed, wideResidualRead, wideResidualWrite,
         gdpConvSilu, gdpConvSiluSlots, gdpGates, l2Normalize, gdpHouseholder,
-        gdpGatedNorm,
+        gdpHouseholderSlots, gdpGatedNorm,
         gdpGatedNormSlots,
         layerNorm, rmsNorm, rmsNormSlots, clampedRelu2, clampedRelu2Slots,
         indexerScores, sparseAttentionScores,
@@ -670,6 +674,11 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// measured rather than inferred from a dispatch count times an isolated
     /// per-dispatch cost.
     public var skipsGDPHouseholder = false
+
+    /// Diagnostic seam: run the Householder one dispatch per position instead
+    /// of one dispatch of `vHeads * vDim` threads walking the block's slots in
+    /// order.
+    public var usesPerPositionHouseholder = false
 
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
@@ -1973,31 +1982,78 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             inputSlotStride: channels, outputSlotStride: qhWidth, slots: slots
         )
 
-        // 5. The Householder delta rule, per position. It is RECURRENT -- the
-        //    state at position p is position p-1's output -- so this loop is in
-        //    slot order.
-        for slot in 0..<slots where !skipsGDPHouseholder {
-            let slotConv = Self.slotOffset(slot, width: channels)
-            let slotOut = Self.slotOffset(slot, width: outDim)
-
-            encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpHouseholder))
+        // 5. The Householder delta rule, for the whole block in ONE dispatch.
+        //    The recurrence is per (head, row): a row's state at position p is
+        //    that row's state at position p-1, and the rows are independent.
+        //    So one thread per (head, row) walks the block's slots in slot
+        //    order and does exactly the arithmetic the per-position kernel
+        //    did, in exactly the same order -- and as a per-position loop this
+        //    was 8,192 launches and 588 ms of a 2.40 s wall
+        //    (`testTheGDPHouseholdersShare`).
+        if !skipsGDPHouseholder && usesPerPositionHouseholder {
+            // The old schedule: one dispatch of `vHeads * vDim` threads per
+            // position, the six per-position inputs and the output addressed
+            // by a buffer offset. `slots` is 1 and the strides are unused.
+            var one: UInt32 = 1
+            for slot in 0..<slots {
+                let slotConv = Self.slotOffset(slot, width: channels)
+                let slotOut = Self.slotOffset(slot, width: outDim)
+                encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpHouseholderSlots))
+                encoder.setBuffer(gdpRecurrent[block.index], offset: 0, index: 0)
+                encoder.setBuffer(
+                    gdpAlpha, offset: Self.slotOffset(slot, width: vHeads), index: 1)
+                encoder.setBuffer(
+                    gdpBeta, offset: Self.slotOffset(slot, width: betaWidth), index: 2)
+                encoder.setBuffer(
+                    gdpKQ, offset: Self.slotOffset(slot, width: kqWidth), index: 3)
+                encoder.setBuffer(gdpConv, offset: slotConv, index: 4)
+                encoder.setBytes(&vOffset, length: 4, index: 5)
+                encoder.setBuffer(
+                    gdpQH, offset: Self.slotOffset(slot, width: qhWidth), index: 6)
+                encoder.setBuffer(gdpOut, offset: slotOut, index: 7)
+                encoder.setBytes(&vHeadCount, length: 4, index: 8)
+                encoder.setBytes(&vDimValue, length: 4, index: 9)
+                encoder.setBytes(&qkDimValue, length: 4, index: 10)
+                encoder.setBytes(&householderValue, length: 4, index: 11)
+                encoder.setBytes(&scale, length: 4, index: 12)
+                encoder.setBytes(&one, length: 4, index: 13)
+                encoder.setBytes(&one, length: 4, index: 14)
+                encoder.setBytes(&one, length: 4, index: 15)
+                encoder.setBytes(&one, length: 4, index: 16)
+                encoder.setBytes(&one, length: 4, index: 17)
+                encoder.setBytes(&one, length: 4, index: 18)
+                encoder.setBytes(&one, length: 4, index: 19)
+                dispatch(encoder, threads: vHeads * vDim)
+            }
+        } else if !skipsGDPHouseholder {
+            var alphaStride = UInt32(vHeads)
+            var betaStride = UInt32(betaWidth)
+            var kqStride = UInt32(kqWidth)
+            var convStride = UInt32(channels)
+            var qhStride = UInt32(qhWidth)
+            var outStride = UInt32(outDim)
+            var houseSlots = UInt32(slots)
+            encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpHouseholderSlots))
             encoder.setBuffer(gdpRecurrent[block.index], offset: 0, index: 0)
-            encoder.setBuffer(
-                gdpAlpha, offset: Self.slotOffset(slot, width: vHeads), index: 1)
-            encoder.setBuffer(
-                gdpBeta, offset: Self.slotOffset(slot, width: betaWidth), index: 2)
-            encoder.setBuffer(
-                gdpKQ, offset: Self.slotOffset(slot, width: kqWidth), index: 3)
-            encoder.setBuffer(gdpConv, offset: slotConv, index: 4)
+            encoder.setBuffer(gdpAlpha, offset: 0, index: 1)
+            encoder.setBuffer(gdpBeta, offset: 0, index: 2)
+            encoder.setBuffer(gdpKQ, offset: 0, index: 3)
+            encoder.setBuffer(gdpConv, offset: 0, index: 4)
             encoder.setBytes(&vOffset, length: 4, index: 5)
-            encoder.setBuffer(
-                gdpQH, offset: Self.slotOffset(slot, width: qhWidth), index: 6)
-            encoder.setBuffer(gdpOut, offset: slotOut, index: 7)
+            encoder.setBuffer(gdpQH, offset: 0, index: 6)
+            encoder.setBuffer(gdpOut, offset: 0, index: 7)
             encoder.setBytes(&vHeadCount, length: 4, index: 8)
             encoder.setBytes(&vDimValue, length: 4, index: 9)
             encoder.setBytes(&qkDimValue, length: 4, index: 10)
             encoder.setBytes(&householderValue, length: 4, index: 11)
             encoder.setBytes(&scale, length: 4, index: 12)
+            encoder.setBytes(&alphaStride, length: 4, index: 13)
+            encoder.setBytes(&betaStride, length: 4, index: 14)
+            encoder.setBytes(&kqStride, length: 4, index: 15)
+            encoder.setBytes(&convStride, length: 4, index: 16)
+            encoder.setBytes(&qhStride, length: 4, index: 17)
+            encoder.setBytes(&outStride, length: 4, index: 18)
+            encoder.setBytes(&houseSlots, length: 4, index: 19)
             dispatch(encoder, threads: vHeads * vDim)
         }
 

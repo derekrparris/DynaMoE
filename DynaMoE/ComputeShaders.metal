@@ -18244,6 +18244,73 @@ kernel void nemo_l2_normalize(
 }
 
 /// The GDP Householder delta rule, one thread per (head, row) of the state.
+/// The GDP Householder delta rule over a whole BLOCK of positions, ONE THREAD
+/// PER (head, row) walking the block's slots in order.
+///
+/// The per-position form dispatched this once per slot -- 8,192 launches over
+/// a 256-position prefill, and `testTheGDPHouseholdersShare` measured the
+/// kernel at 588 ms of a 2.40 s wall (24.5%). The recurrence is per (head,
+/// row): a row's state at position p is that row's state at position p-1, and
+/// the rows are independent. So one thread per (head, row) can walk the
+/// block's slots in slot order and do exactly the arithmetic the per-position
+/// kernel did, in exactly the same order -- the same `c = 0..qkDim`
+/// accumulation for `u`, the same order for the row update, the same order for
+/// the final dot -- so the two are bit-identical.
+///
+/// The state is a single buffer per block (it is the recurrence), so it is not
+/// slot-major; the six per-position inputs and the output are. A decode
+/// position is `slots = 1` and one iteration.
+kernel void nemo_gdp_householder_slots(
+    device float* state [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device const float* kq [[buffer(3)]],
+    device const float* conv [[buffer(4)]],
+    constant uint32_t& vOffset [[buffer(5)]],
+    device const float* qh [[buffer(6)]],
+    device float* output [[buffer(7)]],
+    constant uint32_t& vHeads [[buffer(8)]],
+    constant uint32_t& vDim [[buffer(9)]],
+    constant uint32_t& qkDim [[buffer(10)]],
+    constant uint32_t& householder [[buffer(11)]],
+    constant float& scale [[buffer(12)]],
+    constant uint32_t& alphaSlotStride [[buffer(13)]],
+    constant uint32_t& betaSlotStride [[buffer(14)]],
+    constant uint32_t& kqSlotStride [[buffer(15)]],
+    constant uint32_t& convSlotStride [[buffer(16)]],
+    constant uint32_t& qhSlotStride [[buffer(17)]],
+    constant uint32_t& outputSlotStride [[buffer(18)]],
+    constant uint32_t& slots [[buffer(19)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= vHeads * vDim) return;
+    uint h = gid / vDim;
+    uint r = gid % vDim;
+    device float* row = state + ((uint64_t)h * vDim + r) * qkDim;
+    for (uint slot = 0; slot < slots; slot++) {
+        device const float* slotAlpha = alpha + (uint64_t)slot * alphaSlotStride;
+        device const float* slotBeta = beta + (uint64_t)slot * betaSlotStride;
+        device const float* slotKq = kq + (uint64_t)slot * kqSlotStride;
+        device const float* slotConv = conv + (uint64_t)slot * convSlotStride;
+        device const float* slotQh = qh + (uint64_t)slot * qhSlotStride;
+        device float* slotOut = output + (uint64_t)slot * outputSlotStride;
+        float a = slotAlpha[h];
+        for (uint c = 0; c < qkDim; c++) row[c] *= a;
+        for (uint j = 0; j < householder; j++) {
+            device const float* kj = slotKq + (uint64_t)(h * householder + j) * qkDim;
+            float u = 0.0f;
+            for (uint c = 0; c < qkDim; c++) u += row[c] * kj[c];
+            float delta = slotBeta[h * householder + j]
+                * (slotConv[vOffset + (uint64_t)(h * householder + j) * vDim + r] - u);
+            for (uint c = 0; c < qkDim; c++) row[c] += delta * kj[c];
+        }
+        device const float* q = slotQh + (uint64_t)h * qkDim;
+        float dot = 0.0f;
+        for (uint c = 0; c < qkDim; c++) dot += row[c] * q[c];
+        slotOut[gid] = dot * scale;
+    }
+}
+
 kernel void nemo_gdp_householder(
     device float* state [[buffer(0)]],
     device const float* alpha [[buffer(1)]],
