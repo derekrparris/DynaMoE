@@ -600,6 +600,17 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             + parts.joined(separator: ", ")
     }
 
+    /// Diagnostic seam: encode the shared expert AFTER the routed experts
+    /// (the old order) instead of committing it before the arena fill.
+    ///
+    /// The shared expert is router-INDEPENDENT -- dense weights, reads only
+    /// `ffnInput` -- so it can be committed before the fill and run on the GPU
+    /// while the host `pread`s the block's experts. The fill is 155 ms of an
+    /// idle queue (`testTheArenaFillsShareOfTheWall`), so the overlap is free
+    /// GPU work. The arithmetic is identical either way; only the submission
+    /// order changes.
+    public var usesSerialSharedExpertOrder = false
+
     /// Diagnostic seam: fill the block's expert slots one `pread` at a time
     /// (the serial form) instead of in one parallel read.
     ///
@@ -965,6 +976,52 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         if let error = commandBuffer.error { throw error }
         pendingEncoder = nil
         pendingCommandBuffer = nil
+        try drainCommitted()
+    }
+
+    /// Command buffers committed WITHOUT a wait, so the GPU runs them while
+    /// the host does other work. The queue is in-order, so the next
+    /// `flushAndWait` drains them; they are kept for their errors and their
+    /// windows.
+    private var committedBuffers: [(buffer: MTLCommandBuffer, label: String)] = []
+
+    /// Ends the open encoder and commits WITHOUT waiting.
+    ///
+    /// The one caller is the MoE block: the shared expert and the latent down
+    /// projection do not depend on the router's selection, so they are
+    /// committed before the arena fill and the GPU runs them while the host
+    /// `pread`s the block's experts. The queue is in-order, so the buffer that
+    /// follows cannot start before this one finishes and the arithmetic is
+    /// unchanged.
+    private func commitWithoutWaiting() throws {
+        guard let encoder = pendingEncoder, let commandBuffer = pendingCommandBuffer else { return }
+        encoder.endEncoding()
+        commandBuffer.commit()
+        committedBuffers.append((commandBuffer, stageLabel))
+        pendingEncoder = nil
+        pendingCommandBuffer = nil
+    }
+
+    /// Waits for and checks every buffer committed without a wait.
+    private func drainCommitted() throws {
+        guard !committedBuffers.isEmpty else { return }
+        let outstanding = committedBuffers
+        committedBuffers.removeAll(keepingCapacity: true)
+        for entry in outstanding {
+            let waitStarted = DispatchTime.now().uptimeNanoseconds
+            entry.buffer.waitUntilCompleted()
+            if recordsStageTiming {
+                waitNanoseconds += DispatchTime.now().uptimeNanoseconds - waitStarted
+                let start = entry.buffer.gpuStartTime
+                let end = entry.buffer.gpuEndTime
+                if end > start {
+                    let key = blockLabel == "position"
+                        ? entry.label : "\(blockLabel):\(entry.label)"
+                    stageTiming[key, default: 0] += UInt64((end - start) * 1_000_000_000)
+                }
+            }
+            if let error = entry.buffer.error { throw error }
+        }
     }
 
     /// Closes the open encoder without committing, for an error path.
@@ -2693,6 +2750,23 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         try encodeClearSlots(
             encoder2, buffer: routedAccum, count: latent, stride: latent, slots: slots)
 
+        // 2b. The shared expert is router-INDEPENDENT -- dense weights, reads
+        //     only `ffnInput` -- so it is committed BEFORE the arena fill and
+        //     the GPU runs it while the host `pread`s the block's experts. The
+        //     fill is 155 ms of an idle queue (`testTheArenaFillsShareOfTheWall`),
+        //     so the overlap is free GPU work. The queue is in-order, so the
+        //     buffer that follows cannot start before this one finishes and the
+        //     arithmetic is unchanged.
+        if !usesSerialSharedExpertOrder {
+            try encodeSharedExpert(
+                encoder2, ffnIndex: ffnIndex, ffnInput: ffnInput, slots: slots)
+            stageLabel = "shared"
+            try commitWithoutWaiting()
+            // The label is the buffer's, not the block's: the rest of the
+            // block is the router's window again.
+            stageLabel = "router"
+        }
+
         // 3. Each routed expert, WEIGHT-STATIONARY over the block: the
         //    expert's weight row is read once for every position in the block
         //    that routes to it.
@@ -2703,54 +2777,70 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         //    selections by expert and dispatching the slot kernel once per
         //    group is the win: w1 1.19-1.48x and w2 0.99-1.58x at slot counts
         //    1...8, bit-identical to the per-position kernel.
+        let encoder3 = try currentEncoder()
         if skipsRoutedExperts {
             // Diagnostic only: the routed experts' share of the window.
         } else if usesGroupedExpertKernels {
             try encodeRoutedExpertsGrouped(
-                encoder2, ffnIndex: ffnIndex, selections: selections, slots: slots)
+                encoder3, ffnIndex: ffnIndex, selections: selections, slots: slots)
         } else if usesSlotExpertKernels {
             try encodeRoutedExpertsBySlot(
-                encoder2, ffnIndex: ffnIndex, selections: selections, slots: slots)
+                encoder3, ffnIndex: ffnIndex, selections: selections, slots: slots)
         } else {
             try encodeRoutedExpertsPerPosition(
-                encoder2, ffnIndex: ffnIndex, selections: selections, slots: slots)
+                encoder3, ffnIndex: ffnIndex, selections: selections, slots: slots)
         }
+        let encoder2b = encoder3
 
 
         // 4. The routed norm and up projection, one pass for the whole block.
         //    The norm is one dispatch of `slots` threadgroups -- as a
         //    per-position loop it was 7,168 launches of one threadgroup each.
         try encodeRMSNormSlots(
-            encoder2, input: routedAccum, output: routedNormed,
+            encoder2b, input: routedAccum, output: routedNormed,
             weight: "layers.\(ffnIndex).routed_expert_norm.weight",
             dim: latent, eps: config.normEps, stride: latent, slots: slots
         )
-        try encodeGemv(encoder2, weight: "layers.\(ffnIndex).routed_expert_up_proj.weight",
+        try encodeGemv(encoder2b, weight: "layers.\(ffnIndex).routed_expert_up_proj.weight",
                        inDim: latent, outDim: dim, input: routedNormed, output: routedOut,
                        slots: slots)
 
-        // 5. The shared expert: the FFN-normed input through one clamped-ReLU²
-        //    MLP, one pass for the whole block.
-        try encodeGemv(encoder2, weight: "layers.\(ffnIndex).shared_experts.w1.weight",
-                       inDim: dim, outDim: hidden, input: ffnInput, output: sharedPre,
-                       slots: slots)
-        try encodeClampedRelu2Slots(
-            encoder2, values: sharedPre, count: hidden, stride: hidden, slots: slots)
-        try encodeGemv(encoder2, weight: "layers.\(ffnIndex).shared_experts.w2.weight",
-                       inDim: hidden, outDim: dim, input: sharedPre, output: sharedOut,
-                       slots: slots)
+        // 5. The shared expert, when it was NOT committed before the fill.
+        if usesSerialSharedExpertOrder {
+            try encodeSharedExpert(
+                encoder2b, ffnIndex: ffnIndex, ffnInput: ffnInput, slots: slots)
+        }
 
         // 6. routed + shared, for the whole block in two dispatches. Both are
         //    independent per position and both buffers are slot-major, so the
         //    slot is the high part of the flat index -- and as a per-position
         //    loop this was 14,336 launches over a 256-position prefill.
         try encodeVectorAddSlots(
-            encoder2, destination: routedOut, source: sharedOut, count: dim,
+            encoder2b, destination: routedOut, source: sharedOut, count: dim,
             stride: dim, slots: slots)
         try encodeStoreRows(
-            encoder2, source: routedOut, destination: output,
+            encoder2b, source: routedOut, destination: output,
             destinationOffset: Self.slotElement(0, width: dim), count: dim,
             sourceSlotStride: dim, destinationSlotStride: dim, slots: slots)
+    }
+
+    /// The shared expert: the FFN-normed input through one clamped-ReLU² MLP,
+    /// one pass for the whole block. Router-independent, so it can be committed
+    /// before the arena fill.
+    private func encodeSharedExpert(
+        _ encoder: MTLComputeCommandEncoder, ffnIndex: Int,
+        ffnInput: MTLBuffer, slots: Int
+    ) throws {
+        let dim = config.dim
+        let hidden = config.moe.expertHiddenDim
+        try encodeGemv(encoder, weight: "layers.\(ffnIndex).shared_experts.w1.weight",
+                       inDim: dim, outDim: hidden, input: ffnInput, output: sharedPre,
+                       slots: slots)
+        try encodeClampedRelu2Slots(
+            encoder, values: sharedPre, count: hidden, stride: hidden, slots: slots)
+        try encodeGemv(encoder, weight: "layers.\(ffnIndex).shared_experts.w2.weight",
+                       inDim: hidden, outDim: dim, input: sharedPre, output: sharedOut,
+                       slots: slots)
     }
 
     /// The routed experts, weight-stationary: group the block's selections by

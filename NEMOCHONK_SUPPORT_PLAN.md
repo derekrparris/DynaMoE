@@ -1938,9 +1938,33 @@ evicted and counters reset per arm): serial 2.37 s, batched 2.24 s, skipped
 **1.219x**, dispatches 196,025 -> 52,441, logits max abs 0.0. Parity numbers
 unchanged (logits max abs 0.1425, hidden 0.25).
 
+**The shared expert overlaps the fill (1.040x).** The fill is 155 ms of an
+IDLE queue -- the host `pread`s after the router flush has drained it -- and
+the shared expert is router-INDEPENDENT (dense weights, reads only `ffnInput`),
+so it is encoded and committed BEFORE the fill (`commitWithoutWaiting`) and the
+GPU runs it while the host reads the block's experts. The queue is in-order, so
+the buffer that follows cannot start before this one finishes and the
+arithmetic is unchanged. `usesSerialSharedExpertOrder` is the revert toggle.
+
+Measured (`testTheArenaFillsShareOfTheWall`, four arms interleaved, 6 rounds,
+arena evicted and counters reset per arm):
+
+    overlap (batched fill + shared before the fill)   2.12 s
+    batched fill, shared after the routed experts     2.20 s
+    serial fill, shared after the routed experts      2.33 s
+    fill skipped                                      1.97 s
+
+    fill batching      1.057x  (125 ms)
+    shared overlap     1.040x  ( 85 ms)
+    fill share         142 ms of the 2.12 s wall
+
+The batched A/B: 2.56 -> 2.10 s, **1.218x**, dispatches 196,025 -> 52,441,
+logits max abs 0.0. Parity numbers unchanged (logits max abs 0.1425, hidden
+0.25).
+
 **What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
 ms) is the last lever on the list, and the one with the most parity surface.
-The routed experts are still ~0.96 s of the 2.19 s wall, at their measured
+The routed experts are still ~0.96 s of the 2.10 s wall, at their measured
 ceiling. The dispatch count is 52,441, of which 13,696 (24.4%) is the dense
 GEMV's own one-per-row grid.
 
