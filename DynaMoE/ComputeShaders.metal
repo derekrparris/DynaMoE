@@ -19623,3 +19623,22 @@ kernel void nemo_clear(
     if (gid >= count) return;
     values[gid] = 0.0f;
 }
+
+/// `slots` vectors of `count` floats zeroed in ONE dispatch.
+///
+/// The MoE block zeroes the routed accumulator once per position -- 7,168
+/// dispatches over a 256-position prefill, each one a single tiny dispatch.
+/// The vectors are independent and the buffer is slot-major, so the slot is
+/// the high part of the flat index. A decode position is `slots = 1`.
+kernel void nemo_clear_slots(
+    device float* values [[buffer(0)]],
+    constant uint32_t& count [[buffer(1)]],
+    constant uint32_t& stride [[buffer(2)]],
+    constant uint32_t& slots [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint slot = gid / count;
+    if (slot >= slots) return;
+    uint i = gid % count;
+    values[(uint64_t)slot * stride + i] = 0.0f;
+}

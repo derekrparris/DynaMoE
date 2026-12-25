@@ -177,6 +177,10 @@ nonisolated public enum NemoChonkKernels {
     /// a 256-position prefill.
     public static let vectorAddSlots = "nemo_vector_add_slots"
     public static let clear = "nemo_clear"
+    /// `slots` vectors zeroed in one dispatch: the MoE block zeroes the routed
+    /// accumulator once per position, 7,168 dispatches over a 256-position
+    /// prefill.
+    public static let clearSlots = "nemo_clear_slots"
     /// Reused from the shared library: the BF16 dot product, in the
     /// threadgroup-per-row form and the one-thread-per-row form.
     public static let bf16GemvRows = "bf16_gemv_rows"
@@ -208,7 +212,8 @@ nonisolated public enum NemoChonkKernels {
         mxfp4DownGroups(1), mxfp4DownGroups(2), mxfp4DownGroups(3), mxfp4DownGroups(4),
         mxfp4DownGroups(5), mxfp4DownGroups(6), mxfp4DownGroups(7), mxfp4DownGroups(8),
         mxfp4GroupReduce,
-        vectorAdd, vectorAddSlots, clear, bf16GemvRows, bf16Gemv, bf16GemvRows8,
+        vectorAdd, vectorAddSlots, clear, clearSlots,
+        bf16GemvRows, bf16Gemv, bf16GemvRows8,
     ]
 }
 
@@ -645,6 +650,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// Diagnostic seam: run the GDP's gated RMSNorm one dispatch per position
     /// instead of one dispatch of `slots * vHeads` threadgroups.
     public var usesPerPositionGDPGatedNorm = false
+
+    /// Diagnostic seam: zero the routed accumulator one dispatch per position
+    /// instead of one dispatch of `slots * count` threads.
+    public var usesPerPositionClear = false
 
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
@@ -2507,11 +2516,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         try encodeGemv(encoder2, weight: "layers.\(ffnIndex).routed_expert_down_proj.weight",
                        inDim: dim, outDim: latent, input: shortcut, output: routedInput,
                        slots: slots)
-        for slot in 0..<slots {
-            try encodeClear(
-                encoder2, buffer: routedAccum, count: latent,
-                offset: Self.slotOffset(slot, width: latent))
-        }
+        try encodeClearSlots(
+            encoder2, buffer: routedAccum, count: latent, stride: latent, slots: slots)
 
         // 3. Each routed expert, WEIGHT-STATIONARY over the block: the
         //    expert's weight row is read once for every position in the block
@@ -3064,6 +3070,36 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBuffer(buffer, offset: offset, index: 0)
         encoder.setBytes(&elementCount, length: 4, index: 1)
         dispatch(encoder, threads: count)
+    }
+
+    /// `slots` vectors of `count` floats zeroed in ONE dispatch, the buffer
+    /// slot-major with `stride` elements per slot.
+    private func encodeClearSlots(
+        _ encoder: MTLComputeCommandEncoder, buffer: MTLBuffer, count: Int,
+        stride: Int, slots: Int
+    ) throws {
+        var elementCount = UInt32(count)
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.clearSlots))
+        encoder.setBytes(&elementCount, length: 4, index: 1)
+        if usesPerPositionClear {
+            // The old schedule: one dispatch of `count` threads per position,
+            // the slot addressed by a buffer offset.
+            var one: UInt32 = 1
+            encoder.setBytes(&one, length: 4, index: 2)
+            encoder.setBytes(&one, length: 4, index: 3)
+            for slot in 0..<slots {
+                encoder.setBuffer(
+                    buffer, offset: Self.slotOffset(slot, width: stride), index: 0)
+                dispatch(encoder, threads: count)
+            }
+            return
+        }
+        var slotStride = UInt32(stride)
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(buffer, offset: 0, index: 0)
+        encoder.setBytes(&slotStride, length: 4, index: 2)
+        encoder.setBytes(&slotCount, length: 4, index: 3)
+        dispatch(encoder, threads: slots * count)
     }
 
     // MARK: - The head

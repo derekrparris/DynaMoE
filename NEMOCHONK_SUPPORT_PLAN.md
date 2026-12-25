@@ -1746,31 +1746,34 @@ the slot-major buffers make the slot a byte offset -- so the two arms are the
 same numbers and the A/B is of the SCHEDULE only.
 
 Measured (`testTheBatchedWideResidualRead`, 6 rounds, interleaved, all
-toggles): **2.83 -> 2.49 s, 1.135x**, dispatches **196,025 -> 97,241**
-(delta -98,784), logits max abs **0.0**. Isolated, the batched wide-residual
+toggles): **2.77 -> 2.43 s, 1.137x**, dispatches **196,025 -> 90,969**
+(delta -105,056), logits max abs **0.0**. Isolated, the batched wide-residual
 read is 7.83x (0.0637 -> 0.0081 ms for a block of eight). The calibrated block
 parity gate got BETTER: logits max abs 0.237 -> 0.1425, hidden 0.406 -> 0.25.
 
-The nine batched kernels, and what each is worth on its own
+The ten batched kernels, and what each is worth on its own
 (`testWhichBatchedKernelPays`: revert ONE toggle at a time from the
 all-batched arm, 4 rounds, min of 4):
 
 | kernel | dispatches | reverting it costs |
 |---|---:|---:|
-| `nemo_wide_residual_read` | 25,856 -> 3,232 | 1.078x |
+| `nemo_wide_residual_read` | 25,856 -> 3,232 | 1.077x |
 | `nemo_wide_residual_write` | 18,432 -> 2,304 | 1.014x |
 | `nemo_l2_normalize` | 16,384 -> 2,048 | 1.011x |
-| `nemo_store_rows` (sparse cache write) | 13,312 -> 1,664 | 1.011x |
-| `nemo_gdp_gated_norm_slots` | 8,192 -> 1,024 | 1.009x |
-| `nemo_gdp_gates` | 8,192 -> 1,024 | 1.008x |
-| `nemo_clamped_relu2_slots` | 8,192 -> 1,024 | 1.007x |
-| `nemo_rms_norm_slots` | 7,168 -> 896 | 1.007x |
-| `nemo_vector_add_slots` (MoE shared fold) | 7,168 -> 896 | 1.005x |
+| `nemo_gdp_gates` | 8,192 -> 1,024 | 1.009x |
+| `nemo_store_rows` (sparse cache write) | 13,312 -> 1,664 | 1.009x |
+| `nemo_clamped_relu2_slots` | 8,192 -> 1,024 | 1.008x |
+| `nemo_rms_norm_slots` | 7,168 -> 896 | 1.008x |
+| `nemo_gdp_gated_norm_slots` | 8,192 -> 1,024 | 1.007x |
+| `nemo_clear_slots` (routed accumulator) | 7,168 -> 896 | 1.006x |
+| `nemo_vector_add_slots` (MoE shared fold) | 7,168 -> 896 | 1.006x |
 
 `nemo_gdp_gates` reads only the decay and beta-logit projections, nothing
 recurrent, so it moved out of the per-position loop. `nemo_gdp_gated_norm_slots`
 reads only the Householder's output and the gate, so it hoisted out of the same
-loop into one dispatch of `slots * vHeads` threadgroups. `nemo_store_rows` is
+loop into one dispatch of `slots * vHeads` threadgroups. `nemo_clear_slots`
+zeroes the routed accumulator for the whole block in one dispatch instead of
+one per position. `nemo_store_rows` is
 the sparse block's three cache rows per position (K, V, the indexer's K): the
 causal selection at position p reads only rows 0..p, so writing every slot's
 row up front cannot change what any position sees. `nemo_vector_add_slots` is
@@ -1824,7 +1827,7 @@ reason, and the bit-identity assertion is what caught it.
 ms) is still the smallest of the levers and the one with the most parity
 surface. `nemo_gdp_conv_silu` (24,576) and `nemo_gdp_householder` (8,192) are
 the two largest remaining dispatch consumers, and both are recurrent. The
-routed experts are still ~0.96 s of the 2.49 s wall.
+routed experts are still ~0.96 s of the 2.43 s wall.
 
 
 ## 5. Verification commands
