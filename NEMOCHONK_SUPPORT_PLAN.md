@@ -1746,22 +1746,47 @@ the slot-major buffers make the slot a byte offset -- so the two arms are the
 same numbers and the A/B is of the SCHEDULE only.
 
 Measured (`testTheBatchedWideResidualRead`, 6 rounds, interleaved, all
-toggles): **2.72 -> 2.47 s, 1.101x**, dispatches **196,025 -> 135,769**
-(delta -60,256), logits max abs **0.0**. Isolated, the batched wide-residual
+toggles): **2.79 -> 2.51 s, 1.112x**, dispatches **196,025 -> 117,849**
+(delta -78,176), logits max abs **0.0**. Isolated, the batched wide-residual
 read is 7.83x (0.0637 -> 0.0081 ms for a block of eight). The calibrated block
 parity gate got BETTER: logits max abs 0.237 -> 0.1425, hidden 0.406 -> 0.25.
 
-The four batched kernels are the wide-residual read and write, the GDP's L2
-normalize, and the GDP's gates (`nemo_gdp_gates`, 8,192 -> 1,024 dispatches:
-it reads only the decay and beta-logit projections, nothing recurrent, so it
-moved out of the per-position loop and became one dispatch of
-`slots * max(vHeads, totalBeta)` threads).
+The six batched kernels, and what each is worth on its own
+(`testWhichBatchedKernelPays`: revert ONE toggle at a time from the
+all-batched arm, 4 rounds, min of 4):
+
+| kernel | dispatches | reverting it costs |
+|---|---:|---:|
+| `nemo_wide_residual_read` | 25,856 -> 3,232 | 1.075x |
+| `nemo_store_rows` (sparse cache write) | 13,312 -> 1,664 | 1.072x |
+| `nemo_vector_add_slots` (MoE shared fold) | 7,168 -> 896 | 1.072x |
+| `nemo_gdp_gates` | 8,192 -> 1,024 | 1.066x |
+| `nemo_wide_residual_write` | 18,432 -> 2,304 | 1.014x |
+| `nemo_l2_normalize` | 16,384 -> 2,048 | 1.010x |
+
+`nemo_gdp_gates` reads only the decay and beta-logit projections, nothing
+recurrent, so it moved out of the per-position loop. `nemo_store_rows` is the
+sparse block's three cache rows per position (K, V, the indexer's K): the
+causal selection at position p reads only rows 0...p, so writing every slot's
+row up front cannot change what any position sees. `nemo_vector_add_slots` is
+the MoE block's shared-expert fold, and the MoE output store rides the same
+`nemo_store_rows` kernel.
 
 **What was NOT batched, and why.** `nemo_gdp_conv_silu` (24,576) and
 `nemo_gdp_householder` (8,192) are RECURRENT -- position p's conv state and
 Householder state are position p-1's output -- so they stay per position and
-in slot order. `nemo_store_row` (13,312) is the sparse cache write and
-`nemo_clamped_relu2` (8,192) is one dispatch per slot of the MoE body.
+in slot order. `nemo_clamped_relu2` (8,192) is one dispatch per slot of the MoE
+body and `nemo_rms_norm` (7,168) one per slot of the routed norm.
+
+**A measurement trap, worth recording.** The first `testWhichBatchedKernelPays`
+run reported the all-batched arm at 4.5 s against the A/B's 2.5 s, and the
+first all-toggles A/B read 2.55 s against 2.47 s -- which looked like the three
+new toggles being a REGRESSION despite 17,920 fewer dispatches. Both were the
+same mistake: the revert test's token list had a typo (`16` for `4` in the
+last slot), so it ran a different routing workload. Aligned to the shared list,
+the revert test reads 2.44 s and every toggle pays. A dispatch count is not a
+clock, and a test that builds its own token list is not comparable to the one
+that does not.
 
 **A bug the A/B arm caught, worth recording.** The first per-position arm of
 the L2 normalize set `vectorsPerSlot = 1` and `slots = 1`, so the kernel's
@@ -1773,8 +1798,9 @@ reason, and the bit-identity assertion is what caught it.
 
 **What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
 ms) is still the smallest of the levers and the one with the most parity
-surface. `nemo_store_row` (13,312 dispatches) is the next batching candidate,
-and the routed experts are still ~0.96 s of the 2.47 s wall.
+surface. `nemo_clamped_relu2` (8,192) and `nemo_rms_norm` (7,168) are the next
+two batching candidates, and the routed experts are still ~0.96 s of the
+2.51 s wall.
 
 
 ## 5. Verification commands

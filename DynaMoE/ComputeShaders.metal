@@ -18487,6 +18487,32 @@ kernel void nemo_store_row(
     destination[destinationOffset + gid] = source[gid];
 }
 
+/// `slots` rows of `count` floats copied in ONE dispatch: row `slot` goes from
+/// `source + slot * sourceSlotStride` to
+/// `destination + destinationOffset + slot * destinationSlotStride`.
+///
+/// The sparse block writes three cache rows per position (K, V and the
+/// indexer's K) -- 13,312 dispatches over a 256-position prefill, one per row
+/// per position. The rows are independent (each position's destination is its
+/// own cache row), so the slot is the high part of the flat index and the
+/// arithmetic is a copy either way. A decode position is `slots = 1`.
+kernel void nemo_store_rows(
+    device const float* source [[buffer(0)]],
+    device float* destination [[buffer(1)]],
+    constant uint32_t& destinationOffset [[buffer(2)]],
+    constant uint32_t& count [[buffer(3)]],
+    constant uint32_t& sourceSlotStride [[buffer(4)]],
+    constant uint32_t& destinationSlotStride [[buffer(5)]],
+    constant uint32_t& slots [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint slot = gid / count;
+    if (slot >= slots) return;
+    uint i = gid % count;
+    destination[destinationOffset + (uint64_t)slot * destinationSlotStride + i] =
+        source[(uint64_t)slot * sourceSlotStride + i];
+}
+
 /// The MoE router: `scores = sigmoid(logits)`, `keys = scores + bias`, take the
 /// top `k` by (key desc, index asc), renormalize the SELECTED scores and scale
 /// by `routedScale`.
@@ -19463,6 +19489,28 @@ kernel void nemo_vector_add(
 ) {
     if (gid >= count) return;
     destination[gid] += source[gid];
+}
+
+/// `slots` vectors of `count` floats added in ONE dispatch: vector `slot` is
+/// `destination + slot * stride` and `source + slot * stride`.
+///
+/// The MoE block folds the shared expert into the routed output once per
+/// position -- 7,168 dispatches over a 256-position prefill. The vectors are
+/// independent and both buffers are slot-major, so the slot is the high part
+/// of the flat index. A decode position is `slots = 1`.
+kernel void nemo_vector_add_slots(
+    device float* destination [[buffer(0)]],
+    device const float* source [[buffer(1)]],
+    constant uint32_t& count [[buffer(2)]],
+    constant uint32_t& stride [[buffer(3)]],
+    constant uint32_t& slots [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint slot = gid / count;
+    if (slot >= slots) return;
+    uint i = gid % count;
+    uint64_t base = (uint64_t)slot * stride + i;
+    destination[base] += source[base];
 }
 
 /// `y[i] = 0` for `count` floats.

@@ -100,6 +100,10 @@ nonisolated public enum NemoChonkKernels {
     /// measured 186 GB/s against 550 for a coalesced GEMV.
     public static let sparseAttentionValuesRows = "nemo_sparse_attention_values_rows"
     public static let storeRow = "nemo_store_row"
+    /// `slots` rows copied in one dispatch: the sparse block writes three
+    /// cache rows per position (K, V, the indexer's K), which was 13,312
+    /// dispatches over a 256-position prefill.
+    public static let storeRows = "nemo_store_rows"
     public static let moeRouter = "nemo_moe_router"
     public static let mxfp4Gemv = "nemo_mxfp4_gemv"
     public static let mxfp4DownAccumulate = "nemo_mxfp4_down_accumulate"
@@ -158,6 +162,10 @@ nonisolated public enum NemoChonkKernels {
         [mxfp4GemvGroupsRelu2($0), mxfp4DownGroups($0)]
     } + [mxfp4GroupReduce]
     public static let vectorAdd = "nemo_vector_add"
+    /// `slots` vectors added in one dispatch: the MoE block folds the shared
+    /// expert into the routed output once per position, 7,168 dispatches over
+    /// a 256-position prefill.
+    public static let vectorAddSlots = "nemo_vector_add_slots"
     public static let clear = "nemo_clear"
     /// Reused from the shared library: the BF16 dot product, in the
     /// threadgroup-per-row form and the one-thread-per-row form.
@@ -173,7 +181,7 @@ nonisolated public enum NemoChonkKernels {
         mxfp8Dequantize, embeddingSeed, wideResidualRead, wideResidualWrite,
         gdpConvSilu, gdpGates, l2Normalize, gdpHouseholder, gdpGatedNorm,
         layerNorm, rmsNorm, clampedRelu2, indexerScores, sparseAttentionScores,
-        softmaxRows, sparseAttentionValues, sparseAttentionValuesRows, storeRow,
+        softmaxRows, sparseAttentionValues, sparseAttentionValuesRows, storeRow, storeRows,
         moeRouter, mxfp4Gemv,
         mxfp4DownAccumulate, mxfp4GemvRows, mxfp4DownAccumulateRows,
         mxfp4GemvSlots(1), mxfp4GemvSlots(2), mxfp4GemvSlots(3), mxfp4GemvSlots(4),
@@ -188,7 +196,7 @@ nonisolated public enum NemoChonkKernels {
         mxfp4DownGroups(1), mxfp4DownGroups(2), mxfp4DownGroups(3), mxfp4DownGroups(4),
         mxfp4DownGroups(5), mxfp4DownGroups(6), mxfp4DownGroups(7), mxfp4DownGroups(8),
         mxfp4GroupReduce,
-        vectorAdd, clear, bf16GemvRows, bf16Gemv, bf16GemvRows8,
+        vectorAdd, vectorAddSlots, clear, bf16GemvRows, bf16Gemv, bf16GemvRows8,
     ]
 }
 
@@ -605,6 +613,14 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// Diagnostic seam: run the GDP's gates one dispatch per position instead
     /// of one dispatch of `slots * max(vHeads, totalBeta)` threads.
     public var usesPerPositionGDPGates = false
+
+    /// Diagnostic seam: run the sparse block's cache writes one dispatch per
+    /// row per position instead of one dispatch of `slots` rows.
+    public var usesPerPositionStoreRows = false
+
+    /// Diagnostic seam: run the MoE block's shared-expert fold one dispatch per
+    /// position instead of one dispatch of `slots` vectors.
+    public var usesPerPositionVectorAdd = false
 
     /// Diagnostic seam: run the indexer's score kernel and its host top-k even
     /// when the selection is the identity (`count <= dsa.topk`), which is the
@@ -2117,31 +2133,35 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var headDimValue = UInt32(headDim)
         var attentionScale = 1 / sqrtf(Float(headDim))
 
-        // 3. Per position: store the cache rows, score, top-k on the host,
-        //    then attend over the selected rows.
+        // 3. The cache rows for the whole block, in three dispatches. The
+        //    causal selection at position p reads only rows 0...p, so writing
+        //    every slot's row up front cannot change what any position sees --
+        //    and as a per-position dispatch this was 13,312 launches over a
+        //    256-position prefill, one per row per position.
+        let firstPosition = positions.first ?? 0
+        try encodeStoreRows(
+            encoder, source: sparseK, destination: sparseKCache[block.index],
+            destinationOffset: firstPosition * headDim, count: kvDim,
+            sourceSlotStride: kvDim, destinationSlotStride: headDim, slots: slots
+        )
+        try encodeStoreRows(
+            encoder, source: sparseV, destination: sparseVCache[block.index],
+            destinationOffset: firstPosition * headDim, count: kvDim,
+            sourceSlotStride: kvDim, destinationSlotStride: headDim, slots: slots
+        )
+        try encodeStoreRows(
+            encoder, source: indexerK, destination: sparseIndexerK[block.index],
+            destinationOffset: firstPosition * dsa.headDim, count: dsa.headDim,
+            sourceSlotStride: dsa.headDim, destinationSlotStride: dsa.headDim, slots: slots
+        )
+
+        // 4. Per position: score, top-k on the host, then attend over the
+        //    selected rows.
         for (slot, position) in positions.enumerated() {
             // The previous position's top-k closed the encoder; re-open.
             encoder = try currentEncoder()
-            let slotKV = Self.slotOffset(slot, width: kvDim)
-            let slotIndexerK = Self.slotOffset(slot, width: dsa.headDim)
 
-            try encodeStoreRow(
-                encoder, source: sparseK, destination: sparseKCache[block.index],
-                sourceOffset: slotKV,
-                destinationOffset: position * headDim, count: kvDim
-            )
-            try encodeStoreRow(
-                encoder, source: sparseV, destination: sparseVCache[block.index],
-                sourceOffset: slotKV,
-                destinationOffset: position * headDim, count: kvDim
-            )
-            try encodeStoreRow(
-                encoder, source: indexerK, destination: sparseIndexerK[block.index],
-                sourceOffset: slotIndexerK,
-                destinationOffset: position * dsa.headDim, count: dsa.headDim
-            )
-
-            // 4. The causal top-k. While `count <= dsa.topk` the selection is
+            // 5. The causal top-k. While `count <= dsa.topk` the selection is
             //    the IDENTITY -- every position so far is kept, in order -- so
             //    the scores cannot change it. The kernel, the flush and the
             //    host readback are skipped: at the published topk of 2,048
@@ -2266,20 +2286,58 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                        slots: slots)
     }
 
-    private func encodeStoreRow(
+    /// `slots` rows of `count` floats in ONE dispatch: row `slot` goes from
+    /// `source + slot * sourceSlotStride` to
+    /// `destination + destinationOffset + slot * destinationSlotStride`.
+    ///
+    /// The sparse block writes three cache rows per position (K, V and the
+    /// indexer's K), which was 13,312 dispatches over a 256-position prefill.
+    /// The rows are independent -- each position's destination is its own
+    /// cache row, and the causal selection never reads a row past its own
+    /// position -- so the slot is the high part of the flat index.
+    private func encodeStoreRows(
         _ encoder: MTLComputeCommandEncoder,
         source: MTLBuffer, destination: MTLBuffer,
-        sourceOffset: Int = 0,
-        destinationOffset: Int, count: Int
+        destinationOffset: Int, count: Int,
+        sourceSlotStride: Int, destinationSlotStride: Int, slots: Int
     ) throws {
         var offset = UInt32(destinationOffset)
         var elementCount = UInt32(count)
-        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.storeRow))
-        encoder.setBuffer(source, offset: sourceOffset, index: 0)
-        encoder.setBuffer(destination, offset: 0, index: 1)
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.storeRows))
         encoder.setBytes(&offset, length: 4, index: 2)
         encoder.setBytes(&elementCount, length: 4, index: 3)
-        dispatch(encoder, threads: count)
+        if usesPerPositionStoreRows {
+            // The old schedule: one dispatch of `count` threads per row, the
+            // source and the destination addressed by buffer offsets. The
+            // destination's base offset folds into the buffer offset, so the
+            // kernel's own `destinationOffset` is zero.
+            var one: UInt32 = 1
+            var zero: UInt32 = 0
+            encoder.setBytes(&zero, length: 4, index: 2)
+            encoder.setBytes(&one, length: 4, index: 4)
+            encoder.setBytes(&one, length: 4, index: 5)
+            encoder.setBytes(&one, length: 4, index: 6)
+            for slot in 0..<slots {
+                encoder.setBuffer(
+                    source, offset: Self.slotOffset(slot, width: sourceSlotStride), index: 0)
+                encoder.setBuffer(
+                    destination,
+                    offset: Self.slotOffset(slot, width: destinationSlotStride)
+                        + destinationOffset * MemoryLayout<Float>.stride,
+                    index: 1)
+                dispatch(encoder, threads: count)
+            }
+            return
+        }
+        var inStride = UInt32(sourceSlotStride)
+        var outStride = UInt32(destinationSlotStride)
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(source, offset: 0, index: 0)
+        encoder.setBuffer(destination, offset: 0, index: 1)
+        encoder.setBytes(&inStride, length: 4, index: 4)
+        encoder.setBytes(&outStride, length: 4, index: 5)
+        encoder.setBytes(&slotCount, length: 4, index: 6)
+        dispatch(encoder, threads: slots * count)
     }
 
     private func encodeLayerNorm(
@@ -2455,17 +2513,17 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                        inDim: hidden, outDim: dim, input: sharedPre, output: sharedOut,
                        slots: slots)
 
-        // 6. routed + shared.
-        for slot in 0..<slots {
-            let slotDim = Self.slotOffset(slot, width: dim)
-            try encodeVectorAdd(
-                encoder2, destination: routedOut, source: sharedOut, count: dim,
-                destinationOffset: slotDim, sourceOffset: slotDim)
-            try encodeStoreRow(
-                encoder2, source: routedOut, destination: output,
-                sourceOffset: slotDim,
-                destinationOffset: Self.slotElement(slot, width: dim), count: dim)
-        }
+        // 6. routed + shared, for the whole block in two dispatches. Both are
+        //    independent per position and both buffers are slot-major, so the
+        //    slot is the high part of the flat index -- and as a per-position
+        //    loop this was 14,336 launches over a 256-position prefill.
+        try encodeVectorAddSlots(
+            encoder2, destination: routedOut, source: sharedOut, count: dim,
+            stride: dim, slots: slots)
+        try encodeStoreRows(
+            encoder2, source: routedOut, destination: output,
+            destinationOffset: Self.slotElement(0, width: dim), count: dim,
+            sourceSlotStride: dim, destinationSlotStride: dim, slots: slots)
     }
 
     /// The routed experts, weight-stationary: group the block's selections by
@@ -2862,17 +2920,41 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         dispatch(encoder, groups: 1, perGroup: lanes)
     }
 
-    private func encodeVectorAdd(
+    /// `slots` vectors of `count` floats added in ONE dispatch, both buffers
+    /// slot-major with `stride` elements per slot.
+    ///
+    /// The MoE block folds the shared expert into the routed output once per
+    /// position -- 7,168 dispatches over a 256-position prefill. The vectors
+    /// are independent, so the slot is the high part of the flat index.
+    private func encodeVectorAddSlots(
         _ encoder: MTLComputeCommandEncoder,
         destination: MTLBuffer, source: MTLBuffer, count: Int,
-        destinationOffset: Int = 0, sourceOffset: Int = 0
+        stride: Int, slots: Int
     ) throws {
         var elementCount = UInt32(count)
-        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.vectorAdd))
-        encoder.setBuffer(destination, offset: destinationOffset, index: 0)
-        encoder.setBuffer(source, offset: sourceOffset, index: 1)
+        encoder.setComputePipelineState(try pipeline(NemoChonkKernels.vectorAddSlots))
         encoder.setBytes(&elementCount, length: 4, index: 2)
-        dispatch(encoder, threads: count)
+        if usesPerPositionVectorAdd {
+            // The old schedule: one dispatch of `count` threads per position,
+            // both buffers addressed by a buffer offset.
+            var one: UInt32 = 1
+            encoder.setBytes(&one, length: 4, index: 3)
+            encoder.setBytes(&one, length: 4, index: 4)
+            for slot in 0..<slots {
+                let slotOffset = Self.slotOffset(slot, width: stride)
+                encoder.setBuffer(destination, offset: slotOffset, index: 0)
+                encoder.setBuffer(source, offset: slotOffset, index: 1)
+                dispatch(encoder, threads: count)
+            }
+            return
+        }
+        var slotStride = UInt32(stride)
+        var slotCount = UInt32(slots)
+        encoder.setBuffer(destination, offset: 0, index: 0)
+        encoder.setBuffer(source, offset: 0, index: 1)
+        encoder.setBytes(&slotStride, length: 4, index: 3)
+        encoder.setBytes(&slotCount, length: 4, index: 4)
+        dispatch(encoder, threads: slots * count)
     }
 
     private func encodeClear(

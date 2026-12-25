@@ -1243,6 +1243,8 @@ final class NemoChonkStageTimingTests: XCTestCase {
                 forward.usesPerPositionWideResidualWrite = arm
                 forward.usesPerPositionL2Normalize = arm
                 forward.usesPerPositionGDPGates = arm
+                forward.usesPerPositionStoreRows = arm
+                forward.usesPerPositionVectorAdd = arm
                 forward.recordsStageTiming = round == 0
                 forward.resetStageTiming()
                 let started = CFAbsoluteTimeGetCurrent()
@@ -1271,6 +1273,8 @@ final class NemoChonkStageTimingTests: XCTestCase {
         forward.usesPerPositionWideResidualWrite = true
         forward.usesPerPositionL2Normalize = true
         forward.usesPerPositionGDPGates = true
+        forward.usesPerPositionStoreRows = true
+        forward.usesPerPositionVectorAdd = true
         var perPositionLogits: [Float] = []
         for (position, token) in tokens.enumerated() {
             if position == positions - 1 {
@@ -1284,6 +1288,8 @@ final class NemoChonkStageTimingTests: XCTestCase {
         forward.usesPerPositionWideResidualWrite = false
         forward.usesPerPositionL2Normalize = false
         forward.usesPerPositionGDPGates = false
+        forward.usesPerPositionStoreRows = false
+        forward.usesPerPositionVectorAdd = false
         var batchedLogits: [Float] = []
         for (position, token) in tokens.enumerated() {
             if position == positions - 1 {
@@ -1303,5 +1309,115 @@ final class NemoChonkStageTimingTests: XCTestCase {
                      + "(%.1f ms/position), batched %.2f s (%.1f ms/position), %.3fx",
                      a, a / Double(positions) * 1000, b, b / Double(positions) * 1000, a / b))
         XCTAssertLessThan(b, a, "the batched schedule must be the faster arm")
+    }
+
+    /// Which of the six batched kernels actually pays, one at a time.
+    ///
+    /// The all-toggles A/B went 2.47 -> 2.55 s when the sparse cache writes,
+    /// the MoE shared-expert fold and the MoE output store were batched too,
+    /// despite 17,920 fewer dispatches. A dispatch count is not a clock, so
+    /// this reverts ONE toggle at a time from the all-batched arm and reports
+    /// what each is worth on its own.
+    func testWhichBatchedKernelPays() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        // The six toggles, by the name of the kernel each one batches.
+        let toggles: [(String, ReferenceWritableKeyPath<NemoChonkMetalForward, Bool>)] = [
+            ("wide_residual_read", \.usesPerPositionWideResidualRead),
+            ("wide_residual_write", \.usesPerPositionWideResidualWrite),
+            ("l2_normalize", \.usesPerPositionL2Normalize),
+            ("gdp_gates", \.usesPerPositionGDPGates),
+            ("store_rows", \.usesPerPositionStoreRows),
+            ("vector_add", \.usesPerPositionVectorAdd),
+        ]
+
+        func arm(_ revert: String?) throws -> (Double, Int) {
+            for (name, key) in toggles { forward[keyPath: key] = (name == revert) }
+            forward.reset()
+            forward.recordsStageTiming = false
+            forward.resetStageTiming()
+            let started = CFAbsoluteTimeGetCurrent()
+            try run()
+            return (CFAbsoluteTimeGetCurrent() - started, forward.dispatchCount)
+        }
+
+        try run()
+        forward.reset()
+
+        var best: [String: Double] = [:]
+        var counts: [String: Int] = [:]
+        for round in 0..<4 {
+            for revert in [nil] + toggles.map(\.0) {
+                let key = revert ?? "all-batched"
+                let (elapsed, dispatches) = try arm(revert)
+                best[key] = min(best[key] ?? .infinity, elapsed)
+                counts[key] = dispatches
+                if round == 0 {
+                    print(String(format: "🔎 [nemochonk revert] %@: %.2f s, %d dispatches",
+                                 key, elapsed, dispatches))
+                }
+            }
+        }
+        let baseline = best["all-batched"]!
+        print("🔎 [nemochonk revert] min of 4, reverting one toggle at a time:")
+        for (name, _) in toggles {
+            let t = best[name]!
+            print(String(format: "🔎 [nemochonk revert]   revert %-22@ %.2f s (%.3fx of all-batched), "
+                         + "%d dispatches", name as NSString, t, t / baseline, counts[name]!))
+        }
+        print(String(format: "🔎 [nemochonk revert] all-batched %.2f s, %d dispatches",
+                     baseline, counts["all-batched"]!))
+        XCTAssertGreaterThan(counts["all-batched"]!, 0)
     }
 }
