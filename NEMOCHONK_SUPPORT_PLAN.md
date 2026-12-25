@@ -1891,11 +1891,41 @@ a state-layout change without the in-situ A/B.** The kernel is bound by its
 128-deep dependent chain after all, and the only way under it is to change the
 summation order -- which the recurrence forbids.
 
-**What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
-ms) is the last lever on the list, and the one with the most parity surface.
-The routed experts are still ~0.96 s of the 2.25 s wall, at their measured
-ceiling. The dispatch count is now 52,441, of which 13,696 (24.4%) is the
-dense GEMV's own one-per-row grid.
+### The arena fill is 273 ms, and it is the largest thing left
+
+The plan's next item was the device-side router top-k (~128 ms, 928 flushes at
+0.138 ms). Measuring the wall first turned up something larger, the same way
+the indexer skip did.
+
+`testWhatABlockedPrefillCosts` prints `arena resolve 0.8 ms/position (pread
+0.8 ms, placement 0.1 ms)` -- 205 ms over 256 positions, which is more than
+the 164 ms of round-trip overhead the flush count implies. But a pread timer
+beside a GPU queue says nothing about whether the queue was idle while it ran,
+and the plan's own lesson is that a timer is not a share. So the fill is
+skipped (`NemoChonkExpertArena.skipsExpertFill`: the slot bookkeeping is
+unchanged, so the hit/miss pattern is the same and the only difference is the
+disk read) and the clock is read (`testTheArenaFillsShareOfTheWall`, 6 rounds,
+interleaved, arena evicted and counters reset per arm):
+
+    with fill   2.34 s
+    skipped     2.06 s
+    delta       273 ms   (11.7% of the wall)
+    9.45 GB read in 273 ms = 34.6 GB/s
+
+**The fill is the largest single item left, and it is serialized.** The host
+`pread`s the block's experts AFTER the router flush has drained the queue, so
+the GPU is idle for all 273 ms: the 9.45 GB is read at 34.6 GB/s against a
+587 GB/s DRAM ceiling, and the queue is not running while it happens. That is
+what makes it the next lever rather than the router top-k -- the router's 128
+ms is a round trip that a device-side top-k would remove, but the fill is
+twice as large and the overlap is a scheduling change, not a parity surface.
+
+**What is left.** The arena fill (273 ms, 11.7% of the wall, 9.45 GB at 34.6
+GB/s, serialized behind the router flush) is the largest item. The device-side
+router top-k (~128 ms, 928 flushes at 0.138 ms) is the next, and the one with
+the most parity surface. The routed experts are still ~0.96 s of the 2.25 s
+wall, at their measured ceiling. The dispatch count is now 52,441, of which
+13,696 (24.4%) is the dense GEMV's own one-per-row grid.
 
 
 ## 5. Verification commands

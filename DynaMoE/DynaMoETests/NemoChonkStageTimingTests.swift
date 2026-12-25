@@ -1541,4 +1541,103 @@ final class NemoChonkStageTimingTests: XCTestCase {
         forward.skipsGDPHouseholder = false
         XCTAssertGreaterThan(a, 0)
     }
+
+    /// The arena fill's share of the wall, MEASURED rather than inferred.
+    ///
+    /// `testWhatABlockedPrefillCosts` prints `arena resolve 0.8 ms/position
+    /// (pread 0.8 ms, placement 0.1 ms)` -- 205 ms over 256 positions, which is
+    /// more than the 164 ms of round-trip overhead the plan calls the last
+    /// lever. But a pread timer beside a GPU queue says nothing about whether
+    /// the queue was idle while it ran, and the plan's own lesson is that a
+    /// timer is not a share. This skips the read (the slot bookkeeping is
+    /// unchanged, so the hit/miss pattern is the same) and reads the clock.
+    func testTheArenaFillsShareOfTheWall() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        let arena = try XCTUnwrap(forward.expertArena)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        try run()
+        forward.reset()
+
+        var withFill: [Double] = []
+        var without: [Double] = []
+        var withBytes: UInt64 = 0
+        for round in 0..<6 {
+            for skip in [false, true] {
+                forward.reset()
+                arena.evictAll()
+                arena.resetCounters()
+                arena.skipsExpertFill = skip
+                forward.recordsStageTiming = false
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if skip { without.append(elapsed) } else {
+                    withFill.append(elapsed)
+                    withBytes = arena.statistics.bytesRead
+                }
+            }
+            let a = withFill.min()!, b = without.min()!
+            print(String(format: "🔎 [nemochonk arena fill] round %d: with %.2f s, "
+                         + "skipped %.2f s, delta %.0f ms", round, a, b, (a - b) * 1000))
+        }
+        let a = withFill.min()!, b = without.min()!
+        let gigabytes = Double(withBytes) / 1_073_741_824
+        print(String(format: "🔎 [nemochonk arena fill] %.2f s of %.2f s (%.1f%% of the wall), "
+                     + "%.2f s without it; %.2f GB read in %.0f ms (%.1f GB/s)",
+                     a - b, a, 100 * (a - b) / a, b,
+                     gigabytes, (a - b) * 1000, gigabytes / (a - b)))
+        arena.skipsExpertFill = false
+        XCTAssertGreaterThan(a, 0)
+    }
 }

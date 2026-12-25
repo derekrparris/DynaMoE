@@ -377,6 +377,15 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// `usesLinearLookup` is on.
     private var linearOrder: [(layer: Int, expert: Int)] = []
 
+    /// Diagnostic seam: take the slot on a miss but do NOT `pread` the bytes.
+    ///
+    /// The output is wrong on purpose -- this is how the arena fill's share of
+    /// the wall is measured rather than inferred from a pread timer that sits
+    /// beside a GPU queue that may or may not be idle. The slot bookkeeping is
+    /// unchanged, so the hit/miss pattern is the same and the only difference
+    /// is the disk read.
+    public var skipsExpertFill = false
+
     /// Whether a miss is classified as a first touch or a re-fetch. Off in
     /// production: the `Set` only grows while it is on.
     public var recordsMissComposition = false
@@ -565,6 +574,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                 length: geometry.w2ScaleBytes
             ),
         ]
+        if skipsExpertFill { return slot }
         let started = DispatchTime.now().uptimeNanoseconds
         let read: Int
         do {
