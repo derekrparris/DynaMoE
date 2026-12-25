@@ -298,7 +298,7 @@ Tests — 23 files, 198 cases:
 | `NemoChonkPrefixReuseTests.swift` | 7 | Prefix reuse, rollback, the commit count |
 | `NemoChonkExpertArenaTests.swift` | 2 | The arena's capacity rule and its measured hit rate (opt-in) |
 | `NemoChonkExpertReuseTests.swift` | 1 | Expert reuse across a visit (opt-in) |
-| `NemoChonkDeviceParityTests.swift` | 6 | Device against host at every block (opt-in); the block path against the per-position path and a block of one bit-identical to `forwardToken` (opt-in); the kernel list and the 16-byte staging rule need no checkpoint |
+| `NemoChonkDeviceParityTests.swift` | 8 | Device against host at every block (opt-in); the block path against the per-position path and a block of one bit-identical to `forwardToken` (opt-in); the grouped expert schedule with the arena installed bit-identical to the per-group one, and dispatching fewer kernels (opt-in); the kernel list and the 16-byte staging rule need no checkpoint |
 | `NemoChonkDeviceResumeTests.swift` | 2 | Follow-up and cancelled-turn resume on the device graph (opt-in) |
 | `NemoChonkPreparationWindowTests.swift` | 2 | The `.preparing` / `.registering` window a model switch waits for |
 | `NemoChonkToolDialectTests.swift` | 14 | The v15 call contract, canonicalization, the freeze predicate |
@@ -308,7 +308,7 @@ Tests — 23 files, 198 cases:
 | `NemoChonkVisionBindingTests.swift` | 5 | The binding: marker placement, the span cache, the digest |
 | `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
 | `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
-| `NemoChonkStageTimingTests.swift` | 6 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity (opt-in) |
+| `NemoChonkStageTimingTests.swift` | 10 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one (opt-in) |
 | `NemoChonkKernelThroughputTests.swift` | 3 | The isolated kernel table: GEMV shapes, the small kernels, dispatch overhead and bandwidth (opt-in) |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
@@ -1569,11 +1569,13 @@ from that pass, in the order the operator wants them worked:
    weight-stationary kernel should first run the same-expert-vs-different
    L2 test (`mxl2.swift`) to see whether the re-reads are already cached.
 
-   **Re-measured after the indexer skip** (the wall is now 3.20 s, not 3.59 s):
-   the routed experts are **44.3% of the wall** (1.42 s of 3.20 s), and the
-   slot schedule is **1.022x** (3.27 -> 3.20 s) rather than 1.016x -- the same
-   absolute 60 ms, a larger share of a smaller wall. The dispatch delta is
-   unchanged at 60,066 (399,233 -> 339,167).
+   **Re-measured after the indexer skip** (the wall was then 3.20 s, not 3.59
+   s): the routed experts are **44.3% of the wall** (1.42 s of 3.20 s), and
+   the slot schedule is **1.022x** (3.27 -> 3.20 s) rather than 1.016x -- the
+   same absolute 60 ms, a larger share of a smaller wall. The dispatch delta
+   is unchanged at 60,066 (399,233 -> 339,167). **Superseded**: the arena
+   index and the grouped expert kernels below take the wall to 2.75 s and the
+   dispatches to 196,025.
 4. **`bf16_gemv_rows` lane width** -- 128 measured slightly better than 64 on
    the head (574 vs 563 GB/s) and wq (622 vs 555). Marginal, and the head is
    now skipped for most of a prefill anyway.
@@ -1591,6 +1593,91 @@ from that pass, in the order the operator wants them worked:
    selection across a block of eight is already done (one flush per block, not
    per position); the remaining 928 x 0.138 ms = 128 ms is the floor for a
    host-decided top-k, and the only way under it is a device-side top-k.
+
+### After the indexer skip: the arena index and the grouped expert kernels
+
+Two more items landed after `b6baa44`, both measured interleaved in one
+process on the published checkpoint (M5 Max, 40-core GPU, 128 GB).
+
+**The arena's lookup was O(n) -- 1.013x, and the estimate was 2.3x too high.**
+`NemoChonkExpertArena.resident` and `take` scanned `order` and `residents`
+linearly (2,048 entries each) and then did an O(n) `remove(at:)` +
+`insert(at: 0)`; `NemoChonkMetalForward` also called
+`NemoChonkExpertOffsets.resolve` per expert, which builds four interpolated
+tensor names and does four dictionary lookups. The arena now keeps
+`slotLayer`/`slotExpert` flat arrays, a `slotByPair: [Int: Int]` index, an
+intrusive LRU list and a `freeSlots` stack; the offsets are cached (the
+catalog is immutable).
+
+Measured (`testTheArenaIndexAgainstTheLinearScan`, 6 rounds, interleaved):
+**1.013x**, arena resolve 313.7 -> 259.0 ms, hits/misses/evictions/bytes
+identical across arms. Single arm, `testWhatABlockedPrefillCosts`: 3.26 ->
+3.14 s, arena resolve 1.2 -> 0.8 ms/position, placement 0.5 -> 0.0.
+
+The prediction was ~120 ms and "most of the 128 ms"; the measured win is 54.6
+ms. The 0.5 ms/position "placement" figure was read off the stage-timing
+instrument, not against a control, and it bundled the linear scan with
+`NemoChonkExpertOffsets.resolve`. Split apart, the index is 0.21 ms/position
+and the offsets cache is the rest. **The same lesson as the indexer item: a
+stage label is not a share, and an instrument's own `DispatchTime.now()`
+pairs around 42,112 resolves inflate the number relative to an interleaved
+A/B with the instrument off.**
+
+**The routed experts' grouped kernels -- 1.130x, and the per-launch cost was
+3.7 us, not 13.** The per-group form (`encodeRoutedExpertsBySlot`) dispatches
+w1 and w2 once per expert group: 47 groups for a block of eight, so 94
+dispatches a MoE block and ~84,000 over a 256-position prefill. Measured on
+the repo's own `default.metallib` with a fixed 64-expert total and only the
+experts-per-dispatch varied (24 rounds, interleaved), the GPU window is
+0.678 ms at 1 expert per dispatch against 0.448 ms at 64: **3.65 us per
+launch (w1) and 5.25 us (w2)**, against 0.63 us of host encode time. The grid
+is the same 4,096 threadgroups either way, so the cost is the launch, not the
+work. (An earlier single-shot measurement said 13 us; the interleaved sweep
+is the number.)
+
+`nemo_mxfp4_gemv_groups_relu2_1..8`, `nemo_mxfp4_down_groups_1..8` and
+`nemo_mxfp4_group_reduce` run one dispatch per slot count S, covering every
+expert group of the block that has that S; the w1 kernel has the clamped
+squared ReLU folded in, so the 80 per-slot `nemo_clamped_relu2` dispatches a
+MoE block pays disappear. Measured (`testTheGroupedExpertScheduleAgainstThe
+PerGroupOne`, 6 rounds, interleaved): **3.11 -> 2.75 s, 1.130x**, dispatches
+339,167 -> 196,025 (delta -143,142), logits max abs 0.0. Single arm,
+`testWhatABlockedPrefillCosts`: 3.14 -> 2.80 s (10.9 ms/position, 91.5
+pos/s), GPU window 2,535.7 -> 2,233.5 ms.
+
+Two bugs the gates caught, both worth recording:
+
+- **The first grouped design was racy.** A position routes to 10 experts, so
+  one slot appears in 10 groups. The grouped dispatch runs every bucket
+  concurrently, so grouped w1 writing `expertPre[slot]` and grouped w2
+  accumulating `routedAccum[slot]` both raced. It only showed up after the
+  harness weights were made distinct per expert -- with identical weights the
+  check was vacuous (0/6,144 differ); with distinct weights it was 4,608 of
+  6,144 differ, max abs 6,419.8. The fix is per-group rows: the activation
+  and the down partial are indexed by `(group * 8 + slot)`, and
+  `nemo_mxfp4_group_reduce` sums the partials into `routedAccum[slot]`. That
+  is bit-identical (0 of 6,144).
+- **The parity gate caught w2 reading w1's offsets.** The descriptor stored
+  the w1 weight/scale offsets and the down-projection dispatch reused them,
+  but w2 lives at a different byte offset in the same slot buffer.
+  `testTheBlockPathMatchesThePerPositionPath` failed with wrong expert sets
+  at blocks 20, 22, 23, 25, 34, 37. Fixed with separate
+  `groupW2WeightOffsets` / `groupW2ScaleOffsets`.
+
+**One design constraint.** The grouped kernel binds ONE weight buffer and ONE
+scale buffer for the whole bucket and addresses each group by byte offset.
+That is the arena (every slot is a slice of `slotBuffer`). The mmap path puts
+each expert in its own shard buffer, so `encodeRoutedExpertsGrouped` checks
+`banks.allSatisfy { $0.w1.weight === banks[0].w1.weight }` and falls back to
+the per-group form rather than binding the wrong bytes. The new
+`testTheGroupedExpertsWithTheArenaAreBitIdentical` is the gate that exercises
+the grouped path (the existing block-path gate runs without an arena and so
+exercised the fallback); it asserts logits max abs 0.0 AND that the grouped
+arm dispatched fewer kernels (30,960 -> 19,312), so a silent fallback fails.
+
+**What is left.** The device-side router top-k (~128 ms, 928 flushes at 0.138
+ms) is now the smallest of the three levers and the one with the most parity
+surface. The routed experts are still ~1.1 s of the 2.75 s wall.
 
 ## 5. Verification commands
 

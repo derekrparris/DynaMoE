@@ -137,6 +137,26 @@ nonisolated public enum NemoChonkKernels {
     public static let mxfp4SlotKernels: [String] = (1...8).flatMap {
         [mxfp4GemvSlots($0), mxfp4DownAccumulateSlots($0)]
     }
+    /// The grouped forms: one dispatch per slot count S covers every expert
+    /// group of the block that has that S. The per-group form dispatches w1
+    /// and w2 once per group -- 47 groups a block of eight, ~84,000 dispatches
+    /// over a 256-position prefill -- and a launch costs ~3.6 us (w1) / ~5.3
+    /// us (w2) of GPU window against 0.63 us of host encode time.
+    ///
+    /// The grouped kernels write a PER-GROUP activation row and a PER-GROUP
+    /// down partial, and `mxfp4GroupReduce` sums the partials into the slot's
+    /// accumulator: a position's slot appears in 10 groups, so a shared row
+    /// would race across the buckets of one dispatch.
+    public static func mxfp4GemvGroupsRelu2(_ slotCount: Int) -> String {
+        "nemo_mxfp4_gemv_groups_relu2_\(slotCount)"
+    }
+    public static func mxfp4DownGroups(_ slotCount: Int) -> String {
+        "nemo_mxfp4_down_groups_\(slotCount)"
+    }
+    public static let mxfp4GroupReduce = "nemo_mxfp4_group_reduce"
+    public static let mxfp4GroupKernels: [String] = (1...8).flatMap {
+        [mxfp4GemvGroupsRelu2($0), mxfp4DownGroups($0)]
+    } + [mxfp4GroupReduce]
     public static let vectorAdd = "nemo_vector_add"
     public static let clear = "nemo_clear"
     /// Reused from the shared library: the BF16 dot product, in the
@@ -162,6 +182,12 @@ nonisolated public enum NemoChonkKernels {
         mxfp4DownAccumulateSlots(3), mxfp4DownAccumulateSlots(4),
         mxfp4DownAccumulateSlots(5), mxfp4DownAccumulateSlots(6),
         mxfp4DownAccumulateSlots(7), mxfp4DownAccumulateSlots(8),
+        mxfp4GemvGroupsRelu2(1), mxfp4GemvGroupsRelu2(2), mxfp4GemvGroupsRelu2(3),
+        mxfp4GemvGroupsRelu2(4), mxfp4GemvGroupsRelu2(5), mxfp4GemvGroupsRelu2(6),
+        mxfp4GemvGroupsRelu2(7), mxfp4GemvGroupsRelu2(8),
+        mxfp4DownGroups(1), mxfp4DownGroups(2), mxfp4DownGroups(3), mxfp4DownGroups(4),
+        mxfp4DownGroups(5), mxfp4DownGroups(6), mxfp4DownGroups(7), mxfp4DownGroups(8),
+        mxfp4GroupReduce,
         vectorAdd, clear, bf16GemvRows, bf16Gemv, bf16GemvRows8,
     ]
 }
@@ -421,6 +447,24 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// `nemo_mxfp4_down_accumulate_slots` also reads `slotWeights`.
     private let expertSlotIndices: MTLBuffer
     private let expertSlotWeights: MTLBuffer
+    /// The grouped form's per-bucket descriptors, one bucket per slot count
+    /// S: the weight and scale offsets, the slot indices and weights, and the
+    /// ORIGINAL group id each bucket entry came from. The grouped kernel's
+    /// output row is `(group * 8 + slot)`, so the activation and the down
+    /// partial are per group and cannot race across the buckets of a dispatch.
+    private let groupWeightOffsets: MTLBuffer
+    private let groupScaleOffsets: MTLBuffer
+    /// The down projection's offsets: w2 lives at a different byte offset in
+    /// the same slot buffer than w1, so it needs its own descriptor arrays.
+    private let groupW2WeightOffsets: MTLBuffer
+    private let groupW2ScaleOffsets: MTLBuffer
+    private let groupSlotIndices: MTLBuffer
+    private let groupSlotWeights: MTLBuffer
+    private let groupIds: MTLBuffer
+    /// The per-group activation and down partial: `[group][8][hidden]` and
+    /// `[group][8][latent]`, the race-free rows the grouped kernels write.
+    private let expertPreGrouped: MTLBuffer
+    private let routedAccumGrouped: MTLBuffer
     private let routedInput: MTLBuffer
     private let routedAccum: MTLBuffer
     private let expertPre: MTLBuffer
@@ -505,6 +549,17 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             + parts.joined(separator: ", ")
     }
 
+    /// Diagnostic seam: run the routed experts through the GROUPED kernels --
+    /// one dispatch per slot count S covers every expert group of the block
+    /// that has that S, instead of one dispatch per group.
+    ///
+    /// The per-group form dispatches w1 and w2 once per group (47 groups for a
+    /// block of eight, ~84,000 dispatches over a 256-position prefill) and a
+    /// launch costs ~3.6 us (w1) / ~5.3 us (w2) of GPU window. The grouped
+    /// form is bit-identical (the arithmetic is the slot kernel's exactly) and
+    /// measured 1.273x of the expert loop isolated.
+    public var usesGroupedExpertKernels = true
+
     /// Diagnostic seam: run the routed experts through the per-position
     /// kernels instead of the weight-stationary slot kernels.
     ///
@@ -536,6 +591,13 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     public private(set) var expertArena: NemoChonkExpertArena?
     /// The `pread` reader the arena fills from.
     private var arenaReader: NemoChonkArenaShardReader?
+    /// (layer, expert) -> its four tensor offsets, resolved once. The catalog
+    /// is immutable, so this is a pure cache: `NemoChonkExpertOffsets.resolve`
+    /// builds four interpolated names and does four dictionary lookups, and
+    /// the graph calls it 42,112 times over a 256-position prefill (28 MoE
+    /// blocks x 47 expert groups x 32 blocks-of-8), which measured 0.3
+    /// ms/position of pure CPU.
+    private var expertOffsetsCache: [Int: NemoChonkExpertOffsets] = [:]
 
     /// Diagnostic seam: called after each block with the streams, for the
     /// block-by-block comparison against the host graph.
@@ -621,6 +683,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             }
             return buffer
         }
+        func uint64Buffer(_ count: Int, _ label: String) throws -> MTLBuffer {
+            guard count > 0,
+                  let buffer = device.makeBuffer(
+                      length: count * MemoryLayout<UInt64>.stride, options: .storageModeShared
+                  ) else {
+                throw NemoChonkMetalError.allocationFailed(label)
+            }
+            return buffer
+        }
 
         self.streams = try floatBuffer(slots * config.wideResidual.numResiduals * dim, "streams")
         self.mixerInput = try slotBuffer(dim, "mixerInput")
@@ -666,6 +737,21 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         let groupSlots = slots * moe.numExpertsPerTok * Self.maxBlockSlots
         self.expertSlotIndices = try intBuffer(groupSlots, "expertSlotIndices")
         self.expertSlotWeights = try floatBuffer(groupSlots, "expertSlotWeights")
+        // The grouped form's descriptors: at most one group per (slot, expert)
+        // selection, so `slots * numExpertsPerTok` of them, each with up to
+        // `maxBlockSlots` slot rows.
+        let groupCap = slots * moe.numExpertsPerTok
+        self.groupWeightOffsets = try uint64Buffer(groupCap, "groupWeightOffsets")
+        self.groupScaleOffsets = try uint64Buffer(groupCap, "groupScaleOffsets")
+        self.groupW2WeightOffsets = try uint64Buffer(groupCap, "groupW2WeightOffsets")
+        self.groupW2ScaleOffsets = try uint64Buffer(groupCap, "groupW2ScaleOffsets")
+        self.groupSlotIndices = try intBuffer(groupCap * Self.maxBlockSlots, "groupSlotIndices")
+        self.groupSlotWeights = try floatBuffer(groupCap * Self.maxBlockSlots, "groupSlotWeights")
+        self.groupIds = try intBuffer(groupCap, "groupIds")
+        self.expertPreGrouped = try floatBuffer(
+            groupCap * Self.maxBlockSlots * moe.expertHiddenDim, "expertPreGrouped")
+        self.routedAccumGrouped = try floatBuffer(
+            groupCap * Self.maxBlockSlots * moe.expertLatentDim, "routedAccumGrouped")
         self.routedInput = try slotBuffer(moe.expertLatentDim, "routedInput")
         self.routedAccum = try slotBuffer(moe.expertLatentDim, "routedAccum")
         self.expertPre = try slotBuffer(moe.expertHiddenDim, "expertPre")
@@ -2210,6 +2296,9 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         //    1...8, bit-identical to the per-position kernel.
         if skipsRoutedExperts {
             // Diagnostic only: the routed experts' share of the window.
+        } else if usesGroupedExpertKernels {
+            try encodeRoutedExpertsGrouped(
+                encoder2, ffnIndex: ffnIndex, selections: selections, slots: slots)
         } else if usesSlotExpertKernels {
             try encodeRoutedExpertsBySlot(
                 encoder2, ffnIndex: ffnIndex, selections: selections, slots: slots)
@@ -2327,6 +2416,199 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         }
     }
 
+
+    /// The routed experts, GROUPED: one dispatch per slot count S covers every
+    /// expert group of the block that has that S.
+    ///
+    /// The per-group form (`encodeRoutedExpertsBySlot`) dispatches w1 and w2
+    /// once per expert group -- 47 groups for a block of eight, so 94
+    /// dispatches a MoE block and ~84,000 over a 256-position prefill. A
+    /// launch costs ~3.6 us (w1) / ~5.3 us (w2) of GPU window against 0.63 us
+    /// of host encode time, measured on the repo's own metallib with a fixed
+    /// 64-expert total and only the experts-per-dispatch varied.
+    ///
+    /// RACE-FREE BY CONSTRUCTION: a position routes to 10 experts, so one slot
+    /// appears in 10 groups. The grouped dispatch runs every bucket
+    /// concurrently, so the activation and the down partial are indexed by
+    /// `(group * 8 + slot)` -- each group owns its own row -- and a final
+    /// reduction sums the per-group partials into `routedAccum[slot]`. The
+    /// first version wrote the shared slot and differed on 4,608 of 6,144
+    /// accumulator floats.
+    private func encodeRoutedExpertsGrouped(
+        _ encoder: MTLComputeCommandEncoder, ffnIndex: Int,
+        selections: [(experts: [Int], weights: [Float])], slots: Int
+    ) throws {
+        let moe = config.moe
+        let latent = moe.expertLatentDim
+        let hidden = moe.expertHiddenDim
+        let blockSlots = Self.maxBlockSlots
+
+        // Group the block's selections by expert, in first-appearance order.
+        var groups: [(expert: Int, slots: [Int], weights: [Float])] = []
+        var groupIndex: [Int: Int] = [:]
+        for (slot, selection) in selections.enumerated() {
+            for (i, expert) in selection.experts.enumerated() {
+                if let g = groupIndex[expert] {
+                    groups[g].slots.append(slot)
+                    groups[g].weights.append(selection.weights[i])
+                } else {
+                    groupIndex[expert] = groups.count
+                    groups.append((expert, [slot], [selection.weights[i]]))
+                }
+            }
+        }
+        guard !groups.isEmpty else { return }
+
+        // Bucket the groups by slot count S: the kernel is templated on S, so
+        // one dispatch per S is what keeps the accumulator in registers.
+        var buckets: [[Int]] = Array(repeating: [], count: blockSlots + 1)
+        for (g, group) in groups.enumerated() {
+            buckets[min(group.slots.count, blockSlots)].append(g)
+        }
+
+        let weightPointer = groupWeightOffsets.contents().bindMemory(
+            to: UInt64.self, capacity: groups.count)
+        let scalePointer = groupScaleOffsets.contents().bindMemory(
+            to: UInt64.self, capacity: groups.count)
+        let w2WeightPointer = groupW2WeightOffsets.contents().bindMemory(
+            to: UInt64.self, capacity: groups.count)
+        let w2ScalePointer = groupW2ScaleOffsets.contents().bindMemory(
+            to: UInt64.self, capacity: groups.count)
+        let indexPointer = groupSlotIndices.contents().bindMemory(
+            to: Int32.self, capacity: groups.count * blockSlots)
+        let weightValuePointer = groupSlotWeights.contents().bindMemory(
+            to: Float.self, capacity: groups.count * blockSlots)
+        let idPointer = groupIds.contents().bindMemory(
+            to: Int32.self, capacity: groups.count)
+
+        // Resolve every group's banks once.
+        var banks: [(w1: NemoChonkExpertBank, w2: NemoChonkExpertBank)] = []
+        banks.reserveCapacity(groups.count)
+        for group in groups {
+            let arenaStarted = DispatchTime.now().uptimeNanoseconds
+            let bank = try expertBanks(layer: ffnIndex, expert: group.expert)
+            if recordsStageTiming {
+                hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
+            }
+            banks.append(bank)
+        }
+
+        // The grouped kernel binds ONE weight buffer and ONE scale buffer for
+        // the whole bucket and addresses each group by byte offset, so every
+        // group must live in the same pair of buffers. That is the arena
+        // (every slot is a slice of `slotBuffer`); the mmap path puts each
+        // expert in its own shard buffer, so it falls back to the per-group
+        // form rather than binding the wrong bytes.
+        let sharedWeight = banks.allSatisfy { $0.w1.weight === banks[0].w1.weight }
+        let sharedScale = banks.allSatisfy { $0.w1.scale === banks[0].w1.scale }
+        guard sharedWeight, sharedScale else {
+            try encodeRoutedExpertsBySlot(
+                encoder, ffnIndex: ffnIndex, selections: selections, slots: slots)
+            return
+        }
+
+        // Lay the descriptors out in BUCKET order: the kernel reads
+        // `groupWeightOffsets[bucket]` with a buffer offset, so a bucket's
+        // entries must be contiguous. `groupIds` carries the ORIGINAL group
+        // index, which is what the output row `(group * 8 + slot)` needs.
+        var bucketBase: [Int] = Array(repeating: 0, count: blockSlots + 1)
+        var cursor = 0
+        for s in 1...blockSlots {
+            bucketBase[s] = cursor
+            for g in buckets[s] {
+                let group = groups[g]
+                weightPointer[cursor] = banks[g].w1.weightOffset
+                scalePointer[cursor] = banks[g].w1.scaleOffset
+                w2WeightPointer[cursor] = banks[g].w2.weightOffset
+                w2ScalePointer[cursor] = banks[g].w2.scaleOffset
+                idPointer[cursor] = Int32(g)
+                for (i, slot) in group.slots.enumerated() {
+                    indexPointer[cursor * blockSlots + i] = Int32(slot)
+                    weightValuePointer[cursor * blockSlots + i] = group.weights[i]
+                }
+                cursor += 1
+            }
+        }
+
+        // Zero the per-group partials the reduction reads: a group that does
+        // not hold a slot must contribute 0 to it.
+        try encodeClear(
+            encoder, buffer: routedAccumGrouped,
+            count: groups.count * blockSlots * latent)
+
+        // One dispatch per slot count S, for w1+relu2 and for the down
+        // projection. The grid is (outDim * bucketCount, 1, 1).
+        for s in 1...blockSlots {
+            let bucket = buckets[s]
+            guard !bucket.isEmpty else { continue }
+            let bucketCount = bucket.count
+            let first = bucket[0]
+            let base = bucketBase[s]
+
+            // The bucket's descriptors are a contiguous slice of the arrays,
+            // so the kernel reads `groupWeightOffsets[bucket]` with a buffer
+            // offset rather than a copy.
+            let weightOffset = base * MemoryLayout<UInt64>.stride
+            let scaleOffset = base * MemoryLayout<UInt64>.stride
+            let indexOffset = base * blockSlots * MemoryLayout<Int32>.stride
+            let weightValueOffset = base * blockSlots * MemoryLayout<Float>.stride
+            let idOffset = base * MemoryLayout<Int32>.stride
+
+            var inDimL = UInt32(latent)
+            var outDimH = UInt32(hidden)
+            var clampScale = config.squaredReluTanhClampScale
+            let lanes = 64
+            encoder.setComputePipelineState(
+                try pipeline(NemoChonkKernels.mxfp4GemvGroupsRelu2(s)))
+            encoder.setBuffer(banks[first].w1.weight, offset: 0, index: 0)
+            encoder.setBuffer(banks[first].w1.scale, offset: 0, index: 1)
+            encoder.setBuffer(routedInput, offset: 0, index: 2)
+            encoder.setBuffer(expertPreGrouped, offset: 0, index: 3)
+            encoder.setBuffer(groupWeightOffsets, offset: weightOffset, index: 4)
+            encoder.setBuffer(groupScaleOffsets, offset: scaleOffset, index: 5)
+            encoder.setBuffer(groupSlotIndices, offset: indexOffset, index: 6)
+            encoder.setBuffer(groupIds, offset: idOffset, index: 7)
+            encoder.setBytes(&inDimL, length: 4, index: 8)
+            encoder.setBytes(&outDimH, length: 4, index: 9)
+            encoder.setBytes(&clampScale, length: 4, index: 10)
+            encoder.setThreadgroupMemoryLength(
+                Self.blockReductionStagingBytes(lanes: lanes, slots: s), index: 0)
+            dispatch(encoder, groups: hidden * bucketCount, perGroup: lanes)
+
+            var inDimH = UInt32(hidden)
+            var outDimL = UInt32(latent)
+            encoder.setComputePipelineState(
+                try pipeline(NemoChonkKernels.mxfp4DownGroups(s)))
+            encoder.setBuffer(banks[first].w2.weight, offset: 0, index: 0)
+            encoder.setBuffer(banks[first].w2.scale, offset: 0, index: 1)
+            encoder.setBuffer(expertPreGrouped, offset: 0, index: 2)
+            encoder.setBuffer(routedAccumGrouped, offset: 0, index: 3)
+            encoder.setBuffer(groupW2WeightOffsets, offset: weightOffset, index: 4)
+            encoder.setBuffer(groupW2ScaleOffsets, offset: scaleOffset, index: 5)
+            encoder.setBuffer(groupSlotIndices, offset: indexOffset, index: 6)
+            encoder.setBuffer(groupSlotWeights, offset: weightValueOffset, index: 7)
+            encoder.setBuffer(groupIds, offset: idOffset, index: 8)
+            encoder.setBytes(&inDimH, length: 4, index: 9)
+            encoder.setBytes(&outDimL, length: 4, index: 10)
+            encoder.setThreadgroupMemoryLength(
+                Self.blockReductionStagingBytes(lanes: lanes, slots: s), index: 0)
+            dispatch(encoder, groups: latent * bucketCount, perGroup: lanes)
+        }
+
+        // Sum the per-group partials into the slot's accumulator.
+        var groupCount = UInt32(groups.count)
+        var slotCount = UInt32(slots)
+        var width = UInt32(latent)
+        encoder.setComputePipelineState(
+            try pipeline(NemoChonkKernels.mxfp4GroupReduce))
+        encoder.setBuffer(routedAccumGrouped, offset: 0, index: 0)
+        encoder.setBuffer(routedAccum, offset: 0, index: 1)
+        encoder.setBytes(&groupCount, length: 4, index: 2)
+        encoder.setBytes(&slotCount, length: 4, index: 3)
+        encoder.setBytes(&width, length: 4, index: 4)
+        dispatch(encoder, threads: slots * latent)
+    }
+
     /// The routed experts, per position: the shape the graph ran before the
     /// slot kernels. Kept as the A/B arm (`usesSlotExpertKernels`) and as the
     /// reference the slot path is bit-identical to.
@@ -2363,15 +2645,24 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         }
     }
 
+    /// One expert's four tensor offsets, resolved once and cached.
+    private func expertOffsets(layer: Int, expert: Int) -> NemoChonkExpertOffsets? {
+        let key = layer * 65_536 + expert
+        if let cached = expertOffsetsCache[key] { return cached }
+        guard let resolved = NemoChonkExpertOffsets.resolve(
+            layer: layer, expert: expert, catalog: weights.catalog
+        ) else { return nil }
+        expertOffsetsCache[key] = resolved
+        return resolved
+    }
+
     /// One expert's two banks: the arena slot when an arena is installed,
     /// otherwise the shard mappings.
     private func expertBanks(
         layer: Int, expert: Int
     ) throws -> (w1: NemoChonkExpertBank, w2: NemoChonkExpertBank) {
         if let arena = expertArena, let reader = arenaReader,
-           let offsets = NemoChonkExpertOffsets.resolve(
-               layer: layer, expert: expert, catalog: weights.catalog
-           ) {
+           let offsets = expertOffsets(layer: layer, expert: expert) {
             let slot = try arena.slot(
                 layer: layer, expert: expert, offsets: offsets, reader: reader
             )

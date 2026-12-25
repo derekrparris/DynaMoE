@@ -799,4 +799,282 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertLessThan(b, a, "the identity skip must be the faster arm")
     }
 
+
+    /// The arena's lookup, INTERLEAVED in one process: the O(1) index against
+    /// the linear scan it replaced.
+    ///
+    /// The arena's bookkeeping was 0.5 ms/position of pure CPU inside a 3.26 s
+    /// prefill -- 128 ms of the wall, for 42,112 lookups (28 MoE blocks x 47
+    /// expert groups x 32 blocks-of-8). `resident` scanned `order` and
+    /// `residents` linearly (2,048 entries each) and then did an O(n)
+    /// `remove(at:)` + `insert(at: 0)`; `take` scanned for a free slot and
+    /// again for the victim's slot.
+    ///
+    /// The two arms are the same policy and the same slots -- only the
+    /// bookkeeping differs -- so this is an A/B of the DATA STRUCTURE and
+    /// nothing else. The hit rate and the bytes read must be identical.
+    func testTheArenaIndexAgainstTheLinearScan() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        let arena = try XCTUnwrap(forward.expertArena)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        // Warm the mappings, the arena and the GPU clocks.
+        try run()
+        forward.reset()
+
+        var indexed: [Double] = []
+        var linear: [Double] = []
+        var indexedStats = NemoChonkArenaCounters()
+        var linearStats = NemoChonkArenaCounters()
+        var indexedResolve: UInt64 = 0
+        var linearResolve: UInt64 = 0
+        for round in 0..<6 {
+            for arm in [false, true] {
+                forward.reset()
+                arena.evictAll()
+                arena.resetCounters()
+                arena.usesLinearLookup = arm
+                forward.recordsStageTiming = round == 0
+                forward.resetStageTiming()
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if arm {
+                    linear.append(elapsed)
+                    if round == 0 {
+                        linearStats = arena.statistics
+                        linearResolve = forward.hostArenaNanoseconds
+                    }
+                } else {
+                    indexed.append(elapsed)
+                    if round == 0 {
+                        indexedStats = arena.statistics
+                        indexedResolve = forward.hostArenaNanoseconds
+                    }
+                }
+            }
+            let a = linear.min()!, b = indexed.min()!
+            print(String(format: "🔎 [nemochonk arena index] round %d: linear %.2f s, "
+                         + "indexed %.2f s, %.3fx", round, a, b, a / b))
+        }
+        // The two arms must be the same policy: same hits, same misses, same
+        // bytes read. Only the bookkeeping differs.
+        XCTAssertEqual(indexedStats.hits, linearStats.hits, "the arms must agree on hits")
+        XCTAssertEqual(indexedStats.misses, linearStats.misses, "the arms must agree on misses")
+        XCTAssertEqual(indexedStats.evictions, linearStats.evictions)
+        XCTAssertEqual(indexedStats.bytesRead, linearStats.bytesRead)
+        print(String(format: "🔎 [nemochonk arena index] hits %d/%d, misses %d/%d, "
+                     + "evictions %d/%d, bytes %.2f/%.2f GB",
+                     indexedStats.hits, linearStats.hits,
+                     indexedStats.misses, linearStats.misses,
+                     indexedStats.evictions, linearStats.evictions,
+                     Double(indexedStats.bytesRead) / 1e9,
+                     Double(linearStats.bytesRead) / 1e9))
+        print(String(format: "🔎 [nemochonk arena index] arena resolve: linear %.1f ms, "
+                     + "indexed %.1f ms, delta %+.1f ms",
+                     Double(linearResolve) / 1e6, Double(indexedResolve) / 1e6,
+                     Double(Int64(indexedResolve) - Int64(linearResolve)) / 1e6))
+        let a = linear.min()!, b = indexed.min()!
+        print(String(format: "🔎 [nemochonk arena index] min of 6: linear %.2f s "
+                     + "(%.1f ms/position), indexed %.2f s (%.1f ms/position), %.3fx",
+                     a, a / Double(positions) * 1000, b, b / Double(positions) * 1000, a / b))
+        XCTAssertLessThan(b, a, "the O(1) index must be the faster arm")
+    }
+
+
+    /// The routed experts' grouped schedule, INTERLEAVED in one process: one
+    /// dispatch per slot count S against one dispatch per expert group.
+    ///
+    /// The per-group form dispatches w1 and w2 once per group -- 47 groups a
+    /// block of eight, ~84,000 dispatches over a 256-position prefill -- and a
+    /// launch costs ~3.6 us (w1) / ~5.3 us (w2) of GPU window against 0.63 us
+    /// of host encode time. The grouped form is bit-identical (the arithmetic
+    /// is the slot kernel's exactly), so this is an A/B of the SCHEDULE.
+    func testTheGroupedExpertScheduleAgainstThePerGroupOne() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        // Warm the mappings, the arena and the GPU clocks.
+        try run()
+        forward.reset()
+
+        var perGroup: [Double] = []
+        var grouped: [Double] = []
+        var perGroupDispatches = 0
+        var groupedDispatches = 0
+        var perGroupStages: [String: UInt64] = [:]
+        var groupedStages: [String: UInt64] = [:]
+        for round in 0..<6 {
+            for arm in [false, true] {
+                forward.reset()
+                forward.usesGroupedExpertKernels = arm
+                forward.recordsStageTiming = round == 0
+                forward.resetStageTiming()
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if arm {
+                    grouped.append(elapsed)
+                    if round == 0 {
+                        groupedDispatches = forward.dispatchCount
+                        groupedStages = forward.stageTiming
+                    }
+                } else {
+                    perGroup.append(elapsed)
+                    if round == 0 {
+                        perGroupDispatches = forward.dispatchCount
+                        perGroupStages = forward.stageTiming
+                    }
+                }
+            }
+            let a = perGroup.min()!, b = grouped.min()!
+            print(String(format: "🔎 [nemochonk grouped experts] round %d: per-group %.2f s, "
+                         + "grouped %.2f s, %.3fx", round, a, b, a / b))
+        }
+        print("🔎 [nemochonk grouped experts] dispatches: per-group \(perGroupDispatches), "
+              + "grouped \(groupedDispatches), delta \(groupedDispatches - perGroupDispatches)")
+        // The two arms must be the same arithmetic: the grouped kernel is the
+        // slot kernel's dot product, the same lane order and the same lane-0
+        // pass, so the logits must be bit-identical. This is the gate that
+        // catches a group reading another group's bytes -- the first version
+        // wrote the shared slot and differed on 4,608 of 6,144 floats.
+        forward.reset()
+        forward.usesGroupedExpertKernels = false
+        var perGroupLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            if position == positions - 1 {
+                perGroupLogits = try forward.forwardToken(token, position: position)
+            } else {
+                try forward.forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        forward.reset()
+        forward.usesGroupedExpertKernels = true
+        var groupedLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            if position == positions - 1 {
+                groupedLogits = try forward.forwardToken(token, position: position)
+            } else {
+                try forward.forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        var worst: Float = 0
+        for i in 0..<min(perGroupLogits.count, groupedLogits.count) {
+            worst = max(worst, abs(perGroupLogits[i] - groupedLogits[i]))
+        }
+        print("🔎 [nemochonk grouped experts] logits max abs \(worst)")
+        XCTAssertEqual(worst, 0, "the grouped schedule must be bit-identical")
+        let keys = Set(perGroupStages.keys).union(groupedStages.keys).sorted()
+        for key in keys {
+            let a = Double(perGroupStages[key] ?? 0) / 1e6
+            let b = Double(groupedStages[key] ?? 0) / 1e6
+            print(String(format: "🔎 [nemochonk grouped experts] stage %@: per-group %.1f ms, "
+                         + "grouped %.1f ms, delta %+.1f ms", key, a, b, b - a))
+        }
+        let a = perGroup.min()!, b = grouped.min()!
+        print(String(format: "🔎 [nemochonk grouped experts] min of 6: per-group %.2f s "
+                     + "(%.1f ms/position), grouped %.2f s (%.1f ms/position), %.3fx",
+                     a, a / Double(positions) * 1000, b, b / Double(positions) * 1000, a / b))
+        XCTAssertLessThan(b, a, "the grouped schedule must be the faster arm")
+    }
 }

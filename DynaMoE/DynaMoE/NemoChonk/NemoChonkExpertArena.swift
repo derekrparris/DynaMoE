@@ -341,10 +341,41 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// so a kernel reads it and `pread` writes it.
     public let slotBuffer: MTLBuffer
     private let lock = NSRecursiveLock()
-    private var residents: [(layer: Int, expert: Int)?]
-    /// Most recently used first.
-    private var order: [(layer: Int, expert: Int)] = []
+    /// The (layer, expert) pair each slot holds, or -1 when the slot is free.
+    /// Two flat arrays rather than an optional tuple so the LRU bookkeeping
+    /// below is index arithmetic and not array-of-enum traffic.
+    private var slotLayer: [Int]
+    private var slotExpert: [Int]
+    /// (layer, expert) -> slot. This is the O(1) half of the lookup: the
+    /// previous form scanned `order` and `residents` linearly (2,048 entries
+    /// each) on every call, which measured 0.5 ms/position of pure CPU inside
+    /// a 3.26 s prefill -- 128 ms of the wall, for 42,112 lookups.
+    private var slotByPair: [Int: Int] = [:]
+    /// Intrusive LRU list over slot indices: `lruHead` is most recently used,
+    /// `lruTail` least recently used, -1 at either end. `order.remove(at:)`
+    /// plus `order.insert(at: 0)` was an O(n) memmove per hit.
+    private var lruPrev: [Int]
+    private var lruNext: [Int]
+    private var lruHead = -1
+    private var lruTail = -1
+    /// Free slots as a stack, lowest index first, so the first fill is slot 0
+    /// exactly as the old `firstIndex(where: { $0 == nil })` chose.
+    private var freeSlots: [Int]
     private var counters = NemoChonkArenaCounters()
+
+    /// Diagnostic seam: do the lookup the way the arena did before the
+    /// index, with a linear scan of the slot table and an O(n) LRU move.
+    ///
+    /// The two arms are the same policy and the same slots -- only the
+    /// bookkeeping differs -- so this is an A/B of the DATA STRUCTURE and
+    /// nothing else, which is what makes the win measurable on a machine whose
+    /// run-to-run drift (3.54-3.80 s for the same 256 positions) is wider than
+    /// the win itself.
+    public var usesLinearLookup = false
+    /// The linear arm's LRU order, most recently used first -- the array the
+    /// arena kept before the intrusive list. Only touched while
+    /// `usesLinearLookup` is on.
+    private var linearOrder: [(layer: Int, expert: Int)] = []
 
     /// Whether a miss is classified as a first touch or a re-fetch. Off in
     /// production: the `Set` only grows while it is on.
@@ -370,7 +401,42 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             throw NemoChonkArenaError.noSlotBuffer
         }
         self.slotBuffer = buffer
-        self.residents = Array(repeating: nil, count: capacity)
+        self.slotLayer = Array(repeating: -1, count: capacity)
+        self.slotExpert = Array(repeating: -1, count: capacity)
+        self.lruPrev = Array(repeating: -1, count: capacity)
+        self.lruNext = Array(repeating: -1, count: capacity)
+        self.freeSlots = Array((0..<capacity).reversed())
+    }
+
+    /// The dictionary key for one (layer, expert) pair.
+    private func pairKey(_ layer: Int, _ expert: Int) -> Int {
+        layer * 65_536 + expert
+    }
+
+    /// Unlinks a slot from the LRU list.
+    private func detach(_ slot: Int) {
+        let p = lruPrev[slot]
+        let n = lruNext[slot]
+        if p >= 0 { lruNext[p] = n } else { lruHead = n }
+        if n >= 0 { lruPrev[n] = p } else { lruTail = p }
+        lruPrev[slot] = -1
+        lruNext[slot] = -1
+    }
+
+    /// Puts a slot at the most-recently-used end.
+    private func pushFront(_ slot: Int) {
+        lruPrev[slot] = -1
+        lruNext[slot] = lruHead
+        if lruHead >= 0 { lruPrev[lruHead] = slot }
+        lruHead = slot
+        if lruTail < 0 { lruTail = slot }
+    }
+
+    /// Marks a slot most recently used. O(1): the list is intrusive.
+    private func touch(_ slot: Int) {
+        if lruHead == slot { return }
+        detach(slot)
+        pushFront(slot)
     }
 
     public var statistics: NemoChonkArenaCounters {
@@ -383,13 +449,20 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public func resident(layer: Int, expert: Int) -> Int? {
         lock.lock()
         defer { lock.unlock() }
-        guard let index = order.firstIndex(where: { $0.layer == layer && $0.expert == expert })
-        else { return nil }
-        let entry = order.remove(at: index)
-        order.insert(entry, at: 0)
-        guard let slot = residents.firstIndex(where: {
-            $0?.layer == entry.layer && $0?.expert == entry.expert
-        }) else { return nil }
+        if usesLinearLookup {
+            guard let index = linearOrder.firstIndex(where: {
+                $0.layer == layer && $0.expert == expert
+            }) else { return nil }
+            let entry = linearOrder.remove(at: index)
+            linearOrder.insert(entry, at: 0)
+            guard let slot = slotLayer.indices.first(where: {
+                slotLayer[$0] == layer && slotExpert[$0] == expert
+            }) else { return nil }
+            counters.hits += 1
+            return slot
+        }
+        guard let slot = slotByPair[pairKey(layer, expert)] else { return nil }
+        touch(slot)
         counters.hits += 1
         return slot
     }
@@ -398,24 +471,52 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public func isResident(layer: Int, expert: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return residents.contains { $0?.layer == layer && $0?.expert == expert }
+        if usesLinearLookup {
+            return slotLayer.indices.contains { slotLayer[$0] == layer && slotExpert[$0] == expert }
+        }
+        return slotByPair[pairKey(layer, expert)] != nil
     }
 
     /// The slot to fill for (layer, expert): an empty one, or the least
     /// recently used one (counted as an eviction).
     private func take(layer: Int, expert: Int) -> Int {
-        if let empty = residents.firstIndex(where: { $0 == nil }) {
-            residents[empty] = (layer, expert)
-            order.insert((layer, expert), at: 0)
-            return empty
+        let slot: Int
+        if usesLinearLookup {
+            // The old form: first free slot by scan, else the tail of an
+            // array-ordered LRU list.
+            if let empty = slotLayer.firstIndex(where: { $0 < 0 }) {
+                slotLayer[empty] = layer
+                slotExpert[empty] = expert
+                linearOrder.insert((layer, expert), at: 0)
+                return empty
+            }
+            let victim = linearOrder.removeLast()
+            let slot = slotLayer.indices.first(where: {
+                slotLayer[$0] == victim.layer && slotExpert[$0] == victim.expert
+            }) ?? 0
+            slotLayer[slot] = layer
+            slotExpert[slot] = expert
+            linearOrder.insert((layer, expert), at: 0)
+            counters.evictions += 1
+            return slot
         }
-        let victim = order.removeLast()
-        let slot = residents.firstIndex(where: {
-            $0?.layer == victim.layer && $0?.expert == victim.expert
-        }) ?? 0
-        residents[slot] = (layer, expert)
-        order.insert((layer, expert), at: 0)
-        counters.evictions += 1
+        if let free = freeSlots.popLast() {
+            slot = free
+        } else if lruTail >= 0 {
+            slot = lruTail
+            slotByPair.removeValue(forKey: pairKey(slotLayer[slot], slotExpert[slot]))
+            detach(slot)
+            counters.evictions += 1
+        } else {
+            // capacity is at least 1 and the free list is empty, so this is
+            // unreachable; slot 0 keeps the reservation in range rather than
+            // trapping.
+            slot = 0
+        }
+        slotLayer[slot] = layer
+        slotExpert[slot] = expert
+        slotByPair[pairKey(layer, expert)] = slot
+        pushFront(slot)
         return slot
     }
 
@@ -483,8 +584,15 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public func evictAll() {
         lock.lock()
         defer { lock.unlock() }
-        residents = Array(repeating: nil, count: capacity)
-        order.removeAll()
+        slotLayer = Array(repeating: -1, count: capacity)
+        slotExpert = Array(repeating: -1, count: capacity)
+        slotByPair.removeAll(keepingCapacity: true)
+        lruPrev = Array(repeating: -1, count: capacity)
+        lruNext = Array(repeating: -1, count: capacity)
+        lruHead = -1
+        lruTail = -1
+        freeSlots = Array((0..<capacity).reversed())
+        linearOrder.removeAll(keepingCapacity: true)
     }
 
     /// Zeroes the counters and the touched-pair set, so a warm pass can be

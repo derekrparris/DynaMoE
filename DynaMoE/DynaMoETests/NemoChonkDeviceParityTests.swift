@@ -61,6 +61,8 @@ final class NemoChonkDeviceParityTests: XCTestCase {
         let device: MTLDevice
         let library: MTLLibrary
         let queue: MTLCommandQueue
+        /// The shard files in shard-index order, for the arena's `pread`.
+        let shardURLs: [URL]
     }
 
     private func load() throws -> Loaded {
@@ -95,9 +97,11 @@ final class NemoChonkDeviceParityTests: XCTestCase {
                   ) else { continue }
             buffers[shard.index] = buffer
         }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
         return Loaded(
             config: config, catalog: catalog, buffers: buffers,
-            device: device, library: library, queue: queue
+            device: device, library: library, queue: queue, shardURLs: shardURLs
         )
     }
 
@@ -525,4 +529,82 @@ final class NemoChonkDeviceParityTests: XCTestCase {
         }
     }
 
+
+    /// The grouped expert schedule, with the arena installed: the shipped
+    /// configuration.
+    ///
+    /// `testTheBlockPathMatchesThePerPositionPath` runs WITHOUT an arena, so
+    /// the routed experts come from the shard mappings -- one buffer per
+    /// expert -- and `encodeRoutedExpertsGrouped` falls back to the per-group
+    /// form (the grouped kernel binds ONE weight buffer for the whole bucket).
+    /// This gate is the one that exercises the grouped path: the arena puts
+    /// every slot in `slotBuffer`, the grouped kernel runs, and the logits
+    /// must be bit-identical to the per-group arm.
+    func testTheGroupedExpertsWithTheArenaAreBitIdentical() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let loaded = try load()
+        let shardURLs = loaded.shardURLs
+
+        func makeForward() throws -> NemoChonkMetalForward {
+            let forward = try NemoChonkMetalForward(
+                config: loaded.config, catalog: loaded.catalog,
+                shardBuffers: loaded.buffers, device: loaded.device,
+                commandQueue: loaded.queue, library: loaded.library, maxPositions: 64
+            )
+            try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+            return forward
+        }
+
+        let tokens = Self.tokens
+        let perGroup = try makeForward()
+        perGroup.usesGroupedExpertKernels = false
+        var perGroupLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            perGroupLogits = try perGroup.forwardToken(token, position: position)
+        }
+
+        let grouped = try makeForward()
+        grouped.usesGroupedExpertKernels = true
+        grouped.recordsStageTiming = true
+        grouped.resetStageTiming()
+        var groupedLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            groupedLogits = try grouped.forwardToken(token, position: position)
+        }
+        let groupedDispatches = grouped.dispatchCount
+        // The per-group arm's dispatch count, on a fresh sequence: the same
+        // tokens from position 0.
+        perGroup.reset()
+        perGroup.recordsStageTiming = true
+        perGroup.resetStageTiming()
+        for (position, token) in tokens.enumerated() {
+            _ = try perGroup.forwardToken(token, position: position)
+        }
+        let perGroupDispatches = perGroup.dispatchCount
+
+        var worst: Float = 0
+        for i in 0..<min(perGroupLogits.count, groupedLogits.count) {
+            worst = max(worst, abs(perGroupLogits[i] - groupedLogits[i]))
+        }
+        print("🔎 [nemochonk grouped parity] arena logits max abs \(worst)")
+        XCTAssertEqual(worst, 0, "the grouped schedule must be bit-identical with the arena")
+        XCTAssertEqual(grouped.storedPositions, perGroup.storedPositions)
+        XCTAssertEqual(grouped.tokenHistory, perGroup.tokenHistory)
+        // The arena must have been used: the grouped kernel only runs when
+        // every group shares the slot buffer.
+        let stats = try XCTUnwrap(grouped.expertArena).statistics
+        XCTAssertGreaterThan(stats.hits, 0, "the arena never hit")
+        // The gate is only meaningful if the grouped kernel actually RAN: the
+        // grouped form dispatches once per slot count S (at most 8) where the
+        // per-group form dispatches once per expert group (47 a block), so a
+        // fallback would show the same count.
+        print("🔎 [nemochonk grouped parity] dispatches: per-group \(perGroupDispatches), "
+              + "grouped \(groupedDispatches)")
+        XCTAssertLessThan(
+            groupedDispatches, perGroupDispatches,
+            "the grouped arm did not dispatch fewer kernels: the fallback ran instead"
+        )
+    }
 }

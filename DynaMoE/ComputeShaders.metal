@@ -18959,6 +18959,241 @@ NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_6, 6)
 NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_7, 7)
 NEMO_MXFP4_DOWN_SLOTS_KERNEL(nemo_mxfp4_down_accumulate_slots_8, 8)
 
+
+/// The routed experts' grouped form: ONE dispatch per slot count S covers
+/// every expert group of the block that has that S.
+///
+/// The per-group form dispatches w1 and w2 once per expert group -- 47 groups
+/// for a block of eight positions, so 94 dispatches a MoE block and ~84,000
+/// over a 256-position prefill. Measured on the repo's own metallib with a
+/// fixed 64-expert total and only the experts-per-dispatch varied, the GPU
+/// window is 0.678 ms at 1 expert per dispatch against 0.448 ms at 64: a
+/// ~3.6 us fixed cost per launch (w1) and ~5.3 us (w2), against 0.63 us of
+/// host encode time. The grid is the same 4,096 threadgroups either way, so
+/// the cost is the launch, not the work.
+///
+/// The grid is (outDim * bucketCount, 1, 1): threadgroup `gid` owns row
+/// `gid % outDim` of bucket `gid / outDim`, and reads that bucket's weight
+/// and scale offsets, slot indices and ORIGINAL group id from device arrays
+/// the host filled once per block. One dispatch per S rather than one for all
+/// groups because S is the template parameter: a runtime `switch` on S puts
+/// all eight accumulator arrays in the same frame and measured 0.73x of the
+/// per-group form (the same register-pressure wall the runtime-`slotCount`
+/// form hit).
+///
+/// RACE-FREE BY CONSTRUCTION. A position routes to 10 experts, so one slot
+/// appears in 10 groups; the per-group form writes `expertPre[slot]` and
+/// accumulates `routedAccum[slot]`, which is safe only because the dispatches
+/// are serialized. A grouped dispatch runs every bucket concurrently, so both
+/// the activation and the down projection are indexed by (group * 8 + slot)
+/// instead -- each group owns its own row -- and a final reduction sums the
+/// per-group partials into `routedAccum[slot]`. The first version of this
+/// kernel wrote the shared slot and differed on 4,608 of 6,144 accumulator
+/// floats; the per-group row is what makes it bit-identical (0 of 6,144).
+///
+/// The arithmetic is `nemo_mxfp4_gemv_slots_t`'s exactly.
+///
+/// `[[threadgroup(0)]]` needs S floats per 32 lanes.
+// Race-free grouped w1+relu2: output row is (group * 8 + slot).
+template <int S>
+inline void nemo_mxfp4_gemv_groups_relu2_t(
+    device const uchar* weight, device const uchar* scale,
+    device const float* input, device float* output,
+    uint64_t weightOffset, uint64_t scaleOffset,
+    uint32_t inDim, uint32_t outDim,
+    device const int* slotIndices,
+    float clampScale,
+    threadgroup float* partials,
+    uint group, uint row, uint lane, uint laneCount, uint laneInSimd, uint simdIdx
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float acc[S];
+    int index[S];
+    for (int i = 0; i < S; i++) { acc[i] = 0.0f; index[i] = slotIndices[i]; }
+    for (uint b = lane; b < blocks; b += laneCount) {
+        device const uchar* wb = w + b * 16u;
+        uchar4 b0 = nemo_load_uchar4_unaligned(wb + 0);
+        uchar4 b1 = nemo_load_uchar4_unaligned(wb + 4);
+        uchar4 b2 = nemo_load_uchar4_unaligned(wb + 8);
+        uchar4 b3 = nemo_load_uchar4_unaligned(wb + 12);
+        uchar sc = s[b];
+        uint32_t xb = b * 32u;
+        for (int i = 0; i < S; i++) {
+            acc[i] += nemo_mxfp4_block_dot_loaded(
+                b0, b1, b2, b3, input + (uint64_t)index[i] * inDim + xb, sc);
+        }
+    }
+    for (int i = 0; i < S; i++) {
+        float warpTotal = simd_sum(acc[i]);
+        if (laneInSimd == 0u) partials[simdIdx * S + i] = warpTotal;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        for (int i = 0; i < S; i++) {
+            float sum = 0.0f;
+            for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g * S + i];
+            float clamped = clampScale * tanh(sum / clampScale);
+            float relu = max(0.0f, clamped);
+            output[(uint64_t)(group * 8u + index[i]) * outDim + row] = nemo_round_bf16(relu * relu);
+        }
+    }
+}
+
+// Race-free grouped down: reads the per-group activation row, writes a
+// per-group partial (group * 8 + slot) -- no shared accumulator.
+template <int S>
+inline void nemo_mxfp4_down_groups_t(
+    device const uchar* weight, device const uchar* scale,
+    device const float* input, device float* output,
+    uint64_t weightOffset, uint64_t scaleOffset,
+    uint32_t inDim, uint32_t outDim,
+    device const int* slotIndices, device const float* slotWeights,
+    threadgroup float* partials,
+    uint group, uint row, uint lane, uint laneCount, uint laneInSimd, uint simdIdx
+) {
+    if (row >= outDim || (inDim % 32u) != 0u) return;
+    uint blocks = inDim / 32u;
+    uint bytesPerRow = inDim / 2u;
+    device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
+    device const uchar* s = scale + scaleOffset + (uint64_t)row * blocks;
+    float acc[S];
+    int index[S];
+    float slotWeight[S];
+    for (int i = 0; i < S; i++) {
+        acc[i] = 0.0f; index[i] = slotIndices[i]; slotWeight[i] = slotWeights[i];
+    }
+    for (uint b = lane; b < blocks; b += laneCount) {
+        device const uchar* wb = w + b * 16u;
+        uchar4 b0 = nemo_load_uchar4_unaligned(wb + 0);
+        uchar4 b1 = nemo_load_uchar4_unaligned(wb + 4);
+        uchar4 b2 = nemo_load_uchar4_unaligned(wb + 8);
+        uchar4 b3 = nemo_load_uchar4_unaligned(wb + 12);
+        uchar sc = s[b];
+        uint32_t xb = b * 32u;
+        for (int i = 0; i < S; i++) {
+            acc[i] += nemo_mxfp4_block_dot_loaded(
+                b0, b1, b2, b3, input + (uint64_t)(group * 8u + index[i]) * inDim + xb, sc);
+        }
+    }
+    for (int i = 0; i < S; i++) {
+        float warpTotal = simd_sum(acc[i]);
+        if (laneInSimd == 0u) partials[simdIdx * S + i] = warpTotal;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        for (int i = 0; i < S; i++) {
+            float sum = 0.0f;
+            for (uint32_t g = 0; g < simdCount; ++g) sum += partials[g * S + i];
+            output[(uint64_t)(group * 8u + index[i]) * outDim + row] = slotWeight[i] * sum;
+        }
+    }
+}
+
+#define GROUPS_RELU2_KERNEL(NAME, S) \
+kernel void NAME( \
+    device const uchar* weight [[buffer(0)]], \
+    device const uchar* scale [[buffer(1)]], \
+    device const float* input [[buffer(2)]], \
+    device float* output [[buffer(3)]], \
+    device const uint64_t* groupWeightOffsets [[buffer(4)]], \
+    device const uint64_t* groupScaleOffsets [[buffer(5)]], \
+    device const int* groupSlotIndices [[buffer(6)]], \
+    device const uint32_t* groupIds [[buffer(7)]], \
+    constant uint32_t& inDim [[buffer(8)]], \
+    constant uint32_t& outDim [[buffer(9)]], \
+    constant float& clampScale [[buffer(10)]], \
+    threadgroup float* partials [[threadgroup(0)]], \
+    uint gid [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_threadgroup]], \
+    uint laneCount [[threads_per_threadgroup]], \
+    uint laneInSimd [[thread_index_in_simdgroup]], \
+    uint simdIdx [[simdgroup_index_in_threadgroup]] \
+) { \
+    uint bucket = gid / outDim; \
+    uint row = gid % outDim; \
+    uint group = groupIds[bucket]; \
+    nemo_mxfp4_gemv_groups_relu2_t<S>( \
+        weight, scale, input, output, \
+        groupWeightOffsets[bucket], groupScaleOffsets[bucket], \
+        inDim, outDim, groupSlotIndices + bucket * 8u, clampScale, \
+        partials, group, row, lane, laneCount, laneInSimd, simdIdx); \
+}
+
+#define DOWN_GROUPS_KERNEL(NAME, S) \
+kernel void NAME( \
+    device const uchar* weight [[buffer(0)]], \
+    device const uchar* scale [[buffer(1)]], \
+    device const float* input [[buffer(2)]], \
+    device float* output [[buffer(3)]], \
+    device const uint64_t* groupWeightOffsets [[buffer(4)]], \
+    device const uint64_t* groupScaleOffsets [[buffer(5)]], \
+    device const int* groupSlotIndices [[buffer(6)]], \
+    device const float* groupSlotWeights [[buffer(7)]], \
+    device const uint32_t* groupIds [[buffer(8)]], \
+    constant uint32_t& inDim [[buffer(9)]], \
+    constant uint32_t& outDim [[buffer(10)]], \
+    threadgroup float* partials [[threadgroup(0)]], \
+    uint gid [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_threadgroup]], \
+    uint laneCount [[threads_per_threadgroup]], \
+    uint laneInSimd [[thread_index_in_simdgroup]], \
+    uint simdIdx [[simdgroup_index_in_threadgroup]] \
+) { \
+    uint bucket = gid / outDim; \
+    uint row = gid % outDim; \
+    uint group = groupIds[bucket]; \
+    nemo_mxfp4_down_groups_t<S>( \
+        weight, scale, input, output, \
+        groupWeightOffsets[bucket], groupScaleOffsets[bucket], \
+        inDim, outDim, groupSlotIndices + bucket * 8u, \
+        groupSlotWeights + bucket * 8u, \
+        partials, group, row, lane, laneCount, laneInSimd, simdIdx); \
+}
+
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_1, 1)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_2, 2)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_3, 3)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_4, 4)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_5, 5)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_6, 6)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_7, 7)
+GROUPS_RELU2_KERNEL(nemo_mxfp4_gemv_groups_relu2_8, 8)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_1, 1)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_2, 2)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_3, 3)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_4, 4)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_5, 5)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_6, 6)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_7, 7)
+DOWN_GROUPS_KERNEL(nemo_mxfp4_down_groups_8, 8)
+
+// Reduction: routedAccum[slot][d] = sum over groups of partial[group*8+slot][d].
+// The partial buffer is zeroed first, so a group that does not hold `slot`
+// contributes 0.
+kernel void nemo_mxfp4_group_reduce(
+    device const float* partials [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    constant uint32_t& groupCount [[buffer(2)]],
+    constant uint32_t& slotCount [[buffer(3)]],
+    constant uint32_t& width [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= slotCount * width) return;
+    uint slot = gid / width;
+    uint d = gid % width;
+    float sum = 0.0f;
+    for (uint g = 0; g < groupCount; g++) {
+        sum += partials[(uint64_t)(g * 8u + slot) * width + d];
+    }
+    output[gid] = sum;
+}
+
 /// MXFP4 down projection accumulate, one threadgroup per output row:
 /// `y[row] += routingWeight * dot(W[row], x)`.
 ///
