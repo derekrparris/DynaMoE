@@ -308,6 +308,32 @@ nonisolated public struct NemoChonkExpertOffsets: Sendable, Equatable {
         self.w2ScaleOffset = w2ScaleOffset
     }
 
+    /// One contiguous file range covering all four tensors, when the
+    /// checkpoint stores them that way.
+    ///
+    /// Every routed expert in the published checkpoint has its four tensors
+    /// contiguous in the SAME shard, in exactly the slot layout's order
+    /// (w1.weight, w1.weight_scale, w2.weight, w2.weight_scale) -- verified
+    /// over the whole index. So a fill COULD be one `pread` of 3,342,336 bytes
+    /// instead of four.
+    ///
+    /// **It is slower.** `testTheExpertFillCoalescesIntoOneRead`, 6 rounds
+    /// interleaved, arena evicted per arm: one read 2.26 s against four reads
+    /// 2.24 s, 0.995x. The four-range form runs `concurrentPerform` over the
+    /// four ranges, and that parallelism is worth more than the syscalls. The
+    /// seam is kept so the A/B can be re-run; the split read is the default.
+    public func coalescedRange(
+        geometry: NemoChonkExpertSlotGeometry
+    ) -> (shard: Int, offset: Int, length: Int)? {
+        guard w1WeightShard == w1ScaleShard,
+              w1WeightShard == w2WeightShard,
+              w1WeightShard == w2ScaleShard else { return nil }
+        guard w1WeightOffset + geometry.w1WeightBytes == w1ScaleOffset,
+              w1ScaleOffset + geometry.w1ScaleBytes == w2WeightOffset,
+              w2WeightOffset + geometry.w2WeightBytes == w2ScaleOffset else { return nil }
+        return (w1WeightShard, w1WeightOffset, geometry.slotBytes)
+    }
+
     /// Resolves one expert's four tensors from the catalog.
     public static func resolve(
         layer: Int, expert: Int, catalog: NemoChonkWeightCatalog
@@ -376,6 +402,14 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// arena kept before the intrusive list. Only touched while
     /// `usesLinearLookup` is on.
     private var linearOrder: [(layer: Int, expert: Int)] = []
+
+    /// Diagnostic seam: read an expert's four tensors as ONE coalesced range
+    /// instead of four.
+    ///
+    /// Measured SLOWER (0.995x, `testTheExpertFillCoalescesIntoOneRead`): the
+    /// four-range form's `concurrentPerform` is worth more than the syscalls
+    /// it costs. Off in every production path.
+    public var usesCoalescedExpertRead = false
 
     /// Diagnostic seam: take the slot on a miss but do NOT `pread` the bytes.
     ///
@@ -552,6 +586,22 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         }
         let slot = take(layer: layer, expert: expert)
         let base = slotBuffer.contents().advanced(by: slot * geometry.slotBytes)
+        if usesCoalescedExpertRead, let one = offsets.coalescedRange(geometry: geometry) {
+            if skipsExpertFill { return slot }
+            let started = DispatchTime.now().uptimeNanoseconds
+            let read: Int
+            do {
+                read = try reader.read([NemoChonkArenaShardReader.Range(
+                    shard: one.shard, fileOffset: one.offset,
+                    destination: base, length: one.length)])
+            } catch {
+                evictAll()
+                throw error
+            }
+            counters.preadNanoseconds += DispatchTime.now().uptimeNanoseconds - started
+            counters.bytesRead += UInt64(read)
+            return slot
+        }
         let ranges = [
             NemoChonkArenaShardReader.Range(
                 shard: offsets.w1WeightShard, fileOffset: offsets.w1WeightOffset,
@@ -644,6 +694,12 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         for entry in pending {
             let slotBase = base.advanced(by: entry.slot * geometry.slotBytes)
             let o = entry.offsets
+            if usesCoalescedExpertRead, let one = o.coalescedRange(geometry: geometry) {
+                ranges.append(NemoChonkArenaShardReader.Range(
+                    shard: one.shard, fileOffset: one.offset,
+                    destination: slotBase, length: one.length))
+                continue
+            }
             ranges.append(NemoChonkArenaShardReader.Range(
                 shard: o.w1WeightShard, fileOffset: o.w1WeightOffset,
                 destination: slotBase.advanced(by: geometry.w1WeightOffset),

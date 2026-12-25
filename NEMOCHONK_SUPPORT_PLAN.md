@@ -1986,6 +1986,18 @@ against 1.818 s); in the flush arm the host blocks, then does its own work
 selection to know which experts to `pread`. The lever is the overlap, not the
 top-k.
 
+**The four ranges do NOT coalesce -- measured, and it is slower.** Every one
+of the 8,192 routed experts the catalog resolves (14,336 in the index) has its
+four tensors contiguous in the SAME shard, in exactly the slot layout's order
+(w1.weight, w1.weight_scale, w2.weight, w2.weight_scale), so a fill looked
+like one `pread` of 3,342,336 bytes instead of four. It is not: the four-range
+form runs `concurrentPerform` over the four ranges, and that parallelism is
+worth more than the syscalls. `testTheExpertFillCoalescesIntoOneRead`, 6
+rounds interleaved, arena evicted per arm: **one read 2.26 s against four
+reads 2.25 s, 0.996x -- 9 ms SLOWER.** The seam is kept
+(`usesCoalescedExpertRead`) so the A/B can be re-run; the split read is the
+default. Do not re-propose a coalesced expert read without the in-situ A/B.
+
 **What is left.** The 288 ms of host work the router flush serializes (pread
 128 ms, encode ~120 ms, round trip ~40 ms). The routed experts are still ~0.96
 s of the 2.10 s wall, at their measured ceiling. The dispatch count is 52,441,

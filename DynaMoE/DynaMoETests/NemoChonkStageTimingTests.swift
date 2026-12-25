@@ -1767,4 +1767,113 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(bytes[0], bytes[1], "the two arms must route to the same experts")
         XCTAssertGreaterThan(a, 0)
     }
+
+    /// The expert fill's four ranges do NOT coalesce -- measured, and slower.
+    ///
+    /// Every routed expert in the published checkpoint has its four tensors
+    /// contiguous in the same shard, in exactly the slot layout's order, so a
+    /// fill looked like one `pread` of 3,342,336 bytes instead of four. It is
+    /// not: the four-range form runs `concurrentPerform` over the four ranges,
+    /// and that parallelism is worth more than the syscalls. The seam is kept
+    /// so the A/B can be re-run; the split read is the default.
+    func testTheExpertFillCoalescesIntoOneRead() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        let arena = try XCTUnwrap(forward.expertArena)
+
+        // Every routed expert's four tensors are contiguous in one shard, in
+        // the slot layout's order.
+        var coalesced = 0
+        var split = 0
+        for layer in 0..<config.blocks.count {
+            for expert in 0..<config.moe.numExperts {
+                guard let offsets = NemoChonkExpertOffsets.resolve(
+                    layer: layer, expert: expert, catalog: catalog) else { continue }
+                if offsets.coalescedRange(geometry: arena.geometry) != nil {
+                    coalesced += 1
+                } else {
+                    split += 1
+                }
+            }
+        }
+        print("🔎 [nemochonk coalesce] \(coalesced) expert(s) coalesce, \(split) do not")
+        XCTAssertEqual(split, 0, "the published checkpoint's experts are contiguous")
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        try run()
+        forward.reset()
+
+        var coalescedArm: [Double] = []
+        var splitArm: [Double] = []
+        for round in 0..<6 {
+            for coalesce in [false, true] {
+                forward.reset()
+                arena.evictAll()
+                arena.resetCounters()
+                arena.usesCoalescedExpertRead = coalesce
+                forward.recordsStageTiming = false
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if coalesce { coalescedArm.append(elapsed) } else { splitArm.append(elapsed) }
+            }
+            let a = coalescedArm.min()!, b = splitArm.min()!
+            print(String(format: "🔎 [nemochonk coalesce] round %d: one read %.2f s, "
+                         + "four reads %.2f s, %.3fx", round, a, b, b / a))
+        }
+        let a = coalescedArm.min()!, b = splitArm.min()!
+        print(String(format: "🔎 [nemochonk coalesce] one read %.2f s vs four reads %.2f s: "
+                     + "%.3fx, %.0f ms saved", a, b, b / a, (b - a) * 1000))
+        arena.usesCoalescedExpertRead = false
+        XCTAssertGreaterThan(a, 0)
+    }
 }
