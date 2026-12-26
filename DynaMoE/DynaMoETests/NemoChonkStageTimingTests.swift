@@ -2692,27 +2692,43 @@ final class NemoChonkStageTimingTests: XCTestCase {
         var pairArm: [Double] = []
         var singleArm: [Double] = []
         var bytes: [UInt64] = [0, 0]
+        var pairGpu: [Double] = []
+        var singleGpu: [Double] = []
         for round in 0..<6 {
             for usePair in [false, true] {
                 forward.reset()
                 arena.evictAll()
                 arena.resetCounters()
                 forward.usesTwoRowGemv = usePair
-                forward.recordsStageTiming = false
+                forward.recordsStageTiming = true
+                forward.recordsTimeline = true
+                forward.resetStageTiming()
                 let started = CFAbsoluteTimeGetCurrent()
                 try run()
                 let elapsed = CFAbsoluteTimeGetCurrent() - started
+                forward.recordsTimeline = false
+                if round == 0 {
+                    print("🔎 [nemochonk two-row gemv] arm \(usePair ? "two rows" : "one row"): "
+                          + "rows8 \(forward.dispatchesByKernel[NemoChonkKernels.bf16GemvRows8] ?? 0), "
+                          + "rows8_x2 \(forward.dispatchesByKernel[NemoChonkKernels.bf16GemvRows8Pair] ?? 0)")
+                }
+                let gpuBusy = forward.timeline.reduce(0.0) {
+                    $0 + max(0.0, Double($1.gpuEnd) - Double($1.gpuStart))
+                } / 1e9
                 if usePair {
                     pairArm.append(elapsed)
+                    pairGpu.append(gpuBusy)
                     bytes[1] = arena.statistics.bytesRead
                 } else {
                     singleArm.append(elapsed)
+                    singleGpu.append(gpuBusy)
                     bytes[0] = arena.statistics.bytesRead
                 }
             }
             let a = singleArm.min()!, b = pairArm.min()!
-            print(String(format: "🔎 [nemochonk two-row gemv] round %d: one row %.2f s, "
-                         + "two rows %.2f s, %.3fx", round, a, b, a / b))
+            print(String(format: "🔎 [nemochonk two-row gemv] round %d: one row %.2f s "
+                         + "(gpu %.2f s), two rows %.2f s (gpu %.2f s), %.3fx", round,
+                         a, singleGpu.min()!, b, pairGpu.min()!, a / b))
         }
         let a = singleArm.min()!, b = pairArm.min()!
         print(String(format: "🔎 [nemochonk two-row gemv] one row %.2f s vs two rows %.2f s: "
@@ -2723,26 +2739,28 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(bytes[0], bytes[1], "the two arms must read the same experts")
 
         // Bit-identity: each row's accumulation order is the one-row kernel's.
-        forward.reset()
+        // The BLOCK path is the one that dispatches the two-row kernel --
+        // `forwardToken` is slots = 1 and runs `bf16_gemv_rows` instead -- so
+        // the comparison runs the 256 tokens through `forwardBlock`.
+        func blockLogits() throws -> [Float] {
+            forward.reset()
+            var logits: [Float] = []
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                if let output = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                ) {
+                    logits = output
+                }
+                start = end
+            }
+            return logits
+        }
         forward.usesTwoRowGemv = false
-        var singleLogits: [Float] = []
-        for (position, token) in tokens.enumerated() {
-            if position == positions - 1 {
-                singleLogits = try forward.forwardToken(token, position: position)
-            } else {
-                try forward.forwardTokenWithoutHead(token, position: position)
-            }
-        }
-        forward.reset()
+        let singleLogits = try blockLogits()
         forward.usesTwoRowGemv = true
-        var pairLogits: [Float] = []
-        for (position, token) in tokens.enumerated() {
-            if position == positions - 1 {
-                pairLogits = try forward.forwardToken(token, position: position)
-            } else {
-                try forward.forwardTokenWithoutHead(token, position: position)
-            }
-        }
+        let pairLogits = try blockLogits()
         var worst: Float = 0
         for i in 0..<min(singleLogits.count, pairLogits.count) {
             worst = max(worst, abs(singleLogits[i] - pairLogits[i]))
@@ -2877,4 +2895,5 @@ final class NemoChonkStageTimingTests: XCTestCase {
         print("🔎 [nemochonk householder vec4] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the float4 Householder must be bit-identical")
     }
+
 }
