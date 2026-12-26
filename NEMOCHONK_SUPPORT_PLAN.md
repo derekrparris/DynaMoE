@@ -308,7 +308,7 @@ Tests — 23 files, 198 cases:
 | `NemoChonkVisionBindingTests.swift` | 5 | The binding: marker placement, the span cache, the digest |
 | `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
 | `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
-| `NemoChonkStageTimingTests.swift` | 21 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share, the arena fill's share, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill and the GPU timeline (opt-in) |
+| `NemoChonkStageTimingTests.swift` | 24 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share and threadgroup width, the arena fill's share, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill, the two-row dense GEMV, the float4 Householder and the GPU timeline (opt-in) |
 | `NemoChonkKernelThroughputTests.swift` | 3 | The isolated kernel table: GEMV shapes, the small kernels, dispatch overhead and bandwidth (opt-in) |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
@@ -2149,14 +2149,69 @@ The array-indexed 16-slot form was worse still (0.582x) -- the same
 register-pressure wall the runtime-`slotCount` expert kernel hit. The 8-slot
 width stays. Do not re-propose a wider block without an in-situ A/B.
 
+### The Householder: narrower threadgroups (1.020x) and float4 loads (1.154x)
+
+After the mapped fill the GPU was ~97% busy, so the next lever was the GPU
+window itself. The largest measured single item is the GDP Householder
+(`testTheGDPHouseholdersShare`: 0.45 s of 1.83 s, 24.4%).
+
+**Threadgroup width (1.020x).** `nemo_gdp_householder_slots` is one thread
+per (head, row) -- 1,536 threads -- with no threadgroup-level work, so the
+width only decides how the threads are spread: at the default 256 that is 6
+threadgroups on a 40-core GPU, at 32 it is 48. Isolated sweep:
+
+    perGroup   16 (96 threadgroups): 0.3700 ms
+    perGroup   32 (48 threadgroups): 0.3699 ms
+    perGroup   48 (32 threadgroups): 0.3809 ms
+    perGroup   64 (24 threadgroups): 0.3814 ms
+    perGroup   96 (16 threadgroups): 0.3759 ms
+    perGroup  128 (12 threadgroups): 0.3782 ms
+    perGroup  256 ( 6 threadgroups): 0.4061 ms
+
+`householderThreadsPerGroup` (default 32) is the seam. Measured
+(`testTheHouseholderThreadgroupWidth`, 6 rounds interleaved, arena evicted per
+arm): **256/group 1.83 s vs 32/group 1.80 s, 1.020x, 36 ms saved**, bytes read
+9.55 GB both arms, **logits max abs 0.0**.
+
+**float4 row loads (1.154x).** The kernel walks a 128-wide row state per
+(head, row); reading and writing it as `float4` is the same summation order --
+bit-identical (0 output and 0 state bit differences over the published
+geometry) -- and 2.82x faster isolated (0.131 ms against 0.370 ms for a block
+of eight at 32 threads per threadgroup). `nemo_gdp_householder_slots_vec4` is
+the kernel and `usesVectorizedHouseholder` (default true) the seam. Measured
+(`testTheVectorizedHouseholder`, 6 rounds interleaved, arena evicted per arm):
+
+    🔎 [nemochonk householder vec4] round 0: scalar 1.80 s, float4 1.56 s, 1.153x
+    ... (rounds 1-5: 1.154x)
+    🔎 [nemochonk householder vec4] scalar 1.80 s vs float4 1.56 s: 1.154x, 239 ms saved; bytes read 9.55 GB vs 9.55 GB
+    🔎 [nemochonk householder vec4] logits max abs 0.0
+
+Parity with both as default: `NemoChonkDeviceParityTests` 8/8,
+`NemoChonkDeviceResumeTests` 2/2 (resume gates 0.0).
+
+The timeline after (`testWhereTheGPUIsIdle`): 2,720 command buffers, wall
+**1571 ms** (was 1,804 ms), GPU busy 1506 ms (95.8%), GPU idle 65 ms (47 ms
+before `experts`, 17 ms before `router`, 0 before `shared`); router-wait 1,030
+ms, encode-experts 240 ms, arena-fill 150 ms.
+
+**A negative result: the two-row dense GEMV (0.994x in situ).**
+`nemo_bf16_gemv_rows8` loads the block's eight input vectors once per four
+weight elements, so a weight-only control reaches ~600 GB/s where the kernel
+reaches ~290 GB/s. A two-output-row form (`nemo_bf16_gemv_rows8_x2`, input
+loads hoisted over both rows) is bit-identical and 1.147x isolated -- but
+measured **1.000x** in situ before the float4 Householder and **0.994x** after
+it (one row 1.56 s, two rows 1.57 s, `testTheTwoRowGemvAgainstTheOneRowOne`):
+the dense GEMV is a small part of the wall. `usesTwoRowGemv` defaults to false
+and the kernel and seam stay so the A/B can be re-run.
+
 ### What is left
 
-The GPU is 97-98% busy; 44-54 ms of idle remains in a 1.83-1.85 s wall across
-runs. About 28-36 ms is before the routed experts (the mapped fill still
-outrunning the GPU window in some blocks) and 16-17 ms before the router at the
-block-of-8 boundary (the head readback). The next lever would be to run the fill on a background queue while
-the host encodes the routed-expert dispatches and commit once the read
-completes -- that would leave only the round trip.
+The GPU is ~96% busy; 47-65 ms of idle remains in a ~1.57-1.80 s wall across
+runs. About 33-47 ms is before the routed experts (the mapped fill still
+outrunning the GPU window in some blocks) and 17 ms before the router at the
+block-of-8 boundary (the head readback). The next lever would be to run the
+fill on a background queue while the host encodes the routed-expert dispatches
+and commit once the read completes -- that would leave only the round trip.
 
 
 ## 5. Verification commands

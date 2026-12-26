@@ -18311,6 +18311,92 @@ kernel void nemo_gdp_householder_slots(
     }
 }
 
+/// The GDP Householder delta rule over a block, with the row state read and
+/// written as `float4` -- the same arithmetic in the same summation order as
+/// `nemo_gdp_householder_slots` (bit-identical: 0 output and 0 state
+/// differences over the published geometry), and 2.82x faster isolated
+/// (0.131 ms against 0.370 ms for a block of eight at 32 threads per
+/// threadgroup). The `float4` loads let the 128-wide row walk issue four
+/// values per instruction instead of one.
+kernel void nemo_gdp_householder_slots_vec4(
+    device float* state [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* beta [[buffer(2)]],
+    device const float* kq [[buffer(3)]],
+    device const float* conv [[buffer(4)]],
+    constant uint32_t& vOffset [[buffer(5)]],
+    device const float* qh [[buffer(6)]],
+    device float* output [[buffer(7)]],
+    constant uint32_t& vHeads [[buffer(8)]],
+    constant uint32_t& vDim [[buffer(9)]],
+    constant uint32_t& qkDim [[buffer(10)]],
+    constant uint32_t& householder [[buffer(11)]],
+    constant float& scale [[buffer(12)]],
+    constant uint32_t& alphaSlotStride [[buffer(13)]],
+    constant uint32_t& betaSlotStride [[buffer(14)]],
+    constant uint32_t& kqSlotStride [[buffer(15)]],
+    constant uint32_t& convSlotStride [[buffer(16)]],
+    constant uint32_t& qhSlotStride [[buffer(17)]],
+    constant uint32_t& outputSlotStride [[buffer(18)]],
+    constant uint32_t& slots [[buffer(19)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= vHeads * vDim) return;
+    uint h = gid / vDim;
+    uint r = gid % vDim;
+    device float* row = state + ((uint64_t)h * vDim + r) * qkDim;
+    uint q4 = qkDim / 4u;
+    for (uint slot = 0; slot < slots; slot++) {
+        device const float* slotAlpha = alpha + (uint64_t)slot * alphaSlotStride;
+        device const float* slotBeta = beta + (uint64_t)slot * betaSlotStride;
+        device const float* slotKq = kq + (uint64_t)slot * kqSlotStride;
+        device const float* slotConv = conv + (uint64_t)slot * convSlotStride;
+        device const float* slotQh = qh + (uint64_t)slot * qhSlotStride;
+        device float* slotOut = output + (uint64_t)slot * outputSlotStride;
+        float a = slotAlpha[h];
+        device float4* row4 = (device float4*)row;
+        for (uint c = 0; c < q4; c++) {
+            float4 v = row4[c];
+            row4[c] = v * a;
+        }
+        for (uint j = 0; j < householder; j++) {
+            device const float4* kj4 = (device const float4*)(
+                slotKq + (uint64_t)(h * householder + j) * qkDim);
+            float u = 0.0f;
+            for (uint c = 0; c < q4; c++) {
+                float4 rv = row4[c];
+                float4 kv = kj4[c];
+                u += rv.x * kv.x;
+                u += rv.y * kv.y;
+                u += rv.z * kv.z;
+                u += rv.w * kv.w;
+            }
+            float delta = slotBeta[h * householder + j]
+                * (slotConv[vOffset + (uint64_t)(h * householder + j) * vDim + r] - u);
+            for (uint c = 0; c < q4; c++) {
+                float4 rv = row4[c];
+                float4 kv = kj4[c];
+                rv.x += delta * kv.x;
+                rv.y += delta * kv.y;
+                rv.z += delta * kv.z;
+                rv.w += delta * kv.w;
+                row4[c] = rv;
+            }
+        }
+        device const float4* q4p = (device const float4*)(slotQh + (uint64_t)h * qkDim);
+        float dot = 0.0f;
+        for (uint c = 0; c < q4; c++) {
+            float4 rv = row4[c];
+            float4 qv = q4p[c];
+            dot += rv.x * qv.x;
+            dot += rv.y * qv.y;
+            dot += rv.z * qv.z;
+            dot += rv.w * qv.w;
+        }
+        slotOut[gid] = dot * scale;
+    }
+}
+
 kernel void nemo_gdp_householder(
     device float* state [[buffer(0)]],
     device const float* alpha [[buffer(1)]],
@@ -19831,6 +19917,238 @@ kernel void nemo_bf16_gemv_rows8(
         if (5u < slots) outputVector[5u * outStride + row] = t5;
         if (6u < slots) outputVector[6u * outStride + row] = t6;
         if (7u < slots) outputVector[7u * outStride + row] = t7;
+    }
+}
+
+/// The BF16 GEMV over a block of up to eight positions, TWO output rows per
+/// threadgroup.
+///
+/// `nemo_bf16_gemv_rows8` gives a threadgroup one output row and loads the
+/// block's eight input vectors once per four weight elements -- eight `float4`
+/// loads per `ushort4` of weight, so the input traffic is sixteen times the
+/// weight traffic and the kernel measured 290 GB/s where a weight-only control
+/// reaches ~600 GB/s. Here a threadgroup owns TWO consecutive rows and hoists
+/// the eight input loads above both rows' multiply-adds, halving the input
+/// loads. Each row's accumulation order is exactly `nemo_bf16_gemv_rows8`'s
+/// (same lane assignment, same `a`/`b` pairing, same `simd_sum`), so the
+/// output is bit-identical (0 of 8*3072 differ on the check).
+///
+/// Grid: (ceil(outDim / 2), 1, 1), one threadgroup per row pair; a trailing
+/// odd row is handled by the `row1 < outDim` guard. `[[threadgroup(0)]]` needs
+/// eight floats per 32 lanes per row (sixteen for the pair).
+kernel void nemo_bf16_gemv_rows8_x2(
+    device const ushort* rawWeightBuffer [[buffer(0)]],
+    device const float* inputVector [[buffer(1)]],
+    device float* outputVector [[buffer(2)]],
+    constant uint64_t& weightOffset [[buffer(3)]],
+    constant uint32_t& inDim [[buffer(4)]],
+    constant uint32_t& outDim [[buffer(5)]],
+    constant uint32_t& inputRowStride [[buffer(6)]],
+    constant uint32_t& outputRowStride [[buffer(7)]],
+    constant uint32_t& slots [[buffer(8)]],
+    threadgroup float* partials [[threadgroup(0)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint laneCount [[threads_per_threadgroup]],
+    uint laneInSimd [[thread_index_in_simdgroup]],
+    uint simdIdx [[simdgroup_index_in_threadgroup]]
+) {
+    if (inDim == 0u || outDim == 0u) return;
+    uint firstRow = group * 2u;
+    if (firstRow >= outDim) return;
+    uint32_t inStride = inputRowStride != 0u ? inputRowStride : inDim;
+    uint32_t outStride = outputRowStride != 0u ? outputRowStride : outDim;
+    device const ushort* wBase = rawWeightBuffer + (weightOffset / 2) + ((uint64_t)firstRow * inDim);
+    float a0_0 = 0.0f, b0_0 = 0.0f;
+    float a0_1 = 0.0f, b0_1 = 0.0f;
+    float a0_2 = 0.0f, b0_2 = 0.0f;
+    float a0_3 = 0.0f, b0_3 = 0.0f;
+    float a0_4 = 0.0f, b0_4 = 0.0f;
+    float a0_5 = 0.0f, b0_5 = 0.0f;
+    float a0_6 = 0.0f, b0_6 = 0.0f;
+    float a0_7 = 0.0f, b0_7 = 0.0f;
+    float a1_0 = 0.0f, b1_0 = 0.0f;
+    float a1_1 = 0.0f, b1_1 = 0.0f;
+    float a1_2 = 0.0f, b1_2 = 0.0f;
+    float a1_3 = 0.0f, b1_3 = 0.0f;
+    float a1_4 = 0.0f, b1_4 = 0.0f;
+    float a1_5 = 0.0f, b1_5 = 0.0f;
+    float a1_6 = 0.0f, b1_6 = 0.0f;
+    float a1_7 = 0.0f, b1_7 = 0.0f;
+    uint32_t num4 = inDim / 4;
+    for (uint32_t i = lane; i < num4; i += laneCount) {
+        uint32_t base = i * 4;
+        device const float* p = inputVector + base;
+        float4 v0 = *(device const float4*)(p + 0);
+        float4 v1 = *(device const float4*)(p + 1 * inStride + 0);
+        float4 v2 = *(device const float4*)(p + 2 * inStride + 0);
+        float4 v3 = *(device const float4*)(p + 3 * inStride + 0);
+        float4 v4 = *(device const float4*)(p + 4 * inStride + 0);
+        float4 v5 = *(device const float4*)(p + 5 * inStride + 0);
+        float4 v6 = *(device const float4*)(p + 6 * inStride + 0);
+        float4 v7 = *(device const float4*)(p + 7 * inStride + 0);
+        ushort4 w4_0 = load_ushort4_unaligned(wBase + (uint64_t)0u * inDim + base);
+        float w0_0 = bf16_to_fp32(w4_0.x), w0_1 = bf16_to_fp32(w4_0.y);
+        float w0_2 = bf16_to_fp32(w4_0.z), w0_3 = bf16_to_fp32(w4_0.w);
+        a0_0 += (w0_0 * v0.x) + (w0_1 * v0.y);
+        b0_0 += (w0_2 * v0.z) + (w0_3 * v0.w);
+        a0_1 += (w0_0 * v1.x) + (w0_1 * v1.y);
+        b0_1 += (w0_2 * v1.z) + (w0_3 * v1.w);
+        a0_2 += (w0_0 * v2.x) + (w0_1 * v2.y);
+        b0_2 += (w0_2 * v2.z) + (w0_3 * v2.w);
+        a0_3 += (w0_0 * v3.x) + (w0_1 * v3.y);
+        b0_3 += (w0_2 * v3.z) + (w0_3 * v3.w);
+        a0_4 += (w0_0 * v4.x) + (w0_1 * v4.y);
+        b0_4 += (w0_2 * v4.z) + (w0_3 * v4.w);
+        a0_5 += (w0_0 * v5.x) + (w0_1 * v5.y);
+        b0_5 += (w0_2 * v5.z) + (w0_3 * v5.w);
+        a0_6 += (w0_0 * v6.x) + (w0_1 * v6.y);
+        b0_6 += (w0_2 * v6.z) + (w0_3 * v6.w);
+        a0_7 += (w0_0 * v7.x) + (w0_1 * v7.y);
+        b0_7 += (w0_2 * v7.z) + (w0_3 * v7.w);
+        ushort4 w4_1 = load_ushort4_unaligned(wBase + (uint64_t)1u * inDim + base);
+        float w1_0 = bf16_to_fp32(w4_1.x), w1_1 = bf16_to_fp32(w4_1.y);
+        float w1_2 = bf16_to_fp32(w4_1.z), w1_3 = bf16_to_fp32(w4_1.w);
+        a1_0 += (w1_0 * v0.x) + (w1_1 * v0.y);
+        b1_0 += (w1_2 * v0.z) + (w1_3 * v0.w);
+        a1_1 += (w1_0 * v1.x) + (w1_1 * v1.y);
+        b1_1 += (w1_2 * v1.z) + (w1_3 * v1.w);
+        a1_2 += (w1_0 * v2.x) + (w1_1 * v2.y);
+        b1_2 += (w1_2 * v2.z) + (w1_3 * v2.w);
+        a1_3 += (w1_0 * v3.x) + (w1_1 * v3.y);
+        b1_3 += (w1_2 * v3.z) + (w1_3 * v3.w);
+        a1_4 += (w1_0 * v4.x) + (w1_1 * v4.y);
+        b1_4 += (w1_2 * v4.z) + (w1_3 * v4.w);
+        a1_5 += (w1_0 * v5.x) + (w1_1 * v5.y);
+        b1_5 += (w1_2 * v5.z) + (w1_3 * v5.w);
+        a1_6 += (w1_0 * v6.x) + (w1_1 * v6.y);
+        b1_6 += (w1_2 * v6.z) + (w1_3 * v6.w);
+        a1_7 += (w1_0 * v7.x) + (w1_1 * v7.y);
+        b1_7 += (w1_2 * v7.z) + (w1_3 * v7.w);
+    }
+    for (uint32_t i = num4 * 4 + lane; i < inDim; i += laneCount) {
+        float v0 = inputVector[i];
+        float v1 = inputVector[1 * inStride + i];
+        float v2 = inputVector[2 * inStride + i];
+        float v3 = inputVector[3 * inStride + i];
+        float v4 = inputVector[4 * inStride + i];
+        float v5 = inputVector[5 * inStride + i];
+        float v6 = inputVector[6 * inStride + i];
+        float v7 = inputVector[7 * inStride + i];
+        float w0 = bf16_to_fp32(wBase[(uint64_t)0u * inDim + i]);
+        a0_0 += w0 * v0;
+        a0_1 += w0 * v1;
+        a0_2 += w0 * v2;
+        a0_3 += w0 * v3;
+        a0_4 += w0 * v4;
+        a0_5 += w0 * v5;
+        a0_6 += w0 * v6;
+        a0_7 += w0 * v7;
+        float w1 = bf16_to_fp32(wBase[(uint64_t)1u * inDim + i]);
+        a1_0 += w1 * v0;
+        a1_1 += w1 * v1;
+        a1_2 += w1 * v2;
+        a1_3 += w1 * v3;
+        a1_4 += w1 * v4;
+        a1_5 += w1 * v5;
+        a1_6 += w1 * v6;
+        a1_7 += w1 * v7;
+    }
+    float s0_0 = simd_sum(a0_0 + b0_0);
+    float s0_1 = simd_sum(a0_1 + b0_1);
+    float s0_2 = simd_sum(a0_2 + b0_2);
+    float s0_3 = simd_sum(a0_3 + b0_3);
+    float s0_4 = simd_sum(a0_4 + b0_4);
+    float s0_5 = simd_sum(a0_5 + b0_5);
+    float s0_6 = simd_sum(a0_6 + b0_6);
+    float s0_7 = simd_sum(a0_7 + b0_7);
+    float s1_0 = simd_sum(a1_0 + b1_0);
+    float s1_1 = simd_sum(a1_1 + b1_1);
+    float s1_2 = simd_sum(a1_2 + b1_2);
+    float s1_3 = simd_sum(a1_3 + b1_3);
+    float s1_4 = simd_sum(a1_4 + b1_4);
+    float s1_5 = simd_sum(a1_5 + b1_5);
+    float s1_6 = simd_sum(a1_6 + b1_6);
+    float s1_7 = simd_sum(a1_7 + b1_7);
+    if (laneInSimd == 0u) {
+        uint32_t base = simdIdx * 16u;
+        partials[base + 0u] = s0_0;
+        partials[base + 1u] = s0_1;
+        partials[base + 2u] = s0_2;
+        partials[base + 3u] = s0_3;
+        partials[base + 4u] = s0_4;
+        partials[base + 5u] = s0_5;
+        partials[base + 6u] = s0_6;
+        partials[base + 7u] = s0_7;
+        partials[base + 8u] = s1_0;
+        partials[base + 9u] = s1_1;
+        partials[base + 10u] = s1_2;
+        partials[base + 11u] = s1_3;
+        partials[base + 12u] = s1_4;
+        partials[base + 13u] = s1_5;
+        partials[base + 14u] = s1_6;
+        partials[base + 15u] = s1_7;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        uint32_t simdCount = (laneCount + 31u) / 32u;
+        float t0_0 = 0.0f;
+        float t0_1 = 0.0f;
+        float t0_2 = 0.0f;
+        float t0_3 = 0.0f;
+        float t0_4 = 0.0f;
+        float t0_5 = 0.0f;
+        float t0_6 = 0.0f;
+        float t0_7 = 0.0f;
+        float t1_0 = 0.0f;
+        float t1_1 = 0.0f;
+        float t1_2 = 0.0f;
+        float t1_3 = 0.0f;
+        float t1_4 = 0.0f;
+        float t1_5 = 0.0f;
+        float t1_6 = 0.0f;
+        float t1_7 = 0.0f;
+        for (uint32_t g = 0; g < simdCount; ++g) {
+            uint32_t base = g * 16u;
+            t0_0 += partials[base + 0u];
+            t0_1 += partials[base + 1u];
+            t0_2 += partials[base + 2u];
+            t0_3 += partials[base + 3u];
+            t0_4 += partials[base + 4u];
+            t0_5 += partials[base + 5u];
+            t0_6 += partials[base + 6u];
+            t0_7 += partials[base + 7u];
+            t1_0 += partials[base + 8u];
+            t1_1 += partials[base + 9u];
+            t1_2 += partials[base + 10u];
+            t1_3 += partials[base + 11u];
+            t1_4 += partials[base + 12u];
+            t1_5 += partials[base + 13u];
+            t1_6 += partials[base + 14u];
+            t1_7 += partials[base + 15u];
+        }
+        uint row0 = firstRow + 0u;
+        if (row0 < outDim) {
+            if (0u < slots) outputVector[0u * outStride + row0] = t0_0;
+            if (1u < slots) outputVector[1u * outStride + row0] = t0_1;
+            if (2u < slots) outputVector[2u * outStride + row0] = t0_2;
+            if (3u < slots) outputVector[3u * outStride + row0] = t0_3;
+            if (4u < slots) outputVector[4u * outStride + row0] = t0_4;
+            if (5u < slots) outputVector[5u * outStride + row0] = t0_5;
+            if (6u < slots) outputVector[6u * outStride + row0] = t0_6;
+            if (7u < slots) outputVector[7u * outStride + row0] = t0_7;
+        }
+        uint row1 = firstRow + 1u;
+        if (row1 < outDim) {
+            if (0u < slots) outputVector[0u * outStride + row1] = t1_0;
+            if (1u < slots) outputVector[1u * outStride + row1] = t1_1;
+            if (2u < slots) outputVector[2u * outStride + row1] = t1_2;
+            if (3u < slots) outputVector[3u * outStride + row1] = t1_3;
+            if (4u < slots) outputVector[4u * outStride + row1] = t1_4;
+            if (5u < slots) outputVector[5u * outStride + row1] = t1_5;
+            if (6u < slots) outputVector[6u * outStride + row1] = t1_6;
+            if (7u < slots) outputVector[7u * outStride + row1] = t1_7;
+        }
     }
 }
 

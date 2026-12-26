@@ -94,6 +94,9 @@ nonisolated public enum NemoChonkKernels {
     /// per (head, row) walking the block's slots in order: the per-position
     /// form was 8,192 launches and 588 ms of a 2.40 s wall.
     public static let gdpHouseholderSlots = "nemo_gdp_householder_slots"
+    /// The same kernel with the row state read and written as `float4`: the
+    /// same summation order (bit-identical) and 2.82x faster isolated.
+    public static let gdpHouseholderSlotsVec4 = "nemo_gdp_householder_slots_vec4"
     public static let gdpGatedNorm = "nemo_gdp_gated_norm"
     /// The GDP's gated RMSNorm over `slots` positions in one dispatch, one
     /// threadgroup per (position, head): the per-position form was 8,192
@@ -205,11 +208,15 @@ nonisolated public enum NemoChonkKernels {
     /// block runs, and it is the difference between reading a 3,072-wide
     /// projection once per position and once per eight positions.
     public static let bf16GemvRows8 = "nemo_bf16_gemv_rows8"
+    /// Two output rows per threadgroup: the same arithmetic as
+    /// `nemo_bf16_gemv_rows8` with the eight input loads hoisted over two
+    /// rows' multiply-adds, so the input traffic is halved. Bit-identical.
+    public static let bf16GemvRows8Pair = "nemo_bf16_gemv_rows8_x2"
 
     public static let all: [String] = [
         mxfp8Dequantize, embeddingSeed, wideResidualRead, wideResidualWrite,
         gdpConvSilu, gdpConvSiluSlots, gdpGates, l2Normalize, gdpHouseholder,
-        gdpHouseholderSlots, gdpGatedNorm,
+        gdpHouseholderSlots, gdpHouseholderSlotsVec4, gdpGatedNorm,
         gdpGatedNormSlots,
         layerNorm, layerNormSlots, rmsNorm, rmsNormSlots, clampedRelu2, clampedRelu2Slots,
         indexerScores, sparseAttentionScores,
@@ -229,7 +236,7 @@ nonisolated public enum NemoChonkKernels {
         mxfp4DownGroups(5), mxfp4DownGroups(6), mxfp4DownGroups(7), mxfp4DownGroups(8),
         mxfp4GroupReduce,
         vectorAdd, vectorAddSlots, clear, clearSlots,
-        bf16GemvRows, bf16Gemv, bf16GemvRows8,
+        bf16GemvRows, bf16Gemv, bf16GemvRows8, bf16GemvRows8Pair,
     ]
 }
 
@@ -837,6 +844,38 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// order.
     public var usesPerPositionHouseholder = false
 
+    /// Threads per threadgroup for the batched Householder dispatch.
+    ///
+    /// The kernel is one thread per (head, row) with no threadgroup-level
+    /// work, so this changes only how the 1,536 threads are spread over the
+    /// GPU: at the default 256 that is 6 threadgroups (6 cores of 40), at 32
+    /// it is 48. Isolated, 32 is 0.371 ms against 0.406 ms at 256. The
+    /// arithmetic is per-thread and unchanged.
+    public var householderThreadsPerGroup = 32
+
+    /// Use the `float4`-load Householder (`nemo_gdp_householder_slots_vec4`)
+    /// instead of the scalar one.
+    ///
+    /// The same summation order and bit-identical (0 output and 0 state
+    /// differences over the published geometry), and 2.82x faster isolated
+    /// (0.131 ms against 0.370 ms for a block of eight at 32 threads per
+    /// threadgroup).
+    public var usesVectorizedHouseholder = true
+
+    /// Diagnostic seam: use the two-row-per-threadgroup BF16 GEMV
+    /// (`nemo_bf16_gemv_rows8_x2`) instead of the one-row form.
+    ///
+    /// The one-row kernel loads the block's eight input vectors once per four
+    /// weight elements, so input traffic is sixteen times the weight traffic
+    /// and the kernel measured 290 GB/s where a weight-only control reaches
+    /// ~600 GB/s. The two-row form hoists the input loads over two rows and is
+    /// bit-identical, and it measured 1.147x isolated -- but **0.994x in
+    /// situ** (`testTheTwoRowGemvAgainstTheOneRowOne`: one row 1.56 s, two
+    /// rows 1.57 s), because the dense GEMV is a small part of the wall and
+    /// the GPU is already ~96% busy. Off by default; the seam is kept so the
+    /// A/B can be re-run.
+    public var usesTwoRowGemv = false
+
     /// Diagnostic seam: run the MoE router one dispatch per position instead
     /// of one dispatch of `slots` threadgroups.
     public var usesPerPositionRouter = false
@@ -1331,6 +1370,23 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             var slotCount = UInt32(slots)
             var inStride = UInt32(inDim)
             var outStride = UInt32(outDim)
+            if usesTwoRowGemv {
+                encoder.setComputePipelineState(try pipeline(NemoChonkKernels.bf16GemvRows8Pair))
+                encoder.setBuffer(tensor.buffer, offset: 0, index: 0)
+                encoder.setBuffer(input, offset: inputOffset, index: 1)
+                encoder.setBuffer(output, offset: outputOffset, index: 2)
+                encoder.setBytes(&weightOffset, length: 8, index: 3)
+                encoder.setBytes(&inDimension, length: 4, index: 4)
+                encoder.setBytes(&outDimension, length: 4, index: 5)
+                encoder.setBytes(&inStride, length: 4, index: 6)
+                encoder.setBytes(&outStride, length: 4, index: 7)
+                encoder.setBytes(&slotCount, length: 4, index: 8)
+                encoder.setThreadgroupMemoryLength(
+                    Self.blockReductionStagingBytes(lanes: lanes, slots: 2 * Self.maxBlockSlots),
+                    index: 0)
+                dispatch(encoder, groups: (outDim + 1) / 2, perGroup: lanes)
+                return
+            }
             encoder.setComputePipelineState(try pipeline(NemoChonkKernels.bf16GemvRows8))
             encoder.setBuffer(tensor.buffer, offset: 0, index: 0)
             encoder.setBuffer(input, offset: inputOffset, index: 1)
@@ -2329,7 +2385,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             var qhStride = UInt32(qhWidth)
             var outStride = UInt32(outDim)
             var houseSlots = UInt32(slots)
-            encoder.setComputePipelineState(try pipeline(NemoChonkKernels.gdpHouseholderSlots))
+            encoder.setComputePipelineState(try pipeline(
+                usesVectorizedHouseholder
+                    ? NemoChonkKernels.gdpHouseholderSlotsVec4
+                    : NemoChonkKernels.gdpHouseholderSlots))
             encoder.setBuffer(gdpRecurrent[block.index], offset: 0, index: 0)
             encoder.setBuffer(gdpAlpha, offset: 0, index: 1)
             encoder.setBuffer(gdpBeta, offset: 0, index: 2)
@@ -2350,7 +2409,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             encoder.setBytes(&qhStride, length: 4, index: 17)
             encoder.setBytes(&outStride, length: 4, index: 18)
             encoder.setBytes(&houseSlots, length: 4, index: 19)
-            dispatch(encoder, threads: vHeads * vDim)
+            dispatch(encoder, threads: vHeads * vDim, perGroup: householderThreadsPerGroup)
         }
 
         // 6. The gated RMSNorm, for the whole block in ONE dispatch of
