@@ -308,7 +308,7 @@ Tests — 23 files, 198 cases:
 | `NemoChonkVisionBindingTests.swift` | 5 | The binding: marker placement, the span cache, the digest |
 | `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
 | `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
-| `NemoChonkStageTimingTests.swift` | 25 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share and threadgroup width, the arena fill's share, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill, the two-row dense GEMV, the float4 Householder, the wide-residual threadgroup width and the GPU timeline (opt-in) |
+| `NemoChonkStageTimingTests.swift` | 26 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share and threadgroup width, the arena fill's share and overlap, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill, the two-row dense GEMV, the float4 Householder, the wide-residual threadgroup width and the GPU timeline (opt-in) |
 | `NemoChonkKernelThroughputTests.swift` | 3 | The isolated kernel table: GEMV shapes, the small kernels, dispatch overhead and bandwidth (opt-in) |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
@@ -2234,14 +2234,48 @@ toggle really switches the kernel (13,696 `nemo_bf16_gemv_rows8` against
 arms (1.50-1.51 s) and the wall is 1.002x: the dense GEMV is hidden behind
 other GPU work on a 96%-busy GPU. `usesTwoRowGemv` stays false.
 
+### A negative result: overlapping the arena fill with the host encode (1.000x)
+
+The timeline attributed the remaining GPU idle before the experts to the arena
+fill outrunning the shared expert's GPU window. The read and the host encode
+of the routed-expert dispatches are independent, so the arena's `prefill` was
+split into `beginPrefill` (the slot reservation: the same `take`, counters and
+LRU push) and `finishPrefill` (the read + counters), and the forward runs
+`finishPrefill` on a background queue while it resolves the banks and encodes
+the dispatches, joining it before the buffer is committed.
+`overlapsExpertFill` is the seam.
+
+The timeline confirms the read really overlaps the encode (the `arena-fill`
+spans of 1.4-1.7 ms sit inside the `encode-experts` spans). It still measures
+**1.000x** (`testTheExpertFillOverlapsTheExpertEncode`, 6 rounds interleaved,
+arena evicted per arm: serial 1.55 s, overlapped 1.55 s, bytes read 9.55 GB
+both arms, logits max abs 0.0). The reason: in the ~70 cold-arena blocks that
+have a gap, the fill is ~1.4 ms while the host encode it could overlap is only
+~0.06 ms, so the fill itself is the long pole and there is almost nothing to
+hide it under. The seam defaults to false; the split and the seam stay so the
+A/B can be re-run.
+
+**A cold-page finding worth recording.** The mapped fill's in-situ win
+(1.036x) comes from pages already in the page cache. On fresh file pages
+(`/private/tmp/ncwork/coldfill.swift`, 47 experts x 3.34 MB):
+
+    mmap+memcpy (page faults)   median  9.4 ms  (17.1 GB/s)
+    madvise POPULATE_READ       median  9.7 ms  (16.7 GB/s)
+    pread                         median  5.7 ms  (28.8 GB/s)
+
+`pread` is ~1.65x faster than faulting the mmap when the pages are cold. The
+mapped fill is still the default because it measured 1.036x in situ on the
+warm page cache, but a cold-start model would prefer `pread`.
+
 ### What is left
 
-The GPU is ~96% busy; 47-65 ms of idle remains in a ~1.57-1.80 s wall across
-runs. About 33-47 ms is before the routed experts (the mapped fill still
-outrunning the GPU window in some blocks) and 17 ms before the router at the
-block-of-8 boundary (the head readback). The next lever would be to run the
-fill on a background queue while the host encodes the routed-expert dispatches
-and commit once the read completes -- that would leave only the round trip.
+The GPU is ~97% busy; ~46 ms of idle remains in a ~1.56 s wall
+(`testWhereTheGPUIsIdle`: 2,720 command buffers, wall 1559 ms, GPU busy 1513
+ms (97.0%), GPU idle 46 ms). About 33 ms is before the routed experts (the
+fill is the long pole in ~70 cold-arena blocks) and 13 ms before the router at
+the block-of-8 boundary (the head readback). No cheap lever was found beyond
+these; the next would be the fill's cold-page read cost or the 729 ms
+routed-experts GPU window, which the plan records as at its measured ceiling.
 
 
 ## 5. Verification commands

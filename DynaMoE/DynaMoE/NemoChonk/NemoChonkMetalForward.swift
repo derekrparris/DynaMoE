@@ -428,6 +428,33 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
     }
 }
 
+/// Holds the outcome of a background arena fill: its own start/end times and
+/// the error, if any.
+nonisolated private final class FillResult: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var started: UInt64 = 0
+    private var finished: UInt64 = 0
+    private var error: NemoChonkArenaError?
+
+    func record(start: UInt64, end: UInt64, error: NemoChonkArenaError?) {
+        lock.lock()
+        started = start
+        finished = end
+        self.error = error
+        lock.unlock()
+        semaphore.signal()
+    }
+
+    /// Waits for the fill and returns its window and its error, if any.
+    func wait() -> (start: UInt64, end: UInt64, error: NemoChonkArenaError?) {
+        semaphore.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        return (started, finished, error)
+    }
+}
+
 // MARK: - The device graph
 
 /// The Mistral 5 Nano device executor: one numerical graph, used by chunked
@@ -723,6 +750,21 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// in-order and a commit is not a wait, so the arithmetic is unchanged:
     /// this is a scheduling change only.
     public var usesSerialRoutedExpertCommit = false
+
+    /// Diagnostic seam: run the arena fill on a background queue while the
+    /// host resolves the expert banks and encodes the routed-expert
+    /// dispatches, joining it before the experts buffer is committed.
+    ///
+    /// The timeline shows ~34 ms of GPU idle before the experts because the
+    /// fill outruns the shared expert's GPU window. The read and the host
+    /// encode are independent -- but overlapping them measured **1.000x**
+    /// (`testTheExpertFillOverlapsTheExpertEncode`: serial 1.56 s,
+    /// overlapped 1.56 s, logits max abs 0.0): in the blocks that have a gap
+    /// the fill is ~1.4 ms while the host encode it could overlap is only
+    /// ~0.06 ms, so the fill itself is the long pole. Off by default; the seam
+    /// and `NemoChonkExpertArena.beginPrefill`/`finishPrefill` are kept so the
+    /// A/B can be re-run.
+    public var overlapsExpertFill = false
 
     /// Diagnostic seam: encode the MoE router AFTER the mixer (the old order)
     /// and wait for its selection before encoding the router-independent
@@ -3359,18 +3401,55 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         // below hit. Serial, `slot(...)` holds the arena lock across its
         // `pread`: ~47 experts one at a time, 9.45 GB at 34.6 GB/s with the
         // GPU idle behind the router flush.
+        //
+        // When `overlapsExpertFill` is on, the reservation happens here and
+        // the read runs on a background queue while the host resolves the
+        // banks and encodes the expert dispatches; it is joined before the
+        // buffer is committed. The bytes are the same and the slots are the
+        // same, so the arithmetic is unchanged.
+        var pendingFill: NemoChonkExpertArena.PendingFill?
+        let fillResult = FillResult()
         if !usesSerialExpertFill, let arena = expertArena, let reader = arenaReader {
-            let arenaStarted = DispatchTime.now().uptimeNanoseconds
-            try arena.prefill(
-                layer: ffnIndex, experts: groups.map(\.expert),
-                offsets: { [weak self] expert in
-                    self?.expertOffsets(layer: ffnIndex, expert: expert)
-                },
-                reader: reader
-            )
-            recordHostSpan("arena-fill", from: arenaStarted)
-            if recordsStageTiming {
-                hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
+            if overlapsExpertFill {
+                pendingFill = arena.beginPrefill(
+                    layer: ffnIndex, experts: groups.map(\.expert),
+                    offsets: { [weak self] expert in
+                        self?.expertOffsets(layer: ffnIndex, expert: expert)
+                    },
+                    reader: reader
+                )
+                if let fill = pendingFill {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let started = DispatchTime.now().uptimeNanoseconds
+                        do {
+                            try arena.finishPrefill(fill)
+                            fillResult.record(
+                                start: started, end: DispatchTime.now().uptimeNanoseconds,
+                                error: nil)
+                        } catch let error as NemoChonkArenaError {
+                            fillResult.record(
+                                start: started, end: DispatchTime.now().uptimeNanoseconds,
+                                error: error)
+                        } catch {
+                            fillResult.record(
+                                start: started, end: DispatchTime.now().uptimeNanoseconds,
+                                error: .cannotOpen("\(error)"))
+                        }
+                    }
+                }
+            } else {
+                let fillStarted = DispatchTime.now().uptimeNanoseconds
+                try arena.prefill(
+                    layer: ffnIndex, experts: groups.map(\.expert),
+                    offsets: { [weak self] expert in
+                        self?.expertOffsets(layer: ffnIndex, expert: expert)
+                    },
+                    reader: reader
+                )
+                recordHostSpan("arena-fill", from: fillStarted)
+                if recordsStageTiming {
+                    hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - fillStarted
+                }
             }
         }
 
@@ -3397,6 +3476,12 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         let sharedWeight = banks.allSatisfy { $0.w1.weight === banks[0].w1.weight }
         let sharedScale = banks.allSatisfy { $0.w1.scale === banks[0].w1.scale }
         guard sharedWeight, sharedScale else {
+            // The per-group fallback must still join a background fill before
+            // the caller commits: the GPU may read a slot it is writing.
+            if pendingFill != nil {
+                let outcome = fillResult.wait()
+                if let error = outcome.error { throw error }
+            }
             try encodeRoutedExpertsBySlot(
                 encoder, ffnIndex: ffnIndex, selections: selections, slots: slots)
             return
@@ -3502,6 +3587,20 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         encoder.setBytes(&slotCount, length: 4, index: 3)
         encoder.setBytes(&width, length: 4, index: 4)
         dispatch(encoder, threads: slots * latent)
+
+        // Join the background fill before the caller commits this buffer: the
+        // GPU may read any expert slot the fill is still writing.
+        if pendingFill != nil {
+            let outcome = fillResult.wait()
+            if recordsTimeline {
+                hostSpans.append(HostSpan(
+                    name: "arena-fill", start: outcome.start, end: outcome.end))
+            }
+            if recordsStageTiming {
+                hostArenaNanoseconds += outcome.end - outcome.start
+            }
+            if let error = outcome.error { throw error }
+        }
     }
 
     /// The routed experts, per position: the shape the graph ran before the

@@ -694,38 +694,32 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         return slot
     }
 
-    /// Fills every expert of a block in ONE parallel read, so the existing
-    /// `slot(...)` lookups then hit.
+    /// The ranges a `prefill` will read, after the slot reservation.
     ///
-    /// `slot(...)` holds the arena lock across its `pread`, so a block's ~47
-    /// experts fill one at a time: 9.45 GB at 34.6 GB/s against a 587 GB/s
-    /// DRAM ceiling, with the GPU idle behind the router flush
-    /// (`testTheArenaFillsShareOfTheWall`: 273 ms, 11.7% of the wall). The
-    /// reader already parallelises the four ranges of ONE expert; collecting
-    /// the ranges of every miss in the block and reading them in one
-    /// `concurrentPerform` is the same bytes and the same slots, read at once.
+    /// Split out so a caller can run the read on a background queue while the
+    /// host encodes the dispatches that will consume it, then wait before
+    /// committing. `finishPrefill` performs the read and updates the counters.
+    public struct PendingFill: @unchecked Sendable {
+        let ranges: [NemoChonkArenaShardReader.Range]
+        let reader: NemoChonkArenaShardReader
+    }
+
+    /// Reserves a slot for every miss of `experts` and returns the ranges to
+    /// read, without reading them.
     ///
-    /// The slot bookkeeping is `slot(...)`'s own (`take`, the counters, the
-    /// LRU push), so the hit/miss pattern and the eviction order are the
-    /// serial path's. Only the disk read is batched.
-    public func prefill(
+    /// The reservation is the same as `prefill`'s: `take`, the counters, the
+    /// LRU push. Returns nil when there is nothing to read.
+    public func beginPrefill(
         layer: Int, experts: [Int],
         offsets: (Int) -> NemoChonkExpertOffsets?,
         reader: NemoChonkArenaShardReader
-    ) throws {
+    ) -> PendingFill? {
         lock.lock()
         var pending: [(slot: Int, offsets: NemoChonkExpertOffsets)] = []
         var seen = Set<Int>()
         for expert in experts where seen.insert(expert).inserted {
-            // A block whose misses exceed the capacity would have `take`
-            // evict a slot already reserved above, so two pending entries
-            // would share one slot. Fall back to the serial path rather than
-            // alias two experts onto one slot.
             if pending.count >= capacity { break }
             guard let resolved = offsets(expert) else { continue }
-            // `isResident`, not `resident`: the hit is counted and the LRU
-            // touched by the `slot(...)` lookup that follows, and counting it
-            // here too would double the hit rate.
             if isResident(layer: layer, expert: expert) { continue }
             counters.misses += 1
             if recordsMissComposition {
@@ -739,7 +733,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             pending.append((take(layer: layer, expert: expert), resolved))
         }
         lock.unlock()
-        guard !pending.isEmpty, !skipsExpertFill else { return }
+        guard !pending.isEmpty, !skipsExpertFill else { return nil }
 
         let base = slotBuffer.contents()
         var ranges: [NemoChonkArenaShardReader.Range] = []
@@ -770,10 +764,15 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                 destination: slotBase.advanced(by: geometry.w2ScaleOffset),
                 length: geometry.w2ScaleBytes))
         }
+        return PendingFill(ranges: ranges, reader: reader)
+    }
+
+    /// Reads a pending fill's ranges and updates the arena's counters.
+    public func finishPrefill(_ fill: PendingFill) throws {
         let started = DispatchTime.now().uptimeNanoseconds
         let read: Int
         do {
-            read = try reader.read(ranges)
+            read = try fill.reader.read(fill.ranges)
         } catch {
             // A reservation whose bytes never arrived must not read as a
             // resident expert: the next lookup would be a HIT on another
@@ -785,6 +784,30 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         counters.preadNanoseconds += DispatchTime.now().uptimeNanoseconds - started
         counters.bytesRead += UInt64(read)
         lock.unlock()
+    }
+
+    /// Fills every expert of a block in ONE parallel read, so the existing
+    /// `slot(...)` lookups then hit.
+    ///
+    /// `slot(...)` holds the arena lock across its `pread`, so a block's ~47
+    /// experts fill one at a time: 9.45 GB at 34.6 GB/s against a 587 GB/s
+    /// DRAM ceiling, with the GPU idle behind the router flush
+    /// (`testTheArenaFillsShareOfTheWall`: 273 ms, 11.7% of the wall). The
+    /// reader already parallelises the four ranges of ONE expert; collecting
+    /// the ranges of every miss in the block and reading them in one
+    /// `concurrentPerform` is the same bytes and the same slots, read at once.
+    ///
+    /// The slot bookkeeping is `slot(...)`'s own (`take`, the counters, the
+    /// LRU push), so the hit/miss pattern and the eviction order are the
+    /// serial path's. Only the disk read is batched.
+    public func prefill(
+        layer: Int, experts: [Int],
+        offsets: (Int) -> NemoChonkExpertOffsets?,
+        reader: NemoChonkArenaShardReader
+    ) throws {
+        guard let fill = beginPrefill(
+            layer: layer, experts: experts, offsets: offsets, reader: reader) else { return }
+        try finishPrefill(fill)
     }
 
     public func evictAll() {

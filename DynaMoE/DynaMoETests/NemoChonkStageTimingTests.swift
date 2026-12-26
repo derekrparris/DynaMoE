@@ -3023,4 +3023,133 @@ final class NemoChonkStageTimingTests: XCTestCase {
         // this is a measurement of how far the arms diverge, not a gate.
         XCTAssertGreaterThan(worst, 0, "the threadgroup width changes the summation order")
     }
+
+    /// The arena fill on a background queue, overlapped with the host encode
+    /// of the routed-expert dispatches -- INTERLEAVED in one process.
+    ///
+    /// The GPU timeline showed ~34 ms of idle before the experts because the
+    /// fill outruns the shared expert's GPU window. The read and the host
+    /// encode are independent, so overlapping them looked like a win -- but it
+    /// measured **1.000x** (serial 1.56 s, overlapped 1.56 s): in the blocks
+    /// that have a gap the fill is ~1.4 ms while the host encode it could
+    /// overlap is only ~0.06 ms, so the fill itself is the long pole. The
+    /// seam defaults to false; the bytes and the slots are the same either way
+    /// and the logits are bit-identical.
+    func testTheExpertFillOverlapsTheExpertEncode() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        let arena = try XCTUnwrap(forward.expertArena)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        try run()
+        forward.reset()
+
+        var overlapped: [Double] = []
+        var serial: [Double] = []
+        var bytes: [UInt64] = [0, 0]
+        for round in 0..<6 {
+            for overlap in [false, true] {
+                forward.reset()
+                arena.evictAll()
+                arena.resetCounters()
+                forward.overlapsExpertFill = overlap
+                forward.recordsStageTiming = false
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if overlap {
+                    overlapped.append(elapsed)
+                    bytes[1] = arena.statistics.bytesRead
+                } else {
+                    serial.append(elapsed)
+                    bytes[0] = arena.statistics.bytesRead
+                }
+            }
+            let a = serial.min()!, b = overlapped.min()!
+            print(String(format: "🔎 [nemochonk fill overlap] round %d: serial %.2f s, "
+                         + "overlapped %.2f s, %.3fx", round, a, b, a / b))
+        }
+        let a = serial.min()!, b = overlapped.min()!
+        print(String(format: "🔎 [nemochonk fill overlap] serial %.2f s vs overlapped %.2f s: "
+                     + "%.3fx, %.0f ms saved; bytes read %.2f GB vs %.2f GB",
+                     a, b, a / b, (a - b) * 1000,
+                     Double(bytes[0]) / 1_073_741_824, Double(bytes[1]) / 1_073_741_824))
+        forward.overlapsExpertFill = false
+        XCTAssertEqual(bytes[0], bytes[1], "the two arms must read the same experts")
+
+        func blockLogits(_ overlap: Bool) throws -> [Float] {
+            forward.reset()
+            forward.overlapsExpertFill = overlap
+            var logits: [Float] = []
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                if let output = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                ) {
+                    logits = output
+                }
+                start = end
+            }
+            return logits
+        }
+        let serialLogits = try blockLogits(false)
+        let overlappedLogits = try blockLogits(true)
+        forward.overlapsExpertFill = false
+        var worst: Float = 0
+        for i in 0..<min(serialLogits.count, overlappedLogits.count) {
+            worst = max(worst, abs(serialLogits[i] - overlappedLogits[i]))
+        }
+        print("🔎 [nemochonk fill overlap] logits max abs \(worst)")
+        XCTAssertEqual(worst, 0, "the overlapped fill must be bit-identical")
+    }
 }
