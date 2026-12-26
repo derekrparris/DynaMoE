@@ -308,7 +308,7 @@ Tests — 23 files, 198 cases:
 | `NemoChonkVisionBindingTests.swift` | 5 | The binding: marker placement, the span cache, the digest |
 | `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
 | `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
-| `NemoChonkStageTimingTests.swift` | 26 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share and threadgroup width, the arena fill's share and overlap, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill, the two-row dense GEMV, the float4 Householder, the wide-residual threadgroup width and the GPU timeline (opt-in) |
+| `NemoChonkStageTimingTests.swift` | 27 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share, threadgroup width, float4 and register-resident forms, the arena fill's share and overlap, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill, the two-row dense GEMV, the wide-residual threadgroup width and the GPU timeline (opt-in) |
 | `NemoChonkKernelThroughputTests.swift` | 3 | The isolated kernel table: GEMV shapes, the small kernels, dispatch overhead and bandwidth (opt-in) |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
@@ -2193,6 +2193,28 @@ The timeline after (`testWhereTheGPUIsIdle`): 2,720 command buffers, wall
 **1571 ms** (was 1,804 ms), GPU busy 1506 ms (95.8%), GPU idle 65 ms (47 ms
 before `experts`, 17 ms before `router`, 0 before `shared`); router-wait 1,030
 ms, encode-experts 240 ms, arena-fill 150 ms.
+
+**Register-resident row state (1.016x).** The float4 kernel re-reads and
+re-writes the 128-wide row state from device memory for every slot -- eight
+times for a block of eight. `nemo_gdp_householder_slots_vec4_registers` keeps
+the 32 `float4`s in registers across the block's slots, loading once and
+storing once. It is bit-identical (0 output and 0 state bit differences) and
+1.248x faster isolated (0.105 ms against 0.131 ms), and the dispatch is
+guarded on `qkDim == 128` (the published geometry) so another width falls back
+to the general float4 kernel. `usesRegisterHouseholder` (default true) is the
+seam. Measured (`testTheRegisterResidentHouseholder`, 6 rounds interleaved,
+arena evicted per arm):
+
+    🔎 [nemochonk householder registers] round 0: float4 1.54 s, registers 1.52 s, 1.016x
+    ... (rounds 1-5: 1.016x)
+    🔎 [nemochonk householder registers] float4 1.54 s vs registers 1.52 s: 1.016x, 24 ms saved; bytes read 9.55 GB vs 9.55 GB
+    🔎 [nemochonk householder registers] logits max abs 0.0
+
+The Householder's share is now 0.15 s of 1.54 s (9.8%) in
+`testTheGDPHouseholdersShare`, and the timeline is wall 1548 ms, GPU busy
+1494 ms (96.5%), GPU idle 54 ms (37 ms before `experts`, 16 ms before
+`router`).
+
 
 **A negative result: the two-row dense GEMV (0.994x in situ).**
 `nemo_bf16_gemv_rows8` loads the block's eight input vectors once per four

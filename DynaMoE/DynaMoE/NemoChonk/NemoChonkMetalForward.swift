@@ -97,6 +97,11 @@ nonisolated public enum NemoChonkKernels {
     /// The same kernel with the row state read and written as `float4`: the
     /// same summation order (bit-identical) and 2.82x faster isolated.
     public static let gdpHouseholderSlotsVec4 = "nemo_gdp_householder_slots_vec4"
+    /// The same kernel with the 128-wide row state held in registers across
+    /// every slot (guarded on the host to `qkDim == 128`): bit-identical and
+    /// 1.248x faster isolated than the float4 form.
+    public static let gdpHouseholderSlotsVec4Registers =
+        "nemo_gdp_householder_slots_vec4_registers"
     public static let gdpGatedNorm = "nemo_gdp_gated_norm"
     /// The GDP's gated RMSNorm over `slots` positions in one dispatch, one
     /// threadgroup per (position, head): the per-position form was 8,192
@@ -216,7 +221,8 @@ nonisolated public enum NemoChonkKernels {
     public static let all: [String] = [
         mxfp8Dequantize, embeddingSeed, wideResidualRead, wideResidualWrite,
         gdpConvSilu, gdpConvSiluSlots, gdpGates, l2Normalize, gdpHouseholder,
-        gdpHouseholderSlots, gdpHouseholderSlotsVec4, gdpGatedNorm,
+        gdpHouseholderSlots, gdpHouseholderSlotsVec4, gdpHouseholderSlotsVec4Registers,
+        gdpGatedNorm,
         gdpGatedNormSlots,
         layerNorm, layerNormSlots, rmsNorm, rmsNormSlots, clampedRelu2, clampedRelu2Slots,
         indexerScores, sparseAttentionScores,
@@ -913,6 +919,16 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// (0.131 ms against 0.370 ms for a block of eight at 32 threads per
     /// threadgroup).
     public var usesVectorizedHouseholder = true
+
+    /// Use the register-resident Householder
+    /// (`nemo_gdp_householder_slots_vec4_registers`), which holds the 128-wide
+    /// row state in registers across every slot instead of re-reading it from
+    /// device memory per slot.
+    ///
+    /// Guarded on `qkDim == 128` (the published geometry); other widths use
+    /// `nemo_gdp_householder_slots_vec4`. Bit-identical and 1.248x faster
+    /// isolated than the float4 form (0.105 ms against 0.131 ms).
+    public var usesRegisterHouseholder = true
 
     /// Diagnostic seam: use the two-row-per-threadgroup BF16 GEMV
     /// (`nemo_bf16_gemv_rows8_x2`) instead of the one-row form.
@@ -2437,10 +2453,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             var qhStride = UInt32(qhWidth)
             var outStride = UInt32(outDim)
             var houseSlots = UInt32(slots)
-            encoder.setComputePipelineState(try pipeline(
-                usesVectorizedHouseholder
-                    ? NemoChonkKernels.gdpHouseholderSlotsVec4
-                    : NemoChonkKernels.gdpHouseholderSlots))
+            let householderKernel: String
+            if usesRegisterHouseholder && qkDim == 128 {
+                householderKernel = NemoChonkKernels.gdpHouseholderSlotsVec4Registers
+            } else if usesVectorizedHouseholder {
+                householderKernel = NemoChonkKernels.gdpHouseholderSlotsVec4
+            } else {
+                householderKernel = NemoChonkKernels.gdpHouseholderSlots
+            }
+            encoder.setComputePipelineState(try pipeline(householderKernel))
             encoder.setBuffer(gdpRecurrent[block.index], offset: 0, index: 0)
             encoder.setBuffer(gdpAlpha, offset: 0, index: 1)
             encoder.setBuffer(gdpBeta, offset: 0, index: 2)

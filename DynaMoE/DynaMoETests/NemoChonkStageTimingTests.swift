@@ -3152,4 +3152,130 @@ final class NemoChonkStageTimingTests: XCTestCase {
         print("🔎 [nemochonk fill overlap] logits max abs \(worst)")
         XCTAssertEqual(worst, 0, "the overlapped fill must be bit-identical")
     }
+
+    /// The register-resident Householder against the float4 one, INTERLEAVED
+    /// in one process.
+    ///
+    /// `nemo_gdp_householder_slots_vec4` re-reads and re-writes the 128-wide
+    /// row state from device memory for every slot; the register-resident form
+    /// holds the 32 `float4`s in registers across the block. Bit-identical and
+    /// 1.248x faster isolated (0.105 ms against 0.131 ms).
+    func testTheRegisterResidentHouseholder() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        let arena = try XCTUnwrap(forward.expertArena)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        try run()
+        forward.reset()
+
+        var registerArm: [Double] = []
+        var float4Arm: [Double] = []
+        var bytes: [UInt64] = [0, 0]
+        for round in 0..<6 {
+            for useRegister in [false, true] {
+                forward.reset()
+                arena.evictAll()
+                arena.resetCounters()
+                forward.usesRegisterHouseholder = useRegister
+                forward.recordsStageTiming = false
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if useRegister {
+                    registerArm.append(elapsed)
+                    bytes[1] = arena.statistics.bytesRead
+                } else {
+                    float4Arm.append(elapsed)
+                    bytes[0] = arena.statistics.bytesRead
+                }
+            }
+            let a = float4Arm.min()!, b = registerArm.min()!
+            print(String(format: "🔎 [nemochonk householder registers] round %d: float4 %.2f s, "
+                         + "registers %.2f s, %.3fx", round, a, b, a / b))
+        }
+        let a = float4Arm.min()!, b = registerArm.min()!
+        print(String(format: "🔎 [nemochonk householder registers] float4 %.2f s vs "
+                     + "registers %.2f s: %.3fx, %.0f ms saved; bytes read %.2f GB vs %.2f GB",
+                     a, b, a / b, (a - b) * 1000,
+                     Double(bytes[0]) / 1_073_741_824, Double(bytes[1]) / 1_073_741_824))
+        forward.usesRegisterHouseholder = true
+        XCTAssertEqual(bytes[0], bytes[1], "the two arms must read the same experts")
+        XCTAssertLessThan(b, a, "the register-resident Householder must be the faster arm")
+
+        func blockLogits(_ useRegister: Bool) throws -> [Float] {
+            forward.reset()
+            forward.usesRegisterHouseholder = useRegister
+            var logits: [Float] = []
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                if let output = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                ) {
+                    logits = output
+                }
+                start = end
+            }
+            return logits
+        }
+        let float4Logits = try blockLogits(false)
+        let registerLogits = try blockLogits(true)
+        forward.usesRegisterHouseholder = true
+        var worst: Float = 0
+        for i in 0..<min(float4Logits.count, registerLogits.count) {
+            worst = max(worst, abs(float4Logits[i] - registerLogits[i]))
+        }
+        print("🔎 [nemochonk householder registers] logits max abs \(worst)")
+        XCTAssertEqual(worst, 0, "the register-resident Householder must be bit-identical")
+    }
 }
