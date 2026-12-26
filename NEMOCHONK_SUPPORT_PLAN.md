@@ -2289,6 +2289,125 @@ A/B can be re-run.
 mapped fill is still the default because it measured 1.036x in situ on the
 warm page cache, but a cold-start model would prefer `pread`.
 
+### After the review: the blockers, and the regression the fixes introduced
+
+A review of PR #144 found ten blockers and a list of majors. The fixes are
+recorded here because several of them are the kind a gate cannot see.
+
+**The arena.** `beginPrefill` reservations are PINNED (a per-slot count) so a
+concurrent `slot()` or `evictAll()` cannot reuse a slot a background fill is
+still writing, and `take` returns nil rather than evicting a pinned slot. The
+capacity floor is one prefill BLOCK's routing (`prefillBlockWidth` x
+`numExpertsPerTok`, 80 on the published checkpoint), not one position's 10:
+below it the block's own encode evicted slots whose offsets were already
+captured in `banks`, and the GPU read another expert's weights as a plausible
+number with no error. `encodeRoutedExpertsGrouped` checks `capacity >=
+groups.count` too, for an override that gets under the floor. The background
+fill is joined in a `defer`, so a throw from bank resolution or pipeline
+lookup cannot leave the read running, and `MappedShard` holds its `MTLBuffer`
+rather than a raw pointer. The batched path counts its hits and misses once
+(`countingHit: false` on the encode's second lookup) instead of reporting a
+cold block as 50% hit.
+
+**The prompt.** `NemoChonkPrompt.escaped` neutralizes this family's marker
+literals in user and tool-result text (a BOM after the first character), and
+`PromptMarkers` gained the NemoChonk substitutions. `formatPrompt` tests
+`hasPrefix(beginOfText)` rather than `contains("[INST]")`, so a user prompt
+that quotes a turn marker is no longer treated as an already-rendered prompt.
+`encodeOrdinary` is wired: the composer's token-count preview encodes the
+operator's raw draft with it.
+
+**The reply.** `hasMarker` counts a trailing partial of ANY of the four
+structural markers, so a streaming frame no longer leaks a half marker as text
+and then takes it back. `shouldFreeze` scans outside `[THINK]...[/THINK]`, so a
+call spelled inside a reasoning block (or the system prompt's own worked
+example, echoed) does not freeze the turn with nothing to parse.
+`callBoundary` stops at the next structural marker, so a second `[TOOL_CALLS]`
+is not swallowed into the first call's name. `canonicalBlock` keeps the
+argument JSON verbatim (the `</` to `<\/` rewrite was not reversible and lost
+the pin on replay), and an unparseable call is left as the model wrote it at
+the final render.
+
+**The turn runner.** The EOS id is stripped before decoding, so a bare-prose
+answer no longer ends with `</s>` in `responseText`, the streaming frames and
+the rebuilt history (`...Hello</s></s>`). A block that answers nil logits for
+the last prompt position is refused by name.
+
+**Config, weights, fail-closed.** `NemoChonkConfig.validate` refuses a geometry
+the forward cannot run (by field name): `n_kv_heads != 1`,
+`gdp.n_qk_heads != gdp.n_v_heads`, `conv_kernel_size != 4`,
+`numResiduals > 8`, `% 32` and `% 4` shape disagreements, and every positive
+count. `NemoChonkJSON.int` uses `Int(exactly:)` on the Double rather than
+`NSNumber.int64Value`, which wrapped 1e30 to `Int64.min`. The catalog refuses
+an unknown dtype; `elementWidth` is 0 for one; `elementCount` is checked;
+`dequantizeMXFP8` throws on a short scale array or a non-positive scale;
+`bytes(of:)` checks `length <= byteLength`; `logits` advances by
+`elementWidth`. The memory plan's fallback no longer halves the already-packed
+routed shapes or charges the F32 scale banks one byte; `make` sums with
+overflow checks. `affordableContextLength` clamps before the Int conversion and
+treats `-infinity` as no budget. `shardIssues` refuses a shard name that is not
+a plain basename or resolves outside the snapshot, reads
+`model.safetensors.index.json` first (the Rust loader's order), and uses
+`loadUnaligned` and checked offset arithmetic. `NemoChonkConformance.isVerified`
+returns false for an unknown gate name (it compared an optional, so a typo read
+as verified).
+
+**Vision.** `place` and `placeMixed` enforce that no image marker sits outside
+a span; `NemoChonkVision.promptTokens`/`patchRows`/`imagePositions` saturate
+rather than trap on a public-init grid. `CompletionEngine` resolves the
+`TurnImageLayout` (fresh / carriedOnly / mixed), so a `view_image` step's new
+pictures expand after the carried spans instead of indexing past `nemoGrids`;
+a carried span's digest is compared against the picture; a carried-only
+continuation keeps its recorded digest and dimensions instead of overwriting
+them with `""/0/0`; and an image turn starts from position 0
+(`nemoRunnerReused`), because the prefix rule is keyed on token ids and any two
+pictures of the same grid expand to identical ids. `ToolResultImageFamily`
+gained a NemoChonk case, `formatNemoChonkToolResponseTurn` takes image counts,
+and the history rebuild decodes `call.attachments` back into `turnImages`.
+
+**Metal.** The F32 offsets are byte-addressed with `read_f32_unaligned` (the
+safetensors offsets need not be 4-byte aligned); `nemo_bf16_gemv_rows8_x2`
+guards row 1 for an odd `outDim`; `NemoChonkMetalForward.init` refuses a
+geometry the kernels hardcode; `reductionStagingBytes` is `(lanes + 31) / 32`;
+the per-dispatch counters are gated on `recordsStageTiming`; `convertedBuffer`
+serializes one conversion per weight under a condition; `reset`/`zero` drain
+and log command-buffer errors; the grouped kernel's shared-buffer guard checks
+w2 as well as w1.
+
+**A regression the fixes introduced, and the gate that caught it.** The history
+rebuild prepended `[IMG]` placeholders into the tool-result text, and
+`NemoChonkPrompt.render(turn:)` then ESCAPED them to `[<BOM>IMG]`: the engine
+would see 0 placeholders for N images, and the live continuation (which writes
+them unescaped) no longer matched the rebuilt prompt. `NemoChonkTurn.toolResult`
+now carries `imageCount` and the renderer writes the placeholders AFTER
+escaping the payload; `ChatPromptFormatter` passes the count.
+`NemoChonkToolDialect.resultTurn` escapes its payload too, so a local-file
+tool's narrow sanitizer cannot leave the live and rebuilt prompts different.
+Pinned by `testAToolResultsOwnPlaceholdersSurviveWhileItsPayloadsDoNot` and
+`testAToolResultWithPicturesRendersTheSameLiveAndRebuilt`.
+
+**Two red gates in the opt-in batch, both real.** `testWhichBatchedKernelPays`
+counts dispatches with stage timing OFF, and gating `dispatchCount` behind
+`recordsStageTiming` made it read 0: the integer increment is now unconditional
+and only the string-keyed dictionary is gated. `testTheVectorizedHouseholder`
+asserted a strict `b < a` on a 0.05% difference (1.4983 s against 1.4974 s);
+it and `testTheRegisterResidentHouseholder` now assert `b <= a * 1.01` and
+print the ratio, the same rule the early-commit and slot-schedule gates use.
+
+**The tally.** `cargo test` 31/31. The fast NemoChonk suites: 152 cases, 1
+skipped, 0 failures. The opt-in batch: `NemoChonkStageTimingTests` 27/27
+(721 s), and the other ten classes 85 cases, 1 skipped, 0 failures (1,370 s).
+`Tools/plan_lint.py` 0 findings; `Tools/nemochonk_goldens.py --selftest` ok.
+
+**Still open.** `dsa.fp8_indexer` and `dsa.fp8_kv_cache` are decoded and
+neither modeled nor ledgered; `use_load_balancing_bias`, `shortcut_moe_pos1`,
+`expert_latent_rms_norm`, `num_shared_experts`, `gdp.decay.lower_bound`,
+`residual_discount` and `vision.rope_theta` are decoded and ignored; nested
+`gdp.decay`/`residual`/`mtp` skip `refuseUnknownKeys`. The converted MXFP8
+buffers are not charged in the memory plan. The plan's own numbers and test
+inventory are stale, and `NemoChonkConformance` is missing from the test
+matrix.
+
 ### What is left
 
 The GPU is ~97% busy; ~46 ms of idle remains in a ~1.56 s wall

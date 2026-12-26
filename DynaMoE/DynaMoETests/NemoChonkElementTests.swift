@@ -206,6 +206,10 @@ final class NemoChonkConformanceTests: XCTestCase {
         XCTAssertFalse(NemoChonkConformance.isVerified("mxfp8Activation"))
         XCTAssertTrue(NemoChonkConformance.isVerified("moeRouting"))
         XCTAssertTrue(NemoChonkConformance.isVerified("promptTemplate"))
+        // An UNKNOWN name is not verified: the old form compared an optional
+        // (`nil != .unverified` is true), so a typo read as a verified rule.
+        XCTAssertFalse(NemoChonkConformance.isVerified("noSuchRule"))
+        XCTAssertFalse(NemoChonkConformance.isVerified(""))
     }
 
     /// The load-log sentence names the pending rule rather than counting it.

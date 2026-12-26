@@ -204,8 +204,156 @@ nonisolated extension NemoChonkVisionBinder {
                 imageRows[range.lowerBound + position] = rows[index][offset]
             }
         }
+        // Every image marker in the prompt must sit inside a span: a marker
+        // outside one would run as ordinary text. This is the invariant
+        // `NemoChonkVisionPrompt.validate` states for a fresh expansion, and
+        // `place` is where a continuation's recorded ranges are trusted.
+        let markers = ids.filter {
+            $0 == imageTokenID || $0 == breakTokenID || $0 == endTokenID
+        }.count
+        let covered = spans.reduce(0) { $0 + $1.range.count }
+        guard markers == covered else {
+            throw NemoChonkVisionError.imageMarkerOutsideSpans(markers: markers, covered: covered)
+        }
         return NemoChonkVisionBinding(
             promptTokenIds: ids, imageRows: imageRows, spans: spans, grids: grids
+        )
+    }
+
+    /// Binds rows to a prompt that already carries the first `ranges.count`
+    /// pictures' spans and still has bare `[IMG]` placeholders after them for
+    /// the remaining pictures (the `.mixed` layout: a continuation whose
+    /// previous step called `view_image`).
+    ///
+    /// The carried spans are validated and copied verbatim; each bare `[IMG]`
+    /// after the last carried range is expanded with the next new picture's
+    /// span. `grids` and `rows` are the FULL list in prompt order: the carried
+    /// pictures first, then the new ones.
+    public static func placeMixed(
+        promptTokenIds: [UInt32],
+        ranges: [Range<Int>],
+        grids: [NemoChonkVisionGrid],
+        rows: [[[Float]]],
+        imageTokenID: Int, breakTokenID: Int, endTokenID: Int
+    ) throws -> NemoChonkVisionBinding {
+        guard grids.count == rows.count else {
+            throw NemoChonkVisionBindingError.placeholderCountMismatch(
+                placeholders: grids.count, images: rows.count
+            )
+        }
+        guard grids.count >= ranges.count else {
+            throw NemoChonkVisionBindingError.spanCountExceedsImages(
+                spans: ranges.count, images: grids.count
+            )
+        }
+        let ids = promptTokenIds.map { Int($0) }
+        let lastCarriedEnd = ranges.map(\.upperBound).max() ?? 0
+
+        // Validate the carried spans the way `place` does.
+        var spans: [NemoChonkVisionSpan] = []
+        var imageRows: [Int: [Float]] = [:]
+        var previousEnd = 0
+        for (index, range) in ranges.enumerated() {
+            let grid = grids[index]
+            guard range.lowerBound >= 0, range.upperBound <= ids.count else {
+                throw NemoChonkVisionError.spanRangeInvalid(
+                    image: index, range: range, promptTokens: ids.count
+                )
+            }
+            guard range.lowerBound >= previousEnd else {
+                throw NemoChonkVisionError.spanRangeOutOfOrder(image: index)
+            }
+            previousEnd = range.upperBound
+            guard rows[index].count == grid.imageTokens else {
+                throw NemoChonkVisionError.spanLengthMismatch(
+                    image: index, expected: grid.imageTokens, actual: rows[index].count
+                )
+            }
+            let expected = NemoChonkVisionPixels.promptTokens(
+                grid: grid, imageTokenID: imageTokenID,
+                breakTokenID: breakTokenID, endTokenID: endTokenID
+            )
+            guard expected.count == range.count else {
+                throw NemoChonkVisionError.spanLengthMismatch(
+                    image: index, expected: expected.count, actual: range.count
+                )
+            }
+            for (offset, token) in expected.enumerated() {
+                let actual = ids[range.lowerBound + offset]
+                guard actual == token else {
+                    throw NemoChonkVisionError.spanTokenMismatch(
+                        image: index, position: range.lowerBound + offset,
+                        expected: token, actual: UInt32(actual)
+                    )
+                }
+            }
+            spans.append(NemoChonkVisionSpan(grid: grid, range: range, rows: rows[index]))
+            let positions = NemoChonkVisionPixels.imagePositions(
+                grid: grid, imageTokenID: imageTokenID
+            )
+            for (offset, position) in positions.enumerated() {
+                imageRows[range.lowerBound + position] = rows[index][offset]
+            }
+        }
+
+        // Walk the prompt: carried ranges are copied verbatim, every other
+        // `[IMG]` AFTER the last carried range is expanded with the next new
+        // picture's span.
+        var out: [Int] = []
+        out.reserveCapacity(ids.count)
+        var newSpans: [Range<Int>] = []
+        var nextNew = ranges.count
+        var position = 0
+        var carriedIndex = 0
+        while position < ids.count {
+            if carriedIndex < ranges.count, position == ranges[carriedIndex].lowerBound {
+                let range = ranges[carriedIndex]
+                out.append(contentsOf: ids[range])
+                position = range.upperBound
+                carriedIndex += 1
+                continue
+            }
+            let id = ids[position]
+            if id == imageTokenID, position >= lastCarriedEnd, nextNew < grids.count {
+                let grid = grids[nextNew]
+                let expected = NemoChonkVisionPixels.promptTokens(
+                    grid: grid, imageTokenID: imageTokenID,
+                    breakTokenID: breakTokenID, endTokenID: endTokenID
+                )
+                let start = out.count
+                out.append(contentsOf: expected)
+                spans.append(NemoChonkVisionSpan(
+                    grid: grid, range: start..<out.count, rows: rows[nextNew]
+                ))
+                newSpans.append(start..<out.count)
+                let positions = NemoChonkVisionPixels.imagePositions(
+                    grid: grid, imageTokenID: imageTokenID
+                )
+                for (offset, spanPosition) in positions.enumerated() {
+                    imageRows[start + spanPosition] = rows[nextNew][offset]
+                }
+                nextNew += 1
+                position += 1
+                continue
+            }
+            out.append(id)
+            position += 1
+        }
+        guard nextNew == grids.count else {
+            throw NemoChonkVisionBindingError.placeholderCountMismatch(
+                placeholders: grids.count - nextNew, images: grids.count - ranges.count
+            )
+        }
+        // Every image marker in the result must sit inside a span.
+        let markers = out.filter {
+            $0 == imageTokenID || $0 == breakTokenID || $0 == endTokenID
+        }.count
+        let covered = spans.reduce(0) { $0 + $1.range.count }
+        guard markers == covered else {
+            throw NemoChonkVisionError.imageMarkerOutsideSpans(markers: markers, covered: covered)
+        }
+        return NemoChonkVisionBinding(
+            promptTokenIds: out, imageRows: imageRows, spans: spans, grids: grids
         )
     }
 }

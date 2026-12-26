@@ -38,7 +38,7 @@ What it emits, and which Swift capture each key is compared against:
                 indexer selected at the last position.
 
     python3 Tools/nemochonk_goldens.py
-    python3 Tools/nemochonk_goldens.py --prompt "Hello" --positions 8
+    python3 Tools/nemochonk_goldens.py --prompt "Hello"
     python3 Tools/nemochonk_goldens.py --selftest
 """
 import argparse
@@ -600,7 +600,12 @@ def embedding_row(snap, token):
     """One row of tok_embeddings.weight, widened from BF16."""
     meta = snap.meta("tok_embeddings.weight")
     raw = snap.raw("tok_embeddings.weight")
-    cols = meta["shape"][1]
+    rows, cols = meta["shape"][0], meta["shape"][1]
+    # The token id comes from a prompt or a CLI argument, so it is range
+    # checked: an out-of-range id would slice past the tensor and read zeros
+    # (or a short slice) rather than refusing.
+    if not isinstance(token, int) or token < 0 or token >= rows:
+        raise ValueError(f"token id {token} is outside the {rows}-row embedding table")
     start = token * cols * 2
     return bf16_to_f32(np.frombuffer(raw[start:start + cols * 2], dtype=np.uint16)).astype(np.float32)
 

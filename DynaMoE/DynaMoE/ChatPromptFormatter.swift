@@ -47,7 +47,7 @@ public enum ChatPromptFormatter {
             // Mistral 5 Nano: the v15 template. The prompt opens with BOS and
             // always carries the [MODEL_SETTINGS] block; there is no assistant
             // prefix, so generation begins after the last [/INST].
-            if prompt.contains(NemoChonkPromptMarkers.familyDefault.beginInst) {
+            if isAlreadyNemoChonkTemplated(prompt) {
                 formattedPrompt = prompt
             } else {
                 let turns: [NemoChonkTurn] = [
@@ -634,9 +634,13 @@ public enum ChatPromptFormatter {
                 if case .toolResult(let name) = turn.kind {
                     // The payload crosses the same sanitizer the live loop
                     // applies, so a rebuild is byte-identical to the prompt the
-                    // pin recorded.
+                    // pin recorded. A result that carries pictures passes the
+                    // COUNT rather than pre-rendered placeholders: the renderer
+                    // writes them after escaping the payload, so the live
+                    // continuation's structural `[IMG]` markers survive.
                     rendered.append(.toolResult(
-                        AgentHarness.sanitizeToolPayload(turn.text, toolName: name)
+                        AgentHarness.sanitizeToolPayload(turn.text, toolName: name),
+                        imageCount: turn.imageCount
                     ))
                     continue
                 }
@@ -985,6 +989,25 @@ public enum ChatPromptFormatter {
     /// prompt, the effort line and every `tool_declare` message. Reachable from
     /// `/v1/chat/completions` and from the in-app send path, because both route a
     /// plain turn through `formatPrompt`.
+    /// Whether a prompt is already a rendering of Mistral 5 Nano's v15
+    /// template.
+    ///
+    /// Every `NemoChonkPrompt.render` begins with `<s>` (`beginOfText`), so this
+    /// is a PREFIX test on that marker -- the same shape
+    /// `isAlreadyInklingTemplated` and `isAlreadyDeepSeekTemplated` were
+    /// hardened to. It used to be `prompt.contains("[INST]")`, which made any
+    /// user text that QUOTES a turn marker (a pasted transcript, a question
+    /// about the template, or the marker-injection case `PromptMarkers` exists
+    /// for) look like a rendered prompt and get injected verbatim -- dropping
+    /// `<s>`, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]` and `[MODEL_SETTINGS]`.
+    static func isAlreadyNemoChonkTemplated(
+        _ prompt: String,
+        markers: NemoChonkPromptMarkers = .familyDefault
+    ) -> Bool {
+        let trimmed = prompt.drop { $0.isWhitespace }
+        return trimmed.hasPrefix(markers.beginOfText)
+    }
+
     static func isAlreadyInklingTemplated(
         _ prompt: String,
         markers: Inkling2PromptMarkers = .familyDefault

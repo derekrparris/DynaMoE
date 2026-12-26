@@ -47,13 +47,31 @@ impl fmt::Display for EngineError {
 /// only ever calls `encode`/`decode`, so the dispatch lives here rather than
 /// in a second UniFFI object the Swift side would have to branch on.
 enum TokenizerBackend {
+    /// The tokenizer as loaded, plus a copy whose added-token matcher is in
+    /// `encode_special_tokens` mode: in that mode `AddedVocabulary` skips every
+    /// added token flagged as special, so `encode_ordinary` cannot emit a
+    /// special id for text that happens to spell one. `Tokenizer::encode` has
+    /// no argument for this -- `add_special_tokens: false` only suppresses the
+    /// post-processor's BOS/EOS -- so the mode is a property of the clone.
     HuggingFace(Tokenizer),
+    HuggingFaceOrdinary(Tokenizer),
     Tekken(TekkenBackend),
 }
 
 #[derive(uniffi::Object)]
 pub struct DynaMoeTokenizer {
     backend: TokenizerBackend,
+    /// The ordinary-encoding form of `backend`, built once at load.
+    ordinary_backend: Option<TokenizerBackend>,
+}
+
+/// A clone of `tokenizer` whose added-token matcher ignores special tokens.
+///
+/// `encode_ordinary` uses it so a user message containing `[im_start]` or
+/// `[INST]` is encoded as ordinary vocabulary rather than as the special token.
+fn ordinary_hf_tokenizer(mut tokenizer: Tokenizer) -> Tokenizer {
+    tokenizer.set_encode_special_tokens(true);
+    tokenizer
 }
 
 #[uniffi::export]
@@ -62,7 +80,12 @@ impl DynaMoeTokenizer {
     pub fn new(tokenizer_path: String) -> Result<Arc<Self>, EngineError> {
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
-        Ok(Arc::new(Self { backend: TokenizerBackend::HuggingFace(tokenizer) }))
+        Ok(Arc::new(Self {
+            backend: TokenizerBackend::HuggingFace(tokenizer.clone()),
+            ordinary_backend: Some(TokenizerBackend::HuggingFaceOrdinary(
+                ordinary_hf_tokenizer(tokenizer),
+            )),
+        }))
     }
 
     /// Builds the tokenizer from a Mistral `tekken.json`.
@@ -74,7 +97,10 @@ impl DynaMoeTokenizer {
     #[uniffi::constructor]
     pub fn new_tekken(tekken_path: String) -> Result<Arc<Self>, EngineError> {
         let backend = TekkenBackend::from_file(&tekken_path)?;
-        Ok(Arc::new(Self { backend: TokenizerBackend::Tekken(backend) }))
+        Ok(Arc::new(Self {
+            backend: TokenizerBackend::Tekken(backend),
+            ordinary_backend: None,
+        }))
     }
 
     /// Whether this object is a tekken tokenizer. The app asks so a model row
@@ -87,7 +113,10 @@ impl DynaMoeTokenizer {
     /// does not publish one. Tekken's is `<s>` (1 on the published file).
     pub fn bos_token_id(&self) -> Option<u32> {
         match &self.backend {
-            TokenizerBackend::HuggingFace(tokenizer) => tokenizer.get_vocab(true).get("<s>").copied(),
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
+                tokenizer.get_vocab(true).get("<s>").copied()
+            }
             TokenizerBackend::Tekken(tekken) => Some(tekken.bos_id()),
         }
     }
@@ -96,7 +125,10 @@ impl DynaMoeTokenizer {
     /// Tekken's is `</s>` (2 on the published file).
     pub fn eos_token_id(&self) -> Option<u32> {
         match &self.backend {
-            TokenizerBackend::HuggingFace(tokenizer) => tokenizer.get_vocab(true).get("</s>").copied(),
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
+                tokenizer.get_vocab(true).get("</s>").copied()
+            }
             TokenizerBackend::Tekken(tekken) => Some(tekken.eos_id()),
         }
     }
@@ -107,14 +139,18 @@ impl DynaMoeTokenizer {
     /// them is a refusal instead of a wrong marker.
     pub fn special_token_id(&self, name: String) -> Option<u32> {
         match &self.backend {
-            TokenizerBackend::HuggingFace(tokenizer) => tokenizer.get_vocab(true).get(&name).copied(),
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
+                tokenizer.get_vocab(true).get(&name).copied()
+            }
             TokenizerBackend::Tekken(tekken) => tekken.special_id(&name),
         }
     }
 
     pub fn encode(&self, text: String) -> Result<Vec<u32>, EngineError> {
         match &self.backend {
-            TokenizerBackend::HuggingFace(tokenizer) => {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
                 let encoding = tokenizer.encode(text, false)
                     .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
                 Ok(encoding.get_ids().to_vec())
@@ -126,9 +162,26 @@ impl DynaMoeTokenizer {
     /// Encodes text with NO special-token recognition. A user's message
     /// content goes through this, so a message that literally contains
     /// `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
+    ///
+    /// Both backends really do it: Tekken skips its special-token scan, and the
+    /// Hugging Face backend runs its added-token matcher in
+    /// `encode_special_tokens` mode (a clone built at load), which skips every
+    /// added token flagged as special instead of emitting its id. The ordinary
+    /// copy is the same tokenizer in every other respect.
     pub fn encode_ordinary(&self, text: String) -> Result<Vec<u32>, EngineError> {
+        if let Some(ordinary) = &self.ordinary_backend {
+            return match ordinary {
+                TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
+                    let encoding = tokenizer.encode(text, false)
+                        .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
+                    Ok(encoding.get_ids().to_vec())
+                }
+                _ => unreachable!("ordinary_backend is always a HuggingFaceOrdinary"),
+            };
+        }
         match &self.backend {
-            TokenizerBackend::HuggingFace(tokenizer) => {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
                 let encoding = tokenizer.encode(text, false)
                     .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
                 Ok(encoding.get_ids().to_vec())
@@ -143,7 +196,8 @@ impl DynaMoeTokenizer {
 
     pub fn decode(&self, ids: Vec<u32>) -> Result<String, EngineError> {
         match &self.backend {
-            TokenizerBackend::HuggingFace(tokenizer) => {
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
                 let text = tokenizer.decode(&ids, false)
                     .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
                 Ok(text)
@@ -177,7 +231,8 @@ impl DynaMoeTokenizer {
         // walk, and answering with a map built from the wrong id space would
         // silently rehash every n-gram.
         let tokenizer = match &self.backend {
-            TokenizerBackend::HuggingFace(tokenizer) => tokenizer,
+            TokenizerBackend::HuggingFace(tokenizer)
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => tokenizer,
             TokenizerBackend::Tekken(_) => {
                 return Err(EngineError::TokenizerError {
                     details: "build_engram_token_map needs a Hugging Face tokenizer.json; this tokenizer is tekken".to_string(),
@@ -2837,6 +2892,43 @@ mod tests {
         assert_eq!(call_ids[0], 166100);
     }
 
+    /// The Hugging Face arm of `encode_ordinary` is NOT `encode`: a special
+    /// token spelled inside the text must not become its special id. Before
+    /// this, the HF arm was a byte-identical copy of `encode` and only the
+    /// Tekken arm skipped special recognition.
+    #[test]
+    fn test_hf_encode_ordinary_does_not_emit_special_ids() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/derekparris".to_string());
+        let snap = PathBuf::from(home)
+            .join(".cache/huggingface/hub/models--Nanbeige--Nanbeige4.3-33B/snapshots/df919e1e2cf077a22204c78b6c826bf3db18bc08");
+        let tok_path = format!("{}/tokenizer.json", snap.display());
+        if !PathBuf::from(&tok_path).exists() {
+            println!("Nanbeige 4.3 tokenizer snapshot not present; skipping");
+            return;
+        }
+        let tok = DynaMoeTokenizer::new(tok_path).unwrap();
+        // The checkpoint's added tokens are the `<|...|>` spellings; the
+        // fixture's own test above uses `[im_start]` only in a comment.
+        let im_start = format!("<|{}|>", "im_start");
+        let encoded = tok.encode(format!("{im_start}user")).unwrap();
+        assert_eq!(encoded[0], 166100, "encode recognizes the special as its id");
+        let ordinary = tok.encode_ordinary(format!("{im_start}user")).unwrap();
+        assert!(
+            !ordinary.contains(&166100),
+            "encode_ordinary must not emit the special id: {ordinary:?}"
+        );
+        assert!(
+            ordinary.len() > 1,
+            "the text is still encoded as ordinary tokens: {ordinary:?}"
+        );
+        // A plain string without any special spelling encodes identically.
+        let plain = "Hello, world!";
+        assert_eq!(
+            tok.encode(plain.to_string()).unwrap(),
+            tok.encode_ordinary(plain.to_string()).unwrap()
+        );
+    }
+
     /// The compressed map is what the whole Engram hash is built on, so its two
     /// rules get a self-contained fixture: tokens that normalize alike collapse
     /// (case, accents, whitespace runs), a lone space survives as its own key
@@ -2870,7 +2962,10 @@ mod tests {
           }
         }"#;
         let tokenizer = Tokenizer::from_bytes(json.as_bytes()).unwrap();
-        let engine = DynaMoeTokenizer { backend: TokenizerBackend::HuggingFace(tokenizer) };
+        let engine = DynaMoeTokenizer {
+            backend: TokenizerBackend::HuggingFace(tokenizer),
+            ordinary_backend: None,
+        };
 
         let map = engine.build_engram_token_map(0, 0).unwrap();
         // Hello / hello / HELLO / héllo all normalize to "hello"; the / the collapse
@@ -2901,6 +2996,7 @@ mod tests {
         }"#;
         let engine = DynaMoeTokenizer {
             backend: TokenizerBackend::HuggingFace(Tokenizer::from_bytes(json.as_bytes()).unwrap()),
+            ordinary_backend: None,
         };
         let error = engine.build_engram_token_map(99_092, 0).unwrap_err();
         assert!(format!("{error}").contains("engram_compressed_vocab_size"));
@@ -2938,3 +3034,4 @@ mod tests {
         assert_eq!(map.pad_id, 2);
     }
 }
+

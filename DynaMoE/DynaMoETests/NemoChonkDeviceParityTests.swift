@@ -585,7 +585,9 @@ final class NemoChonkDeviceParityTests: XCTestCase {
         let perGroupDispatches = perGroup.dispatchCount
 
         var worst: Float = 0
+        XCTAssertEqual(perGroupLogits.count, groupedLogits.count, "perGroupLogits and groupedLogits differ in length")
         for i in 0..<min(perGroupLogits.count, groupedLogits.count) {
+
             worst = max(worst, abs(perGroupLogits[i] - groupedLogits[i]))
         }
         print("🔎 [nemochonk grouped parity] arena logits max abs \(worst)")

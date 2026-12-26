@@ -27,7 +27,7 @@ final class NemoChonkPrefixReuseTests: XCTestCase {
           "hybrid_layer_pattern": "M*",
           "dsa": {"topk": 4, "n_heads": 2, "head_dim": 8},
           "moe": {"num_experts": 4, "num_experts_per_tok": 2,
-                  "expert_hidden_dim": 32, "expert_latent_dim": 16},
+                  "expert_hidden_dim": 32, "expert_latent_dim": 32},
           "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 8,
                   "v_head_dim": 4, "conv_kernel_size": 4, "num_householder": 2},
           "residual": {"wide_residual": {"num_residuals": 3}},

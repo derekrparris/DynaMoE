@@ -101,7 +101,9 @@ final class NemoChonkDeviceResumeTests: XCTestCase {
 
     private func absDiff(_ actual: [Float], _ expected: [Float]) -> Float {
         var worst: Float = 0
+        XCTAssertEqual(actual.count, expected.count, "actual and expected differ in length")
         for i in 0..<min(actual.count, expected.count) {
+
             worst = max(worst, abs(actual[i] - expected[i]))
         }
         return worst

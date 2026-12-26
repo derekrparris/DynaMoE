@@ -102,8 +102,20 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
     /// `nil` (no index, no shards) is reported as a problem rather than an
     /// empty list, because "nothing to check" is not "everything is fine".
     public static func shardIssues(snapshotDir: URL) -> [String]? {
-        let indexUrl = snapshotDir.appendingPathComponent("consolidated.safetensors.index.json")
-        guard let data = try? Data(contentsOf: indexUrl),
+        // The Rust loader checks `model.safetensors.index.json` BEFORE the
+        // consolidated spelling (`resolve_model_index`), so the preflight has
+        // to read the same one or it validates a different set of shards than
+        // the loader opens.
+        var indexUrl: URL?
+        for candidate in ["model.safetensors.index.json", "consolidated.safetensors.index.json"] {
+            let url = snapshotDir.appendingPathComponent(candidate)
+            if FileManager.default.fileExists(atPath: url.path) {
+                indexUrl = url
+                break
+            }
+        }
+        guard let indexUrl,
+              let data = try? Data(contentsOf: indexUrl),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let weightMap = json["weight_map"] as? [String: Any] else {
             return ["consolidated.safetensors.index.json is missing or unreadable"]
@@ -112,12 +124,30 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
         guard !shards.isEmpty else { return ["the index names no shards"] }
         var issues: [String] = []
         for shard in shards {
+            // The shard name comes from the index file, which is downloaded
+            // data: refuse anything that is not one plain file name in the
+            // snapshot directory rather than following `../` out of it.
+            if shard.isEmpty || shard == "." || shard == ".."
+                || shard.contains("/") || shard.contains("\\")
+                || (shard as NSString).lastPathComponent != shard {
+                issues.append("\(shard) is not a plain shard file name")
+                continue
+            }
             let url = snapshotDir.appendingPathComponent(shard)
             // A hub snapshot's shard is a SYMLINK into `../../blobs/<hash>`.
             // `attributesOfItem` reports the LINK's own size (76 bytes: the
             // target path), not the blob's, so the size has to come from the
             // resolved file or every complete snapshot reads as truncated.
             let resolved = url.resolvingSymlinksInPath()
+            // The resolved target must still be inside the snapshot's own hub
+            // directory (or a blob it links to), not somewhere else entirely.
+            let snapshotResolved = snapshotDir.resolvingSymlinksInPath().path
+            let resolvedParent = resolved.deletingLastPathComponent().path
+            if !resolved.path.hasPrefix(snapshotResolved)
+                && !resolvedParent.contains("/blobs") {
+                issues.append("\(shard) resolves outside the snapshot directory")
+                continue
+            }
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: resolved.path),
                   let size = attributes[.size] as? NSNumber else {
                 issues.append("\(shard) is missing")
@@ -134,7 +164,9 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
                 issues.append("\(shard) is too short to hold a safetensors header")
                 continue
             }
-            let headerLength = headerLengthData.withUnsafeBytes { $0.load(as: UInt64.self) }
+            let headerLength = headerLengthData.withUnsafeBytes {
+                $0.loadUnaligned(as: UInt64.self)
+            }
             guard headerLength > 0, headerLength < 1 << 30 else {
                 issues.append("\(shard) declares an implausible header length \(headerLength)")
                 continue
@@ -153,9 +185,16 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
                 guard let info = value as? [String: Any],
                       let offsets = info["data_offsets"] as? [NSNumber],
                       offsets.count == 2 else { continue }
-                maxEnd = max(maxEnd, offsets[1].int64Value)
+                let end = offsets[1].int64Value
+                guard end >= 0 else { continue }
+                maxEnd = max(maxEnd, end)
             }
-            let declared = 8 + Int64(headerLength) + maxEnd
+            let (headerEnd, headerOverflow) = Int64(headerLength).addingReportingOverflow(8)
+            let (declared, declaredOverflow) = headerEnd.addingReportingOverflow(maxEnd)
+            guard !headerOverflow, !declaredOverflow else {
+                issues.append("\(shard) declares offsets that overflow")
+                continue
+            }
             if fileSize < declared {
                 issues.append("\(shard) is \(fileSize) bytes but its header declares \(declared)")
             }

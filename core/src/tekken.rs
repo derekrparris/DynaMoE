@@ -22,6 +22,14 @@
 use crate::EngineError;
 use std::collections::HashMap;
 
+/// The largest special-token block this parser will allocate for.
+///
+/// The published file declares 1,000. The cap exists because
+/// `default_num_special_tokens` is a number in a downloaded file that sizes a
+/// `Vec<String>` before anything else validates it: 1,000,000,000 is a ~24 GB
+/// allocation and a process abort rather than an error.
+pub const MAX_SPECIAL_TOKENS: u32 = 1_000_000;
+
 /// The pre-tokenizer split, one piece at a time.
 pub struct TekkenBackend {
     /// Regular token bytes by rank (index == rank).
@@ -68,11 +76,28 @@ impl TekkenBackend {
             .get("pattern")
             .and_then(|v| v.as_str())
             .ok_or_else(|| err("tekken.json config has no 'pattern'".to_string()))?;
-        let n_special = config
+        // Every scalar below is a number in a downloaded file, so each one is
+        // converted with `try_from`: an `as u32` truncates, and a file that
+        // says 2^32 + 1000 would otherwise load with a 1000-token special
+        // block. `default_num_special_tokens` also sizes a `Vec<String>` --
+        // one billion is a ~24 GB allocation and an abort, not an error --
+        // so it is bounded to what a special-token block can plausibly be.
+        let n_special_u64 = config
             .get("default_num_special_tokens")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| err("tekken.json config has no 'default_num_special_tokens'".to_string()))?
-            as u32;
+            .ok_or_else(|| err("tekken.json config has no 'default_num_special_tokens'".to_string()))?;
+        let n_special = u32::try_from(n_special_u64).map_err(|_| {
+            err(format!(
+                "tekken.json default_num_special_tokens {} does not fit a u32",
+                n_special_u64
+            ))
+        })?;
+        if n_special == 0 || n_special > MAX_SPECIAL_TOKENS {
+            return Err(err(format!(
+                "tekken.json default_num_special_tokens {} is outside 1..={}",
+                n_special, MAX_SPECIAL_TOKENS
+            )));
+        }
 
         let vocab = root
             .get("vocab")
@@ -84,11 +109,16 @@ impl TekkenBackend {
         let mut id_to_bytes: Vec<Vec<u8>> = Vec::with_capacity(vocab.len());
         let mut ranks: HashMap<Vec<u8>, u32> = HashMap::with_capacity(vocab.len() * 2);
         for (index, entry) in vocab.iter().enumerate() {
-            let rank = entry
+            let rank_u64 = entry
                 .get("rank")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| err(format!("tekken vocab entry {} has no 'rank'", index)))?
-                as u32;
+                .ok_or_else(|| err(format!("tekken vocab entry {} has no 'rank'", index)))?;
+            let rank = u32::try_from(rank_u64).map_err(|_| {
+                err(format!(
+                    "tekken vocab entry {} declares rank {}, which does not fit a u32",
+                    index, rank_u64
+                ))
+            })?;
             if rank as usize != index {
                 return Err(err(format!(
                     "tekken vocab entry {} declares rank {}; ranks must be dense and in order",
@@ -117,6 +147,19 @@ impl TekkenBackend {
             id_to_bytes.push(bytes);
         }
 
+        let vocab_len = u32::try_from(vocab.len()).map_err(|_| {
+            err(format!("tekken.json 'vocab' has {} entries, which does not fit a u32", vocab.len()))
+        })?;
+        let total_vocab = n_special.checked_add(vocab_len).ok_or_else(|| {
+            err(format!(
+                "tekken.json vocab size {} + {} special tokens overflows a u32",
+                vocab_len, n_special
+            ))
+        })?;
+        if total_vocab == 0 {
+            return Err(err("tekken.json has an empty vocabulary".to_string()));
+        }
+
         let special_entries = root
             .get("special_tokens")
             .and_then(|v| v.as_array())
@@ -125,19 +168,45 @@ impl TekkenBackend {
         let mut special_ids: HashMap<String, u32> = HashMap::new();
         let mut filled = 0usize;
         for entry in special_entries {
-            let rank = entry
+            let rank_u64 = entry
                 .get("rank")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| err("tekken special token has no 'rank'".to_string()))?
-                as u32;
+                .ok_or_else(|| err("tekken special token has no 'rank'".to_string()))?;
+            let rank = u32::try_from(rank_u64).map_err(|_| {
+                err(format!(
+                    "tekken special token rank {} does not fit a u32",
+                    rank_u64
+                ))
+            })?;
             let token = entry
                 .get("token_str")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| err("tekken special token has no 'token_str'".to_string()))?;
+            // An EMPTY special name is not a marker: `scan_specials` would
+            // keep it, and `rest.find("")` is always `Some(0)` with length 0,
+            // so `encode` would never advance.
+            if token.is_empty() {
+                return Err(err(format!(
+                    "tekken special token at rank {} has an empty 'token_str'",
+                    rank
+                )));
+            }
             if rank >= n_special {
                 return Err(err(format!(
                     "tekken special token '{}' has rank {} outside the {}-token special block",
                     token, rank, n_special
+                )));
+            }
+            if special_ids.contains_key(token) {
+                return Err(err(format!(
+                    "tekken special token '{}' is defined more than once (rank {})",
+                    token, rank
+                )));
+            }
+            if !specials[rank as usize].is_empty() {
+                return Err(err(format!(
+                    "tekken special token rank {} is defined more than once ('{}' and '{}')",
+                    rank, specials[rank as usize], token
                 )));
             }
             specials[rank as usize] = token.to_string();
@@ -172,8 +241,16 @@ impl TekkenBackend {
             err(format!("tekken pre-tokenizer pattern is invalid: {}", e))
         })?;
 
-        let bos_id = *special_ids.get("<s>").unwrap_or(&1);
-        let eos_id = *special_ids.get("</s>").unwrap_or(&2);
+        // `bos_id`/`eos_id` are REQUIRED rather than defaulted: a file that
+        // renames or drops `<s>`/`</s>` must be refused by name, not silently
+        // run with a hardcoded 1/2 that would stop on whatever token those ids
+        // happen to be (the Swift side reads these as the turn's stop ids).
+        let bos_id = *special_ids.get("<s>").ok_or_else(|| {
+            err("tekken.json has no '<s>' special token".to_string())
+        })?;
+        let eos_id = *special_ids.get("</s>").ok_or_else(|| {
+            err("tekken.json has no '</s>' special token".to_string())
+        })?;
 
         Ok(Self {
             id_to_bytes,
@@ -193,7 +270,9 @@ impl TekkenBackend {
     }
 
     pub fn vocab_size(&self) -> u32 {
-        self.n_special + self.id_to_bytes.len() as u32
+        // `n_special + vocab.len()` is validated at load (below), so this
+        // cannot overflow; saturating keeps a future caller from trapping.
+        self.n_special.saturating_add(u32::try_from(self.id_to_bytes.len()).unwrap_or(u32::MAX))
     }
 
     pub fn bos_id(&self) -> u32 {
@@ -452,6 +531,96 @@ mod tests {
         // Decoding keeps specials, so the rendered prompt round-trips.
         let ids = tok.encode(rendered).unwrap();
         assert_eq!(tok.decode(&ids).unwrap(), rendered);
+    }
+
+    /// A minimal valid tekken file for the parser's validation tests: three
+    /// specials (`<unk>`, `<s>`, `</s>`) and the 256 single-byte vocab entries
+    /// `from_value` requires.
+    fn minimal_value() -> serde_json::Value {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        fn base64(bytes: &[u8]) -> String {
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+                out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+                out.push(ALPHABET[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    ALPHABET[(((b[1] & 0x0F) << 2) | (b[2] >> 6)) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    ALPHABET[(b[2] & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+        let vocab: Vec<serde_json::Value> = (0..256u32)
+            .map(|b| {
+                serde_json::json!({
+                    "rank": b,
+                    "token_bytes": base64(&[b as u8]),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "config": {
+                "pattern": "\\S+",
+                "default_num_special_tokens": 3
+            },
+            "vocab": vocab,
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>"},
+                {"rank": 1, "token_str": "<s>"},
+                {"rank": 2, "token_str": "</s>"}
+            ]
+        })
+    }
+
+    #[test]
+    fn test_minimal_fixture_loads() {
+        let value = minimal_value();
+        let tok = TekkenBackend::from_value(&value).expect("the minimal fixture loads");
+        assert_eq!(tok.n_special(), 3);
+        assert_eq!(tok.bos_id(), 1);
+        assert_eq!(tok.eos_id(), 2);
+        assert_eq!(tok.vocab_size(), 259);
+    }
+
+    #[test]
+    fn test_an_empty_special_name_is_refused() {
+        let mut value = minimal_value();
+        value["special_tokens"][0]["token_str"] = serde_json::json!("");
+        assert!(TekkenBackend::from_value(&value).is_err());
+    }
+
+    #[test]
+    fn test_a_duplicate_special_name_is_refused() {
+        let mut value = minimal_value();
+        value["special_tokens"][2]["token_str"] = serde_json::json!("<s>");
+        assert!(TekkenBackend::from_value(&value).is_err());
+    }
+
+    #[test]
+    fn test_an_oversized_special_block_is_refused() {
+        let mut value = minimal_value();
+        value["config"]["default_num_special_tokens"] =
+            serde_json::json!(u64::from(u32::MAX) + 1);
+        assert!(TekkenBackend::from_value(&value).is_err());
+        value["config"]["default_num_special_tokens"] = serde_json::json!(1_000_000_000u64);
+        assert!(TekkenBackend::from_value(&value).is_err());
+    }
+
+    #[test]
+    fn test_a_missing_bos_or_eos_is_refused() {
+        let mut no_eos = minimal_value();
+        no_eos["special_tokens"][2]["token_str"] = serde_json::json!("<end>");
+        assert!(TekkenBackend::from_value(&no_eos).is_err());
+        let mut no_bos = minimal_value();
+        no_bos["special_tokens"][1]["token_str"] = serde_json::json!("<start>");
+        assert!(TekkenBackend::from_value(&no_bos).is_err());
     }
 
     #[test]

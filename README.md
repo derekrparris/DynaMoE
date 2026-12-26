@@ -195,7 +195,7 @@ What it supports today:
 | Text turns | Full: prefill, decode, stop handling, prefix reuse, cancellation, thinking levels (`reasoning_effort` low/high/max) |
 | Images | In-app turns and both API protocols: the Pixtral tower is built from the checkpoint's own vision tensors on the first image turn, the span is priced before it is encoded, and an encoded span is cached by content digest |
 | Tools | The v15 dialect (`[TOOL_CALLS]name[ARGS]{json}`), frozen on a complete call through the engine's own path; both API protocols answer a tool request streaming and non-streaming |
-| Device graph | `NemoChonkMetalForward` (22 Metal kernels) runs a block on the GPU; the host graph stays as the reference and the fallback, and the two match at every block on the host's own calibrated bars |
+| Device graph | `NemoChonkMetalForward` (40 Metal kernels) runs a block on the GPU; the host graph stays as the reference and the fallback, and the two match at every block on the host's own calibrated bars |
 | Speculative verify / MTP | Not wired: the checkpoint publishes an MTP head and nothing of it is wired (Phase 7 closed by decision) |
 
 The engine refuses the family by name when the runtime cannot serve a request (no tower for an image, a prompt the cache cannot hold) rather than running the wrong graph. The conformance ledger's one unverified rule is the MXFP8 **activation** quantizer: the host forward runs the BF16-dequantized arm, and the load log names it.
@@ -368,7 +368,7 @@ DynaMoE/
 │   │   ├── Inkling2/               # 23 files: the Inkling 2 runtime (see Model Families)
 │   │   ├── NemoChonk/              # 17 files: the Mistral 5 Nano runtime (see Model Families)
 │   │   └── Subagents/              # 19 files: scheduler, run store, backends, inspector, approvals
-│   ├── DynaMoETests/               # 103 XCTest files: pure logic plus opt-in model-bound cases
+│   ├── DynaMoETests/               # 142 XCTest files: pure logic plus opt-in model-bound cases
 │   └── DynaMoEUITests/              # UI tests
 ├── GeneratedFFI/                   # Auto-generated Swift UniFFI bindings
 │   ├── dynamoe_core.swift           # High-level Swift wrapper around the Rust engine

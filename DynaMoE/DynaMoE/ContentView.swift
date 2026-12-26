@@ -6602,8 +6602,18 @@ struct ContentView: View {
                     turns.append(.init(role: .assistant, text: body))
                     for call in msg.toolCalls ?? [] {
                         guard let output = call.output ?? call.error, !output.isEmpty else { continue }
+                        // A tool result that carries pictures (`view_image`):
+                        // decode its attachments back into `turnImages` and
+                        // write one `[IMG]` placeholder per image first, the
+                        // same order the live continuation uses.
+                        let refs = call.attachments ?? []
+                        let decoded = nemoChonkVision
+                            ? ToolResultImages.turnImages(for: refs, family: .nemoChonk)
+                            : []
+                        turnImages.append(contentsOf: decoded)
                         turns.append(.init(
-                            role: .user, text: output, kind: .toolResult(name: call.name)
+                            role: .user, text: output, kind: .toolResult(name: call.name),
+                            imageCount: decoded.count
                         ))
                     }
                 }
@@ -11525,7 +11535,8 @@ struct ContentView: View {
                     let toolImageFamily = ToolResultImageFamily.resolve(
                         isDeepSeekV41: modelConfig?.isDeepSeekV41Model == true,
                         isInkling2: modelConfig?.isInkling2Model == true,
-                        supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath)
+                        supportsVision: ModelConfig.supportsVision(modelPath: activeLoadedModelPath),
+                        isNemoChonk: modelConfig?.isNemoChonkModel == true
                     )
                     // The RGB buffers for the images a step's results carry, in
                     // transcript order. A ref that cannot be decoded is dropped,
@@ -11585,7 +11596,7 @@ struct ContentView: View {
                             // opener -- and `NemoChonkReply.split` then read the
                             // whole reasoning block as answer text.
                             return (AgentHarness.shared.formatNemoChonkToolResponseTurn(
-                                responses: responses
+                                responses: responses, imageCounts: counts
                             ), "")
                         } else if modelConfig?.isInkling2Model == true {
                             // The checkpoint's own tool message: the tool's name

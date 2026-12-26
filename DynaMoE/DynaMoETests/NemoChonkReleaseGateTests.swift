@@ -717,7 +717,7 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
             throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
         }
-        let port = TestServerPort.nemochonkVisionChat
+        let port = TestServerPort.nemochonkVisionChatOpenAI
         let png = Self.solidPNG(side: 56, r: 255, g: 0, b: 0)
         let base64 = png.base64EncodedString()
         try await withServer(on: port) { _ in
@@ -773,7 +773,7 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
             throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
         }
-        let port = TestServerPort.nemochonkVisionChat
+        let port = TestServerPort.nemochonkVisionChatAnthropic
         let png = Self.solidPNG(side: 56, r: 255, g: 0, b: 0)
         let base64 = png.base64EncodedString()
         try await withServer(on: port) { _ in
@@ -882,7 +882,7 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
             throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
         }
-        let port = TestServerPort.nemochonkDogfood
+        let port = TestServerPort.nemochonkStopSequence
         try await withServer(on: port) { _ in
             let question = "Name three primary colours."
             let stop = "yellow"
@@ -959,7 +959,7 @@ final class NemoChonkReleaseGateTests: XCTestCase {
         guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
             throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
         }
-        let port = TestServerPort.nemochonkDogfood
+        let port = TestServerPort.nemochonkQueueTimeout
         let queueWaitSeconds = 1.0
         try await withServer(
             on: port, settings: [ServerController.queueTimeoutKey: queueWaitSeconds]

@@ -114,10 +114,32 @@ nonisolated public enum NemoChonkToolDialect {
     /// payload is the whole turn. The payload crosses the same sanitizer the
     /// live loop applies, so a rebuild is byte-identical to the prompt the pin
     /// recorded.
+    ///
+    /// `imageCount` is the number of pictures the result carries (a
+    /// `view_image` call): each gets one `[IMG]` placeholder FIRST inside the
+    /// block, in the order the engine expands them -- the same order the
+    /// composer's attachment path writes and the order `NemoChonkVisionPrompt`
+    /// consumes them in.
+    ///
+    /// The payload is escaped HERE, not by the caller, so the live
+    /// continuation and the history rebuild cannot disagree: the rebuild goes
+    /// through `NemoChonkPrompt.render(turn:)` which escapes too (idempotent),
+    /// and a local-file tool's payload takes the NARROW `PromptMarkers` pass
+    /// which leaves this family's markers alone -- so without this the live
+    /// prompt would carry a raw `[INST]` the rebuilt one had neutralized, and
+    /// the pin would break at the first result block.
     public static func resultTurn(
-        payload: String, markers: NemoChonkPromptMarkers = .familyDefault
+        payload: String,
+        imageCount: Int = 0,
+        markers: NemoChonkPromptMarkers = .familyDefault
     ) -> String {
-        markers.beginToolResults + payload + markers.endToolResults
+        let placeholders = imageCount > 0
+            ? String(repeating: NemoChonkVisionMarkers.familyDefault.imagePlaceholder,
+                     count: imageCount)
+            : ""
+        let escaped = NemoChonkPrompt(markers: markers)
+            .escaped(payload, includingImagePlaceholder: true)
+        return markers.beginToolResults + placeholders + escaped + markers.endToolResults
     }
 
     /// One call in the family's own block, for a stored turn whose raw call

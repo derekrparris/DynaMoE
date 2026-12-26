@@ -92,12 +92,15 @@ nonisolated public struct NemoChonkVisionGrid: Sendable, Equatable {
     public var isValid: Bool { tokenRows > 0 && tokenColumns > 0 }
 
     /// Patch rows and columns: two patches per token side.
-    public var patchRows: Int { tokenRows * 2 }
-    public var patchColumns: Int { tokenColumns * 2 }
+    ///
+    /// Saturating rather than trapping: `NemoChonkVisionGrid` has a public
+    /// initializer, so a crafted pair must not crash the process.
+    public var patchRows: Int { tokenRows.multipliedReportingOverflow(by: 2).overflow ? Int.max : tokenRows * 2 }
+    public var patchColumns: Int { tokenColumns.multipliedReportingOverflow(by: 2).overflow ? Int.max : tokenColumns * 2 }
 
     /// The pixel size the encoder is fed: `28 * wt` by `28 * ht`.
-    public var pixelWidth: Int { tokenColumns * 28 }
-    public var pixelHeight: Int { tokenRows * 28 }
+    public var pixelWidth: Int { tokenColumns.multipliedReportingOverflow(by: 28).overflow ? Int.max : tokenColumns * 28 }
+    public var pixelHeight: Int { tokenRows.multipliedReportingOverflow(by: 28).overflow ? Int.max : tokenRows * 28 }
 
     /// Prompt tokens the picture costs: `ht * (wt + 1)`.
     ///
@@ -105,7 +108,9 @@ nonisolated public struct NemoChonkVisionGrid: Sendable, Equatable {
     /// process, and a saturated value still reads as "too many positions" to
     /// every budget below.
     public var promptTokens: Int {
-        let (rows, overflow) = tokenRows.multipliedReportingOverflow(by: tokenColumns + 1)
+        let (columns, columnOverflow) = tokenColumns.addingReportingOverflow(1)
+        guard !columnOverflow else { return Int.max }
+        let (rows, overflow) = tokenRows.multipliedReportingOverflow(by: columns)
         return overflow ? Int.max : rows
     }
 
@@ -173,6 +178,13 @@ nonisolated public enum NemoChonkVisionPixels {
         grid: NemoChonkVisionGrid,
         imageTokenID: Int, breakTokenID: Int, endTokenID: Int
     ) -> [Int] {
+        // The grid's public initializer accepts any Int pair: refuse a
+        // nonsensical one rather than trapping on the reserve or looping
+        // forever.
+        guard grid.tokenRows >= 0, grid.tokenColumns >= 0,
+              grid.tokenRows <= maxPatchSide, grid.tokenColumns <= maxPatchSide else {
+            return []
+        }
         var tokens: [Int] = []
         tokens.reserveCapacity(grid.promptTokens)
         for row in 0..<grid.tokenRows {
@@ -187,6 +199,10 @@ nonisolated public enum NemoChonkVisionPixels {
     public static func imagePositions(
         grid: NemoChonkVisionGrid, imageTokenID: Int
     ) -> [Int] {
+        guard grid.tokenRows >= 0, grid.tokenColumns >= 0,
+              grid.tokenRows <= maxPatchSide, grid.tokenColumns <= maxPatchSide else {
+            return []
+        }
         var positions: [Int] = []
         positions.reserveCapacity(grid.imageTokens)
         for row in 0..<grid.tokenRows {

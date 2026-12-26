@@ -17947,7 +17947,7 @@ inline float nemo_round_e4m3(float value) {
 kernel void nemo_mxfp8_dequantize(
     device const uchar* weight [[buffer(0)]],
     constant uint64_t& weightOffset [[buffer(1)]],
-    device const float* scale [[buffer(2)]],
+    device const uchar* scale [[buffer(2)]],
     constant uint64_t& scaleOffset [[buffer(3)]],
     device ushort* output [[buffer(4)]],
     constant uint32_t& columns [[buffer(5)]],
@@ -17958,7 +17958,11 @@ kernel void nemo_mxfp8_dequantize(
     uint col = gid % columns;
     uint row = gid / columns;
     uint blocks = columns / 32u;
-    float s = scale[(scaleOffset / 4u) + (uint64_t)row * blocks + (col / 32u)];
+    // Byte-addressed, unaligned: safetensors offsets are not guaranteed to be
+    // 4-byte aligned, and the host reads the same F32 values unaligned.
+    float s = read_f32_unaligned(
+        scale + scaleOffset + ((uint64_t)row * blocks + (col / 32u)) * 4u
+    );
     float w = read_bf16_unaligned(weight + weightOffset + (uint64_t)gid * 2u);
     float q = s > 0.0f ? nemo_round_e4m3(w / s) * s : 0.0f;
     output[gid] = (ushort)(as_type<uint>(nemo_round_bf16(q)) >> 16);
@@ -18989,11 +18993,13 @@ kernel void nemo_moe_router(
     threadgroup float* keys = shared + numExperts;
     threadgroup float* warpKey = keys + numExperts;
     threadgroup uint* warpIndex = (threadgroup uint*)(warpKey + 32);
-    device const float* bias = biases + (biasOffset / 4u);
+    device const uchar* biasBytes = (device const uchar*)biases + biasOffset;
     for (uint e = tid; e < numExperts; e += tgSize) {
         float s = 1.0f / (1.0f + exp(-logits[e]));
         scores[e] = s;
-        keys[e] = s + bias[e];
+        // Byte-addressed, unaligned: the router bias is an F32 tensor at a
+        // safetensors offset that need not be 4-byte aligned.
+        keys[e] = s + read_f32_unaligned(biasBytes + (uint64_t)e * 4u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -19088,11 +19094,12 @@ kernel void nemo_moe_router_slots(
     threadgroup float* keys = shared + numExperts;
     threadgroup float* warpKey = keys + numExperts;
     threadgroup uint* warpIndex = (threadgroup uint*)(warpKey + 32);
-    device const float* bias = biases + (biasOffset / 4u);
+    device const uchar* biasBytes = (device const uchar*)biases + biasOffset;
     for (uint e = tid; e < numExperts; e += tgSize) {
         float s = 1.0f / (1.0f + exp(-slotLogits[e]));
         scores[e] = s;
-        keys[e] = s + bias[e];
+        // Byte-addressed, unaligned (see nemo_moe_router).
+        keys[e] = s + read_f32_unaligned(biasBytes + (uint64_t)e * 4u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -20046,6 +20053,9 @@ kernel void nemo_bf16_gemv_rows8_x2(
     if (inDim == 0u || outDim == 0u) return;
     uint firstRow = group * 2u;
     if (firstRow >= outDim) return;
+    // The trailing row of an odd `outDim` has no second row: reading
+    // `wBase + 1 * inDim` there is one row past the weight buffer.
+    bool hasRow1 = (firstRow + 1u) < outDim;
     uint32_t inStride = inputRowStride != 0u ? inputRowStride : inDim;
     uint32_t outStride = outputRowStride != 0u ? outputRowStride : outDim;
     device const ushort* wBase = rawWeightBuffer + (weightOffset / 2) + ((uint64_t)firstRow * inDim);
@@ -20096,7 +20106,9 @@ kernel void nemo_bf16_gemv_rows8_x2(
         b0_6 += (w0_2 * v6.z) + (w0_3 * v6.w);
         a0_7 += (w0_0 * v7.x) + (w0_1 * v7.y);
         b0_7 += (w0_2 * v7.z) + (w0_3 * v7.w);
-        ushort4 w4_1 = load_ushort4_unaligned(wBase + (uint64_t)1u * inDim + base);
+        ushort4 w4_1 = hasRow1
+            ? load_ushort4_unaligned(wBase + (uint64_t)1u * inDim + base)
+            : ushort4(0);
         float w1_0 = bf16_to_fp32(w4_1.x), w1_1 = bf16_to_fp32(w4_1.y);
         float w1_2 = bf16_to_fp32(w4_1.z), w1_3 = bf16_to_fp32(w4_1.w);
         a1_0 += (w1_0 * v0.x) + (w1_1 * v0.y);
@@ -20134,15 +20146,17 @@ kernel void nemo_bf16_gemv_rows8_x2(
         a0_5 += w0 * v5;
         a0_6 += w0 * v6;
         a0_7 += w0 * v7;
-        float w1 = bf16_to_fp32(wBase[(uint64_t)1u * inDim + i]);
-        a1_0 += w1 * v0;
-        a1_1 += w1 * v1;
-        a1_2 += w1 * v2;
-        a1_3 += w1 * v3;
-        a1_4 += w1 * v4;
-        a1_5 += w1 * v5;
-        a1_6 += w1 * v6;
-        a1_7 += w1 * v7;
+        if (hasRow1) {
+            float w1 = bf16_to_fp32(wBase[(uint64_t)1u * inDim + i]);
+            a1_0 += w1 * v0;
+            a1_1 += w1 * v1;
+            a1_2 += w1 * v2;
+            a1_3 += w1 * v3;
+            a1_4 += w1 * v4;
+            a1_5 += w1 * v5;
+            a1_6 += w1 * v6;
+            a1_7 += w1 * v7;
+        }
     }
     float s0_0 = simd_sum(a0_0 + b0_0);
     float s0_1 = simd_sum(a0_1 + b0_1);

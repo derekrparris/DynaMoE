@@ -64,13 +64,20 @@ nonisolated public enum NemoChonkContextBudget {
         config: NemoChonkConfig, budgetGB: Double, ceiling: Int
     ) -> Int {
         let ceiling = max(1, min(ceiling, config.maxPositionEmbeddings))
-        guard budgetGB.isFinite else { return budgetGB.isNaN ? 1 : ceiling }
+        // Only +infinity means "past the ceiling". NaN is a budget nobody
+        // computed and -infinity is no budget at all; both answer the floor.
+        // Huge finite budgets are clamped to the ceiling BEFORE the Int
+        // conversion, which would otherwise trap.
+        if budgetGB.isNaN || budgetGB == -Double.infinity { return 1 }
+        if budgetGB == Double.infinity { return ceiling }
+        guard budgetGB.isFinite else { return 1 }
         let budget = max(0.0, budgetGB * 1_073_741_824)
         let fixed = Double(fixedStateBytes(config))
         let perPosition = Double(hostBytesPerPosition(config))
         guard perPosition > 0 else { return ceiling }
         let affordable = (budget - fixed) / perPosition
         guard affordable >= 1 else { return 1 }
-        return min(ceiling, Int(affordable))
+        guard affordable < Double(ceiling) else { return ceiling }
+        return max(1, min(ceiling, Int(affordable)))
     }
 }

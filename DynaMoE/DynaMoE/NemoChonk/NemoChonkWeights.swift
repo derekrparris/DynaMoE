@@ -89,18 +89,42 @@ nonisolated public struct NemoChonkTensorRef: Sendable, Equatable {
         return result
     }
 
-    /// Bytes per element for the stored dtype.
-    public var elementWidth: Int {
+    /// Whether this tensor's dtype is one the engine reads.
+    ///
+    /// U8 is packed MXFP4 / e8m0 scales, BF16 is every dense weight, F32 the
+    /// router biases and MXFP8 scale banks, F16 is read by the host decoder.
+    /// Anything else is refused by `validate` rather than guessed at: the host
+    /// decoder used to read an unknown dtype as U8 and `elementWidth` defaulted
+    /// to 2, so a renamed or new format would have run with wrong bytes.
+    public var isSupportedDType: Bool {
         let upper = dtype.uppercased()
-        if upper == "U8" || upper.contains("F8") { return 1 }
-        if upper.contains("BF16") || upper.contains("F16") { return 2 }
-        if upper.contains("F32") { return 4 }
-        return 2
+        return upper == "U8" || upper == "BF16" || upper == "F16" || upper == "F32"
     }
 
+    /// Bytes per element for the stored dtype. Unknown dtypes are 0 so no
+    /// arithmetic can silently treat them as two bytes.
+    public var elementWidth: Int {
+        switch dtype.uppercased() {
+        case "U8": return 1
+        case "BF16", "F16": return 2
+        case "F32": return 4
+        default: return 0
+        }
+    }
+
+    /// Number of elements the shape describes, or 0 when the product overflows
+    /// or the shape is not a positive one.
+    ///
+    /// Checked rather than a plain multiply: the shape comes from a downloaded
+    /// shard header, and `Int` overflow traps the process.
     public var elementCount: Int {
         var total = 1
-        for factor in shape { total *= factor }
+        for factor in shape {
+            guard factor >= 0 else { return 0 }
+            let (next, overflow) = total.multipliedReportingOverflow(by: factor)
+            guard !overflow else { return 0 }
+            total = next
+        }
         return total
     }
 }
@@ -270,6 +294,16 @@ nonisolated extension NemoChonkWeightCatalog {
             }
             if ref.shape != shape {
                 problems.append("\(name) is \(ref.shape), expected \(shape)")
+            }
+            if !ref.isSupportedDType {
+                problems.append("unsupported dtype \(name) (\(ref.dtype))")
+            } else if ref.elementWidth > 0 {
+                let (bytes, overflow) = ref.elementCount.multipliedReportingOverflow(
+                    by: ref.elementWidth
+                )
+                if overflow || bytes < 0 {
+                    problems.append("\(name) shape \(ref.shape) does not fit in memory")
+                }
             }
         }
         // The vision tower and the MTP head are optional sidecars: they are

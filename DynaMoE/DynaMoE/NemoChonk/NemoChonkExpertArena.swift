@@ -47,6 +47,9 @@ nonisolated public enum NemoChonkArenaError: Error, Equatable, CustomStringConve
     case shortRead(path: String, offset: Int, wanted: Int, got: Int)
     case unknownExpert(layer: Int, expert: Int)
     case noSlotBuffer
+    /// Every slot is pinned by an in-flight fill, so there is nothing safe to
+    /// evict.
+    case allSlotsPinned
 
     public var description: String {
         switch self {
@@ -60,6 +63,8 @@ nonisolated public enum NemoChonkArenaError: Error, Equatable, CustomStringConve
             return "NemoChonk expert arena: no expert \(expert) in layer \(layer)"
         case .noSlotBuffer:
             return "NemoChonk expert arena has no slot buffer"
+        case .allSlotsPinned:
+            return "NemoChonk expert arena has every slot pinned by an in-flight fill"
         }
     }
 }
@@ -102,11 +107,19 @@ nonisolated public struct NemoChonkExpertSlotGeometry: Sendable, Equatable {
         let hidden = moe.expertHiddenDim
         let latent = moe.expertLatentDim
         guard hidden > 0, latent > 0, latent % 32 == 0, hidden % 32 == 0 else { return nil }
+        // Checked: the geometry is derived from a downloaded `params.json`, and
+        // an unchecked product traps the process instead of refusing.
+        func product(_ a: Int, _ b: Int) -> Int? {
+            let (value, overflow) = a.multipliedReportingOverflow(by: b)
+            return overflow ? nil : value
+        }
+        guard let w1Weight = product(hidden, latent / 2),
+              let w1Scale = product(hidden, latent / 32),
+              let w2Weight = product(latent, hidden / 2),
+              let w2Scale = product(latent, hidden / 32) else { return nil }
         return NemoChonkExpertSlotGeometry(
-            w1WeightBytes: hidden * (latent / 2),
-            w1ScaleBytes: hidden * (latent / 32),
-            w2WeightBytes: latent * (hidden / 2),
-            w2ScaleBytes: latent * (hidden / 32)
+            w1WeightBytes: w1Weight, w1ScaleBytes: w1Scale,
+            w2WeightBytes: w2Weight, w2ScaleBytes: w2Scale
         )
     }
 }
@@ -170,12 +183,20 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
     /// model (whose buffers are slices) falls back to `pread` rather than
     /// addressing the wrong bytes.
     public struct MappedShard: @unchecked Sendable {
-        public let base: UnsafeRawPointer
+        /// The buffer whose storage `base` points into.
+        ///
+        /// Held (not just its pointer) so the mapping outlives the reader: a
+        /// raw `UnsafeRawPointer` to an `MTLBuffer`'s contents dangles the
+        /// moment the buffer is released, and a background fill would then
+        /// `memcpy` from unmapped memory.
+        public let buffer: MTLBuffer
         public let fileOffset: Int
         public let length: Int
 
-        public init(base: UnsafeRawPointer, fileOffset: Int, length: Int) {
-            self.base = base
+        public var base: UnsafeRawPointer { UnsafeRawPointer(buffer.contents()) }
+
+        public init(buffer: MTLBuffer, fileOffset: Int, length: Int) {
+            self.buffer = buffer
             self.fileOffset = fileOffset
             self.length = length
         }
@@ -187,7 +208,22 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
     private let mappedShards: [Int: MappedShard]
     /// Diagnostic seam: fill from the mapped shards with `memcpy` instead of
     /// `pread`. Measured with `testTheMappedExpertFillAgainstThePreadOne`.
-    public var usesMappedRead = true
+    /// Diagnostic seam: fill from the mapped shards with `memcpy` instead of
+    /// `pread`. Read and written under the reader's lock, the same lock
+    /// `read` holds while it copies from the mapping.
+    public var usesMappedRead: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return mappedReadEnabled
+        }
+        set {
+            lock.lock()
+            mappedReadEnabled = newValue
+            lock.unlock()
+        }
+    }
+    private var mappedReadEnabled = true
     private let lock = NSLock()
     private var isClosed = false
 
@@ -264,7 +300,7 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
         let descriptors = self.descriptors
         let paths = self.paths
         let mappedShards = self.mappedShards
-        let usesMappedRead = self.usesMappedRead
+        let usesMappedRead = self.mappedReadEnabled
         let failure = NemoChonkReadFailure()
         let readOne: @Sendable (Int) -> Void = { index in
             let range = ranges[index]
@@ -441,6 +477,14 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// exactly as the old `firstIndex(where: { $0 == nil })` chose.
     private var freeSlots: [Int]
     private var counters = NemoChonkArenaCounters()
+    /// How many in-flight fills hold each slot.
+    ///
+    /// A `beginPrefill` reservation is only a name in the slot table until the
+    /// bytes arrive: a concurrent `slot()` or `evictAll()` could otherwise
+    /// reuse a slot while the background read is still writing it (the lock is
+    /// dropped for the read). A pinned slot is never chosen as an eviction
+    /// victim, and `evictAll` leaves it alone.
+    private var slotPins: [Int]
 
     /// Diagnostic seam: do the lookup the way the arena did before the
     /// index, with a linear scan of the slot table and an O(n) LRU move.
@@ -450,7 +494,35 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     /// nothing else, which is what makes the win measurable on a machine whose
     /// run-to-run drift (3.54-3.80 s for the same 256 positions) is wider than
     /// the win itself.
-    public var usesLinearLookup = false
+    /// Read and written under the arena's lock, and turning it ON rebuilds
+    /// `linearOrder` from the slot table: the seam used to be a bare stored
+    /// property, so flipping it on a POPULATED arena left the linear order
+    /// empty while every slot was occupied -- `take` then found no free slot
+    /// and no victim and refused every miss with `allSlotsPinned`.
+    public var usesLinearLookup: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return linearLookupEnabled
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            linearLookupEnabled = newValue
+            if newValue {
+                // Most recently used first: the intrusive list's head is the
+                // most recent, so walk it from the head.
+                var order: [(layer: Int, expert: Int)] = []
+                var slot = lruHead
+                while slot >= 0 {
+                    order.append((slotLayer[slot], slotExpert[slot]))
+                    slot = lruNext[slot]
+                }
+                linearOrder = order
+            }
+        }
+    }
+    private var linearLookupEnabled = false
     /// The linear arm's LRU order, most recently used first -- the array the
     /// arena kept before the intrusive list. Only touched while
     /// `usesLinearLookup` is on.
@@ -502,6 +574,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         self.lruPrev = Array(repeating: -1, count: capacity)
         self.lruNext = Array(repeating: -1, count: capacity)
         self.freeSlots = Array((0..<capacity).reversed())
+        self.slotPins = Array(repeating: 0, count: capacity)
     }
 
     /// The dictionary key for one (layer, expert) pair.
@@ -543,9 +616,19 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
 
     /// The slot holding (layer, expert), if any, marking it most recently used.
     public func resident(layer: Int, expert: Int) -> Int? {
+        resident(layer: layer, expert: expert, countingHit: true)
+    }
+
+    /// `resident(layer:expert:)`, optionally without counting a hit.
+    ///
+    /// The batched prefill path counts its misses and hits in `beginPrefill`
+    /// (a miss for a reservation, a hit for an expert already resident), and
+    /// the grouped encode that follows looks the same slots up again. Counting
+    /// those second lookups too reported a cold block as 50% hit rate.
+    public func resident(layer: Int, expert: Int, countingHit: Bool) -> Int? {
         lock.lock()
         defer { lock.unlock() }
-        if usesLinearLookup {
+        if linearLookupEnabled {
             guard let index = linearOrder.firstIndex(where: {
                 $0.layer == layer && $0.expert == expert
             }) else { return nil }
@@ -554,12 +637,12 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             guard let slot = slotLayer.indices.first(where: {
                 slotLayer[$0] == layer && slotExpert[$0] == expert
             }) else { return nil }
-            counters.hits += 1
+            if countingHit { counters.hits += 1 }
             return slot
         }
         guard let slot = slotByPair[pairKey(layer, expert)] else { return nil }
         touch(slot)
-        counters.hits += 1
+        if countingHit { counters.hits += 1 }
         return slot
     }
 
@@ -567,7 +650,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public func isResident(layer: Int, expert: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if usesLinearLookup {
+        if linearLookupEnabled {
             return slotLayer.indices.contains { slotLayer[$0] == layer && slotExpert[$0] == expert }
         }
         return slotByPair[pairKey(layer, expert)] != nil
@@ -575,9 +658,14 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
 
     /// The slot to fill for (layer, expert): an empty one, or the least
     /// recently used one (counted as an eviction).
-    private func take(layer: Int, expert: Int) -> Int {
+    /// The slot to fill for (layer, expert): an empty one, or the least
+    /// recently used UNPINNED one (counted as an eviction).
+    ///
+    /// Returns nil only when every slot is pinned by an in-flight fill. Callers
+    /// that hold no pins (the serial path) therefore never see nil.
+    private func take(layer: Int, expert: Int) -> Int? {
         let slot: Int
-        if usesLinearLookup {
+        if linearLookupEnabled {
             // The old form: first free slot by scan, else the tail of an
             // array-ordered LRU list.
             if let empty = slotLayer.firstIndex(where: { $0 < 0 }) {
@@ -586,10 +674,26 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                 linearOrder.insert((layer, expert), at: 0)
                 return empty
             }
-            let victim = linearOrder.removeLast()
-            let slot = slotLayer.indices.first(where: {
+            // Walk the linear LRU order from its tail for the first entry
+            // whose slot is not pinned.
+            var victimIndex: Int?
+            for index in stride(from: linearOrder.count - 1, through: 0, by: -1) {
+                let entry = linearOrder[index]
+                let slot = slotLayer.indices.first(where: {
+                    slotLayer[$0] == entry.layer && slotExpert[$0] == entry.expert
+                })
+                if let slot, slotPins[slot] == 0 {
+                    victimIndex = index
+                    break
+                }
+            }
+            guard let victimIndex else { return nil }
+            let victim = linearOrder[victimIndex]
+            guard let slot = slotLayer.indices.first(where: {
                 slotLayer[$0] == victim.layer && slotExpert[$0] == victim.expert
-            }) ?? 0
+                    && slotPins[$0] == 0
+            }) else { return nil }
+            linearOrder.remove(at: victimIndex)
             slotLayer[slot] = layer
             slotExpert[slot] = expert
             linearOrder.insert((layer, expert), at: 0)
@@ -598,22 +702,30 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         }
         if let free = freeSlots.popLast() {
             slot = free
-        } else if lruTail >= 0 {
-            slot = lruTail
+        } else if let victim = leastRecentlyUsedUnpinnedSlot() {
+            slot = victim
             slotByPair.removeValue(forKey: pairKey(slotLayer[slot], slotExpert[slot]))
             detach(slot)
             counters.evictions += 1
         } else {
-            // capacity is at least 1 and the free list is empty, so this is
-            // unreachable; slot 0 keeps the reservation in range rather than
-            // trapping.
-            slot = 0
+            return nil
         }
         slotLayer[slot] = layer
         slotExpert[slot] = expert
         slotByPair[pairKey(layer, expert)] = slot
         pushFront(slot)
         return slot
+    }
+
+    /// The least recently used slot that no in-flight fill is holding, walking
+    /// the LRU list from the tail. nil when every resident slot is pinned.
+    private func leastRecentlyUsedUnpinnedSlot() -> Int? {
+        var candidate = lruTail
+        while candidate >= 0 {
+            if slotPins[candidate] == 0 { return candidate }
+            candidate = lruPrev[candidate]
+        }
+        return nil
     }
 
     /// One expert's slot, filling it from the shard files on a miss.
@@ -623,11 +735,12 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public func slot(
         layer: Int, expert: Int,
         offsets: NemoChonkExpertOffsets,
-        reader: NemoChonkArenaShardReader
+        reader: NemoChonkArenaShardReader,
+        countingHit: Bool = true
     ) throws -> Int {
         lock.lock()
         defer { lock.unlock() }
-        if let hit = resident(layer: layer, expert: expert) { return hit }
+        if let hit = resident(layer: layer, expert: expert, countingHit: countingHit) { return hit }
         counters.misses += 1
         if recordsMissComposition {
             let key = layer * 65_536 + expert
@@ -637,7 +750,12 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                 counters.refetchMisses += 1
             }
         }
-        let slot = take(layer: layer, expert: expert)
+        guard let slot = take(layer: layer, expert: expert) else {
+            // Every slot is pinned by an in-flight fill. Refuse rather than
+            // evicting one: the background read is still writing it.
+            counters.misses -= 1
+            throw NemoChonkArenaError.allSlotsPinned
+        }
         let base = slotBuffer.contents().advanced(by: slot * geometry.slotBytes)
         if usesCoalescedExpertRead, let one = offsets.coalescedRange(geometry: geometry) {
             if skipsExpertFill { return slot }
@@ -702,6 +820,9 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public struct PendingFill: @unchecked Sendable {
         let ranges: [NemoChonkArenaShardReader.Range]
         let reader: NemoChonkArenaShardReader
+        /// The slots this fill reserved and pinned. `finishPrefill` unpins them
+        /// when the read has landed (or failed).
+        let slots: [Int]
     }
 
     /// Reserves a slot for every miss of `experts` and returns the ranges to
@@ -718,9 +839,20 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         var pending: [(slot: Int, offsets: NemoChonkExpertOffsets)] = []
         var seen = Set<Int>()
         for expert in experts where seen.insert(expert).inserted {
-            if pending.count >= capacity { break }
             guard let resolved = offsets(expert) else { continue }
-            if isResident(layer: layer, expert: expert) { continue }
+            // Already resident: a hit, counted once here (the encode that
+            // follows looks the slot up again without counting).
+            if resident(layer: layer, expert: expert, countingHit: false) != nil {
+                counters.hits += 1
+                continue
+            }
+            // Never reserve more slots than the arena has: a reservation past
+            // capacity would evict one of this same fill's earlier slots.
+            if pending.count >= capacity { break }
+            guard let slot = take(layer: layer, expert: expert) else { break }
+            // Pin the slot so no concurrent `slot()`/`evictAll()` can reuse it
+            // while the background read writes it.
+            slotPins[slot] += 1
             counters.misses += 1
             if recordsMissComposition {
                 let key = layer * 65_536 + expert
@@ -730,10 +862,16 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                     counters.refetchMisses += 1
                 }
             }
-            pending.append((take(layer: layer, expert: expert), resolved))
+            pending.append((slot, resolved))
         }
         lock.unlock()
-        guard !pending.isEmpty, !skipsExpertFill else { return nil }
+        guard !pending.isEmpty, !skipsExpertFill else {
+            if !pending.isEmpty {
+                // skipsExpertFill: the reservation is still a pin.
+                unpin(pending.map(\.slot))
+            }
+            return nil
+        }
 
         let base = slotBuffer.contents()
         var ranges: [NemoChonkArenaShardReader.Range] = []
@@ -764,7 +902,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                 destination: slotBase.advanced(by: geometry.w2ScaleOffset),
                 length: geometry.w2ScaleBytes))
         }
-        return PendingFill(ranges: ranges, reader: reader)
+        return PendingFill(ranges: ranges, reader: reader, slots: pending.map(\.slot))
     }
 
     /// Reads a pending fill's ranges and updates the arena's counters.
@@ -774,9 +912,10 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         do {
             read = try fill.reader.read(fill.ranges)
         } catch {
-            // A reservation whose bytes never arrived must not read as a
-            // resident expert: the next lookup would be a HIT on another
-            // expert's weights.
+            // The fill failed: its slots are not residents and must not read
+            // as such. Drop the pin first, then evict (which also leaves any
+            // OTHER in-flight fill's pins alone).
+            unpin(fill.slots)
             evictAll()
             throw error
         }
@@ -784,6 +923,18 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         counters.preadNanoseconds += DispatchTime.now().uptimeNanoseconds - started
         counters.bytesRead += UInt64(read)
         lock.unlock()
+        unpin(fill.slots)
+    }
+
+    /// Releases the pins `beginPrefill` took on `slots`.
+    private func unpin(_ slots: [Int]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for slot in slots where slot >= 0 && slot < slotPins.count {
+            if slotPins[slot] > 0 {
+                slotPins[slot] -= 1
+            }
+        }
     }
 
     /// Fills every expert of a block in ONE parallel read, so the existing
@@ -810,18 +961,31 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
         try finishPrefill(fill)
     }
 
+    /// Drops every resident slot that no in-flight fill holds.
+    ///
+    /// A pinned slot (one a background `finishPrefill` is still writing) is
+    /// kept: clearing it would hand its bytes to another expert while the
+    /// read is landing.
     public func evictAll() {
         lock.lock()
         defer { lock.unlock() }
-        slotLayer = Array(repeating: -1, count: capacity)
-        slotExpert = Array(repeating: -1, count: capacity)
-        slotByPair.removeAll(keepingCapacity: true)
-        lruPrev = Array(repeating: -1, count: capacity)
-        lruNext = Array(repeating: -1, count: capacity)
-        lruHead = -1
-        lruTail = -1
-        freeSlots = Array((0..<capacity).reversed())
-        linearOrder.removeAll(keepingCapacity: true)
+        for slot in 0..<capacity where slotPins[slot] == 0 {
+            slotLayer[slot] = -1
+            slotExpert[slot] = -1
+            lruPrev[slot] = -1
+            lruNext[slot] = -1
+        }
+        slotByPair = slotByPair.filter { slotPins[$0.value] > 0 }
+        // Rebuild the LRU list over the kept (pinned) slots, in index order.
+        let kept = (0..<capacity).filter { slotPins[$0] > 0 }
+        lruHead = kept.first ?? -1
+        lruTail = kept.last ?? -1
+        for (index, slot) in kept.enumerated() {
+            lruPrev[slot] = index == 0 ? -1 : kept[index - 1]
+            lruNext[slot] = index == kept.count - 1 ? -1 : kept[index + 1]
+        }
+        freeSlots = Array((0..<capacity).filter { slotPins[$0] == 0 }.reversed())
+        linearOrder = kept.map { (layer: slotLayer[$0], expert: slotExpert[$0]) }
     }
 
     /// Zeroes the counters and the touched-pair set, so a warm pass can be

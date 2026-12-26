@@ -206,14 +206,22 @@ final class NemoChonkHostForwardTests: XCTestCase {
         XCTAssertLessThanOrEqual(block0Diff.max, 0.02, "block 0 streams: max abs diff \(block0Diff.max)")
 
         // 3b. Block 0's GDP stages, the finest localization the dump holds.
-        if let stages = dump["gdpStages"] as? [String: Any] {
-            for (stage, bar) in [("conv", 1e-4), ("alpha", 1e-4), ("beta", 1e-4),
-                                 ("out", 1e-5), ("gated", 4e-3)] {
-                guard let expected = stages[stage] as? [NSNumber],
-                      let actual = gdpStages[stage] else { continue }
-                let diff = absDiff(actual, expected.map { $0.floatValue })
-                XCTAssertLessThanOrEqual(diff.max, Float(bar), "block 0 GDP \(stage): max \(diff.max)")
-            }
+        let stages = try XCTUnwrap(
+            dump["gdpStages"] as? [String: Any],
+            "the dump has no gdpStages: regenerate it with Tools/nemochonk_goldens.py"
+        )
+        for (stage, bar) in [("conv", 1e-4), ("alpha", 1e-4), ("beta", 1e-4),
+                             ("out", 1e-5), ("gated", 4e-3)] {
+            // Every stage the dump carries must have been captured; a missing
+            // key used to `continue` silently and skip the gate.
+            let expected = try XCTUnwrap(
+                stages[stage] as? [NSNumber], "the dump's gdpStages has no '\(stage)'"
+            )
+            let actual = try XCTUnwrap(
+                gdpStages[stage], "block 0 GDP stage '\(stage)' was not captured"
+            )
+            let diff = absDiff(actual, expected.map { $0.floatValue })
+            XCTAssertLessThanOrEqual(diff.max, Float(bar), "block 0 GDP \(stage): max \(diff.max)")
         }
 
         // 4. The router: the selected SET may differ by at most 2 experts (a
@@ -258,7 +266,9 @@ final class NemoChonkHostForwardTests: XCTestCase {
         // ReLU, the wrong weights_scale, a missing LayerNorm) is O(1).
         let expectedScoreValues = expectedScores.map { $0.floatValue }
         var worstScoreRelative: Float = 0
+        XCTAssertEqual(actualScores.count, expectedScoreValues.count, "actualScores and expectedScoreValues differ in length")
         for i in 0..<min(actualScores.count, expectedScoreValues.count) {
+
             let relative = abs(actualScores[i] - expectedScoreValues[i])
                 / max(abs(expectedScoreValues[i]), 1e-3)
             worstScoreRelative = max(worstScoreRelative, relative)

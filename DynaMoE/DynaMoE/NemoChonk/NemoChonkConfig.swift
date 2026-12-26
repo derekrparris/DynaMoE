@@ -76,6 +76,13 @@ nonisolated struct NemoChonkJSON {
 
     var keys: Set<String> { Set(raw.keys) }
 
+    /// An integer value, or nil when the JSON value is not one.
+    ///
+    /// Every numeric path goes through `Int(exactly:)` on the `Double` value:
+    /// `NSNumber.int64Value` WRAPS an out-of-range double (1e30 becomes
+    /// `Int64.min`), so a JSON number that no Int can hold would otherwise
+    /// decode as a plausible negative geometry. A boolean, a fractional number
+    /// and a non-finite number are all nil.
     func int(_ key: String) -> Int? {
         guard let value = raw[key] else { return nil }
         // A JSON `true` arrives as `__NSCFBoolean`, which bridges to the integer
@@ -83,24 +90,41 @@ nonisolated struct NemoChonkJSON {
         // refused before any numeric conversion rather than read as 1.
         if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
         if let i = value as? Int { return i }
-        if let d = value as? Double { return Int(exactly: d) }
         if let n = value as? NSNumber {
-            let wide = n.int64Value
-            guard wide >= Int64(Int.min), wide <= Int64(Int.max) else { return nil }
-            return Int(wide)
+            let d = n.doubleValue
+            guard d.isFinite else { return nil }
+            return Int(exactly: d)
+        }
+        if let d = value as? Double {
+            guard d.isFinite else { return nil }
+            return Int(exactly: d)
         }
         if let s = value as? String { return Int(s) }
         return nil
     }
 
+    /// A float value, or nil when the JSON value is not a finite number.
+    ///
+    /// NaN and the infinities are refused: JSON has no spelling for them, so
+    /// they can only come from a parser quirk or a string, and a geometry field
+    /// set to `inf` would flow into every derived count unchecked.
     func float(_ key: String) -> Float? {
         guard let value = raw[key] else { return nil }
         if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
-        if let f = value as? Float { return f }
-        if let d = value as? Double { return Float(d) }
-        if let n = value as? NSNumber { return n.floatValue }
-        if let s = value as? String, let f = Float(s) { return f }
-        return nil
+        let parsed: Float?
+        if let f = value as? Float {
+            parsed = f
+        } else if let n = value as? NSNumber {
+            parsed = n.floatValue
+        } else if let d = value as? Double {
+            parsed = Float(d)
+        } else if let s = value as? String {
+            parsed = Float(s)
+        } else {
+            parsed = nil
+        }
+        guard let parsed, parsed.isFinite else { return nil }
+        return parsed
     }
 
     func bool(_ key: String) -> Bool? {
@@ -729,7 +753,7 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             }
         }
 
-        return NemoChonkConfig(
+        let config = NemoChonkConfig(
             dim: dim, nLayers: nLayers, headDim: headDim, hiddenDim: hiddenDim,
             nHeads: nHeads, nKVHeads: nKVHeads, ropeTheta: ropeTheta, normEps: normEps,
             vocabSize: vocabSize, tiedEmbeddings: tiedEmbeddings,
@@ -739,6 +763,126 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             wideResidual: wideResidual, quantization: quantization, vision: vision,
             mtp: mtp, blocks: blocks, blocksOfSublayers: blocksOfSublayers
         )
+        // Every derived count downstream (buffer sizes, loops, tensor shapes,
+        // arena capacities) assumes a positive, in-range geometry. Validate it
+        // here, by name, rather than letting a negative or absurd value trap
+        // or hang later in the forward.
+        try config.validate()
+        return config
+    }
+
+    /// Refuses a geometry the forward cannot run, naming the field.
+    ///
+    /// The forward indexes arrays by these values and computes shapes from
+    /// them, so a negative or zero width is a crash path and a bad divisor
+    /// (`% 32`, `% 4`) is a shape disagreement between `requiredTensors` and
+    /// the kernels. The published checkpoint satisfies every rule here; this
+    /// is the fail-closed pass for a downloaded or hand-edited `params.json`.
+    func validate() throws {
+        func requirePositive(_ value: Int, _ field: String) throws {
+            guard value > 0 else {
+                throw NemoChonkConfigError.invalidField(field, "\(value): must be positive")
+            }
+        }
+        func requireMultiple(_ value: Int, of divisor: Int, _ field: String) throws {
+            guard value > 0, value % divisor == 0 else {
+                throw NemoChonkConfigError.invalidField(
+                    field, "\(value): must be a positive multiple of \(divisor)"
+                )
+            }
+        }
+        try requirePositive(dim, "dim")
+        try requirePositive(nLayers, "n_layers")
+        try requirePositive(headDim, "head_dim")
+        try requirePositive(hiddenDim, "hidden_dim")
+        try requirePositive(nHeads, "n_heads")
+        try requirePositive(nKVHeads, "n_kv_heads")
+        try requirePositive(vocabSize, "vocab_size")
+        try requirePositive(maxPositionEmbeddings, "max_position_embeddings")
+        try requirePositive(blocks.count, "hybrid_layer_pattern")
+        try requireMultiple(dim, of: 32, "dim")
+        try requireMultiple(hiddenDim, of: 32, "hidden_dim")
+        // The MXFP8 qscale of `wo` is `[dim, (n_heads * head_dim) / 32]`, so
+        // the query width is the multiple of 32 (head_dim itself need not be).
+        let (queryWidth, queryOverflow) = nHeads.multipliedReportingOverflow(by: headDim)
+        guard !queryOverflow else {
+            throw NemoChonkConfigError.invalidField(
+                "n_heads", "\(nHeads) * head_dim \(headDim) does not fit"
+            )
+        }
+        try requireMultiple(queryWidth, of: 32, "n_heads * head_dim")
+        // The sparse attention writes ONE KV head (`NemoChonkSparseState` sizes
+        // k/v as `maxPositions * headDim` and the writer writes
+        // `kvHeads * headDim` at `position * headDim`), and the Metal store-rows
+        // kernel assumes it too.
+        guard nKVHeads == 1 else {
+            throw NemoChonkConfigError.invalidField(
+                "n_kv_heads", "\(nKVHeads): this decoder implements single-KV-head (MQA) sparse attention"
+            )
+        }
+        guard nHeads % nKVHeads == 0 else {
+            throw NemoChonkConfigError.invalidField(
+                "n_heads", "\(nHeads) is not a multiple of n_kv_heads \(nKVHeads)"
+            )
+        }
+        try requirePositive(dsa.topk, "dsa.topk")
+        try requirePositive(dsa.nHeads, "dsa.n_heads")
+        try requirePositive(dsa.headDim, "dsa.head_dim")
+        try requirePositive(moe.numExperts, "moe.num_experts")
+        try requirePositive(moe.numExpertsPerTok, "moe.num_experts_per_tok")
+        guard moe.numExpertsPerTok <= moe.numExperts else {
+            throw NemoChonkConfigError.invalidField(
+                "moe.num_experts_per_tok",
+                "\(moe.numExpertsPerTok): cannot exceed moe.num_experts \(moe.numExperts)"
+            )
+        }
+        try requirePositive(moe.expertHiddenDim, "moe.expert_hidden_dim")
+        try requirePositive(moe.expertLatentDim, "moe.expert_latent_dim")
+        try requireMultiple(moe.expertHiddenDim, of: 32, "moe.expert_hidden_dim")
+        try requireMultiple(moe.expertLatentDim, of: 32, "moe.expert_latent_dim")
+        try requirePositive(gdp.nQKHeads, "gdp.n_qk_heads")
+        try requirePositive(gdp.nVHeads, "gdp.n_v_heads")
+        try requirePositive(gdp.qkHeadDim, "gdp.qk_head_dim")
+        try requirePositive(gdp.vHeadDim, "gdp.v_head_dim")
+        try requirePositive(gdp.numHouseholder, "gdp.num_householder")
+        try requireMultiple(gdp.qkHeadDim, of: 4, "gdp.qk_head_dim")
+        // The Householder loop reads one k per (vHead, step) and the state is
+        // indexed `[vHeads][vHeadDim][qkHeadDim]`; the published geometry has
+        // equal counts, and the Metal kernels assume it.
+        guard gdp.nQKHeads == gdp.nVHeads else {
+            throw NemoChonkConfigError.invalidField(
+                "gdp.n_qk_heads", "\(gdp.nQKHeads): must equal gdp.n_v_heads \(gdp.nVHeads)"
+            )
+        }
+        // The Metal convolution is hardcoded to a width-4 filter; the host form
+        // reads `conv_kernel_size - 1` history slots.
+        guard gdp.convKernelSize == 4 else {
+            throw NemoChonkConfigError.invalidField(
+                "gdp.conv_kernel_size", "\(gdp.convKernelSize): this decoder implements the width-4 convolution"
+            )
+        }
+        try requirePositive(wideResidual.numResiduals, "residual.wide_residual.num_residuals")
+        // The Metal wide-residual kernels hold `float factor[8]`.
+        guard wideResidual.numResiduals <= 8 else {
+            throw NemoChonkConfigError.invalidField(
+                "residual.wide_residual.num_residuals",
+                "\(wideResidual.numResiduals): at most 8 residual streams"
+            )
+        }
+        if let vision {
+            try requirePositive(vision.imageTokenID + 1, "vision_encoder.image_token_id")
+            try requirePositive(vision.imageBreakTokenID + 1, "vision_encoder.image_break_token_id")
+            try requirePositive(vision.imageEndTokenID + 1, "vision_encoder.image_end_token_id")
+            try requirePositive(vision.intermediateSize, "vision_encoder.intermediate_size")
+            try requirePositive(vision.numHiddenLayers, "vision_encoder.num_hidden_layers")
+            try requirePositive(vision.numAttentionHeads, "vision_encoder.num_attention_heads")
+            try requirePositive(vision.spatialMergeSize, "vision_encoder.spatial_merge_size")
+            try requirePositive(vision.hiddenSize, "vision_encoder.hidden_size")
+            try requirePositive(vision.numChannels, "vision_encoder.num_channels")
+            try requirePositive(vision.imageSize, "vision_encoder.image_size")
+            try requirePositive(vision.maxImageSize, "vision_encoder.max_image_size")
+            try requirePositive(vision.patchSize, "vision_encoder.patch_size")
+        }
     }
 
     // MARK: Pattern

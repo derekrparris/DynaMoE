@@ -169,7 +169,9 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
     /// preflight's to make and it names the prompt.
     public func affordableContextLength(budgetGB: Double) -> Int {
         guard refusal == nil else { return 1 }
-        guard budgetGB.isFinite else { return budgetGB.isNaN ? 1 : contextLength }
+        if budgetGB.isNaN || budgetGB == -Double.infinity { return 1 }
+        if budgetGB == Double.infinity { return contextLength }
+        guard budgetGB.isFinite else { return 1 }
         let budget = max(0.0, budgetGB * 1_073_741_824)
         func fits(_ positions: Int) -> Bool {
             Double(fixedBytes(positions: positions)) - Double(denseWeightBytes) <= budget
@@ -214,55 +216,97 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
         var head = 0
         var vision = 0
         var mtp = 0
+        var unrepresentable = false
         if let catalog {
             for (name, _) in NemoChonkWeightCatalog.requiredTensors(config: config) {
                 guard let ref = catalog.tensor(name) else { continue }
                 let bytes = Int(clamping: ref.byteLength)
                 if NemoChonkContextBudget.isRoutedExpert(name) {
-                    routed += bytes
+                    guard let next = Self.sum([routed, bytes]) else {
+                        unrepresentable = true
+                        break
+                    }
+                    routed = next
                 } else {
-                    dense += bytes
+                    guard let next = Self.sum([dense, bytes]) else {
+                        unrepresentable = true
+                        break
+                    }
+                    dense = next
                     if name == "output.weight" { head = bytes }
                 }
             }
             // One expert's slot: its two packed matrices and both scale banks.
             // Summed from the first expert's own tensors, which is the same
             // number as the routed total divided by the expert count.
-            let expertCount = config.moe.numExperts * config.moeBlockIndices.count
-            if expertCount > 0 { perExpert = routed / expertCount }
+            let expertCount = Self.product([config.moe.numExperts, config.moeBlockIndices.count]) ?? 0
+            if expertCount > 0, !unrepresentable { perExpert = routed / expertCount }
             for (name, ref) in catalog.tensors {
                 let bytes = Int(clamping: ref.byteLength)
                 if name.hasPrefix("vision_encoder.") || name.hasPrefix("vision_language_adapter.")
                     || name.hasPrefix("patch_merger.") || name.hasPrefix("pre_mm_projector_norm.") {
-                    vision += bytes
+                    guard let next = Self.sum([vision, bytes]) else {
+                        unrepresentable = true
+                        break
+                    }
+                    vision = next
                 } else if name.hasPrefix("mtp_") {
-                    mtp += bytes
+                    guard let next = Self.sum([mtp, bytes]) else {
+                        unrepresentable = true
+                        break
+                    }
+                    mtp = next
                 }
             }
         } else {
             for (name, shape) in NemoChonkWeightCatalog.requiredTensors(config: config) {
-                let elements = shape.reduce(1) { $0 * max(1, $1) }
-                // The stored widths: BF16 dense (2 bytes), packed MXFP4 routed
-                // experts (0.5 bytes per logical value) plus one e8m0 scale per
-                // 32, and the MXFP8 scale banks (1 byte per 32 columns).
-                let bytes: Int
-                if name.hasSuffix(".qscale_weight") || name.hasSuffix("_scale") {
+                // The required shapes are the STORED ones: a routed expert's
+                // `w1.weight` is already `[hidden, latent / 2]` (packed MXFP4
+                // bytes) and its `weight_scale` is `[hidden, latent / 32]`
+                // (one e8m0 byte per block). The fallback used to halve the
+                // routed weight a second time and charge the F32 `qscale_weight`
+                // banks one byte per element.
+                let elements = Self.product(shape.map { max(1, $0) })
+                guard let elements else {
+                    unrepresentable = true
+                    break
+                }
+                let bytes: Int?
+                if name.hasSuffix(".qscale_weight") {
+                    // MXFP8 scale banks are stored F32 (4 bytes).
+                    bytes = Self.product([elements, 4])
+                } else if name.hasSuffix("_scale") {
+                    // Routed experts' e8m0 weight_scale is one byte per block.
                     bytes = elements
                 } else if NemoChonkContextBudget.isRoutedExpert(name) {
-                    bytes = (elements + 1) / 2
+                    // Already packed: two nibbles per byte.
+                    bytes = elements
                 } else {
-                    bytes = elements * 2
+                    // Dense weights are BF16.
+                    bytes = Self.product([elements, 2])
+                }
+                guard let bytes else {
+                    unrepresentable = true
+                    break
                 }
                 if NemoChonkContextBudget.isRoutedExpert(name) {
-                    routed += bytes
+                    guard let next = Self.sum([routed, bytes]) else {
+                        unrepresentable = true
+                        break
+                    }
+                    routed = next
                 } else {
-                    dense += bytes
+                    guard let next = Self.sum([dense, bytes]) else {
+                        unrepresentable = true
+                        break
+                    }
+                    dense = next
                     if name == "output.weight" { head = bytes }
                 }
             }
             // One expert's slot: its two packed matrices and both scale banks.
-            let expertCount = config.moe.numExperts * config.moeBlockIndices.count
-            if expertCount > 0 { perExpert = routed / expertCount }
+            let expertCount = Self.product([config.moe.numExperts, config.moeBlockIndices.count]) ?? 0
+            if expertCount > 0, !unrepresentable { perExpert = routed / expertCount }
         }
 
         var plan = NemoChonkMemoryPlan(
@@ -277,7 +321,7 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
             headWeightBytes: head
         )
         // A term that does not fit an Int is a refusal by name, not a trap.
-        if perPosition <= 0 || fixed < 0 || dense < 0 || routed < 0 {
+        if unrepresentable || perPosition <= 0 || fixed < 0 || dense < 0 || routed < 0 {
             plan.refusal = "the checkpoint's geometry does not price into a memory plan"
         }
         return plan
@@ -296,6 +340,7 @@ nonisolated public struct NemoChonkMemoryPlan: Sendable, Equatable {
             + "(\(expertSlots) slot(s) resident, \(gb(bytesPerExpertSlot)) each), "
             + "head \(gb(headWeightBytes)), "
             + "vision \(gb(visionWeightBytes)), mtp \(gb(mtpWeightBytes))"
+            + (refusal.map { ", REFUSED: \($0)" } ?? "")
     }
 }
 
@@ -320,7 +365,26 @@ nonisolated public enum NemoChonkArenaCapacity {
     /// task.
     public static let overrideDefaultsKey = "dynamoe_nemochonk_arena_slots"
 
-    /// Whether an arena this big can host one routed visit's experts at all.
+    /// The smallest arena the batched prefill path can run on.
+    ///
+    /// A prefill block runs up to `NemoChonkTurnRunner.prefillBlockWidth`
+    /// positions and each routes to `numExpertsPerTok` experts, so one block
+    /// can touch `prefillBlockWidth * numExpertsPerTok` DISTINCT (layer,
+    /// expert) pairs (80 on the published checkpoint: 8 positions x 10).
+    /// An arena below that evicts slots whose offsets are already captured in
+    /// the block's `banks` array, and the GPU reads another expert's weights as
+    /// a plausible number with no error anywhere.
+    public static func minimumBlockSlots(
+        numExpertsPerTok: Int,
+        blockWidth: Int? = nil
+    ) -> Int {
+        let width = blockWidth ?? NemoChonkTurnRunner.prefillBlockWidth
+        let experts = max(1, numExpertsPerTok)
+        let (product, overflow) = experts.multipliedReportingOverflow(by: max(1, width))
+        return overflow ? Int.max : product
+    }
+
+    /// Whether an arena this big can host one routed block's experts at all.
     public static func holdsOneVisit(ceilingSlots: Int, minimum: Int) -> Bool {
         max(1, ceilingSlots) >= max(1, minimum)
     }

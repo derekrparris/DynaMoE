@@ -50,31 +50,42 @@ enum TestServerPort {
     static let deepSeekReplyBudget = 8820
     static let deepSeekModelId = 8821
 
-    // MARK: - NemoChonk tool turn (8822 - 8825)
+    // MARK: - NemoChonk tool turn (8822 - 8831)
 
-    /// One port per protocol shape, so no case inherits a listener a previous
-    /// one left behind.
+    /// One port per case, so no case inherits a listener a previous one left
+    /// behind (the rule at the top of this file).
     static let nemochonkToolChat = 8822
-    static let nemochonkToolMessages = 8823
-    static let nemochonkToolStreamChat = 8824
+    static let nemochonkToolStreamChat = 8823
+    static let nemochonkToolMessages = 8824
     static let nemochonkToolStreamMessages = 8825
+    /// The OpenAI route's post-tool-result continuation.
+    static let nemochonkToolChatContinuation = 8826
+    /// The Anthropic route's post-tool-result continuation.
+    static let nemochonkToolMessagesContinuation = 8827
 
-    // MARK: - NemoChonk vision (8826 - 8827)
+    // MARK: - NemoChonk vision (8828 - 8829)
 
     /// The image path's two wire-level gates: the Anthropic pre-flight's count
     /// against the turn it precedes, and the continuation that re-places a
     /// digest's rows.
-    static let nemochonkVisionCount = 8826
-    static let nemochonkVisionChat = 8827
+    static let nemochonkVisionCount = 8828
+    static let nemochonkVisionChat = 8829
 
-    // MARK: - NemoChonk release hardening (8828 - 8829)
+    // MARK: - NemoChonk release hardening (8830 - 8834)
 
     /// A resumed conversation over the wire: turn two must report the rows it
     /// skipped as `usage.prompt_tokens_details.cached_tokens`.
-    static let nemochonkResumedSession = 8828
-    /// The live dogfood gates: cancellation through the engine's own slot, and
-    /// the prompt ceiling on both protocols.
-    static let nemochonkDogfood = 8829
+    static let nemochonkResumedSession = 8830
+    /// The prompt-ceiling gate on both protocols.
+    static let nemochonkDogfood = 8831
+    /// The OpenAI image turn.
+    static let nemochonkVisionChatOpenAI = 8832
+    /// The Anthropic image turn.
+    static let nemochonkVisionChatAnthropic = 8833
+    /// The stop-sequence gate on both protocols.
+    static let nemochonkStopSequence = 8834
+    /// The queued-request 408 gate.
+    static let nemochonkQueueTimeout = 8835
 
     /// Every port above. `TestServerPortTests` walks this, so an entry that is
     /// added without being listed here (and an entry that duplicates another) is
@@ -99,13 +110,19 @@ enum TestServerPort {
         deepSeekReplyBudget,
         deepSeekModelId,
         nemochonkToolChat,
-        nemochonkToolMessages,
         nemochonkToolStreamChat,
+        nemochonkToolMessages,
         nemochonkToolStreamMessages,
+        nemochonkToolChatContinuation,
+        nemochonkToolMessagesContinuation,
         nemochonkVisionCount,
         nemochonkVisionChat,
         nemochonkResumedSession,
         nemochonkDogfood,
+        nemochonkVisionChatOpenAI,
+        nemochonkVisionChatAnthropic,
+        nemochonkStopSequence,
+        nemochonkQueueTimeout,
     ]
 }
 

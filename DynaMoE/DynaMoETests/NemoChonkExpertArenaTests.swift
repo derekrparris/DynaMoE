@@ -60,6 +60,50 @@ final class NemoChonkExpertArenaTests: XCTestCase {
         XCTAssertEqual(geometry.slotBytes, 3_342_336)
     }
 
+    /// Flipping the linear-lookup seam ON on a POPULATED arena must not make
+    /// every miss refuse: the seam used to be a bare stored property, so the
+    /// linear order stayed empty while every slot was occupied and `take` found
+    /// no free slot and no victim.
+    func testTheLinearLookupSeamRebuildsItsOrderOnAPopulatedArena() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("no Metal device")
+        }
+        let geometry = NemoChonkExpertSlotGeometry(
+            w1WeightBytes: 64, w1ScaleBytes: 8, w2WeightBytes: 64, w2ScaleBytes: 8
+        )
+        let arena = try NemoChonkExpertArena(capacity: 2, geometry: geometry, device: device)
+        // No shard files: the slot bookkeeping is what this test measures.
+        arena.skipsExpertFill = true
+        let reader = try NemoChonkArenaShardReader(urls: [], mappedShards: [:])
+        // Fill both slots through the indexed path.
+        for expert in 0..<2 {
+            _ = try arena.slot(
+                layer: 0, expert: expert,
+                offsets: NemoChonkExpertOffsets(
+                    w1WeightShard: 0, w1WeightOffset: 0,
+                    w1ScaleShard: 0, w1ScaleOffset: 0,
+                    w2WeightShard: 0, w2WeightOffset: 0,
+                    w2ScaleShard: 0, w2ScaleOffset: 0
+                ),
+                reader: reader
+            )
+        }
+        // Flip the seam on the populated arena: the order must be rebuilt from
+        // the slot table, so the next miss evicts instead of refusing.
+        arena.usesLinearLookup = true
+        XCTAssertNoThrow(try arena.slot(
+            layer: 0, expert: 2,
+            offsets: NemoChonkExpertOffsets(
+                w1WeightShard: 0, w1WeightOffset: 0,
+                w1ScaleShard: 0, w1ScaleOffset: 0,
+                w2WeightShard: 0, w2WeightOffset: 0,
+                w2ScaleShard: 0, w2ScaleOffset: 0
+            ),
+            reader: reader
+        ))
+        XCTAssertNotNil(arena.resident(layer: 0, expert: 2))
+    }
+
     /// The arena, measured on the published checkpoint: hit rate and pread
     /// time over the 16-token reference prompt.
     func testTheArenaMeasuresItsHitRateAndPreadTime() throws {
@@ -141,7 +185,9 @@ final class NemoChonkExpertArenaTests: XCTestCase {
             bareLogits = try bare.forwardToken(token, position: position)
         }
         var worst: Float = 0
+        XCTAssertEqual(arenaLogits.count, bareLogits.count, "arenaLogits and bareLogits differ in length")
         for i in 0..<min(arenaLogits.count, bareLogits.count) {
+
             worst = max(worst, abs(arenaLogits[i] - bareLogits[i]))
         }
         print("🔎 [nemochonk arena] arena vs bare logits max abs \(worst)")

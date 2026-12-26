@@ -447,6 +447,7 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                    bytesPerDispatch: 2048 * config.dsa.headDim * 4,
                    dispatches: 16, seconds: seconds)
         }
+        XCTAssertGreaterThan(emptyRoundTrip, 0, "the empty round trip was measured")
     }
     /// What a dispatch costs when the work in it is nothing, and what the
     /// machine's read bandwidth actually is.
@@ -514,6 +515,11 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
         let seconds = clearBig()
         print(String(format: "🔎 [nemochonk bandwidth] 256 MB write: %.2f ms, %.0f GB/s",
                      seconds * 1000, Double(256 << 20) / seconds / 1e9))
+        XCTAssertGreaterThan(seconds, 0, "the 256 MB write was measured")
+        XCTAssertGreaterThan(
+            Double(256 << 20) / seconds / 1e9, 1.0,
+            "a 256 MB write at less than 1 GB/s is a broken dispatch"
+        )
     }
 
     /// The small kernels the graph dispatches many times per position: what
@@ -783,7 +789,9 @@ final class NemoChonkKernelThroughputTests: XCTestCase {
                                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
             print(String(format: "🔎 [nemochonk small] moe router (512 experts, topk 10): %.4f ms", s * 1000))
+            XCTAssertGreaterThan(s, 0, "the router dispatch was measured")
         }
+        XCTAssertGreaterThan(dim, 0)
     }
 
 }

@@ -6918,11 +6918,19 @@ public final class AgentHarness {
     /// registration notices are deliberately NOT written here: the rebuild cannot
     /// reproduce them (it holds the rendered payload, not the result JSON), and a
     /// notice on one side only would diverge the prefix at the first result block.
-    public func formatNemoChonkToolResponseTurn(responses: [String]) -> String {
+    public func formatNemoChonkToolResponseTurn(
+        responses: [String], imageCounts: [Int] = []
+    ) -> String {
         var turn = ""
-        for r in responses {
+        for (index, r) in responses.enumerated() {
+            // A result that carries pictures gets one `[IMG]` placeholder per
+            // image FIRST inside the block, in the order the engine expands
+            // them. The count comes from the images that actually decoded,
+            // never from the refs that were asked for.
+            let imageCount = index < imageCounts.count ? imageCounts[index] : 0
             turn += NemoChonkToolDialect.resultTurn(
-                payload: Self.renderToolResultForModel(r)
+                payload: Self.renderToolResultForModel(r),
+                imageCount: imageCount
             )
         }
         return turn

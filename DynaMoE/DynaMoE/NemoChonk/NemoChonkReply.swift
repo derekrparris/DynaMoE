@@ -110,15 +110,19 @@ nonisolated public enum NemoChonkReply {
         // Recognized when the text carries one of the family's own markers, or
         // is plain prose with no other family's reasoning tag (a bare answer
         // after `[/INST]` is legal: the model may skip `[THINK]`).
-        // A trailing PARTIAL closer counts as a marker too. The walker is what
-        // holds a half marker back until it settles; a frame that skipped the
-        // walker would put the half marker on the wire as text and then take it
-        // back when the closer completed -- a snapshot that shrinks, which
-        // stalls `ServerController.safeStreamDelta` for the rest of the turn.
+        // A trailing PARTIAL marker counts as a marker too -- of ANY of the four
+        // structural markers, not just `[/THINK]`. The walker is what holds a
+        // half marker back until it settles; a frame that skipped the walker
+        // would put the half marker on the wire as text and then take it back
+        // when the marker completed -- a snapshot that shrinks, which stalls
+        // `ServerController.safeStreamDelta` for the rest of the turn.
         let hasMarker = rest.hasPrefix(markers.beginThink) || rest.hasPrefix(markers.toolCalls)
             || rest.contains(markers.beginThink) || rest.contains(markers.toolCalls)
             || rest.contains(markers.endThink)
-            || trailingMarkerPrefixLength(String(rest), marker: markers.endThink) > 0
+            || trailingMarkerPrefixLength(
+                String(rest),
+                markers: [markers.beginThink, markers.endThink, markers.toolCalls, markers.endOfText]
+            ) > 0
         if !hasMarker {
             return NemoChonkReplyParts(
                 reasoning: "", content: text, recognized: false, isThinking: false
@@ -160,9 +164,10 @@ nonisolated public enum NemoChonkReply {
                     continue
                 }
                 // Unterminated: everything except a suffix that could still
-                // become the closer is settled text.
+                // become the closer is settled text. At the final render
+                // nothing can become the closer any more, so nothing is held.
                 let body = String(text[bodyStart...])
-                let held = trailingMarkerPrefixLength(body, marker: markers.endThink)
+                let held = isFinal ? 0 : trailingMarkerPrefixLength(body, marker: markers.endThink)
                 reasoning += String(body.dropLast(held))
                 break walk
             }
@@ -182,9 +187,13 @@ nonisolated public enum NemoChonkReply {
                     continue
                 }
                 // Not a parseable call yet: while streaming, hold it; at the
-                // final render, keep the bytes as prose with the marker dropped.
+                // final render, keep the bytes verbatim -- the marker included.
+                // This used to drop `[TOOL_CALLS]` and replace EVERY `[ARGS]`
+                // with a space, including one inside a JSON string, which
+                // contradicted the contract that unparseable text is left as
+                // the model wrote it.
                 guard isFinal else { break walk }
-                content += body.replacingOccurrences(of: markers.args, with: " ")
+                content += text[cursor..<callEnd]
                 cursor = callEnd
                 continue
             }
@@ -199,11 +208,10 @@ nonisolated public enum NemoChonkReply {
                 // closer: a frame that emitted a half one as text would take it
                 // back when the closer completed, and a snapshot that shrinks
                 // stalls `ServerController.safeStreamDelta`.
-                let held = [
-                    markers.beginThink, markers.endThink, markers.toolCalls, markers.endOfText,
-                ]
-                    .map { trailingMarkerPrefixLength(chunk, marker: $0) }
-                    .max() ?? 0
+                let held = trailingMarkerPrefixLength(
+                    chunk,
+                    markers: [markers.beginThink, markers.endThink, markers.toolCalls, markers.endOfText]
+                )
                 chunk = String(chunk.dropLast(held))
             }
             content += chunk
@@ -279,9 +287,15 @@ nonisolated public enum NemoChonkReply {
     static func callBoundary(
         in text: String, from start: String.Index, markers: NemoChonkPromptMarkers
     ) -> String.Index {
+        // The next structural marker ends this call's region: a `[TOOL_CALLS]`
+        // or `[THINK]` before any `[ARGS]` is the NEXT block, not this call's
+        // name. Searching past it swallowed the next call into the first one's
+        // name (`[TOOL_CALLS]a [TOOL_CALLS]b[ARGS]{...}` parsed as tool
+        // `a [TOOL_CALLS]b`).
+        let limit = nextMarker(in: text, from: start, markers: markers)
         // Find the `[ARGS]` marker, then the JSON object that follows it.
-        guard let args = text.range(of: markers.args, range: start..<text.endIndex) else {
-            return nextMarker(in: text, from: start, markers: markers)
+        guard let args = text.range(of: markers.args, range: start..<limit) else {
+            return limit
         }
         let jsonStart = args.upperBound
         if let end = jsonObjectEnd(in: text, from: jsonStart) {
@@ -289,7 +303,7 @@ nonisolated public enum NemoChonkReply {
             // block's.
             return end
         }
-        return nextMarker(in: text, from: start, markers: markers)
+        return limit
     }
 
     /// The index just past a balanced JSON object starting at `start` (after
@@ -343,11 +357,17 @@ nonisolated public enum NemoChonkReply {
     /// The canonical block every other family puts in `content`:
     /// `<tool_call><function=NAME>{...}</function></tool_call>`.
     static func canonicalBlock(name: String, argumentsJSON: String) -> String {
-        let json = argumentsJSON.replacingOccurrences(of: "</", with: "<\\/")
+        // The argument JSON is kept VERBATIM. It used to rewrite `</` to `<\\/`,
+        // which is not reversible: `canonicalCalls` hands the body back as
+        // `rawArguments`, history replay renders it into the prompt, and the
+        // model then saw `{"content": "<\\/div>"}` instead of what it wrote --
+        // a lost pin and a wrong file body. The block's own delimiters are
+        // `</function>[/tool_call]`, and the JSON object is balanced, so a
+        // literal `</` inside it cannot end the block.
         let safeName = name
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "<", with: "&lt;")
-        return "<tool_call><function=" + safeName + ">" + json + "</function></tool_call>"
+        return "<tool_call><function=" + safeName + ">" + argumentsJSON + "</function></tool_call>"
     }
 
     /// Whether `text` completes a tool call, i.e. whether an agent turn should
@@ -361,13 +381,32 @@ nonisolated public enum NemoChonkReply {
         _ text: String, markers: NemoChonkPromptMarkers = .familyDefault
     ) -> Bool {
         guard text.contains(markers.toolCalls) else { return false }
+        // A call spelled inside a reasoning block is not a call: the splitter
+        // puts that block in `reasoning` and its `content` has no call, so a
+        // freeze derived from the raw text would stop the turn with nothing to
+        // parse. The system prompt's own worked example is a `[TOOL_CALLS]`
+        // block a thinking model can echo. Scan only outside
+        // `[THINK]...[/THINK]`.
         var cursor = text.startIndex
-        while let open = text.range(of: markers.toolCalls, range: cursor..<text.endIndex) {
+        while cursor < text.endIndex {
+            guard let open = text.range(
+                of: markers.toolCalls, range: cursor..<text.endIndex
+            ) else { break }
+            // A think block that opens before the call hides everything up to
+            // its closer; an unterminated one is still reasoning.
+            if let think = text.range(
+                of: markers.beginThink, range: cursor..<open.lowerBound
+            ) {
+                guard let close = text.range(
+                    of: markers.endThink, range: think.upperBound..<text.endIndex
+                ) else { return false }
+                cursor = close.upperBound
+                continue
+            }
             let bodyStart = open.upperBound
             let callEnd = callBoundary(in: text, from: bodyStart, markers: markers)
             if parseCall(text[bodyStart..<callEnd], markers: markers) != nil { return true }
             cursor = max(callEnd, bodyStart)
-            if cursor >= text.endIndex { break }
         }
         return false
     }
@@ -395,6 +434,14 @@ nonisolated public enum NemoChonkReply {
                 var json = String(body[body.index(after: gt)..<body.endIndex])
                 if json.hasSuffix("</function>") {
                     json = String(json.dropLast("</function>".count))
+                }
+                // Older canonical blocks were written with `</` escaped as
+                // `<\\/` (see `canonicalBlock`). Undo that one spelling so a
+                // block produced by an older build still replays the model's
+                // own bytes.
+                let legacyEscape = "<\\/"
+                if json.contains(legacyEscape) {
+                    json = json.replacingOccurrences(of: legacyEscape, with: "</")
                 }
                 calls.append(NemoChonkToolCall(name: name, argumentsJSON: json))
             }
@@ -429,5 +476,12 @@ nonisolated public enum NemoChonkReply {
             length -= 1
         }
         return 0
+    }
+
+    /// The longest trailing partial match over several markers: the number of
+    /// characters a streaming frame has to hold back so a marker arriving one
+    /// character at a time never appears as text first.
+    static func trailingMarkerPrefixLength(_ text: String, markers: [String]) -> Int {
+        markers.map { trailingMarkerPrefixLength(text, marker: $0) }.max() ?? 0
     }
 }

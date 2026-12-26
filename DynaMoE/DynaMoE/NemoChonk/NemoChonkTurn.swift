@@ -352,7 +352,10 @@ nonisolated public enum NemoChonkTurnRunner {
         let chunk = max(1, prefillChunk)
         var position = reusable
         while position < promptTokenIds.count {
-            let end = min(position + chunk, promptTokenIds.count)
+            // Overflow-safe: `position + chunk` on a caller-supplied prompt
+            // length would trap on a gigantic `prefillChunk`.
+            let (proposedEnd, chunkOverflow) = position.addingReportingOverflow(chunk)
+            let end = chunkOverflow ? promptTokenIds.count : min(proposedEnd, promptTokenIds.count)
             if isCancelled() {
                 return Output(
                     generatedTokenIds: [], text: "", finishReason: .stopped,
@@ -370,7 +373,13 @@ nonisolated public enum NemoChonkTurnRunner {
             // are ever sampled, so only the block that holds it runs the head.
             var blockStart = position
             while blockStart < end {
-                let blockEnd = min(blockStart + Self.prefillBlockWidth, end)
+                // `blockStart + width` is bounded by the prompt length, which
+                // is a caller-supplied array's count; use the overflow-safe
+                // form so a gigantic prompt cannot trap here.
+                let (proposedEnd, overflow) = blockStart.addingReportingOverflow(
+                    Self.prefillBlockWidth
+                )
+                let blockEnd = overflow ? end : min(proposedEnd, end)
                 let tokens = Array(promptTokenIds[blockStart..<blockEnd])
                 var rows: [Int: [Float]] = [:]
                 for index in blockStart..<blockEnd {
@@ -378,10 +387,19 @@ nonisolated public enum NemoChonkTurnRunner {
                 }
                 do {
                     let needsLogits = blockEnd == promptTokenIds.count
-                    if let blockLogits = try forward.forwardBlock(
+                    let blockLogits = try forward.forwardBlock(
                         tokens: tokens, rows: rows, needsLogits: needsLogits
-                    ) {
+                    )
+                    if let blockLogits {
                         logits = blockLogits
+                    } else if needsLogits {
+                        // The last prompt position's logits are the first
+                        // draw's. An executor that answered nil there would
+                        // leave `sample` with an empty vector, which reads
+                        // as no choice at all; refuse by name instead.
+                        throw NemoChonkForwardError.unsupported(
+                            "the executor returned no logits for the last prompt position"
+                        )
                     }
                 } catch {
                     throw NemoChonkTurnError.prefillFailed(
@@ -410,10 +428,19 @@ nonisolated public enum NemoChonkTurnRunner {
             constrain(&constrained, text)
             let token = sample(constrained, generated)
             generated.append(token)
+            // The EOS id is a stop signal, not text: tekken's decode keeps
+            // special tokens, so decoding the full sequence would end every
+            // bare-prose answer with `</s>`. That literal then went into
+            // `responseText` and the streaming frames, and history replay
+            // appended another `</s>` after it (`...Hello</s></s>`), losing
+            // the pin. A sequence that ends on EOS is therefore decoded without
+            // it.
+            let isEos = settings.eosTokenIds.contains(token)
+            let visible: [UInt32] = isEos ? Array(generated.dropLast()) : generated
             // Re-decoded in whole: a BPE boundary can split a multi-byte
             // character, and a partial sequence decodes to U+FFFD. The
             // placeholder is held back one frame, as the DeepSeek runner does.
-            let decoded = decode(generated)
+            let decoded = decode(visible)
             var shown = decoded.hasSuffix("\u{FFFD}") ? String(decoded.dropLast()) : decoded
             if let hit = settings.stopSequences
                 .filter({ !$0.isEmpty })
@@ -427,13 +454,17 @@ nonisolated public enum NemoChonkTurnRunner {
                 matchedStop = hit.stop
                 finishReason = .stoppedBySequence
             }
-            text = shown
-            onText(text, generated.count)
-
-            if settings.eosTokenIds.contains(token), matchedStop == nil {
+            // EOS ends the turn BEFORE the frame is emitted: the EOS's own
+            // text is not part of the answer, so the last frame is the answer
+            // as decoded without it.
+            if isEos, matchedStop == nil {
+                text = shown
                 finishReason = .eos
+                onText(text, generated.count)
                 break
             }
+            text = shown
+            onText(text, generated.count)
             if matchedStop != nil { break }
             if shouldFreeze(text) {
                 finishReason = .toolFreeze
@@ -473,7 +504,15 @@ nonisolated public enum NemoChonkTurnRunner {
             }
         }
 
-        let countedTokens = finishReason == .eos ? max(0, generated.count - 1) : generated.count
+        let countedTokens: Int
+        if finishReason == .eos {
+            countedTokens = max(0, generated.count - 1)
+        } else if finishReason == .stoppedBySequence, let last = generated.last,
+                  settings.eosTokenIds.contains(last) {
+            countedTokens = max(0, generated.count - 1)
+        } else {
+            countedTokens = generated.count
+        }
 
         return Output(
             generatedTokenIds: generated,

@@ -179,7 +179,12 @@ nonisolated public enum NemoChonkConformance {
     }
 
     /// Whether a named gate has been matched.
+    ///
+    /// An UNKNOWN name is false, not true: the old form compared an optional
+    /// (`nil != .unverified` is true), so a typo or a renamed gate read as
+    /// verified -- the one answer a ledger must never give.
     public static func isVerified(_ name: String) -> Bool {
-        entries.first(where: { $0.name == name })?.gate != .unverified
+        guard let entry = entries.first(where: { $0.name == name }) else { return false }
+        return entry.gate != .unverified
     }
 }

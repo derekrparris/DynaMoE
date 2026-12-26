@@ -3280,7 +3280,12 @@ struct ChatDetailView: View {
 
             let count: Int
             if let tok = currentTokenizer {
-                count = (try? tok.encode(text: trimmed).count) ?? max(1, trimmed.count / 4)
+                // ORDINARY encoding: this is the operator's raw draft, not a
+                // rendered prompt. `encode` would special-tokenize a literal
+                // `[INST]` or `[TOOL_CALLS]` the operator typed (or pasted),
+                // counting one token where the prompt will spend many.
+                count = (try? tok.encodeOrdinary(text: trimmed).count)
+                    ?? max(1, trimmed.count / 4)
             } else {
                 count = max(1, trimmed.count / 4)
             }

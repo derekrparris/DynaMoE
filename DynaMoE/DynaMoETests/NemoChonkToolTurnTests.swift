@@ -952,7 +952,7 @@ extension NemoChonkToolTurnTests {
         guard FileManager.default.fileExists(atPath: "/tmp/dynamoe_nemochonk_tool_turn") else {
             throw XCTSkip("opt-in: touch /tmp/dynamoe_nemochonk_tool_turn")
         }
-        try await withServer(on: TestServerPort.nemochonkToolChat) {
+        try await withServer(on: TestServerPort.nemochonkToolChatContinuation) {
             let firstBody = """
             {"model":"any","max_tokens":96,"messages":[
                 {"role":"system","content":"\(datedSystem)"},
@@ -960,7 +960,7 @@ extension NemoChonkToolTurnTests {
             ],"tools":[\(openAIToolsJSON)]}
             """
             let (firstStatus, firstJSON) = try await postJSON(
-                port: TestServerPort.nemochonkToolChat,
+                port: TestServerPort.nemochonkToolChatContinuation,
                 path: "/v1/chat/completions", body: firstBody
             )
             XCTAssertEqual(firstStatus, 200, "\(firstJSON)")
@@ -1010,7 +1010,7 @@ extension NemoChonkToolTurnTests {
                 as: UTF8.self
             )
             let (status, json) = try await postJSON(
-                port: TestServerPort.nemochonkToolChat,
+                port: TestServerPort.nemochonkToolChatContinuation,
                 path: "/v1/chat/completions", body: followUp
             )
             XCTAssertEqual(status, 200, "\(json)")
@@ -1045,14 +1045,14 @@ extension NemoChonkToolTurnTests {
         guard FileManager.default.fileExists(atPath: "/tmp/dynamoe_nemochonk_tool_turn") else {
             throw XCTSkip("opt-in: touch /tmp/dynamoe_nemochonk_tool_turn")
         }
-        try await withServer(on: TestServerPort.nemochonkToolMessages) {
+        try await withServer(on: TestServerPort.nemochonkToolMessagesContinuation) {
             let firstBody = """
             {"model":"any","max_tokens":96,"system":"\(datedSystem)","messages":[
                 {"role":"user","content":"\(ask)"}
             ],"tools":[\(anthropicToolsJSON)]}
             """
             let (firstStatus, firstJSON) = try await postJSON(
-                port: TestServerPort.nemochonkToolMessages, path: "/v1/messages", body: firstBody
+                port: TestServerPort.nemochonkToolMessagesContinuation, path: "/v1/messages", body: firstBody
             )
             XCTAssertEqual(firstStatus, 200, "\(firstJSON)")
             let call = anthropicTurn(firstJSON)
@@ -1108,7 +1108,7 @@ extension NemoChonkToolTurnTests {
                 as: UTF8.self
             )
             let (status, json) = try await postJSON(
-                port: TestServerPort.nemochonkToolMessages, path: "/v1/messages", body: followUp
+                port: TestServerPort.nemochonkToolMessagesContinuation, path: "/v1/messages", body: followUp
             )
             XCTAssertEqual(status, 200, "\(json)")
             let answer = anthropicTurn(json)

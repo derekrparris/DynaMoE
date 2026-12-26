@@ -188,7 +188,14 @@ nonisolated public enum NemoChonkTurn: Sendable, Equatable {
     /// content, and zero or more tool calls (`[TOOL_CALLS]name[ARGS]{json}`).
     case assistant(reasoning: String?, content: String?, calls: [NemoChonkToolCall] = [])
     /// A tool RESULT: `[TOOL_RESULTS]content[/TOOL_RESULTS]`.
-    case toolResult(String)
+    ///
+    /// `imageCount` is the number of pictures the result carries (a
+    /// `view_image` call). The renderer writes one `[IMG]` placeholder per
+    /// image FIRST inside the block, AFTER escaping the payload: the
+    /// placeholders are structural, so escaping them would leave the engine
+    /// with 0 placeholders for N images and the live continuation (which
+    /// writes them unescaped) would no longer match the rebuilt prompt.
+    case toolResult(String, imageCount: Int = 0)
 
     public var role: String {
         switch self {
@@ -318,12 +325,25 @@ nonisolated public struct NemoChonkPrompt: Sendable {
             switch turn {
             case .system(let text):
                 // The system prompt is a header block, before the tools and the
-                // settings; a second system turn is appended to the first.
+                // settings; a second system turn is appended to the first,
+                // inside the same block, so the model sees one system prompt.
+                //
+                // NOT escaped, for the same reason DeepSeek V4.1's renderer
+                // leaves its system body alone: the harness's own tool
+                // instructions (`NemoChonkToolDialect.instructions()`) spell a
+                // worked `[TOOL_CALLS]name[ARGS]{...}` example that the model
+                // is meant to read as the markers themselves.
                 if !systemEmitted {
                     output += markers.beginSystem + text + markers.endSystem
                     systemEmitted = true
                 } else {
-                    output += text
+                    let end = markers.endSystem
+                    if output.hasSuffix(end) {
+                        output.removeLast(end.count)
+                        output += text + end
+                    } else {
+                        output += text
+                    }
                 }
             case .user, .assistant, .toolResult:
                 if !toolsEmitted {
@@ -367,13 +387,22 @@ nonisolated public struct NemoChonkPrompt: Sendable {
         return markers.beginTools + "[" + entries.joined(separator: ", ") + "]" + markers.endTools
     }
 
-    /// One non-system turn.
+    /// One turn.
+    ///
+    /// The text of a user or tool-result turn is somebody else's bytes, so its
+    /// marker literals are neutralized by `escaped(_:)`: the tekken tokenizer
+    /// special-tokenizes `[INST]`, `[TOOL_CALLS]`, `</s>` and the rest ANYWHERE
+    /// in the prompt, so a user message or a file that spells one would
+    /// otherwise forge a turn boundary or a tool call. An assistant turn is the
+    /// model's own generation and is written verbatim (re-escaping it would
+    /// lose the pinned prefix); the system turn is the harness's own prompt,
+    /// whose worked tool example spells the markers on purpose.
     public func render(turn: NemoChonkTurn) throws -> String {
         switch turn {
         case .system(let text):
             return markers.beginSystem + text + markers.endSystem
         case .user(let text):
-            return markers.beginInst + text + markers.endInst
+            return markers.beginInst + escaped(text) + markers.endInst
         case .assistant(let reasoning, let content, let calls):
             var output = ""
             if let reasoning, !reasoning.isEmpty {
@@ -386,9 +415,81 @@ nonisolated public struct NemoChonkPrompt: Sendable {
             }
             // A completed assistant turn ends with EOS, with no space.
             return output + markers.endOfText
-        case .toolResult(let content):
-            return markers.beginToolResults + content + markers.endToolResults
+        case .toolResult(let content, let imageCount):
+            // The payload is somebody else's bytes, so every image marker in
+            // it is neutralized: a `file_read` of a file that spells `[IMG]`
+            // must not become the image token id. The turn's OWN placeholders
+            // are written after the escaping, from the count, so they stay
+            // structural -- the same order the live continuation
+            // (`NemoChonkToolDialect.resultTurn`) writes them in.
+            let placeholders = imageCount > 0
+                ? String(
+                    repeating: NemoChonkVisionMarkers.familyDefault.imagePlaceholder,
+                    count: imageCount
+                )
+                : ""
+            return markers.beginToolResults
+                + placeholders
+                + escaped(content, includingImagePlaceholder: true)
+                + markers.endToolResults
         }
+    }
+
+    /// Neutralizes this family's marker literals in text whose author is not
+    /// the model, so a marker cannot forge a turn boundary, a tool call or a
+    /// reasoning block.
+    ///
+    /// The same rule DeepSeek V4.1's and Inkling 2's renderers apply: a
+    /// zero-width no-break space after the first character keeps the visible
+    /// text intact while breaking the exact special-token spelling the
+    /// tokenizer matches.
+    ///
+    /// Every marker in `NemoChonkPromptMarkers`, plus the image break/end
+    /// markers, longest first, so a marker that is a prefix of another cannot
+    /// shorten the match. The `[IMG]` placeholder itself is left alone unless
+    /// `includingImagePlaceholder` is true, because a user turn carries its
+    /// attachments as literal `[IMG]` markers that the engine expands -- the
+    /// same exception DeepSeek V4.1's `escaped` documents for its own
+    /// placeholder. A literal `[IMG]` in a user message therefore still
+    /// counts as a placeholder and is refused by the engine's count check.
+    public func escaped(
+        _ text: String, includingImagePlaceholder: Bool = false
+    ) -> String {
+        guard !text.isEmpty else { return text }
+        var literals = [
+            markers.beginOfText, markers.endOfText,
+            markers.beginInst, markers.endInst,
+            markers.beginSystem, markers.endSystem,
+            markers.beginTools, markers.endTools,
+            markers.beginToolResults, markers.endToolResults,
+            markers.toolCalls, markers.args,
+            markers.beginThink, markers.endThink,
+            markers.beginModelSettings, markers.endModelSettings,
+            NemoChonkVisionMarkers.familyDefault.imageBreakToken,
+            NemoChonkVisionMarkers.familyDefault.imageEndToken,
+            // The rest of the checkpoint's special-token block that is
+            // structural: tekken special-tokenizes these ANYWHERE in the
+            // prompt too, so a user message or a file that spells one would
+            // become that token id. Taken from the published `tekken.json`
+            // (ranks 11, 14-16, 19, 24-25) rather than retyped.
+            "<unk>", "<pad>",
+            "[PREFIX]", "[MIDDLE]", "[SUFFIX]",
+            "[TOOL_CONTENT]", "[CALL_ID]",
+            "[AUDIO]", "[BEGIN_AUDIO]",
+        ]
+        if includingImagePlaceholder {
+            literals.append(NemoChonkVisionMarkers.familyDefault.imagePlaceholder)
+        }
+        literals = literals.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        var out = text
+        for literal in literals {
+            guard let first = literal.first else { continue }
+            out = out.replacingOccurrences(
+                of: literal,
+                with: String(first) + "\u{FEFF}" + String(literal.dropFirst())
+            )
+        }
+        return out
     }
 }
 

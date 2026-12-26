@@ -138,11 +138,21 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
         guard let buffer = shardBuffers[ref.shardIndex] else {
             throw NemoChonkForwardError.missingWeight("\(ref.name): its shard is not mapped")
         }
+        guard ref.isSupportedDType else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "\(ref.name): dtype '\(ref.dtype)' is not one this decoder reads"
+            )
+        }
         let width = ref.elementWidth
         let (length, overflow) = ref.elementCount.multipliedReportingOverflow(by: width)
-        guard !overflow else {
+        guard !overflow, length > 0 else {
             throw NemoChonkForwardError.shapeMismatch(
                 "\(ref.name): shape \(ref.shape) cannot describe a tensor on this machine"
+            )
+        }
+        guard UInt64(length) <= ref.byteLength else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "\(ref.name): shape \(ref.shape) needs \(length) bytes but the tensor declares \(ref.byteLength)"
             )
         }
         guard let start = Int(exactly: ref.byteOffset) else {
@@ -197,21 +207,25 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
     static func decode(_ pointer: UnsafeRawPointer, dtype: String, count: Int) -> [Float] {
         var output = [Float](repeating: 0, count: count)
         let upper = dtype.uppercased()
-        if upper.contains("BF16") {
+        if upper == "BF16" {
             return decodeBF16(pointer, count: count)
-        } else if upper.contains("F32") {
+        } else if upper == "F32" {
             for index in 0..<count {
                 output[index] = pointer.loadUnaligned(fromByteOffset: index * 4, as: Float.self)
             }
-        } else if upper.contains("F16") {
+        } else if upper == "F16" {
             for index in 0..<count {
                 let bits = pointer.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self)
                 output[index] = Float(Float16(bitPattern: bits))
             }
-        } else {
+        } else if upper == "U8" {
             for index in 0..<count {
                 output[index] = Float(pointer.loadUnaligned(fromByteOffset: index, as: UInt8.self))
             }
+        } else {
+            // Unknown dtype: the catalog's validate refuses it before a read,
+            // and this returns zeros rather than reading the bytes as U8.
+            return output
         }
         return output
     }
@@ -223,15 +237,33 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
     /// result is the weight the reference's GEMM actually multiplies by.
     static func dequantizeMXFP8(
         weight: [Float], scales: [Float], rows: Int, columns: Int
-    ) -> [Float] {
+    ) throws -> [Float] {
+        guard rows >= 0, columns >= 0, columns % 32 == 0,
+              weight.count >= rows * columns else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "an MXFP8 weight is \(rows)x\(columns) with \(weight.count) values"
+            )
+        }
         let blocks = columns / 32
+        guard scales.count >= rows * blocks else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "an MXFP8 scale bank has \(scales.count) values, expected \(rows * blocks)"
+            )
+        }
         var output = [Float](repeating: 0, count: rows * columns)
         for row in 0..<rows {
             let rowBase = row * columns
             let scaleBase = row * blocks
             for block in 0..<blocks {
                 let scale = scales[scaleBase + block]
-                guard scale > 0 else { continue }
+                // A scale that is zero, negative or not finite is not a power
+                // of two; it used to `continue` and leave the block zeroed
+                // silently, which reads as "the model has no weight here".
+                guard scale.isFinite, scale > 0 else {
+                    throw NemoChonkForwardError.shapeMismatch(
+                        "an MXFP8 scale at row \(row) block \(block) is \(scale)"
+                    )
+                }
                 let inv = 1 / scale
                 let start = rowBase + block * 32
                 for i in 0..<32 {
@@ -274,7 +306,7 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
         if scaleName != name, let scaleRef = catalog.tensor(scaleName), ref.shape.count == 2 {
             let scalePointer = try bytes(of: scaleRef)
             let scales = Self.decode(scalePointer, dtype: scaleRef.dtype, count: scaleRef.elementCount)
-            decoded = Self.dequantizeMXFP8(
+            decoded = try Self.dequantizeMXFP8(
                 weight: stored, scales: scales, rows: ref.shape[0], columns: ref.shape[1]
             )
         }
@@ -310,10 +342,16 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
         let rows = ref.shape[0]
         let packedColumns = ref.shape[1]
         let logicalColumns = packedColumns * 2
+        let blocks = logicalColumns / 32
+        guard rows >= 0, packedColumns >= 0, logicalColumns % 32 == 0,
+              scaleRef.shape == [rows, blocks] else {
+            throw NemoChonkForwardError.shapeMismatch(
+                "\(name) is \(ref.shape) with scale \(scaleRef.shape), expected [\(rows), \(blocks)]"
+            )
+        }
         let pointer = try bytes(of: ref)
         let scalePointer = try bytes(of: scaleRef)
         var output = [Float](repeating: 0, count: rows * logicalColumns)
-        let blocks = logicalColumns / 32
         // The nibble table as a flat 16-entry array read through an unsafe
         // pointer: the bounds-checked `[Float]` subscript per nibble was the
         // whole cost of dequantizing an expert (101 samples of a 1,138-sample
@@ -384,7 +422,8 @@ nonisolated public final class NemoChonkSnapshotWeights: NemoChonkWeightSource {
             let chunk = min(Self.headChunkRows, rows - rowStart)
             let count = chunk * columns
             let decoded = Self.decode(
-                pointer.advanced(by: rowStart * columns * 2), dtype: ref.dtype, count: count
+                pointer.advanced(by: rowStart * columns * ref.elementWidth),
+                dtype: ref.dtype, count: count
             )
             // The dot runs through BLAS for the same reason `matvec` does: the
             // head is 262,144 rows of 3,072 and a scalar dot per row was a

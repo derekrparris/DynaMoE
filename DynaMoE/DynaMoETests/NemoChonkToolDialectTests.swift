@@ -265,7 +265,7 @@ final class NemoChonkToolDialectTests: XCTestCase {
     /// the snapshot never shrinks.
     func testAStrayThinkCloserIsDroppedNotRendered() {
         let parts = NemoChonkReply.split(
-            "Fetch.[/THINK][tool_call]<function=web_fetch>{\"url\": \"https://x\"}</function>[/tool_call]"
+            "Fetch.[/THINK]<tool_call><function=web_fetch>{\"url\": \"https://x\"}</function></tool_call>"
         )
         XCTAssertFalse(parts.content.contains("[/THINK]"), parts.content.debugDescription)
         XCTAssertFalse(parts.reasoning.contains("[/THINK]"), parts.reasoning.debugDescription)
@@ -278,7 +278,7 @@ final class NemoChonkToolDialectTests: XCTestCase {
     /// streaming prefix's reduction is a prefix of the next frame's. A shrink
     /// stalls `ServerController.safeStreamDelta` for the rest of the turn.
     func testTheReductionIsAppendOnlyWithAStrayCloser() {
-        let full = "Fetch.[/THINK][tool_call]<function=web_fetch>{\"url\": \"https://x\"}</function>[/tool_call]"
+        let full = "Fetch.[/THINK]<tool_call><function=web_fetch>{\"url\": \"https://x\"}</function></tool_call>"
         var previous = NemoChonkReplyParts(reasoning: "", content: "", recognized: true, isThinking: false)
         var index = full.startIndex
         while index < full.endIndex {

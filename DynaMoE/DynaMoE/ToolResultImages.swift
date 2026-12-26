@@ -49,6 +49,10 @@ nonisolated enum TurnImageLayout: Equatable, Sendable {
 nonisolated enum ToolResultImageFamily: Equatable, Sendable {
     case deepSeekV41
     case inkling2
+    /// Mistral 5 Nano: its v15 template carries pictures as one `[IMG]`
+    /// placeholder token in the tool result, which the engine expands to the
+    /// picture's span -- the same text-marker shape DeepSeek V4.1 uses.
+    case nemoChonk
     /// A family with no vision tower, or a checkpoint whose tower is not
     /// installed. The result keeps a metadata notice instead of pixels.
     case none
@@ -59,11 +63,13 @@ nonisolated enum ToolResultImageFamily: Equatable, Sendable {
     static func resolve(
         isDeepSeekV41: Bool,
         isInkling2: Bool,
-        supportsVision: Bool
+        supportsVision: Bool,
+        isNemoChonk: Bool = false
     ) -> ToolResultImageFamily {
         guard supportsVision else { return .none }
         if isDeepSeekV41 { return .deepSeekV41 }
         if isInkling2 { return .inkling2 }
+        if isNemoChonk { return .nemoChonk }
         return .none
     }
 }
@@ -94,6 +100,11 @@ nonisolated enum ToolResultImages {
                 ))
             case .inkling2:
                 guard let pixels = try? Inkling2ImagePixels.decode(data) else { continue }
+                out.append(TurnImage(
+                    rgb: pixels.rgb, width: pixels.width, height: pixels.height, sha256: ref.sha256
+                ))
+            case .nemoChonk:
+                guard let pixels = try? DeepSeekV41ImagePixels.decode(data) else { continue }
                 out.append(TurnImage(
                     rgb: pixels.rgb, width: pixels.width, height: pixels.height, sha256: ref.sha256
                 ))

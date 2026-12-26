@@ -48,7 +48,7 @@ final class TestServerPortTests: XCTestCase {
     func testEveryPortIsInTheAllocatedRange() {
         for port in TestServerPort.all {
             XCTAssertGreaterThan(port, 8787, "\(port) is at or below the app default")
-            XCTAssertLessThan(port, 8830, "\(port) is outside the block the suites own")
+            XCTAssertLessThan(port, 8840, "\(port) is outside the block the suites own")
         }
     }
 

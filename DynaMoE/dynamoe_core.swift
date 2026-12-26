@@ -800,6 +800,12 @@ public protocol DynaMoeTokenizerProtocol: AnyObject, Sendable {
      * Encodes text with NO special-token recognition. A user's message
      * content goes through this, so a message that literally contains
      * `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
+     *
+     * Both backends really do it: Tekken skips its special-token scan, and the
+     * Hugging Face backend runs its added-token matcher in
+     * `encode_special_tokens` mode (a clone built at load), which skips every
+     * added token flagged as special instead of emitting its id. The ordinary
+     * copy is the same tokenizer in every other respect.
      */
     func encodeOrdinary(text: String) throws  -> [UInt32]
     
@@ -968,6 +974,12 @@ open func encode(text: String)throws  -> [UInt32]  {
      * Encodes text with NO special-token recognition. A user's message
      * content goes through this, so a message that literally contains
      * `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
+     *
+     * Both backends really do it: Tekken skips its special-token scan, and the
+     * Hugging Face backend runs its added-token matcher in
+     * `encode_special_tokens` mode (a clone built at load), which skips every
+     * added token flagged as special instead of emitting its id. The ordinary
+     * copy is the same tokenizer in every other respect.
      */
 open func encodeOrdinary(text: String)throws  -> [UInt32]  {
     return try  FfiConverterSequenceUInt32.lift(try rustCallWithError(FfiConverterTypeEngineError_lift) {
@@ -2116,7 +2128,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_encode() != 8644) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_encode_ordinary() != 48571) {
+    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_encode_ordinary() != 27786) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_eos_token_id() != 49950) {

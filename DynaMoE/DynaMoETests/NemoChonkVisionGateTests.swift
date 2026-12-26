@@ -313,10 +313,6 @@ final class NemoChonkVisionGateTests: XCTestCase {
         defaults.set(TestServerPort.nemochonkVisionCount, forKey: ServerController.portKey)
         defaults.removeObject(forKey: ServerController.apiKeyKey)
         if ServerController.shared.isRunning { await ServerController.shared.stop() }
-        defer {
-            Task { await ServerController.shared.stop() }
-            restore()
-        }
         // The app-hosted test host shares `UserDefaults.standard` with the
         // operator's installed app, so a run that left `dynamoe_server_port` set
         // to this suite's port makes the app bind it. A bare `/health` poll then
@@ -324,12 +320,27 @@ final class NemoChonkVisionGateTests: XCTestCase {
         // different model. Name that instead of timing out.
         let port = TestServerPort.nemochonkVisionCount
         if await testServerPortIsListening(port) {
+            restore()
             throw LocalServerPortHeldByAnotherProcess(
                 port: port, reportedModel: await testServerHealthModel(port)
             )
         }
         ServerController.shared.start()
-        try await testServerWaitUntilListening(port: port)
+        do {
+            try await testServerWaitUntilListening(port: port)
+            try await runTokenCountChecks(port: port)
+        } catch {
+            await ServerController.shared.stop()
+            restore()
+            throw error
+        }
+        // Awaited, not detached: a detached stop can land after the next test
+        // has started its own server.
+        await ServerController.shared.stop()
+        restore()
+    }
+
+    private func runTokenCountChecks(port: Int) async throws {
 
         // A 56x56 PNG: 2x2 tokens, span 6, so the prompt grows by 5.
         let png = try Self.pngData(side: 56, r: 255, g: 0, b: 0)

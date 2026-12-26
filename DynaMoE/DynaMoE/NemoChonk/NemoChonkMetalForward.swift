@@ -279,6 +279,12 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
     private let lock = NSLock()
     private var converted: [String: MTLBuffer] = [:]
     private var conversionFailure: [String: String] = [:]
+    /// Names whose conversion is running right now, and a condition the other
+    /// callers wait on: two threads converting the same weight would both
+    /// allocate and both write `converted`, and the loser's buffer would be
+    /// dropped while its command buffer is still running.
+    private var converting: Set<String> = []
+    private let conversionCondition = NSCondition()
 
     public init(
         config: NemoChonkConfig,
@@ -353,7 +359,7 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         var result: [Int: NemoChonkArenaShardReader.MappedShard] = [:]
         for (index, buffer) in shardBuffers {
             result[Int(index)] = NemoChonkArenaShardReader.MappedShard(
-                base: UnsafeRawPointer(buffer.contents()),
+                buffer: buffer,
                 fileOffset: 0,
                 length: buffer.length
             )
@@ -365,16 +371,40 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
     private func convertedBuffer(
         _ name: String, ref: NemoChonkTensorRef, scaleName: String
     ) throws -> MTLBuffer {
-        lock.lock()
-        if let existing = converted[name] {
+        // One conversion per weight: the first caller converts, the others
+        // wait on the condition and then read the result (or the failure).
+        conversionCondition.lock()
+        while true {
+            lock.lock()
+            if let existing = converted[name] {
+                lock.unlock()
+                conversionCondition.unlock()
+                return existing
+            }
+            if let failure = conversionFailure[name] {
+                lock.unlock()
+                conversionCondition.unlock()
+                throw NemoChonkMetalError.allocationFailed("\(name): \(failure)")
+            }
+            if converting.insert(name).inserted {
+                lock.unlock()
+                break
+            }
             lock.unlock()
-            return existing
+            conversionCondition.wait()
         }
-        if let failure = conversionFailure[name] {
+        conversionCondition.unlock()
+        defer {
+            // Hold the condition while clearing the in-flight flag and
+            // broadcasting, so a waiter that is about to `wait()` cannot miss
+            // the wakeup.
+            conversionCondition.lock()
+            lock.lock()
+            converting.remove(name)
             lock.unlock()
-            throw NemoChonkMetalError.allocationFailed("\(name): \(failure)")
+            conversionCondition.broadcast()
+            conversionCondition.unlock()
         }
-        lock.unlock()
 
         guard let scaleRef = catalog.tensor(scaleName) else {
             throw NemoChonkMetalError.missingTensor(scaleName)
@@ -417,7 +447,9 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
         if let error = commandBuffer.error {
+            lock.lock()
             conversionFailure[name] = "\(error)"
+            lock.unlock()
             throw NemoChonkMetalError.allocationFailed("\(name): \(error)")
         }
         lock.lock()
@@ -1003,6 +1035,40 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         library: MTLLibrary,
         maxPositions: Int
     ) throws {
+        // The kernels hardcode a few published-geometry facts. `NemoChonkConfig.validate`
+        // refuses a config that breaks them, and this is the device half of the
+        // same refusal: throwing `.unsupported` here makes `CompletionEngine`
+        // fall back to the host graph, which is correct for any geometry.
+        if config.wideResidual.numResiduals > 8 {
+            throw NemoChonkMetalError.unsupported(
+                "numResiduals \(config.wideResidual.numResiduals) exceeds the kernel's 8 streams"
+            )
+        }
+        if config.gdp.convKernelSize != 4 {
+            throw NemoChonkMetalError.unsupported(
+                "conv_kernel_size \(config.gdp.convKernelSize) is not the kernel's width-4 convolution"
+            )
+        }
+        if config.gdp.qkHeadDim % 4 != 0 {
+            throw NemoChonkMetalError.unsupported(
+                "gdp.qk_head_dim \(config.gdp.qkHeadDim) is not a multiple of 4"
+            )
+        }
+        if config.nKVHeads != 1 {
+            throw NemoChonkMetalError.unsupported(
+                "n_kv_heads \(config.nKVHeads): the store-rows kernel assumes one KV head"
+            )
+        }
+        for (label, width) in [
+            ("dim", config.dim), ("hidden_dim", config.hiddenDim),
+            ("head_dim", config.headDim), ("dsa.head_dim", config.dsa.headDim),
+            ("moe.expert_hidden_dim", config.moe.expertHiddenDim),
+            ("moe.expert_latent_dim", config.moe.expertLatentDim),
+        ] where width <= 0 || width % 4 != 0 {
+            throw NemoChonkMetalError.unsupported(
+                "\(label) \(width) is not a positive multiple of 4 (the float4 GEMV path)"
+            )
+        }
         self.config = config
         self.device = device
         self.commandQueue = commandQueue
@@ -1356,13 +1422,18 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// cannot be forgotten at one of them: a 64-thread threadgroup asks for 8
     /// bytes, and four of the seven sites dispatch with 64 lanes.
     static func reductionStagingBytes(lanes: Int) -> Int {
-        threadgroupBytes((lanes / 32) * MemoryLayout<Float>.stride)
+        // ceil(lanes / 32), not lanes / 32: a threadgroup whose lane count is
+        // not a multiple of 32 still has a trailing partial SIMD group, and
+        // `simdIdx` can reach that index.
+        threadgroupBytes(((max(1, lanes) + 31) / 32) * MemoryLayout<Float>.stride)
     }
 
     /// The staging the block GEMV needs: one float per (SIMD group, position),
     /// rounded to the device's 16-byte granularity.
     static func blockReductionStagingBytes(lanes: Int, slots: Int) -> Int {
-        threadgroupBytes((lanes / 32) * max(1, slots) * MemoryLayout<Float>.stride)
+        threadgroupBytes(
+            ((max(1, lanes) + 31) / 32) * max(1, slots) * MemoryLayout<Float>.stride
+        )
     }
 
     /// The eight-position form, which is what `bf16_gemv_rows8` stages.
@@ -1382,8 +1453,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         _ encoder: MTLComputeCommandEncoder, threads: Int, perGroup: Int = 256
     ) {
         guard threads > 0 else { return }
+        // `dispatchCount` is one integer increment and is read by tests that
+        // run with stage timing OFF (`testWhichBatchedKernelPays` counts
+        // dispatches per toggle), so it is always kept. The string-keyed
+        // dictionary is the expensive part -- a 256-position prefill encodes
+        // ~341k dispatches -- so only that is gated on `recordsStageTiming`.
         dispatchCount += 1
-        dispatchesByKernel[currentKernelName, default: 0] += 1
+        if recordsStageTiming {
+            dispatchesByKernel[currentKernelName, default: 0] += 1
+        }
         encoder.dispatchThreads(
             MTLSize(width: threads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(perGroup, threads), height: 1, depth: 1)
@@ -1395,7 +1473,9 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     ) {
         guard groups > 0 else { return }
         dispatchCount += 1
-        dispatchesByKernel[currentKernelName, default: 0] += 1
+        if recordsStageTiming {
+            dispatchesByKernel[currentKernelName, default: 0] += 1
+        }
         encoder.dispatchThreadgroups(
             MTLSize(width: groups, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: perGroup, height: 1, depth: 1)
@@ -1619,7 +1699,13 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     // MARK: - Position forward
 
     /// Drops the sequence so the next forward starts at position 0.
+    ///
+    /// Drains any committed-without-wait buffers first (so their errors are
+    /// not lost and their writes do not land after the zeroing), and reports a
+    /// command buffer error by name rather than ignoring it: a zero that never
+    /// ran would leave the previous sequence's state in place.
     public func reset() {
+        drainCommittedOrLog()
         storedPositions = 0
         tokenHistory.removeAll(keepingCapacity: true)
         replayCursor = 0
@@ -1633,6 +1719,17 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         for buffer in sparseVCache { zero(buffer) }
         for buffer in sparseIndexerK { zero(buffer) }
         zero(streams)
+    }
+
+    /// `drainCommitted()`, with a failed command buffer reported through
+    /// `reset()`'s non-throwing contract: logged, and the state is dropped
+    /// anyway.
+    private func drainCommittedOrLog() {
+        do {
+            try drainCommitted()
+        } catch {
+            DiagLog.warning("nemochonk.device", "draining committed buffers failed: \(error)")
+        }
     }
 
     /// Installs the routed-expert arena. The reader is opened over the
@@ -1684,8 +1781,12 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             encoder.endEncoding()
             commandBuffer.commit()
             commandBuffer.waitUntilCompleted()
+            if let error = commandBuffer.error {
+                DiagLog.warning("nemochonk.device", "zeroing a buffer failed: \(error)")
+            }
         } catch {
             encoder.endEncoding()
+            DiagLog.warning("nemochonk.device", "zeroing a buffer failed: \(error)")
         }
     }
 
@@ -3325,12 +3426,18 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 weightPointer[base + i] = group.weights[i]
             }
         }
+        // The arena can serve this block only when it holds every group at
+        // once: a smaller arena would evict slots this loop has already bound
+        // (see `encodeRoutedExpertsGrouped`).
+        let arenaHoldsBlock = expertArena.map { $0.capacity >= groups.count } ?? false
         for (g, group) in groups.enumerated() {
             let slotCount = group.slots.count
             let slotIndicesOffset = g * Self.maxBlockSlots * MemoryLayout<Int32>.stride
             let slotWeightsOffset = g * Self.maxBlockSlots * MemoryLayout<Float>.stride
             let arenaStarted = DispatchTime.now().uptimeNanoseconds
-            let banks = try expertBanks(layer: ffnIndex, expert: group.expert)
+            let banks = try expertBanks(
+                layer: ffnIndex, expert: group.expert, useArena: arenaHoldsBlock
+            )
             if recordsStageTiming {
                 hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
             }
@@ -3428,9 +3535,46 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         // banks and encodes the expert dispatches; it is joined before the
         // buffer is committed. The bytes are the same and the slots are the
         // same, so the arithmetic is unchanged.
+        //
+        // CAPACITY: the arena must hold every distinct group of this block at
+        // once. `beginPrefill` stops reserving at `capacity`, and the
+        // `expertBanks` loop below would then evict slots whose offsets are
+        // already captured in `banks` -- the GPU reads another expert's weights
+        // as a plausible number with no error anywhere. The caller floors the
+        // capacity at `NemoChonkArenaCapacity.minimumBlockSlots`; this is the
+        // second half of that guard, for an override or a geometry change that
+        // gets under it: when the arena cannot hold the block, the block runs
+        // from the shard mappings instead.
+        let arenaHoldsBlock = expertArena.map { $0.capacity >= groups.count } ?? false
+        // The batched prefill below counts every hit and miss of the block;
+        // the per-group lookups that follow are the same experts and must not
+        // count them a second time.
+        let batchedFillCounts = !usesSerialExpertFill && arenaHoldsBlock
         var pendingFill: NemoChonkExpertArena.PendingFill?
         let fillResult = FillResult()
-        if !usesSerialExpertFill, let arena = expertArena, let reader = arenaReader {
+        // Joins a background fill on EVERY exit from this function -- an error
+        // thrown while resolving banks, looking up a pipeline or encoding would
+        // otherwise leave the read running against a slot the caller may reuse
+        // or unmapped memory.
+        var fillOutcome: (start: UInt64, end: UInt64, error: NemoChonkArenaError?)?
+        func joinPendingFill() {
+            guard pendingFill != nil, fillOutcome == nil else { return }
+            fillOutcome = fillResult.wait()
+        }
+        defer {
+            joinPendingFill()
+            if let outcome = fillOutcome {
+                if recordsTimeline {
+                    hostSpans.append(HostSpan(
+                        name: "arena-fill", start: outcome.start, end: outcome.end))
+                }
+                if recordsStageTiming {
+                    hostArenaNanoseconds += outcome.end - outcome.start
+                }
+            }
+        }
+        if !usesSerialExpertFill, arenaHoldsBlock,
+           let arena = expertArena, let reader = arenaReader {
             if overlapsExpertFill {
                 pendingFill = arena.beginPrefill(
                     layer: ffnIndex, experts: groups.map(\.expert),
@@ -3440,6 +3584,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                     reader: reader
                 )
                 if let fill = pendingFill {
+                    // `finishPrefill` reads into the arena's own buffer, and
+                    // `fillResult` carries the error back; the closure retains
+                    // `arena` (and therefore its slot buffer) for the read's
+                    // lifetime, and `MappedShard` retains the shard buffers.
                     DispatchQueue.global(qos: .userInitiated).async {
                         let started = DispatchTime.now().uptimeNanoseconds
                         do {
@@ -3474,13 +3622,17 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             }
         }
 
-        // Resolve every group's banks once.
+        // Resolve every group's banks once. The arena is used for this block
+        // only when it can hold all of them (see `arenaHoldsBlock`).
         let banksStarted = DispatchTime.now().uptimeNanoseconds
         var banks: [(w1: NemoChonkExpertBank, w2: NemoChonkExpertBank)] = []
         banks.reserveCapacity(groups.count)
         for group in groups {
             let arenaStarted = DispatchTime.now().uptimeNanoseconds
-            let bank = try expertBanks(layer: ffnIndex, expert: group.expert)
+            let bank = try expertBanks(
+                layer: ffnIndex, expert: group.expert, useArena: arenaHoldsBlock,
+                countingHit: !batchedFillCounts
+            )
             if recordsStageTiming {
                 hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
             }
@@ -3494,15 +3646,20 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         // (every slot is a slice of `slotBuffer`); the mmap path puts each
         // expert in its own shard buffer, so it falls back to the per-group
         // form rather than binding the wrong bytes.
-        let sharedWeight = banks.allSatisfy { $0.w1.weight === banks[0].w1.weight }
-        let sharedScale = banks.allSatisfy { $0.w1.scale === banks[0].w1.scale }
+        // BOTH banks are checked: the grouped kernels bind `banks[first].w2`
+        // for the down projection as well, so a block whose w1 lives in one
+        // buffer and whose w2 lives in another would bind the wrong bytes.
+        let sharedWeight = banks.allSatisfy {
+            $0.w1.weight === banks[0].w1.weight && $0.w2.weight === banks[0].w2.weight
+        }
+        let sharedScale = banks.allSatisfy {
+            $0.w1.scale === banks[0].w1.scale && $0.w2.scale === banks[0].w2.scale
+        }
         guard sharedWeight, sharedScale else {
             // The per-group fallback must still join a background fill before
             // the caller commits: the GPU may read a slot it is writing.
-            if pendingFill != nil {
-                let outcome = fillResult.wait()
-                if let error = outcome.error { throw error }
-            }
+            joinPendingFill()
+            if let error = fillOutcome?.error { throw error }
             try encodeRoutedExpertsBySlot(
                 encoder, ffnIndex: ffnIndex, selections: selections, slots: slots)
             return
@@ -3611,17 +3768,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
 
         // Join the background fill before the caller commits this buffer: the
         // GPU may read any expert slot the fill is still writing.
-        if pendingFill != nil {
-            let outcome = fillResult.wait()
-            if recordsTimeline {
-                hostSpans.append(HostSpan(
-                    name: "arena-fill", start: outcome.start, end: outcome.end))
-            }
-            if recordsStageTiming {
-                hostArenaNanoseconds += outcome.end - outcome.start
-            }
-            if let error = outcome.error { throw error }
-        }
+        joinPendingFill()
+        if let error = fillOutcome?.error { throw error }
     }
 
     /// The routed experts, per position: the shape the graph ran before the
@@ -3634,12 +3782,16 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         let moe = config.moe
         let latent = moe.expertLatentDim
         let hidden = moe.expertHiddenDim
+        let distinctExperts = Set(selections.flatMap(\.experts)).count
+        let arenaHoldsBlock = expertArena.map { $0.capacity >= distinctExperts } ?? false
         for (slot, selection) in selections.enumerated() {
             let slotLatent = Self.slotOffset(slot, width: latent)
             let slotHidden = Self.slotOffset(slot, width: hidden)
             for (i, expert) in selection.experts.enumerated() {
                 let arenaStarted = DispatchTime.now().uptimeNanoseconds
-                let banks = try expertBanks(layer: ffnIndex, expert: expert)
+                let banks = try expertBanks(
+                    layer: ffnIndex, expert: expert, useArena: arenaHoldsBlock
+                )
                 if recordsStageTiming {
                     hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
                 }
@@ -3674,12 +3826,13 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// One expert's two banks: the arena slot when an arena is installed,
     /// otherwise the shard mappings.
     private func expertBanks(
-        layer: Int, expert: Int
+        layer: Int, expert: Int, useArena: Bool = true, countingHit: Bool = true
     ) throws -> (w1: NemoChonkExpertBank, w2: NemoChonkExpertBank) {
-        if let arena = expertArena, let reader = arenaReader,
+        if useArena, let arena = expertArena, let reader = arenaReader,
            let offsets = expertOffsets(layer: layer, expert: expert) {
             let slot = try arena.slot(
-                layer: layer, expert: expert, offsets: offsets, reader: reader
+                layer: layer, expert: expert, offsets: offsets, reader: reader,
+                countingHit: countingHit
             )
             let geometry = arena.geometry
             let base = UInt64(slot * geometry.slotBytes)
