@@ -308,7 +308,7 @@ Tests — 23 files, 198 cases:
 | `NemoChonkVisionBindingTests.swift` | 5 | The binding: marker placement, the span cache, the digest |
 | `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
 | `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
-| `NemoChonkStageTimingTests.swift` | 24 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share and threadgroup width, the arena fill's share, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill, the two-row dense GEMV, the float4 Householder and the GPU timeline (opt-in) |
+| `NemoChonkStageTimingTests.swift` | 25 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share and threadgroup width, the arena fill's share, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill, the two-row dense GEMV, the float4 Householder, the wide-residual threadgroup width and the GPU timeline (opt-in) |
 | `NemoChonkKernelThroughputTests.swift` | 3 | The isolated kernel table: GEMV shapes, the small kernels, dispatch overhead and bandwidth (opt-in) |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
@@ -2203,6 +2203,36 @@ measured **1.000x** in situ before the float4 Householder and **0.994x** after
 it (one row 1.56 s, two rows 1.57 s, `testTheTwoRowGemvAgainstTheOneRowOne`):
 the dense GEMV is a small part of the wall. `usesTwoRowGemv` defaults to false
 and the kernel and seam stay so the A/B can be re-run.
+
+### Two more negative results, and the Householder's new share
+
+**The post-vec4 Householder share.** `testTheGDPHouseholdersShare` now measures
+**0.16 s of 1.56 s (10.2%)**, 1.41 s without it (it was 0.45 s of 1.83 s,
+24.4%, before the float4 kernel).
+
+**The block BF16 GEMV's threadgroup width: 64 stays.** A cold-DRAM sweep over
+1.6 GB of distinct weights (`/private/tmp/ncwork/coldgemv2.swift`) gave 32
+lanes 387 GB/s, 64 lanes 390 GB/s, 128 lanes 356 GB/s. In situ
+(`testTheBlockGemvThreadgroupWidth`, since removed) 32 lanes was 1.59 s against
+1.57 s for 64 (0.987x), 128 was 0.993x -- and the arms were **not
+bit-identical** (bytes read 9.53 GB against 9.55 GB), because the lane stride
+changes the accumulation order. The `gemvThreadsPerGroup` seam was removed.
+
+**The wide-residual read's threadgroup width: 256 stays.** The kernel runs one
+threadgroup per position (eight for a block) and reduces a 3,072-wide mix.
+Isolated (`/private/tmp/ncwork/wrr.swift`) 256 lanes is 0.0119 ms a dispatch,
+512 is 0.0073 and 1,024 is 0.0062, against 0.035 ms measured in situ. In situ
+(`testTheWideResidualReadThreadgroupWidth`, 6 rounds interleaved): 256 lanes
+1.55 s, 512 lanes 1.54 s (1.009x), 1,024 lanes 1.54 s (1.011x) -- but **not
+bit-identical** (logits max abs 0.577, bytes read 9.54 GB against 9.55 GB),
+because the summation stride IS the threadgroup size. `wideResidualThreadsPerGroup`
+stays at 256 as a diagnostic seam.
+
+**The two-row dense GEMV re-checked.** With the dispatch counts printed, the
+toggle really switches the kernel (13,696 `nemo_bf16_gemv_rows8` against
+13,696 `nemo_bf16_gemv_rows8_x2`), yet the GPU busy time is identical in both
+arms (1.50-1.51 s) and the wall is 1.002x: the dense GEMV is hidden behind
+other GPU work on a 96%-busy GPU. `usesTwoRowGemv` stays false.
 
 ### What is left
 

@@ -853,6 +853,16 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// arithmetic is per-thread and unchanged.
     public var householderThreadsPerGroup = 32
 
+    /// Threads per threadgroup for the batched wide-residual read.
+    ///
+    /// The kernel runs one threadgroup per position (eight for a block) and
+    /// reduces a 3,072-wide mix with `threadgroup_reduce_sum`. Isolated, the
+    /// read is 0.0119 ms at 256 lanes and 0.0062 ms at 1,024; in situ 1,024
+    /// lanes is only 1.011x faster and is NOT bit-identical (the summation
+    /// stride IS the threadgroup size: logits max abs 0.577, and the changed
+    /// routing changes the bytes read). 256 stays.
+    public var wideResidualThreadsPerGroup = 256
+
     /// Use the `float4`-load Householder (`nemo_gdp_householder_slots_vec4`)
     /// instead of the scalar one.
     ///
@@ -2106,7 +2116,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         var dimension = UInt32(dim)
         var residualCount = UInt32(residuals)
         var epsilon = eps
-        let lanes = 256
+        let lanes = wideResidualThreadsPerGroup
         encoder.setComputePipelineState(try pipeline(NemoChonkKernels.wideResidualRead))
         encoder.setBuffer(logit.buffer, offset: 0, index: 1)
         encoder.setBytes(&logitOffset, length: 8, index: 2)

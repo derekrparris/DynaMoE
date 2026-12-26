@@ -2896,4 +2896,131 @@ final class NemoChonkStageTimingTests: XCTestCase {
         XCTAssertEqual(worst, 0, "the float4 Householder must be bit-identical")
     }
 
+
+    /// The batched wide-residual read's threadgroup width, INTERLEAVED in one
+    /// process.
+    ///
+    /// The kernel runs one threadgroup per position (eight for a block) and
+    /// reduces a 3,072-wide mix. Isolated, 256 lanes is 0.0119 ms a dispatch
+    /// and 1,024 lanes is 0.0062 ms; the graph measures 0.035 ms.
+    ///
+    /// NEGATIVE RESULT: 1,024 lanes is only 1.011x faster in situ and is NOT
+    /// bit-identical (logits max abs 0.577, bytes read 9.54 GB against 9.55
+    /// GB) -- the summation stride IS the threadgroup size, so the reduction
+    /// order changes. The width stays at 256; the seam is kept so the A/B can
+    /// be re-run.
+    func testTheWideResidualReadThreadgroupWidth() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        let arena = try XCTUnwrap(forward.expertArena)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        try run()
+        forward.reset()
+
+        var arms: [Int: [Double]] = [:]
+        var bytes: [UInt64] = [0, 0]
+        let widths = [256, 512, 1024]
+        for round in 0..<6 {
+            for lanes in widths {
+                forward.reset()
+                arena.evictAll()
+                arena.resetCounters()
+                forward.wideResidualThreadsPerGroup = lanes
+                forward.recordsStageTiming = false
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                arms[lanes, default: []].append(elapsed)
+                if lanes == 256 { bytes[0] = arena.statistics.bytesRead }
+                if lanes == 1024 { bytes[1] = arena.statistics.bytesRead }
+            }
+            print(String(format: "🔎 [nemochonk wide residual lanes] round %d: 256 %.2f s, 512 %.2f s, 1024 %.2f s",
+                         round, arms[256]!.min()!, arms[512]!.min()!, arms[1024]!.min()!))
+        }
+        let a = arms[256]!.min()!, b = arms[512]!.min()!, c = arms[1024]!.min()!
+        print(String(format: "🔎 [nemochonk wide residual lanes] 256 %.2f s, 512 %.2f s (%.3fx), 1024 %.2f s (%.3fx); "
+                     + "bytes read %.2f GB vs %.2f GB",
+                     a, b, a / b, c, a / c,
+                     Double(bytes[0]) / 1_073_741_824, Double(bytes[1]) / 1_073_741_824))
+        forward.wideResidualThreadsPerGroup = 256
+        XCTAssertGreaterThan(a, 0)
+
+        func blockLogits(_ lanes: Int) throws -> [Float] {
+            forward.reset()
+            forward.wideResidualThreadsPerGroup = lanes
+            var logits: [Float] = []
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                if let output = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                ) {
+                    logits = output
+                }
+                start = end
+            }
+            return logits
+        }
+        let logits256 = try blockLogits(256)
+        let logits1024 = try blockLogits(1024)
+        var worst: Float = 0
+        for i in 0..<min(logits256.count, logits1024.count) {
+            worst = max(worst, abs(logits256[i] - logits1024[i]))
+        }
+        print("🔎 [nemochonk wide residual lanes] logits max abs \(worst)")
+        forward.wideResidualThreadsPerGroup = 256
+        // Recorded, not asserted: the widths change the reduction order, so
+        // this is a measurement of how far the arms diverge, not a gate.
+        XCTAssertGreaterThan(worst, 0, "the threadgroup width changes the summation order")
+    }
 }
