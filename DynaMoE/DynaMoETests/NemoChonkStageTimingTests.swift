@@ -2353,4 +2353,136 @@ final class NemoChonkStageTimingTests: XCTestCase {
                      Double(arenaStats.preadNanoseconds) / 1e6))
         XCTAssertGreaterThan(wall, 0)
     }
+
+    /// The arena fill from the ALREADY-MAPPED shards (`memcpy`) against the
+    /// `pread` one -- INTERLEAVED in one process.
+    ///
+    /// The engine's zero-copy Metal buffers wrap the Rust `mmap` of each shard
+    /// file, so the arena's bytes are already in the address space: a fill can
+    /// be a `memcpy` instead of a syscall. The timeline
+    /// (`testWhereTheGPUIsIdle`) shows the fill outrunning the shared expert's
+    /// GPU window, so this is the remaining idle before the routed experts.
+    ///
+    /// Both arms read the same bytes into the same slots (the slot bookkeeping
+    /// is `prefill`'s own), so the logits must be bit-identical.
+    func testTheMappedExpertFillAgainstThePreadOne() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let directory = try snapshot()
+        let engine = try DynaMoeEngine(filePath: directory.path)
+        self.engine = engine
+        let summary = try engine.getSummary()
+        let config = try NemoChonkConfig.decode(
+            contentsOf: directory.appendingPathComponent("params.json")
+        )
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = device.makeDefaultLibrary(),
+              let queue = device.makeCommandQueue() else { throw XCTSkip("no Metal device") }
+        let segmented = try InferenceEngine.segmentShardsForMetal(
+            summary, maxBufferLength: UInt64(device.maxBufferLength)
+        )
+        var buffers: [UInt32: MTLBuffer] = [:]
+        for shard in segmented.shards {
+            let length = Int(shard.length)
+            guard length > 0, length <= Int(device.maxBufferLength),
+                  let pointer = UnsafeMutableRawPointer(bitPattern: UInt(shard.baseAddress)),
+                  let buffer = device.makeBuffer(
+                      bytesNoCopy: pointer, length: length, options: .storageModeShared,
+                      deallocator: nil
+                  ) else { continue }
+            buffers[shard.index] = buffer
+        }
+        let shardURLs = summary.shards.sorted { $0.index < $1.index }
+            .map { directory.appendingPathComponent($0.filename) }
+        let forward = try NemoChonkMetalForward(
+            config: config, catalog: catalog, shardBuffers: buffers,
+            device: device, commandQueue: queue, library: library, maxPositions: 512
+        )
+        try forward.installExpertArena(capacity: 2048, shardURLs: shardURLs)
+        let arena = try XCTUnwrap(forward.expertArena)
+
+        let base = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418,
+                    34037, 23665, 37, 3, 21424, 4]
+        let positions = 256
+        let tokens = (0..<positions).map { base[$0 % base.count] }
+        let width = NemoChonkMetalForward.maxBlockSlots
+
+        func run() throws {
+            var start = 0
+            while start < tokens.count {
+                let end = min(start + width, tokens.count)
+                _ = try forward.forwardBlock(
+                    tokens: Array(tokens[start..<end]), needsLogits: end == tokens.count
+                )
+                start = end
+            }
+        }
+
+        try run()
+        forward.reset()
+
+        var mappedArm: [Double] = []
+        var preadArm: [Double] = []
+        var bytes: [UInt64] = [0, 0]
+        for round in 0..<6 {
+            for useMapped in [false, true] {
+                forward.reset()
+                arena.evictAll()
+                arena.resetCounters()
+                forward.usesMappedExpertFill = useMapped
+                forward.recordsStageTiming = false
+                let started = CFAbsoluteTimeGetCurrent()
+                try run()
+                let elapsed = CFAbsoluteTimeGetCurrent() - started
+                if useMapped {
+                    mappedArm.append(elapsed)
+                    bytes[1] = arena.statistics.bytesRead
+                } else {
+                    preadArm.append(elapsed)
+                    bytes[0] = arena.statistics.bytesRead
+                }
+            }
+            let a = preadArm.min()!, b = mappedArm.min()!
+            print(String(format: "🔎 [nemochonk mapped fill] round %d: pread %.2f s, "
+                         + "mapped %.2f s, %.3fx", round, a, b, a / b))
+        }
+        let a = preadArm.min()!, b = mappedArm.min()!
+        print(String(format: "🔎 [nemochonk mapped fill] pread %.2f s vs mapped %.2f s: "
+                     + "%.3fx, %.0f ms saved; bytes read %.2f GB vs %.2f GB",
+                     a, b, a / b, (a - b) * 1000,
+                     Double(bytes[0]) / 1_073_741_824, Double(bytes[1]) / 1_073_741_824))
+        forward.usesMappedExpertFill = true
+        XCTAssertEqual(bytes[0], bytes[1], "the two arms must read the same experts")
+        XCTAssertLessThan(b, a, "the mapped fill must be the faster arm")
+
+        // Bit-identity: the same bytes into the same slots.
+        forward.reset()
+        forward.usesMappedExpertFill = false
+        var preadLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            if position == positions - 1 {
+                preadLogits = try forward.forwardToken(token, position: position)
+            } else {
+                try forward.forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        forward.reset()
+        forward.usesMappedExpertFill = true
+        var mappedLogits: [Float] = []
+        for (position, token) in tokens.enumerated() {
+            if position == positions - 1 {
+                mappedLogits = try forward.forwardToken(token, position: position)
+            } else {
+                try forward.forwardTokenWithoutHead(token, position: position)
+            }
+        }
+        var worst: Float = 0
+        for i in 0..<min(preadLogits.count, mappedLogits.count) {
+            worst = max(worst, abs(preadLogits[i] - mappedLogits[i]))
+        }
+        print("🔎 [nemochonk mapped fill] logits max abs \(worst)")
+        XCTAssertEqual(worst, 0, "the mapped fill must be bit-identical")
+    }
 }

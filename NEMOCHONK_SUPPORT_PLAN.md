@@ -308,7 +308,7 @@ Tests — 23 files, 198 cases:
 | `NemoChonkVisionBindingTests.swift` | 5 | The binding: marker placement, the span cache, the digest |
 | `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
 | `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
-| `NemoChonkStageTimingTests.swift` | 20 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share, the arena fill's share, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit and the GPU timeline (opt-in) |
+| `NemoChonkStageTimingTests.swift` | 21 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share, the arena fill's share, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit, the mapped expert fill and the GPU timeline (opt-in) |
 | `NemoChonkKernelThroughputTests.swift` | 3 | The isolated kernel table: GEMV shapes, the small kernels, dispatch overhead and bandwidth (opt-in) |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
@@ -2089,15 +2089,54 @@ bit-identity (logits max abs 0.0). Its recorded negative result: the per-group
 slot schedule is now **0.985x** (2.38 s against 2.42 s), superseded by the
 grouped kernels' 1.130x.
 
+### The expert fill copies from the already-mapped shards (1.032x)
+
+The timeline above attributed the remaining idle: 83 ms of 103 ms was before the
+routed experts, and the arena fill was what overran the shared expert's GPU
+window. The engine's zero-copy Metal buffers already wrap the Rust `mmap` of
+each shard file (`ShardMetadata.baseAddress` is `shard.mmap.as_ptr()`), so the
+arena's bytes are already in the address space -- a fill can be a `memcpy`
+instead of a `pread` syscall.
+
+Isolated (`/private/tmp/ncwork/fb10.swift`, 47 experts x 4 ranges on one
+shard, repeated twice with the same result):
+
+    pread 47x4     1284 us/fill   122 GB/s
+    memcpy mmap    790 us/fill   199 GB/s
+
+`NemoChonkArenaShardReader` now takes an optional `mappedShards:
+[Int: MappedShard]` (base, file offset, length) and `usesMappedRead` (default
+true). It accepts a mapping only when it covers the WHOLE file
+(`fileOffset == 0` and `length == fileSizes[shard]`), so a segmented model --
+whose buffers are slices of a file -- falls back to `pread` rather than
+addressing the wrong bytes. `NemoChonkDeviceWeights.mappedShards` exposes the
+forward's shard buffers, `NemoChonkMetalForward.usesMappedExpertFill` is the
+revert toggle, and `installExpertArena` offers the mappings only when the
+buffer count equals the shard-file count.
+
+Measured in situ (`testTheMappedExpertFillAgainstThePreadOne`, 6 rounds,
+interleaved, arena evicted and counters reset per arm): **pread 1.99 s vs
+mapped 1.92 s, 1.036x, 69 ms saved**, bytes read 9.55 GB in both arms,
+**logits max abs 0.0**. (Repeated runs of the same test read 1.89 s vs 1.83 s,
+1.032x, and 1.98 s vs 1.91 s, 1.033x.)
+
+The timeline after (`testWhereTheGPUIsIdle`): wall **1846 ms**, GPU busy
+**1792 ms (97.1%)**, GPU idle **54 ms** -- 36 ms before `experts`, 17 ms before
+`router`, 0 before `shared`. The host spans: router-wait 1,306 ms, encode-experts
+228 ms (arena-fill 146 ms, resolve-banks 21 ms), encode-suffix 23 ms,
+encode-prefix 20 ms.
+
+The full `NemoChonkStageTimingTests` suite (21 cases) passes on this build, as
+do `NemoChonkDeviceParityTests` (8) and `NemoChonkDeviceResumeTests` (2).
+
 ### What is left
 
-The GPU idle is 101 ms of a 1.92 s wall. 81 ms of it is before the routed
-experts: the arena fill (0.17 ms a block) outruns the shared expert's 0.13 ms
-GPU window. The next lever is to run the `pread` on a background queue while
-the host encodes the routed-expert dispatches (the slot reservation already
-happens before the read inside `NemoChonkExpertArena.prefill`), and commit only
-once the read completes -- that would leave only the round trip. The remaining
-19 ms before the router is the head readback.
+The GPU is 97.1% busy; 54 ms of idle remains in a 1.85 s wall. 36 ms is before
+the routed experts (the mapped fill still outrunning the GPU window in some
+blocks) and 17 ms before the router at the block-of-8 boundary (the head
+readback). The next lever would be to run the fill on a background queue while
+the host encodes the routed-expert dispatches and commit once the read
+completes -- that would leave only the round trip.
 
 
 ## 5. Verification commands

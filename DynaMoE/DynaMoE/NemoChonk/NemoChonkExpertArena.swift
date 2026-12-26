@@ -4,7 +4,8 @@
 //
 //  The routed-expert arena for Mistral 5 Nano: 47.92 GB of packed MXFP4
 //  experts, 0.936 GB touched per position, held in a bounded number of slots
-//  and filled by `pread` from the shard files.
+//  and filled from the shard files (a `memcpy` from the already-mapped shards
+//  when the process has them mapped, else `pread`).
 //
 //  The Inkling 2 arena (`Inkling2ExpertArena.swift`) is the precedent; this is
 //  the same shape with the parts NemoChonk does not need removed. What is
@@ -16,7 +17,11 @@
 //      layout to resolve and no fused bank to slice: one expert is four
 //      tensors, so a slot is four ranges.
 //    * The four tensors are separate entries in the catalog, so a fill is four
-//      `pread`s per expert and the arena carries no bank header.
+//      ranges per expert and the arena carries no bank header. When the shard
+//      file is already mapped in the process (the engine's zero-copy Metal
+//      buffers wrap the Rust `mmap`), the fill is a `memcpy` from that mapping;
+//      otherwise it is four `pread`s. The mapped form measured 1.033x in situ
+//      (`testTheMappedExpertFillAgainstThePreadOne`).
 //
 //  The admission policy is measured, not guessed. `NemoChonkExpertReuseTests`
 //  ran the reference prompt and recorded 4,480 router selections over 16
@@ -156,14 +161,42 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
         }
     }
 
+    /// A shard's bytes as this process already has them mapped: the engine's
+    /// zero-copy Metal buffers wrap the Rust `mmap` of the shard file.
+    ///
+    /// `base` is the file at `fileOffset`, `length` bytes long. The reader
+    /// keeps a mapping only when it covers the WHOLE file
+    /// (`fileOffset == 0`, `length == fileSizes[shard]`), so a segmented
+    /// model (whose buffers are slices) falls back to `pread` rather than
+    /// addressing the wrong bytes.
+    public struct MappedShard: @unchecked Sendable {
+        public let base: UnsafeRawPointer
+        public let fileOffset: Int
+        public let length: Int
+
+        public init(base: UnsafeRawPointer, fileOffset: Int, length: Int) {
+            self.base = base
+            self.fileOffset = fileOffset
+            self.length = length
+        }
+    }
+
     public let paths: [String]
     public let fileSizes: [Int]
     private let descriptors: [Int32]
+    private let mappedShards: [Int: MappedShard]
+    /// Diagnostic seam: fill from the mapped shards with `memcpy` instead of
+    /// `pread`. Measured with `testTheMappedExpertFillAgainstThePreadOne`.
+    public var usesMappedRead = true
     private let lock = NSLock()
     private var isClosed = false
 
     /// Opens one descriptor per shard, in shard-index order.
-    public init(urls: [URL]) throws {
+    ///
+    /// `mappedShards` are the shards the process already has mapped (the
+    /// engine's zero-copy Metal buffers); a range on such a shard is copied
+    /// with `memcpy` instead of a `pread` syscall.
+    public init(urls: [URL], mappedShards: [Int: MappedShard] = [:]) throws {
         var descriptors: [Int32] = []
         var sizes: [Int] = []
         for url in urls {
@@ -185,6 +218,13 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
         self.descriptors = descriptors
         self.paths = urls.map(\.lastPathComponent)
         self.fileSizes = sizes
+        var accepted: [Int: MappedShard] = [:]
+        for (shard, mapped) in mappedShards
+        where shard >= 0 && shard < sizes.count
+            && mapped.fileOffset == 0 && mapped.length == sizes[shard] {
+            accepted[shard] = mapped
+        }
+        self.mappedShards = accepted
     }
 
     deinit { closeNow() }
@@ -223,9 +263,22 @@ nonisolated public final class NemoChonkArenaShardReader: @unchecked Sendable {
         }
         let descriptors = self.descriptors
         let paths = self.paths
+        let mappedShards = self.mappedShards
+        let usesMappedRead = self.usesMappedRead
         let failure = NemoChonkReadFailure()
         let readOne: @Sendable (Int) -> Void = { index in
             let range = ranges[index]
+            // A shard the process already has mapped: the bytes are at
+            // `base + fileOffset` and the range was validated against the
+            // file size, which the mapping covers in full.
+            if usesMappedRead, let mapped = mappedShards[range.shard] {
+                memcpy(
+                    range.destination,
+                    mapped.base.advanced(by: range.fileOffset),
+                    range.length
+                )
+                return
+            }
             let fd = descriptors[range.shard]
             let path = paths[range.shard]
             var total = 0

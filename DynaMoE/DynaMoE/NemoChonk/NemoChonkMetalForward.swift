@@ -332,6 +332,22 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         name.contains(".experts.") && !name.contains(".shared_experts.")
     }
 
+    /// The shard mappings as the arena reader's mapped shards.
+    ///
+    /// Each buffer is the whole shard file (the reader re-checks that), so a
+    /// range can be copied out of it with `memcpy` instead of a `pread`.
+    public var mappedShards: [Int: NemoChonkArenaShardReader.MappedShard] {
+        var result: [Int: NemoChonkArenaShardReader.MappedShard] = [:]
+        for (index, buffer) in shardBuffers {
+            result[Int(index)] = NemoChonkArenaShardReader.MappedShard(
+                base: UnsafeRawPointer(buffer.contents()),
+                fileOffset: 0,
+                length: buffer.length
+            )
+        }
+        return result
+    }
+
     /// The converted BF16 buffer for an MXFP8 weight, built on first use.
     private func convertedBuffer(
         _ name: String, ref: NemoChonkTensorRef, scaleName: String
@@ -711,6 +727,16 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// queued behind the router buffer while the host waits for the selection
     /// and fills the arena, instead of idling through the wait.
     public var usesSerialRouterOrder = false
+
+    /// Diagnostic seam: fill the arena from the already-mapped shard buffers
+    /// (`memcpy`) instead of `pread`ing the files.
+    ///
+    /// The engine's zero-copy Metal buffers wrap the Rust `mmap` of each shard
+    /// file, so the bytes are already in the address space. Measured with
+    /// `testTheMappedExpertFillAgainstThePreadOne`.
+    public var usesMappedExpertFill = true {
+        didSet { arenaReader?.usesMappedRead = usesMappedExpertFill }
+    }
 
     /// Diagnostic seam: fill the block's expert slots one `pread` at a time
     /// (the serial form) instead of in one parallel read.
@@ -1493,7 +1519,21 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         guard let geometry = NemoChonkExpertSlotGeometry.make(config: config) else {
             throw NemoChonkArenaError.noSlotBuffer
         }
-        let reader = try NemoChonkArenaShardReader(urls: shardURLs)
+        // The mapped-shard fast path needs one whole-file buffer per shard
+        // file, in shard order. A segmented model (a shard larger than the
+        // device's maxBufferLength) renumbers its buffers, so its mapping does
+        // not correspond to the file list and is not offered at all -- the
+        // reader's own check would catch a partial buffer but not a whole
+        // buffer of a different file.
+        var mappedShards: [Int: NemoChonkArenaShardReader.MappedShard] = [:]
+        let candidateShards = weights.mappedShards
+        if candidateShards.count == shardURLs.count,
+           candidateShards.keys.allSatisfy({ $0 >= 0 && $0 < shardURLs.count }) {
+            mappedShards = candidateShards
+        }
+        let reader = try NemoChonkArenaShardReader(
+            urls: shardURLs, mappedShards: mappedShards)
+        reader.usesMappedRead = usesMappedExpertFill
         let arena = try NemoChonkExpertArena(
             capacity: capacity, geometry: geometry, device: device
         )
@@ -3259,12 +3299,14 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                 },
                 reader: reader
             )
+            recordHostSpan("arena-fill", from: arenaStarted)
             if recordsStageTiming {
                 hostArenaNanoseconds += DispatchTime.now().uptimeNanoseconds - arenaStarted
             }
         }
 
         // Resolve every group's banks once.
+        let banksStarted = DispatchTime.now().uptimeNanoseconds
         var banks: [(w1: NemoChonkExpertBank, w2: NemoChonkExpertBank)] = []
         banks.reserveCapacity(groups.count)
         for group in groups {
@@ -3275,6 +3317,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             }
             banks.append(bank)
         }
+        recordHostSpan("resolve-banks", from: banksStarted)
 
         // The grouped kernel binds ONE weight buffer and ONE scale buffer for
         // the whole bucket and addresses each group by byte offset, so every
