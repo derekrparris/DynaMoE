@@ -2129,12 +2129,32 @@ encode-prefix 20 ms.
 The full `NemoChonkStageTimingTests` suite (21 cases) passes on this build, as
 do `NemoChonkDeviceParityTests` (8) and `NemoChonkDeviceResumeTests` (2).
 
+### A negative result: a 16-position block is slower (0.911x)
+
+With the GPU 97% busy, the next candidate was the dense GEMV's weight traffic:
+`nemo_bf16_gemv_rows8` streams each dense weight row once per block of eight
+positions, so a block of sixteen would halve it. It does not work. A
+16-slot kernel written the same way as the 8-slot one (named accumulator
+pairs, same lane order, same `simd_sum` reduction) measured **0.911x**
+per position in isolation, and 0.61-0.98x across the real shapes at 32/64/128
+lanes (`/private/tmp/ncwork/shapes16.metal`, `/private/tmp/ncwork/shapes16b.swift`):
+
+    wq 3072x3072         L32 8:0.141 ms 16:0.127 ms 2.23x   L64 8:0.057 16:0.129 0.89x
+    wk 9216x3072         L32 8:0.167 ms 16:0.404 ms 0.83x   L64 8:0.161 16:0.411 0.78x
+    ffn.w1 12288x3072    L32 8:0.164 ms 16:0.358 ms 0.92x   L64 8:0.151 16:0.378 0.80x
+    shared.w2 3072x4096 L32 8:0.041 ms 16:0.105 ms 0.78x   L64 8:0.039 16:0.116 0.67x
+    head 262144x3072     L32 8:2.873 ms 16:5.878 ms 0.98x   L64 8:2.942 16:6.846 0.86x
+
+The array-indexed 16-slot form was worse still (0.582x) -- the same
+register-pressure wall the runtime-`slotCount` expert kernel hit. The 8-slot
+width stays. Do not re-propose a wider block without an in-situ A/B.
+
 ### What is left
 
-The GPU is 97.1% busy; 54 ms of idle remains in a 1.85 s wall. 36 ms is before
-the routed experts (the mapped fill still outrunning the GPU window in some
-blocks) and 17 ms before the router at the block-of-8 boundary (the head
-readback). The next lever would be to run the fill on a background queue while
+The GPU is 97-98% busy; 44-54 ms of idle remains in a 1.83-1.85 s wall across
+runs. About 28-36 ms is before the routed experts (the mapped fill still
+outrunning the GPU window in some blocks) and 16-17 ms before the router at the
+block-of-8 boundary (the head readback). The next lever would be to run the fill on a background queue while
 the host encodes the routed-expert dispatches and commit once the read
 completes -- that would leave only the round trip.
 
