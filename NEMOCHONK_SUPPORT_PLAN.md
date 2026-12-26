@@ -308,7 +308,7 @@ Tests — 23 files, 198 cases:
 | `NemoChonkVisionBindingTests.swift` | 5 | The binding: marker placement, the span cache, the digest |
 | `NemoChonkVisionGateTests.swift` | 8 | Real image turns: a red square, a striped image, two images in order, text around an image, the expanded token count, a continuation (opt-in) |
 | `NemoChonkImageTokenTests.swift` | 1 | The `[IMG]` marker ids 10 / 12 / 13 in content order |
-| `NemoChonkStageTimingTests.swift` | 10 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one (opt-in) |
+| `NemoChonkStageTimingTests.swift` | 20 | The stage-timing instrument: GPU window vs host wait, prefill cost, the blocked prefill, the arena's miss composition, the head skip's parity, the indexer identity skip, the arena index against the linear scan, the grouped expert schedule against the per-group one, the dispatch attribution, the batched kernels, the Householder's share, the arena fill's share, the router flush's share, the coalesced expert read, the router-before-mixer order, the early expert commit and the GPU timeline (opt-in) |
 | `NemoChonkKernelThroughputTests.swift` | 3 | The isolated kernel table: GEMV shapes, the small kernels, dispatch overhead and bandwidth (opt-in) |
 
 Tooling: `Tools/nemochonk_goldens.py` (independent NumPy transcription of the
@@ -1998,10 +1998,106 @@ reads 2.25 s, 0.996x -- 9 ms SLOWER.** The seam is kept
 (`usesCoalescedExpertRead`) so the A/B can be re-run; the split read is the
 default. Do not re-propose a coalesced expert read without the in-situ A/B.
 
-**What is left.** The 288 ms of host work the router flush serializes (pread
-128 ms, encode ~120 ms, round trip ~40 ms). The routed experts are still ~0.96
-s of the 2.10 s wall, at their measured ceiling. The dispatch count is 52,441,
-of which 13,696 (24.4%) is the dense GEMV's own one-per-row grid.
+**What is left (superseded by the GPU timeline below).** The 288 ms of host
+work the router flush serializes (pread 128 ms, encode ~120 ms, round trip
+~40 ms). The routed experts are still ~0.96 s of the 2.10 s wall, at their
+measured ceiling. The dispatch count is 52,441, of which 13,696 (24.4%) is
+the dense GEMV's own one-per-row grid.
+
+
+### The GPU timeline: 294 ms idle, 192 of it after the router flush
+
+The previous section left "the 288 ms of host work the router flush serializes".
+Measuring WHERE the GPU is idle needed an instrument that lays the GPU's own
+clock over the host's, because `hostRouterNanoseconds` and the wait timer both
+read near zero while the GPU was idle. `MTLCommandBuffer.gpuStartTime` is
+`mach_absolute_time` in seconds -- the same clock as
+`DispatchTime.now().uptimeNanoseconds` and `ProcessInfo.systemUptime` -- so
+`NemoChonkMetalForward` now records, when `recordsTimeline` is on, one
+`TimelineEntry` per command buffer (label, host commit, host done, GPU window)
+and named `HostSpan`s around the MoE phases (`encode-prefix`,
+`encode-experts`, `encode-suffix`, `router-wait`).
+
+`testWhereTheGPUIsIdle` on the tree before this change (2,720 command buffers):
+
+    wall 2079 ms, GPU busy 1784 ms (85.8%), GPU idle 294 ms
+      idle before shared   192 ms in 896 gaps, host still encoding 105 ms
+      idle before experts   92 ms in 896 gaps, host still encoding  78 ms
+      idle before router    11 ms in 895 gaps
+      idle before head       0 ms in  32 gaps
+
+So the GPU was NOT idle for the whole router round trip: it was idle after the
+router buffer ENDED, while the host woke from the wait, read the selection back,
+encoded the router-independent prefix and committed it. The 192 ms is that gap
+(0.214 ms per MoE block). The other 92 ms is the arena fill outrunning the
+shared expert's 0.13 ms GPU window (the fill is ~0.17 ms a block on average,
+and 181 of 896 blocks overran by more than 10 us).
+
+### The router runs before the mixer (1.098x)
+
+The router reads only `shortcut`, which a MoE block reads at INPUT -- so it
+does not need to wait for the mixer. `encodeTrunk` now encodes the router right
+after the shortcut wide-residual read, commits that buffer WITHOUT waiting
+(`routerBuffer = try commitWithoutWaiting()`), and then encodes the mixer, the
+mixer write, the FFN input read and the shared expert into the next buffer,
+which is queued behind the router buffer and committed. `encodeMoE` then waits
+for the router buffer ALONE (`waitForCommitted(_:)`) -- the queue is in-order,
+so the router buffer completing proves the buffers before it completed, and the
+mixer + shared-expert buffer keeps running on the GPU while the host reads the
+selection, fills the arena and encodes the routed experts.
+
+`encodeMoE` was split into `encodeRouter(_:ffnIndex:shortcut:slots:)` (the gate
+GEMV and `nemo_moe_router_slots`) and
+`encodeRouterIndependentPrefix(ffnIndex:ffnInput:shortcut:slots:hoisted:)` (the
+latent shortcut down projection, the routed-accumulator clear and the shared
+expert, committed without waiting). `usesSerialRouterOrder` is the revert
+toggle (default false = hoisted). A commit is not a wait and the queue is
+in-order, so the arithmetic is unchanged.
+
+Measured (`testTheRouterRunsBeforeTheMixer`, 6 rounds, interleaved, arena
+evicted and counters reset per arm): **serial 2.11 s vs hoisted 1.92 s, 1.098x,
+188 ms saved**, bytes read 9.55 GB in both arms, **logits max abs 0.0**.
+
+The timeline after the hoist (`testWhereTheGPUIsIdle`): wall **1923 ms**, GPU
+busy **1822 ms (94.7%)**, GPU idle **101 ms** -- **0 ms before `shared`** (was
+192 ms), 81 ms before `experts`, 19 ms before `router`.
+
+### The routed experts are committed as soon as they are encoded (1.014x)
+
+The same principle one step later in the block: the routed experts' GPU window
+is ~0.83 ms a block and the host encode of the rest of the block (routed norm,
+up projection, vector add, store rows) plus the next block's mixer and router
+is smaller, so `encodeMoE` commits the buffer holding the expert dispatches
+(`stageLabel = "experts"; commitWithoutWaiting()`) before encoding the suffix.
+`usesSerialRoutedExpertCommit` is the revert toggle.
+
+Measured (`testTheRoutedExpertsAreCommittedBeforeTheRestOfTheBlock`, 6 rounds,
+interleaved, arena evicted per arm): **serial 2.13 s vs early commit 2.10 s,
+1.014x, 30 ms saved**, bytes read 9.55 GB both arms, **logits max abs 0.0**.
+With the router hoist in place it is still a win: **1.96 s vs 1.94 s, 1.008x,
+16 ms saved**, logits max abs 0.0.
+
+### The stale slot-schedule A/B, corrected
+
+`testTheSlotExpertScheduleAgainstThePerPositionOne` was failing: it toggled
+`usesSlotExpertKernels` only, but `usesGroupedExpertKernels` defaults to true,
+so BOTH arms ran the grouped kernels (identical 52,441 dispatches in both) and
+the `XCTAssertLessThan` compared one path with itself. With
+`usesGroupedExpertKernels = false` the two arms are genuinely different
+(255,649 vs 195,583 dispatches) and the test now asserts the dispatches and
+bit-identity (logits max abs 0.0). Its recorded negative result: the per-group
+slot schedule is now **0.985x** (2.38 s against 2.42 s), superseded by the
+grouped kernels' 1.130x.
+
+### What is left
+
+The GPU idle is 101 ms of a 1.92 s wall. 81 ms of it is before the routed
+experts: the arena fill (0.17 ms a block) outruns the shared expert's 0.13 ms
+GPU window. The next lever is to run the `pread` on a background queue while
+the host encodes the routed-expert dispatches (the slot reservation already
+happens before the read inside `NemoChonkExpertArena.prefill`), and commit only
+once the read completes -- that would leave only the round trip. The remaining
+19 ms before the router is the head readback.
 
 
 ## 5. Verification commands

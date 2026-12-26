@@ -576,6 +576,53 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// LRU bookkeeping and the `pread` fill) since `resetStageTiming`.
     public private(set) var hostArenaNanoseconds: UInt64 = 0
 
+    // MARK: - Timeline (diagnostic)
+
+    /// One command buffer's life, for the timeline instrument.
+    public struct TimelineEntry: Sendable {
+        public let label: String
+        /// Host time the buffer was committed, ns since boot.
+        public let hostCommit: UInt64
+        /// Host time the buffer was known complete, ns since boot.
+        public let hostDone: UInt64
+        /// The GPU's own window for the buffer, ns since boot. Zero when the
+        /// driver reported none.
+        public let gpuStart: UInt64
+        public let gpuEnd: UInt64
+    }
+
+    /// A named host-side span inside a block, ns since boot.
+    public struct HostSpan: Sendable {
+        public let name: String
+        public let start: UInt64
+        public let end: UInt64
+    }
+
+    /// When on, every committed command buffer is recorded in `timeline`
+    /// (host commit/done and the GPU window) and named host spans are
+    /// recorded in `hostSpans`. Off in production: `gpuStartTime` is only
+    /// meaningful once the buffer completed, and the timeline is one array
+    /// append per commit.
+    ///
+    /// The two clocks are the same one: `MTLCommandBuffer.gpuStartTime` is
+    /// `mach_absolute_time` in seconds, the same clock as
+    /// `DispatchTime.now().uptimeNanoseconds`, so a GPU window can be laid
+    /// over a host span directly. That is what makes "the GPU was idle here"
+    /// measurable instead of inferred from a wait timer.
+    public var recordsTimeline = false
+    public private(set) var timeline: [TimelineEntry] = []
+    public private(set) var hostSpans: [HostSpan] = []
+
+    private func recordHostSpan(_ name: String, from start: UInt64) {
+        guard recordsTimeline else { return }
+        hostSpans.append(HostSpan(name: name, start: start,
+                                   end: DispatchTime.now().uptimeNanoseconds))
+    }
+
+    private static func nanoseconds(_ seconds: CFTimeInterval) -> UInt64 {
+        seconds > 0 ? UInt64(seconds * 1_000_000_000) : 0
+    }
+
     public func resetStageTiming() {
         stageTiming.removeAll(keepingCapacity: true)
         flushCount = 0
@@ -585,6 +632,8 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         hostTopKNanoseconds = 0
         hostRouterNanoseconds = 0
         hostArenaNanoseconds = 0
+        timeline.removeAll(keepingCapacity: true)
+        hostSpans.removeAll(keepingCapacity: true)
     }
 
     /// One line for the load log / the profile.
@@ -639,6 +688,29 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// GPU work. The arithmetic is identical either way; only the submission
     /// order changes.
     public var usesSerialSharedExpertOrder = false
+
+    /// Diagnostic seam: leave the routed experts in the same command buffer as
+    /// the routed norm, up projection and the rest of the block (the old
+    /// order) instead of committing them as soon as they are encoded.
+    ///
+    /// The routed experts are 0.84 s of the wall and ~4x the host encode of
+    /// the rest of the block plus the next block's mixer and router, so
+    /// committing the buffer right after the expert dispatches lets the GPU
+    /// start that window while the host encodes the rest. The queue is
+    /// in-order and a commit is not a wait, so the arithmetic is unchanged:
+    /// this is a scheduling change only.
+    public var usesSerialRoutedExpertCommit = false
+
+    /// Diagnostic seam: encode the MoE router AFTER the mixer (the old order)
+    /// and wait for its selection before encoding the router-independent
+    /// prefix.
+    ///
+    /// The router's logits and top-k read only `shortcut`, which the block
+    /// reads at input -- so the router can be selected and committed BEFORE
+    /// the mixer. The GPU then has the whole mixer + shared-expert prefix
+    /// queued behind the router buffer while the host waits for the selection
+    /// and fills the arena, instead of idling through the wait.
+    public var usesSerialRouterOrder = false
 
     /// Diagnostic seam: fill the block's expert slots one `pread` at a time
     /// (the serial form) instead of in one parallel read.
@@ -988,16 +1060,25 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// scores, the logits) is one of these.
     private func flushAndWait() throws {
         guard let encoder = pendingEncoder, let commandBuffer = pendingCommandBuffer else { return }
+        let label = stageLabel
         encoder.endEncoding()
+        let hostCommit = DispatchTime.now().uptimeNanoseconds
         commandBuffer.commit()
         let waitStarted = DispatchTime.now().uptimeNanoseconds
         commandBuffer.waitUntilCompleted()
+        let hostDone = DispatchTime.now().uptimeNanoseconds
+        if recordsTimeline {
+            timeline.append(TimelineEntry(
+                label: label, hostCommit: hostCommit, hostDone: hostDone,
+                gpuStart: Self.nanoseconds(commandBuffer.gpuStartTime),
+                gpuEnd: Self.nanoseconds(commandBuffer.gpuEndTime)))
+        }
         if recordsStageTiming {
-            waitNanoseconds += DispatchTime.now().uptimeNanoseconds - waitStarted
+            waitNanoseconds += hostDone - waitStarted
             let start = commandBuffer.gpuStartTime
             let end = commandBuffer.gpuEndTime
             if end > start {
-                let key = blockLabel == "position" ? stageLabel : "\(blockLabel):\(stageLabel)"
+                let key = blockLabel == "position" ? label : "\(blockLabel):\(label)"
                 stageTiming[key, default: 0] += UInt64((end - start) * 1_000_000_000)
             }
             flushCount += 1
@@ -1012,23 +1093,57 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// the host does other work. The queue is in-order, so the next
     /// `flushAndWait` drains them; they are kept for their errors and their
     /// windows.
-    private var committedBuffers: [(buffer: MTLCommandBuffer, label: String)] = []
+    private var committedBuffers: [(
+        buffer: MTLCommandBuffer, label: String, blockLabel: String, hostCommit: UInt64
+    )] = []
 
-    /// Ends the open encoder and commits WITHOUT waiting.
+    /// The committed router buffer of the MoE block being encoded, when the
+    /// router was hoisted ahead of the mixer. `encodeMoE` waits for it (and
+    /// only it) after queuing the router-independent prefix behind it.
+    private var routerBuffer: MTLCommandBuffer?
+
+    /// Ends the open encoder and commits WITHOUT waiting, returning the
+    /// committed buffer so a caller can wait for it specifically.
     ///
-    /// The one caller is the MoE block: the shared expert and the latent down
-    /// projection do not depend on the router's selection, so they are
-    /// committed before the arena fill and the GPU runs them while the host
-    /// `pread`s the block's experts. The queue is in-order, so the buffer that
-    /// follows cannot start before this one finishes and the arithmetic is
-    /// unchanged.
-    private func commitWithoutWaiting() throws {
-        guard let encoder = pendingEncoder, let commandBuffer = pendingCommandBuffer else { return }
+    /// The MoE block commits the router buffer before the mixer, the
+    /// router-independent prefix before waiting for the router, and the routed
+    /// experts before the rest of the block. The queue is in-order, so a
+    /// buffer that follows cannot start before the one before it finishes and
+    /// the arithmetic is unchanged.
+    @discardableResult
+    private func commitWithoutWaiting() throws -> MTLCommandBuffer? {
+        guard let encoder = pendingEncoder, let commandBuffer = pendingCommandBuffer else {
+            return nil
+        }
         encoder.endEncoding()
+        let hostCommit = DispatchTime.now().uptimeNanoseconds
         commandBuffer.commit()
-        committedBuffers.append((commandBuffer, stageLabel))
+        committedBuffers.append((commandBuffer, stageLabel, blockLabel, hostCommit))
         pendingEncoder = nil
         pendingCommandBuffer = nil
+        return commandBuffer
+    }
+
+    /// Waits for ONE committed buffer and every buffer committed before it,
+    /// leaving later ones in flight.
+    ///
+    /// This is how the MoE block waits for the router's selection without
+    /// waiting for the router-independent prefix that was queued behind it:
+    /// the queue is in-order, so the router buffer completing means the
+    /// buffers before it completed, and the prefix buffer keeps running on the
+    /// GPU while the host reads the selection, fills the arena and encodes the
+    /// routed experts.
+    private func waitForCommitted(_ buffer: MTLCommandBuffer?) throws {
+        guard let buffer else { return }
+        guard let index = committedBuffers.firstIndex(where: { $0.buffer === buffer }) else {
+            // Already drained by an intervening `flushAndWait` (a sparse
+            // mixer's indexer top-k, or a parity seam): it completed.
+            return
+        }
+        let outstanding = Array(committedBuffers[...index])
+        committedBuffers.removeFirst(index + 1)
+        if recordsStageTiming { flushCount += 1 }
+        try waitForBuffers(outstanding)
     }
 
     /// Waits for and checks every buffer committed without a wait.
@@ -1036,16 +1151,29 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         guard !committedBuffers.isEmpty else { return }
         let outstanding = committedBuffers
         committedBuffers.removeAll(keepingCapacity: true)
+        try waitForBuffers(outstanding)
+    }
+
+    private func waitForBuffers(_ outstanding: [(
+        buffer: MTLCommandBuffer, label: String, blockLabel: String, hostCommit: UInt64
+    )]) throws {
         for entry in outstanding {
             let waitStarted = DispatchTime.now().uptimeNanoseconds
             entry.buffer.waitUntilCompleted()
+            let hostDone = DispatchTime.now().uptimeNanoseconds
+            if recordsTimeline {
+                timeline.append(TimelineEntry(
+                    label: entry.label, hostCommit: entry.hostCommit, hostDone: hostDone,
+                    gpuStart: Self.nanoseconds(entry.buffer.gpuStartTime),
+                    gpuEnd: Self.nanoseconds(entry.buffer.gpuEndTime)))
+            }
             if recordsStageTiming {
-                waitNanoseconds += DispatchTime.now().uptimeNanoseconds - waitStarted
+                waitNanoseconds += hostDone - waitStarted
                 let start = entry.buffer.gpuStartTime
                 let end = entry.buffer.gpuEndTime
                 if end > start {
-                    let key = blockLabel == "position"
-                        ? entry.label : "\(blockLabel):\(entry.label)"
+                    let key = entry.blockLabel == "position"
+                        ? entry.label : "\(entry.blockLabel):\(entry.label)"
                     stageTiming[key, default: 0] += UInt64((end - start) * 1_000_000_000)
                 }
             }
@@ -1058,6 +1186,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         pendingEncoder?.endEncoding()
         pendingEncoder = nil
         pendingCommandBuffer = nil
+        routerBuffer = nil
     }
 
     /// A threadgroup staging length the device accepts.
@@ -1344,6 +1473,7 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         storedPositions = 0
         tokenHistory.removeAll(keepingCapacity: true)
         replayCursor = 0
+        routerBuffer = nil
         routerSelections.removeAll()
         indexerSelections.removeAll()
         lastHidden = []
@@ -1742,6 +1872,18 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                     normWeight: "layers.\(s).shortcut_moe_pre_norm.weight",
                     dim: dim, residuals: residuals, eps: eps, slots: slots
                 )
+            }
+            // 2b. The MoE router reads only `shortcut`, which was just read at
+            //     block input -- so it can be selected BEFORE the mixer. Its
+            //     buffer is committed here and the mixer + shared expert are
+            //     queued behind it, so the GPU runs that whole prefix while the
+            //     host waits for the selection, fills the arena and encodes the
+            //     routed experts. Without the hoist the GPU idles for the
+            //     round trip.
+            if block.ffn == .moe && !usesSerialRouterOrder {
+                try encodeRouter(encoder, ffnIndex: s, shortcut: shortcut, slots: slots)
+                routerBuffer = try commitWithoutWaiting()
+                encoder = try currentEncoder()
             }
             // 3. The mixer.
             switch block.mixer {
@@ -2678,14 +2820,178 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         ffnInput: MTLBuffer, shortcut: MTLBuffer, output: MTLBuffer,
         slots: Int
     ) throws {
-        var encoder = encoder
         let dim = config.dim
         let moe = config.moe
         let latent = moe.expertLatentDim
-        let hidden = moe.expertHiddenDim
 
         // 1. The router's logits for every position, then the selection on the
         //    HOST (it decides which expert banks the kernels read next).
+        //
+        //    `encodeTrunk` hoists the router ahead of the mixer when
+        //    `usesSerialRouterOrder` is off: the router reads only `shortcut`,
+        //    which the block reads at input, so its buffer is committed and the
+        //    mixer + shared expert queue behind it while the host waits for the
+        //    selection. Otherwise encode it here, into the mixer's buffer.
+        let hoistedRouterBuffer = routerBuffer
+        routerBuffer = nil
+        if hoistedRouterBuffer == nil {
+            try encodeRouter(encoder, ffnIndex: ffnIndex, shortcut: shortcut, slots: slots)
+        }
+
+        // 2. The latent shortcut projection, the routed accumulator clear and
+        //    the shared expert are router-INDEPENDENT. When the router was
+        //    hoisted they are encoded and committed BEFORE the wait: the GPU
+        //    runs the mixer + shared expert behind the router buffer while the
+        //    host waits for the selection, fills the arena and encodes the
+        //    routed experts.
+        var hostSpanStart = DispatchTime.now().uptimeNanoseconds
+        if hoistedRouterBuffer != nil {
+            try encodeRouterIndependentPrefix(
+                ffnIndex: ffnIndex, ffnInput: ffnInput, shortcut: shortcut, slots: slots,
+                hoisted: true)
+            recordHostSpan("encode-prefix", from: hostSpanStart)
+        }
+
+        // 3. The selection, on the host.
+        stageLabel = "router"
+        var selections: [(experts: [Int], weights: [Float])] = []
+        if skipsRouterFlush {
+            // Diagnostic only: commit the router GEMV so the GPU window is
+            // unchanged, but do NOT wait and do NOT read back -- the RECORDED
+            // selection is replayed, so both arms route to the same experts
+            // and the arena traffic is identical. The delta is the round trip
+            // alone.
+            if hoistedRouterBuffer == nil { try commitWithoutWaiting() }
+            if replayCursor < recordedRouterSelections.count {
+                selections = recordedRouterSelections[replayCursor]
+            }
+            replayCursor += 1
+        } else {
+            let waitStarted = DispatchTime.now().uptimeNanoseconds
+            if let hoistedRouterBuffer {
+                try waitForCommitted(hoistedRouterBuffer)
+            } else {
+                try flushAndWait()
+            }
+            recordHostSpan("router-wait", from: waitStarted)
+            let routerStarted = DispatchTime.now().uptimeNanoseconds
+            for slot in 0..<slots {
+                let experts = readBackInts(
+                    selectedExperts, count: moe.numExpertsPerTok,
+                    offset: Self.slotOffset(slot, width: moe.numExpertsPerTok))
+                let selectedWeights = readBack(
+                    expertWeights, count: moe.numExpertsPerTok,
+                    offset: Self.slotOffset(slot, width: moe.numExpertsPerTok))
+                selections.append((experts, selectedWeights))
+            }
+            if recordsStageTiming {
+                hostRouterNanoseconds += DispatchTime.now().uptimeNanoseconds - routerStarted
+            }
+        }
+        if recordsRouterSelections {
+            recordedRouterSelections.append(selections)
+        }
+        // The last position's selection is what the diagnostic seam reports,
+        // as it was when a position was the unit.
+        if let last = selections.last {
+            routerSelections[block.index] = last
+            onRouterSelected?(block.index, last.experts, last.weights)
+        }
+
+        // 4. The router-independent prefix, when the router was NOT hoisted:
+        //    after the selection, as before.
+        if hoistedRouterBuffer == nil {
+            hostSpanStart = DispatchTime.now().uptimeNanoseconds
+            try encodeRouterIndependentPrefix(
+                ffnIndex: ffnIndex, ffnInput: ffnInput, shortcut: shortcut, slots: slots,
+                hoisted: false)
+            recordHostSpan("encode-prefix", from: hostSpanStart)
+        }
+
+        // 5. Each routed expert, WEIGHT-STATIONARY over the block: the
+        //    expert's weight row is read once for every position in the block
+        //    that routes to it.
+        //
+        //    A block of eight shares 41.3% of its (block, expert) pairs
+        //    (`NemoChonkExpertReuseTests`), so the per-position loop read the
+        //    same expert's weights up to eight times. Grouping the block's
+        //    selections by expert and dispatching the slot kernel once per
+        //    group is the win: w1 1.19-1.48x and w2 0.99-1.58x at slot counts
+        //    1...8, bit-identical to the per-position kernel.
+        hostSpanStart = DispatchTime.now().uptimeNanoseconds
+        let encoder3 = try currentEncoder()
+        if skipsRoutedExperts {
+            // Diagnostic only: the routed experts' share of the window.
+        } else {
+            if usesGroupedExpertKernels {
+                try encodeRoutedExpertsGrouped(
+                    encoder3, ffnIndex: ffnIndex, selections: selections, slots: slots)
+            } else if usesSlotExpertKernels {
+                try encodeRoutedExpertsBySlot(
+                    encoder3, ffnIndex: ffnIndex, selections: selections, slots: slots)
+            } else {
+                try encodeRoutedExpertsPerPosition(
+                    encoder3, ffnIndex: ffnIndex, selections: selections, slots: slots)
+            }
+            // Commit the routed experts as soon as they are encoded: the GPU
+            // starts the 0.84 s expert window while the host encodes the rest
+            // of this block and the next block's mixer and router. The queue
+            // is in-order and a commit is not a wait, so the arithmetic is
+            // unchanged.
+            recordHostSpan("encode-experts", from: hostSpanStart)
+            if !usesSerialRoutedExpertCommit {
+                stageLabel = "experts"
+                try commitWithoutWaiting()
+                stageLabel = "router"
+            }
+        }
+        hostSpanStart = DispatchTime.now().uptimeNanoseconds
+        let encoder2b = try currentEncoder()
+
+        // 6. The routed norm and up projection, one pass for the whole block.
+        //    The norm is one dispatch of `slots` threadgroups -- as a
+        //    per-position loop it was 7,168 launches of one threadgroup each.
+        try encodeRMSNormSlots(
+            encoder2b, input: routedAccum, output: routedNormed,
+            weight: "layers.\(ffnIndex).routed_expert_norm.weight",
+            dim: latent, eps: config.normEps, stride: latent, slots: slots
+        )
+        try encodeGemv(encoder2b, weight: "layers.\(ffnIndex).routed_expert_up_proj.weight",
+                       inDim: latent, outDim: dim, input: routedNormed, output: routedOut,
+                       slots: slots)
+
+        // 7. The shared expert, when it was NOT committed before the fill.
+        if usesSerialSharedExpertOrder {
+            try encodeSharedExpert(
+                encoder2b, ffnIndex: ffnIndex, ffnInput: ffnInput, slots: slots)
+        }
+
+        // 8. routed + shared, for the whole block in two dispatches. Both are
+        //    independent per position and both buffers are slot-major, so the
+        //    slot is the high part of the flat index -- and as a per-position
+        //    loop this was 14,336 launches over a 256-position prefill.
+        try encodeVectorAddSlots(
+            encoder2b, destination: routedOut, source: sharedOut, count: dim,
+            stride: dim, slots: slots)
+        try encodeStoreRows(
+            encoder2b, source: routedOut, destination: output,
+            destinationOffset: Self.slotElement(0, width: dim), count: dim,
+            sourceSlotStride: dim, destinationSlotStride: dim, slots: slots)
+        recordHostSpan("encode-suffix", from: hostSpanStart)
+    }
+
+    /// The MoE router for the whole block -- the gate GEMV and the top-k
+    /// selection kernel -- into the current encoder.
+    ///
+    /// The selection itself is on the HOST: the readback after the wait
+    /// decides which expert banks the next kernels read, which is why the
+    /// router is the one host decision in a MoE block.
+    private func encodeRouter(
+        _ encoder: MTLComputeCommandEncoder,
+        ffnIndex: Int, shortcut: MTLBuffer, slots: Int
+    ) throws {
+        let dim = config.dim
+        let moe = config.moe
         try encodeGemv(encoder, weight: "layers.\(ffnIndex).gate.weight",
                        inDim: dim, outDim: moe.numExperts, input: shortcut,
                        output: routerLogits, slots: slots)
@@ -2748,125 +3054,45 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             dispatch(encoder, groups: slots, perGroup: lanes)
         }
         stageLabel = "router"
-        var selections: [(experts: [Int], weights: [Float])] = []
-        if skipsRouterFlush {
-            // Diagnostic only: commit the router GEMV so the GPU window is
-            // unchanged, but do NOT wait and do NOT read back -- the RECORDED
-            // selection is replayed, so both arms route to the same experts
-            // and the arena traffic is identical. The delta is the round trip
-            // alone.
-            try commitWithoutWaiting()
-            if replayCursor < recordedRouterSelections.count {
-                selections = recordedRouterSelections[replayCursor]
-            }
-            replayCursor += 1
-        } else {
-            try flushAndWait()
-            let routerStarted = DispatchTime.now().uptimeNanoseconds
-            for slot in 0..<slots {
-                let experts = readBackInts(
-                    selectedExperts, count: moe.numExpertsPerTok,
-                    offset: Self.slotOffset(slot, width: moe.numExpertsPerTok))
-                let selectedWeights = readBack(
-                    expertWeights, count: moe.numExpertsPerTok,
-                    offset: Self.slotOffset(slot, width: moe.numExpertsPerTok))
-                selections.append((experts, selectedWeights))
-            }
-            if recordsStageTiming {
-                hostRouterNanoseconds += DispatchTime.now().uptimeNanoseconds - routerStarted
-            }
-        }
-        if recordsRouterSelections {
-            recordedRouterSelections.append(selections)
-        }
-        // The last position's selection is what the diagnostic seam reports,
-        // as it was when a position was the unit.
-        if let last = selections.last {
-            routerSelections[block.index] = last
-            onRouterSelected?(block.index, last.experts, last.weights)
-        }
+    }
 
-        // 2. The latent shortcut projection and the routed accumulator, one
-        //    pass for the whole block.
-        let encoder2 = try beginEncoding()
-        try encodeGemv(encoder2, weight: "layers.\(ffnIndex).routed_expert_down_proj.weight",
+    /// The router-independent part of a MoE block: the latent shortcut
+    /// projection, the routed accumulator clear, and (unless the serial order
+    /// is requested) the shared expert.
+    ///
+    /// Encoded into the current buffer and committed WITHOUT waiting. In the
+    /// hoisted order the current buffer already holds the mixer, so the GPU
+    /// runs the whole mixer + shared-expert prefix behind the router buffer
+    /// while the host waits for the selection, fills the arena and encodes the
+    /// routed experts. The queue is in-order and a commit is not a wait, so
+    /// the arithmetic is unchanged.
+    private func encodeRouterIndependentPrefix(
+        ffnIndex: Int, ffnInput: MTLBuffer, shortcut: MTLBuffer, slots: Int,
+        hoisted: Bool
+    ) throws {
+        let dim = config.dim
+        let moe = config.moe
+        let latent = moe.expertLatentDim
+        let encoder = try currentEncoder()
+        try encodeGemv(encoder, weight: "layers.\(ffnIndex).routed_expert_down_proj.weight",
                        inDim: dim, outDim: latent, input: shortcut, output: routedInput,
                        slots: slots)
         try encodeClearSlots(
-            encoder2, buffer: routedAccum, count: latent, stride: latent, slots: slots)
-
-        // 2b. The shared expert is router-INDEPENDENT -- dense weights, reads
-        //     only `ffnInput` -- so it is committed BEFORE the arena fill and
-        //     the GPU runs it while the host `pread`s the block's experts. The
-        //     fill is 155 ms of an idle queue (`testTheArenaFillsShareOfTheWall`),
-        //     so the overlap is free GPU work. The queue is in-order, so the
-        //     buffer that follows cannot start before this one finishes and the
-        //     arithmetic is unchanged.
+            encoder, buffer: routedAccum, count: latent, stride: latent, slots: slots)
         if !usesSerialSharedExpertOrder {
             try encodeSharedExpert(
-                encoder2, ffnIndex: ffnIndex, ffnInput: ffnInput, slots: slots)
+                encoder, ffnIndex: ffnIndex, ffnInput: ffnInput, slots: slots)
             stageLabel = "shared"
+        }
+        // When the router was hoisted this buffer is committed before the
+        // wait, so the GPU runs it while the host waits. When it was not, the
+        // shared expert's commit is the only one there ever was; the serial
+        // shared-expert arm leaves the buffer open for the routed experts,
+        // exactly as before.
+        if hoisted || !usesSerialSharedExpertOrder {
             try commitWithoutWaiting()
-            // The label is the buffer's, not the block's: the rest of the
-            // block is the router's window again.
             stageLabel = "router"
         }
-
-        // 3. Each routed expert, WEIGHT-STATIONARY over the block: the
-        //    expert's weight row is read once for every position in the block
-        //    that routes to it.
-        //
-        //    A block of eight shares 41.3% of its (block, expert) pairs
-        //    (`NemoChonkExpertReuseTests`), so the per-position loop read the
-        //    same expert's weights up to eight times. Grouping the block's
-        //    selections by expert and dispatching the slot kernel once per
-        //    group is the win: w1 1.19-1.48x and w2 0.99-1.58x at slot counts
-        //    1...8, bit-identical to the per-position kernel.
-        let encoder3 = try currentEncoder()
-        if skipsRoutedExperts {
-            // Diagnostic only: the routed experts' share of the window.
-        } else if usesGroupedExpertKernels {
-            try encodeRoutedExpertsGrouped(
-                encoder3, ffnIndex: ffnIndex, selections: selections, slots: slots)
-        } else if usesSlotExpertKernels {
-            try encodeRoutedExpertsBySlot(
-                encoder3, ffnIndex: ffnIndex, selections: selections, slots: slots)
-        } else {
-            try encodeRoutedExpertsPerPosition(
-                encoder3, ffnIndex: ffnIndex, selections: selections, slots: slots)
-        }
-        let encoder2b = encoder3
-
-
-        // 4. The routed norm and up projection, one pass for the whole block.
-        //    The norm is one dispatch of `slots` threadgroups -- as a
-        //    per-position loop it was 7,168 launches of one threadgroup each.
-        try encodeRMSNormSlots(
-            encoder2b, input: routedAccum, output: routedNormed,
-            weight: "layers.\(ffnIndex).routed_expert_norm.weight",
-            dim: latent, eps: config.normEps, stride: latent, slots: slots
-        )
-        try encodeGemv(encoder2b, weight: "layers.\(ffnIndex).routed_expert_up_proj.weight",
-                       inDim: latent, outDim: dim, input: routedNormed, output: routedOut,
-                       slots: slots)
-
-        // 5. The shared expert, when it was NOT committed before the fill.
-        if usesSerialSharedExpertOrder {
-            try encodeSharedExpert(
-                encoder2b, ffnIndex: ffnIndex, ffnInput: ffnInput, slots: slots)
-        }
-
-        // 6. routed + shared, for the whole block in two dispatches. Both are
-        //    independent per position and both buffers are slot-major, so the
-        //    slot is the high part of the flat index -- and as a per-position
-        //    loop this was 14,336 launches over a 256-position prefill.
-        try encodeVectorAddSlots(
-            encoder2b, destination: routedOut, source: sharedOut, count: dim,
-            stride: dim, slots: slots)
-        try encodeStoreRows(
-            encoder2b, source: routedOut, destination: output,
-            destinationOffset: Self.slotElement(0, width: dim), count: dim,
-            sourceSlotStride: dim, destinationSlotStride: dim, slots: slots)
     }
 
     /// The shared expert: the FFN-normed input through one clamped-ReLU² MLP,
