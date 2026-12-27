@@ -18,6 +18,23 @@ import Foundation
 
 nonisolated public enum NemoChonkContextBudget {
 
+    /// The positions this family will PROVISION, whatever its `params.json`
+    /// declares.
+    ///
+    /// The published checkpoint declares `max_position_embeddings` 1,048,576,
+    /// and `KVCacheProvisioning.policyMaxRows` clamps that to its own 262,144
+    /// absolute maximum -- which is still 5.37 GB of sparse K/V rows (8 sparse
+    /// blocks x (2 x 256 + 128) x 262,144 x 4 B) allocated EAGERLY in both the
+    /// host `NemoChonkSparseState` and the device buffers, for a 10-token
+    /// prompt. The family's own budget story is the 32,768-position cache
+    /// (671 MB): `ModelConfig.nemoChonkBridge` publishes THIS number as the
+    /// bridged config's `max_position_embeddings`, so the policy ceiling, the
+    /// Settings slider and the prompt-fit refusal all agree on it.
+    ///
+    /// The checkpoint's own declaration is still what `NemoChonkConfig` carries
+    /// and validates; this is the PROVISIONED ceiling, not the model's window.
+    public static let provisionedCeilingRows = 32_768
+
     /// Bytes the HOST forward holds per position: K and V as Float (4 bytes)
     /// across every sparse block, plus the indexer's own K row.
     public static func hostBytesPerPosition(_ config: NemoChonkConfig) -> Int {
@@ -59,8 +76,14 @@ nonisolated public enum NemoChonkContextBudget {
     /// The arithmetic lives in `NemoChonkMemoryPlan.affordableContextLength`,
     /// which is a binary search over the same `fixedBytes` that
     /// `requiredBytes` sums -- so a term added there moves this answer without
-    /// a list to keep in step. This is the thin wrapper the engine calls: it
-    /// builds the plan at the policy ceiling and asks it.
+    /// a list to keep in step. This is the one-shot convenience form: it
+    /// builds the plan at the ceiling and asks it.
+    ///
+    /// The ENGINE does not call this: it builds the ceiling plan itself and
+    /// keeps it (it needs the same plan to size the arena, and reuses it when
+    /// the affordable context equals the ceiling). This wrapper exists for
+    /// callers that only have a budget, and for the gates that pin the two
+    /// answers together.
     ///
     /// There used to be a SECOND implementation here that divided the budget
     /// by `hostBytesPerPosition` after subtracting only `fixedStateBytes`. It

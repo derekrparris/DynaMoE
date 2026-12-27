@@ -148,6 +148,12 @@ nonisolated public struct NemoChonkArenaCounters: Sendable, Equatable {
     /// is set, because classifying a miss costs a hash insert.
     public var firstTouchMisses: Int = 0
     public var refetchMisses: Int = 0
+    /// Fills that could not reserve every expert they were asked for because
+    /// the arena's capacity ran out mid-block. A non-zero count means a block
+    /// ran with fewer slots than its own routing needed (the arena is below
+    /// `NemoChonkArenaCapacity.minimumBlockSlots`), which is a configuration
+    /// error the engine's floor is supposed to prevent.
+    public var truncatedFills: Int = 0
 
     public init() {}
 
@@ -616,8 +622,25 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     }
 
     /// The dictionary key for one (layer, expert) pair.
+    ///
+    /// `layer * 65_536 + expert` aliases at `expert >= 65_536` (two different
+    /// pairs would share a key and one expert's slot would answer the other's
+    /// weights). The published checkpoint has 512 experts and 40 blocks, but
+    /// `moe.num_experts` is a downloaded number: a value at or past the radix
+    /// is refused by name rather than silently aliased.
     private func pairKey(_ layer: Int, _ expert: Int) -> Int {
-        layer * 65_536 + expert
+        let radix = 65_536
+        if expert >= radix || expert < 0 || layer < 0 {
+            assertionFailure(
+                "NemoChonk arena pair (\(layer), \(expert)) aliases at radix \(radix)"
+            )
+        }
+        return layer * radix + expert
+    }
+
+    /// Whether a (layer, expert) pair can be keyed at all.
+    static func pairKeyIsRepresentable(layer: Int, expert: Int) -> Bool {
+        layer >= 0 && expert >= 0 && expert < 65_536 && layer < 65_536
     }
 
     /// Unlinks a slot from the LRU list.
@@ -977,6 +1000,7 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     ) -> PendingFill? {
         lock.lock()
         var pending: [(slot: Int, expert: Int, offsets: NemoChonkExpertOffsets)] = []
+        var truncated = false
         var seen = Set<Int>()
         for expert in experts where seen.insert(expert).inserted {
             guard let resolved = offsets(expert) else { continue }
@@ -993,7 +1017,12 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             if hasSlot(layer: layer, expert: expert) { continue }
             // Never reserve more slots than the arena has: a reservation past
             // capacity would evict one of this same fill's earlier slots.
-            if pending.count >= capacity { break }
+            // Truncating silently would leave the block's remaining experts
+            // unfilled with no signal, so it is recorded.
+            if pending.count >= capacity {
+                truncated = true
+                break
+            }
             guard let slot = take(layer: layer, expert: expert) else { break }
             // Pin the slot so no concurrent `slot()`/`evictAll()` can reuse it
             // while the background read writes it.
@@ -1008,6 +1037,9 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
                 }
             }
             pending.append((slot, expert, resolved))
+        }
+        if truncated {
+            counters.truncatedFills += 1
         }
         lock.unlock()
         guard !pending.isEmpty, !skipsExpertFill else {
@@ -1065,10 +1097,15 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
             read = try fill.reader.read(fill.ranges)
         } catch {
             // The fill failed: its slots are not residents and must not read
-            // as such. Drop the pin first, then evict (which also leaves any
-            // OTHER in-flight fill's pins alone).
-            unpin(fill.slots)
-            evictAll()
+            // as such. Drop the pin and evict in ONE lock section: two
+            // sections let a concurrent `resident()` see the slot unpinned but
+            // still holding a half-written payload.
+            lock.lock()
+            for slot in fill.slots where slot >= 0 && slot < slotPins.count {
+                if slotPins[slot] > 0 { slotPins[slot] -= 1 }
+            }
+            evictAllLocked()
+            lock.unlock()
             throw error
         }
         lock.lock()
@@ -1121,6 +1158,11 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     public func evictAll() {
         lock.lock()
         defer { lock.unlock() }
+        evictAllLocked()
+    }
+
+    /// `evictAll`'s body, with the lock already held.
+    private func evictAllLocked() {
         // Capture the kept (pinned) slots in their CURRENT recency order BEFORE
         // clearing: the clearing loop below severs the list at every unpinned
         // slot (`lruNext[slot] = -1`), so a walk from the head after it would

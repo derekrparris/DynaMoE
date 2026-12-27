@@ -519,6 +519,17 @@ public final class CompletionEngine: @unchecked Sendable {
     /// makes it assertable, the same way `inklingDeviceHalfStatus` does.
     private(set) var nemoChonkDeviceHalfStatus = "not attempted"
 
+    /// Whether the shard-completeness preflight has run for the loaded
+    /// checkpoint.
+    ///
+    /// It used to run only inside the host-forward build (`if forward == nil &&
+    /// deviceForward == nil`), so on the NORMAL path -- `NemoChonkMetalForward`
+    /// builds -- a truncated or half-downloaded shard was never validated and
+    /// the GPU read past the end of a mapped buffer instead of the named
+    /// refusal the preflight exists for. It is a property of the snapshot, so
+    /// it runs once per checkpoint, before EITHER executor is built.
+    private var nemoChonkShardsCheckedPath: String?
+
     /// Whether the conformance ledger's line has been logged for the loaded
     /// checkpoint. It used to be printed only when the HOST forward was built,
     /// so a device-path turn -- the normal one -- never said which numeric
@@ -1132,6 +1143,30 @@ public final class CompletionEngine: @unchecked Sendable {
                 // future rule adds reaches the caller unchanged rather than
                 // being folded into a prompt error.
                 throw error
+            }
+
+            // A half-written download is PRESENT and has a plausible size: only
+            // the offsets a shard's own header declares can tell it from a
+            // finished file. This runs once per checkpoint, BEFORE either
+            // executor is built -- it used to sit inside the host-forward build,
+            // so the normal (device) path never validated a truncated shard and
+            // the GPU read past the end of a mapped buffer instead of getting
+            // this named refusal.
+            if nemoChonkShardsCheckedPath != snapshotDir.path {
+                if let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshotDir),
+                   !issues.isEmpty {
+                    let shown = issues.prefix(4).joined(separator: "; ")
+                    let more = issues.count > 4 ? "; \(issues.count - 4) more" : ""
+                    DiagLog.warning(
+                        "nemochonk.preflight",
+                        "checkpoint incomplete: \(issues.count) shard issue(s): \(shown)"
+                    )
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Mistral 5 Nano's checkpoint is incomplete: \(shown)\(more). "
+                            + "Re-download the model."
+                    )
+                }
+                nemoChonkShardsCheckedPath = snapshotDir.path
             }
 
             // Build once per checkpoint and keep it: a fresh forward per turn
@@ -2221,7 +2256,17 @@ public final class CompletionEngine: @unchecked Sendable {
                 physicalGB: physicalGB, modelFootprintGB: denseGB,
                 budgetMode: budgetMode, residentFootprintGB: denseGB
             )
-            let policyCeiling = KVCacheProvisioning.policyMaxRows(config: modelConfig)
+            // The provisioned ceiling is the family's own (32,768), not the
+            // checkpoint's 1,048,576 declaration: `policyMaxRows` clamps a
+            // declared 1M to 262,144, and a 262,144-position plan allocates
+            // 5.37 GB of sparse K/V rows eagerly (8 sparse blocks x (2 x 256 +
+            // 128) x 262,144 x 4 B) for a 10-token prompt. The bridge publishes
+            // the same number, so the Settings slider, the policy ceiling and
+            // this plan all agree.
+            let policyCeiling = min(
+                KVCacheProvisioning.policyMaxRows(config: modelConfig),
+                NemoChonkContextBudget.provisionedCeilingRows
+            )
             // The plan is the ONE place the budget arithmetic lives: it charges
             // the fixed state, the converted MXFP8 buffers and the growing
             // rows, and `affordableContextLength` is a binary search over the
@@ -2387,23 +2432,6 @@ public final class CompletionEngine: @unchecked Sendable {
             }
             stateLock.unlock()
             if forward == nil && deviceForward == nil {
-                // A half-written download is PRESENT and has a plausible size:
-                // only the offsets a shard's own header declares can tell it from
-                // a finished file. This runs once per checkpoint, where the
-                // forward is built, rather than per turn.
-                if let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshotDir),
-                   !issues.isEmpty {
-                    let shown = issues.prefix(4).joined(separator: "; ")
-                    let more = issues.count > 4 ? "; \(issues.count - 4) more" : ""
-                    DiagLog.warning(
-                        "nemochonk.preflight",
-                        "checkpoint incomplete: \(issues.count) shard issue(s): \(shown)"
-                    )
-                    throw CompletionLaunchError.engineNotReady(
-                        "⚠️ Mistral 5 Nano's checkpoint is incomplete: \(shown)\(more). "
-                            + "Re-download the model."
-                    )
-                }
                 let source = NemoChonkSnapshotWeights(
                     config: nemoConfig, catalog: catalog, shardBuffers: loadedShards
                 )

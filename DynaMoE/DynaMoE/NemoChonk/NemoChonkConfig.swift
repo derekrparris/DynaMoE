@@ -545,6 +545,7 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         guard identifies(object) else { throw NemoChonkConfigError.notNemoChonk }
         let root = NemoChonkJSON(object)
         try refuseUnknownKeys(in: root, allowing: Self.rootKeys, where: "params.json")
+        try refuseWrongTypes(in: root)
         try refuseUnreadRootValues(in: root)
 
         func requireInt(_ json: NemoChonkJSON, _ key: String, where where_: String) throws -> Int {
@@ -865,6 +866,27 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
                 )
             }
         }
+        /// A derived product that must fit an `Int`.
+        ///
+        /// The byte formulas (`kvBytesPerPosition`, `gdpStateBytesPerBlock`,
+        /// `gdpConvStateBytesPerBlock`) and `requiredTensors`' shapes multiply
+        /// these fields directly, and a Swift `Int` multiply TRAPS on overflow:
+        /// a downloaded `params.json` with `n_heads: 2^40` would crash the
+        /// process instead of being refused. Every product the graph computes
+        /// is checked here, by the fields that make it.
+        func requireProductFits(_ factors: [(value: Int, field: String)]) throws {
+            var total = 1
+            for factor in factors {
+                let (next, overflow) = total.multipliedReportingOverflow(by: factor.value)
+                guard !overflow else {
+                    throw NemoChonkConfigError.invalidField(
+                        factor.field,
+                        "\(factor.value): the derived product does not fit in an Int"
+                    )
+                }
+                total = next
+            }
+        }
         try requirePositive(dim, "dim")
         try requirePositive(nLayers, "n_layers")
         try requirePositive(headDim, "head_dim")
@@ -904,6 +926,22 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         try requirePositive(dsa.headDim, "dsa.head_dim")
         try requirePositive(moe.numExperts, "moe.num_experts")
         try requirePositive(moe.numExpertsPerTok, "moe.num_experts_per_tok")
+        // `requiredTensors` loops `0..<num_experts` and the arena keys a pair
+        // as `layer * 65_536 + expert`: a downloaded `num_experts` of 4e9 would
+        // loop four billion times (and hang the load), and one past the radix
+        // would alias two experts onto one slot. The published checkpoint has
+        // 512.
+        guard moe.numExperts <= 65_536 else {
+            throw NemoChonkConfigError.invalidField(
+                "moe.num_experts",
+                "\(moe.numExperts): at most 65,536 routed experts (the arena's pair radix)"
+            )
+        }
+        guard nLayers <= 4_096 else {
+            throw NemoChonkConfigError.invalidField(
+                "n_layers", "\(nLayers): at most 4,096 sublayers"
+            )
+        }
         guard moe.numExpertsPerTok <= moe.numExperts else {
             throw NemoChonkConfigError.invalidField(
                 "moe.num_experts_per_tok",
@@ -920,6 +958,11 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         try requirePositive(gdp.vHeadDim, "gdp.v_head_dim")
         try requirePositive(gdp.numHouseholder, "gdp.num_householder")
         try requireMultiple(gdp.qkHeadDim, of: 4, "gdp.qk_head_dim")
+        // The GDP output is written with `float4` stores (the vec4 Householder
+        // and the gated norm), so the value head's width is a multiple of 4
+        // too: `v_head_dim % 4` was unguarded and a width like 6 would have
+        // written past the row.
+        try requireMultiple(gdp.vHeadDim, of: 4, "gdp.v_head_dim")
         // The Householder loop reads one k per (vHead, step) and the state is
         // indexed `[vHeads][vHeadDim][qkHeadDim]`; the published geometry has
         // equal counts, and the Metal kernels assume it.
@@ -957,6 +1000,32 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
             try requirePositive(vision.maxImageSize, "vision_encoder.max_image_size")
             try requirePositive(vision.patchSize, "vision_encoder.patch_size")
         }
+        // Every product the byte formulas and the tensor shapes compute.
+        try requireProductFits([
+            (nKVHeads, "n_kv_heads"), (headDim, "head_dim"),
+            (sparseBlockIndices.count, "hybrid_layer_pattern"),
+        ])
+        try requireProductFits([
+            (gdp.nVHeads, "gdp.n_v_heads"), (gdp.vHeadDim, "gdp.v_head_dim"),
+            (gdp.qkHeadDim, "gdp.qk_head_dim"),
+        ])
+        try requireProductFits([
+            (gdp.nQKHeads, "gdp.n_qk_heads"), (gdp.numHouseholder, "gdp.num_householder"),
+            (gdp.qkHeadDim, "gdp.qk_head_dim"),
+        ])
+        try requireProductFits([
+            (gdp.nVHeads, "gdp.n_v_heads"), (gdp.numHouseholder, "gdp.num_householder"),
+            (gdp.vHeadDim, "gdp.v_head_dim"),
+        ])
+        try requireProductFits([
+            (moe.numExperts, "moe.num_experts"), (moe.expertHiddenDim, "moe.expert_hidden_dim"),
+        ])
+        try requireProductFits([
+            (vocabSize, "vocab_size"), (dim, "dim"),
+        ])
+        try requireProductFits([
+            (moe.numExperts, "moe.num_experts"), (moeBlockIndices.count, "hybrid_layer_pattern"),
+        ])
         try validateImplementedValues()
     }
 
@@ -1085,6 +1154,19 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
                              "this decoder implements the tanh-approximate GELU projector")
             try requireEqual("vision_encoder.rope_theta", vision.ropeTheta, 10000.0,
                              "this decoder implements the 10000 rope theta")
+            // The tower's RoPE is hardcoded to a 128-wide head (`applyRope`
+            // indexes `0..<128`), while `headDim = hidden / heads` is read from
+            // the config: `num_attention_heads: 32` passed validation and then
+            // trapped (index out of range) in `applyRope`, and `8` silently
+            // rotated half a head. Pin the geometry the tower implements.
+            try requireEqual("vision_encoder.hidden_size", vision.hiddenSize, 2048,
+                             "this decoder implements the 2048-wide tower")
+            try requireEqual("vision_encoder.intermediate_size", vision.intermediateSize, 6144,
+                             "this decoder implements the 6144-wide tower MLP")
+            try requireEqual("vision_encoder.num_attention_heads", vision.numAttentionHeads, 16,
+                             "this decoder implements the 16-head tower (128-wide heads)")
+            try requireEqual("vision_encoder.num_hidden_layers", vision.numHiddenLayers, 30,
+                             "this decoder implements the 30-layer tower")
         }
     }
 
@@ -1211,6 +1293,148 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         "q_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "kv_lora_rank",
         "v_head_dim", "yarn", "kv_sharing",
     ]
+
+    /// The JSON TYPE every key this decoder reads must carry, by path.
+    ///
+    /// The typed accessors answer nil for a value of another type, and every
+    /// decoded key used to be read as `x.bool(key) ?? publishedDefault`: a
+    /// `"fp8_kv_cache": "false"` (a string) or a `"block_size_in": "thirty-two"`
+    /// therefore decoded to the PUBLISHED default and passed
+    /// `validateImplementedValues` -- the fail-closed pass never saw the file's
+    /// value at all. The published `params.json`'s type is part of the
+    /// published value, so a present, non-null key of the wrong JSON type is
+    /// refused by name before anything is decoded.
+    ///
+    /// `null` is how this format spells an ABSENT optional field, so a null is
+    /// accepted wherever the published file spells one (and only there: a null
+    /// in a required field is refused by the decoder's own `missingField`).
+    static let keyTypes: [String: String] = [
+        // --- root ---
+        "dim": "number", "n_layers": "number", "head_dim": "number",
+        "hidden_dim": "number", "n_heads": "number", "n_kv_heads": "number",
+        "vocab_size": "number", "max_position_embeddings": "number",
+        "rope_theta": "number", "norm_eps": "number",
+        "tied_embeddings": "boolean", "nope": "string", "ffn_type": "string",
+        "squared_relu_tanh_clamp_scale": "number", "unemb_logits_in_fp32": "boolean",
+        "hybrid_layer_pattern": "string", "layer_naming_convention": "string",
+        "ssmax_scaling": "boolean", "lerope": "boolean",
+        "ragged_attention": "null", "softmax_tanh_gating": "null",
+        "llama_4_scaling": "null", "q_lora_rank": "null", "qk_rope_head_dim": "null",
+        "qk_nope_head_dim": "null", "kv_lora_rank": "null", "v_head_dim": "null",
+        "yarn": "null", "kv_sharing": "null",
+        "dsa": "object", "moe": "object", "gdp": "object", "residual": "object",
+        "quantization": "object", "vision_encoder": "object", "mtp": "object",
+        "converted": "object",
+        // --- dsa ---
+        "dsa.topk": "number", "dsa.n_heads": "number", "dsa.head_dim": "number",
+        "dsa.rope_head_dim": "number", "dsa.match_nope": "boolean",
+        "dsa.ssmax_scaling": "boolean", "dsa.norm_eps": "number",
+        "dsa.sharing": "string", "dsa.fp8_indexer": "boolean", "dsa.fp8_kv_cache": "boolean",
+        // --- moe ---
+        "moe.expert_parallel": "number", "moe.expert_model_parallel": "number",
+        "moe.route_every_n": "number", "moe.first_k_dense_replace": "number",
+        "moe.num_experts": "number", "moe.num_experts_per_tok": "number",
+        "moe.num_expert_groups": "number", "moe.num_expert_groups_per_tok": "number",
+        "moe.routed_scale": "number", "moe.expert_hidden_dim": "number",
+        "moe.num_shared_experts": "number", "moe.expert_latent_dim": "number",
+        "moe.expert_latent_rms_norm": "boolean", "moe.shortcut_moe_pos1": "boolean",
+        "moe.experts_fake_quant": "string", "moe.renorm_strategy": "string",
+        "moe.use_load_balancing_bias": "boolean", "moe.router_bias_space": "string",
+        // --- gdp ---
+        "gdp.n_qk_heads": "number", "gdp.n_v_heads": "number",
+        "gdp.qk_head_dim": "number", "gdp.v_head_dim": "number",
+        "gdp.conv_kernel_size": "number", "gdp.output_gate": "string",
+        "gdp.num_householder": "number", "gdp.decay": "object",
+        "gdp.decay.activation": "string", "gdp.decay.lower_bound": "null",
+        // --- residual ---
+        "residual.wide_residual": "object", "residual.residual_discount": "null",
+        "residual.wide_residual.num_residuals": "number",
+        "residual.wide_residual.wide_embedding": "boolean",
+        "residual.wide_residual.write_init_scale": "number",
+        "residual.wide_residual.retention": "object",
+        "residual.wide_residual.retention.init": "number",
+        "residual.wide_residual.retention.max_forget": "number",
+        // --- quantization ---
+        "quantization.qscheme_act": "string", "quantization.qformat_weight": "string",
+        "quantization.qdynamic_act": "boolean", "quantization.qscheme_weight": "string",
+        "quantization.use_ue8m0_for_qscales": "boolean",
+        "quantization.block_size_out": "number", "quantization.block_size_in": "number",
+        "quantization.quantize_kv_a": "boolean", "quantization.qformat_act": "string",
+        "quantization.quantize_attn_projections": "boolean",
+        "quantization.quantize_indexer_q_projection": "boolean",
+        // --- vision_encoder ---
+        "vision_encoder.image_token_id": "number",
+        "vision_encoder.image_break_token_id": "number",
+        "vision_encoder.image_end_token_id": "number",
+        "vision_encoder.intermediate_size": "number",
+        "vision_encoder.num_hidden_layers": "number",
+        "vision_encoder.num_attention_heads": "number",
+        "vision_encoder.mm_projector_id": "string",
+        "vision_encoder.spatial_merge_size": "number",
+        "vision_encoder.hidden_size": "number", "vision_encoder.num_channels": "number",
+        "vision_encoder.image_size": "number", "vision_encoder.max_image_size": "number",
+        "vision_encoder.patch_size": "number", "vision_encoder.rope_theta": "number",
+        "vision_encoder.add_pre_mm_projector_layer_norm": "boolean",
+        "vision_encoder.adapter_bias": "boolean",
+        "vision_encoder.projector_gelu_tanh_approximate": "boolean",
+        // --- mtp ---
+        "mtp.n_layers": "number", "mtp.depth": "number", "mtp.ragged_attention": "null",
+        "mtp.target_activation_layers": "string", "mtp.norm_strategy": "string",
+        "mtp.dspark": "null", "mtp.is_moe": "boolean", "mtp.nope": "string",
+        "mtp.shortcut_moe": "boolean", "mtp.dsa": "object",
+        // --- converted ---
+        "converted.PackMxfp4RoutedExperts": "boolean",
+    ]
+
+    /// The JSON type of a value, as `keyTypes` spells it.
+    static func jsonType(_ value: Any) -> String {
+        if value is NSNull { return "null" }
+        if let n = value as? NSNumber {
+            return CFGetTypeID(n) == CFBooleanGetTypeID() ? "boolean" : "number"
+        }
+        if value is String { return "string" }
+        if value is [Any] { return "array" }
+        if value is [String: Any] { return "object" }
+        return "other"
+    }
+
+    /// Refuses every present, non-null key whose JSON type is not the one the
+    /// published file carries.
+    ///
+    /// Walks the nested blocks the decoder reads (`dsa`, `moe`, `gdp`,
+    /// `gdp.decay`, `residual`, `residual.wide_residual`,
+    /// `residual.wide_residual.retention`, `quantization`, `vision_encoder`,
+    /// `mtp`, `converted`). A key that is ABSENT is fine (it decodes to the
+    /// published default); a key that is `null` is fine (that is how the format
+    /// spells an absent optional); a key of the wrong type is refused by name.
+    static func refuseWrongTypes(in root: NemoChonkJSON) throws {
+        func check(_ json: NemoChonkJSON, _ prefix: String) throws {
+            for (key, value) in json.raw {
+                let path = prefix.isEmpty ? key : "\(prefix).\(key)"
+                guard let expected = keyTypes[path] else { continue }
+                if value is NSNull { continue }
+                let actual = jsonType(value)
+                guard actual == expected else {
+                    throw NemoChonkConfigError.invalidField(
+                        path,
+                        "\(actual): must be a \(expected), not a \(actual)"
+                    )
+                }
+            }
+        }
+        try check(root, "")
+        for block in ["dsa", "moe", "gdp", "residual", "quantization", "vision_encoder", "mtp", "converted"] {
+            guard let nested = root.object(block) else { continue }
+            try check(nested, block)
+            if let decay = nested.object("decay") { try check(decay, "\(block).decay") }
+            if let wide = nested.object("wide_residual") {
+                try check(wide, "\(block).wide_residual")
+                if let retention = wide.object("retention") {
+                    try check(retention, "\(block).wide_residual.retention")
+                }
+            }
+        }
+    }
 
     /// Refuses a root key that is allow-listed and never read but carries a
     /// value the published snapshot does not.

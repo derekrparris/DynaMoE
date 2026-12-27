@@ -49,13 +49,18 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
         requestedReplyTokens: Int
     ) throws -> Int {
         guard promptTokens > 0 else { throw NemoChonkPreflightError.emptyPrompt }
-        let available = contextLength - promptTokens - 1
+        // Overflow-guarded: `contextLength - promptTokens - 1` traps on an
+        // `Int.min` prompt or a huge context, and these are request numbers.
+        let (afterPrompt, underflow) = contextLength.subtractingReportingOverflow(promptTokens)
+        let available = underflow ? Int.min : afterPrompt - 1
         guard available > 0 else {
             throw NemoChonkPreflightError.promptTooLong(
                 promptTokens: promptTokens, available: contextLength
             )
         }
-        return min(max(1, requestedReplyTokens), available)
+        // A caller that asked for ZERO reply tokens gets zero: `max(1, ...)`
+        // forced one, which is a reply the request did not ask for.
+        return min(max(0, requestedReplyTokens), available)
     }
 
     /// The snapshot's safetensors index, in the order the loader resolves it.
@@ -207,8 +212,19 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
                 guard let info = value as? [String: Any],
                       let offsets = info["data_offsets"] as? [NSNumber],
                       offsets.count == 2 else { continue }
-                let end = offsets[1].int64Value
-                guard end >= 0 else { continue }
+                // `NSNumber.int64Value` WRAPS an out-of-range double (2^64-1
+                // becomes -1, which the `end >= 0` guard then SKIPS, and a
+                // fractional 1.5 truncates to 1). A header offset is a
+                // downloaded number: read it as an exact integer or refuse the
+                // shard by name.
+                let raw = offsets[1].doubleValue
+                guard raw.isFinite, raw >= 0, raw <= Double(Int64.max),
+                      let end = Int64(exactly: raw) else {
+                    issues.append(
+                        "\(shard) header declares an unrepresentable data offset \(raw)"
+                    )
+                    continue
+                }
                 maxEnd = max(maxEnd, end)
             }
             let (headerEnd, headerOverflow) = Int64(headerLength).addingReportingOverflow(8)

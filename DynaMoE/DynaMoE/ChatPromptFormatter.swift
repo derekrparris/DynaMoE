@@ -344,6 +344,50 @@ public enum ChatPromptFormatter {
     /// faithful echo of a tool-call turn only ever arrives in this form (never
     /// as the raw tagged markup the model emitted), so the server's turn memory
     /// has to recognize it to reproduce the pinned generation.
+    /// The tool calls an adapter's echoed assistant turn describes, or nil
+    /// when the turn is not that echo.
+    ///
+    /// Both adapters render a client's `tool_calls` as
+    /// `<prefix>\n<one JSON object per line>` where the prefix is
+    /// `openAIToolCallEchoPrefix` or `anthropicToolCallEchoPrefix` and each line
+    /// is `{"arguments": "...", "id": "...", "name": "..."}`. The family's own
+    /// rendering is `[TOOL_CALLS]name[ARGS]{json}`, so the echo is reduced back
+    /// to the calls it names.
+    ///
+    /// A line that is not a JSON object with a `name` is skipped rather than
+    /// failing the whole turn: an echo is a client's own text, and a malformed
+    /// line must not turn a replayable conversation into a refusal.
+    nonisolated static func nemoChonkEchoedToolCalls(
+        _ text: String
+    ) -> [NemoChonkToolCall]? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = [openAIToolCallEchoPrefix, anthropicToolCallEchoPrefix]
+        guard let prefix = prefixes.first(where: { trimmed.hasPrefix($0) }) else { return nil }
+        let body = trimmed.dropFirst(prefix.count)
+        var calls: [NemoChonkToolCall] = []
+        for line in body.split(separator: "\n") {
+            let candidate = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty,
+                  let data = candidate.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let name = object["name"] as? String, !name.isEmpty else { continue }
+            let arguments: String
+            if let raw = object["arguments"] as? String, !raw.isEmpty {
+                arguments = raw
+            } else if let value = object["arguments"],
+                      let encoded = try? JSONSerialization.data(
+                          withJSONObject: value, options: [.sortedKeys]
+                      ),
+                      let json = String(data: encoded, encoding: .utf8) {
+                arguments = json
+            } else {
+                arguments = "{}"
+            }
+            calls.append(NemoChonkToolCall(name: name, argumentsJSON: arguments))
+        }
+        return calls.isEmpty ? nil : calls
+    }
+
     public static let openAIToolCallEchoPrefix = "Function calls made:"
     public static let anthropicToolCallEchoPrefix = "Tool calls made:"
 
@@ -661,6 +705,22 @@ public enum ChatPromptFormatter {
                         reasoning: parts.reasoning.isEmpty ? nil : parts.reasoning,
                         content: content.isEmpty ? nil : content,
                         calls: calls
+                    ))
+                } else if let echoed = Self.nemoChonkEchoedToolCalls(text) {
+                    // A client's ECHO of an earlier tool-call turn: both
+                    // adapters fold a client's `tool_calls` back in as
+                    // `Function calls made:\n{...}` / `Tool calls made:\n{...}`
+                    // (one JSON object per line, `name` + `arguments`). This
+                    // family's own rendering is
+                    // `[TOOL_CALLS]name[ARGS]{json}`; without this branch the
+                    // echo rendered as literal text, so from the third tool
+                    // step onward (or any turn after a tool round) the prompt
+                    // diverged at that turn, the pin was lost from there, and
+                    // non-v15 syntax was fed to the model. `substitutingRecordedTurn`
+                    // only replaces the LAST assistant turn, so the earlier
+                    // ones have to be recognised here.
+                    rendered.append(.assistant(
+                        reasoning: nil, content: nil, calls: echoed
                     ))
                 } else if TurnTextSplitter.containsReasoningClose(text) {
                     // A client's ECHO of the turn: both adapters fold echoed

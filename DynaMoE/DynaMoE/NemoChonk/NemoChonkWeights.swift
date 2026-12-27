@@ -65,13 +65,18 @@ nonisolated public struct NemoChonkTensorRef: Sendable, Equatable {
     }
 
     /// Builds a ref from the Rust `TensorMetadata` the engine already returns.
+    ///
+    /// A header whose `data_offsets` are inverted (`end < start`) used to set
+    /// `byteLength = 0` and load clean: the plan summed 0 for the tensor and a
+    /// kernel read whatever was at `byteOffset`. It is refused here instead, so
+    /// the tensor is reported missing rather than priced at nothing.
     public init?(metadata: TensorMetadata) {
         guard let shape = NemoChonkTensorRef.parseShape(metadata.shapeDisplay) else { return nil }
+        guard metadata.offsetEnd >= metadata.offsetStart else { return nil }
         self.name = metadata.name
         self.shardIndex = metadata.shardIndex
         self.byteOffset = metadata.offsetStart
-        self.byteLength = metadata.offsetEnd >= metadata.offsetStart
-            ? metadata.offsetEnd - metadata.offsetStart : 0
+        self.byteLength = metadata.offsetEnd - metadata.offsetStart
         self.dtype = metadata.dtype
         self.shape = shape
     }
@@ -275,6 +280,24 @@ nonisolated extension NemoChonkWeightCatalog {
         return required
     }
 
+    /// The stored dtype a tensor's ROLE requires, or nil for a role that has
+    /// no single answer.
+    ///
+    /// The kernels read a role's bytes in one fixed format: a routed expert's
+    /// packed bank is U8 (two MXFP4 nibbles per byte) and its `weight_scale` is
+    /// U8 (one e8m0 byte per 32 elements), an MXFP8 `qscale_weight` bank and a
+    /// `router_biases` vector are F32, and every dense weight is BF16. A
+    /// misdeclared dtype used to load clean and the device path read the raw
+    /// bytes as packed MXFP4 anyway.
+    static func expectedDType(for name: String) -> String? {
+        if name.hasSuffix(".qscale_weight") { return "F32" }
+        if name.hasSuffix("router_biases") { return "F32" }
+        if name.contains(".experts.") && !name.contains(".shared_experts.") {
+            if name.hasSuffix(".weight") || name.hasSuffix(".weight_scale") { return "U8" }
+        }
+        return "BF16"
+    }
+
     /// Every problem this catalog has against `config`: a required tensor that
     /// is missing, a required tensor whose shape disagrees, or a tensor in the
     /// checkpoint that the catalog does not know.
@@ -303,7 +326,23 @@ nonisolated extension NemoChonkWeightCatalog {
                 )
                 if overflow || bytes < 0 {
                     problems.append("\(name) shape \(ref.shape) does not fit in memory")
+                } else if UInt64(bytes) > ref.byteLength {
+                    // The shape says how many bytes the tensor IS; the header
+                    // says how many the shard reserves for it. A shard that
+                    // reserves fewer is a truncated or misdeclared tensor, and
+                    // the device/arena paths read the declared bytes as packed
+                    // MXFP4 regardless -- a plausible number, not an error.
+                    problems.append(
+                        "\(name) shape \(ref.shape) needs \(bytes) bytes but the shard "
+                            + "declares \(ref.byteLength)"
+                    )
                 }
+            }
+            if let expected = Self.expectedDType(for: name), ref.dtype.uppercased() != expected {
+                problems.append(
+                    "\(name) is \(ref.dtype), expected \(expected): the kernels read this "
+                        + "role's bytes as \(expected)"
+                )
             }
         }
         // The vision tower and the MTP head are optional sidecars: they are

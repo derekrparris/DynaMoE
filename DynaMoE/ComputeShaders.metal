@@ -18034,7 +18034,11 @@ kernel void nemo_wide_residual_read(
         sum += mix * mix;
     }
     float total = threadgroup_reduce_sum(sum, shared, tid, tgSize);
-    float inv = rsqrt(total / (float)dim + eps);
+    // `1.0f / sqrt(...)`, not `rsqrt(...)`: the host's `rmsNorm` computes
+    // `1 / sqrtf(sum / count + eps)`, and `rsqrt` is a different instruction
+    // with a different last bit. The device/host parity gate holds this kernel
+    // to the host's own numbers, so the two spellings have to be the same one.
+    float inv = 1.0f / sqrt(total / (float)dim + eps);
     for (uint i = tid; i < dim; i += tgSize) {
         float gain = read_bf16_unaligned(normWeight + normWeightOffset + (uint64_t)i * 2u);
         slotOutput[i] = nemo_round_bf16(slotOutput[i] * inv * gain);
@@ -18106,7 +18110,9 @@ kernel void nemo_gdp_conv_silu(
     state[sBase + 0u] = state[sBase + 1u];
     state[sBase + 1u] = state[sBase + 2u];
     state[sBase + 2u] = input[c];
-    output[outputOffset + c] = acc / (1.0f + exp(-acc));
+    // `acc * (1 / (1 + exp(-acc)))`, the host's `x * sigmoid(x)` spelling:
+    // `acc / (1 + exp(-acc))` is a different rounding of the same value.
+    output[outputOffset + c] = acc * (1.0f / (1.0f + exp(-acc)));
 }
 
 /// The GDP width-4 causal convolution over a whole BLOCK of positions, ONE
@@ -18153,7 +18159,7 @@ kernel void nemo_gdp_conv_silu_slots(
         s1 = s2;
         s2 = x;
         output[(uint64_t)slot * outputSlotStride + outputOffset + c] =
-            acc / (1.0f + exp(-acc));
+            acc * (1.0f / (1.0f + exp(-acc)));
     }
     state[sBase + 0u] = s0;
     state[sBase + 1u] = s1;
@@ -18545,7 +18551,7 @@ kernel void nemo_gdp_gated_norm(
     uint base = h * vDim;
     float sum = 0.0f;
     for (uint i = tid; i < vDim; i += tgSize) {
-        float g = output[base + i] * (gate[base + i] / (1.0f + exp(-gate[base + i])));
+        float g = output[base + i] * (gate[base + i] * (1.0f / (1.0f + exp(-gate[base + i]))));
         normed[base + i] = g;
         sum += g * g;
     }
@@ -18587,7 +18593,7 @@ kernel void nemo_gdp_gated_norm_slots(
     uint base = slot * slotStride + h * vDim;
     float sum = 0.0f;
     for (uint i = tid; i < vDim; i += tgSize) {
-        float g = output[base + i] * (gate[base + i] / (1.0f + exp(-gate[base + i])));
+        float g = output[base + i] * (gate[base + i] * (1.0f / (1.0f + exp(-gate[base + i]))));
         normed[base + i] = g;
         sum += g * g;
     }
@@ -18806,6 +18812,10 @@ kernel void nemo_sparse_attention_scores(
     device float* logits [[buffer(7)]],
     uint gid [[thread_position_in_grid]]
 ) {
+    // `selectedCount` is a runtime constant: dividing by zero is undefined in
+    // MSL (the guard on `h` came AFTER the division), so an empty selection
+    // returned garbage or trapped. Nothing to score when it is zero.
+    if (selectedCount == 0u) return;
     uint h = gid / selectedCount;
     uint i = gid % selectedCount;
     if (h >= nHeads) return;
@@ -19162,6 +19172,10 @@ kernel void nemo_mxfp4_gemv(
     uint row [[thread_position_in_grid]]
 ) {
     if (row >= outDim) return;
+    // The block rule is 32 logical columns: a width that is not a multiple of
+    // 32 has no e8m0 scale for its tail, and `inDim / 32` silently dropped it.
+    // The config refuses such a width; this is the kernel's own guard.
+    if (inDim % 32u != 0u) return;
     uint blocks = inDim / 32u;
     uint bytesPerRow = inDim / 2u;
     device const uchar* w = weight + weightOffset + (uint64_t)row * bytesPerRow;
@@ -19937,38 +19951,57 @@ kernel void nemo_bf16_gemv_rows8(
         float4 v0 = *(device const float4*)(p);
         a0 += (bf16_to_fp32(w4.x) * v0.x) + (bf16_to_fp32(w4.y) * v0.y);
         b0 += (bf16_to_fp32(w4.z) * v0.z) + (bf16_to_fp32(w4.w) * v0.w);
-        float4 v1 = *(device const float4*)(p + inStride);
-        a1 += (bf16_to_fp32(w4.x) * v1.x) + (bf16_to_fp32(w4.y) * v1.y);
-        b1 += (bf16_to_fp32(w4.z) * v1.z) + (bf16_to_fp32(w4.w) * v1.w);
-        float4 v2 = *(device const float4*)(p + 2 * inStride);
-        a2 += (bf16_to_fp32(w4.x) * v2.x) + (bf16_to_fp32(w4.y) * v2.y);
-        b2 += (bf16_to_fp32(w4.z) * v2.z) + (bf16_to_fp32(w4.w) * v2.w);
-        float4 v3 = *(device const float4*)(p + 3 * inStride);
-        a3 += (bf16_to_fp32(w4.x) * v3.x) + (bf16_to_fp32(w4.y) * v3.y);
-        b3 += (bf16_to_fp32(w4.z) * v3.z) + (bf16_to_fp32(w4.w) * v3.w);
-        float4 v4 = *(device const float4*)(p + 4 * inStride);
-        a4 += (bf16_to_fp32(w4.x) * v4.x) + (bf16_to_fp32(w4.y) * v4.y);
-        b4 += (bf16_to_fp32(w4.z) * v4.z) + (bf16_to_fp32(w4.w) * v4.w);
-        float4 v5 = *(device const float4*)(p + 5 * inStride);
-        a5 += (bf16_to_fp32(w4.x) * v5.x) + (bf16_to_fp32(w4.y) * v5.y);
-        b5 += (bf16_to_fp32(w4.z) * v5.z) + (bf16_to_fp32(w4.w) * v5.w);
-        float4 v6 = *(device const float4*)(p + 6 * inStride);
-        a6 += (bf16_to_fp32(w4.x) * v6.x) + (bf16_to_fp32(w4.y) * v6.y);
-        b6 += (bf16_to_fp32(w4.z) * v6.z) + (bf16_to_fp32(w4.w) * v6.w);
-        float4 v7 = *(device const float4*)(p + 7 * inStride);
-        a7 += (bf16_to_fp32(w4.x) * v7.x) + (bf16_to_fp32(w4.y) * v7.y);
-        b7 += (bf16_to_fp32(w4.z) * v7.z) + (bf16_to_fp32(w4.w) * v7.w);
+        // Rows 1..7 are loaded ONLY when the block really has them: the output
+        // write was guarded by `slots`, the LOADS were not, so a block of fewer
+        // than eight positions read past the end of the input buffer (or read
+        // the next buffer's bytes) and folded them into accumulators that were
+        // then discarded -- an out-of-bounds read with no error anywhere.
+        if (1u < slots) {
+            float4 v1 = *(device const float4*)(p + inStride);
+            a1 += (bf16_to_fp32(w4.x) * v1.x) + (bf16_to_fp32(w4.y) * v1.y);
+            b1 += (bf16_to_fp32(w4.z) * v1.z) + (bf16_to_fp32(w4.w) * v1.w);
+        }
+        if (2u < slots) {
+            float4 v2 = *(device const float4*)(p + 2 * inStride);
+            a2 += (bf16_to_fp32(w4.x) * v2.x) + (bf16_to_fp32(w4.y) * v2.y);
+            b2 += (bf16_to_fp32(w4.z) * v2.z) + (bf16_to_fp32(w4.w) * v2.w);
+        }
+        if (3u < slots) {
+            float4 v3 = *(device const float4*)(p + 3 * inStride);
+            a3 += (bf16_to_fp32(w4.x) * v3.x) + (bf16_to_fp32(w4.y) * v3.y);
+            b3 += (bf16_to_fp32(w4.z) * v3.z) + (bf16_to_fp32(w4.w) * v3.w);
+        }
+        if (4u < slots) {
+            float4 v4 = *(device const float4*)(p + 4 * inStride);
+            a4 += (bf16_to_fp32(w4.x) * v4.x) + (bf16_to_fp32(w4.y) * v4.y);
+            b4 += (bf16_to_fp32(w4.z) * v4.z) + (bf16_to_fp32(w4.w) * v4.w);
+        }
+        if (5u < slots) {
+            float4 v5 = *(device const float4*)(p + 5 * inStride);
+            a5 += (bf16_to_fp32(w4.x) * v5.x) + (bf16_to_fp32(w4.y) * v5.y);
+            b5 += (bf16_to_fp32(w4.z) * v5.z) + (bf16_to_fp32(w4.w) * v5.w);
+        }
+        if (6u < slots) {
+            float4 v6 = *(device const float4*)(p + 6 * inStride);
+            a6 += (bf16_to_fp32(w4.x) * v6.x) + (bf16_to_fp32(w4.y) * v6.y);
+            b6 += (bf16_to_fp32(w4.z) * v6.z) + (bf16_to_fp32(w4.w) * v6.w);
+        }
+        if (7u < slots) {
+            float4 v7 = *(device const float4*)(p + 7 * inStride);
+            a7 += (bf16_to_fp32(w4.x) * v7.x) + (bf16_to_fp32(w4.y) * v7.y);
+            b7 += (bf16_to_fp32(w4.z) * v7.z) + (bf16_to_fp32(w4.w) * v7.w);
+        }
     }
     for (uint32_t i = num4 * 4 + lane; i < inDim; i += laneCount) {
         float w = bf16_to_fp32(wRow[i]);
         a0 += w * inputVector[i];
-        a1 += w * inputVector[inStride + i];
-        a2 += w * inputVector[2 * inStride + i];
-        a3 += w * inputVector[3 * inStride + i];
-        a4 += w * inputVector[4 * inStride + i];
-        a5 += w * inputVector[5 * inStride + i];
-        a6 += w * inputVector[6 * inStride + i];
-        a7 += w * inputVector[7 * inStride + i];
+        if (1u < slots) a1 += w * inputVector[inStride + i];
+        if (2u < slots) a2 += w * inputVector[2 * inStride + i];
+        if (3u < slots) a3 += w * inputVector[3 * inStride + i];
+        if (4u < slots) a4 += w * inputVector[4 * inStride + i];
+        if (5u < slots) a5 += w * inputVector[5 * inStride + i];
+        if (6u < slots) a6 += w * inputVector[6 * inStride + i];
+        if (7u < slots) a7 += w * inputVector[7 * inStride + i];
     }
 
     float s0 = simd_sum(a0 + b0);
@@ -20079,14 +20112,17 @@ kernel void nemo_bf16_gemv_rows8_x2(
     for (uint32_t i = lane; i < num4; i += laneCount) {
         uint32_t base = i * 4;
         device const float* p = inputVector + base;
+        // Rows 1..7 are loaded ONLY when the block really has them: the output
+        // write was guarded by `slots`, the LOADS were not, so a block of fewer
+        // than eight positions read past the end of the input buffer.
         float4 v0 = *(device const float4*)(p + 0);
-        float4 v1 = *(device const float4*)(p + 1 * inStride + 0);
-        float4 v2 = *(device const float4*)(p + 2 * inStride + 0);
-        float4 v3 = *(device const float4*)(p + 3 * inStride + 0);
-        float4 v4 = *(device const float4*)(p + 4 * inStride + 0);
-        float4 v5 = *(device const float4*)(p + 5 * inStride + 0);
-        float4 v6 = *(device const float4*)(p + 6 * inStride + 0);
-        float4 v7 = *(device const float4*)(p + 7 * inStride + 0);
+        float4 v1 = (1u < slots) ? *(device const float4*)(p + 1 * inStride + 0) : float4(0.0f);
+        float4 v2 = (2u < slots) ? *(device const float4*)(p + 2 * inStride + 0) : float4(0.0f);
+        float4 v3 = (3u < slots) ? *(device const float4*)(p + 3 * inStride + 0) : float4(0.0f);
+        float4 v4 = (4u < slots) ? *(device const float4*)(p + 4 * inStride + 0) : float4(0.0f);
+        float4 v5 = (5u < slots) ? *(device const float4*)(p + 5 * inStride + 0) : float4(0.0f);
+        float4 v6 = (6u < slots) ? *(device const float4*)(p + 6 * inStride + 0) : float4(0.0f);
+        float4 v7 = (7u < slots) ? *(device const float4*)(p + 7 * inStride + 0) : float4(0.0f);
         ushort4 w4_0 = load_ushort4_unaligned(wBase + (uint64_t)0u * inDim + base);
         float w0_0 = bf16_to_fp32(w4_0.x), w0_1 = bf16_to_fp32(w4_0.y);
         float w0_2 = bf16_to_fp32(w4_0.z), w0_3 = bf16_to_fp32(w4_0.w);
@@ -20130,13 +20166,13 @@ kernel void nemo_bf16_gemv_rows8_x2(
     }
     for (uint32_t i = num4 * 4 + lane; i < inDim; i += laneCount) {
         float v0 = inputVector[i];
-        float v1 = inputVector[1 * inStride + i];
-        float v2 = inputVector[2 * inStride + i];
-        float v3 = inputVector[3 * inStride + i];
-        float v4 = inputVector[4 * inStride + i];
-        float v5 = inputVector[5 * inStride + i];
-        float v6 = inputVector[6 * inStride + i];
-        float v7 = inputVector[7 * inStride + i];
+        float v1 = (1u < slots) ? inputVector[1 * inStride + i] : 0.0f;
+        float v2 = (2u < slots) ? inputVector[2 * inStride + i] : 0.0f;
+        float v3 = (3u < slots) ? inputVector[3 * inStride + i] : 0.0f;
+        float v4 = (4u < slots) ? inputVector[4 * inStride + i] : 0.0f;
+        float v5 = (5u < slots) ? inputVector[5 * inStride + i] : 0.0f;
+        float v6 = (6u < slots) ? inputVector[6 * inStride + i] : 0.0f;
+        float v7 = (7u < slots) ? inputVector[7 * inStride + i] : 0.0f;
         float w0 = bf16_to_fp32(wBase[(uint64_t)0u * inDim + i]);
         a0_0 += w0 * v0;
         a0_1 += w0 * v1;

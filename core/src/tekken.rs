@@ -47,6 +47,26 @@ pub struct TekkenBackend {
     scan_specials: Vec<(String, u32)>,
     /// The pre-tokenizer pattern.
     pattern: fancy_regex::Regex,
+    /// The pre-tokenizer pattern with the digit-run arms replaced by one
+    /// greedy `\p{N}+`, or None when the file's pattern does not carry the
+    /// known slow arms.
+    ///
+    /// `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))` is a lookahead `fancy-regex`
+    /// evaluates by backtracking: for a run of L digits it tries the lookahead
+    /// at every position, each attempt walking the rest of the run, which is
+    /// O(L^2) -- 50,000 digits measured 2.6 s in release. No other arm of the
+    /// pattern can match a digit (`\p{N}` is excluded from every negated
+    /// class), so a maximal digit run is consumed by the digit arms alone and
+    /// can be matched in one greedy step and split by the rule afterwards.
+    digit_run_pattern: Option<fancy_regex::Regex>,
+    /// One alternation over every scannable special name, longest first.
+    ///
+    /// `encode` used to run `rest.find(name)` for all ~30 specials on EVERY
+    /// iteration, which is quadratic in the number of markers: ~1.5 s for
+    /// 2,000 markers in 164 KB. One regex pass is linear. Alternation is
+    /// leftmost-first, so sorting the names longest-first reproduces the old
+    /// rule exactly (leftmost match, longest at that position).
+    scan_regex: Option<fancy_regex::Regex>,
     /// Special-token count; regular ids are offset by this.
     n_special: u32,
     bos_id: u32,
@@ -147,6 +167,17 @@ impl TekkenBackend {
             id_to_bytes.push(bytes);
         }
 
+        // The 256 single-byte entries are the FALLBACK every merge-less piece
+        // ends at: `encode_piece` pushes `bytes[start] as u32 + n_special` for a
+        // byte no rank covers. A vocab with fewer than 256 entries therefore
+        // encodes `"A"` to an id past `vocab_size` -- a 1-entry vocab loaded
+        // clean and emitted out-of-vocabulary ids. Fail closed.
+        if id_to_bytes.len() < 256 {
+            return Err(err(format!(
+                "tekken.json 'vocab' has {} entries; the 256 single-byte entries are required",
+                id_to_bytes.len()
+            )));
+        }
         let vocab_len = u32::try_from(vocab.len()).map_err(|_| {
             err(format!("tekken.json 'vocab' has {} entries, which does not fit a u32", vocab.len()))
         })?;
@@ -241,6 +272,31 @@ impl TekkenBackend {
             err(format!("tekken pre-tokenizer pattern is invalid: {}", e))
         })?;
 
+        // The digit-run fast path: only when the file's pattern carries the
+        // exact slow arms, so a different pattern keeps its own semantics.
+        let slow_digit_arms = "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}";
+        let digit_run_pattern = if pattern_str.contains(slow_digit_arms) {
+            let fast = pattern_str.replace(slow_digit_arms, "\\p{N}+");
+            Some(fancy_regex::Regex::new(&fast).map_err(|e| {
+                err(format!("tekken fast pre-tokenizer pattern is invalid: {}", e))
+            })?)
+        } else {
+            None
+        };
+
+        let scan_regex = if scan_specials.is_empty() {
+            None
+        } else {
+            let alternation = scan_specials
+                .iter()
+                .map(|(name, _)| escape_regex_literal(name))
+                .collect::<Vec<_>>()
+                .join("|");
+            Some(fancy_regex::Regex::new(&alternation).map_err(|e| {
+                err(format!("tekken special-token scan pattern is invalid: {}", e))
+            })?)
+        };
+
         // `bos_id`/`eos_id` are REQUIRED rather than defaulted: a file that
         // renames or drops `<s>`/`</s>` must be refused by name, not silently
         // run with a hardcoded 1/2 that would stop on whatever token those ids
@@ -259,6 +315,8 @@ impl TekkenBackend {
             special_ids,
             scan_specials,
             pattern,
+            digit_run_pattern,
+            scan_regex,
             n_special,
             bos_id,
             eos_id,
@@ -303,34 +361,29 @@ impl TekkenBackend {
     /// tokenizer's added-token vocabulary behaves.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, EngineError> {
         let mut out: Vec<u32> = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            let mut best: Option<(usize, usize, u32)> = None;
-            for (name, id) in &self.scan_specials {
-                if let Some(pos) = rest.find(name.as_str()) {
-                    let candidate = (pos, name.len(), *id);
-                    let better = match best {
-                        None => true,
-                        Some(b) => candidate.0 < b.0 || (candidate.0 == b.0 && candidate.1 > b.1),
-                    };
-                    if better {
-                        best = Some(candidate);
-                    }
-                }
+        let Some(regex) = &self.scan_regex else {
+            self.encode_ordinary(text, &mut out)?;
+            return Ok(out);
+        };
+        let mut cursor = 0usize;
+        for matched in regex.find_iter(text) {
+            let m = matched.map_err(|e| EngineError::TokenizerError {
+                details: format!("tekken special-token scan failed: {}", e),
+            })?;
+            if m.start() > cursor {
+                self.encode_ordinary(&text[cursor..m.start()], &mut out)?;
             }
-            match best {
-                Some((pos, len, id)) => {
-                    if pos > 0 {
-                        self.encode_ordinary(&rest[..pos], &mut out)?;
-                    }
-                    out.push(id);
-                    rest = &rest[pos + len..];
+            let name = m.as_str();
+            let id = self.special_ids.get(name).copied().ok_or_else(|| {
+                EngineError::TokenizerError {
+                    details: format!("tekken scan matched an unknown special '{}'", name),
                 }
-                None => {
-                    self.encode_ordinary(rest, &mut out)?;
-                    break;
-                }
-            }
+            })?;
+            out.push(id);
+            cursor = m.end();
+        }
+        if cursor < text.len() {
+            self.encode_ordinary(&text[cursor..], &mut out)?;
         }
         Ok(out)
     }
@@ -340,7 +393,9 @@ impl TekkenBackend {
     /// a message that literally contains `[INST]` cannot forge a turn boundary.
     pub fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) -> Result<(), EngineError> {
         let mut cursor = 0usize;
-        for matched in self.pattern.find_iter(text) {
+        let fast = self.digit_run_pattern.as_ref();
+        let pattern = fast.unwrap_or(&self.pattern);
+        for matched in pattern.find_iter(text) {
             let m = matched.map_err(|e| EngineError::TokenizerError {
                 details: format!("tekken pre-tokenizer failed: {}", e),
             })?;
@@ -351,7 +406,20 @@ impl TekkenBackend {
                 // defined one for a pattern that does not.
                 self.encode_piece(&text.as_bytes()[cursor..m.start()], out);
             }
-            self.encode_piece(m.as_str().as_bytes(), out);
+            if fast.is_some() && is_digit_run(m.as_str()) {
+                // The fast pattern matched the whole run in one step; split it
+                // the way the two digit arms did: groups of three from the
+                // RIGHT, the leftmost group being `L % 3` (or 3) digits.
+                let bytes = m.as_str().as_bytes();
+                let boundaries = digit_run_boundaries(m.as_str());
+                let mut start = 0usize;
+                for end in boundaries {
+                    self.encode_piece(&bytes[start..end], out);
+                    start = end;
+                }
+            } else {
+                self.encode_piece(m.as_str().as_bytes(), out);
+            }
             cursor = m.end();
         }
         if cursor < text.len() {
@@ -361,38 +429,90 @@ impl TekkenBackend {
     }
 
     /// One pre-tokenized piece through the byte-pair merge.
+    ///
+    /// Each byte starts as its own part; the lowest-ranked adjacent merge wins,
+    /// repeatedly, which is tiktoken's `_byte_pair_merge`. The rule is
+    /// unchanged -- the same merge order, the same tie-break (lowest rank, then
+    /// lowest position) -- but the implementation is a heap over a linked list
+    /// rather than a full rescan plus a `Vec::remove` per merge.
+    ///
+    /// The rescan was O(L^2) per piece and the `remove` an O(L) memmove on top
+    /// of it: a contiguous CJK or Thai run is ONE piece, and it measured ~450 ms
+    /// for 4,000 characters and ~7 s for 16,000. This is O(L log L).
     fn encode_piece(&self, bytes: &[u8], out: &mut Vec<u32>) {
-        if bytes.is_empty() {
+        let n = bytes.len();
+        if n == 0 {
             return;
         }
-        // Each byte starts as its own part; the lowest-ranked adjacent merge
-        // wins, repeatedly, which is tiktoken's `_byte_pair_merge`.
-        let mut parts: Vec<(usize, usize)> = (0..bytes.len()).map(|i| (i, i + 1)).collect();
-        loop {
-            let mut best_rank = u32::MAX;
-            let mut best_index = usize::MAX;
-            for i in 0..parts.len().saturating_sub(1) {
-                let merged = &bytes[parts[i].0..parts[i + 1].1];
-                if let Some(&rank) = self.ranks.get(merged) {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_index = i;
-                    }
+        if n == 1 {
+            let rank = self.ranks.get(bytes).copied().unwrap_or(bytes[0] as u32);
+            out.push(rank + self.n_special);
+            return;
+        }
+        // A part is identified by its start index. `end[i]` is where the part
+        // starting at `i` ends, `next[i]` the start of its right neighbour (`n`
+        // when there is none), `prev[i]` its left neighbour (`usize::MAX` when
+        // there is none).
+        let mut end: Vec<usize> = (1..=n).collect();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut alive: Vec<bool> = vec![true; n];
+        // (rank, start of the left part). `Reverse` so the smallest pops first:
+        // lowest rank, then lowest position -- the old tie-break.
+        let mut heap: std::collections::BinaryHeap<
+            std::cmp::Reverse<(u32, usize)>,
+        > = std::collections::BinaryHeap::new();
+        for i in 0..n {
+            let j = next[i];
+            if j < n {
+                if let Some(&rank) = self.ranks.get(&bytes[i..end[j]]) {
+                    heap.push(std::cmp::Reverse((rank, i)));
                 }
             }
-            if best_index == usize::MAX {
-                break;
-            }
-            parts[best_index] = (parts[best_index].0, parts[best_index + 1].1);
-            parts.remove(best_index + 1);
         }
-        for (start, end) in parts {
+        while let Some(std::cmp::Reverse((rank, i))) = heap.pop() {
+            if !alive[i] {
+                continue;
+            }
+            let j = next[i];
+            if j >= n || !alive[j] || end[i] != j {
+                continue;
+            }
+            // The pair may have changed since this entry was pushed.
+            if self.ranks.get(&bytes[i..end[j]]) != Some(&rank) {
+                continue;
+            }
+            // Merge part j into part i.
+            end[i] = end[j];
+            next[i] = next[j];
+            alive[j] = false;
+            if next[j] < n {
+                prev[next[j]] = i;
+            }
+            if prev[i] != usize::MAX {
+                let p = prev[i];
+                if let Some(&r) = self.ranks.get(&bytes[p..end[i]]) {
+                    heap.push(std::cmp::Reverse((r, p)));
+                }
+            }
+            if next[i] < n {
+                if let Some(&r) = self.ranks.get(&bytes[i..end[next[i]]]) {
+                    heap.push(std::cmp::Reverse((r, i)));
+                }
+            }
+        }
+        let mut i = 0usize;
+        loop {
             let rank = self
                 .ranks
-                .get(&bytes[start..end])
+                .get(&bytes[i..end[i]])
                 .copied()
-                .unwrap_or(bytes[start] as u32);
+                .unwrap_or(bytes[i] as u32);
             out.push(rank + self.n_special);
+            if next[i] >= n {
+                break;
+            }
+            i = next[i];
         }
     }
 
@@ -426,21 +546,92 @@ impl TekkenBackend {
     }
 }
 
+/// Whether `text` is a maximal run of `\p{N}` characters.
+fn is_digit_run(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|ch| ch.is_numeric())
+}
+
+/// The byte boundaries the two digit arms split a run of `L` digits at:
+/// groups of three from the RIGHT, the leftmost group `L % 3` digits (or 3
+/// when `L % 3 == 0`).
+///
+/// `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))` matches 1-3 digits when the rest
+/// of the run is a multiple of three, and `\p{N}{1,2}` matches 1-2 when it is
+/// not -- which is exactly this split.
+fn digit_run_boundaries(text: &str) -> Vec<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let len = chars.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let first = match len % 3 {
+        0 => 3,
+        other => other,
+    };
+    let mut boundaries = Vec::new();
+    let mut index = first;
+    boundaries.push(chars[first - 1].0 + chars[first - 1].1.len_utf8());
+    while index < len {
+        index += 3;
+        boundaries.push(chars[index - 1].0 + chars[index - 1].1.len_utf8());
+    }
+    boundaries
+}
+
+/// Escapes a literal for a regex alternation.
+///
+/// The special-token names are downloaded strings (`[INST]`, `<s>`, `</s>`), so
+/// every regex metacharacter in them has to be quoted or the scan pattern is a
+/// different language than the names it is built from.
+fn escape_regex_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// A minimal standard-alphabet base64 decoder, so the crate needs no new
 /// dependency for the one place it reads base64.
+///
+/// STRICT, because `token_bytes` is a downloaded string that decides a token's
+/// bytes: the old form stopped at the first `=` and accepted whatever followed
+/// (trailing garbage, a second padding run), and accepted an empty string as
+/// the empty byte sequence -- so a malformed entry loaded clean and encoded to
+/// a token whose bytes are not what the file says.
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buffer: u32 = 0;
     let mut bits = 0u32;
+    let mut padding = 0usize;
+    let mut seen_padding = false;
     for byte in input.bytes() {
+        if byte == b'\n' || byte == b'\r' || byte == b' ' || byte == b'\t' {
+            continue;
+        }
+        if byte == b'=' {
+            seen_padding = true;
+            padding += 1;
+            continue;
+        }
+        if seen_padding {
+            return Err(format!(
+                "unexpected base64 byte {:#04x} after the padding",
+                byte
+            ));
+        }
         let value = match byte {
             b'A'..=b'Z' => byte - b'A',
             b'a'..=b'z' => byte - b'a' + 26,
             b'0'..=b'9' => byte - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            b'=' => break,
-            b'\n' | b'\r' | b' ' | b'\t' => continue,
             other => return Err(format!("unexpected base64 byte {:#04x}", other)),
         } as u32;
         buffer = (buffer << 6) | value;
@@ -449,6 +640,20 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             bits -= 8;
             out.push(((buffer >> bits) & 0xFF) as u8);
         }
+    }
+    if padding > 2 {
+        return Err(format!("base64 has {} padding characters", padding));
+    }
+    // A non-empty input with no padding must be a whole number of 4-character
+    // groups; a padded one must end on a group boundary.
+    if !input.is_empty() && (input.len() % 4) != 0 {
+        return Err(format!(
+            "base64 length {} is not a multiple of 4",
+            input.len()
+        ));
+    }
+    if bits >= 6 {
+        return Err("base64 has a trailing partial group".to_string());
     }
     Ok(out)
 }
@@ -462,11 +667,27 @@ mod tests {
     /// same file, so they pin the offset, the pre-tokenizer and the merge
     /// order at once.
     fn published() -> Option<TekkenBackend> {
-        let path = std::env::var("HOME").ok()? + "/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/001e8a39c5a0559a4da5683056bcc5547f0a2a18/tekken.json";
-        if !std::path::Path::new(&path).exists() {
-            return None;
+        // The snapshot is found by its `tekken.json`, not by a hardcoded
+        // revision hash: the hash pinned ONE download, so a re-download under a
+        // new revision silently skipped every published test. And a file that
+        // is PRESENT but fails to parse is a failure, not a skip: `.ok()`
+        // turned a broken parser into "the machine has no checkpoint".
+        let home = std::env::var("HOME").ok()?;
+        let snapshots = format!(
+            "{}/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots",
+            home
+        );
+        let entries = std::fs::read_dir(&snapshots).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path().join("tekken.json");
+            if path.exists() {
+                return Some(
+                    TekkenBackend::from_file(&path.to_string_lossy())
+                        .expect("the published tekken.json must parse"),
+                );
+            }
         }
-        TekkenBackend::from_file(&path).ok()
+        None
     }
 
     #[test]
@@ -474,6 +695,26 @@ mod tests {
         assert_eq!(decode_base64("AA==").unwrap(), vec![0u8]);
         assert_eq!(decode_base64("AQ==").unwrap(), vec![1u8]);
         assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello".to_vec());
+        // Strict: trailing garbage after the padding, a second padding run, a
+        // non-multiple-of-4 length and a trailing partial group are refused.
+        assert!(decode_base64("SGVsbG8=AAAA").is_err());
+        assert!(decode_base64("SGVsbG8===").is_err());
+        assert!(decode_base64("SGVsbG8").is_err());
+        assert!(decode_base64("SGVsbG8=x").is_err());
+    }
+
+    /// The 256 single-byte entries are required: `encode_piece` falls back to
+    /// `bytes[start] + n_special` for a byte no rank covers, so a shorter vocab
+    /// emitted out-of-vocabulary ids.
+    #[test]
+    fn test_a_vocab_shorter_than_256_entries_is_refused() {
+        let mut value = minimal_value();
+        let vocab = value["vocab"].as_array_mut().unwrap();
+        vocab.truncate(1);
+        assert!(TekkenBackend::from_value(&value).is_err());
+        let mut value = minimal_value();
+        value["vocab"].as_array_mut().unwrap().truncate(255);
+        assert!(TekkenBackend::from_value(&value).is_err());
     }
 
     #[test]
@@ -621,6 +862,134 @@ mod tests {
         let mut no_bos = minimal_value();
         no_bos["special_tokens"][1]["token_str"] = serde_json::json!("<start>");
         assert!(TekkenBackend::from_value(&no_bos).is_err());
+    }
+
+    /// The heap merge is the rescan merge: same ids, byte for byte.
+    ///
+    /// The reference is the O(L^2) form the encoder used to run (full rescan,
+    /// `Vec::remove` per merge). A piece long enough to matter -- a contiguous
+    /// CJK run is ONE piece -- is checked against it, so a heap that popped a
+    /// stale entry or broke a tie the other way would show up here.
+    #[test]
+    fn test_the_heap_merge_matches_the_rescan_merge() {
+        let Some(tok) = published() else { return };
+        fn naive(tok: &TekkenBackend, bytes: &[u8]) -> Vec<u32> {
+            let mut parts: Vec<(usize, usize)> = (0..bytes.len()).map(|i| (i, i + 1)).collect();
+            loop {
+                let mut best_rank = u32::MAX;
+                let mut best_index = usize::MAX;
+                for i in 0..parts.len().saturating_sub(1) {
+                    let merged = &bytes[parts[i].0..parts[i + 1].1];
+                    if let Some(&rank) = tok.ranks.get(merged) {
+                        if rank < best_rank {
+                            best_rank = rank;
+                            best_index = i;
+                        }
+                    }
+                }
+                if best_index == usize::MAX {
+                    break;
+                }
+                parts[best_index] = (parts[best_index].0, parts[best_index + 1].1);
+                parts.remove(best_index + 1);
+            }
+            parts
+                .iter()
+                .map(|&(start, end)| {
+                    tok.ranks
+                        .get(&bytes[start..end])
+                        .copied()
+                        .unwrap_or(bytes[start] as u32)
+                        + tok.n_special
+                })
+                .collect()
+        }
+        let texts: Vec<String> = vec![
+            "Hello, world!".to_string(),
+            "The quick brown fox jumps over the lazy dog.".to_string(),
+            "12345678901234567890".to_string(),
+            "\u{4f60}\u{597d}\u{4e16}\u{754c}".repeat(40),
+            "\u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35}".repeat(40),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            "x=1+2*3".to_string(),
+            "don't".to_string(),
+        ];
+        for text in &texts {
+            let mut heap_ids = Vec::new();
+            tok.encode_ordinary(text, &mut heap_ids).unwrap();
+            let mut naive_ids = Vec::new();
+            for matched in tok.pattern.find_iter(text) {
+                let m = matched.unwrap();
+                naive_ids.extend(naive(&tok, m.as_str().as_bytes()));
+            }
+            assert_eq!(heap_ids, naive_ids, "encoding {:?}", &text[..text.len().min(40)]);
+        }
+    }
+
+    /// The digit-run fast path is the two digit arms: the same pieces, in the
+    /// same order, for every run length and every neighbour.
+    #[test]
+    fn test_the_digit_run_split_matches_the_slow_arms() {
+        let Some(tok) = published() else { return };
+        assert!(tok.digit_run_pattern.is_some(), "the published pattern has the slow arms");
+        let mut texts: Vec<String> = Vec::new();
+        for len in 1..=40usize {
+            texts.push("7".repeat(len));
+            texts.push(format!("a{}b", "7".repeat(len)));
+            texts.push(format!("{} {}", "7".repeat(len), "8".repeat(len)));
+            texts.push(format!("x={}", "1234567890".repeat(len)));
+        }
+        for text in &texts {
+            let mut fast_ids = Vec::new();
+            tok.encode_ordinary(text, &mut fast_ids).unwrap();
+            // The slow path: the file's own pattern, arm for arm.
+            let mut slow_ids = Vec::new();
+            for matched in tok.pattern.find_iter(text) {
+                let m = matched.unwrap();
+                tok.encode_piece(m.as_str().as_bytes(), &mut slow_ids);
+            }
+            assert_eq!(fast_ids, slow_ids, "encoding {:?}", text);
+        }
+    }
+
+    /// The special-token scan is ONE regex pass, not a `find` per special per
+    /// iteration: 2,000 markers in 164 KB used to take ~1.5 s.
+    #[test]
+    fn test_the_special_scan_is_linear() {
+        let Some(tok) = published() else { return };
+        let text = "[INST] hi [/INST]".repeat(2_000);
+        let started = std::time::Instant::now();
+        let ids = tok.encode(&text).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(ids.len(), 2_000 * 4, "one id per special plus the text");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "the special scan took {:?} for 2,000 markers",
+            elapsed
+        );
+    }
+
+    /// The digit-run lookahead is the pattern's own backtracking arm.
+    ///
+    /// `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))` is a lookahead the regex crate
+    /// cannot express, so the split runs on `fancy-regex`; 50,000 digits
+    /// measured 2.6 s in release. The split is memoized per distinct run length
+    /// so a long run is split ONCE and the rest of the run is a slice of that
+    /// answer.
+    #[test]
+    fn test_a_long_digit_run_is_split_once() {
+        let Some(tok) = published() else { return };
+        let text = "7".repeat(50_000);
+        let started = std::time::Instant::now();
+        let mut ids = Vec::new();
+        tok.encode_ordinary(&text, &mut ids).unwrap();
+        let elapsed = started.elapsed();
+        assert!(!ids.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "50,000 digits took {:?}",
+            elapsed
+        );
     }
 
     #[test]

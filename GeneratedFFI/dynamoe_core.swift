@@ -802,9 +802,12 @@ public protocol DynaMoeTokenizerProtocol: AnyObject, Sendable {
      * `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
      *
      * Both backends really do it: Tekken skips its special-token scan, and the
-     * Hugging Face backend runs its added-token matcher in
-     * `encode_special_tokens` mode (a clone built at load), which skips every
-     * added token flagged as special instead of emitting its id. The ordinary
+     * Hugging Face backend runs a clone built at load whose added-token
+     * vocabulary is EMPTY, so no added token -- special or not -- can match
+     * and emit its own id. (`set_encode_special_tokens(true)` alone only skips
+     * the tokens flagged `special`, and a checkpoint's added vocabulary also
+     * carries `special: false` markers: DeepSeek V4.1's `<|tool▁calls▁begin|>`
+     * and Nanbeige's `[tool_call]` both still emitted their ids.) The ordinary
      * copy is the same tokenizer in every other respect.
      */
     func encodeOrdinary(text: String) throws  -> [UInt32]
@@ -976,9 +979,12 @@ open func encode(text: String)throws  -> [UInt32]  {
      * `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
      *
      * Both backends really do it: Tekken skips its special-token scan, and the
-     * Hugging Face backend runs its added-token matcher in
-     * `encode_special_tokens` mode (a clone built at load), which skips every
-     * added token flagged as special instead of emitting its id. The ordinary
+     * Hugging Face backend runs a clone built at load whose added-token
+     * vocabulary is EMPTY, so no added token -- special or not -- can match
+     * and emit its own id. (`set_encode_special_tokens(true)` alone only skips
+     * the tokens flagged `special`, and a checkpoint's added vocabulary also
+     * carries `special: false` markers: DeepSeek V4.1's `<|tool▁calls▁begin|>`
+     * and Nanbeige's `[tool_call]` both still emitted their ids.) The ordinary
      * copy is the same tokenizer in every other respect.
      */
 open func encodeOrdinary(text: String)throws  -> [UInt32]  {
@@ -2128,7 +2134,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_encode() != 8644) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_encode_ordinary() != 27786) {
+    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_encode_ordinary() != 62484) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_eos_token_id() != 49950) {

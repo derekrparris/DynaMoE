@@ -150,9 +150,15 @@ nonisolated public enum NemoChonkElement {
     /// the Triton kernel's rule: `e8m0 = ceil(log2(amax / 448)) + 127`,
     /// clamped to 254.
     public static func e8m0Scale(amax: Float) -> (e8m0: UInt8, scale: Float) {
-        if amax <= 0 || amax.isNaN { return (0, 0) }
+        // `amax.isInfinite` is refused with the non-positive case: `log2(.infinity)`
+        // is infinity, and `Int(ceil(infinity))` TRAPS (a Float-to-Int conversion
+        // of a value outside Int's range is a runtime trap in Swift, not a
+        // clamp).
+        if amax <= 0 || amax.isNaN || amax.isInfinite { return (0, 0) }
         let ratio = amax / e4m3Max
-        var e = Int(ceil(log2(ratio)))
+        let log = log2(ratio)
+        guard log.isFinite else { return (0, 0) }
+        var e = Int(ceil(log))
         e = max(-127, min(127, e))
         let e8m0 = UInt8(e + 127)
         return (e8m0, exp2f(Float(e)))

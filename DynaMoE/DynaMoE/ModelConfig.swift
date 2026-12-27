@@ -1079,8 +1079,22 @@ public struct ModelConfig: Codable {
         let paramsUrl = directory.appendingPathComponent("params.json")
         guard let data = try? Data(contentsOf: paramsUrl),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              NemoChonkConfig.identifies(json),
-              let config = try? NemoChonkConfig.decode(object: json) else {
+              NemoChonkConfig.identifies(json) else {
+            return nil
+        }
+        // A `params.json` this decoder REFUSES is logged by name rather than
+        // swallowed: `try?` returned nil, so the app fell through to the
+        // generic path and the operator saw "not a supported model" with no
+        // reason. The bridge still answers nil (the family is not loadable),
+        // but the refusal is said out loud.
+        let config: NemoChonkConfig
+        do {
+            config = try NemoChonkConfig.decode(object: json)
+        } catch {
+            DiagLog.warning(
+                "nemochonk.bridge",
+                "params.json was refused: \(error)"
+            )
             return nil
         }
         var bridged = ModelConfig()
@@ -1095,7 +1109,15 @@ public struct ModelConfig: Codable {
         bridged.vocabSize = config.vocabSize
         bridged.numExperts = config.moe.numExperts
         bridged.numExpertsPerTok = config.moe.numExpertsPerTok
-        bridged.maxPositionEmbeddings = config.maxPositionEmbeddings
+        // The PROVISIONED ceiling, not the checkpoint's 1,048,576 declaration:
+        // `policyMaxRows` clamps a declared 1M to its own 262,144 absolute
+        // maximum, and the family's plan would then provision 262,144 positions
+        // -- 5.37 GB of sparse K/V rows allocated eagerly, 8x the 671 MB the
+        // plan documents, for a 10-token prompt. The family's budget story is
+        // the 32,768-position cache, so that is what the bridged config
+        // advertises and what the Settings slider and the prompt-fit refusal
+        // read.
+        bridged.maxPositionEmbeddings = NemoChonkContextBudget.provisionedCeilingRows
         bridged.rmsNormEps = config.normEps
         bridged.ropeTheta = config.ropeTheta
         bridged.tieWordEmbeddings = config.tiedEmbeddings

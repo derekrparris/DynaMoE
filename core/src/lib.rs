@@ -65,12 +65,28 @@ pub struct DynaMoeTokenizer {
     ordinary_backend: Option<TokenizerBackend>,
 }
 
-/// A clone of `tokenizer` whose added-token matcher ignores special tokens.
+/// A clone of `tokenizer` with NO added-token vocabulary at all.
 ///
 /// `encode_ordinary` uses it so a user message containing `[im_start]` or
 /// `[INST]` is encoded as ordinary vocabulary rather than as the special token.
+///
+/// `set_encode_special_tokens(true)` alone is NOT enough: in `tokenizers`
+/// 0.23.2 that flag only skips tokens in `special_tokens_set`
+/// (`added_vocabulary.rs`, `find_matches`), so an added token flagged
+/// `special: false` still matched and emitted its own id. Measured on the
+/// published checkpoints: DeepSeek V4.1's `encode_ordinary("<|tool▁calls▁begin|>")`
+/// answered `[128806]` and `<|User|>` answered 128803; Nanbeige's `[tool_call]`
+/// answered 166105 and `<think>` 166103 -- all `special: false` added tokens.
+/// The API doc ("cannot forge a turn boundary or a tool call") was false for
+/// this arm.
+///
+/// Clearing the whole added vocabulary is the only way to get "no added token
+/// is recognised": every added token then encodes through the model's own
+/// vocabulary, which is what "ordinary" means. The clone is used for nothing
+/// else, so nothing loses the added tokens it needs.
 fn ordinary_hf_tokenizer(mut tokenizer: Tokenizer) -> Tokenizer {
     tokenizer.set_encode_special_tokens(true);
+    tokenizer.with_added_vocabulary(tokenizers::AddedVocabulary::new());
     tokenizer
 }
 
@@ -164,20 +180,23 @@ impl DynaMoeTokenizer {
     /// `[INST]` or `[TOOL_CALLS]` cannot forge a turn boundary or a tool call.
     ///
     /// Both backends really do it: Tekken skips its special-token scan, and the
-    /// Hugging Face backend runs its added-token matcher in
-    /// `encode_special_tokens` mode (a clone built at load), which skips every
-    /// added token flagged as special instead of emitting its id. The ordinary
+    /// Hugging Face backend runs a clone built at load whose added-token
+    /// vocabulary is EMPTY, so no added token -- special or not -- can match
+    /// and emit its own id. (`set_encode_special_tokens(true)` alone only skips
+    /// the tokens flagged `special`, and a checkpoint's added vocabulary also
+    /// carries `special: false` markers: DeepSeek V4.1's `<|tool▁calls▁begin|>`
+    /// and Nanbeige's `[tool_call]` both still emitted their ids.) The ordinary
     /// copy is the same tokenizer in every other respect.
     pub fn encode_ordinary(&self, text: String) -> Result<Vec<u32>, EngineError> {
-        if let Some(ordinary) = &self.ordinary_backend {
-            return match ordinary {
-                TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
-                    let encoding = tokenizer.encode(text, false)
-                        .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
-                    Ok(encoding.get_ids().to_vec())
-                }
-                _ => unreachable!("ordinary_backend is always a HuggingFaceOrdinary"),
-            };
+        // The ordinary clone is the one that answers for a Hugging Face
+        // tokenizer (its added vocabulary is empty). The match is exhaustive
+        // rather than an `unreachable!`: a future backend that puts something
+        // else in `ordinary_backend` should fall through to the backend's own
+        // ordinary form, not abort the process.
+        if let Some(TokenizerBackend::HuggingFaceOrdinary(tokenizer)) = &self.ordinary_backend {
+            let encoding = tokenizer.encode(text, false)
+                .map_err(|e| EngineError::TokenizerError { details: e.to_string() })?;
+            return Ok(encoding.get_ids().to_vec());
         }
         match &self.backend {
             TokenizerBackend::HuggingFace(tokenizer)
@@ -474,9 +493,17 @@ fn resolve_model_index(target_path: &Path) -> Option<(WeightIndex, PathBuf)> {
             for entry in entries.flatten() {
                 let snapshot_path = entry.path();
                 if snapshot_path.is_dir() {
-                    let snapshot_index = snapshot_path.join("model.safetensors.index.json");
-                    if let Some(res) = try_read_index_from_file(&snapshot_index) {
-                        return Some(res);
+                    // Both spellings, in the loader's own order: a Mistral
+                    // snapshot reached through a HUB ROOT path has only the
+                    // consolidated index, and step 3 used to miss it (the
+                    // direct lookup in step 2 never runs for a hub root).
+                    for candidate in
+                        ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+                    {
+                        let snapshot_index = snapshot_path.join(candidate);
+                        if let Some(res) = try_read_index_from_file(&snapshot_index) {
+                            return Some(res);
+                        }
                     }
                 }
             }
@@ -2928,6 +2955,58 @@ mod tests {
             tok.encode_ordinary(plain.to_string()).unwrap()
         );
     }
+
+    /// A NON-special added token is not recognised either.
+    ///
+    /// `set_encode_special_tokens(true)` only skips tokens flagged `special`,
+    /// and a checkpoint's added vocabulary also carries `special: false`
+    /// markers: DeepSeek V4.1's `<|tool▁calls▁begin|>` and Nanbeige's
+    /// `[tool_call]` both still emitted their own ids from `encode_ordinary`.
+    /// The ordinary clone has an EMPTY added vocabulary, so no added token can
+    /// match.
+    #[test]
+    fn test_hf_encode_ordinary_does_not_emit_non_special_added_tokens() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/derekparris".to_string());
+        // DeepSeek V4.1's `<｜User｜>` (128803) and `<｜tool▁calls▁begin｜>`
+        // (128806) are `special: false` added tokens: `encode` recognizes them
+        // and `encode_ordinary` used to as well, because
+        // `set_encode_special_tokens(true)` only skips the tokens flagged
+        // `special`.
+        let model = "models--deepseek-ai--DeepSeek-V4.1-Flash-1214";
+        let hub = PathBuf::from(&home).join(".cache/huggingface/hub").join(model);
+        let Ok(entries) = std::fs::read_dir(hub.join("snapshots")) else { return };
+        let Some(snapshot) = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.join("tokenizer.json").exists())
+        else {
+            return;
+        };
+        let tok = DynaMoeTokenizer::new(
+            snapshot.join("tokenizer.json").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        for (marker, id) in [
+            ("<\u{ff5c}User\u{ff5c}>", 128803u32),
+            ("<\u{ff5c}tool\u{2581}calls\u{2581}begin\u{ff5c}>", 128806),
+        ] {
+            let encoded = tok.encode(marker.to_string()).unwrap();
+            assert!(
+                encoded.contains(&id),
+                "encode recognizes {marker} as its id: {encoded:?}"
+            );
+            let ordinary = tok.encode_ordinary(marker.to_string()).unwrap();
+            assert!(
+                !ordinary.contains(&id),
+                "encode_ordinary must not emit the added token's id: {ordinary:?}"
+            );
+            assert!(
+                ordinary.len() > 1,
+                "the text is still encoded as ordinary tokens: {ordinary:?}"
+            );
+        }
+    }
+
 
     /// The compressed map is what the whole Engram hash is built on, so its two
     /// rules get a self-contained fixture: tokens that normalize alike collapse

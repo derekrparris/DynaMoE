@@ -386,11 +386,17 @@ nonisolated public struct NemoChonkPrompt: Sendable {
     /// `[TOOL_CALLS]name[ARGS]{...}` or `</s>` ANYWHERE in the prompt. A
     /// marker inside the declaration would forge a turn boundary or a call
     /// inside the `[AVAILABLE_TOOLS]` block. Every string the declaration
-    /// carries is therefore neutralized the same way `escaped(_:)` neutralizes
-    /// a user turn's: a zero-width no-break space after the first character
-    /// breaks the exact special-token spelling while the visible text is
-    /// unchanged. The JSON stays valid JSON -- the BOM is a legal JSON string
-    /// character -- and the parsed value is the tool's own description.
+    /// carries -- the description, every schema string VALUE and every schema
+    /// object KEY -- is therefore neutralized the same way `escaped(_:)`
+    /// neutralizes a user turn's: a zero-width no-break space after the first
+    /// character breaks the exact special-token spelling while the visible
+    /// text is unchanged. The JSON stays valid JSON -- the BOM is a legal JSON
+    /// string character -- and the parsed value is the tool's own description.
+    ///
+    /// `[IMG]` is neutralized too: a literal placeholder in client or MCP tool
+    /// metadata would tokenize to the image id (10) and the engine's
+    /// placeholder-count check would then refuse EVERY turn (or, if the counts
+    /// happened to match, treat it as a placeholder).
     public func toolDeclarationBlock(_ tools: [NemoChonkToolDeclaration]) throws -> String {
         var entries: [String] = []
         for tool in tools {
@@ -402,7 +408,9 @@ nonisolated public struct NemoChonkPrompt: Sendable {
                 throw NemoChonkPromptError.markerInToolName(tool.name)
             }
             let name = NemoChonkPrompt.pythonQuoted(tool.name)
-            let description = NemoChonkPrompt.pythonQuoted(escaped(tool.description))
+            let description = NemoChonkPrompt.pythonQuoted(
+                escaped(tool.description, includingImagePlaceholder: true)
+            )
             // `parametersJSON` is emitted as the caller wrote it, so its
             // STRING VALUES are neutralized in place: parse, walk the value,
             // re-encode with the same Python spelling. A schema that does not
@@ -438,13 +446,24 @@ nonisolated public struct NemoChonkPrompt: Sendable {
         return reencoded == NemoChonkPrompt.pythonJSON(parsed) ? text : reencoded
     }
 
-    /// A `MCPJSONValue` with every string's marker literals neutralized.
+    /// A `MCPJSONValue` with every string's marker literals neutralized --
+    /// VALUES and object KEYS alike.
+    ///
+    /// `pythonJSON` writes an object's keys verbatim, so a schema property
+    /// named `[/INST]` or `[TOOL_CALLS]` used to survive into
+    /// `[AVAILABLE_TOOLS]` and be special-tokenized: a property name is
+    /// somebody else's bytes just as a description is. A key that spells a
+    /// marker is neutralized the same way (the BOM after the first character),
+    /// so the JSON stays valid and the visible name is unchanged.
     private func neutralized(_ value: MCPJSONValue) -> MCPJSONValue {
         switch value {
-        case .string(let text): return .string(escaped(text))
+        case .string(let text): return .string(escaped(text, includingImagePlaceholder: true))
         case .array(let items): return .array(items.map(neutralized))
         case .object(let fields):
-            return .object(fields.mapValues(neutralized))
+            return .object(Dictionary(
+                fields.map { (escaped($0.key, includingImagePlaceholder: true), neutralized($0.value)) },
+                uniquingKeysWith: { first, _ in first }
+            ))
         case .null, .bool, .int, .double:
             return value
         }

@@ -119,6 +119,11 @@ nonisolated public enum NemoChonkReply {
         let hasMarker = rest.hasPrefix(markers.beginThink) || rest.hasPrefix(markers.toolCalls)
             || rest.contains(markers.beginThink) || rest.contains(markers.toolCalls)
             || rest.contains(markers.endThink)
+            // A canonical `[tool_call]` block is this family's own rendering
+            // too (the splitter writes it, and the history rebuild replays it):
+            // a block with no other marker in it is recognized so its calls are
+            // extracted, not passed through as prose.
+            || rest.contains(canonicalOpen)
             || trailingMarkerPrefixLength(
                 String(rest),
                 markers: [markers.beginThink, markers.endThink, markers.toolCalls, markers.endOfText]
@@ -137,6 +142,17 @@ nonisolated public enum NemoChonkReply {
             // The end-of-text marker closes the turn: nothing after it is this
             // turn's text.
             if rest.hasPrefix(markers.endOfText) { break }
+            // A canonical `[tool_call]...[/tool_call]` block is OPAQUE: its
+            // argument JSON is data, so a `[THINK]` or `[TOOL_CALLS]` spelled
+            // inside a string argument is not structure. Without this the
+            // walker shredded the block -- `split` of a canonical `write` call
+            // whose content was `[THINK]x[/THINK]` answered reasoning "x" and
+            // an empty `"content": ""`, so a replayed call lost its argument.
+            if let blockEnd = canonicalBlockEnd(in: text, from: cursor) {
+                content += text[cursor..<blockEnd]
+                cursor = blockEnd
+                continue
+            }
             // A `[/THINK]` with no `[THINK]` open: the model closing a reasoning
             // channel it never opened. That is not this family's rendering -- the
             // v15 template has no assistant prefix, so the model writes its own
@@ -272,18 +288,69 @@ nonisolated public enum NemoChonkReply {
         let candidates = [
             markers.beginThink, markers.endThink, markers.toolCalls, markers.endOfText,
         ]
-        var best = text.endIndex
-        for marker in candidates {
-            if let range = text.range(of: marker, range: start..<text.endIndex),
-               range.lowerBound < best {
-                best = range.lowerBound
+        var searchFrom = start
+        while searchFrom < text.endIndex {
+            var best = text.endIndex
+            for marker in candidates {
+                if let range = text.range(of: marker, range: searchFrom..<text.endIndex),
+                   range.lowerBound < best {
+                    best = range.lowerBound
+                }
             }
+            // A canonical block is opaque: a marker inside its argument JSON is
+            // data, so the scan resumes after the block's closer.
+            if let open = text.range(of: canonicalOpen, range: searchFrom..<text.endIndex),
+               open.lowerBound < best {
+                if let close = text.range(
+                    of: canonicalClose, range: open.upperBound..<text.endIndex
+                ) {
+                    searchFrom = close.upperBound
+                    continue
+                }
+                // An unterminated canonical block: nothing after it is
+                // structure.
+                return text.endIndex
+            }
+            return best
         }
-        return best
+        return text.endIndex
+    }
+
+    /// The index just past a canonical `[tool_call]...[/tool_call]` block that
+    /// starts at `start`, or nil when no block starts there.
+    ///
+    /// The block's own `</` escape is what makes the first `[/tool_call]`
+    /// after the opener the real closer: `canonicalBlock` writes `</` as
+    /// `<\/` inside the argument JSON, so a string argument cannot end the
+    /// block early.
+    static func canonicalBlockEnd(in text: String, from start: String.Index) -> String.Index? {
+        guard text[start...].hasPrefix(canonicalOpen) else { return nil }
+        let bodyStart = text.index(start, offsetBy: canonicalOpen.count)
+        guard let close = text.range(of: canonicalClose, range: bodyStart..<text.endIndex) else {
+            return nil
+        }
+        return close.upperBound
     }
 
     /// Where a call's body ends: the end of its JSON object when the payload
     /// parses, otherwise the next structural marker.
+    ///
+    /// A payload whose `{` has OPENED and is not closed yet is the one case
+    /// that must not fall back to the marker scan. While a tool call's argument
+    /// is still streaming, a literal `[TOOL_CALLS]name[ARGS]{}` inside the open
+    /// string is DATA -- the model is writing a file that contains this
+    /// family's markers, which is ordinary agent work -- and a marker-blind
+    /// scan would end the outer call there: `shouldFreeze` would freeze
+    /// mid-payload, and at the final render the outer call would be left as
+    /// text while the NESTED one became the canonical block that gets executed
+    /// (`[TOOL_CALLS]write[ARGS]{"content": "[TOOL_CALLS]foo[ARGS]{}` froze and
+    /// ran `foo {}`). The same fallback leaked `[THINK]`/`[/THINK]`/`</s>`
+    /// inside an open string into reasoning, content or truncation.
+    ///
+    /// So: a started-but-unterminated object holds to the END of the text (the
+    /// whole rest is this call's payload until it closes), and the marker
+    /// fallback is kept only for the no-`[ARGS]` name case and for a payload
+    /// that has not started at all.
     static func callBoundary(
         in text: String, from start: String.Index, markers: NemoChonkPromptMarkers
     ) -> String.Index {
@@ -297,23 +364,41 @@ nonisolated public enum NemoChonkReply {
         guard let args = text.range(of: markers.args, range: start..<limit) else {
             return limit
         }
-        let jsonStart = args.upperBound
-        if let end = jsonObjectEnd(in: text, from: jsonStart) {
+        switch jsonObjectScan(in: text, from: args.upperBound) {
+        case .ended(let end):
             // The call ends after the object; a following marker is the next
             // block's.
             return end
+        case .unterminated:
+            // The payload opened and has not closed: everything to the end of
+            // the text is its body. A marker inside it is a string's data.
+            return text.endIndex
+        case .notStarted:
+            return limit
         }
-        return limit
     }
 
-    /// The index just past a balanced JSON object starting at `start` (after
-    /// whitespace), or nil when the object is unterminated or malformed.
-    static func jsonObjectEnd(in text: String, from start: String.Index) -> String.Index? {
+    /// What a JSON object at `start` turned out to be.
+    enum JSONObjectScan: Equatable {
+        /// No `{` after the whitespace: the payload has not begun.
+        case notStarted
+        /// A `{` opened and the object never closed.
+        case unterminated
+        /// The index just past the balanced object.
+        case ended(String.Index)
+    }
+
+    /// Scans a JSON object starting at `start` (after whitespace), string-aware.
+    ///
+    /// `notStarted` and `unterminated` are different answers: a payload that
+    /// has not begun may still be followed by the next block's marker, while an
+    /// OPEN object's markers are data.
+    static func jsonObjectScan(in text: String, from start: String.Index) -> JSONObjectScan {
         var index = start
         while index < text.endIndex, text[index].isWhitespace {
             index = text.index(after: index)
         }
-        guard index < text.endIndex, text[index] == "{" else { return nil }
+        guard index < text.endIndex, text[index] == "{" else { return .notStarted }
         var depth = 0
         var inString = false
         var escaped = false
@@ -329,12 +414,19 @@ nonisolated public enum NemoChonkReply {
                 else if ch == "{" { depth += 1 }
                 else if ch == "}" {
                     depth -= 1
-                    if depth == 0 { return text.index(after: cursor) }
+                    if depth == 0 { return .ended(text.index(after: cursor)) }
                 }
             }
             cursor = text.index(after: cursor)
         }
-        return nil
+        return .unterminated
+    }
+
+    /// The index just past a balanced JSON object starting at `start` (after
+    /// whitespace), or nil when the object is unterminated or malformed.
+    static func jsonObjectEnd(in text: String, from start: String.Index) -> String.Index? {
+        guard case .ended(let end) = jsonObjectScan(in: text, from: start) else { return nil }
+        return end
     }
 
     /// One call's body (`name[ARGS]{json}`) as a name and its argument JSON.
@@ -373,12 +465,40 @@ nonisolated public enum NemoChonkReply {
     /// escape must not leak into `rawArguments` (it did once, and the model
     /// then saw `{"content": "<\/div>"}` instead of what it wrote).
     static func canonicalBlock(name: String, argumentsJSON: String) -> String {
-        let escapedJSON = argumentsJSON.replacingOccurrences(of: "</", with: "<\\/")
+        let escapedJSON = Self.applyingCanonicalEscape(argumentsJSON)
         let safeName = name
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "<", with: "&lt;")
         return "<tool_call><function=" + safeName + ">" + escapedJSON
             + "</function></tool_call>"
+    }
+
+    /// `</` -> `<\/` and a pre-existing `\/` -> `\\/`, in one left-to-right
+    /// pass.
+    ///
+    /// The second half is what makes the escape REVERSIBLE: without it a model
+    /// that wrote JSON's own `\/` spelling of `/` could not be told from one
+    /// whose `</` was escaped, and the undo rewrote the model's bytes.
+    static func applyingCanonicalEscape(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let rest = text[index...]
+            if rest.hasPrefix("</") {
+                out += "<\\/"
+                index = text.index(index, offsetBy: 2)
+                continue
+            }
+            if rest.hasPrefix("\\/") {
+                out += "\\\\/"
+                index = text.index(index, offsetBy: 2)
+                continue
+            }
+            out.append(text[index])
+            index = text.index(after: index)
+        }
+        return out
     }
 
     /// Whether `text` completes a tool call, i.e. whether an agent turn should
@@ -398,26 +518,36 @@ nonisolated public enum NemoChonkReply {
         // parse. The system prompt's own worked example is a `[TOOL_CALLS]`
         // block a thinking model can echo. Scan only outside
         // `[THINK]...[/THINK]`.
+        //
+        // The walk is the splitter's own: a canonical `[tool_call]` block is
+        // opaque (its argument JSON is data), a think block hides what it
+        // encloses, and a call's region is `callBoundary`'s -- which holds an
+        // OPEN payload to the end of the text, so a `[TOOL_CALLS]` spelled
+        // inside a still-streaming argument string cannot freeze the turn on
+        // the nested call.
         var cursor = text.startIndex
         while cursor < text.endIndex {
-            guard let open = text.range(
-                of: markers.toolCalls, range: cursor..<text.endIndex
-            ) else { break }
-            // A think block that opens before the call hides everything up to
-            // its closer; an unterminated one is still reasoning.
-            if let think = text.range(
-                of: markers.beginThink, range: cursor..<open.lowerBound
-            ) {
+            if let blockEnd = canonicalBlockEnd(in: text, from: cursor) {
+                cursor = blockEnd
+                continue
+            }
+            if text[cursor...].hasPrefix(markers.beginThink) {
+                let bodyStart = text.index(cursor, offsetBy: markers.beginThink.count)
                 guard let close = text.range(
-                    of: markers.endThink, range: think.upperBound..<text.endIndex
+                    of: markers.endThink, range: bodyStart..<text.endIndex
                 ) else { return false }
                 cursor = close.upperBound
                 continue
             }
-            let bodyStart = open.upperBound
-            let callEnd = callBoundary(in: text, from: bodyStart, markers: markers)
-            if parseCall(text[bodyStart..<callEnd], markers: markers) != nil { return true }
-            cursor = max(callEnd, bodyStart)
+            if text[cursor...].hasPrefix(markers.toolCalls) {
+                let bodyStart = text.index(cursor, offsetBy: markers.toolCalls.count)
+                let callEnd = callBoundary(in: text, from: bodyStart, markers: markers)
+                if parseCall(text[bodyStart..<callEnd], markers: markers) != nil { return true }
+                cursor = max(callEnd, bodyStart)
+                continue
+            }
+            let next = nextMarker(in: text, from: cursor, markers: markers)
+            cursor = next > cursor ? next : text.index(after: cursor)
         }
         return false
     }
@@ -441,8 +571,39 @@ nonisolated public enum NemoChonkReply {
     /// `</div>`, so the prefix pin was lost on any call whose argument held a
     /// closing tag (HTML, XML, a regex, a path).
     static func unescapedArgumentJSON(_ json: String) -> String {
-        guard json.contains("<\\/") else { return json }
-        return json.replacingOccurrences(of: "<\\/", with: "</")
+        guard json.contains("<\\/") || json.contains("\\\\/") else { return json }
+        return Self.undoingCanonicalEscape(json)
+    }
+
+    /// The inverse of `canonicalBlock`'s escape, as a single left-to-right pass.
+    ///
+    /// `canonicalBlock` writes `</` as `<\/` AND a pre-existing `\/` as
+    /// `\\/`, so the two are distinguishable: a blind replace pair is NOT
+    /// reversible, because a model that legitimately wrote `{"p": "a<\/b"}`
+    /// (JSON's own `\/` is a legal spelling of `/`) had its own bytes
+    /// rewritten to `a</b` by a blind undo. The model's bytes are what the
+    /// history rebuild replays into the prompt, so the round trip has to be
+    /// exact.
+    static func undoingCanonicalEscape(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let rest = text[index...]
+            if rest.hasPrefix("<\\/") {
+                out += "</"
+                index = text.index(index, offsetBy: 3)
+                continue
+            }
+            if rest.hasPrefix("\\\\/") {
+                out += "\\/"
+                index = text.index(index, offsetBy: 3)
+                continue
+            }
+            out.append(text[index])
+            index = text.index(after: index)
+        }
+        return out
     }
 
     /// The same undo for the calls the shared parser read out of the canonical

@@ -309,6 +309,14 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
     ///
     /// A weight with a `qscale_weight` partner answers its CONVERTED buffer at
     /// offset 0; everything else answers its shard mapping at its own offset.
+    ///
+    /// Every answer is RANGE-CHECKED against the buffer it names: the offset
+    /// and length come from a downloaded shard header, and a kernel that reads
+    /// past the end of a mapped buffer is a GPU fault (or a plausible number
+    /// from the next allocation) rather than an error. `NemoChonkPreflight`
+    /// refuses a truncated shard by name before either executor is built; this
+    /// is the second half, for a tensor whose own header disagrees with the
+    /// shard it lives in.
     public func tensor(_ name: String) throws -> (buffer: MTLBuffer, offset: UInt64) {
         guard let ref = catalog.tensor(name) else {
             throw NemoChonkMetalError.missingTensor(name)
@@ -320,7 +328,20 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
         guard let buffer = shardBuffers[ref.shardIndex] else {
             throw NemoChonkMetalError.missingTensor("\(name): its shard is not mapped")
         }
+        try Self.checkRange(name, offset: ref.byteOffset, length: ref.byteLength, in: buffer)
         return (buffer, ref.byteOffset)
+    }
+
+    /// Refuses a tensor whose declared range does not fit the buffer it names.
+    static func checkRange(
+        _ name: String, offset: UInt64, length: UInt64, in buffer: MTLBuffer
+    ) throws {
+        let (end, overflow) = offset.addingReportingOverflow(length)
+        guard !overflow, end <= UInt64(buffer.length) else {
+            throw NemoChonkMetalError.unsupported(
+                "\(name) reads [\(offset), \(offset) + \(length)) of a \(buffer.length)-byte buffer"
+            )
+        }
     }
 
     /// One routed expert's packed MXFP4 bank: the weight and its scale
@@ -339,6 +360,13 @@ nonisolated public final class NemoChonkDeviceWeights: @unchecked Sendable {
               let scaleBuffer = shardBuffers[scaleRef.shardIndex] else {
             throw NemoChonkMetalError.missingTensor("\(name): its shard is not mapped")
         }
+        try Self.checkRange(
+            name, offset: ref.byteOffset, length: ref.byteLength, in: weightBuffer
+        )
+        try Self.checkRange(
+            name + "_scale", offset: scaleRef.byteOffset, length: scaleRef.byteLength,
+            in: scaleBuffer
+        )
         return NemoChonkExpertBank(
             weight: weightBuffer, weightOffset: ref.byteOffset,
             scale: scaleBuffer, scaleOffset: scaleRef.byteOffset,
@@ -1282,9 +1310,20 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             }
             flushCount += 1
         }
-        if let error = commandBuffer.error { throw error }
+        // Clear the pending pair BEFORE throwing: the encoder has ENDED, and
+        // `runBlock`'s catch calls `abortEncoding()`, which would `endEncoding()`
+        // an already-ended encoder (a Metal validation assertion that masks the
+        // Swift error). `abortEncoding` is idempotent too, but the state has to
+        // be right here as well.
         pendingEncoder = nil
         pendingCommandBuffer = nil
+        if let error = commandBuffer.error {
+            // The committed-without-wait buffers are still in flight and their
+            // errors must not be lost: drain them (and report the first error,
+            // which is this one).
+            drainCommittedOrLog()
+            throw error
+        }
         try drainCommitted()
     }
 
@@ -1356,6 +1395,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     private func waitForBuffers(_ outstanding: [(
         buffer: MTLCommandBuffer, label: String, blockLabel: String, hostCommit: UInt64
     )]) throws {
+        // Wait for EVERY buffer before throwing: a `throw` on the first error
+        // left the later buffers unwaited (their errors dropped, and their
+        // writes still landing after the caller had moved on).
+        var firstError: Error?
         for entry in outstanding {
             let waitStarted = DispatchTime.now().uptimeNanoseconds
             entry.buffer.waitUntilCompleted()
@@ -1376,13 +1419,21 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
                     stageTiming[key, default: 0] += UInt64((end - start) * 1_000_000_000)
                 }
             }
-            if let error = entry.buffer.error { throw error }
+            if firstError == nil, let error = entry.buffer.error { firstError = error }
         }
+        if let firstError { throw firstError }
     }
 
     /// Closes the open encoder without committing, for an error path.
+    ///
+    /// Idempotent: `flushAndWait` clears the pending pair before it throws, so
+    /// a catch that calls this afterwards finds nothing to end. Ending an
+    /// already-ended encoder is a Metal validation assertion, which would hide
+    /// the real error behind a crash.
     private func abortEncoding() {
-        pendingEncoder?.endEncoding()
+        if let encoder = pendingEncoder {
+            encoder.endEncoding()
+        }
         pendingEncoder = nil
         pendingCommandBuffer = nil
         routerBuffer = nil
@@ -1445,7 +1496,13 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         guard let state = pipelines[name] else {
             throw NemoChonkMetalError.missingPipeline(name)
         }
-        currentKernelName = name
+        // The kernel name is only read by the per-kernel dispatch counter,
+        // which is gated on `recordsStageTiming`: assigning a String on every
+        // one of a 256-position prefill's ~341k dispatches is pure cost when
+        // the counter is off.
+        if recordsStageTiming {
+            currentKernelName = name
+        }
         return state
     }
 
@@ -1712,6 +1769,10 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         routerBuffer = nil
         routerSelections.removeAll()
         indexerSelections.removeAll()
+        // The replay seam's recorded selections are a property of the SEQUENCE,
+        // not of the executor: leaving them behind made a reset executor
+        // replay the previous sequence's routing.
+        recordedRouterSelections.removeAll()
         lastHidden = []
         for buffer in gdpRecurrent { zero(buffer) }
         for buffer in gdpConvState { zero(buffer) }
@@ -1719,6 +1780,25 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
         for buffer in sparseVCache { zero(buffer) }
         for buffer in sparseIndexerK { zero(buffer) }
         zero(streams)
+    }
+
+    /// Drops the sequence WITHOUT zeroing the buffers, for an error path.
+    ///
+    /// `reset()` zeroes every state buffer with its own command buffers, which
+    /// is not safe from inside a failed block's catch (the queue may still hold
+    /// the failed work). Dropping the position and the token history is what
+    /// makes the next turn re-prefill from position 0: `reusablePrefix` answers
+    /// 0 for an empty history, and every position-taking entry point refuses a
+    /// position that is not `storedPositions` (0). The stale state is then
+    /// overwritten by the next block's own writes before it is read.
+    private func invalidateSequence() {
+        storedPositions = 0
+        tokenHistory.removeAll(keepingCapacity: true)
+        replayCursor = 0
+        routerBuffer = nil
+        routerSelections.removeAll()
+        indexerSelections.removeAll()
+        lastHidden = []
     }
 
     /// `drainCommitted()`, with a failed command buffer reported through
@@ -1996,6 +2076,15 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
             // An encoder left open is a Metal assertion in dealloc, which
             // would hide the real error behind a crash. Close it first.
             abortEncoding()
+            // A mid-block throw leaves earlier no-wait commits in
+            // `committedBuffers`, never drained, while `storedPositions` and
+            // `tokenHistory` still name the pre-block sequence: the cached
+            // executor is reused next turn, so a retry at the same position
+            // would host-write `streams` under a still-running prefix buffer,
+            // and `reusablePrefix` could certify partially advanced GDP/conv/
+            // cache state as valid. Drain them and drop the sequence.
+            drainCommittedOrLog()
+            invalidateSequence()
             throw error
         }
 
