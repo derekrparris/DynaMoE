@@ -2222,9 +2222,28 @@ public final class CompletionEngine: @unchecked Sendable {
                 budgetMode: budgetMode, residentFootprintGB: denseGB
             )
             let policyCeiling = KVCacheProvisioning.policyMaxRows(config: modelConfig)
-            let contextLength = NemoChonkContextBudget.affordableContextLength(
-                config: nemoConfig, budgetGB: budgetGB, ceiling: policyCeiling
+            // The plan is the ONE place the budget arithmetic lives: it charges
+            // the fixed state, the converted MXFP8 buffers and the growing
+            // rows, and `affordableContextLength` is a binary search over the
+            // same `fixedBytes` `requiredBytes` sums. The engine used to call a
+            // second, hand-rolled division that ignored `convertedWeightBytes`
+            // (2.30 GiB on the published checkpoint), so on a tight budget it
+            // over-provisioned by ~120k positions (2.3 GiB / 20,480 B).
+            let ceilingPlan = NemoChonkMemoryPlan.make(
+                config: nemoConfig, catalog: catalog,
+                contextLength: min(policyCeiling, nemoConfig.maxPositionEmbeddings)
             )
+            let contextLength = ceilingPlan.affordableContextLength(budgetGB: budgetGB)
+            // The arena is sized against the plan at the context ACTUALLY
+            // provisioned, not at the ceiling: `affordableExpertSlots` charges
+            // `fixedBytes` at the plan's own `contextLength`, so a ceiling plan
+            // would charge the full 32,768-position cache (671 MB) and
+            // under-size the arena on a tight budget.
+            let plan = contextLength == ceilingPlan.contextLength
+                ? ceilingPlan
+                : NemoChonkMemoryPlan.make(
+                    config: nemoConfig, catalog: catalog, contextLength: contextLength
+                )
 
             // A prompt past the provisioned cache is a REQUEST-SHAPE problem,
             // not engine state: it must reach the caller as `promptTooLong`
@@ -2284,9 +2303,9 @@ public final class CompletionEngine: @unchecked Sendable {
                         // Its capacity is the memory plan's, and the measured
                         // hit rate at 2,048 slots is 53.7% on the reference
                         // prompt (NemoChonkExpertArenaTests).
-                        let plan = NemoChonkMemoryPlan.make(
-                            config: nemoConfig, catalog: catalog, contextLength: contextLength
-                        )
+                        //
+                        // `plan` is the one built above for the budget, so the
+                        // arena is sized against the same terms the context was.
                         // The arena is capped at the measured saturation point
                         // (2,048 slots: 53.7% hit, 6.46 GB read). The plan's
                         // 21,425 slots is 71.6 GB, which alongside the 63 GB of
@@ -2871,9 +2890,14 @@ public final class CompletionEngine: @unchecked Sendable {
                     var nemoActionable: [Int] = []
                     var nemoBroken: [String] = []
                     if nemoRunAgentTools {
-                        let parsed = StreamingToolParser.shared.parseStreamingToolCalls(
-                            from: split.resp, format: .qwenXML
-                        )
+                        // `NemoChonkReply.parsedCalls` is the ONE place the
+                        // canonical block is read: the shared parser takes the
+                        // `<function=...>` body VERBATIM as `rawArguments`, so
+                        // the block's `</` -> `<\/` escape has to be undone
+                        // before the call is recorded -- `rawArguments` is what
+                        // the history rebuild writes back into the prompt, and
+                        // the live continuation splices the model's own ids.
+                        let parsed = NemoChonkReply.parsedCalls(from: split.resp)
                         let gestures = AgentHarness.splitGestureCalls(parsed.calls)
                         nemoParsedCalls = parsed.calls
                         nemoGestureNotices = gestures.skipNotices

@@ -640,8 +640,18 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     }
 
     /// Marks a slot most recently used. O(1): the list is intrusive.
+    ///
+    /// A slot that is NOT in the list is left alone. `detach` on an unlinked
+    /// slot reads `lruPrev`/`lruNext` as -1 and sets `lruHead = lruTail = -1`,
+    /// which DROPS every other slot from the list; `pushFront` then makes the
+    /// stray slot the whole list. A caller that reaches here with a slot the
+    /// arena no longer holds (a `PendingFill` that outlived its fill) would
+    /// corrupt the eviction order rather than just answer nothing.
     private func touch(_ slot: Int) {
         if lruHead == slot { return }
+        guard slot >= 0, slot < capacity, lruPrev[slot] >= 0 || lruNext[slot] >= 0 else {
+            return
+        }
         detach(slot)
         pushFront(slot)
     }
@@ -922,12 +932,24 @@ nonisolated public final class NemoChonkExpertArena: @unchecked Sendable {
     ///
     /// The caller must join the fill before the GPU reads the buffer: the
     /// slot's bytes are still landing while this answers.
+    ///
+    /// `PendingFill` is a VALUE that outlives `finishPrefill`, so the table on
+    /// it can name a slot the arena has since evicted and handed to another
+    /// expert. The answer is therefore checked against the slot table: the
+    /// slot must still hold THIS pair. A finished fill whose slot is still
+    /// resident answers it (it is a hit, and the `touch` is the one `resident`
+    /// would do); a slot that has moved on answers nil, so a stale fill cannot
+    /// hand back another expert's bytes.
     public func reservedSlot(
         _ fill: PendingFill, layer: Int, expert: Int
     ) -> Int? {
         lock.lock()
         defer { lock.unlock() }
         guard let slot = fill.reserved[pairKey(layer, expert)] else { return nil }
+        guard slot >= 0, slot < capacity,
+              slotLayer[slot] == layer, slotExpert[slot] == expert else {
+            return nil
+        }
         // The slot is pinned by this fill, so it is in the table and in the LRU
         // list; the move is the one `resident` would have done for a hit.
         if linearLookupEnabled {

@@ -58,14 +58,34 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
         return min(max(1, requestedReplyTokens), available)
     }
 
+    /// The snapshot's safetensors index, in the order the loader resolves it.
+    ///
+    /// The Rust loader checks `model.safetensors.index.json` BEFORE the
+    /// consolidated spelling (`resolve_model_index`), so every preflight that
+    /// reads the index has to read the same one or it answers about a
+    /// different set of shards than the loader opens. One helper, so the two
+    /// callers cannot drift apart again.
+    static func indexURL(in snapshotDir: URL) -> URL? {
+        for candidate in ["model.safetensors.index.json", "consolidated.safetensors.index.json"] {
+            let url = snapshotDir.appendingPathComponent(candidate)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
     /// The vision tower's required tensor names, keyed by the block count the
     /// config declares. A tower is present only when EVERY block's four
     /// projections and two norms are in the snapshot, plus the patch
     /// convolution, the pre-norm and the adapter.
     public static func visionTowerIsPresent(snapshotDir: URL, blockCount: Int) -> Bool {
         guard blockCount > 0 else { return false }
-        let indexUrl = snapshotDir.appendingPathComponent("consolidated.safetensors.index.json")
-        guard let data = try? Data(contentsOf: indexUrl),
+        // The SAME index the loader opens, in the same order: `shardIssues`
+        // checks `model.safetensors.index.json` first because the Rust loader
+        // does (`resolve_model_index`). Reading only the consolidated spelling
+        // reported "no vision tower" for a snapshot with the standard HF index
+        // name that the loader opens fine.
+        guard let indexUrl = indexURL(in: snapshotDir),
+              let data = try? Data(contentsOf: indexUrl),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let weightMap = json["weight_map"] as? [String: Any] else {
             return false
@@ -102,23 +122,11 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
     /// `nil` (no index, no shards) is reported as a problem rather than an
     /// empty list, because "nothing to check" is not "everything is fine".
     public static func shardIssues(snapshotDir: URL) -> [String]? {
-        // The Rust loader checks `model.safetensors.index.json` BEFORE the
-        // consolidated spelling (`resolve_model_index`), so the preflight has
-        // to read the same one or it validates a different set of shards than
-        // the loader opens.
-        var indexUrl: URL?
-        for candidate in ["model.safetensors.index.json", "consolidated.safetensors.index.json"] {
-            let url = snapshotDir.appendingPathComponent(candidate)
-            if FileManager.default.fileExists(atPath: url.path) {
-                indexUrl = url
-                break
-            }
-        }
-        guard let indexUrl,
+        guard let indexUrl = indexURL(in: snapshotDir),
               let data = try? Data(contentsOf: indexUrl),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let weightMap = json["weight_map"] as? [String: Any] else {
-            return ["consolidated.safetensors.index.json is missing or unreadable"]
+            return ["the safetensors index is missing or unreadable"]
         }
         let shards = Set(weightMap.values.compactMap { $0 as? String }).sorted()
         guard !shards.isEmpty else { return ["the index names no shards"] }

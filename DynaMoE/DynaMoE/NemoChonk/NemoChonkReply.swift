@@ -429,6 +429,73 @@ nonisolated public enum NemoChonkReply {
     static let canonicalOpen = "<tool_call>"
     static let canonicalClose = "</tool_call>"
 
+    /// Undoes `canonicalBlock`'s `</` -> `<\/` escape.
+    ///
+    /// The escape exists so a non-JSON-aware consumer's non-greedy closer
+    /// cannot end the block inside a string argument. EVERY decoder of the
+    /// block has to undo it, or the model's own bytes are lost: `canonicalCalls`
+    /// does, and so does the engine's `StreamingToolParser` path, which takes
+    /// the `<function=...>` body VERBATIM as `rawArguments` -- and
+    /// `rawArguments` is what the history rebuild writes back into the prompt.
+    /// Without this the rebuilt prompt carried `<\/div>` where the model wrote
+    /// `</div>`, so the prefix pin was lost on any call whose argument held a
+    /// closing tag (HTML, XML, a regex, a path).
+    static func unescapedArgumentJSON(_ json: String) -> String {
+        guard json.contains("<\\/") else { return json }
+        return json.replacingOccurrences(of: "<\\/", with: "</")
+    }
+
+    /// The same undo for the calls the shared parser read out of the canonical
+    /// block.
+    ///
+    /// `StreamingToolParser.parseStreamingToolCalls` takes the `<function=...>`
+    /// body VERBATIM as `rawArguments` (it is JSON-aware only enough to decode
+    /// `arguments`), so the block's `</` -> `<\/` escape rides into the
+    /// recorded call. `rawArguments` is what the history rebuild writes back
+    /// into the prompt, so without this the rebuilt prompt carried `<\/div>`
+    /// where the model wrote `</div>` and the prefix pin was lost on any call
+    /// whose argument held a closing tag.
+    ///
+    /// The undo is HERE rather than in the shared parser because the escape is
+    /// this family's: another family's model can write `<\/` itself (JSON's
+    /// own `\/` is a legal spelling of `/`), and rewriting that would change
+    /// bytes the model really emitted.
+    static func unescapedCalls(_ calls: [ParsedToolCall]) -> [ParsedToolCall] {
+        calls.map { call in
+            let unescaped = unescapedArgumentJSON(call.rawArguments)
+            guard unescaped != call.rawArguments else { return call }
+            return ParsedToolCall(
+                name: call.name, arguments: call.arguments,
+                rawArguments: unescaped, rawText: call.rawText
+            )
+        }
+    }
+
+    /// The calls the engine's NemoChonk branch records for a finished turn.
+    ///
+    /// ONE function, so the gate that pins the escape undo exercises the
+    /// wiring the engine actually runs rather than a copy of it: the shared
+    /// parser reads the canonical block out of the reply's `content`, and the
+    /// block's `</` -> `<\/` escape is undone before the calls are handed on.
+    /// `rawArguments` is what the history rebuild writes back into the prompt,
+    /// so a call whose argument holds a closing tag must carry the model's own
+    /// bytes or the prefix pin is lost.
+    /// `@MainActor` because `StreamingToolParser.shared` is: this enum is
+    /// `nonisolated`, and the parser is not, so the call has to be made from
+    /// the actor the parser lives on. The engine's turn task is detached and
+    /// already made this call from there (it is the one warning this line has
+    /// always carried); keeping the parse inside this helper is what lets the
+    /// gate call the SAME function the engine calls.
+    @MainActor
+    static func parsedCalls(
+        from content: String
+    ) -> (calls: [ParsedToolCall], brokenFragments: [String]) {
+        let parsed = StreamingToolParser.shared.parseStreamingToolCalls(
+            from: content, format: .qwenXML
+        )
+        return (calls: unescapedCalls(parsed.calls), brokenFragments: parsed.brokenFragments)
+    }
+
     /// The canonical call blocks in `content`, as tool calls with their
     /// argument JSON verbatim.
     static func canonicalCalls(in content: String) -> [NemoChonkToolCall] {
@@ -451,10 +518,9 @@ nonisolated public enum NemoChonkReply {
                 // block inside a string argument. Undo that one spelling here
                 // so the model's own bytes are what `rawArguments` carries and
                 // what history replay renders back into the prompt.
-                if json.contains("<\\/") {
-                    json = json.replacingOccurrences(of: "<\\/", with: "</")
-                }
-                calls.append(NemoChonkToolCall(name: name, argumentsJSON: json))
+                calls.append(NemoChonkToolCall(
+                    name: name, argumentsJSON: unescapedArgumentJSON(json)
+                ))
             }
             cursor = close.upperBound
         }

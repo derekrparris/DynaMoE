@@ -206,6 +206,52 @@ final class NemoChonkFormatterTests: XCTestCase {
         XCTAssertFalse(rendered.contains("<tool_call>"), "a canonical block survived into the prompt")
     }
 
+    /// A closing tag in an argument must survive the WHOLE path the app takes,
+    /// not just `canonicalCalls`.
+    ///
+    /// `canonicalBlock` escapes `</` as `<\/` so a non-JSON-aware consumer's
+    /// non-greedy closer cannot end the block inside a string argument. The
+    /// engine's parse path is `StreamingToolParser.parseStreamingToolCalls`,
+    /// which takes the `<function=...>` body VERBATIM as `rawArguments` --
+    /// and `rawArguments` is what `ContentView.nemoChonkRebuiltAssistantBody`
+    /// writes back into the prompt. Without the undo the rebuilt prompt
+    /// carried `<\/div>` where the model wrote `</div>`, and the live
+    /// continuation (which splices the model's own generated ids) did not, so
+    /// the prefix pin was lost on any call whose argument held a closing tag.
+    ///
+    /// The existing round-trip test only exercised `canonicalCalls`, which is
+    /// not the path the in-app rebuild uses.
+    @MainActor
+    func testAClosingTagArgumentReachesTheRebuiltPromptAsTheModelWroteIt() {
+        let json = "{\"content\": \"</div>\"}"
+        let raw = "[TOOL_CALLS]write[ARGS]" + json
+        let parts = NemoChonkReply.split(raw)
+        XCTAssertTrue(parts.recognized)
+
+        // The engine's own path -- the function its NemoChonk branch calls,
+        // not a copy of it.
+        let parsed = NemoChonkReply.parsedCalls(from: parts.content)
+        XCTAssertEqual(parsed.calls.count, 1, "\(parsed.brokenFragments)")
+        XCTAssertEqual(parsed.calls.first?.arguments["content"] as? String, "</div>")
+        XCTAssertEqual(parsed.calls.first?.rawArguments, json)
+        let calls = parsed.calls
+
+        // And the record the app stores, rebuilt into the prompt.
+        let record = ToolCallRecord(
+            name: calls[0].name,
+            arguments: ["content": "</div>"],
+            rawArguments: calls[0].rawArguments
+        )
+        let body = ContentView.nemoChonkRebuiltAssistantBody(
+            thinking: nil, content: parts.content, calls: [record]
+        )
+        XCTAssertEqual(
+            body, raw,
+            "the rebuilt turn must be the bytes the model wrote, not the block's escape"
+        )
+        XCTAssertFalse(body.contains("<\\/"), body.debugDescription)
+    }
+
     // MARK: - The operator's effort override
 
     /// The override reaches the rendered prompt, not just the enum: this is the

@@ -253,6 +253,63 @@ final class NemoChonkExpertArenaTests: XCTestCase {
         XCTAssertEqual(arena.reservedSlot(fill, layer: 0, expert: 0), first)
     }
 
+    /// A `PendingFill` is a VALUE that outlives `finishPrefill`, so its table
+    /// can name a slot the arena has since evicted and handed to another
+    /// expert. `reservedSlot` must not hand that slot back -- and the `touch`
+    /// it does must not corrupt the LRU list.
+    ///
+    /// Production joins the fill before the function returns so this is not
+    /// reachable today, but the API is public and the fill is a value.
+    func testAStaleFillDoesNotAnswerAnotherExpertsSlot() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("no Metal device")
+        }
+        let geometry = NemoChonkExpertSlotGeometry(
+            w1WeightBytes: 64, w1ScaleBytes: 8, w2WeightBytes: 64, w2ScaleBytes: 8
+        )
+        // Two slots, so the second fill evicts the first fill's slot.
+        let arena = try NemoChonkExpertArena(capacity: 2, geometry: geometry, device: device)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkArena-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let shard = directory.appendingPathComponent("shard.bin")
+        try Data(count: geometry.slotBytes * 4).write(to: shard)
+        let reader = try NemoChonkArenaShardReader(urls: [shard], mappedShards: [:])
+        let offsets = NemoChonkExpertOffsets(
+            w1WeightShard: 0, w1WeightOffset: 0,
+            w1ScaleShard: 0, w1ScaleOffset: geometry.w1WeightBytes,
+            w2WeightShard: 0, w2WeightOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes,
+            w2ScaleShard: 0,
+            w2ScaleOffset: geometry.w1WeightBytes + geometry.w1ScaleBytes + geometry.w2WeightBytes
+        )
+        let first = try XCTUnwrap(arena.beginPrefill(
+            layer: 0, experts: [0], offsets: { _ in offsets }, reader: reader
+        ))
+        let slot = try XCTUnwrap(arena.reservedSlot(first, layer: 0, expert: 0))
+        try arena.finishPrefill(first)
+        XCTAssertEqual(arena.reservedSlot(first, layer: 0, expert: 0), slot)
+
+        // Fill the other slot, then evict the first fill's slot by taking a
+        // third pair: capacity is 2, so the LRU tail (the first fill's slot,
+        // touched above) is the victim.
+        try arena.prefill(layer: 0, experts: [1], offsets: { _ in offsets }, reader: reader)
+        try arena.prefill(layer: 0, experts: [2], offsets: { _ in offsets }, reader: reader)
+        // The stale fill's slot now belongs to another expert, so the lookup
+        // answers nil rather than that expert's bytes.
+        XCTAssertNil(
+            arena.reservedSlot(first, layer: 0, expert: 0),
+            "a stale fill must not answer a slot that has moved on"
+        )
+        // And the LRU list is intact: the two live pairs are still resident and
+        // the arena still evicts rather than refusing every miss.
+        XCTAssertNotNil(arena.resident(layer: 0, expert: 2))
+        XCTAssertNotNil(arena.resident(layer: 0, expert: 1))
+        XCTAssertNoThrow(try arena.prefill(
+            layer: 0, experts: [3], offsets: { _ in offsets }, reader: reader
+        ))
+    }
+
     /// The arena, measured on the published checkpoint: hit rate and pread
     /// time over the 16-token reference prompt.
     func testTheArenaMeasuresItsHitRateAndPreadTime() throws {

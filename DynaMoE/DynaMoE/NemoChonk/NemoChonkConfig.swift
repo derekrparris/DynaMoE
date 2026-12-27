@@ -147,6 +147,34 @@ nonisolated struct NemoChonkJSON {
     func unknownKeys(allowing allowed: Set<String>) -> [String] {
         keys.subtracting(allowed).sorted()
     }
+
+    /// The JSON type of a value, for a refusal that names what it found.
+    ///
+    /// `NSNumber` bridges a JSON `true` to `1` and `1` to `true` in Swift, so
+    /// the CFBoolean type id is the only way to tell a boolean from a number.
+    static func typeName(_ value: Any) -> String {
+        if value is NSNull { return "null" }
+        if let n = value as? NSNumber {
+            return CFGetTypeID(n) == CFBooleanGetTypeID() ? "boolean" : "number"
+        }
+        if value is String { return "string" }
+        if value is [Any] { return "array" }
+        if value is [String: Any] { return "object" }
+        return "\(type(of: value))"
+    }
+
+    /// Whether a value is a JSON boolean (not the number `1`/`0` it bridges to).
+    static func isBoolean(_ value: Any) -> Bool {
+        guard let n = value as? NSNumber else { return false }
+        return CFGetTypeID(n) == CFBooleanGetTypeID()
+    }
+
+    /// Whether a value is a JSON number (not a boolean, and not a numeric
+    /// string: `int(_:)` accepts `"1"`, which is a different file).
+    static func isNumber(_ value: Any) -> Bool {
+        guard let n = value as? NSNumber else { return false }
+        return CFGetTypeID(n) != CFBooleanGetTypeID()
+    }
 }
 
 // MARK: - Block schedule
@@ -1194,6 +1222,27 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         func refuse(_ field: String, _ value: String, _ detail: String) throws {
             throw NemoChonkConfigError.invalidField(field, "\(value): \(detail)")
         }
+        /// A present, non-null value of the wrong JSON type is refused too.
+        ///
+        /// The typed accessors answer nil for a value of another type, so
+        /// `if let x = root.bool(key)` SKIPS the check entirely: a
+        /// `converted.PackMxfp4RoutedExperts: "false"` (a string) or a
+        /// `moe.expert_parallel: true` loaded clean and the decoder read the
+        /// graph as if the key were absent. A key the published file carries
+        /// must carry the published file's TYPE.
+        func requireType(
+            _ json: NemoChonkJSON, _ key: String, _ field: String,
+            _ isExpected: (Any) -> Bool, _ expected: String
+        ) throws {
+            guard let value = json.raw[key], !(value is NSNull) else { return }
+            guard isExpected(value) else {
+                throw NemoChonkConfigError.invalidField(
+                    field,
+                    "\(NemoChonkJSON.typeName(value)): must be a \(expected), "
+                        + "not a \(NemoChonkJSON.typeName(value))"
+                )
+            }
+        }
         // A key the published file spells `null` must stay null (or be absent):
         // a number, a string or an object there is a knob this graph does not
         // have.
@@ -1204,18 +1253,18 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         // Two switches the published file sets false. `ssmax_scaling` also
         // exists under `dsa` (where true is refused); this is the root copy.
         for key in ["ssmax_scaling", "lerope"] {
-            guard let value = root.bool(key) else {
-                if root.has(key), !root.isNull(key) {
-                    try refuse(key, "\(root.raw[key] ?? "")", "must be a boolean")
-                }
-                continue
-            }
+            try requireType(root, key, key, NemoChonkJSON.isBoolean, "boolean")
+            guard let value = root.bool(key) else { continue }
             if value {
                 try refuse(key, "true", "this decoder implements neither the scaled softmax nor LeRoPE")
             }
         }
         // Megatron naming is what the catalog's tensor paths assume: a MoE
         // block's FFN lives at the MIXER's sublayer index.
+        try requireType(
+            root, "layer_naming_convention", "layer_naming_convention",
+            { $0 is String }, "string"
+        )
         if let naming = root.string("layer_naming_convention"), naming != "megatron" {
             try refuse("layer_naming_convention", "'\(naming)'",
                        "this decoder implements the megatron naming the published checkpoint uses")
@@ -1224,12 +1273,19 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         // had done. `PackMxfp4RoutedExperts: false` means the routed experts are
         // NOT packed MXFP4, which is a different tensor layout entirely -- and
         // the decoder would read them as if they were.
+        try requireType(
+            root, "converted", "converted", { $0 is [String: Any] }, "object"
+        )
         if let converted = root.object("converted") {
             let unknown = converted.unknownKeys(allowing: ["PackMxfp4RoutedExperts"])
             if let first = unknown.first {
                 try refuse("converted.\(first)", "present",
                            "this decoder knows only converted.PackMxfp4RoutedExperts")
             }
+            try requireType(
+                converted, "PackMxfp4RoutedExperts", "converted.PackMxfp4RoutedExperts",
+                NemoChonkJSON.isBoolean, "boolean"
+            )
             if let packed = converted.bool("PackMxfp4RoutedExperts"), !packed {
                 try refuse("converted.PackMxfp4RoutedExperts", "false",
                            "this decoder reads the routed experts as packed MXFP4")
@@ -1237,8 +1293,12 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         }
         // The MoE block's two parallelism counts: allow-listed, never decoded,
         // and both 1 on the published checkpoint (a single-device graph).
+        try requireType(root, "moe", "moe", { $0 is [String: Any] }, "object")
         if let moe = root.object("moe") {
             for key in ["expert_parallel", "expert_model_parallel"] {
+                try requireType(
+                    moe, key, "moe.\(key)", NemoChonkJSON.isNumber, "number"
+                )
                 guard let value = moe.int(key) else { continue }
                 if value != 1 {
                     try refuse("moe.\(key)", "\(value)",

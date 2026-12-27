@@ -56,28 +56,24 @@ nonisolated public enum NemoChonkContextBudget {
 
     /// Positions a budget affords, clamped to `[1, ceiling]`.
     ///
-    /// `ceiling` is the policy ceiling (`KVCacheProvisioning.policyMaxRows`),
-    /// never the checkpoint's 1,048,576 declaration: at the host's 20,480 bytes
-    /// per position that declaration is 21.5 GB of rows, which no budget here
-    /// should provision eagerly.
+    /// The arithmetic lives in `NemoChonkMemoryPlan.affordableContextLength`,
+    /// which is a binary search over the same `fixedBytes` that
+    /// `requiredBytes` sums -- so a term added there moves this answer without
+    /// a list to keep in step. This is the thin wrapper the engine calls: it
+    /// builds the plan at the policy ceiling and asks it.
+    ///
+    /// There used to be a SECOND implementation here that divided the budget
+    /// by `hostBytesPerPosition` after subtracting only `fixedStateBytes`. It
+    /// ignored `convertedWeightBytes` (2.30 GiB on the published checkpoint),
+    /// so on a tight budget it over-provisioned by ~120k positions, and it was
+    /// the one the engine actually called. One implementation, one answer.
     public static func affordableContextLength(
-        config: NemoChonkConfig, budgetGB: Double, ceiling: Int
+        config: NemoChonkConfig, catalog: NemoChonkWeightCatalog?, budgetGB: Double, ceiling: Int
     ) -> Int {
-        let ceiling = max(1, min(ceiling, config.maxPositionEmbeddings))
-        // Only +infinity means "past the ceiling". NaN is a budget nobody
-        // computed and -infinity is no budget at all; both answer the floor.
-        // Huge finite budgets are clamped to the ceiling BEFORE the Int
-        // conversion, which would otherwise trap.
-        if budgetGB.isNaN || budgetGB == -Double.infinity { return 1 }
-        if budgetGB == Double.infinity { return ceiling }
-        guard budgetGB.isFinite else { return 1 }
-        let budget = max(0.0, budgetGB * 1_073_741_824)
-        let fixed = Double(fixedStateBytes(config))
-        let perPosition = Double(hostBytesPerPosition(config))
-        guard perPosition > 0 else { return ceiling }
-        let affordable = (budget - fixed) / perPosition
-        guard affordable >= 1 else { return 1 }
-        guard affordable < Double(ceiling) else { return ceiling }
-        return max(1, min(ceiling, Int(affordable)))
+        let capped = max(1, min(ceiling, config.maxPositionEmbeddings))
+        let plan = NemoChonkMemoryPlan.make(
+            config: config, catalog: catalog, contextLength: capped
+        )
+        return plan.affordableContextLength(budgetGB: budgetGB)
     }
 }

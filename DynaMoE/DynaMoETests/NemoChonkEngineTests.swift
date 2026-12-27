@@ -102,38 +102,65 @@ final class NemoChonkEngineTests: XCTestCase {
         XCTAssertEqual(NemoChonkContextBudget.fixedStateBytes(config), 31_653_888)
     }
 
-    func testTheAffordableContextIsClampedToTheCeiling() throws {
+    /// The engine's affordable context is the PLAN's answer, not a second
+    /// hand-rolled division.
+    ///
+    /// There used to be two implementations: the plan's (a binary search over
+    /// `fixedBytes`, which charges the converted MXFP8 buffers) and a division
+    /// in `NemoChonkContextBudget` that subtracted only `fixedStateBytes`. The
+    /// engine called the second one, so on a tight budget it over-provisioned
+    /// by ~120k positions (2.3 GiB / 20,480 B) and the plan's own number was
+    /// production-dead code.
+    func testTheAffordableContextIsThePlansAnswer() throws {
         let config = try publishedConfig()
+        let snapshot = try publishedSnapshot()
+        let engine = try DynaMoeEngine(filePath: snapshot.path)
+        let summary = try engine.getSummary()
+        let catalog = NemoChonkWeightCatalog(metadata: summary.tensors)
+        defer { withExtendedLifetime(engine) {} }
         let ceiling = 32_768
+        let plan = NemoChonkMemoryPlan.make(
+            config: config, catalog: catalog, contextLength: ceiling
+        )
+
         XCTAssertEqual(
             NemoChonkContextBudget.affordableContextLength(
-                config: config, budgetGB: 1_000_000, ceiling: ceiling
+                config: config, catalog: catalog, budgetGB: 1_000_000, ceiling: ceiling
             ),
             ceiling
         )
         XCTAssertEqual(
             NemoChonkContextBudget.affordableContextLength(
-                config: config, budgetGB: 0, ceiling: ceiling
+                config: config, catalog: catalog, budgetGB: 0, ceiling: ceiling
             ),
             1
         )
         XCTAssertEqual(
             NemoChonkContextBudget.affordableContextLength(
-                config: config, budgetGB: .nan, ceiling: ceiling
+                config: config, catalog: catalog, budgetGB: .nan, ceiling: ceiling
             ),
             1
         )
-        let budgetGB = 0.5
-        let expected = Int(
-            (budgetGB * 1_073_741_824 - Double(NemoChonkContextBudget.fixedStateBytes(config)))
-                / Double(NemoChonkContextBudget.hostBytesPerPosition(config))
-        )
+        // A budget that lands strictly inside the range: the answer is the
+        // plan's, which charges the converted MXFP8 buffers as well as the
+        // fixed state.
+        let budgetGB = 2.6
+        let expected = plan.affordableContextLength(budgetGB: budgetGB)
+        XCTAssertGreaterThan(expected, 1)
+        XCTAssertLessThan(expected, ceiling)
         XCTAssertEqual(
             NemoChonkContextBudget.affordableContextLength(
-                config: config, budgetGB: budgetGB, ceiling: ceiling
+                config: config, catalog: catalog, budgetGB: budgetGB, ceiling: ceiling
             ),
             expected
         )
+        // And the old division's answer is NOT this one: it ignored the
+        // converted buffers (2.30 GiB), so it would have provisioned more.
+        let old = Int(
+            (budgetGB * 1_073_741_824 - Double(NemoChonkContextBudget.fixedStateBytes(config)))
+                / Double(NemoChonkContextBudget.hostBytesPerPosition(config))
+        )
+        XCTAssertGreaterThan(old, expected, "the two implementations must not agree")
     }
 
     func testRoutedExpertsAreNotChargedAsDense() {
@@ -194,6 +221,55 @@ final class NemoChonkEngineTests: XCTestCase {
             .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
         let issues = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
         XCTAssertEqual(issues, [], "\(issues)")
+    }
+
+    /// `visionTowerIsPresent` reads the SAME index the loader opens, in the
+    /// same order: `model.safetensors.index.json` first.
+    ///
+    /// It used to read only the consolidated spelling, so a snapshot with the
+    /// standard HF index name reported "no vision tower" while the loader
+    /// opened it fine -- the composer's attachment button was disabled for a
+    /// checkpoint that could see.
+    func testTheVisionTowerProbeReadsTheLoadersIndexName() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        // The vision tower's required names for ONE block, in the standard HF
+        // index name only.
+        var weightMap: [String: String] = [
+            "vision_encoder.patch_conv.weight": "model.safetensors",
+            "vision_encoder.ln_pre.weight": "model.safetensors",
+            "vision_language_adapter.w_in.weight": "model.safetensors",
+            "vision_language_adapter.w_out.weight": "model.safetensors",
+            "pre_mm_projector_norm.weight": "model.safetensors",
+            "patch_merger.merging_layer.weight": "model.safetensors",
+        ]
+        for leaf in [
+            "attention.wq.weight", "attention.wk.weight",
+            "attention.wv.weight", "attention.wo.weight",
+            "attention_norm.weight", "ffn_norm.weight",
+            "feed_forward.w1.weight", "feed_forward.w2.weight",
+            "feed_forward.w3.weight",
+        ] {
+            weightMap["vision_encoder.transformer.layers.0.\(leaf)"] = "model.safetensors"
+        }
+        let index: [String: Any] = ["weight_map": weightMap]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: root.appendingPathComponent("model.safetensors.index.json"))
+        XCTAssertTrue(
+            NemoChonkPreflight.visionTowerIsPresent(snapshotDir: root, blockCount: 1),
+            "the standard HF index name must be read"
+        )
+        // And the consolidated spelling still works.
+        try FileManager.default.removeItem(
+            at: root.appendingPathComponent("model.safetensors.index.json")
+        )
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: root.appendingPathComponent("consolidated.safetensors.index.json"))
+        XCTAssertTrue(
+            NemoChonkPreflight.visionTowerIsPresent(snapshotDir: root, blockCount: 1)
+        )
     }
 
     /// A minimal valid safetensors file: an 8-byte header length, a JSON header

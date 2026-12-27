@@ -980,6 +980,66 @@ final class NemoChonkPromptTests: XCTestCase {
         }
     }
 
+    /// A present key of the WRONG TYPE is refused too, not skipped.
+    ///
+    /// The typed accessors answer nil for a value of another type, so
+    /// `if let x = root.bool(key)` skipped the check entirely: a
+    /// `converted.PackMxfp4RoutedExperts: "false"` (a string) or a
+    /// `moe.expert_parallel: true` loaded clean and the decoder read the graph
+    /// as if the key were absent. The published file's type is part of the
+    /// published value.
+    func testAnUnreadRootValueOfTheWrongTypeIsRefusedByName() throws {
+        let cases: [(String, (inout [String: Any]) -> Void)] = [
+            ("layer_naming_convention", { $0["layer_naming_convention"] = 7 }),
+            ("layer_naming_convention", { $0["layer_naming_convention"] = ["megatron": true] }),
+            ("layer_naming_convention", { $0["layer_naming_convention"] = true }),
+            ("ssmax_scaling", { $0["ssmax_scaling"] = "false" }),
+            ("lerope", { $0["lerope"] = 0 }),
+            ("converted", { $0["converted"] = "PackMxfp4RoutedExperts" }),
+            ("converted.PackMxfp4RoutedExperts", {
+                $0["converted"] = ["PackMxfp4RoutedExperts": "false"]
+            }),
+            ("converted.PackMxfp4RoutedExperts", {
+                $0["converted"] = ["PackMxfp4RoutedExperts": 0]
+            }),
+            ("moe.expert_parallel", {
+                var m = $0["moe"] as! [String: Any]; m["expert_parallel"] = true; $0["moe"] = m
+            }),
+            ("moe.expert_parallel", {
+                var m = $0["moe"] as! [String: Any]; m["expert_parallel"] = "two"; $0["moe"] = m
+            }),
+            ("moe.expert_model_parallel", {
+                var m = $0["moe"] as! [String: Any]
+                m["expert_model_parallel"] = ["n": 1]; $0["moe"] = m
+            }),
+        ]
+        for (field, mutate) in cases {
+            var object = try configObject()
+            mutate(&object)
+            XCTAssertThrowsError(
+                try NemoChonkConfig.decode(object: object), "expected refusal for \(field)"
+            ) { error in
+                guard case NemoChonkConfigError.invalidField(let name, _) = error else {
+                    XCTFail("wrong error for \(field): \(error)")
+                    return
+                }
+                XCTAssertEqual(name, field)
+            }
+        }
+        // The published types still load: the check is about the TYPE, not a
+        // tightening of the accepted values.
+        var published = try configObject()
+        published["layer_naming_convention"] = "megatron"
+        published["ssmax_scaling"] = false
+        published["lerope"] = false
+        published["converted"] = ["PackMxfp4RoutedExperts": true]
+        var moe = published["moe"] as! [String: Any]
+        moe["expert_parallel"] = 1
+        moe["expert_model_parallel"] = 1
+        published["moe"] = moe
+        XCTAssertNoThrow(try NemoChonkConfig.decode(object: published))
+    }
+
     /// An out-of-range JSON number is not wrapped through `NSNumber.int64Value`.
     func testAnOutOfRangeJSONNumberIsNotAnInt() throws {
         let json = NemoChonkJSON(["huge": 1e30, "fraction": 1.5, "bool": true])
