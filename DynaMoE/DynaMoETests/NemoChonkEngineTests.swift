@@ -45,10 +45,11 @@ final class NemoChonkEngineTests: XCTestCase {
     }
 
     /// The bridged `ModelConfig` the app sees for this family: no `config.json`
-    /// exists, so `ModelConfig.load` synthesizes one from `params.json`.
+    /// exists, so `ModelConfig.nemoChonkBridge` synthesizes one from
+    /// `params.json` (including the 32,768-position provisioning ceiling).
     private func bridgedConfig() throws -> ModelConfig {
-        let json = "{\"model_type\":\"mistral_large5\",\"architectures\":[\"MistralLarge5ForConditionalGeneration\"]}"
-        return try JSONDecoder().decode(ModelConfig.self, from: Data(json.utf8))
+        let snapshot = try publishedSnapshot()
+        return try XCTUnwrap(ModelConfig.nemoChonkBridge(snapshot))
     }
 
     private func request(
@@ -169,6 +170,49 @@ final class NemoChonkEngineTests: XCTestCase {
         XCTAssertFalse(NemoChonkContextBudget.isRoutedExpert("layers.5.attention.wq.weight"))
     }
 
+    /// The bridge publishes the 32,768-position provisioning ceiling as the
+    /// bridged config's `max_position_embeddings`, and the launch path clamps
+    /// whatever config it gets to that same number. Without the bridge's value
+    /// a declared 1,048,576 would be clamped by `policyMaxRows` to 262,144 and
+    /// the plan would allocate 5.37 GB of sparse K/V rows eagerly for a
+    /// 10-token prompt.
+    func testTheBridgePublishesTheProvisionedCeiling() throws {
+        let snapshot = try publishedSnapshot()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkBridge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        try Data(contentsOf: snapshot.appendingPathComponent("params.json"))
+            .write(to: directory.appendingPathComponent("params.json"))
+        let bridged = try XCTUnwrap(ModelConfig.nemoChonkBridge(directory))
+        XCTAssertEqual(
+            bridged.maxPositionEmbeddings,
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+        XCTAssertEqual(bridged.maxPositionEmbeddings, 32_768)
+        XCTAssertEqual(
+            bridged.declaredMaxPositionEmbeddings,
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+        XCTAssertEqual(
+            KVCacheProvisioning.policyMaxRows(config: bridged),
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+        // A config that did NOT come through the bridge and declares the
+        // checkpoint's 1M window is still clamped to the family's ceiling.
+        var declared = ModelConfig()
+        declared.maxPositionEmbeddings = 1_048_576
+        XCTAssertEqual(KVCacheProvisioning.policyMaxRows(config: declared), 262_144)
+        XCTAssertEqual(
+            NemoChonkContextBudget.policyCeilingRows(for: declared),
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+        XCTAssertEqual(
+            NemoChonkContextBudget.policyCeilingRows(for: nil),
+            NemoChonkContextBudget.provisionedCeilingRows
+        )
+    }
+
     // MARK: - Shard containment
 
     /// A shard whose symlink resolves to a SIBLING directory that merely shares
@@ -202,7 +246,8 @@ final class NemoChonkEngineTests: XCTestCase {
     }
 
     /// A symlink into the hub's OWN `blobs` directory is the normal hub layout
-    /// and is accepted.
+    /// and is accepted -- including the nested content-addressed store
+    /// (`<hub>/blobs/<two hex>/<sha256>`) the repo's blob entries link to.
     func testAShardResolvingIntoTheHubsOwnBlobsDirectoryIsAccepted() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
@@ -221,6 +266,123 @@ final class NemoChonkEngineTests: XCTestCase {
             .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
         let issues = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
         XCTAssertEqual(issues, [], "\(issues)")
+    }
+
+    /// The real hub layout: the snapshot symlink goes through the repo's
+    /// `blobs` entry to the hub-global content-addressed store at
+    /// `<hub>/blobs/<two hex>/<sha256>`. That target is still the hub's own
+    /// blob, so it must be accepted; a sibling of the snapshot is not.
+    func testAShardResolvingIntoTheHubsGlobalBlobStoreIsAccepted() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkPreflight-\(UUID().uuidString)", isDirectory: true)
+        let hub = root.appendingPathComponent("hub", isDirectory: true)
+        let repo = hub.appendingPathComponent(
+            "models--mistralai--NemoChonk-Nano-95B-A7B-Preview", isDirectory: true
+        )
+        let snapshot = repo.appendingPathComponent("snapshots/rev", isDirectory: true)
+        let repoBlobs = repo.appendingPathComponent("blobs", isDirectory: true)
+        let globalBlobs = hub.appendingPathComponent("blobs/6e", isDirectory: true)
+        for dir in [snapshot, repoBlobs, globalBlobs] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let payload = globalBlobs.appendingPathComponent("6e3058")
+        try Self.writeMinimalSafetensors(to: payload)
+        let repoEntry = repoBlobs.appendingPathComponent("259048")
+        try FileManager.default.createSymbolicLink(
+            atPath: repoEntry.path, withDestinationPath: "../../blobs/6e/6e3058"
+        )
+        let link = snapshot.appendingPathComponent("model.safetensors")
+        try FileManager.default.createSymbolicLink(
+            atPath: link.path, withDestinationPath: "../../blobs/259048"
+        )
+        let index: [String: Any] = ["weight_map": ["w": "model.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: snapshot.appendingPathComponent("consolidated.safetensors.index.json"))
+        let issues = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
+        XCTAssertEqual(issues, [], "\(issues)")
+
+        // The control: a link to a sibling of the snapshot is still refused.
+        let sibling = repo.appendingPathComponent("snapshots/rev-evil", isDirectory: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        let outside = sibling.appendingPathComponent("model.safetensors")
+        try Self.writeMinimalSafetensors(to: outside)
+        try FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        let refused = try XCTUnwrap(NemoChonkPreflight.shardIssues(snapshotDir: snapshot))
+        XCTAssertTrue(
+            refused.contains(where: { $0.contains("resolves outside the snapshot directory") }),
+            "\(refused)"
+        )
+    }
+
+    /// The shard-completeness check runs on the NemoChonk branch itself, BEFORE
+    /// an executor is built. It was hoisted into the Inkling 2 branch by
+    /// mistake, so no NemoChonk turn ever reached it and a truncated shard
+    /// surfaced as a GPU read past the end of a mapped buffer instead of the
+    /// named refusal.
+    func testATruncatedShardIsRefusedOnTheNemoChonkBranch() throws {
+        let published = try publishedSnapshot()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NemoChonkTruncated-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        try Data(contentsOf: published.appendingPathComponent("params.json"))
+            .write(to: directory.appendingPathComponent("params.json"))
+        let index: [String: Any] = ["weight_map": ["w": "shard.safetensors"]]
+        try JSONSerialization.data(withJSONObject: index)
+            .write(to: directory.appendingPathComponent("consolidated.safetensors.index.json"))
+        let header = #"{"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}"#
+        var truncated = Data()
+        var length = UInt64(header.utf8.count)
+        withUnsafeBytes(of: &length) { truncated.append(contentsOf: $0) }
+        truncated.append(contentsOf: header.utf8)
+        let shardURL = directory.appendingPathComponent("shard.safetensors")
+        try truncated.write(to: shardURL)
+
+        let bridged = try XCTUnwrap(ModelConfig.nemoChonkBridge(directory))
+        let tokenizer = try DynaMoeTokenizer.newTekken(
+            tekkenPath: published.appendingPathComponent("tekken.json").path
+        )
+        let empty = ModelSummary(
+            sizeGb: 0, tensorCount: 0, layerCount: 0, maxExpertId: 0,
+            shards: [], tensors: [], layers: []
+        )
+        CompletionEngine.shared.configure(
+            summary: empty, modelConfig: bridged, tokenizer: tokenizer,
+            shardBuffers: [:], activeLoadedModelPath: directory.path
+        )
+        defer {
+            CompletionEngine.shared.configure(
+                summary: nil, modelConfig: nil, tokenizer: nil,
+                shardBuffers: [:], activeLoadedModelPath: nil
+            )
+        }
+        do {
+            _ = try CompletionEngine.shared.launchTurn(request())
+            XCTFail("a truncated shard must be refused")
+        } catch {
+            let text = message(error)
+            XCTAssertTrue(text.contains("checkpoint is incomplete"), text)
+            XCTAssertTrue(text.contains("shard.safetensors"), text)
+            XCTAssertTrue(text.contains("Re-download the model"), text)
+        }
+        XCTAssertFalse(CompletionEngine.shared.isActive)
+
+        // The control: a complete shard passes that check and reaches the
+        // catalog validation, which refuses the empty summary under its own
+        // name. The shard check is therefore not simply always firing.
+        truncated.append(Data(count: 4))
+        try truncated.write(to: shardURL)
+        do {
+            _ = try CompletionEngine.shared.launchTurn(request())
+            XCTFail("an empty catalog cannot run a turn")
+        } catch {
+            let text = message(error)
+            XCTAssertFalse(text.contains("checkpoint is incomplete"), text)
+            XCTAssertTrue(text.contains("does not match this engine"), text)
+        }
+        XCTAssertFalse(CompletionEngine.shared.isActive)
     }
 
     /// `visionTowerIsPresent` reads the SAME index the loader opens, in the

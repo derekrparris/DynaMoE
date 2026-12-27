@@ -372,14 +372,15 @@ public enum ChatPromptFormatter {
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let name = object["name"] as? String, !name.isEmpty else { continue }
             let arguments: String
-            if let raw = object["arguments"] as? String, !raw.isEmpty {
-                arguments = raw
+            if let raw = object["arguments"] as? String {
+                arguments = raw.isEmpty ? "{}" : raw
             } else if let value = object["arguments"],
-                      let encoded = try? JSONSerialization.data(
-                          withJSONObject: value, options: [.sortedKeys]
-                      ),
-                      let json = String(data: encoded, encoding: .utf8) {
-                arguments = json
+                      value is [String: Any] || value is [Any] {
+                // The template's own spelling (`", "` / `": "`, sorted keys),
+                // not `JSONSerialization`'s compact one: an object echo has to
+                // rebuild byte-identical to the `[TOOL_CALLS]...` the model
+                // wrote, or the pinned prefix is lost at this turn.
+                arguments = NemoChonkPrompt.pythonJSON(MCPJSONValue(any: value))
             } else {
                 arguments = "{}"
             }

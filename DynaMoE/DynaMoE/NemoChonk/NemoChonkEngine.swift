@@ -36,6 +36,22 @@ nonisolated public enum NemoChonkContextBudget {
     /// and validates; this is the PROVISIONED ceiling, not the model's window.
     public static let provisionedCeilingRows = 32_768
 
+    /// The ceiling the launch path provisions against: the policy's row ceiling
+    /// clamped to `provisionedCeilingRows`.
+    ///
+    /// `KVCacheProvisioning.policyMaxRows` clamps a config's declared window to
+    /// its own 262,144 absolute maximum, so a config that did not come through
+    /// `ModelConfig.nemoChonkBridge` (a hand-built one in a test, or a future
+    /// change) could still ask for far more rows than this family's cache
+    /// story. The clamp lives here once so the launch path, the memory plan
+    /// and the gate all read the same number.
+    public static func policyCeilingRows(for config: ModelConfig?) -> Int {
+        min(
+            KVCacheProvisioning.policyMaxRows(config: config),
+            provisionedCeilingRows
+        )
+    }
+
     /// Bytes the HOST forward holds per position: K and V as Float (4 bytes)
     /// across every sparse block, plus the indexer's own K row.
     public static func hostBytesPerPosition(_ config: NemoChonkConfig) -> Int {

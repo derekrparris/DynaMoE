@@ -762,8 +762,9 @@ public final class CompletionEngine: @unchecked Sendable {
     /// `tokenize` is for a RENDERED prompt (the template's own markers must
     /// become their special ids); this is for raw text whose author is not the
     /// template. Both backends implement it: tekken skips its special-token
-    /// scan, and the Hugging Face arm runs its added-token matcher in
-    /// `encode_special_tokens` mode.
+    /// scan, and the Hugging Face arm encodes with a clone built at load whose
+    /// added-token vocabulary is EMPTY, so no added token -- special or not --
+    /// can match and emit its own id.
     public nonisolated func tokenizeOrdinary(_ text: String) throws -> [UInt32] {
         stateLock.lock()
         let tok = tokenizer
@@ -1157,30 +1158,6 @@ public final class CompletionEngine: @unchecked Sendable {
                 // future rule adds reaches the caller unchanged rather than
                 // being folded into a prompt error.
                 throw error
-            }
-
-            // A half-written download is PRESENT and has a plausible size: only
-            // the offsets a shard's own header declares can tell it from a
-            // finished file. This runs once per checkpoint, BEFORE either
-            // executor is built -- it used to sit inside the host-forward build,
-            // so the normal (device) path never validated a truncated shard and
-            // the GPU read past the end of a mapped buffer instead of getting
-            // this named refusal.
-            if nemoChonkShardsCheckedPath != snapshotDir.path {
-                if let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshotDir),
-                   !issues.isEmpty {
-                    let shown = issues.prefix(4).joined(separator: "; ")
-                    let more = issues.count > 4 ? "; \(issues.count - 4) more" : ""
-                    DiagLog.warning(
-                        "nemochonk.preflight",
-                        "checkpoint incomplete: \(issues.count) shard issue(s): \(shown)"
-                    )
-                    throw CompletionLaunchError.engineNotReady(
-                        "⚠️ Mistral 5 Nano's checkpoint is incomplete: \(shown)\(more). "
-                            + "Re-download the model."
-                    )
-                }
-                nemoChonkShardsCheckedPath = snapshotDir.path
             }
 
             // Build once per checkpoint and keep it: a fresh forward per turn
@@ -2129,6 +2106,33 @@ public final class CompletionEngine: @unchecked Sendable {
                     "⚠️ Mistral 5 Nano params.json could not be decoded: \(error)"
                 )
             }
+            // A half-written download is PRESENT and has a plausible size: only
+            // the offsets a shard's own header declares can tell it from a
+            // finished file. This runs once per checkpoint, BEFORE either
+            // executor is built -- it used to sit inside the host-forward build,
+            // so the normal (device) path never validated a truncated shard and
+            // the GPU read past the end of a mapped buffer instead of getting
+            // this named refusal.
+            //
+            // It lives in THIS branch (it was hoisted into the Inkling 2
+            // branch by mistake, where `snapshotDir` is an Inkling snapshot and
+            // no NemoChonk turn ever reached it).
+            if nemoChonkShardsCheckedPath != snapshotDir.path {
+                if let issues = NemoChonkPreflight.shardIssues(snapshotDir: snapshotDir),
+                   !issues.isEmpty {
+                    let shown = issues.prefix(4).joined(separator: "; ")
+                    let more = issues.count > 4 ? "; \(issues.count - 4) more" : ""
+                    DiagLog.warning(
+                        "nemochonk.preflight",
+                        "checkpoint incomplete: \(issues.count) shard issue(s): \(shown)"
+                    )
+                    throw CompletionLaunchError.engineNotReady(
+                        "⚠️ Mistral 5 Nano's checkpoint is incomplete: \(shown)\(more). "
+                            + "Re-download the model."
+                    )
+                }
+                nemoChonkShardsCheckedPath = snapshotDir.path
+            }
             // The pictures: price the expansion BEFORE the tower runs (one
             // placeholder per picture becomes `ht * (wt + 1)` tokens, and the
             // tower is seconds per picture), then encode each picture or reuse
@@ -2296,10 +2300,7 @@ public final class CompletionEngine: @unchecked Sendable {
             // 128) x 262,144 x 4 B) for a 10-token prompt. The bridge publishes
             // the same number, so the Settings slider, the policy ceiling and
             // this plan all agree.
-            let policyCeiling = min(
-                KVCacheProvisioning.policyMaxRows(config: modelConfig),
-                NemoChonkContextBudget.provisionedCeilingRows
-            )
+            let policyCeiling = NemoChonkContextBudget.policyCeilingRows(for: modelConfig)
             // The plan is the ONE place the budget arithmetic lives: it charges
             // the fixed state, the converted MXFP8 buffers and the growing
             // rows, and `affordableContextLength` is a binary search over the
@@ -14640,6 +14641,7 @@ if layer.attnGateProjTensor != nil,
         cachedNemoChonkVisionRows.removeAll()
         cachedNemoChonkVisionRowOrder.removeAll()
         nemoChonkConformanceLogged = false
+        nemoChonkShardsCheckedPath = nil
         cachedImageSpans.removeAll()
         stateLock.unlock()
         // The prefill rate belongs to the checkpoint that measured it. A spawn

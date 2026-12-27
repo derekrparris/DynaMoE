@@ -770,6 +770,11 @@ nonisolated public protocol DynaMoeTokenizerProtocol: AnyObject, Sendable {
     /**
      * The checkpoint's beginning-of-sequence id, or nil when the tokenizer
      * does not publish one. Tekken's is `<s>` (1 on the published file).
+     *
+     * The Hugging Face arms look the token up with `token_to_id` rather than
+     * `get_vocab(true).get(...)`: `get_vocab` clones the WHOLE vocabulary into
+     * a fresh `HashMap` on every call (150k+ entries on the published files),
+     * and these are read per turn.
      */
     func bosTokenId()  -> UInt32?
     
@@ -915,6 +920,11 @@ nonisolated public static func newTekken(tekkenPath: String)throws  -> DynaMoeTo
     /**
      * The checkpoint's beginning-of-sequence id, or nil when the tokenizer
      * does not publish one. Tekken's is `<s>` (1 on the published file).
+     *
+     * The Hugging Face arms look the token up with `token_to_id` rather than
+     * `get_vocab(true).get(...)`: `get_vocab` clones the WHOLE vocabulary into
+     * a fresh `HashMap` on every call (150k+ entries on the published files),
+     * and these are read per turn.
      */
 nonisolated open func bosTokenId() -> UInt32?  {
     return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
@@ -2122,7 +2132,7 @@ nonisolated private let initializationResult: InitializationResult = {
     if (uniffi_dynamoe_core_checksum_method_dynamoeengine_get_summary() != 27679) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_bos_token_id() != 27598) {
+    if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_bos_token_id() != 34307) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dynamoe_core_checksum_method_dynamoetokenizer_build_engram_token_map() != 36555) {

@@ -737,12 +737,17 @@ final class NemoChonkPromptTests: XCTestCase {
 
     /// A tool NAME is matched against the executor's registry exactly, so it
     /// cannot be neutralized: a name that spells a marker is refused by name.
+    /// The image placeholder is a marker for a name too: a name carrying `[IMG]`
+    /// would tokenize to the image id and make the engine's placeholder-count
+    /// check refuse every turn.
     func testAToolNameThatSpellsAMarkerIsRefused() throws {
-        let tools = [NemoChonkToolDeclaration(
-            name: "get[INST]weather", description: "x", parametersJSON: "{}"
-        )]
-        XCTAssertThrowsError(try prompt.toolDeclarationBlock(tools)) { error in
-            XCTAssertEqual(error as? NemoChonkPromptError, .markerInToolName("get[INST]weather"))
+        for name in ["get[INST]weather", "get[IMG]weather"] {
+            let tools = [NemoChonkToolDeclaration(
+                name: name, description: "x", parametersJSON: "{}"
+            )]
+            XCTAssertThrowsError(try prompt.toolDeclarationBlock(tools)) { error in
+                XCTAssertEqual(error as? NemoChonkPromptError, .markerInToolName(name))
+            }
         }
     }
 
@@ -1120,5 +1125,110 @@ final class NemoChonkPromptTests: XCTestCase {
         let floatJSON = NemoChonkJSON(["inf": Double.infinity, "nan": Double.nan])
         XCTAssertNil(floatJSON.float("inf"))
         XCTAssertNil(floatJSON.float("nan"))
+    }
+
+    /// A fractional number in an integer field is refused by name.
+    ///
+    /// The type check used to see only `number` and accept `1.5`; the decoder's
+    /// `Int(exactly:)` then answered nil and every field fell back to its
+    /// published default -- so `num_expert_groups: 1.5` skipped its
+    /// ungrouped-router check and `block_size_in: 1.5` became 32.
+    func testAFractionalNumberInAnIntegerFieldIsRefusedByName() throws {
+        let cases: [(String, (inout [String: Any]) -> Void)] = [
+            ("dim", { $0["dim"] = 1.5 }),
+            ("dsa.rope_head_dim", {
+                var d = $0["dsa"] as! [String: Any]; d["rope_head_dim"] = 1.5; $0["dsa"] = d
+            }),
+            ("moe.expert_parallel", {
+                var m = $0["moe"] as! [String: Any]; m["expert_parallel"] = 1.5; $0["moe"] = m
+            }),
+            ("moe.num_expert_groups", {
+                var m = $0["moe"] as! [String: Any]; m["num_expert_groups"] = 1.5; $0["moe"] = m
+            }),
+            ("moe.num_expert_groups_per_tok", {
+                var m = $0["moe"] as! [String: Any]
+                m["num_expert_groups_per_tok"] = 1.5; $0["moe"] = m
+            }),
+            ("moe.first_k_dense_replace", {
+                var m = $0["moe"] as! [String: Any]
+                m["first_k_dense_replace"] = 1.5; $0["moe"] = m
+            }),
+            ("moe.route_every_n", {
+                var m = $0["moe"] as! [String: Any]; m["route_every_n"] = 1.5; $0["moe"] = m
+            }),
+            ("moe.num_shared_experts", {
+                var m = $0["moe"] as! [String: Any]; m["num_shared_experts"] = 1.5; $0["moe"] = m
+            }),
+            ("quantization.block_size_in", {
+                var q = $0["quantization"] as! [String: Any]
+                q["block_size_in"] = 1.5; $0["quantization"] = q
+            }),
+            ("quantization.block_size_out", {
+                var q = $0["quantization"] as! [String: Any]
+                q["block_size_out"] = 1.5; $0["quantization"] = q
+            }),
+            ("mtp.n_layers", { $0["mtp"] = ["n_layers": 1.5] }),
+            ("vision_encoder.image_size", {
+                var v = $0["vision_encoder"] as? [String: Any] ?? [:]
+                v["image_size"] = 1.5; $0["vision_encoder"] = v
+            }),
+        ]
+        XCTAssertNoThrow(try NemoChonkConfig.decode(object: try configObject()))
+        for (field, mutate) in cases {
+            var object = try configObject()
+            mutate(&object)
+            XCTAssertThrowsError(
+                try NemoChonkConfig.decode(object: object), "expected refusal for \(field)"
+            ) { error in
+                guard case NemoChonkConfigError.invalidField(let name, _) = error else {
+                    XCTFail("wrong error for \(field): \(error)")
+                    return
+                }
+                XCTAssertEqual(name, field)
+            }
+        }
+        // A whole-number double is still an integer (`64.0` decodes as 64).
+        var whole = try configObject()
+        whole["dim"] = 64.0
+        whole["quantization"] = ["block_size_in": 32.0]
+        XCTAssertNoThrow(try NemoChonkConfig.decode(object: whole))
+    }
+
+    /// `null` is only this format's spelling of an ABSENT optional where the
+    /// published file actually spells one. A null in a key that has a value is
+    /// refused by name instead of silently taking the default.
+    func testANullInANonNullFieldIsRefusedByName() throws {
+        let cases: [(String, (inout [String: Any]) -> Void)] = [
+            ("dim", { $0["dim"] = NSNull() }),
+            ("nope", { $0["nope"] = NSNull() }),
+            ("moe.experts_fake_quant", {
+                var m = $0["moe"] as! [String: Any]; m["experts_fake_quant"] = NSNull(); $0["moe"] = m
+            }),
+            ("quantization.block_size_in", {
+                var q = $0["quantization"] as! [String: Any]
+                q["block_size_in"] = NSNull(); $0["quantization"] = q
+            }),
+            ("converted.PackMxfp4RoutedExperts", {
+                $0["converted"] = ["PackMxfp4RoutedExperts": NSNull()]
+            }),
+        ]
+        for (field, mutate) in cases {
+            var object = try configObject()
+            mutate(&object)
+            XCTAssertThrowsError(
+                try NemoChonkConfig.decode(object: object), "expected refusal for \(field)"
+            ) { error in
+                guard case NemoChonkConfigError.invalidField(let name, _) = error else {
+                    XCTFail("wrong error for \(field): \(error)")
+                    return
+                }
+                XCTAssertEqual(name, field)
+            }
+        }
+        // A null where the published file spells null is still accepted.
+        var published = try configObject()
+        published["ragged_attention"] = NSNull()
+        published["yarn"] = NSNull()
+        XCTAssertNoThrow(try NemoChonkConfig.decode(object: published))
     }
 }

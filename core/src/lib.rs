@@ -47,11 +47,9 @@ impl fmt::Display for EngineError {
 /// only ever calls `encode`/`decode`, so the dispatch lives here rather than
 /// in a second UniFFI object the Swift side would have to branch on.
 enum TokenizerBackend {
-    /// The tokenizer as loaded, plus a copy whose added-token matcher is in
-    /// `encode_special_tokens` mode: in that mode `AddedVocabulary` skips every
-    /// added token flagged as special, so `encode_ordinary` cannot emit a
-    /// special id for text that happens to spell one. `Tokenizer::encode` has
-    /// no argument for this -- `add_special_tokens: false` only suppresses the
+    /// The tokenizer as loaded. `encode_ordinary` uses `ordinary_backend`'s
+    /// clone instead; `Tokenizer::encode` has no argument for skipping added
+    /// tokens -- `add_special_tokens: false` only suppresses the
     /// post-processor's BOS/EOS -- so the mode is a property of the clone.
     HuggingFace(Tokenizer),
     HuggingFaceOrdinary(Tokenizer),
@@ -127,12 +125,15 @@ impl DynaMoeTokenizer {
 
     /// The checkpoint's beginning-of-sequence id, or nil when the tokenizer
     /// does not publish one. Tekken's is `<s>` (1 on the published file).
+    ///
+    /// The Hugging Face arms look the token up with `token_to_id` rather than
+    /// `get_vocab(true).get(...)`: `get_vocab` clones the WHOLE vocabulary into
+    /// a fresh `HashMap` on every call (150k+ entries on the published files),
+    /// and these are read per turn.
     pub fn bos_token_id(&self) -> Option<u32> {
         match &self.backend {
             TokenizerBackend::HuggingFace(tokenizer)
-            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
-                tokenizer.get_vocab(true).get("<s>").copied()
-            }
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => tokenizer.token_to_id("<s>"),
             TokenizerBackend::Tekken(tekken) => Some(tekken.bos_id()),
         }
     }
@@ -142,9 +143,7 @@ impl DynaMoeTokenizer {
     pub fn eos_token_id(&self) -> Option<u32> {
         match &self.backend {
             TokenizerBackend::HuggingFace(tokenizer)
-            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
-                tokenizer.get_vocab(true).get("</s>").copied()
-            }
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => tokenizer.token_to_id("</s>"),
             TokenizerBackend::Tekken(tekken) => Some(tekken.eos_id()),
         }
     }
@@ -156,9 +155,7 @@ impl DynaMoeTokenizer {
     pub fn special_token_id(&self, name: String) -> Option<u32> {
         match &self.backend {
             TokenizerBackend::HuggingFace(tokenizer)
-            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => {
-                tokenizer.get_vocab(true).get(&name).copied()
-            }
+            | TokenizerBackend::HuggingFaceOrdinary(tokenizer) => tokenizer.token_to_id(&name),
             TokenizerBackend::Tekken(tekken) => tekken.special_id(&name),
         }
     }
@@ -1695,6 +1692,55 @@ mod tests {
             let g2_ids = tok.encode(garbled2.to_string()).unwrap();
             println!("GARBLED 2 IDS: {:?}", g2_ids);
         }
+    }
+
+    /// The Hugging Face arms of `bos_token_id`, `eos_token_id` and
+    /// `special_token_id` look the token up with `token_to_id` instead of
+    /// cloning the whole vocabulary through `get_vocab(true)` on every call.
+    /// The added vocabulary wins over the model's own lookup, and the ordinary
+    /// clone still recognizes neither added token.
+    #[test]
+    fn test_hf_special_token_ids_are_looked_up_directly() {
+        let path = std::env::temp_dir().join(format!(
+            "dynamoe_hf_tokenizer_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let json = r#"{
+          "version": "1.0",
+          "truncation": null,
+          "padding": null,
+          "added_tokens": [
+            {"id": 2, "content": "<s>", "single_word": false, "lstrip": false,
+             "rstrip": false, "normalized": false, "special": true},
+            {"id": 3, "content": "</s>", "single_word": false, "lstrip": false,
+             "rstrip": false, "normalized": false, "special": true},
+            {"id": 4, "content": "[THINK]", "single_word": false, "lstrip": false,
+             "rstrip": false, "normalized": false, "special": false}
+          ],
+          "normalizer": null,
+          "pre_tokenizer": {"type": "Whitespace"},
+          "post_processor": null,
+          "decoder": null,
+          "model": {
+            "type": "WordLevel",
+            "vocab": {"hello": 0, "world": 1},
+            "unk_token": "hello"
+          }
+        }"#;
+        std::fs::write(&path, json).unwrap();
+        let tok = DynaMoeTokenizer::new(path.to_string_lossy().to_string()).unwrap();
+        assert_eq!(tok.bos_token_id(), Some(2));
+        assert_eq!(tok.eos_token_id(), Some(3));
+        assert_eq!(tok.special_token_id("[THINK]".to_string()), Some(4));
+        // A token in the model's own vocabulary is still found.
+        assert_eq!(tok.special_token_id("world".to_string()), Some(1));
+        assert_eq!(tok.special_token_id("[missing]".to_string()), None);
+        // The ordinary clone recognizes neither added token.
+        assert_ne!(tok.encode_ordinary("[THINK]".to_string()).unwrap(), vec![4]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[inline]

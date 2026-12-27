@@ -198,6 +198,10 @@ final class NemoChonkReplyTests: XCTestCase {
             // used to emit it and the recognized frame then dropped it, a
             // snapshot that shrank when the marker arrived.
             "  Hello [THINK]plan[/THINK]answer",
+            // A mid-text closer is data, and the frames around it still only
+            // append.
+            "The EOS token is </s> and then it stops",
+            "[THINK]plan[/THINK]The EOS token is </s> and then it stops",
         ]
         for full in texts {
             var previousThinking = ""
@@ -336,5 +340,115 @@ final class NemoChonkReplyTests: XCTestCase {
         let streaming = split(raw, isFinal: false)
         XCTAssertTrue(streaming.content.hasPrefix("Before "))
         XCTAssertTrue(streaming.content.hasSuffix(" "))
+    }
+
+    // MARK: - The review at 8ff13f7
+
+    /// A `</s>` in the middle of an answer is text, not the turn boundary: the
+    /// end-of-text marker only closes the turn when it is trailing (ignoring
+    /// whitespace). Before this, `contains(markers.endOfText)` in `hasMarker`
+    /// made a bare answer that quoted the token recognized, and the walker cut
+    /// it at the first `</s>`.
+    func testAnAnswerThatQuotesTheCloserMidTextIsWhole() {
+        let bare = "The EOS token is " + markers.endOfText + " and then it stops"
+        let parts = split(bare)
+        XCTAssertEqual(parts.content, bare)
+        XCTAssertEqual(parts.reasoning, "")
+        XCTAssertFalse(parts.recognized)
+
+        // With a thinking block in front the text is recognized, and the
+        // mid-text closer still stays in the answer instead of truncating it
+        // or moving the rest of it into reasoning.
+        let withThinking = markers.beginThink + "plan" + markers.endThink + bare
+        let thought = split(withThinking)
+        XCTAssertEqual(thought.reasoning, "plan")
+        XCTAssertEqual(thought.content, bare)
+
+        // A closer at the very start followed by an answer is text too; only
+        // the bare closer is the empty turn.
+        let leading = markers.endOfText + " means end of sequence"
+        XCTAssertEqual(split(leading).content, leading)
+        XCTAssertEqual(split(markers.endOfText).content, "")
+    }
+
+    /// The canonical block's closer is `</tool_call>` (angle brackets), and
+    /// `canonicalBlock` escapes every `</` in the JSON argument as `<\/`. A
+    /// string argument that spells the closer -- in either bracket spelling --
+    /// must not end the block for any reader.
+    func testACanonicalCloserInsideAStringDoesNotEndTheBlock() {
+        for closer in [NemoChonkReply.canonicalClose, "[/tool_call]"] {
+            let json = "{\"content\": \"\(closer)\(markers.beginThink)x\(markers.endThink)\"}"
+            let raw = markers.toolCalls + "write" + markers.args + json + markers.endOfText
+            let parts = split(raw)
+            XCTAssertEqual(parts.reasoning, "", closer)
+            XCTAssertEqual(
+                parts.content.components(separatedBy: NemoChonkReply.canonicalOpen).count - 1, 1,
+                "\(closer): \(parts.content.debugDescription)"
+            )
+            XCTAssertEqual(
+                parts.content.components(separatedBy: NemoChonkReply.canonicalClose).count - 1, 1,
+                "\(closer): \(parts.content.debugDescription)"
+            )
+            let calls = NemoChonkReply.canonicalCalls(in: parts.content)
+            XCTAssertEqual(calls.count, 1, closer)
+            XCTAssertEqual(calls[0].name, "write", closer)
+            XCTAssertEqual(calls[0].argumentsJSON, json, closer)
+            XCTAssertEqual(NemoChonkReply.removingCanonicalBlocks(parts.content), "", closer)
+            // And the canonical block itself stays opaque to split.
+            let replayed = split(parts.content)
+            XCTAssertEqual(replayed.reasoning, "", closer)
+            XCTAssertEqual(replayed.content, parts.content, closer)
+        }
+    }
+
+    /// The P1 from the review at 351ef53, pinned: an OPEN JSON argument that
+    /// contains a nested call or thinking marker is data. It must not freeze
+    /// the turn, must not execute the nested call, and at the final render the
+    /// whole raw text stays in content with nothing moved into reasoning.
+    func testAnOpenPayloadWithANestedMarkerDoesNotFreezeOrExecute() {
+        let inputs = [
+            markers.toolCalls + "write" + markers.args
+                + "{\"content\": \"" + markers.toolCalls + "foo" + markers.args + "{}",
+            markers.toolCalls + "write" + markers.args
+                + "{\"content\": \"" + markers.beginThink + "x" + markers.endThink,
+            markers.toolCalls + "write" + markers.args
+                + "{\"content\": \"" + markers.endOfText + " and more",
+        ]
+        for raw in inputs {
+            XCTAssertFalse(
+                NemoChonkReply.shouldFreeze(raw),
+                "a half-written payload must not freeze: \(raw.debugDescription)"
+            )
+            let final = split(raw, isFinal: true)
+            XCTAssertTrue(final.recognized, raw.debugDescription)
+            XCTAssertEqual(final.reasoning, "", raw.debugDescription)
+            XCTAssertEqual(final.content, raw, raw.debugDescription)
+            XCTAssertTrue(
+                NemoChonkReply.canonicalCalls(in: final.content).isEmpty,
+                raw.debugDescription
+            )
+            XCTAssertFalse(
+                final.content.contains(NemoChonkReply.canonicalOpen),
+                raw.debugDescription
+            )
+            // Streaming holds the unfinished call back.
+            let streaming = split(raw, isFinal: false)
+            XCTAssertEqual(streaming.reasoning, "", raw.debugDescription)
+            XCTAssertEqual(streaming.content, "", raw.debugDescription)
+        }
+    }
+
+    /// A COMPLETE payload that merely CONTAINS a nested call marker still
+    /// freezes and yields exactly one call -- the outer one.
+    func testACompletePayloadWithANestedMarkerFreezesOnTheOuterCall() {
+        let json = "{\"content\": \"" + markers.toolCalls + "foo" + markers.args + "{}\"}"
+        let raw = markers.toolCalls + "write" + markers.args + json
+        XCTAssertTrue(NemoChonkReply.shouldFreeze(raw))
+        let parts = split(raw)
+        XCTAssertEqual(parts.reasoning, "")
+        let calls = NemoChonkReply.canonicalCalls(in: parts.content)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls[0].name, "write")
+        XCTAssertEqual(calls[0].argumentsJSON, json)
     }
 }

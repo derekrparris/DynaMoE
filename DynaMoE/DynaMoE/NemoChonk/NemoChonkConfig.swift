@@ -175,6 +175,21 @@ nonisolated struct NemoChonkJSON {
         guard let n = value as? NSNumber else { return false }
         return CFGetTypeID(n) != CFBooleanGetTypeID()
     }
+
+    /// Whether a value is a JSON number with no fractional part that an `Int`
+    /// can hold exactly.
+    ///
+    /// `isNumber` alone accepts `1.5`, and `int(_:)` answers nil for it -- so a
+    /// fractional value in a count field passed the type check and then
+    /// silently decoded to the field's published default.
+    static func isInteger(_ value: Any) -> Bool {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else {
+            return false
+        }
+        let d = n.doubleValue
+        guard d.isFinite else { return false }
+        return Int(exactly: d) != nil
+    }
 }
 
 // MARK: - Block schedule
@@ -1307,12 +1322,16 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
     ///
     /// `null` is how this format spells an ABSENT optional field, so a null is
     /// accepted wherever the published file spells one (and only there: a null
-    /// in a required field is refused by the decoder's own `missingField`).
+    /// in a required field is refused by the decoder's own `missingField`, and a
+    /// null in any other key is refused by `refuseWrongTypes`).
+    ///
+    /// `integer` is a JSON `number` with no fractional part: `jsonType` can
+    /// only say `number`, so the whole-number test is the check's own.
     static let keyTypes: [String: String] = [
         // --- root ---
-        "dim": "number", "n_layers": "number", "head_dim": "number",
-        "hidden_dim": "number", "n_heads": "number", "n_kv_heads": "number",
-        "vocab_size": "number", "max_position_embeddings": "number",
+        "dim": "integer", "n_layers": "integer", "head_dim": "integer",
+        "hidden_dim": "integer", "n_heads": "integer", "n_kv_heads": "integer",
+        "vocab_size": "integer", "max_position_embeddings": "integer",
         "rope_theta": "number", "norm_eps": "number",
         "tied_embeddings": "boolean", "nope": "string", "ffn_type": "string",
         "squared_relu_tanh_clamp_scale": "number", "unemb_logits_in_fp32": "boolean",
@@ -1326,29 +1345,29 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         "quantization": "object", "vision_encoder": "object", "mtp": "object",
         "converted": "object",
         // --- dsa ---
-        "dsa.topk": "number", "dsa.n_heads": "number", "dsa.head_dim": "number",
-        "dsa.rope_head_dim": "number", "dsa.match_nope": "boolean",
+        "dsa.topk": "integer", "dsa.n_heads": "integer", "dsa.head_dim": "integer",
+        "dsa.rope_head_dim": "integer", "dsa.match_nope": "boolean",
         "dsa.ssmax_scaling": "boolean", "dsa.norm_eps": "number",
         "dsa.sharing": "string", "dsa.fp8_indexer": "boolean", "dsa.fp8_kv_cache": "boolean",
         // --- moe ---
-        "moe.expert_parallel": "number", "moe.expert_model_parallel": "number",
-        "moe.route_every_n": "number", "moe.first_k_dense_replace": "number",
-        "moe.num_experts": "number", "moe.num_experts_per_tok": "number",
-        "moe.num_expert_groups": "number", "moe.num_expert_groups_per_tok": "number",
-        "moe.routed_scale": "number", "moe.expert_hidden_dim": "number",
-        "moe.num_shared_experts": "number", "moe.expert_latent_dim": "number",
+        "moe.expert_parallel": "integer", "moe.expert_model_parallel": "integer",
+        "moe.route_every_n": "integer", "moe.first_k_dense_replace": "integer",
+        "moe.num_experts": "integer", "moe.num_experts_per_tok": "integer",
+        "moe.num_expert_groups": "integer", "moe.num_expert_groups_per_tok": "integer",
+        "moe.routed_scale": "number", "moe.expert_hidden_dim": "integer",
+        "moe.num_shared_experts": "integer", "moe.expert_latent_dim": "integer",
         "moe.expert_latent_rms_norm": "boolean", "moe.shortcut_moe_pos1": "boolean",
         "moe.experts_fake_quant": "string", "moe.renorm_strategy": "string",
         "moe.use_load_balancing_bias": "boolean", "moe.router_bias_space": "string",
         // --- gdp ---
-        "gdp.n_qk_heads": "number", "gdp.n_v_heads": "number",
-        "gdp.qk_head_dim": "number", "gdp.v_head_dim": "number",
-        "gdp.conv_kernel_size": "number", "gdp.output_gate": "string",
-        "gdp.num_householder": "number", "gdp.decay": "object",
+        "gdp.n_qk_heads": "integer", "gdp.n_v_heads": "integer",
+        "gdp.qk_head_dim": "integer", "gdp.v_head_dim": "integer",
+        "gdp.conv_kernel_size": "integer", "gdp.output_gate": "string",
+        "gdp.num_householder": "integer", "gdp.decay": "object",
         "gdp.decay.activation": "string", "gdp.decay.lower_bound": "null",
         // --- residual ---
         "residual.wide_residual": "object", "residual.residual_discount": "null",
-        "residual.wide_residual.num_residuals": "number",
+        "residual.wide_residual.num_residuals": "integer",
         "residual.wide_residual.wide_embedding": "boolean",
         "residual.wide_residual.write_init_scale": "number",
         "residual.wide_residual.retention": "object",
@@ -1358,27 +1377,27 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         "quantization.qscheme_act": "string", "quantization.qformat_weight": "string",
         "quantization.qdynamic_act": "boolean", "quantization.qscheme_weight": "string",
         "quantization.use_ue8m0_for_qscales": "boolean",
-        "quantization.block_size_out": "number", "quantization.block_size_in": "number",
+        "quantization.block_size_out": "integer", "quantization.block_size_in": "integer",
         "quantization.quantize_kv_a": "boolean", "quantization.qformat_act": "string",
         "quantization.quantize_attn_projections": "boolean",
         "quantization.quantize_indexer_q_projection": "boolean",
         // --- vision_encoder ---
-        "vision_encoder.image_token_id": "number",
-        "vision_encoder.image_break_token_id": "number",
-        "vision_encoder.image_end_token_id": "number",
-        "vision_encoder.intermediate_size": "number",
-        "vision_encoder.num_hidden_layers": "number",
-        "vision_encoder.num_attention_heads": "number",
+        "vision_encoder.image_token_id": "integer",
+        "vision_encoder.image_break_token_id": "integer",
+        "vision_encoder.image_end_token_id": "integer",
+        "vision_encoder.intermediate_size": "integer",
+        "vision_encoder.num_hidden_layers": "integer",
+        "vision_encoder.num_attention_heads": "integer",
         "vision_encoder.mm_projector_id": "string",
-        "vision_encoder.spatial_merge_size": "number",
-        "vision_encoder.hidden_size": "number", "vision_encoder.num_channels": "number",
-        "vision_encoder.image_size": "number", "vision_encoder.max_image_size": "number",
-        "vision_encoder.patch_size": "number", "vision_encoder.rope_theta": "number",
+        "vision_encoder.spatial_merge_size": "integer",
+        "vision_encoder.hidden_size": "integer", "vision_encoder.num_channels": "integer",
+        "vision_encoder.image_size": "integer", "vision_encoder.max_image_size": "integer",
+        "vision_encoder.patch_size": "integer", "vision_encoder.rope_theta": "number",
         "vision_encoder.add_pre_mm_projector_layer_norm": "boolean",
         "vision_encoder.adapter_bias": "boolean",
         "vision_encoder.projector_gelu_tanh_approximate": "boolean",
         // --- mtp ---
-        "mtp.n_layers": "number", "mtp.depth": "number", "mtp.ragged_attention": "null",
+        "mtp.n_layers": "integer", "mtp.depth": "integer", "mtp.ragged_attention": "null",
         "mtp.target_activation_layers": "string", "mtp.norm_strategy": "string",
         "mtp.dspark": "null", "mtp.is_moe": "boolean", "mtp.nope": "string",
         "mtp.shortcut_moe": "boolean", "mtp.dsa": "object",
@@ -1398,26 +1417,53 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         return "other"
     }
 
-    /// Refuses every present, non-null key whose JSON type is not the one the
-    /// published file carries.
+    /// Refuses every present key whose JSON type is not the one the published
+    /// file carries, and every integer key whose number is not a whole number.
     ///
     /// Walks the nested blocks the decoder reads (`dsa`, `moe`, `gdp`,
     /// `gdp.decay`, `residual`, `residual.wide_residual`,
     /// `residual.wide_residual.retention`, `quantization`, `vision_encoder`,
     /// `mtp`, `converted`). A key that is ABSENT is fine (it decodes to the
-    /// published default); a key that is `null` is fine (that is how the format
-    /// spells an absent optional); a key of the wrong type is refused by name.
+    /// published default). A key that is `null` is fine ONLY where the
+    /// published file spells `null` (`keyTypes[path] == "null"`); anywhere else
+    /// null is a value of the wrong type and is refused by name rather than
+    /// silently taking the default. A key of the wrong type is refused by name,
+    /// and so is a fractional number in a field the published file carries as
+    /// an integer: both are JSON `number`, so the type alone cannot tell
+    /// `num_expert_groups: 1.5` from `1`.
     static func refuseWrongTypes(in root: NemoChonkJSON) throws {
+        func describe(_ expected: String) -> String {
+            guard let first = expected.first else { return expected }
+            return "aeiou".contains(first) ? "an \(expected)" : "a \(expected)"
+        }
         func check(_ json: NemoChonkJSON, _ prefix: String) throws {
             for (key, value) in json.raw {
                 let path = prefix.isEmpty ? key : "\(prefix).\(key)"
                 guard let expected = keyTypes[path] else { continue }
-                if value is NSNull { continue }
+                if value is NSNull {
+                    guard expected == "null" else {
+                        throw NemoChonkConfigError.invalidField(
+                            path,
+                            "null: must be \(describe(expected)), not a null"
+                        )
+                    }
+                    continue
+                }
                 let actual = jsonType(value)
+                if expected == "integer" {
+                    guard NemoChonkJSON.isInteger(value) else {
+                        throw NemoChonkConfigError.invalidField(
+                            path,
+                            actual == "number"
+                                ? "number: must be an integer, not a fractional number"
+                                : "\(actual): must be an integer, not a \(actual)"
+                        )
+                    }
+                    continue
+                }
                 guard actual == expected else {
                     throw NemoChonkConfigError.invalidField(
-                        path,
-                        "\(actual): must be a \(expected), not a \(actual)"
+                        path, "\(actual): must be a \(expected), not a \(actual)"
                     )
                 }
             }
@@ -1460,10 +1506,11 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         ) throws {
             guard let value = json.raw[key], !(value is NSNull) else { return }
             guard isExpected(value) else {
+                let actual = NemoChonkJSON.typeName(value)
+                let want = expected == "integer" ? "an integer" : "a \(expected)"
                 throw NemoChonkConfigError.invalidField(
                     field,
-                    "\(NemoChonkJSON.typeName(value)): must be a \(expected), "
-                        + "not a \(NemoChonkJSON.typeName(value))"
+                    "\(actual): must be \(want), not a \(actual)"
                 )
             }
         }
@@ -1521,7 +1568,7 @@ nonisolated public struct NemoChonkConfig: Sendable, Equatable {
         if let moe = root.object("moe") {
             for key in ["expert_parallel", "expert_model_parallel"] {
                 try requireType(
-                    moe, key, "moe.\(key)", NemoChonkJSON.isNumber, "number"
+                    moe, key, "moe.\(key)", NemoChonkJSON.isInteger, "integer"
                 )
                 guard let value = moe.int(key) else { continue }
                 if value != 1 {

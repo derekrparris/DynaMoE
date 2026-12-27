@@ -408,7 +408,10 @@ nonisolated public struct NemoChonkPrompt: Sendable {
             guard !tool.name.isEmpty else { throw NemoChonkPromptError.emptyToolName }
             // A NAME is matched against the executor's registry exactly, so it
             // cannot be neutralized: a name that spells a marker is refused.
-            let safeName = escaped(tool.name)
+            // `includingImagePlaceholder` is true here too: `[IMG]` in a name
+            // is a literal that would tokenize to the image id and make the
+            // engine's placeholder-count check refuse every turn.
+            let safeName = escaped(tool.name, includingImagePlaceholder: true)
             guard safeName == tool.name else {
                 throw NemoChonkPromptError.markerInToolName(tool.name)
             }

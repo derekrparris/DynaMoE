@@ -1813,10 +1813,13 @@ nonisolated public final class NemoChonkMetalForward: NemoChonkPositionForward, 
     /// is not safe from inside a failed block's catch (the queue may still hold
     /// the failed work). Dropping the position and the token history is what
     /// makes the next turn re-prefill from position 0: `reusablePrefix` answers
-    /// 0 for an empty history, and every position-taking entry point refuses a
-    /// position that is not `storedPositions` (0). The stale state is then
-    /// overwritten by the next block's own writes before it is read.
-    private func invalidateSequence() {
+    /// 0 for an empty history, every position-taking entry point refuses a
+    /// position that is not `storedPositions` (0), and `NemoChonkTurnRunner.run`
+    /// calls `reset()` (which zeroes the state) when the reusable prefix is 0.
+    ///
+    /// Internal rather than private so `NemoChonkDeviceResumeTests` can pin
+    /// the state it drops without provoking a GPU error.
+    func invalidateSequence() {
         storedPositions = 0
         tokenHistory.removeAll(keepingCapacity: true)
         replayCursor = 0

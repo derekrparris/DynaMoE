@@ -153,24 +153,39 @@ nonisolated public struct NemoChonkPreflight: Sendable, Equatable {
             // resolved file or every complete snapshot reads as truncated.
             let resolved = url.resolvingSymlinksInPath()
             // The resolved target must still be inside the snapshot's own hub
-            // directory, or a blob in the hub's OWN `blobs` directory that the
+            // directory, or a blob in the hub's OWN blobs store that the
             // snapshot links to. The old test was a bare string prefix
             // (`hasPrefix(snapshotResolved)`) plus `contains("/blobs")`: a
             // sibling directory sharing the prefix, or any path with `/blobs/`
             // anywhere in its parent, passed. Compare PATH COMPONENTS, and
-            // derive the blobs directory from the snapshot's own hub layout
-            // (`snapshots/<rev>` -> `../../blobs`).
+            // derive the blobs directories from the snapshot's own hub layout.
+            //
+            // There are TWO blobs directories in the cache layout this app runs
+            // against: the repo's own (`<repo>/blobs/<sha>`, which holds the
+            // snapshot's symlinks) and the content-addressed store those entries
+            // link to (`<hub>/blobs/<two hex>/<sha>`, the actual file). Both are
+            // the hub's own store; a sibling of the snapshot is not.
             let snapshotResolved = snapshotDir.resolvingSymlinksInPath()
             let resolvedPath = resolved.standardizedFileURL.path
             let snapshotPath = snapshotResolved.standardizedFileURL.path
-            let insideSnapshot = resolvedPath == snapshotPath
-                || resolvedPath.hasPrefix(snapshotPath + "/")
-            let hubRoot = snapshotResolved
+            func isInside(_ path: String, _ root: String) -> Bool {
+                path == root || path.hasPrefix(root + "/")
+            }
+            let insideSnapshot = isInside(resolvedPath, snapshotPath)
+            let repoRoot = snapshotResolved
                 .deletingLastPathComponent()   // snapshots
-                .deletingLastPathComponent()   // hub root
-            let blobsPath = hubRoot.appendingPathComponent("blobs").standardizedFileURL.path
-            let resolvedParent = resolved.deletingLastPathComponent().standardizedFileURL.path
-            let insideOwnBlobs = resolvedParent == blobsPath
+                .deletingLastPathComponent()   // the repo directory
+            let repoBlobsPath = repoRoot.appendingPathComponent("blobs")
+                .standardizedFileURL.path
+            // The hub-global CAS store sits beside the `models--...` repo
+            // directories (`<hub>/blobs/<two hex>/<sha>`); only look for it when
+            // the snapshot really is in a hub repo.
+            let hubBlobsPath: String? = repoRoot.lastPathComponent.hasPrefix("models--")
+                ? repoRoot.deletingLastPathComponent()
+                    .appendingPathComponent("blobs").standardizedFileURL.path
+                : nil
+            let insideOwnBlobs = isInside(resolvedPath, repoBlobsPath)
+                || (hubBlobsPath.map { isInside(resolvedPath, $0) } ?? false)
             if !insideSnapshot && !insideOwnBlobs {
                 issues.append("\(shard) resolves outside the snapshot directory")
                 continue

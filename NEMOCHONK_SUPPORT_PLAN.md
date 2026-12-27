@@ -261,45 +261,45 @@ heads, `patch_size` 14, `image_size` 1540, `spatial_merge_size` 2,
 
 ### 3.1 Files
 
-`DynaMoE/DynaMoE/NemoChonk/` — 17 files, 13,567 lines:
+`DynaMoE/DynaMoE/NemoChonk/` — 17 files, 13,711 lines:
 
 | File | Lines | Responsibility |
 |---|---|---|
-| `NemoChonkConfig.swift` | 1,545 | Strict `params.json` decoder, block schedule, cache-size formulas, the fail-closed value pass |
+| `NemoChonkConfig.swift` | 1,592 | Strict `params.json` decoder, block schedule, cache-size formulas, the fail-closed value pass |
 | `NemoChonkWeights.swift` | 361 | Name-based tensor catalog, `requiredTensors`, `validate` |
 | `NemoChonkElement.swift` | 237 | BF16 / E4M3 / UE8M0 / E2M1 nibble formats and rounding |
 | `NemoChonkSnapshotWeights.swift` | 448 | `NemoChonkWeightSource` over the mapped shards, bounded matrix cache |
 | `NemoChonkForward.swift` | 1,091 | The 40-block host reference graph |
-| `NemoChonkPreflight.swift` | 242 | Prompt fit, vision tower presence, shard truncation |
+| `NemoChonkPreflight.swift` | 257 | Prompt fit, vision tower presence, shard truncation |
 | `NemoChonkConformance.swift` | 190 | 14 numeric-rule gates |
-| `NemoChonkPrompt.swift` | 652 | v15 prompt renderer, `NemoChonkEffort` |
-| `NemoChonkReply.swift` | 735 | v15 reply splitter (append-only walker) |
+| `NemoChonkPrompt.swift` | 655 | v15 prompt renderer, `NemoChonkEffort` |
+| `NemoChonkReply.swift` | 781 | v15 reply splitter (append-only walker) |
 | `NemoChonkTurn.swift` | 541 | Turn runner over a position-forward protocol, including the head skip and the prefill block |
-| `NemoChonkEngine.swift` | 103 | Budget arithmetic: per-position bytes, fixed state, affordable context (delegates to the plan) |
+| `NemoChonkEngine.swift` | 119 | Budget arithmetic: per-position bytes, fixed state, affordable context (delegates to the plan) |
 | `NemoChonkExpertArena.swift` | 1,225 | The 47.92 GB routed-expert arena: wired slots fed by `pread`, capacity rule, miss-composition counters |
 | `NemoChonkMemoryPlan.swift` | 524 | Cache and arena sizing from the checkpoint's own geometry |
-| `NemoChonkMetalForward.swift` | 4,226 | The device graph: 40 `nemo_*` kernels, the 16-byte staging rule, the block schedule on the GPU, the slot-major block path (`forwardBlock`), the stage-timing instrument |
+| `NemoChonkMetalForward.swift` | 4,243 | The device graph: 40 `nemo_*` kernels, the 16-byte staging rule, the block schedule on the GPU, the slot-major block path (`forwardBlock`), the stage-timing instrument |
 | `NemoChonkToolDialect.swift` | 185 | The v15 call contract (`[TOOL_CALLS]name[ARGS]{json}`), freeze predicate |
 | `NemoChonkVision.swift` | 885 | The Pixtral tower from the checkpoint's own vision tensors |
 | `NemoChonkVisionBinding.swift` | 377 | Pixels, tiles, the image token grid, span pricing and the encoded-span cache |
 
-Tests — 23 files, 277 cases:
+Tests — 23 files, 289 cases:
 
 | File | Cases | What it pins |
 |---|---|---|
-| `NemoChonkPromptTests.swift` | 48 | 12 verbatim renderings from mistral-common 1.13.1, 5 token-id goldens, Python JSON spelling (including the integral-double distinction), empty-tool-name refusal, the effort ladder (`offered` / `chosen`), the server-path precedence |
-| `NemoChonkReplyTests.swift` | 20 | thinking/answer split, canonical call blocks, append-only across every prefix, the closer shed once, the gesture guard's marker-built regex |
+| `NemoChonkPromptTests.swift` | 50 | 12 verbatim renderings from mistral-common 1.13.1, 5 token-id goldens, Python JSON spelling (including the integral-double distinction), empty-tool-name refusal, the effort ladder (`offered` / `chosen`), the server-path precedence, the config type schema (fractional integers, nulls) |
+| `NemoChonkReplyTests.swift` | 24 | thinking/answer split, canonical call blocks, append-only across every prefix, the closer shed once, the gesture guard's marker-built regex, mid-text closer data, open-payload nested markers, canonical-closer round trip |
 | `NemoChonkTurnTests.swift` | 15 | EOS, cap, stop sequence, cancellation, tool freeze, empty prompt, prompt-too-long, position arithmetic, the head skip, image turns never resuming a prefix |
-| `NemoChonkFormatterTests.swift` | 21 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result, the canonical reasoning echo round-trip, raw-generation verbatim replay and session round-trip |
+| `NemoChonkFormatterTests.swift` | 23 | `ChatPromptFormatter` v15 branch: plain, effort, system+tools, replay, tool result, the canonical reasoning echo round-trip, raw-generation verbatim replay and session round-trip, canonical-closer replay, template-spelled echoed object arguments |
 | `NemoChonkHostForwardTests.swift` | 1 | The host forward against the NumPy reference dump (opt-in, 83 s) |
-| `NemoChonkEngineTests.swift` | 13 | Phase 3: budget arithmetic, freeze predicate, the launch branch, the real turn (opt-in, 102 s) |
+| `NemoChonkEngineTests.swift` | 16 | Phase 3: budget arithmetic, freeze predicate, the launch branch, the bridge's 32,768 ceiling and the engine's clamp, the truncated-shard refusal on the NemoChonk branch, the real turn (opt-in, 102 s) |
 | `NemoChonkElementTests.swift` | 15 | BF16 round-to-nearest-even, E4M3 symmetry/saturation/idempotence, the UE8M0 byte, the E2M1 nibble order |
 | `NemoChonkMemoryPlanTests.swift` | 9 | Cache and arena sizing, the affordable context, host decoded-matrix and vision-float charges, catalog-less fallback parity |
 | `NemoChonkPrefixReuseTests.swift` | 7 | Prefix reuse, rollback, the commit count |
 | `NemoChonkExpertArenaTests.swift` | 7 | The arena's capacity rule and its measured hit rate (opt-in) |
 | `NemoChonkExpertReuseTests.swift` | 2 | Expert reuse across a visit (opt-in) |
 | `NemoChonkDeviceParityTests.swift` | 9 | Device against host at every block (opt-in); the block path against the per-position path and a block of one bit-identical to `forwardToken` (opt-in); the grouped expert schedule with the arena installed bit-identical to the per-group one, and dispatching fewer kernels (opt-in); the group reduce's selection-order arithmetic, the kernel list and the 16-byte staging rule need no checkpoint |
-| `NemoChonkDeviceResumeTests.swift` | 2 | Follow-up and cancelled-turn resume on the device graph (opt-in) |
+| `NemoChonkDeviceResumeTests.swift` | 3 | Follow-up and cancelled-turn resume on the device graph, and an invalidated sequence starting fresh (opt-in) |
 | `NemoChonkPreparationWindowTests.swift` | 2 | The `.preparing` / `.registering` window a model switch waits for |
 | `NemoChonkToolDialectTests.swift` | 20 | The v15 call contract, canonicalization, the freeze predicate |
 | `NemoChonkToolTurnTests.swift` | 12 | Real tool turns and multi-step agent continuations (opt-in) |
@@ -2748,6 +2748,157 @@ marker `/tmp/dynamoe_nemochonk_turn` is absent), and
 shape changed except the MXFP4 reduce, which the new no-checkpoint gate and
 both schedule-parity gates cover). The two `CloudAgentBackendLogicTests` real
 cloud runs were skipped (no cloud opt-in marker), as expected off the network.
+
+### The PR #144 review at `8ff13f7`: the closer that was not square, the fractional integer, and the missing P1 gate
+
+The review of `8ff13f7` raised three P2s and a P3/nit list. Two of the three
+P2s were real defects; the first did not reproduce, and chasing the review's
+coverage gaps uncovered two more real bugs in code the review could only
+reach by reading.
+
+**P2 — "a `[/tool_call]` inside a canonical block's JSON argument ends the
+block early": did not reproduce.** The finding's premise was that the
+canonical closer is `[/tool_call]` with square brackets. `canonicalClose` is
+`</tool_call>` (angle brackets), and it begins with `</` — which
+`canonicalBlock` escapes to `<\/` through `applyingCanonicalEscape` before the
+JSON is written into the block. The reviewer's file view had stripped angle
+brackets from the source it read, so every `<tool_call>` in its quote appears
+square-bracketed (its quote of `AgentHarness.parseToolCalls`'s regex shows the
+same stripping). Every reader (`canonicalBlockEnd`, `nextMarker`,
+`canonicalCalls`, `removingCanonicalBlocks`) therefore finds the real closer,
+and a square `[/tool_call]` is ordinary text that never terminates anything
+(the only production code that produces that spelling is `PromptMarkers`
+substituting untrusted text). Two new gates pin it at HEAD and both pass:
+`testACanonicalCloserInsideAStringDoesNotEndTheBlock` (runs `</tool_call>` and
+`[/tool_call]` through `split` -> `canonicalCalls` -> `removingCanonicalBlocks`
+-> `split` replay) and
+`testACanonicalCloserInsideAStringReRendersToTheModelsBytes` (the same through
+`formatConversation`). No production change was needed for this item.
+
+**P2 — `refuseWrongTypes` accepted fractional numbers for integer fields.**
+`keyTypes` typed every integer field as `"number"`, so `1.5` passed
+`jsonType`, and `NemoChonkJSON.int`'s `Int(exactly:)` then answered nil and the
+field fell back to its published default. `keyTypes` now marks integer fields
+`"integer"`; `NemoChonkJSON.isInteger` requires a finite `NSNumber` that
+`Int(exactly:)` holds; `refuseWrongTypes` refuses a fractional number there;
+and `refuseUnreadRootValues` checks `moe.expert_parallel` /
+`expert_model_parallel` with the same predicate. Gate:
+`testAFractionalNumberInAnIntegerFieldIsRefusedByName` (12 fields, including
+`moe.num_expert_groups: 1.5`, `quantization.block_size_in: 1.5`,
+`dsa.rope_head_dim: 1.5`, `vision_encoder.image_size: 1.5`, plus a
+whole-number-double control `64.0`).
+
+**P3 — null was accepted in every key.** `refuseWrongTypes` skipped `NSNull`
+unconditionally while its doc and `keyTypes` said null is the published
+spelling only where the file spells one. It now refuses null unless
+`keyTypes[path] == "null"`. Gate:
+`testANullInANonNullFieldIsRefusedByName` (with the published-null positive
+control).
+
+**P2 — the P1 had no regression test.** Added:
+`testAnOpenPayloadWithANestedMarkerDoesNotFreezeOrExecute` (a nested
+`[TOOL_CALLS]foo[ARGS]{}`, `[THINK]x[/THINK]` or `</s>` inside an open JSON
+string: `shouldFreeze` false, final content is the whole raw text, reasoning
+empty, no canonical block, streaming holds it) and
+`testACompletePayloadWithANestedMarkerFreezesOnTheOuterCall` (a complete
+payload carrying the nested marker freezes and yields the outer call only).
+
+**P3 — `[IMG]` in a tool name was not refused.** `toolDeclarationBlock`'s name
+guard called `escaped(tool.name)` without `includingImagePlaceholder: true`, so
+an MCP tool named `x[IMG]` passed as itself and would tokenize to the image
+id. The guard now passes true, so it is refused as `markerInToolName`;
+`testAToolNameThatSpellsAMarkerIsRefused` covers it.
+
+**P3 — a mid-answer `</s>` truncated a bare answer.** `hasMarker` counted an
+end-of-text marker anywhere, so `split("The EOS token is </s> and then it
+stops")` returned `"The EOS token is "`. `endsWithEndOfText` /
+`isTrailingEndOfText` now treat `</s>` as the turn's closer ONLY when nothing
+but whitespace follows it; a mid-text `</s>` is carried through as text, and the
+leading-`</s>` empty-turn return and the walker's break share the same rule.
+Gates: `testAnAnswerThatQuotesTheCloserMidTextIsWhole`, plus two mid-text inputs
+in the append-only gate. A trailing closer (`Hello</s>`) is still shed once
+(`testAnAnswerThatEndsWithTheCloserShedsItOnce`).
+
+**P3 — the echoed object `arguments` fallback used the wrong JSON spelling.**
+`nemoChonkEchoedToolCalls` re-encoded an object `arguments` with
+`JSONSerialization` (compact, no spaces). It now uses
+`NemoChonkPrompt.pythonJSON(MCPJSONValue(any:))`, the template's `", "` / `": "`
+spelling with sorted keys, while an empty or non-container value still falls
+back to `{}`. Gate:
+`testAnEchoedObjectArgumentsLineUsesTheTemplatesSpelling`.
+
+**P3 — HF `bos_token_id` / `eos_token_id` / `special_token_id` rebuilt the
+whole vocabulary per call.** All three did `tokenizer.get_vocab(true).get(...)`,
+and `get_vocab` clones every token into a fresh `HashMap` on each call. They
+now use `tokenizer.token_to_id(...)`, which checks the added vocabulary and
+the model directly. Rust gate:
+`test_hf_special_token_ids_are_looked_up_directly` (a WordLevel tokenizer
+with added tokens above the model vocab; `cargo test` 38/38).
+
+**Coverage gaps — and two real bugs found by closing them.**
+- `testTheBridgePublishesTheProvisionedCeiling` pins
+  `ModelConfig.nemoChonkBridge`'s `maxPositionEmbeddings == 32_768` (and
+  `declaredMaxPositionEmbeddings`, and `policyMaxRows`). The engine's clamp is
+  now `NemoChonkContextBudget.policyCeilingRows(for:)`, so the same test pins
+  it against a config declaring 1,048,576. `bridgedConfig()` in
+  `NemoChonkEngineTests` now calls the real bridge instead of decoding a
+  stand-in `ModelConfig`.
+- **The hoisted shard check was in the wrong branch.** `74ee4dd` put
+  `NemoChonkPreflight.shardIssues` inside the INKLING 2 branch of
+  `CompletionEngine.launchTurn`, so no NemoChonk turn ever reached it — a
+  truncated checkpoint was as unchecked on the device path as before the fix.
+  It is moved into the NemoChonk branch, and `configure` clears
+  `nemoChonkShardsCheckedPath`. Gate:
+  `testATruncatedShardIsRefusedOnTheNemoChonkBranch` (a truncated shard is
+  refused by name; the complete-shard control reaches catalog validation).
+- **The containment rule rejected the real hub layout.** Even in the right
+  branch, `shardIssues` accepted only a direct child of the repo's own `blobs`
+  directory, while this machine's hub stores bytes under the hub-global CAS
+  path `hub/blobs/<two hex>/<sha256>` (the repo entry is a symlink to it).
+  Every real NemoChonk snapshot was therefore refused as "resolves outside the
+  snapshot directory". The check now does path-component containment in both
+the repo's own `blobs` directory and the hub-global `blobs` store (the latter
+  only when the repo directory is `models--...`), and still refuses a sibling
+  of the snapshot. Gates:
+  `testAShardResolvingIntoTheHubsOwnBlobsDirectoryIsAccepted`,
+  `testAShardResolvingIntoTheHubsGlobalBlobStoreIsAccepted` (with the sibling
+  control).
+- `testAnInvalidatedSequenceDropsItsStateAndTheNextTurnStartsFresh` pins
+  `NemoChonkMetalForward.invalidateSequence()` (now internal rather than
+  private): stored position 0, empty token history and selections, zero
+  reusable prefix, and — after the `reset()` the turn runner performs for a
+  zero reusable prefix — logits equal to a fresh executor.
+
+**P3 — stale doc.** `CompletionEngine.tokenizeOrdinary` now says the HF arm
+runs a clone with an EMPTY added-token vocabulary, matching the generated FFI
+doc.
+
+**P3 — `MCPJSONValue(any:)` affects every MCP consumer.** Ran the whole
+`MCPTests` file: **143 executed, 0 failures**.
+
+**The tally.**
+
+| Check | Result |
+|---|---|
+| `cd core && cargo test` | **38 passed, 0 failed** (was 37; the new `test_hf_special_token_ids_are_looked_up_directly`) |
+| Fast NemoChonk suites (14 classes: Conformance 3, Element 12, Engine 16, Formatter 23, ImageToken 1, MemoryPlan 9, PreparationWindow 2, PrefixReuse 7, Prompt 50, Reply 24, ToolDialect 20, Turn 15, Vision 19, VisionBinding 8) | **209 executed, 1 skipped, 0 failures** (the skip is the opt-in `testARealTurnRunsThroughTheEngine`) |
+| Device batch (DeviceParity 9, DeviceResume 3, ExpertArena 7, ExpertReuse 2) | **21 executed, 0 failures** |
+| `NemoChonkReleaseGateTests` | **7/7** (77 s) |
+| `NemoChonkToolTurnTests` | **12/12** (439 s) |
+| `NemoChonkStageTimingTests` | **27/27** (740 s; the full suite, not only the `reset()` re-run) |
+| `MCPTests` (18 classes) | **143 executed, 0 failures** |
+| `build-for-testing` (`SWIFT_OPTIMIZATION_LEVEL=-O`) | **TEST BUILD SUCCEEDED** |
+| `Tools/plan_lint.py` / `nemochonk_goldens.py --selftest` | **0 findings** / **selftest ok** |
+
+**Not verified — please read before merging.** Skipped:
+`NemoChonkHostForwardTests` (the NumPy dump `/tmp/nemochonk_host_goldens.json` is
+absent on this machine) and
+`NemoChonkEngineTests/testARealTurnRunsThroughTheEngine` (the opt-in marker
+`/tmp/dynamoe_nemochonk_turn` is absent). Not run: `NemoChonkVisionGateTests`
+(the opt-in real image turns) and `NemoChonkKernelThroughputTests` (the
+opt-in measurement table; no kernel changed in this round).
+`CloudAgentBackendLogicTests`' real-cloud runs were not run (no cloud opt-in
+marker).
 
 ### What is left
 

@@ -94,8 +94,12 @@ nonisolated public enum NemoChonkReply {
             )
         }
         // A turn that ended before it wrote anything: the EOS is the first
-        // token. It is not an unrecognized frame -- the marker CLOSES the turn.
-        if rest.hasPrefix(markers.endOfText) {
+        // token and the last thing in the text. It is not an unrecognized frame
+        // -- the marker CLOSES the turn. A `</s>` followed by more answer text
+        // is prose (the model writing about the token), so it falls through to
+        // the walker instead of emptying the turn.
+        if rest.hasPrefix(markers.endOfText),
+           isTrailingEndOfText(in: text, from: head, markers: markers) {
             return NemoChonkReplyParts(
                 reasoning: "", content: "", recognized: true, isThinking: false
             )
@@ -119,11 +123,15 @@ nonisolated public enum NemoChonkReply {
         let hasMarker = rest.hasPrefix(markers.beginThink) || rest.hasPrefix(markers.toolCalls)
             || rest.contains(markers.beginThink) || rest.contains(markers.toolCalls)
             || rest.contains(markers.endThink)
-            // An end-of-text marker anywhere closes the turn: `Hello</s>` is
+            // A TRAILING end-of-text marker closes the turn: `Hello</s>` is
             // this family's rendering with its closer, so the walker must drop
             // the closer rather than hand the whole string back as unrecognized
-            // text that a renderer would then close a SECOND time.
-            || rest.contains(markers.endOfText)
+            // text that a renderer would then close a SECOND time. A `</s>`
+            // followed by more answer text is data -- the model writing about
+            // the token -- so it must not make the rest look like this family's
+            // framing (`split("The EOS token is </s> and then it stops")`
+            // used to truncate at the marker).
+            || endsWithEndOfText(rest, markers: markers)
             // A canonical `[tool_call]` block is this family's own rendering
             // too (the splitter writes it, and the history rebuild replays it):
             // a block with no other marker in it is recognized so its calls are
@@ -149,9 +157,18 @@ nonisolated public enum NemoChonkReply {
         var cursor = head
         walk: while cursor < text.endIndex {
             let rest = text[cursor...]
-            // The end-of-text marker closes the turn: nothing after it is this
-            // turn's text.
-            if rest.hasPrefix(markers.endOfText) { break }
+            // A TRAILING end-of-text marker closes the turn: nothing after it
+            // is this turn's text. A `</s>` in the middle of an answer is
+            // data (the model writing about the token), so it is carried
+            // through as text instead of truncating the answer -- and
+            // carrying it keeps the reduction append-only, because every
+            // frame before it emitted the prefix ahead of the marker.
+            if rest.hasPrefix(markers.endOfText) {
+                if isTrailingEndOfText(in: text, from: cursor, markers: markers) { break }
+                content += markers.endOfText
+                cursor = text.index(cursor, offsetBy: markers.endOfText.count)
+                continue
+            }
             // A canonical `[tool_call]...[/tool_call]` block is OPAQUE: its
             // argument JSON is data, so a `[THINK]` or `[TOOL_CALLS]` spelled
             // inside a string argument is not structure. Without this the
@@ -287,11 +304,36 @@ nonisolated public enum NemoChonkReply {
         return false
     }
 
+    /// Whether `text` ends with `markers.endOfText`, ignoring trailing
+    /// whitespace. A turn's closer is the LAST thing it wrote; a `</s>` inside
+    /// an answer is the model writing about the token, not a turn boundary.
+    static func endsWithEndOfText(
+        _ text: Substring, markers: NemoChonkPromptMarkers
+    ) -> Bool {
+        var end = text.endIndex
+        while end > text.startIndex, text[text.index(before: end)].isWhitespace {
+            end = text.index(before: end)
+        }
+        return text[..<end].hasSuffix(markers.endOfText)
+    }
+
+    /// Whether the end-of-text marker at `start` is this turn's closer: nothing
+    /// but whitespace follows it.
+    static func isTrailingEndOfText(
+        in text: String, from start: String.Index, markers: NemoChonkPromptMarkers
+    ) -> Bool {
+        guard text[start...].hasPrefix(markers.endOfText) else { return false }
+        let after = text.index(start, offsetBy: markers.endOfText.count)
+        return text[after...].allSatisfy { $0.isWhitespace }
+    }
+
     /// The index of the next structural marker at or after `start`, or the end.
     ///
     /// `[/THINK]` is a candidate too: the walker drops a stray closer, and a
     /// call body cut short by one ends there rather than swallowing the rest of
-    /// the turn.
+    /// the turn. `</s>` is a candidate as well, and the walker decides whether
+    /// it is the turn's closer or text the model wrote about the token (only a
+    /// TRAILING one closes the turn).
     static func nextMarker(
         in text: String, from start: String.Index, markers: NemoChonkPromptMarkers
     ) -> String.Index {
@@ -326,13 +368,17 @@ nonisolated public enum NemoChonkReply {
         return text.endIndex
     }
 
-    /// The index just past a canonical `[tool_call]...[/tool_call]` block that
+    /// The index just past a canonical `<tool_call>...</tool_call>` block that
     /// starts at `start`, or nil when no block starts there.
     ///
-    /// The block's own `</` escape is what makes the first `[/tool_call]`
-    /// after the opener the real closer: `canonicalBlock` writes `</` as
-    /// `<\/` inside the argument JSON, so a string argument cannot end the
-    /// block early.
+    /// `canonicalClose` is `</tool_call>` (angle brackets), and it begins with
+    /// `</`: `canonicalBlock` writes every `</` in the argument JSON as
+    /// `<\/`, so a string argument containing `</tool_call>` or `</function>`
+    /// is escaped and cannot end the block early. The first literal
+    /// `</tool_call>` after the opener is therefore the real closer. The
+    /// square-bracket spelling `[/tool_call]` is ordinary text (it is what
+    /// `PromptMarkers` substitutes for untrusted text) and never terminates a
+    /// block.
     static func canonicalBlockEnd(in text: String, from start: String.Index) -> String.Index? {
         guard text[start...].hasPrefix(canonicalOpen) else { return nil }
         let bodyStart = text.index(start, offsetBy: canonicalOpen.count)

@@ -232,4 +232,55 @@ final class NemoChonkDeviceResumeTests: XCTestCase {
             "a cancelled turn must resume exactly its committed prefix: max abs \(difference)"
         )
     }
+
+    /// An error path invalidates the sequence without zeroing the buffers: the
+    /// next turn must see an empty sequence (`reusablePrefix` 0,
+    /// `storedPositions` 0, no stale selections) and, after the `reset()` the
+    /// turn runner performs for a zero reusable prefix, compute the same
+    /// logits as a fresh executor.
+    func testAnInvalidatedSequenceDropsItsStateAndTheNextTurnStartsFresh() throws {
+        guard FileManager.default.fileExists(atPath: Self.optInMarker) else {
+            throw XCTSkip("opt-in: touch \(Self.optInMarker) to run the real-checkpoint gate")
+        }
+        let loaded = try load()
+        let forward = try makeForward(loaded)
+        forward.reset()
+        _ = try forward.forwardBlock(tokens: Self.prompt, needsLogits: false)
+        XCTAssertEqual(forward.storedPositions, Self.prompt.count)
+        XCTAssertEqual(
+            forward.reusablePrefix(
+                proposedPrefix: Self.prompt.count, promptTokenIds: Self.prompt + [21424]
+            ),
+            Self.prompt.count
+        )
+        XCTAssertFalse(forward.routerSelections.isEmpty)
+        XCTAssertFalse(forward.indexerSelections.isEmpty)
+
+        forward.invalidateSequence()
+        XCTAssertEqual(forward.storedPositions, 0)
+        XCTAssertTrue(forward.tokenHistory.isEmpty)
+        XCTAssertTrue(forward.routerSelections.isEmpty)
+        XCTAssertTrue(forward.indexerSelections.isEmpty)
+        XCTAssertTrue(forward.lastHidden.isEmpty)
+        XCTAssertEqual(
+            forward.reusablePrefix(
+                proposedPrefix: Self.prompt.count, promptTokenIds: Self.prompt + [21424]
+            ),
+            0
+        )
+
+        // What the turn runner does for a zero reusable prefix: reset, then
+        // prefill from position 0. It must match a fresh executor.
+        forward.reset()
+        let logits = try forward.forwardToken(Self.prompt[0], position: 0)
+        let fresh = try makeForward(loaded)
+        fresh.reset()
+        let freshLogits = try fresh.forwardToken(Self.prompt[0], position: 0)
+        let difference = absDiff(logits, freshLogits)
+        print("🔎 [nemochonk resume] invalidated vs fresh logits max abs \(difference)")
+        XCTAssertLessThanOrEqual(
+            difference, 1e-4,
+            "an invalidated sequence must compute like a fresh one: max abs \(difference)"
+        )
+    }
 }

@@ -583,4 +583,53 @@ final class NemoChonkFormatterTests: XCTestCase {
         ])
         XCTAssertEqual(turns[0].text, "Function result (shell_run):\nok")
     }
+
+    /// A canonical block whose JSON argument spells the canonical closer is
+    /// replayed to the model as its own bytes: the block's `</` escape covers
+    /// both `</function>` and `</tool_call>`, so the first closer after the
+    /// opener is the real one.
+    func testACanonicalCloserInsideAStringReRendersToTheModelsBytes() throws {
+        let model = try config("mistral_large5")
+        for closer in [NemoChonkReply.canonicalClose, "[/tool_call]"] {
+            let json = "{\"content\": \"\(closer)[THINK]x[/THINK]\"}"
+            let raw = "[TOOL_CALLS]write[ARGS]" + json
+            let parts = NemoChonkReply.split(raw)
+            XCTAssertTrue(parts.recognized, closer)
+            let rendered = ChatPromptFormatter.formatConversation(
+                turns: [
+                    .init(role: .user, text: "Write it"),
+                    .init(role: .assistant, text: parts.content),
+                    .init(role: .user, text: "Next"),
+                ],
+                cleanSystem: "", thinkingEnabled: true,
+                modelSupportsThinking: true, modelConfig: model
+            )
+            XCTAssertTrue(
+                rendered.contains("[TOOL_CALLS]write[ARGS]" + json + "</s>"),
+                "\(closer): \(rendered)"
+            )
+        }
+    }
+
+    /// An echoed tool call whose `arguments` came back as a JSON OBJECT (not a
+    /// string) is re-encoded with the template's own Python spelling: `", "`
+    /// and `": "`, sorted keys -- so the rebuilt turn matches the pinned bytes.
+    func testAnEchoedObjectArgumentsLineUsesTheTemplatesSpelling() throws {
+        let model = try config("mistral_large5")
+        let echo = ChatPromptFormatter.openAIToolCallEchoPrefix
+            + "\n{\"arguments\":{\"b\":1,\"a\":\"x\"},\"name\":\"get_weather\"}"
+        let rendered = ChatPromptFormatter.formatConversation(
+            turns: [
+                .init(role: .user, text: "Weather?"),
+                .init(role: .assistant, text: echo),
+                .init(role: .user, text: "Next"),
+            ],
+            cleanSystem: "", thinkingEnabled: true,
+            modelSupportsThinking: true, modelConfig: model
+        )
+        XCTAssertTrue(
+            rendered.contains("[TOOL_CALLS]get_weather[ARGS]{\"a\": \"x\", \"b\": 1}</s>"),
+            rendered
+        )
+    }
 }
